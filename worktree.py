@@ -1381,8 +1381,6 @@ class Client:
                 raise WtError(f'git state changed by import: {bad}')
             if self.manifest(wt, content=False) != {p: (*v[:4], '') for p, v in before_manifest.items()}:
                 raise WtError(f'{wt}: view after the swap differs from before')
-            if not self.registration(wt)[1]:
-                self.lock_worktree(wt)
             self.write_meta(name, {'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
                                    'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
                                    'created': old.get('created'), 'imported': t0.isoformat(timespec='seconds'),

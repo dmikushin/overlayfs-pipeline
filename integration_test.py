@@ -2665,6 +2665,29 @@ def worktree_chain_depth(tmp):
         assert dir_digest(f.layers / 'layers') == layers_before
         print('PASS: edit, create, rename, rename-over-then-unlink, O_EXCL recreate and delete at the root and in a subdirectory; checkout restores; layers unchanged', flush=True)
         f.wt('remove', 'deep', '--discard')
+        # The verifier reads layers as fuse-overlayfs does: a file between two
+        # directories of one name ends the merge (measured on the real mount).
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import importlib
+        wtmod = importlib.import_module('worktree')
+        d = f.tmp / 'stack'
+        for x in ('l0/d', 'l2/d', 'u', 'w', 'm'):
+            (d / x).mkdir(parents=True)
+        (d / 'l0/d/x').write_text('x\n')
+        (d / 'l1').mkdir()
+        (d / 'l1/d').write_text('f\n')
+        (d / 'l2/d/y').write_text('y\n')
+        tops = [str(d / 'l2'), str(d / 'l1'), str(d / 'l0')]
+        subprocess.run([WT_FUSE, '-o', f'lowerdir={":".join(tops)},upperdir={d}/u,workdir={d}/w', d / 'm'], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            real = sorted(str(p.relative_to(d / 'm')) for p in (d / 'm').rglob('*'))
+        finally:
+            subprocess.run(['fusermount3', '-u', '-z', d / 'm'])
+        assert real == ['d', 'd/y'], real
+        assert sorted(wtmod.merged_view(tops)) == real, (sorted(wtmod.merged_view(tops)), real)
+        print('PASS: the layer verifier and fuse-overlayfs agree: a file between two directories ends the merge', flush=True)
         # A layer that misses a whiteout is caught before it is marked complete.
         (f.user / 'a/b/f12.cpp').unlink()
         f.git(f.user, 'commit', '-qam', 'delete f12')
