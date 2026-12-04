@@ -1,4 +1,4 @@
-module openhrs/build-snapshotter
+module build-snapshotter
 
 go 1.27
 
