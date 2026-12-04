@@ -1493,8 +1493,24 @@ def review_r1_adapter_mode(tmp):
     assert f.git(f.canonical, 'rev-parse', 'main') == tip, ('land ran --mirror and moved canonical main without a build', reply)
     reply = f.d.raw(['land', '-project', 'p', '--', '--sweep', '-apply', '-everything'])
     assert reply['exit'] == 2, ('land ran --sweep -apply -everything', reply)
-    for argv in (['land', '-project', 'p', 'HEAD', 'all'], ['land', '-project', 'p', tip, '-x'], ['land', '-project', 'p', tip, '../x'],
-                 ['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p', 'x']):
+    # Well-formed land requests (four descriptors, a valid if empty pack) with bad fields.
+    empty_pack = f.tmp / 'empty.pack'
+    empty_pack.write_bytes(subprocess.run(['git', '-C', f.canonical, 'pack-objects', '--stdout', '-q'], stdin=subprocess.DEVNULL,
+                                          capture_output=True, check=True).stdout)
+
+    def land(*args):
+        with open(os.devnull, 'r+b') as null, open(empty_pack, 'rb') as pack:
+            sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', *args], [null.fileno()] * 3 + [pack.fileno()])
+            reply = json.loads(sock.makefile().readline())
+            sock.close()
+        return reply
+
+    for args in (['--', '--exec', '-o', str(planted), '--', 'true'], ['HEAD', 'all'], [tip[:12], 'all'], [tip, '-x'], [tip, '../x'],
+                 [tip, 'src/../../x'], [tip], ['-pilot=1', tip, 'all']):
+        reply = land(*args)
+        assert reply['exit'] == 2, (args, reply)
+    assert not planted.exists()
+    for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p', 'x']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
     # Below the daemon's checks too: land never lets its arguments pick the adapter's mode.

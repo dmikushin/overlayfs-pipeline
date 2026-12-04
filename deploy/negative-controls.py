@@ -22,9 +22,10 @@ MUTANTS = {
                              'hidden := []string{c.Root, c.State}', ['build_isolation']),
     'no_log_dir_hidden': ('isolation.go', '\t\thidden = append(hidden, filepath.Dir(c.LogFile))', '', ['build_isolation']),
     # R2: covers locked by the build's own user namespace; the build's own /proc.
-    'no_nested_userns': ('main.go', '\t\t\tCloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,\n', '', ['review_r2_locked_covers']),
+    'no_nested_userns': ('main.go', '\tif isolate != nil {\n\t\t// A build gets a user namespace', '\tif false {\n\t\t// A build gets a user namespace',
+                         ['review_r2_locked_covers']),
     'no_build_proc': ('isolation.go', 'if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {',
-                      'if false {', ['review_proc_isolation']),
+                      'if err := error(nil); err != nil {', ['review_proc_isolation']),
     # R8
     'control_dir_visible': ('daemon.go', '\tif err := os.Setenv(controlEnv, control); err != nil {', '\tif false {', ['review_r8_control_hidden']),
     # R1, R3: typed requests.
@@ -35,7 +36,6 @@ MUTANTS = {
     'no_descriptor_count': ('daemon.go', '\tif extra != schema.extra {', '\tif false && extra != schema.extra {', ['daemon_project']),
     'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 2 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
                                ['review_r1_adapter_mode']),
-    'land_takes_dashdash': ('daemon.go', '\t\t\tif !schema.command || len(args) == 0 {', '\t\t\tif false {', ['review_r1_adapter_mode']),
     'adapter_mode_from_arguments': ('project.go', '\targs := []string{"--land"}', '\targs := []string{}', ['review_r1_adapter_mode']),
     'root_write_allowed': ('daemon.go', '\t"root":  {positional: onlyNames("root name", 1, 1)},', '\t"root":  {positional: onlyNames("root name", 1, 2)},',
                            ['review_r3_client_cannot_write']),
@@ -46,7 +46,7 @@ MUTANTS = {
     'no_project_namespace': ('project.go', ' "OVERLAY_LAND_NAMESPACE="+p.name,', '', ['review_projects_isolated']),
     'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
     # R5: request supervisor.
-    'no_subreaper': ('supervisor.go', '\tif err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {', '\tif false {',
+    'no_subreaper': ('supervisor.go', '\tif err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {', '\tif err := error(nil); err != nil {',
                      ['review_r5_supervisor']),
     'daemon_without_supervisor': ('daemon.go', '\targv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),\n\t\tself, req.Argv[0]',
                                   '\t_ = strconv.Itoa\n\targv := append([]string{req.Argv[0]', ['daemon_project']),
