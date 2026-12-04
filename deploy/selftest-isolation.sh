@@ -18,7 +18,7 @@
 #   service_config  the service user cannot replace its config (rename over it)
 #   service_env     the service user cannot replace the project settings file
 #   release         every release file is root's and matches SHA256SUMS
-#   install_env     the root build ignores the caller's PATH and Go module cache
+#   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
 # --negative afterwards grants the client ACL access to the store, warm tree,
 # canonical repo and private dir, and requires the permission checks to FAIL.
 # Everything is removed at exit unless --keep.
@@ -107,22 +107,26 @@ fi
 trap cleanup EXIT
 mkdir -p "$work"
 
-# The root build must not use the caller's PATH or module cache (S7): a
-# planted `go` first on PATH records who ran it, and the caller's module
-# cache is an empty directory.
+# Root must never run a program found through the caller's PATH (S7, T1):
+# every tool the deployment scripts run with sudo is planted first on PATH as
+# a wrapper recording who ran it, and the caller's Go module cache is an
+# empty directory. install.sh, provision.sh and add-project.sh run with it.
 plant=$work/plant
 mkdir -p "$plant" "$work/empty-modcache"
-printf '#!/bin/sh\nid -u >> %s/planted-go.uids\nexec /usr/bin/go "$@"\n' "$work" >"$plant/go"
-chmod +x "$plant/go"
-if PATH="$plant:$PATH" GOMODCACHE="$work/empty-modcache" "$src/install.sh" --activate "$prefix" >"$work/install.log" 2>&1 &&
-   ! grep -qx 0 "$work/planted-go.uids" 2>/dev/null; then
-    install_ok="the root build ran without the caller's PATH and module cache (planted go ran as uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' ' || true))"
+for tool in env install tar sh bash mv ln chmod chown rm cp mkdir sha256sum git go groupadd useradd usermod \
+            setquota systemctl tee test cmp sed id getent; do
+    [[ -x /usr/bin/$tool ]] || continue
+    printf '#!/bin/sh\necho "$(/usr/bin/id -u) %s" >> %s/planted.uids\nexec /usr/bin/%s "$@"\n' "$tool" "$work" "$tool" >"$plant/$tool"
+    chmod +x "$plant/$tool"
+done
+planted() { PATH="$plant:$PATH" GOMODCACHE="$work/empty-modcache" "$@"; }
+if planted "$src/install.sh" --activate "$prefix" >"$work/install.log" 2>&1; then
+    install_ok=1
 else
     install_ok=""
-    install_fail="root ran the planted go (uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' ' || true)) or the install depended on the caller's module cache: $(tail -3 "$work/install.log")"
     "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
 fi
-"$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
+planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
 
 # Fixture project: two sources, a ninja manifest committed as ninja.in
 # (configured into build/host by OVERLAY_LAND_CONFIGURE), and a target `gate`
@@ -157,11 +161,16 @@ OVERLAY_LAND_OBJECT_SUFFIXES=host=.o
 OVERLAY_LAND_SEED_TARGETS=all
 OVERLAY_LAND_CONFIGURE=mkdir -p build/host && cp ninja.in build/host/build.ninja
 EOF
-"$here/add-project.sh" -n "$name" p "$fixture" "$work/p.env"
+planted "$here/add-project.sh" -n "$name" p "$fixture" "$work/p.env"
 as_client "$bs" seed -project p
 say "seeded project p"
 
-if [[ -n $install_ok ]]; then record install_env 0 "$install_ok"; else record install_env 1 "$install_fail"; fi
+root_ran=$(awk '$1 == 0 {print $2}' "$work/planted.uids" 2>/dev/null | sort -u | tr '\n' ' ' || true)
+if [[ -n $install_ok && -z $root_ran ]]; then
+    record install_env 0 "install, provision and add-project as root ran no tool from the caller's PATH; the build ignored the caller's module cache"
+else
+    record install_env 1 "root ran planted tools: '${root_ran}'; install without the caller's module cache ok=${install_ok:-no}: $(tail -2 "$work/install.log")"
+fi
 
 # --- permission checks -------------------------------------------------------
 permission_checks() {

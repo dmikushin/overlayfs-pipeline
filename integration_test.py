@@ -1252,13 +1252,14 @@ def release_dir(tmp):
 class Daemon:
     """`daemon` of a disposable pipeline on a disposable control socket, and clients for it."""
 
-    def __init__(self, p, bs):
+    def __init__(self, p, bs, env=None):
         self.p, self.bs = p, bs
         self.control = p.root / 'run-control' / 'control.sock'
         self.control.parent.mkdir()
         self.err = p.root / 'daemon.err'
         with open(self.err, 'a') as err:
-            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err)
+            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err,
+                                         env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
         while 'daemon listening' not in self.err.read_text():
@@ -1307,7 +1308,7 @@ def processes_mentioning(text):
     return pids
 
 
-def project_fixture(tmp, **settings):
+def project_fixture(tmp, daemon_env=None, **settings):
     """A pipeline with a projects directory, a canonical repository p.git, its settings p.env, a user clone and a daemon."""
     tmp = Path(tmp)
     bs = release_dir(tmp)
@@ -1351,7 +1352,7 @@ OVERLAY_LAND_CONFIGURE={configure_prefix}for p in linux windows; do mkdir -p bui
     canonical, warm = add_project('p')
     user = tmp / 'user'
     subprocess.run(['git', 'clone', '-q', canonical, user], env=genv, check=True)
-    d = Daemon(p, bs)
+    d = Daemon(p, bs, daemon_env)
     d.env.update({k: genv[k] for k in genv if k.startswith('GIT_')})
     return types.SimpleNamespace(tmp=tmp, bs=bs, p=p, d=d, git=git, genv=genv, projects=projects, canonical=canonical,
                                  warm=warm, user=user, add_project=add_project)
@@ -1954,6 +1955,114 @@ def review_s6_lease_fd(tmp):
                  '-generation', 'base'))
     print('PASS: S6 no lease file is open in the build command', flush=True)
     p.stop()
+
+
+@scenario
+def review_t2_seed_superseded(tmp):
+    """T2: a landing published between a seed's reading of the tip and of the root: the seed must not move the root back."""
+    tmpp = Path(tmp)
+    f = project_fixture(tmp, daemon_env={'OVERLAY_LAND_TEST_PAUSE': f'seed-between-reads:{tmpp}'})
+    (tmpp / 'seed-between-reads.release').touch()
+    base = seeded(f)
+    (tmpp / 'seed-between-reads.release').unlink()
+    (tmpp / 'seed-between-reads.reached').unlink(missing_ok=True)
+    # main moves ahead of its seeded snapshot (as an out-of-band push would).
+    ahead = f.git(f.canonical, 'commit-tree', f'{base}^{{tree}}', '-p', base, '-m', 'ahead')
+    f.git(f.canonical, 'update-ref', 'refs/heads/main', ahead, base)
+    worker = f.tmp / 'worker'
+    f.git(f.user, 'fetch', '-q', f.canonical, 'main')
+    f.git(f.user, 'worktree', 'add', '-q', '-b', 'w', worker, 'FETCH_HEAD')
+    (worker / 'src/a.c').write_text('a2\n')
+    f.git(worker, 'commit', '-qam', 'landed during the seed')
+    seed = f.d.client('seed', '-project', 'p', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    land = None
+    try:
+        wait_for(lambda: (tmpp / 'seed-between-reads.reached').exists() or seed.poll() is not None,
+                 'the seed did not pause between reading the tip and the root', 20)
+        assert seed.poll() is None, seed.stderr.read()
+        land = f.d.client('land', '-project', 'p', 'HEAD', 'src/a.c', cwd=worker, background=True,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(2)
+    finally:
+        (tmpp / 'seed-between-reads.release').touch()
+    assert land.wait(60) == 0, land.stderr.read()[-800:]
+    assert seed.wait(60) == 0, seed.stderr.read()[-800:]
+    published = f.git(f.canonical, 'rev-parse', 'main')
+    assert published not in (base, ahead)
+    root = good(f.d.client('root', 'p.refs.heads.main')).strip()
+    assert root == f'p.git-{published}', ('the seed moved the root back from the landing', root, published, ahead)
+    print('PASS: T2 a landing between the seed\'s reads keeps its root; the seed reports its result superseded', flush=True)
+
+
+@scenario
+def review_t3_unread_error_reply(tmp):
+    """T3: an oversized invalid request from a client that never reads does not pin a handler."""
+    import socket
+    f = project_fixture(tmp, max_clients=1, request_timeout=1)
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['<' * 60000], [null.fileno()] * 3)
+    try:
+        wait_for(lambda: f.d.client('status').returncode == 0, 'a client that never reads its error reply keeps the only slot', 8)
+    finally:
+        sock.close()
+    print('PASS: T3 the error reply is bounded and written with a deadline; the slot is freed', flush=True)
+
+
+@scenario
+def review_t4_truncated_descriptors(tmp):
+    """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
+    f = project_fixture(tmp)
+    tip = f.git(f.canonical, 'rev-parse', 'main')
+    pack = f.tmp / 'empty.pack'
+    pack.write_bytes(subprocess.run(['git', '-C', f.canonical, 'pack-objects', '--stdout', '-q'], stdin=subprocess.DEVNULL,
+                                    capture_output=True, check=True).stdout)
+    with open(os.devnull, 'r+b') as null, open(pack, 'rb') as objects:
+        sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [objects.fileno(), null.fileno()])
+        reply = json.loads(sock.makefile().readline())
+        sock.close()
+    assert reply['exit'] == 2, ('a land request carrying 5 descriptors in one message was accepted', reply)
+    print('PASS: T4 five descriptors in one message are refused', flush=True)
+
+
+def request_supervisors(daemon_pid):
+    found = []
+    for pid in processes_mentioning('request-supervisor'):
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(daemon_pid):
+                found.append(pid)
+        except (OSError, IndexError):
+            pass
+    return found
+
+
+@scenario
+def review_t5_request_reclaim(tmp):
+    """T5: after a request ends, however it ends, the daemon removes that request's own transient snapshots."""
+    import signal
+    f = project_fixture(tmp, cleanup_timeout=1, daemon_env={'BUILD_SNAPSHOTTER_TEST_FAULT': 'slow-prepare', 'BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS': '3'})
+    seeded(f)
+
+    def mid_prepare(kill):
+        client = f.d.client('exec', '-project', 'p', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        for line in client.stderr:
+            if 'preparing build' in line:
+                break
+        else:
+            raise AssertionError(('the request never reached Prepare', client.wait()))
+        kill(client)
+        client.wait(30)
+        deadline = time.monotonic() + 12
+        while [n for n in f.p.names() if n.startswith('build-')] and time.monotonic() < deadline:
+            time.sleep(0.1)
+        left = [n for n in f.p.names() if n.startswith('build-')]
+        return left
+
+    left = mid_prepare(lambda client: [os.kill(pid, signal.SIGKILL) for pid in request_supervisors(f.d.proc.pid)])
+    assert not left, ('active snapshot left after the request supervisor was killed mid-Prepare', left)
+    left = mid_prepare(lambda client: client.kill())
+    assert not left, ('active snapshot left after the client was killed mid-Prepare (Prepare outlasts cleanup_timeout)', left)
+    f.p.consistent_with(f.d.err)
+    print('PASS: T5 the daemon reclaims a request\'s active snapshot after the supervisor or the client is killed mid-Prepare', flush=True)
 
 
 @scenario
