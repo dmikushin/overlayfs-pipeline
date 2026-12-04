@@ -44,7 +44,8 @@ import (
 //	         contains the change; fail when it does not apply
 //	verify   build CANDIDATE and commit SNAPSHOT; a non-zero status rejects
 //	         it. Cancelled with SIGTERM when BASE is invalidated.
-//	publish  compare-and-swap the ref from BASE to CANDIDATE
+//	publish  compare-and-swap the ref from BASE to CANDIDATE; exit 75 when
+//	         the ref is no longer BASE (the landing is rebuilt)
 //	discard  reclaim the SNAPSHOT of an unpublished CANDIDATE
 //
 // The train holds a shared lease on SNAPSHOT from prepare until it exits, so
@@ -163,7 +164,9 @@ func (l *lander) waitUntil(what string, ready func(position) (bool, error)) (pos
 		if time.Now().After(deadline) {
 			return p, refusal{fmt.Errorf("%s queue saturated: waited %s (publication_wait_seconds) for %s with %d landings ahead; the front ticket is held by pids %s", l.q.what, l.cfg.publicationWait(), what, p.ahead, l.q.holders(p.first))}
 		}
-		time.Sleep(trainPoll)
+		// Landings far behind the speculation window poll slowly: with a
+		// hundred landings queued, every scan takes the queue lock.
+		time.Sleep(trainPoll * time.Duration(max(1, p.ahead-l.cfg.SpeculationDepth+1)))
 	}
 }
 
@@ -328,10 +331,12 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 				return err
 			}
 			if invalidated {
-				drop()
+				// Withdraw the candidate before discarding it, so nobody behind
+				// picks its snapshot as a build base in between.
 				if err := l.advertise("", ""); err != nil {
 					return err
 				}
+				drop()
 				continue
 			}
 			if verdict = err; verdict != nil {
@@ -347,10 +352,10 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		}
 		if !valid {
 			l.log.Info("base is no longer the tip or the candidate in front; rebuilding", "base", base)
-			drop()
 			if err := l.advertise("", ""); err != nil {
 				return err
 			}
+			drop()
 			continue
 		}
 		if verdict != nil {
@@ -362,6 +367,16 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return nil
 		}
 		if err := l.phaseCmd("publish", base, candidate, os.Stdout).Run(); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() == exitTempfail {
+				// The ref moved out of band between settle and the CAS.
+				l.log.Info("publication refused: the ref moved; rebuilding", "base", base)
+				if err := l.advertise("", ""); err != nil {
+					return err
+				}
+				drop()
+				continue
+			}
 			return fmt.Errorf("train phase publish (base %s candidate %s): %w", base, candidate, err)
 		}
 		published = true

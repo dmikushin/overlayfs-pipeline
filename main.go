@@ -44,6 +44,7 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME
   pin       keep NAME (existing or future) from sweep/remove while a command runs: pin NAME -- cmd...
   train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
+  root      protect SNAPSHOT from sweep/remove as named root NAME (replaces its previous snapshot): root NAME SNAPSHOT
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
 
@@ -95,7 +96,7 @@ func dispatch(ctx context.Context, args []string) error {
 	var publish, apply, everything, usageFlag, asJSON, setHead bool
 	var protect stringList
 	switch command {
-	case "serve", "head", "resume", "pin":
+	case "serve", "head", "resume", "pin", "root":
 	case "train":
 		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
 	case "status":
@@ -136,7 +137,7 @@ func dispatch(ctx context.Context, args []string) error {
 	}
 	defer setupLogging(cfg, command).Close()
 	positional := flags.Args()
-	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train"}, command) && len(positional) != 0 {
+	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "root"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
 	switch command {
@@ -210,6 +211,16 @@ func dispatch(ctx context.Context, args []string) error {
 		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { fmt.Println(name) })
 		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.LeasesRemoved, apply)
 		return err
+	case "root":
+		if len(positional) != 2 {
+			return usageError{errors.New("root requires NAME SNAPSHOT")}
+		}
+		for _, name := range positional {
+			if err := checkName("root name or snapshot", name); err != nil {
+				return err
+			}
+		}
+		return setRoot(ctx, cfg, sn, positional[0], positional[1])
 	case "remove":
 		if len(positional) != 1 {
 			return usageError{errors.New("remove requires exactly one snapshot name")}

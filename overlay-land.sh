@@ -15,6 +15,13 @@
 #   OVERLAY_LAND_PILOT_REF     ref updated by --pilot (empty: --pilot refused)
 #   OVERLAY_LAND_LOCAL_FILES   space-separated paths allowed to carry local
 #                              modifications in REPO (must not overlap the candidate)
+#   OVERLAY_LAND_COVER         script run in the snapshot after the named targets
+#                              built: COVER <base> <candidate> <preset>...; a
+#                              non-zero status rejects the candidate
+#
+# Every ref update and shared-checkout update runs with OVERLAY_LAND_PUBLISH=1,
+# the token a reference-transaction hook in REPO may require for writing the
+# published refs.
 #
 # Ordering and speculation are done by `build-snapshotter train`; admission,
 # low-space refusal and snapshot maintenance by `build-snapshotter run`.
@@ -32,39 +39,32 @@ repo=$OVERLAY_LAND_REPO
 warm=$OVERLAY_LAND_WARM
 main_ref=$OVERLAY_LAND_MAIN_REF
 pilot_ref=${OVERLAY_LAND_PILOT_REF:-}
+cover=${OVERLAY_LAND_COVER:-}
+[[ -z $cover || ( $cover == /* && -r $cover ) ]] || { say "configuration error: OVERLAY_LAND_COVER must be an absolute path of a readable script"; exit 2; }
 read -r -a seed_targets <<<"$OVERLAY_LAND_SEED_TARGETS"
 read -r -a local_files <<<"${OVERLAY_LAND_LOCAL_FILES:-}"
 
-# Roots for automatic maintenance: the snapshots of the published refs that
-# exist. A ref without a snapshot cannot be protected and is reported.
-protect_args() {
-    local ref oid inventory
-    inventory=$("$bs" list) || return 1
-    for ref in "$main_ref" ${pilot_ref:+"$pilot_ref"}; do
-        oid=$(git -C "$repo" rev-parse --verify --quiet "$ref") || continue
-        if grep -q "^git-$oid"$'\t'"Committed"$'\t' <<<"$inventory"; then
-            printf -- '-protect\0git-%s\0' "$oid"
-        else
-            say "no snapshot git-$oid for $ref; run --seed (maintenance cannot protect it)"
-        fi
-    done
-}
+# The snapshot of each published ref is a named root of the snapshotter
+# (`root <ref with / as .> git-<oid>`), set under the publication lock right
+# after the ref moves, so every sweep protects the current tip.
+root_name() { printf '%s' "${1//\//.}"; }
 
 if [[ ${1:-} == --sweep ]]; then
-    # Manual maintenance with the published refs protected; add -apply to remove.
+    # Manual maintenance; the named roots are protected. Add -apply to remove.
     shift
-    mapfile -d '' -t protect < <(protect_args)
-    roots=()
-    for (( i = 1; i < ${#protect[@]}; i += 2 )); do roots+=("${protect[i]}"); done
-    exec "$bs" sweep "$@" "${roots[@]}"
+    exec "$bs" sweep "$@"
 fi
 
 if [[ ${1:-} == --seed ]]; then
     base=$(git -C "$repo" rev-parse --verify "$main_ref")
     warm_head=$(git -C "$warm" rev-parse HEAD)
     [[ $warm_head == "$base" ]] || { say "warm tree is at $warm_head, $main_ref is at $base; advance $warm first"; exit 1; }
-    mapfile -d '' -t protect < <(protect_args)
-    exec "$bs" run "${protect[@]}" -commit "git-$base" -- bash -euc '
+    # Pinned until it is the named root of the ref.
+    exec "$bs" pin "git-$base" -- "$0" --seed-pinned "$base"
+fi
+if [[ ${1:-} == --seed-pinned ]]; then
+    base=$2
+    "$bs" run -commit "git-$base" -- bash -euc '
         warm=$1 presets=$2
         shift 2
         cp -a -- "$warm/." .
@@ -74,6 +74,7 @@ if [[ ${1:-} == --seed ]]; then
         test -z "$(git status --porcelain --ignore-submodules=none)"
         for preset in $presets; do ninja -C "build/$preset" "$@"; done
     ' seed "$warm" "$OVERLAY_LAND_PRESETS" "${seed_targets[@]}"
+    exec "$bs" root "$(root_name "$main_ref")" "git-$base"
 fi
 
 # Phases run by `build-snapshotter train` (see train.go): every landing on a
@@ -90,10 +91,11 @@ if [[ ${1:-} == --phase ]]; then
         ;;
     prepare)
         parent=$(git -C "$repo" rev-parse "$commit^")
-        tree=$(git -C "$repo" merge-tree --write-tree --merge-base="$parent" "$base" "$commit") || {
-            say "$commit conflicts with $ref at $base; rebase it and retry"
+        if ! tree=$(git -C "$repo" merge-tree --write-tree --name-only --merge-base="$parent" "$base" "$commit"); then
+            say "$commit conflicts with $ref at $base; rebase it and retry:"
+            printf '%s\n' "$tree" | sed -n '2,/^$/p' | sed '/^$/d; s/^/  conflict: /' >&2
             exit 1
-        }
+        fi
         if [[ $tree == "$(git -C "$repo" rev-parse "$base^{tree}")" ]]; then
             say "change $commit already present at $base"
             exit 0
@@ -118,12 +120,11 @@ if [[ ${1:-} == --phase ]]; then
         done < <(git -C "$repo" rev-list --first-parent --max-count=256 "$candidate^")
         [[ -n $gen ]] || { say "no snapshot git-<oid> for any of the 256 first-parent ancestors of $candidate; run --seed"; exit 1; }
         say "verifying candidate=$candidate on snapshot git-$gen"
-        mapfile -d '' -t protect < <(protect_args)
         # exec: the train cancels this phase with SIGTERM, which `pin` passes
         # on to `run`, which then removes its active snapshot.
-        exec "$bs" pin "git-$gen" -- "$bs" run "${protect[@]}" -generation "git-$gen" -commit "git-$candidate" -- bash -euc '
-            warm=$1 repo=$2 candidate=$3 gen=$4 presets=$5
-            shift 5
+        exec "$bs" pin "git-$gen" -- "$bs" run -generation "git-$gen" -commit "git-$candidate" -- bash -euc '
+            warm=$1 repo=$2 candidate=$3 gen=$4 base=$5 presets=$6 cover=$7
+            shift 7
             mount --bind "$PWD" "$warm"
             cd "$warm"
             test "$(git rev-parse HEAD)" = "$gen" || { printf "overlay-land: snapshot HEAD does not match its name git-%s\n" "$gen" >&2; exit 1; }
@@ -138,10 +139,15 @@ if [[ ${1:-} == --phase ]]; then
                         *) targets+=("$target") ;;
                     esac
                 done
+                # Regenerate the manifest first, so an object stem of a source file
+                # the commit adds (new to a CONFIGURE_DEPENDS glob) is a known target.
+                ninja -C "build/$preset" build.ninja >/dev/null
                 ninja -C "build/$preset" "${targets[@]}"
             done
+            # Every consumer of a file this landing changes, not only the named targets.
+            [[ -z $cover ]] || bash "$cover" "$base" "$candidate" $presets
             test -z "$(git status --porcelain --ignore-submodules=none)"
-        ' land "$warm" "$repo" "$candidate" "$gen" "$OVERLAY_LAND_PRESETS" "$@"
+        ' land "$warm" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_PRESETS" "$cover" "$@"
         ;;
     publish)
         # Publication is a compare-and-swap on the ref alone; the shared
@@ -166,13 +172,16 @@ if [[ ${1:-} == --phase ]]; then
                     fi
                 done
             fi
-            git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
+            OVERLAY_LAND_PUBLISH=1 git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
                 say "$ref is no longer $base; publication refused"
-                exit 1
+                exit 75
             }
+            # The train still pins git-<candidate>, so no sweep can take it before this.
+            "$bs" root "$(root_name "$ref")" "git-$candidate" ||
+                say "published; named root $(root_name "$ref") NOT moved to git-$candidate: sweeps do not protect the new tip"
             if [[ -n $sync ]]; then
                 say "published; shared checkout $repo not updated: $sync"
-            elif ! git -C "$repo" read-tree -m -u "$base" "$candidate"; then
+            elif ! OVERLAY_LAND_PUBLISH=1 git -C "$repo" read-tree -m -u "$base" "$candidate"; then
                 say "published; updating shared checkout $repo failed (read-tree $base -> $candidate); inspect git status there"
             fi
         ) 9>"$OVERLAY_LAND_LOCK"
@@ -180,7 +189,8 @@ if [[ ${1:-} == --phase ]]; then
         ;;
     discard)
         # Reclaim an unpublished candidate unless a published ref contains it.
-        "$bs" list | grep -q "^git-$candidate"$'\t' || exit 0
+        inventory=$("$bs" list)  # not piped into grep -q: SIGPIPE under pipefail read as "absent"
+        grep -q "^git-$candidate"$'\t' <<<"$inventory" || exit 0
         (
             flock 9
             for protected_ref in "$main_ref" ${pilot_ref:+"$pilot_ref"}; do
@@ -212,7 +222,12 @@ if (( $# < 2 )); then
     printf 'Usage: %s [--pilot] <commit> <target-or-object-stem>...\n       %s --seed\n       %s --sweep [-apply]\n' "$0" "$0" "$0" >&2
     exit 2
 fi
-commit=$(git -C "$repo" rev-parse --verify "$1^{commit}")
+# Resolve the commit where the caller stands: HEAD or a branch name given from
+# a worker worktree means that worktree's commit, not the shared checkout's.
+# Worktrees share the object store with REPO.
+if ! commit=$(git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null) || ! git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    commit=$(git -C "$repo" rev-parse --verify "$1^{commit}")
+fi
 shift
 [[ $(git -C "$repo" rev-list --parents -1 "$commit" | wc -w) == 2 ]] || { say "expected one non-merge commit"; exit 1; }
 if git -C "$repo" diff --raw "$commit^" "$commit" | awk '$1==":160000" || $2=="160000" { hit=1 } END {exit !hit}'; then

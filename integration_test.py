@@ -567,7 +567,10 @@ def serve_recovery_and_config(tmp):
 
 
 GATES = ['gate', 'gate2', 'gate3', 'gate4'] + [f'g{i}' for i in range(5, 16)]
-NINJA = '''rule check
+NINJA = '''rule regen
+  command = touch $out
+build build.ninja: regen
+rule check
   command = ! grep -q BROKEN $in && cp $in $out
 build src/a.c.{ext}: check ../../src/a.c
 build src/b.c.{ext}: check ../../src/b.c
@@ -599,6 +602,15 @@ class LandFixture:
         (repo / '.gitignore').write_text('build/\n')
         self.git(repo, 'add', '-A')
         self.git(repo, 'commit', '-qm', 'base')
+        # The live repository refuses writes of refs/heads/main without the publication token.
+        hook = repo / '.git/hooks/reference-transaction'
+        hook.write_text('#!/bin/sh\n[ "$1" = prepared ] || exit 0\n[ "$OVERLAY_LAND_PUBLISH" = 1 ] && exit 0\n'
+                        'while read -r old new ref; do [ "$ref" = refs/heads/main ] && [ "$old" != "$new" ] && '
+                        '{ echo "ref guard: refusing $ref" >&2; exit 1; }; done; exit 0\n')
+        hook.chmod(0o755)
+        self.cover = self.tmp / 'cover.sh'
+        self.cover.write_text('printf "%s\\n" "$*" >> ' + str(self.tmp / 'cover.calls') + '\n'
+                              '! git diff "$1" "$2" | grep -q COVERFAIL\n')
         subprocess.run(['git', 'clone', '-q', repo, warm], env=self.genv, check=True)
         for preset, ext in (('linux', 'o'), ('windows', 'obj')):
             (warm / 'build' / preset).mkdir(parents=True)
@@ -606,16 +618,19 @@ class LandFixture:
         self.env = dict(self.genv, BUILD_SNAPSHOTTER=str(binary), BUILD_SNAPSHOTTER_CONFIG=str(p.config),
                         OVERLAY_LAND_REPO=str(repo), OVERLAY_LAND_WARM=str(warm), OVERLAY_LAND_MAIN_REF='refs/heads/main',
                         OVERLAY_LAND_PRESETS='linux windows', OVERLAY_LAND_SEED_TARGETS='all',
-                        OVERLAY_LAND_LOCK=str(self.tmp / 'git-publish.lock'), OVERLAY_LAND_LOCAL_FILES='BRIEF.md')
+                        OVERLAY_LAND_LOCK=str(self.tmp / 'git-publish.lock'), OVERLAY_LAND_LOCAL_FILES='BRIEF.md',
+                        OVERLAY_LAND_COVER=str(self.cover))
 
-    def git(self, where, *args):
-        return subprocess.run(['git', '-C', where, *args], env=self.genv, text=True, check=True, capture_output=True).stdout.strip()
+    def git(self, where, *args, **extra):
+        return subprocess.run(['git', '-C', where, *args], env=dict(self.genv, **extra), text=True, check=True,
+                              capture_output=True).stdout.strip()
 
     def main(self):
         return self.git(self.repo, 'rev-parse', 'main')
 
-    def run_land(self, *args, **extra):
-        return subprocess.run([self.land, *args], env=dict(self.env, **extra), text=True, capture_output=True)
+    def run_land(self, *args, cwd=None, **extra):
+        return subprocess.run([self.land, *args], env=dict(self.env, **extra), text=True, capture_output=True,
+                              cwd=cwd or self.tmp)
 
     def side(self, path, text, msg):
         self.git(self.repo, 'checkout', '-q', '-b', msg, 'main')
@@ -627,7 +642,7 @@ class LandFixture:
         return oid
 
     def start(self, change, *targets):
-        proc = subprocess.Popen([self.land, change, *targets], env=self.env, text=True, start_new_session=True,
+        proc = subprocess.Popen([self.land, change, *targets], env=self.env, text=True, start_new_session=True, cwd=self.tmp,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         servers.append(proc)  # a failing scenario terminates landings still waiting on a gate
         return proc
@@ -739,7 +754,9 @@ def land_adapter(tmp):
     lander = f.start(racing, 'gate')
     f.wait_started('gate', lander)
     (repo / 'src/a.c').write_text('moved\n')
-    git(repo, 'commit', '-qam', 'moved')
+    r = subprocess.run(['git', '-C', repo, 'commit', '-qam', 'moved'], env=f.genv, text=True, capture_output=True)
+    assert r.returncode != 0 and 'ref guard' in r.stderr, r.stderr  # the fixture guards main like the live repository
+    git(repo, 'commit', '-qam', 'moved', OVERLAY_LAND_PUBLISH='1')
     moved = f.main()
     f.open_gate('gate')
     code, err = finish(lander)
@@ -816,8 +833,27 @@ def land_adapter(tmp):
     conflict = git(repo, 'rev-parse', 'HEAD')
     git(repo, 'checkout', '-q', 'main')
     r = run_land(conflict, 'src/a.c')
-    assert r.returncode == 1 and 'conflicts with refs/heads/main' in r.stderr, r.stderr
-    print('PASS: a commit that conflicts with the current tip is refused with a diagnostic', flush=True)
+    assert r.returncode == 1 and 'conflicts with refs/heads/main' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
+    print('PASS: a commit that conflicts with the current tip is refused with a diagnostic naming the file', flush=True)
+
+    tip = f.main()
+    calls = f.tmp / 'cover.calls'
+    calls.unlink(missing_ok=True)
+    r = run_land(side('BRIEF.md', 'COVERFAIL\n', 'uncovered'), 'all')
+    assert r.returncode == 1 and f.main() == tip, r.stderr
+    base_arg, candidate_arg, *presets = calls.read_text().split()
+    assert base_arg == tip and candidate_arg != tip and presets == ['linux', 'windows'], calls.read_text()
+    print('PASS: OVERLAY_LAND_COVER runs in the snapshot with base, candidate and presets; its failure rejects the candidate', flush=True)
+
+    worktree = f.tmp / 'worker'
+    git(repo, 'worktree', 'add', '-q', '--detach', worktree, 'main')
+    (worktree / 'src/b.c').write_text('from worktree\n')
+    git(worktree, 'commit', '-qam', 'worktree')
+    r = run_land('HEAD', 'src/b.c', cwd=worktree)
+    good(r)
+    assert git(repo, 'log', '-1', '--format=%s', 'main') == 'worktree' and (repo / 'src/b.c').read_text() == 'from worktree\n'
+    git(repo, 'worktree', 'remove', '--force', worktree)
+    print('PASS: HEAD given from a worker worktree lands that worktree commit; publication passes the ref guard', flush=True)
 
     cfg = json.loads(p.config.read_text())
     holder = f.start(side('BRIEF.md', 'held again\n', 'holder2'), 'g6')
@@ -834,6 +870,12 @@ def land_adapter(tmp):
     print('PASS: train saturation is explicit: full at publication_queue_max, slot wait bound names the front holder (exit 75)', flush=True)
 
     tip = f.main()
+    assert p.status()['named_roots'] == {'refs.heads.main': f'git-{tip}'}, p.status()['named_roots']
+    stale = git(repo, 'rev-parse', 'main~2')
+    good(p.cli('sweep', '-apply', f'git-{stale}'))  # a sweep whose caller read an older tip
+    assert f'git-{tip}' in p.names(), p.names()
+    print('PASS: the published tip is a named root: a sweep given a stale tip as its root still keeps it', flush=True)
+
     good(p.build('true', '-generation', f'git-{tip}', '-commit', 'git-unpublished'))
     good(subprocess.run([binary, 'pin', 'git-unpublished', '--', land, '--sweep', '-apply'], env=f.env, text=True, capture_output=True))
     assert 'git-unpublished' in p.names() and f'git-{tip}' in p.names()

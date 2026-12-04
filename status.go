@@ -81,6 +81,9 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		}
 		facts["train_queue_depth"] = trains
 	}
+	if roots, err := namedRoots(cfg); err == nil {
+		facts["named_roots"] = roots
+	}
 	slices.Sort(held)
 	facts["leases_held"] = strings.Join(held, ",")
 	h, err := measure(ctx, cfg, sn)

@@ -80,6 +80,7 @@ func (c *Config) cleanupTimeout() time.Duration {
 
 func (c *Config) leaseDir() string   { return filepath.Join(c.State, "leases") }
 func (c *Config) lockDir() string    { return filepath.Join(c.State, "locks") }
+func (c *Config) rootDir() string    { return filepath.Join(c.State, "roots") }
 func (c *Config) mountDir() string   { return filepath.Join(c.State, "mnt") }
 func (c *Config) maintLock() string  { return filepath.Join(c.lockDir(), "maintenance.lock") }
 func (c *Config) pausedFile() string { return filepath.Join(c.State, "paused") }
