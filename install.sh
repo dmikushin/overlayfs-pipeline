@@ -15,8 +15,12 @@
 # step after `git archive` runs as root (sudo): the sources are unpacked,
 # built and staged in a root-owned 0700 directory inside PREFIX/releases, so
 # no process of the caller can change a release between build and install.
-# The root build uses the caller's Go module cache read-only, no network
-# (GOPROXY=off) and its own build cache PREFIX/.gocache. Prints the entry paths.
+# The root build runs with an empty environment and PATH=/usr/bin:/bin, its
+# own module cache PREFIX/.gomodcache (downloaded and verified against go.sum
+# and the checksum database; needs network) and its own build cache
+# PREFIX/.gocache. The sources are trusted as committed. SHA256SUMS is written
+# by the same step that builds, so it detects changes made after the install,
+# nothing earlier. Prints the entry paths.
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
@@ -52,9 +56,13 @@ else
     trap '"${sudo[@]}" rm -rf "$stage"' EXIT
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
     if (( ${#sudo[@]} )); then
-        "${sudo[@]}" env PATH="$PATH" HOME=/root GO111MODULE=on GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=readonly \
-            GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$prefix/.gocache" \
-            sh -c 'cd "$1" && go build -trimpath -o build-snapshotter .' build "$stage"
+        # Nothing of the caller's environment: a fixed PATH (no caller-
+        # writable directory before the system's), root's own module cache
+        # filled from the module proxy and verified against go.sum and the
+        # checksum database, root's own build cache.
+        "${sudo[@]}" env -i PATH=/usr/bin:/bin HOME=/root GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+            GOMODCACHE="$prefix/.gomodcache" GOCACHE="$prefix/.gocache" \
+            sh -c 'cd "$1" && go mod download && go build -trimpath -o build-snapshotter .' build "$stage"
     else
         ( cd "$stage" && GO111MODULE=on go build -trimpath -o build-snapshotter . )
     fi

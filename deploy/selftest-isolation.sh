@@ -18,6 +18,7 @@
 #   service_config  the service user cannot replace its config (rename over it)
 #   service_env     the service user cannot replace the project settings file
 #   release         every release file is root's and matches SHA256SUMS
+#   install_env     the root build ignores the caller's PATH and Go module cache
 # --negative afterwards grants the client ACL access to the store, warm tree,
 # canonical repo and private dir, and requires the permission checks to FAIL.
 # Everything is removed at exit unless --keep.
@@ -106,7 +107,21 @@ fi
 trap cleanup EXIT
 mkdir -p "$work"
 
-"$src/install.sh" --activate "$prefix" >/dev/null
+# The root build must not use the caller's PATH or module cache (S7): a
+# planted `go` first on PATH records who ran it, and the caller's module
+# cache is an empty directory.
+plant=$work/plant
+mkdir -p "$plant" "$work/empty-modcache"
+printf '#!/bin/sh\nid -u >> %s/planted-go.uids\nexec /usr/bin/go "$@"\n' "$work" >"$plant/go"
+chmod +x "$plant/go"
+if PATH="$plant:$PATH" GOMODCACHE="$work/empty-modcache" "$src/install.sh" --activate "$prefix" >"$work/install.log" 2>&1 &&
+   ! grep -qx 0 "$work/planted-go.uids" 2>/dev/null; then
+    install_ok="the root build ran without the caller's PATH and module cache (planted go ran as uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' '))"
+else
+    install_ok=""
+    install_fail="root ran the planted go (uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' ')) or the install depended on the caller's module cache: $(tail -3 "$work/install.log")"
+    "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
+fi
 "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
 
 # Fixture project: two sources, a ninja manifest committed as ninja.in
@@ -145,6 +160,8 @@ EOF
 "$here/add-project.sh" -n "$name" p "$fixture" "$work/p.env"
 as_client "$bs" seed -project p
 say "seeded project p"
+
+if [[ -n $install_ok ]]; then record install_env 0 "$install_ok"; else record install_env 1 "$install_fail"; fi
 
 # --- permission checks -------------------------------------------------------
 permission_checks() {
