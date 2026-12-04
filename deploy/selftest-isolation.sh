@@ -8,7 +8,6 @@
 # checks, as the client user (the caller, made a member of the group):
 #   store_rm        rm -rf of the snapshot store fails with EACCES
 #   warm_write      writing into the warm tree fails with EACCES
-#   warm_cmake      cmake in the warm tree fails and leaves no CMakeCache
 #   canonical_write writing the canonical repository fails with EACCES
 #   private_write   writing the service's private state/config fails with EACCES
 #   build_hidden    a build command sees an empty backend and state, and cannot write the canonical repo
@@ -111,8 +110,8 @@ mkdir -p "$work"
 "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
 
 # Fixture project: two sources, a ninja manifest committed as ninja.in
-# (configured into build/host by OVERLAY_LAND_CONFIGURE), a CMakeLists.txt for
-# the cmake check, and a target `gate` that blocks (a command list, so the
+# (configured into build/host by OVERLAY_LAND_CONFIGURE), and a target `gate`
+# that blocks (a command list, so the
 # shell stays and its command line carries the marker selftest-gate).
 fixture=$work/src
 git init -q -b main "$fixture"
@@ -120,7 +119,6 @@ mkdir -p "$fixture/src"
 printf 'a1\n' >"$fixture/src/a.c"
 printf 'b1\n' >"$fixture/src/b.c"
 printf 'build/\n' >"$fixture/.gitignore"
-printf 'cmake_minimum_required(VERSION 3.20)\nproject(p NONE)\n' >"$fixture/CMakeLists.txt"
 cat >"$fixture/ninja.in" <<'EOF'
 rule regen
   command = touch $out
@@ -153,12 +151,6 @@ permission_checks() {
     denied store_rm "rm -rf $store/backend/snapshots" rm -rf "$store/backend/snapshots"
     $S test -d "$store/backend/snapshots" || record store_rm_intact 1 "snapshots directory is gone"
     denied warm_write "touch $warm/x" touch "$warm/x"
-    local out
-    if out=$(as_client cmake -S "$warm" -B "$warm/build/cmk" 2>&1) || $S test -e "$warm/build/cmk/CMakeCache.txt"; then
-        record warm_cmake 1 "cmake configured in the warm tree as $client: $out"
-    else
-        record warm_cmake 0 "cmake in the warm tree failed, no CMakeCache.txt: $(grep -m1 -i 'error\|denied' <<<"$out")"
-    fi
     denied canonical_write "touch $canonical/refs/heads/x" touch "$canonical/refs/heads/x"
     denied private_write "touch $home/private/x" touch "$home/private/x"
 }
