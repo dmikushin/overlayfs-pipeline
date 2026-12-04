@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Isolated integration tests for build-snapshotter.
 
-Usage: integration_test.py BINARY [--containerd] [-k SCENARIO]
+Usage: integration_test.py BINARY [--containerd] [--via-daemon] [-k SCENARIO]
 
 Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
@@ -21,6 +21,11 @@ import traceback
 
 binary = Path(sys.argv[1]).resolve(strict=True)
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
+# --via-daemon: every Pipeline runs `daemon` instead of `serve`, and its CLI
+# calls of the client commands go through the control socket.
+via_daemon = '--via-daemon' in sys.argv[2:]
+routed = []
+CLIENT_COMMANDS = {'status', 'list', 'head', 'sweep', 'root', 'pause', 'resume'}
 servers = []
 
 
@@ -48,18 +53,31 @@ class Pipeline:
         self.plugin = None
 
     def cli(self, *args, background=False, config=True, **kwargs):
+        env = self.env
+        # sweep -everything is operator-only: run locally, as an operator would with sudo -u.
+        if via_daemon and config and args[0] in CLIENT_COMMANDS and '-everything' not in args:
+            config, env = False, dict(env, BUILD_SNAPSHOTTER_CONTROL=str(self.control))
+            routed.append(args[0])
         cmd = [binary, args[0], *(['-config', self.config] if config else []), *args[1:]]
         if background:
-            return subprocess.Popen(cmd, env=self.env, **kwargs)
-        return subprocess.run(cmd, env=self.env, text=True, capture_output=True, **kwargs)
+            return subprocess.Popen(cmd, env=env, **kwargs)
+        return subprocess.run(cmd, env=env, text=True, capture_output=True, **kwargs)
+
+    @property
+    def control(self):
+        return self.root / 'run-control' / 'control.sock'
 
     def start(self):
         served = self.serve_err.read_text().count('msg=serving') if self.serve_err.exists() else 0
+        server = [binary, 'serve', '-config', self.config]
+        if via_daemon:
+            self.control.parent.mkdir(exist_ok=True)
+            server = [binary, 'daemon', '-config', self.config, '-control', self.control]
         with open(self.serve_err, 'a') as err:
-            self.plugin = subprocess.Popen([binary, 'serve', '-config', self.config], stderr=err)
+            self.plugin = subprocess.Popen(server, stderr=err)
         servers.append(self.plugin)
         deadline = time.monotonic() + 3
-        while self.serve_err.read_text().count('msg=serving') == served:
+        while self.serve_err.read_text().count('daemon listening' if via_daemon else 'msg=serving') == served:
             assert self.plugin.poll() is None, f'serve exited: {self.plugin.returncode} {self.serve_err.read_text()}'
             assert time.monotonic() < deadline, 'serve did not bind'
             time.sleep(0.01)
@@ -1435,6 +1453,8 @@ for fn in selected:
                     server.wait()
             servers.clear()
         print(f'-- {fn.__name__}: {"FAIL" if fn.__name__ in failed else "ok"} {time.monotonic() - started:.1f}s', flush=True)
+if via_daemon:
+    print(f'via-daemon: {len(routed)} CLI calls went through the control socket', flush=True)
 print(f'total={len(selected)} passed={len(selected) - len(failed)} failed={len(failed)}'
       + ''.join(f' fail{i + 1}={name}' for i, name in enumerate(failed)))
 sys.exit(1 if failed else 0)
