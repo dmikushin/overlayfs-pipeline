@@ -1,0 +1,4 @@
+[submodule "third_party/fuse-overlayfs"]
+	path = third_party/fuse-overlayfs
+	url = git@github.com:dmikushin/fuse-overlayfs.git
+	branch = fix-root-whiteout
