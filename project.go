@@ -135,15 +135,9 @@ func projectCommand(cfg *Config, command, name string, pilot, tarOut bool, objec
 		return usageError{errors.New("land requires -project P [-pilot] COMMIT TARGET...")}
 	}
 	if objectsFD >= 0 {
-		// The client's change arrives as a thin pack; only the service
-		// writes the canonical repository.
-		objects := os.NewFile(uintptr(objectsFD), "objects")
-		index := exec.Command("git", "-C", p.repo, "index-pack", "--stdin", "--fix-thin")
-		index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, os.Stderr
-		if err := index.Run(); err != nil {
-			return fmt.Errorf("land: store the client's objects in %s: %w", p.repo, err)
+		if err := receiveObjects(p.repo, os.NewFile(uintptr(objectsFD), "objects")); err != nil {
+			return err
 		}
-		objects.Close()
 	}
 	// The adapter's mode is fixed here, never taken from the request: the
 	// daemon has already checked that positional is a commit id and targets.
@@ -321,6 +315,43 @@ func clientLand(ctx context.Context, args []string) error {
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build-snapshotter: published; mirroring %s into this repository failed: %v\n", ref, err)
+	}
+	return nil
+}
+
+// receiveObjects indexes the client's thin pack in a quarantine directory
+// (as git receive-pack does) and moves the pack into the repository only once
+// it is complete: index-pack writes its temporary pack where it does not
+// clean it up when it is killed, and a client that hangs up kills it.
+func receiveObjects(repo string, objects *os.File) error {
+	defer objects.Close()
+	store := filepath.Join(repo, "objects")
+	quarantine, err := os.MkdirTemp(store, "incoming-")
+	if err != nil {
+		return fmt.Errorf("land: create quarantine in %s: %w", store, err)
+	}
+	defer os.RemoveAll(quarantine)
+	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin")
+	index.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)
+	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, os.Stderr
+	if err := os.MkdirAll(filepath.Join(quarantine, "pack"), 0750); err != nil {
+		return err
+	}
+	if err := index.Run(); err != nil {
+		return fmt.Errorf("land: store the client's objects in %s: %w", repo, err)
+	}
+	// The .idx last: git uses a pack once its index exists.
+	packs, err := filepath.Glob(filepath.Join(quarantine, "pack", "*"))
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(packs, func(a, b string) int {
+		return strings.Compare(fmt.Sprint(strings.HasSuffix(a, ".idx"), a), fmt.Sprint(strings.HasSuffix(b, ".idx"), b))
+	})
+	for _, file := range packs {
+		if err := os.Rename(file, filepath.Join(store, "pack", filepath.Base(file))); err != nil {
+			return fmt.Errorf("land: move %s into %s: %w", file, store, err)
+		}
 	}
 	return nil
 }
