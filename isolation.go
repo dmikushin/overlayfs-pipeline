@@ -69,6 +69,11 @@ func (iso *isolation) apply() error {
 			return fmt.Errorf("mount worker: remount %s read-only: %w", dir, err)
 		}
 	}
+	// The build's own /proc: only the processes of its PID namespace, so
+	// it cannot open /proc/PID/root, cwd or fd of service processes.
+	if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("mount worker: mount the build's /proc: %w", err)
+	}
 	for _, dir := range iso.Hidden {
 		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 			continue

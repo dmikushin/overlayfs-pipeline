@@ -537,6 +537,16 @@ func mounted(ctx context.Context, args []string) error {
 	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.
 	cmd := exec.CommandContext(ctx, args[3], args[4:]...)
+	if isolate != nil {
+		// A build gets a user namespace of its own (root mapped to root):
+		// the mounts it inherits across that boundary are locked, so it
+		// cannot unmount, move or remount the covers to see the store.
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},
+		}
+	}
 	cmd.Dir = path
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()

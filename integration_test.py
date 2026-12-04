@@ -1511,7 +1511,7 @@ def review_r2_locked_covers(tmp):
                         for n, d in paths.items())
     checks = [f'test -z "$(ls -A {p.backend})"', f'test -z "$(ls -A {p.state})"', f'test ! -e {p.socket}', f'test ! -e {p.log}',
               f'! mkdir {p.backend}/x 2>/dev/null', f'! touch {p.state}/head 2>/dev/null',
-              f'! touch {projects}/p.git/HEAD 2>/dev/null', f'test -z "$(ls -A mv-backend mv-state 2>/dev/null)"']
+              f'! touch {projects}/p.git/HEAD 2>/dev/null', f'test -z "$(ls -A mv-backend)"', f'test -z "$(ls -A mv-state)"']
     probe = attack + ' ; ' + ' && '.join(f"{{ {c} || {{ echo 'isolation broken after unmount attempts: {c}' >&2; false; }}; }}" for c in checks)
     good(p.build(probe, '-generation', 'base'))
     assert (p.backend / 'metadata.db').exists() and p.socket.is_socket()
