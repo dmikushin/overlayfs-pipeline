@@ -2292,6 +2292,61 @@ def review_x1_lock_order(tmp):
 
 
 @scenario
+def review_x2_sweep_vs_epoch_activation(tmp):
+    """X2: a sweep that read a project's epoch before up activated the next one does not remove the new epoch's seed."""
+    release(tmp, 'up-seeded')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'up-seeded'))
+    (Path(tmp) / 'up-seeded.release').unlink()
+    (Path(tmp) / 'up-seeded.reached').unlink(missing_ok=True)
+    file = f.tmp / 'changed.yml'
+    file.write_text(project_yml('p', f.tmp / 'new-path'))
+    up = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    sweep = None
+    try:
+        wait_for(lambda: reached(tmp, 'up-seeded') or up.poll() is not None, 'up did not pause after seeding', 30)
+        sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, **pause_env(tmp, 'sweep-roots-read')),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        servers.append(sweep)
+        wait_for(lambda: reached(tmp, 'sweep-roots-read') or sweep.poll() is not None, 'the sweep did not pause after reading its roots', 30)
+        release(tmp, 'up-seeded')  # up records epoch 2 now, if it can
+        time.sleep(2)
+    finally:
+        release(tmp, 'up-seeded')
+        release(tmp, 'sweep-roots-read')
+    out, err = up.communicate(timeout=60)
+    assert up.returncode == 0, err[-500:]
+    sweep.wait(60)
+    generation = f.p.cli('generation', '-project', 'p')
+    assert generation.returncode == 0 and generation.stdout.strip() == f.snap(f.main()), \
+        ('the new epoch\'s seed was removed by a sweep that read the old epoch', generation.stdout, generation.stderr[-300:], f.p.names())
+    good(f.run_land(f.side('src/a.c', 'after x2\n', 'after x2'), 'src/a.c'))
+    print('PASS: X2 a sweep racing epoch activation keeps the new epoch\'s seed; landings work', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_x4_publish_after_down(tmp):
+    """X4: a landing that reaches publication after down marked the project down does not publish."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    land = f.start(f.side('src/a.c', 'late\n', 'late'), 'src/a.c')
+    down = None
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: json.loads((f.projects / 'p.json').read_text())['down'], 'down did not mark the project', 20)
+    finally:
+        release(tmp, 'train-before-publish')
+    code, err = finish(land)
+    out, derr = down.communicate(timeout=90)
+    assert f.main() == tip, ('a landing published into a project marked down', code, err[-400:])
+    assert code == 75 and 'is down' in err, (code, err[-400:])
+    assert down.returncode == 0, derr[-400:]
+    print('PASS: X4 a landing reaching publication after down is refused with 75; the line is unchanged', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_proc_isolation(tmp):
     """A build cannot open /proc/PID/root, /fd or /cwd of the daemon or any other process of the service user."""
     f = project_fixture(tmp)
