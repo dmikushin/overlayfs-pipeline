@@ -18,8 +18,11 @@ Read `review/overlay-review-m4.md` before changing lifecycle or publication. Sep
 ```sh
 GO111MODULE=on go build -o ~/scratch/<project>/build-snapshotter .
 GO111MODULE=on go test -count=1 .                                       # unit: mountinfo, dqblk, config nesting, lease retry
-python3 integration_test.py ~/scratch/<project>/build-snapshotter     # 11 scenarios, about 20 s
+python3 integration_test.py ~/scratch/<project>/build-snapshotter     # 16 scenarios, about 35 s
+python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
 python3 integration_test.py BINARY -k land_adapter                      # one scenario
+deploy/selftest-isolation.sh --negative                                 # real disposable system user (sudo): kernel-permission checks + their negative controls
+deploy/negative-controls.py ~/scratch/<project>/mut [NAME...]           # one mutant per protection; its scenario must fail
 ```
 
 Each scenario runs its own `serve` in a private `/dev/shm/bs-*` directory (real files, no symlinks) and removes it; `quota_reading` additionally uses a temporary directory under `$BS_DISK_TMP` (default `~/scratch`) to check a filesystem without quota accounting. `--containerd` adds the proxy-plugin check; containerd cannot start as an unprivileged user on this host, so it is skipped by default. Every safety mechanism needs a negative control: remove the mechanism and show the matching scenario fails.
@@ -35,7 +38,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
   [-lock-timeout 600] [-publication-wait 3600] [-publication-queue-max 32] [-speculation-depth 8] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]... [-required-root NAME]...
 ```
 
-`root`, `state` and `view` must be disjoint, and `socket` and `log_file` must lie outside all three.
+`root`, `state`, `view` and `projects` (optional, `-projects DIR`: canonical repositories and project settings for `daemon`) must be disjoint, and `socket` and `log_file` must lie outside all of them.
 
 `user_quota=auto` reads the caller's quota with `quotactl_fd(2)` on the backend filesystem when its mount has a quota option (per-mount or super options), `required` always reads it; both fail closed if the read fails or is meaningless. The effective limit is the smaller non-zero of the soft and hard block limits. A reply with no limit and no accounted space is treated as meaningless, not unlimited: bcachefs without quota answers success with an all-zero dqblk (measured). `max_backend_bytes` caps the snapshotter's own usage accounting (0 disables it); it scans active uppers on every admission, measured at about 0.85 s for an active build holding 200,000 files (4 µs per file), so keep it off on hosts whose quota already bounds the backend.
 
@@ -54,8 +57,23 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 | `root NAME SNAPSHOT` | Point named root NAME (file `state/roots/NAME`) at a committed snapshot; every sweep and `remove` protects all named roots, read under the exclusive maintenance lock. Waits for a running sweep. |
 | `pin NAME -- cmd` | Keep NAME (existing or not yet committed) from sweep/remove while cmd runs. |
 | `pause -reason TEXT` / `resume` | Operator stop for admissions; maintenance still works. |
+| `daemon [-control PATH]` | The service (below): runs `serve` in process and executes client requests as itself. |
+| `land -project P [-pilot] COMMIT TARGET...` | Land through the project's adapter in its canonical repository. As a client: sends COMMIT (resolved in the caller's repository) as a thin pack against the canonical ref, then mirrors the published ref into the caller's repository (`overlay-land.sh --mirror`). |
+| `exec -project P [-o DIR] -- cmd` | `overlay-land.sh --exec` for the project; `-o DIR`: the files cmd leaves in `$OVERLAY_LAND_OUT` come back as a tar stream the client extracts into DIR. |
+| `seed -project P` | `overlay-land.sh --seed-warm`: canonical main into the warm tree, `OVERLAY_LAND_CONFIGURE`, seed targets, `--seed`. |
+| `project -project P` | Print the canonical repository, main ref, pilot ref and local files. |
 
 Exit status: 0 ok, 1 failure, 2 usage/config, 75 refused for now (paused, low space, lock timeout); a failing build keeps its own status. Logs go to stderr (text) and, with `log_file`, to a size-rotated JSON audit log; every record carries `component`, `op`, `invocation`, `pid`, and snapshot or build names where relevant.
+
+## System service (`daemon`)
+
+The pipeline runs as its own system user (`overlayfs-pipeline`, unit `overlayfs-pipeline.service`, like dockerd). Clients are the members of its group: the CLI without `-config`/`$BUILD_SNAPSHOTTER_CONFIG` sends `land exec seed project status list head sweep root pause resume` to `$BUILD_SNAPSHOTTER_CONTROL` (default `/run/overlayfs-pipeline/control.sock`, 0660). A request is one line `{"argv": [...]}` with the client's stdin, stdout, stderr (and for `land` the pack) passed by SCM_RIGHTS; the daemon runs `build-snapshotter ARGV[0] -config C ARGV[1:]` as itself in a new process group, replies `{"exit": N}`, and when the client hangs up sends SIGTERM to the group (the existing cancellation chain: run removes its active snapshot, the train discards its candidate) and SIGKILL after `cleanup_timeout_seconds`. Refused (exit 2) through the socket: every other command (`serve`, `init`, `run`, `pin`, `train`, `remove`, `archive`, `restore`), `-config`, `sweep -everything`, extra descriptors except one for `land`; operators run those with `sudo -u overlayfs-pipeline`. The audit log records peer uid and pid of every request.
+
+Kernel permissions, not conventions: the store (`/dev/shm/overlayfs-pipeline`, 0700), the private state and log (`/var/lib/overlayfs-pipeline/private`, 0700), the warm trees (0700, written only by `seed`) and the canonical repositories (`/var/lib/overlayfs-pipeline/projects/<p>.git`, group-readable, `core.sharedRepository=0640`) belong to the service; the config and `<p>.env` are `root:overlayfs-pipeline 0640`, so even the service cannot change them. A build command (project code, running as the service) cannot reach the store either: the mount worker covers `root`, `state`, the plugin socket's directory and the audit log's directory with an empty read-only tmpfs after mounting the snapshot, and binds `projects` read-only. The service has its own usrquota on /dev/shm, which admission reads. Clients read the canonical repository with `-c safe.directory=<repo>` (git refuses another user's repository otherwise; measured).
+
+Project settings file `<projects>/<p>.env`: `KEY=VALUE` lines of `OVERLAY_LAND_WARM MAIN_REF PRESETS OBJECT_SUFFIXES SEED_TARGETS PILOT_REF LOCAL_FILES COVER CONFIGURE`; `OVERLAY_LAND_REPO` (the canonical repo) and `OVERLAY_LAND_LOCK` are derived. A project's entry point becomes `exec build-snapshotter land -project P "$@"` (and `exec -project P`, `seed -project P`).
+
+Provisioning (`deploy/`): `install.sh --activate /opt/overlayfs-pipeline`, `provision.sh -q KIB -c CLIENT` (user, group, dirs, config, quota, unit; idempotent; `-n NAME` for a disposable copy), `add-project.sh P SOURCE_REPO SETTINGS`. Group membership reaches a client's processes only in a new login session (or through `sudo -u USER`).
 
 ## Lifecycle rules the code enforces
 
@@ -81,8 +99,12 @@ The commit argument is resolved in the caller's working directory first (so `HEA
 overlay-land.sh --seed                       # snapshot git-<main> from the warm tree (warm must be clean and at main; the copy is checked again)
 overlay-land.sh [--pilot] COMMIT TARGET...   # verify, then fast-forward main (or CAS the pilot ref)
 overlay-land.sh --sweep [-apply]             # sweep; the named roots (ref snapshots) are protected
-overlay-land.sh --exec [--] CMD...           # run CMD at the tip, in a throwaway snapshot at the warm path
+overlay-land.sh --exec [-o DIR | --tar-out] [--] CMD...  # run CMD at the tip, in a throwaway snapshot at the warm path
+overlay-land.sh --seed-warm                  # (service) warm tree to main, OVERLAY_LAND_CONFIGURE, seed targets, then --seed
+overlay-land.sh --mirror CANONICAL REF [LOCAL_FILE]...  # (client, no config) fast-forward this repository's REF from the canonical one
 ```
+
+`--exec -o DIR`: CMD writes its results into the empty tmpfs `$OVERLAY_LAND_OUT` (mounted over the view path once the snapshot is bound at the warm path); its stdout goes to stderr and the results are extracted into DIR (`--tar-out` writes the tar to stdout instead). A landing whose commit turns a non-empty file into an empty one is refused, naming the files (an exhausted quota wrote files empty). The candidate's committer is the change's own committer unless `GIT_COMMITTER_*` is set. A bare REPO (the canonical repository) is published by the ref update alone.
 
 A landing first checks that the commit is one non-merge commit without submodule changes, then joins the train named after the ref (`refs.heads.main`) and implements its phases: `prepare` applies the commit to BASE with `git merge-tree` (a conflict fails; a tree equal to BASE's is "nothing to land") and creates the candidate with `commit-tree`; `verify` builds in a snapshot of the nearest first-parent ancestor of the candidate that has a `git-<oid>` snapshot (the tip, or a verified candidate in front), pinned, and commits `git-<candidate>`; an existing `git-<candidate>` is reused as the verdict, since it is committed only after a clean build; `discard` removes an unpublished `git-<candidate>`. Publication is `git update-ref <ref> <candidate> <base>` (CAS on the ref) under `OVERLAY_LAND_LOCK`; the shared checkout's HEAD, index and work tree are never a precondition (a detached HEAD at the tip was observed in production). Afterwards a checkout attached to the ref is moved with `read-tree -m -u <base> <candidate>` only if it has no tracked changes outside `OVERLAY_LAND_LOCAL_FILES` and the candidate does not touch a locally modified file; otherwise the script says why it left the checkout alone. A conflict lists the conflicting files. A CAS refused because the ref moved out of band exits 75 from `publish`, and the train rebuilds the landing on the new tip.
 
@@ -97,11 +119,11 @@ The new binary keeps leases in `state/leases/` and locks in `state/locks/`. A bu
 
 ## Deploying
 
-A project runs a release, never this working tree: `./install.sh DEST` builds `git archive HEAD` into the immutable `DEST/<commit12>/{build-snapshotter,overlay-land.sh}` and prints both paths. The project keeps its own entry point (paths, presets, suffixes, seed targets, cover hook) in its own repository; it exports the `OVERLAY_LAND_*` and `BUILD_SNAPSHOTTER*` variables and `exec`s the release's `overlay-land.sh`. Upgrading is installing a new release and pointing the entry point at it.
+A service runs a release, never this working tree: `./install.sh [--activate] PREFIX` builds `git archive HEAD` into the immutable `PREFIX/releases/<commit12>/{build-snapshotter,overlay-land.sh,nmcensus.sh,nmcensus.py}` (root-owned through sudo when PREFIX is not writable) and `--activate` renames the symlink `PREFIX/current` to it; the unit execs `PREFIX/current/build-snapshotter`. Upgrading is installing and activating a new release, then `systemctl restart overlayfs-pipeline`.
 
 ## Link census (`nmcensus.sh`, `nmcensus.py`)
 
 `nmcensus.py [--crosscheck] [--ignore-object-library NAME]... [--nm P] [--cxxfilt P] [--jobs N] PRESET BUILD_DIR LOG_DIR [TARGET...]` works on any configured CMake/Ninja tree. For every target with a link rule (`<KIND>_LINKER__<target>_<config>`, C and C++, shared, static, executable; all of them when none is named) it runs the re-configure, builds the target's objects with `ninja -k 0` (never the link), and reports own_undefined = U minus own definitions over those objects. A target with no objects of its own is measured over the objects it links, minus `--ignore-object-library` targets. A target whose objects did not all build, are missing or are unknown to ninja gets no number and its old symbol file is removed. `--crosscheck` links each target and counts linker undefined names (matched mangled or demangled) that are not in own_undefined.
 
-`nmcensus.sh [options] OUTDIR PRESET...` runs it for `build/<PRESET>` at the tip of the published ref through `"$OVERLAY_LAND" --exec`, where `OVERLAY_LAND` is the project's landing entry point; it has no settings of its own.
+`nmcensus.sh [options] OUTDIR PRESET...` runs it for `build/<PRESET>` at the tip of the published ref through `"$OVERLAY_LAND" --exec -o OUTDIR`, where `OVERLAY_LAND` is the project's landing entry point (it must accept `--exec -o DIR -- CMD`); results come back as a tar stream, so the pipeline never writes the caller's directory. It has no settings of its own.
 
