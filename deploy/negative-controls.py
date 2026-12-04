@@ -16,32 +16,63 @@ from pathlib import Path
 MUTANTS = {
     # name: (file, old text, new text, scenarios)
     'no_store_overmount': ('main.go', '\tif err := isolate.apply(); err != nil {', '\tif err := error(nil); err != nil {',
-                           ['build_isolation', 'daemon_project']),
-    'no_projects_readonly': ('isolation.go', '\t\tiso.ReadOnly = []string{c.Projects}', '',
-                             ['build_isolation']),
+                           ['build_isolation', 'daemon_project', 'review_r4_seed_sandbox']),
+    'no_projects_readonly': ('isolation.go', '\t\tiso.ReadOnly = []string{c.Projects}', '', ['build_isolation']),
     'no_socket_dir_hidden': ('isolation.go', 'hidden := []string{c.Root, c.State, filepath.Dir(c.Socket)}',
                              'hidden := []string{c.Root, c.State}', ['build_isolation']),
-    'no_log_dir_hidden': ('isolation.go', '\t\thidden = append(hidden, filepath.Dir(c.LogFile))', '',
-                          ['build_isolation']),
+    'no_log_dir_hidden': ('isolation.go', '\t\thidden = append(hidden, filepath.Dir(c.LogFile))', '', ['build_isolation']),
+    # R2: covers locked by the build's own user namespace; the build's own /proc.
+    'no_nested_userns': ('main.go', '\t\t\tCloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,\n', '', ['review_r2_locked_covers']),
+    'no_build_proc': ('isolation.go', 'if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {',
+                      'if false {', ['review_proc_isolation']),
+    # R8
+    'control_dir_visible': ('daemon.go', '\tif err := os.Setenv(controlEnv, control); err != nil {', '\tif false {', ['review_r8_control_hidden']),
+    # R1, R3: typed requests.
+    'no_allow_list': ('daemon.go', '\tschema, ok := requestSchemas[argv[0]]\n\tif !ok {', '\tschema, ok := requestSchemas[argv[0]]\n\tif !ok && false {',
+                      ['daemon_project']),
+    'no_flag_check': ('daemon.go', '\t\t\treturn fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)', '\t\t\tcontinue',
+                      ['daemon_project']),
+    'no_descriptor_count': ('daemon.go', '\tif extra != schema.extra {', '\tif false && extra != schema.extra {', ['daemon_project']),
+    'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 2 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
+                               ['review_r1_adapter_mode']),
+    'land_takes_dashdash': ('daemon.go', '\t\t\tif !schema.command || len(args) == 0 {', '\t\t\tif false {', ['review_r1_adapter_mode']),
+    'adapter_mode_from_arguments': ('project.go', '\targs := []string{"--land"}', '\targs := []string{}', ['review_r1_adapter_mode']),
+    'root_write_allowed': ('daemon.go', '\t"root":  {positional: onlyNames("root name", 1, 1)},', '\t"root":  {positional: onlyNames("root name", 1, 2)},',
+                           ['review_r3_client_cannot_write']),
+    'sweep_apply_allowed': ('daemon.go', '\t"sweep": {positional: onlyNames("root", 0, 64)},', '\t"sweep": {bools: []string{"apply"}, positional: onlyNames("root", 0, 64)},',
+                            ['review_r3_client_cannot_write']),
+    # R4 and project namespaces.
+    'no_seed_lock': ('overlay-land.sh', '    flock 8\n', '', ['review_r4_seed_sandbox']),
+    'no_project_namespace': ('project.go', ' "OVERLAY_LAND_NAMESPACE="+p.name,', '', ['review_projects_isolated']),
+    'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
+    # R5: request supervisor.
+    'no_subreaper': ('supervisor.go', '\tif err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {', '\tif false {',
+                     ['review_r5_supervisor']),
+    'daemon_without_supervisor': ('daemon.go', '\targv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),\n\t\tself, req.Argv[0]',
+                                  '\t_ = strconv.Itoa\n\targv := append([]string{req.Argv[0]', ['daemon_project']),
     'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
                            '', ['daemon_project']),
-    'hangup_signals_child_only': ('daemon.go', '\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGTERM)', '\t_ = unix.Kill(cmd.Process.Pid, unix.SIGTERM)',
-                                  ['daemon_project']),
-    'no_allow_list': ('daemon.go', '\tif !slices.Contains(clientCommands, argv[0]) {', '\tif _ = slices.Contains(clientCommands, argv[0]); false {',
-                      ['daemon_project']),
-    'no_config_flag_refusal': ('daemon.go', '\tif flagBefore(argv[1:], "config") {', '\tif false {',
-                               ['daemon_project']),
-    'no_everything_refusal': ('daemon.go', '\tif argv[0] == "sweep" && flagBefore(argv[1:], "everything") {', '\tif false {',
-                              ['daemon_project']),
-    'no_extra_fd_limit': ('daemon.go', '\tif extra > 1 || (extra == 1 && argv[0] != "land") {', '\tif false {',
-                          ['daemon_project']),
-    'no_empty_file_refusal': ('overlay-land.sh', 'if [[ -n $emptied ]]; then', 'if false; then',
-                              ['daemon_project']),
-    'no_client_mirror': ('project.go', '\t\terr = mirror.Run()', '\t\terr = nil',
-                         ['daemon_project']),
-    'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
-    'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {',
-                     ['daemon_project']),
+    # R6: daemon lifetime and limits.
+    'no_shutdown_close': ('daemon.go', '\t\tfor conn := range conns {\n\t\t\tconn.Close()\n\t\t}\n', '', ['review_r6_daemon_lifetime']),
+    'accept_error_fatal': ('daemon.go', '\t\t// EMFILE and the like: the connection stays queued; retry.\n',
+                           '\t\treturn fmt.Errorf("daemon: accept: %w", err)\n', ['review_r6_daemon_lifetime']),
+    'no_request_deadline': ('daemon.go', '\t_ = conn.SetReadDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
+                            ['review_r6_request_limits']),
+    'no_max_clients': ('daemon.go', '\t\tcase slots <- struct{}{}:\n\t\tdefault:\n', '\t\tcase slots <- struct{}{}:\n\t\tdefault:\n\t\t\tgo func() { slots <- struct{}{} }()\n\t\t\tbreak\n',
+                       ['review_r6_request_limits']),
+    # R7
+    'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
+                                   '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
+                                   ['review_r7_prepare_compensation']),
+    # R9: release verification.
+    'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
+    # R10
+    'no_quarantine': ('project.go', '\tindex.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)\n', '',
+                      ['review_r10_pack_cleanup']),
+    # Round one.
+    'no_empty_file_refusal': ('overlay-land.sh', 'if [[ -n $emptied ]]; then', 'if false; then', ['daemon_project']),
+    'no_client_mirror': ('project.go', '\t\terr = mirror.Run()', '\t\terr = nil', ['daemon_project']),
+    'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {', ['daemon_project']),
 }
 
 
@@ -56,6 +87,10 @@ def run(name, work, src, binary_dir):
     if old not in text:
         return name, 'ERROR', f'text to remove not found in {file}'
     path.write_text(text.replace(old, new, 1))
+    # install.sh builds the committed HEAD of its repository: the mutant is one.
+    genv = dict(os.environ, GIT_AUTHOR_NAME='m', GIT_AUTHOR_EMAIL='m@m', GIT_COMMITTER_NAME='m', GIT_COMMITTER_EMAIL='m@m',
+                GIT_CONFIG_GLOBAL='/dev/null')
+    subprocess.run(f'git init -q . && git add -A && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
     log = work / f'{name}.log'
     with open(log, 'w') as out:
         build = subprocess.run(['go', 'build', '-o', tree / 'bs', '.'], cwd=tree, stdout=out, stderr=out,
