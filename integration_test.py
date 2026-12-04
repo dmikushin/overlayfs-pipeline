@@ -1851,6 +1851,17 @@ def review_t4_truncated_descriptors(tmp):
     assert reply['exit'] == 2, ('an up request carrying 6 descriptors in one message was accepted', reply)
     print('PASS: T4 six descriptors in one message are refused', flush=True)
 
+def request_supervisors(daemon_pid):
+    found = []
+    for pid in processes_mentioning('request-supervisor'):
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(daemon_pid):
+                found.append(pid)
+        except (OSError, IndexError):
+            pass
+    return found
+
+
 @scenario
 def review_t5_request_reclaim(tmp):
     """T5: after a request ends, however it ends, the daemon removes that request's own transient snapshots."""
