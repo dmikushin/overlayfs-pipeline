@@ -1,0 +1,28 @@
+# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@ and @STORE@ are replaced.
+[Unit]
+Description=overlayfs-pipeline snapshot, build and landing service (@NAME@)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=@NAME@
+Group=@NAME@
+# Canonical repositories are group-readable (core.sharedRepository=0640);
+# everything else the service creates stays private.
+UMask=0027
+# /run/@NAME@: 0750, so only the group's members reach control.sock (0660).
+RuntimeDirectory=@NAME@
+RuntimeDirectoryMode=0750
+# The store is on tmpfs and gone after a reboot; recreate its directories
+# (privileged: /dev/shm is root-owned).
+ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
+ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/private/config.json -control /run/@NAME@/control.sock
+# SIGTERM to the daemon only: it terminates the client commands it runs
+# (cleanup_timeout_seconds each), then systemd kills what is left.
+KillMode=mixed
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

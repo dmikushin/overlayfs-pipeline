@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# selftest-isolation.sh [--keep] [--negative] -- prove with a real, disposable
+# system user that the pipeline's protections are kernel permissions.
+#
+# Installs this repository's HEAD as a release under /opt/NAME, provisions
+# NAME=overlayfs-pipeline-selftest with deploy/provision.sh (user, group,
+# dirs, quota, unit) and a fixture project with deploy/add-project.sh, then
+# checks, as the client user (the caller, made a member of the group):
+#   store_rm        rm -rf of the snapshot store fails with EACCES
+#   warm_write      writing into the warm tree fails with EACCES
+#   warm_cmake      cmake in the warm tree fails and leaves no CMakeCache
+#   canonical_write writing the canonical repository fails with EACCES
+#   private_write   writing the service's private state/config fails with EACCES
+#   build_hidden    a build command sees an empty backend and state, and cannot write the canonical repo
+#   land            a landing through the socket publishes to the canonical repo; the client mirrors it
+#   hangup          SIGKILL of the client kills the build; its active snapshot is removed
+#   allowlist       the daemon refuses serve, init and remove -apply
+#   quota           the service has its own /dev/shm quota and admission reads it
+# --negative afterwards grants the client ACL access to the store, warm tree,
+# canonical repo and private dir, and requires the permission checks to FAIL.
+# Everything is removed at exit unless --keep.
+set -euo pipefail
+
+name=overlayfs-pipeline-selftest
+client=$(id -un)
+keep="" negative=""
+for arg; do
+    case $arg in
+        --keep) keep=1 ;;
+        --negative) negative=1 ;;
+        *) echo "usage: $0 [--keep] [--negative]" >&2; exit 2 ;;
+    esac
+done
+here=$(cd "$(dirname "$0")" && pwd)
+src=$(cd "$here/.." && pwd)
+work=${SELFTEST_WORK:-$HOME/scratch/overlayfs-pipeline/service/selftest}
+prefix=/opt/$name home=/var/lib/$name store=/dev/shm/$name
+ctl=/run/$name/control.sock
+canonical=$home/projects/p.git warm=$store/warm-p
+S="sudo -n"
+bs=$prefix/current/build-snapshotter
+
+say() { printf 'selftest: %s\n' "$*" >&2; }
+total=0 passed=0 failed=()
+record() { # NAME STATUS DETAIL
+    total=$((total + 1))
+    if [[ $2 == 0 ]]; then passed=$((passed + 1)); printf 'PASS %s: %s\n' "$1" "$3"
+    else failed+=("$1"); printf 'FAIL %s: %s\n' "$1" "$3"; fi
+}
+
+cleanup() {
+    [[ -z $keep ]] || { say "kept $name (--keep)"; return; }
+    $S systemctl disable --now "$name.service" >/dev/null 2>&1 || true
+    $S rm -f "/etc/systemd/system/$name.service"
+    $S systemctl daemon-reload
+    if id -u "$name" >/dev/null 2>&1; then
+        $S setquota -u "$name" 0 0 0 0 /dev/shm || true
+        $S userdel "$name"
+    fi
+    ! getent group "$name" >/dev/null || $S groupdel "$name"
+    $S rm -rf "$home" "$store" "$prefix" "/run/$name"
+    rm -rf "$work"
+}
+
+# The client: the caller with its groups initialised again (so it has the new
+# group), a fixed environment, and the daemon's control socket.
+as_client() {
+    $S -u "$client" -- env PATH="$PATH" HOME="$HOME" BUILD_SNAPSHOTTER_CONTROL="$ctl" \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
+        GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t "$@"
+}
+
+# A permission check passes when the client's operation fails with EACCES.
+denied() { # CHECK DESCRIPTION COMMAND...
+    local check=$1 what=$2 out
+    shift 2
+    if out=$(as_client "$@" 2>&1); then
+        record "$check" 1 "$what SUCCEEDED as $client"
+        return
+    fi
+    if grep -q 'Permission denied' <<<"$out"; then
+        record "$check" 0 "$what: $(head -1 <<<"$out")"
+    else
+        record "$check" 1 "$what failed, but not with EACCES: $out"
+    fi
+}
+
+service_pids_matching() { # TEXT: pids of the service user whose cmdline contains TEXT
+    local uid pid
+    uid=$(id -u "$name")
+    for pid in /proc/[0-9]*; do
+        [[ $(stat -c %u "$pid" 2>/dev/null) == "$uid" ]] || continue
+        tr '\0' ' ' <"$pid/cmdline" 2>/dev/null | grep -q -- "$1" && echo "${pid#/proc/}"
+    done
+    return 0
+}
+
+if id -u "$name" >/dev/null 2>&1 || [[ -e $prefix ]]; then
+    say "removing leftovers of a previous run"
+    keep_saved=$keep keep=""
+    cleanup
+    keep=$keep_saved
+fi
+trap cleanup EXIT
+mkdir -p "$work"
+
+"$src/install.sh" --activate "$prefix" >/dev/null
+"$here/provision.sh" -n "$name" -c "$client" -q 4194304
+
+# Fixture project: two sources, a ninja manifest committed as ninja.in
+# (configured into build/host by OVERLAY_LAND_CONFIGURE), a CMakeLists.txt for
+# the cmake check, and a target `gate` that blocks.
+fixture=$work/src
+git init -q -b main "$fixture"
+mkdir -p "$fixture/src"
+printf 'a1\n' >"$fixture/src/a.c"
+printf 'b1\n' >"$fixture/src/b.c"
+printf 'build/\n' >"$fixture/.gitignore"
+printf 'cmake_minimum_required(VERSION 3.20)\nproject(p NONE)\n' >"$fixture/CMakeLists.txt"
+cat >"$fixture/ninja.in" <<'EOF'
+rule regen
+  command = touch $out
+build build.ninja: regen
+rule check
+  command = ! grep -q BROKEN $in && cp $in $out
+build src/a.c.o: check ../../src/a.c
+build src/b.c.o: check ../../src/b.c
+build all: phony src/a.c.o src/b.c.o
+rule hold
+  command = sleep 600 # selftest-gate
+build gate: hold
+EOF
+GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" add -A
+GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" -c user.name=t -c user.email=t@t commit -qm base
+cat >"$work/p.env" <<EOF
+OVERLAY_LAND_WARM=$warm
+OVERLAY_LAND_MAIN_REF=refs/heads/main
+OVERLAY_LAND_PRESETS=host
+OVERLAY_LAND_OBJECT_SUFFIXES=host=.o
+OVERLAY_LAND_SEED_TARGETS=all
+OVERLAY_LAND_CONFIGURE=mkdir -p build/host && cp ninja.in build/host/build.ninja
+EOF
+"$here/add-project.sh" -n "$name" p "$fixture" "$work/p.env"
+as_client "$bs" seed -project p
+say "seeded project p"
+
+# --- permission checks -------------------------------------------------------
+permission_checks() {
+    denied store_rm "rm -rf $store/backend/snapshots" rm -rf "$store/backend/snapshots"
+    $S test -d "$store/backend/snapshots" || record store_rm_intact 1 "snapshots directory is gone"
+    denied warm_write "touch $warm/x" touch "$warm/x"
+    local out
+    if out=$(as_client cmake -S "$warm" -B "$warm/build/cmk" 2>&1) || $S test -e "$warm/build/cmk/CMakeCache.txt"; then
+        record warm_cmake 1 "cmake configured in the warm tree as $client: $out"
+    else
+        record warm_cmake 0 "cmake in the warm tree failed, no CMakeCache.txt: $(grep -m1 -i 'error\|denied' <<<"$out")"
+    fi
+    denied canonical_write "touch $canonical/refs/heads/x" touch "$canonical/refs/heads/x"
+    denied private_write "touch $home/private/x" touch "$home/private/x"
+}
+permission_checks
+
+# --- the build cannot see the store --------------------------------------------
+out=$work/out
+as_client "$bs" exec -project p -o "$out" -- sh -c "
+    ls -A $store/backend > \"\$OVERLAY_LAND_OUT/backend\"
+    ls -A $home/private/state > \"\$OVERLAY_LAND_OUT/state\"
+    if touch $canonical/refs/heads/x 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/canonical\"
+    id -u > \"\$OVERLAY_LAND_OUT/uid\"" 2>"$work/exec.err"
+if [[ ! -s $out/backend && ! -s $out/state && $(cat "$out/canonical") == denied && -e $out/uid ]]; then
+    record build_hidden 0 "build saw backend='' state='' canonical=$(cat "$out/canonical")"
+else
+    record build_hidden 1 "build saw backend='$(tr '\n' ' ' <"$out/backend")' state='$(tr '\n' ' ' <"$out/state")' canonical=$(cat "$out/canonical" 2>/dev/null)"
+fi
+
+# --- a landing through the socket ----------------------------------------------
+user=$work/user
+as_client git clone -q "$canonical" "$user"
+as_client git -C "$user" worktree add -q -b w "$work/worker"
+printf 'a2\n' >"$work/worker/src/a.c"
+as_client git -C "$work/worker" commit -qam good
+base=$(as_client git -C "$canonical" rev-parse main)
+(cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.c) 2>"$work/land.err" || true
+published=$(as_client git -C "$canonical" rev-parse main)
+mirrored=$(as_client git -C "$user" rev-parse main)
+if [[ $published != "$base" && $(as_client git -C "$canonical" rev-parse main^) == "$base" && $mirrored == "$published" &&
+      $(cat "$user/src/a.c") == a2 ]]; then
+    record land 0 "canonical main $base -> $published; user main mirrored, checkout updated"
+else
+    record land 1 "canonical $base -> $published, user main $mirrored; $(tail -3 "$work/land.err")"
+fi
+
+# --- the client's death kills its build ----------------------------------------
+as_client git -C "$work/worker" reset -q --hard HEAD^
+printf 'b2\n' >"$work/worker/src/b.c"
+as_client git -C "$work/worker" commit -qam slow
+(cd "$work/worker" && as_client sh -c 'echo $$ > "$1"; exec "$2" land -project p HEAD gate' sh "$work/client.pid" "$bs") \
+    >/dev/null 2>"$work/hangup.err" &
+deadline=$((SECONDS + 60))
+while [[ -z $(service_pids_matching selftest-gate) ]]; do
+    (( SECONDS < deadline )) || { record hangup 1 "the gate build did not start: $(tail -3 "$work/hangup.err")"; break; }
+    sleep 0.1
+done
+if [[ -n $(service_pids_matching selftest-gate) ]]; then
+    active=$(as_client "$bs" list | awk '$1 ~ /^build-/ {print $1}')
+    pid=$(cat "$work/client.pid")
+    kill -KILL "$pid"   # the client process started above, owned by the caller
+    deadline=$((SECONDS + 60))
+    while [[ -n $(service_pids_matching selftest-gate) ]] || as_client "$bs" list | grep -q '^build-'; do
+        (( SECONDS < deadline )) || break
+        sleep 0.1
+    done
+    left=$(service_pids_matching selftest-gate | tr '\n' ' ')
+    remaining=$(as_client "$bs" list | awk '$1 ~ /^build-/ {print $1}' | tr '\n' ' ')
+    if [[ -n $active && -z $left && -z $remaining && $(as_client git -C "$canonical" rev-parse main) == "$published" ]]; then
+        record hangup 0 "client pid $pid killed: build processes gone, active snapshot $active removed, main unchanged"
+    else
+        record hangup 1 "after killing client $pid: build pids '$left', active snapshots '$remaining' (was '$active')"
+    fi
+fi
+wait || true
+
+# --- allow-list ----------------------------------------------------------------
+refusals=""
+for argv in "serve" "init -config /x" "remove -apply git-x"; do
+    # shellcheck disable=SC2086
+    reply=$(as_client python3 "$here/control-request.py" "$ctl" $argv)
+    grep -q '"exit": 2' <<<"$reply" && grep -q 'not allowed' <<<"$reply" || refusals+="$argv -> $reply; "
+done
+if [[ -z $refusals ]]; then record allowlist 0 "serve, init, remove -apply refused with exit 2"; else record allowlist 1 "$refusals"; fi
+
+# --- quota -----------------------------------------------------------------------
+limit=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("quota_limit_bytes", ""))')
+q=$($S quota -w -u "$name" 2>/dev/null | awk '$1 == "tmpfs" || $1 ~ /shm/ {print $4}' | head -1)
+if [[ $q == 4194304 && $limit == $((4194304 * 1024)) ]]; then
+    record quota 0 "service quota on /dev/shm: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
+else
+    record quota 1 "service quota on /dev/shm is '$q' KiB (expected 4194304); status quota_limit_bytes='$limit'"
+fi
+
+# --- negative controls for the permission checks ---------------------------------
+if [[ -n $negative ]]; then
+    say "negative control: granting $client ACL rwx on the store, warm tree, canonical repo and private dir"
+    $S setfacl -R -m "u:$client:rwX" "$store" "$canonical" "$home/private"
+    $S setfacl -m "u:$client:rX" "$home" "$home/projects"
+    before_total=$total before_failed=${#failed[@]}
+    permission_checks
+    negfail=$(( ${#failed[@]} - before_failed ))
+    printf 'NEGATIVE: %d of %d permission checks failed without the protection: %s\n' \
+        "$negfail" "$((total - before_total))" "${failed[*]:before_failed}"
+    total=$before_total
+    failed=("${failed[@]:0:before_failed}")
+    passed=$((total - ${#failed[@]}))
+fi
+
+printf 'total=%d passed=%d failed=%d%s\n' "$total" "$passed" "${#failed[@]}" "$(i=0; for f in "${failed[@]}"; do i=$((i+1)); printf ' fail%d=%s' $i "$f"; done)"
+(( ${#failed[@]} == 0 ))
