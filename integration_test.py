@@ -1313,7 +1313,8 @@ def project_fixture(tmp, daemon_env=None, **settings):
     tmp = Path(tmp)
     bs = release_dir(tmp)
     projects = tmp / 'projects'
-    p = Pipeline(tmp, projects=projects, required_root='p.refs.heads.main', maintenance_every=1, **settings)
+    settings.setdefault('maintenance_every', 1)
+    p = Pipeline(tmp, projects=projects, required_root='p.refs.heads.main', **settings)
     genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                 GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
 
@@ -2039,7 +2040,9 @@ def request_supervisors(daemon_pid):
 def review_t5_request_reclaim(tmp):
     """T5: after a request ends, however it ends, the daemon removes that request's own transient snapshots."""
     import signal
-    f = project_fixture(tmp, cleanup_timeout=1, daemon_env={'BUILD_SNAPSHOTTER_TEST_FAULT': 'slow-prepare', 'BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS': '3'})
+    # No admission sweeps: they would reclaim abandoned snapshots too, and the check is that the daemon does it.
+    f = project_fixture(tmp, cleanup_timeout=1, maintenance_every=1000,
+                        daemon_env={'BUILD_SNAPSHOTTER_TEST_FAULT': 'slow-prepare', 'BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS': '3'})
     seeded(f)
 
     def mid_prepare(kill):
