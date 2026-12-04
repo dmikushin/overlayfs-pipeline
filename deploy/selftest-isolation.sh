@@ -175,15 +175,15 @@ fi
 
 # --- a landing through the socket ----------------------------------------------
 user=$work/user
-as_client git clone -q "$canonical" "$user"
+as_client git -c safe.directory="$canonical" clone -q "$canonical" "$user"
 as_client git -C "$user" worktree add -q -b w "$work/worker"
 printf 'a2\n' >"$work/worker/src/a.c"
 as_client git -C "$work/worker" commit -qam good
-base=$(as_client git -C "$canonical" rev-parse main)
+base=$(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main)
 (cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.c) 2>"$work/land.err" || true
-published=$(as_client git -C "$canonical" rev-parse main)
+published=$(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main)
 mirrored=$(as_client git -C "$user" rev-parse main)
-if [[ $published != "$base" && $(as_client git -C "$canonical" rev-parse main^) == "$base" && $mirrored == "$published" &&
+if [[ $published != "$base" && $(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main^) == "$base" && $mirrored == "$published" &&
       $(cat "$user/src/a.c") == a2 ]]; then
     record land 0 "canonical main $base -> $published; user main mirrored, checkout updated"
 else
@@ -212,7 +212,7 @@ if [[ -n $(service_pids_matching selftest-gate) ]]; then
     done
     left=$(service_pids_matching selftest-gate | tr '\n' ' ')
     remaining=$(as_client "$bs" list | awk '$1 ~ /^build-/ {print $1}' | tr '\n' ' ')
-    if [[ -n $active && -z $left && -z $remaining && $(as_client git -C "$canonical" rev-parse main) == "$published" ]]; then
+    if [[ -n $active && -z $left && -z $remaining && $(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main) == "$published" ]]; then
         record hangup 0 "client pid $pid killed: build processes gone, active snapshot $active removed, main unchanged"
     else
         record hangup 1 "after killing client $pid: build pids '$left', active snapshots '$remaining' (was '$active')"

@@ -277,7 +277,9 @@ func clientLand(ctx context.Context, args []string) error {
 		return err
 	}
 	// The pack excludes what the canonical ref already has.
-	if _, err := gitOutput("fetch", "-q", "--no-tags", info["repo"], ref); err != nil {
+	// The canonical repository belongs to the service user: git refuses to
+	// read a repository owned by another user unless it is named safe.
+	if _, err := gitOutput("-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", info["repo"], ref); err != nil {
 		return err
 	}
 	tip, err := gitOutput("rev-parse", "--verify", "FETCH_HEAD^{commit}")

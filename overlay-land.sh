@@ -83,7 +83,8 @@ if [[ ${1:-} == --mirror ]]; then
     [[ $(git -C "$common" config --bool core.bare) == true ]] || repo=$(dirname "$common")
     (
         flock 9
-        git -C "$repo" fetch -q --no-tags "$canonical" "$ref"
+        # The canonical repository belongs to the service user; name it safe.
+        git -c safe.directory="$canonical" -C "$repo" fetch -q --no-tags "$canonical" "$ref"
         new=$(git -C "$repo" rev-parse --verify FETCH_HEAD^{commit})
         old=$(git -C "$repo" rev-parse --verify -q "$ref^{commit}") || old=""
         if [[ -z $old ]]; then
