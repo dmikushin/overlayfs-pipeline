@@ -432,8 +432,12 @@ func serve(ctx context.Context, cfg *Config) error {
 	return server.Serve(listener)
 }
 
-func execute(ctx context.Context, path string, mounts []mount.Mount, args []string, leases ...*os.File) error {
+func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *isolation, args []string, leases ...*os.File) error {
 	payload, err := json.Marshal(mounts)
+	if err != nil {
+		return err
+	}
+	hidden, err := json.Marshal(isolate)
 	if err != nil {
 		return err
 	}
@@ -442,7 +446,7 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, args []stri
 		return err
 	}
 	// PID namespace ensures background children cannot outlive a completed build.
-	cmd := exec.CommandContext(ctx, "unshare", append([]string{"--user", "--map-root-user", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", executable, "mount-worker", path, string(payload)}, args...)...)
+	cmd := exec.CommandContext(ctx, "unshare", append([]string{"--user", "--map-root-user", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", executable, "mount-worker", path, string(payload), string(hidden)}, args...)...)
 	// Linux delivers Pdeathsig when the creating OS thread exits. Keep
 	// that thread alive until unshare has reaped the namespace worker.
 	runtime.LockOSThread()
@@ -454,7 +458,7 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, args []stri
 }
 
 func mounted(ctx context.Context, args []string) error {
-	if len(args) < 3 || !absolute(args[0]) {
+	if len(args) < 4 || !absolute(args[0]) {
 		return usageError{errors.New("invalid mount-worker arguments")}
 	}
 	path := args[0]
@@ -482,11 +486,20 @@ func mounted(ctx context.Context, args []string) error {
 			mounts[i].Options = append(mounts[i].Options, "userxattr")
 		}
 	}
+	var isolate *isolation
+	if err := json.Unmarshal([]byte(args[2]), &isolate); err != nil {
+		return err
+	}
 	if err := mount.All(mounts, path); err != nil {
 		return fmt.Errorf("mount snapshot at %s: %w", path, err)
 	}
+	// After the snapshot is mounted (its layers live in the backend), so
+	// the build command itself never sees the store.
+	if err := isolate.apply(); err != nil {
+		return err
+	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.
-	cmd := exec.CommandContext(ctx, args[2], args[3:]...)
+	cmd := exec.CommandContext(ctx, args[3], args[4:]...)
 	cmd.Dir = path
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()

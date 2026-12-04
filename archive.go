@@ -50,7 +50,7 @@ func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 	t.track(t.id + "-view")
 	tmp := output + ".partial-" + t.id
 	defer os.Remove(tmp)
-	if err := execute(ctx, t.mnt, mounts, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", tmp, "."}, t.lease); err != nil {
+	if err := execute(ctx, t.mnt, mounts, nil, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", tmp, "."}, t.lease); err != nil {
 		return fmt.Errorf("archive %q: tar: %w", name, err)
 	}
 	sum, err := fileSHA256(tmp)
@@ -146,7 +146,7 @@ func restoreSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 		return fmt.Errorf("restore: prepare: %w", err)
 	}
 	t.track(t.id + "-root")
-	if err := execute(ctx, t.mnt, mounts, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-xpf", input}, t.lease); err != nil {
+	if err := execute(ctx, t.mnt, mounts, nil, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-xpf", input}, t.lease); err != nil {
 		return fmt.Errorf("restore %q: tar: %w", name, err)
 	}
 	if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err != nil {

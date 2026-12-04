@@ -607,6 +607,26 @@ build failgate: failwait
 ''' + ''.join(f'build {g}: wait\n  flag = {{tmp}}/{g}\n' for g in GATES)
 
 
+@scenario
+def build_isolation(tmp):
+    """A build command cannot see the backend, state, plugin socket or audit log, and cannot write projects."""
+    projects = Path(tmp) / 'projects'
+    p = Pipeline(tmp, projects=projects).start()
+    (projects / 'p.git').mkdir()
+    (projects / 'p.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    good(p.build('true', '-commit', 'base'))
+    checks = [f'test -z "$(ls -A {p.backend})"', f'test -z "$(ls -A {p.state})"', f'test ! -e {p.socket}',
+              f'test ! -e {p.log}', f'! mkdir {p.backend}/snapshots 2>/dev/null', f'! touch {p.state}/head 2>/dev/null',
+              f'test -r {projects}/p.git/HEAD', f'! touch {projects}/p.git/HEAD 2>/dev/null',
+              f'! mkdir {projects}/new 2>/dev/null']
+    probe = ' && '.join(f"{{ {c} || {{ echo 'isolation check failed: {c}' >&2; false; }}; }}" for c in checks)
+    good(p.build(probe, '-generation', 'base'))
+    assert 'base' in p.names()
+    p.consistent()
+    print('PASS: build sees empty backend/state, no plugin socket or audit log, projects read-only', flush=True)
+    p.stop()
+
+
 class LandFixture:
     """A disposable Git repository, warm clone and overlay-land.sh environment on one pipeline."""
 

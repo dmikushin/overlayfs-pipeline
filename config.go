@@ -65,7 +65,11 @@ type Config struct {
 	// sweep and remove refuse while one is missing, so a state directory
 	// emptied by a cleanup cannot turn the published snapshots into garbage.
 	RequiredRoots []string `json:"required_roots"`
-	path          string
+	// Projects holds one bare canonical repository <project>.git and one
+	// settings file <project>.env per project served by `daemon`; empty
+	// disables the project commands (land, exec, seed, project).
+	Projects string `json:"projects,omitempty"`
+	path     string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
@@ -125,15 +129,19 @@ func (c *Config) validate() error {
 			problems = append(problems, fmt.Sprintf("%s must be an absolute canonical path other than /, got %q", key, paths[key]))
 		}
 	}
+	if c.Projects != "" && !absolute(c.Projects) {
+		problems = append(problems, fmt.Sprintf("projects must be absolute or empty, got %q", c.Projects))
+	}
 	if c.LogFile != "" && !absolute(c.LogFile) {
 		problems = append(problems, fmt.Sprintf("log_file must be absolute or empty, got %q", c.LogFile))
 	}
 	// No configured path may lie inside (or equal) another configured
 	// directory: the backend, the build view and the state are disjoint, and
 	// the socket and audit log live outside all three.
-	dirs := []string{"root", "state", "view"}
+	dirs := []string{"root", "state", "view", "projects"}
 	paths["log_file"] = c.LogFile
-	for _, inner := range []string{"root", "state", "view", "socket", "log_file"} {
+	paths["projects"] = c.Projects
+	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects"} {
 		for _, outer := range dirs {
 			a, b := paths[inner], paths[outer]
 			if inner == outer || a == "" || b == "" {
@@ -205,6 +213,7 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.Socket, "socket", "", "plugin socket path inside a private directory (required)")
 	flags.StringVar(&cfg.State, "state", "", "publication/lease state directory (required)")
 	flags.StringVar(&cfg.View, "view", "", "stable build mount path (required)")
+	flags.StringVar(&cfg.Projects, "projects", "", "directory of canonical project repositories and settings (empty: none)")
 	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
@@ -236,6 +245,11 @@ func initPipeline(args []string) error {
 	for _, dir := range []string{cfg.Root, filepath.Dir(cfg.Socket), cfg.State, cfg.leaseDir(), cfg.lockDir(), cfg.mountDir()} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return fmt.Errorf("init: create %s: %w", dir, err)
+		}
+	}
+	if cfg.Projects != "" {
+		if err := os.MkdirAll(cfg.Projects, 0750); err != nil {
+			return fmt.Errorf("init: create projects %s: %w", cfg.Projects, err)
 		}
 	}
 	if err := os.MkdirAll(cfg.View, 0755); err != nil {

@@ -238,7 +238,7 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		}
 		active = ""
 	}()
-	if err := execute(ctx, cfg.View, mounts, o.args, lease); err != nil {
+	if err := execute(ctx, cfg.View, mounts, cfg.isolation(), o.args, lease); err != nil {
 		log.Warn("build command failed", "error", err)
 		return fmt.Errorf("build command: %w", err)
 	}
@@ -469,7 +469,7 @@ func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, pare
 	if err != nil {
 		return "", err
 	}
-	if err := execute(ctx, t.mnt, root, []string{binary, "mount-worker", cfg.View, string(payload), "cp", "-a", "--", cfg.View + "/.", t.mnt}, t.lease); err != nil {
+	if err := execute(ctx, t.mnt, root, nil, []string{binary, "mount-worker", cfg.View, string(payload), "null", "cp", "-a", "--", cfg.View + "/.", t.mnt}, t.lease); err != nil {
 		return "", fmt.Errorf("copy merged snapshot: %w", err)
 	}
 	if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err != nil {
