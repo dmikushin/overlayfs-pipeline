@@ -217,6 +217,12 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 	if err := os.Chmod(control, 0660); err != nil {
 		return fmt.Errorf("daemon: chmod control socket: %w", err)
 	}
+	// Every command the daemon runs inherits this, so the mount worker hides
+	// the control socket's directory from builds (project code running as
+	// the socket's owner could otherwise send requests).
+	if err := os.Setenv(controlEnv, control); err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

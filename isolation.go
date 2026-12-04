@@ -23,12 +23,17 @@ type isolation struct {
 	ReadOnly []string `json:"read_only"`
 }
 
-// isolation hides the backend, the state, the plugin socket's directory and
-// the audit log's directory, and makes the projects directory read-only.
+// isolation hides the backend, the state, the plugin socket's directory, the
+// audit log's directory and the daemon's control socket directory, and makes
+// the projects directory read-only.
 func (c *Config) isolation() *isolation {
 	hidden := []string{c.Root, c.State, filepath.Dir(c.Socket)}
 	if c.LogFile != "" {
 		hidden = append(hidden, filepath.Dir(c.LogFile))
+	}
+	// Set by `daemon` for everything it runs.
+	if control := os.Getenv(controlEnv); absolute(control) {
+		hidden = append(hidden, filepath.Dir(control))
 	}
 	slices.Sort(hidden)
 	hidden = slices.Compact(hidden)
