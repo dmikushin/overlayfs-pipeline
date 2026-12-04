@@ -194,17 +194,10 @@ if [[ ${1:-} == --phase ]]; then
                 exit 75
             }
             flock 9
-            # A record that cannot be read is its own failure, never "down".
-            record=$("$bs" project -project "$OVERLAY_LAND_PROJECT") || {
-                say "publication refused: cannot read the record of project $OVERLAY_LAND_PROJECT (see above)"
-                exit 1
-            }
-            down=$(sed -n 's/^down=//p' <<<"$record")
-            [[ $down == true || $down == false ]] || {
-                say "publication refused: the record of project $OVERLAY_LAND_PROJECT has no down flag ('$down')"
-                exit 1
-            }
-            [[ $down == false ]] || {
+            # Under set -e a record that cannot be read ends this subshell
+            # with `project`'s own error and exit status 1, never as "down".
+            record=$("$bs" project -project "$OVERLAY_LAND_PROJECT")
+            [[ $(sed -n 's/^down=//p' <<<"$record") == false ]] || {
                 say "project $OVERLAY_LAND_PROJECT is down; not published"
                 exit 77
             }
