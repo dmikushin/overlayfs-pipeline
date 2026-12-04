@@ -60,17 +60,14 @@ func loadProject(cfg *Config, name string) (*project, error) {
 	return p, nil
 }
 
-// environ is the adapter's environment: the service's own environment
-// without inherited adapter settings, plus the project's.
+// environ is the adapter's environment: the service's own environment plus
+// the project's settings (later entries win).
 func (p *project) environ(cfg *Config) ([]string, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.HasPrefix(kv, "OVERLAY_LAND_") || strings.HasPrefix(kv, "BUILD_SNAPSHOTTER")
-	})
-	env = append(env, "BUILD_SNAPSHOTTER="+self, configEnv+"="+cfg.path,
+	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+cfg.path,
 		"OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_LOCK="+filepath.Join(cfg.Projects, p.name+".lock"))
 	for _, key := range projectKeys {
 		if value, ok := p.settings[key]; ok {

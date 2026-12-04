@@ -167,11 +167,12 @@ as_client "$bs" exec -project p -o "$out" -- sh -c "
     ls -A $store/backend > \"\$OVERLAY_LAND_OUT/backend\"
     ls -A $home/private/state > \"\$OVERLAY_LAND_OUT/state\"
     if touch $canonical/refs/heads/x 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/canonical\"
+    if touch $home/private/config.json 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/config\"
     id -u > \"\$OVERLAY_LAND_OUT/uid\"" 2>"$work/exec.err"
-if [[ ! -s $out/backend && ! -s $out/state && $(cat "$out/canonical") == denied && -e $out/uid ]]; then
-    record build_hidden 0 "build saw backend='' state='' canonical=$(cat "$out/canonical")"
+if [[ ! -s $out/backend && ! -s $out/state && $(cat "$out/canonical") == denied && $(cat "$out/config") == denied && -e $out/uid ]]; then
+    record build_hidden 0 "build saw backend='' state='' canonical=denied config=denied"
 else
-    record build_hidden 1 "build saw backend='$(tr '\n' ' ' <"$out/backend")' state='$(tr '\n' ' ' <"$out/state")' canonical=$(cat "$out/canonical" 2>/dev/null)"
+    record build_hidden 1 "build saw backend='$(tr '\n' ' ' <"$out/backend")' state='$(tr '\n' ' ' <"$out/state")' canonical=$(cat "$out/canonical" 2>/dev/null) config=$(cat "$out/config" 2>/dev/null)"
 fi
 
 # --- a landing through the socket ----------------------------------------------

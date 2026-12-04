@@ -172,6 +172,8 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	var files []*os.File
 	var data []byte
 	buf := make([]byte, 64<<10)
+	// Received descriptors are close-on-exec (Go reads with MSG_CMSG_CLOEXEC),
+	// so no other request's command inherits this client's pipes.
 	oob := make([]byte, unix.CmsgSpace(16*4))
 	for !bytes.Contains(data, []byte{'\n'}) {
 		n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
@@ -186,7 +188,6 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 					return req, files, perr
 				}
 				for _, fd := range fds {
-					unix.CloseOnExec(fd)
 					files = append(files, os.NewFile(uintptr(fd), fmt.Sprintf("client-fd-%d", len(files))))
 				}
 			}
@@ -239,8 +240,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		return
 	}
 	cmd := exec.Command(self, append([]string{req.Argv[0], "-config", cfg.path}, req.Argv[1:]...)...)
-	cmd.Dir = "/"
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, configEnv+"=") })
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	// Its own process group: a hangup signals the whole command tree.

@@ -39,6 +39,7 @@ MUTANTS = {
                               ['daemon_project']),
     'no_client_mirror': ('project.go', '\t\terr = mirror.Run()', '\t\terr = nil',
                          ['daemon_project']),
+    'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
     'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {',
                      ['daemon_project']),
 }
