@@ -126,7 +126,8 @@ class Pipeline:
     def consistent_with(self, server_err):
         s = self.status()
         assert s['backend_dirs'] == s['records'], s
-        assert 'failed to remove directory' not in server_err.read_text()
+        text = server_err.read_text()
+        assert 'failed to remove directory' not in text, [l for l in text.splitlines() if 'failed to remove' in l][:3]
 
 
 def good(result):

@@ -253,7 +253,10 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
 	}
 	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
-	if err := execute(ctx, cfg.View, mounts, cfg.isolation(), o.args, lease); err != nil {
+	err = execute(ctx, cfg.View, mounts, cfg.isolation(), o.args, lease)
+	// Before Commit: a committed snapshot has no mounts to find its workdir by.
+	restoreWorkdirs(mounts)
+	if err != nil {
 		log.Warn("build command failed", "error", err)
 		return fmt.Errorf("build command: %w", err)
 	}
