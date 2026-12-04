@@ -2246,8 +2246,28 @@ def review_x1_lock_order(tmp):
         assert all(s.returncode == 0 for s in sweeps), (i, [s.stderr.read()[-300:] for s in sweeps])
     tip = f.main()
     assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), (tip, f.p.names())
+    # Deterministically: while something holds the maintenance lock shared (as a publication does), a
+    # discard waiting for it must not hold the project's state lock.
+    import fcntl
+    with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint, (f.p.state / 'locks' / 'project-p.lock').open('a') as state:
+        fcntl.flock(maint, fcntl.LOCK_SH)
+        broken = f.start(f.side('src/b.c', 'BROKEN\n', 'discarded'), 'src/b.c')
+        wait_for(lambda: any(b'remove' in Path(f'/proc/{pid}/cmdline').read_bytes() for pid in processes_mentioning(str(f.p.config))
+                             if Path(f'/proc/{pid}').exists()), 'the discard did not reach remove', 60)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(state, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(state, fcntl.LOCK_UN)
+                break
+            except BlockingIOError:
+                assert time.monotonic() < deadline, 'the discard holds the project state lock while it waits for the maintenance lock'
+                time.sleep(0.05)
+        fcntl.flock(maint, fcntl.LOCK_UN)
+        finish(broken)
     f.p.consistent_with(f.d.err)
-    print('PASS: X1 six rounds of concurrent landings (one rejected, so discarded), publications and sweeps finish; the tip keeps its snapshot', flush=True)
+    print('PASS: X1 six rounds of concurrent landings (one rejected, so discarded), publications and sweeps finish; the tip keeps its snapshot; '
+          'a discard never waits for the maintenance lock under the state lock', flush=True)
     f.d.stop()
 
 
