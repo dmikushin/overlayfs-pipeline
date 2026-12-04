@@ -9,6 +9,10 @@
 #   OVERLAY_LAND_WARM          warmed clone with build/<preset> trees (seed source)
 #   OVERLAY_LAND_MAIN_REF      e.g. refs/heads/main (must be checked out in REPO)
 #   OVERLAY_LAND_PRESETS       space-separated build/<preset> directories
+#   OVERLAY_LAND_OBJECT_SUFFIXES  space-separated <preset>=<suffix>, one per
+#                              preset: a target named by a C/C++ source path is
+#                              built as <path><suffix> in that preset (e.g.
+#                              "linux=.o windows=.obj")
 #   OVERLAY_LAND_SEED_TARGETS  space-separated ninja targets built by --seed
 #   OVERLAY_LAND_LOCK          absolute path of the Git publication lock file
 # Optional:
@@ -30,7 +34,7 @@ set -euo pipefail
 
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_REPO OVERLAY_LAND_WARM \
-           OVERLAY_LAND_MAIN_REF OVERLAY_LAND_PRESETS OVERLAY_LAND_SEED_TARGETS OVERLAY_LAND_LOCK; do
+           OVERLAY_LAND_MAIN_REF OVERLAY_LAND_PRESETS OVERLAY_LAND_OBJECT_SUFFIXES OVERLAY_LAND_SEED_TARGETS OVERLAY_LAND_LOCK; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
 done
 export BUILD_SNAPSHOTTER_CONFIG
@@ -42,6 +46,10 @@ pilot_ref=${OVERLAY_LAND_PILOT_REF:-}
 cover=${OVERLAY_LAND_COVER:-}
 [[ -z $cover || ( $cover == /* && -r $cover ) ]] || { say "configuration error: OVERLAY_LAND_COVER must be an absolute path of a readable script"; exit 2; }
 read -r -a seed_targets <<<"$OVERLAY_LAND_SEED_TARGETS"
+for preset in $OVERLAY_LAND_PRESETS; do
+    [[ " $OVERLAY_LAND_OBJECT_SUFFIXES " =~ \ $preset=([^ ]+)\  ]] ||
+        { say "configuration error: OVERLAY_LAND_OBJECT_SUFFIXES has no <suffix> for preset $preset (expected $preset=<suffix>)"; exit 2; }
+done
 read -r -a local_files <<<"${OVERLAY_LAND_LOCAL_FILES:-}"
 
 # The snapshot of each published ref is a named root of the snapshotter
@@ -128,8 +136,8 @@ if [[ ${1:-} == --phase ]]; then
         # exec: the train cancels this phase with SIGTERM, which `pin` passes
         # on to `run`, which then removes its active snapshot.
         exec "$bs" pin "git-$gen" -- "$bs" run -generation "git-$gen" -commit "git-$candidate" -- bash -euc '
-            warm=$1 repo=$2 candidate=$3 gen=$4 base=$5 presets=$6 cover=$7
-            shift 7
+            warm=$1 repo=$2 candidate=$3 gen=$4 base=$5 presets=$6 cover=$7 suffixes=" $8 "
+            shift 8
             mount --bind "$PWD" "$warm"
             cd "$warm"
             test "$(git rev-parse HEAD)" = "$gen" || { printf "overlay-land: snapshot HEAD does not match its name git-%s\n" "$gen" >&2; exit 1; }
@@ -140,7 +148,9 @@ if [[ ${1:-} == --phase ]]; then
                 targets=()
                 for target; do
                     case $target in
-                        *.cpp|*.cc|*.c) if [[ $preset == windows ]]; then targets+=("$target.obj"); else targets+=("$target.o"); fi ;;
+                        *.cpp|*.cc|*.cxx|*.c)
+                            [[ $suffixes =~ \ $preset=([^ ]+)\  ]]
+                            targets+=("$target${BASH_REMATCH[1]}") ;;
                         *) targets+=("$target") ;;
                     esac
                 done
@@ -152,7 +162,7 @@ if [[ ${1:-} == --phase ]]; then
             # Every consumer of a file this landing changes, not only the named targets.
             [[ -z $cover ]] || bash "$cover" "$base" "$candidate" $presets
             test -z "$(git status --porcelain --ignore-submodules=none)"
-        ' land "$warm" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_PRESETS" "$cover" "$@"
+        ' land "$warm" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_PRESETS" "$cover" "$OVERLAY_LAND_OBJECT_SUFFIXES" "$@"
         ;;
     publish)
         # Publication is a compare-and-swap on the ref alone; the shared

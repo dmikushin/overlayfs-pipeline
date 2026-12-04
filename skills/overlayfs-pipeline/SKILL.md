@@ -9,7 +9,7 @@ Read `review/overlay-review-m4.md` before changing lifecycle or publication. Sep
 
 - Run builds in private mount namespaces at stable absolute paths. Reuse immutable warmed objects and keep the compiler cache outside snapshots. Do not copy the base per job or mount disk-backed project symlinks into the RAM tree.
 - Verify the exact candidate before Git publication. Never mark a rejected or stale candidate as landed. Preserve active leases and their ancestry; remove unneeded snapshots through the snapshotter API, leaf first. Do not delete backend directories or active build state directly.
-- Use a disposable backend, socket, and Git fixture for tests. Never aim the prototype or an isolated test at the live OpenHRS service.
+- Use a disposable backend, socket, and Git fixture for tests. Never aim a test at a live service.
 - For lifecycle changes, reproduce the failure first. Test normal operation, interrupted builds, stale publication, low space, and recovery; verify warm objects are reused and retained storage stays bounded. Report component, operation, cause, and tested outcome. Keep an audit trail with job, snapshot, and Git identifiers.
 - The coordinator owns live deployment and any changes to shared refs. Do not restart workers, migrate live storage, or push without authorization.
 
@@ -71,11 +71,11 @@ Exit status: 0 ok, 1 failure, 2 usage/config, 75 refused for now (paused, low sp
 - Checkpoint: at `checkpoint_depth` layers the merged view is copied once into `flat-<parent>` (per-parent lock), after checking space for the chain's stored usage.
 - OverlayFS in a user namespace leaves `work/work` with mode 000; `serve` restores owner access before Remove/Cleanup, which otherwise left backend directories without records.
 
-## OpenHRS adapter
+## Git landing adapter (`overlay-land.sh`)
 
-`overlay-land.sh` takes everything from the environment, with no defaults: `BUILD_SNAPSHOTTER`, `BUILD_SNAPSHOTTER_CONFIG`, `OVERLAY_LAND_REPO`, `OVERLAY_LAND_WARM`, `OVERLAY_LAND_MAIN_REF`, `OVERLAY_LAND_PRESETS`, `OVERLAY_LAND_SEED_TARGETS`, `OVERLAY_LAND_LOCK`; optional `OVERLAY_LAND_PILOT_REF`, `OVERLAY_LAND_LOCAL_FILES`, `OVERLAY_LAND_COVER` (absolute path of a script run in the snapshot after the named targets as `COVER <base> <candidate> <preset>...`; non-zero rejects; OpenHRS uses `overlay-cover.sh`, which builds every consumer of a changed file).
+`overlay-land.sh` takes everything from the environment, with no defaults: `BUILD_SNAPSHOTTER`, `BUILD_SNAPSHOTTER_CONFIG`, `OVERLAY_LAND_REPO`, `OVERLAY_LAND_WARM`, `OVERLAY_LAND_MAIN_REF`, `OVERLAY_LAND_PRESETS`, `OVERLAY_LAND_OBJECT_SUFFIXES` (`<preset>=<suffix>` for every preset: a target given as a C/C++ source path is built as `<path><suffix>`), `OVERLAY_LAND_SEED_TARGETS`, `OVERLAY_LAND_LOCK`; optional `OVERLAY_LAND_PILOT_REF`, `OVERLAY_LAND_LOCAL_FILES`, `OVERLAY_LAND_COVER` (absolute path of a script run in the snapshot after the named targets as `COVER <base> <candidate> <preset>...`; non-zero rejects; e.g. a script that builds every consumer of a changed file).
 
-The commit argument is resolved in the caller's working directory first (so `HEAD` from a worker worktree is that worktree's commit), and in `OVERLAY_LAND_REPO` when that fails or names an object REPO lacks. Every ref update and shared-checkout update runs with `OVERLAY_LAND_PUBLISH=1`, the token the OpenHRS `reference-transaction` hook requires for `refs/heads/main`. Before the named targets, each preset regenerates its manifest (`ninja build.ninja`), so an object of a newly added source is a known target. The warm tree is read only by `--seed`; landings build on snapshots and bind them over the warm path in their private namespace, so a warm tree moved or edited after seeding does not affect them. The snapshot of each published ref is the named root `<ref with / as .>` (set by `--seed` and by every publication while the train still pins the candidate), so a sweep that read an older tip cannot remove the new one.
+The commit argument is resolved in the caller's working directory first (so `HEAD` from a worker worktree is that worktree's commit), and in `OVERLAY_LAND_REPO` when that fails or names an object REPO lacks. Every ref update and shared-checkout update runs with `OVERLAY_LAND_PUBLISH=1`, the token a `reference-transaction` hook in REPO can require for writing the published ref. Before the named targets, each preset regenerates its manifest (`ninja build.ninja`), so an object of a newly added source is a known target. The warm tree is read only by `--seed`; landings build on snapshots and bind them over the warm path in their private namespace, so a warm tree moved or edited after seeding does not affect them. The snapshot of each published ref is the named root `<ref with / as .>` (set by `--seed` and by every publication while the train still pins the candidate), so a sweep that read an older tip cannot remove the new one.
 
 ```sh
 overlay-land.sh --seed                       # snapshot git-<main> from the warm tree (warm must be clean and at main; the copy is checked again)
@@ -93,3 +93,8 @@ The new binary keeps leases in `state/leases/` and locks in `state/locks/`. A bu
 2. Wait until no old build runs: no process holds a lock on the old `state/*.lease` files (`/proc/locks`), and the old `list` shows no `build-*` Active records that are still in progress.
 3. Stop the old `serve` (SIGTERM). Write a config with `init` that points `root` at the existing backend; use a fresh `state` directory or the old one after removing its old `*.lease`, `admissions` and `*.lock` files. Start the new `serve`. It reclaims orphaned directories at startup.
 4. Review `overlay-land.sh --sweep` (dry run) and check that the main and pilot snapshots are kept. Then run `--sweep -apply`, and after that resume landings.
+
+## Deploying
+
+A project runs a release, never this working tree: `./install.sh DEST` builds `git archive HEAD` into the immutable `DEST/<commit12>/{build-snapshotter,overlay-land.sh}` and prints both paths. The project keeps its own entry point (paths, presets, suffixes, seed targets, cover hook) in its own repository; it exports the `OVERLAY_LAND_*` and `BUILD_SNAPSHOTTER*` variables and `exec`s the release's `overlay-land.sh`. Upgrading is installing a new release and pointing the entry point at it.
+

@@ -638,7 +638,8 @@ class LandFixture:
             (warm / 'build' / preset / 'build.ninja').write_text(NINJA.format(ext=ext, tmp=tmp))
         self.env = dict(self.genv, BUILD_SNAPSHOTTER=str(binary), BUILD_SNAPSHOTTER_CONFIG=str(p.config),
                         OVERLAY_LAND_REPO=str(repo), OVERLAY_LAND_WARM=str(warm), OVERLAY_LAND_MAIN_REF='refs/heads/main',
-                        OVERLAY_LAND_PRESETS='linux windows', OVERLAY_LAND_SEED_TARGETS='all',
+                        OVERLAY_LAND_PRESETS='linux windows', OVERLAY_LAND_OBJECT_SUFFIXES='windows=.obj linux=.o',
+                        OVERLAY_LAND_SEED_TARGETS='all',
                         OVERLAY_LAND_LOCK=str(self.tmp / 'git-publish.lock'), OVERLAY_LAND_LOCAL_FILES='BRIEF.md',
                         OVERLAY_LAND_COVER=str(self.cover))
 
@@ -714,6 +715,8 @@ def land_adapter(tmp):
 
     r = run_land('--seed', OVERLAY_LAND_LOCK='')
     assert r.returncode == 2 and 'OVERLAY_LAND_LOCK is not set' in r.stderr, r.stderr
+    r = run_land('--seed', OVERLAY_LAND_OBJECT_SUFFIXES='linux=.o')
+    assert r.returncode == 2 and 'has no <suffix> for preset windows' in r.stderr, r.stderr
     r = run_land('--pilot', 'HEAD', 'all')
     assert r.returncode == 2 and 'OVERLAY_LAND_PILOT_REF' in r.stderr, r.stderr
     good_change = side('src/a.c', 'a2\n', 'good')
