@@ -17,7 +17,8 @@ import (
 )
 
 // A project is one canonical bare repository <projects>/<name>.git, written
-// only by the service, and its settings <projects>/<name>.env, KEY=VALUE
+// only by the service (its locks live inside it), and its settings
+// <projects>/<name>.env (owned by root in a deployment), KEY=VALUE
 // lines (value verbatim to the end of the line, # comments). Clients name
 // only the project; every path and setting comes from these files.
 var (
@@ -68,7 +69,7 @@ func (p *project) environ(cfg *Config) ([]string, error) {
 		return nil, err
 	}
 	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+cfg.path,
-		"OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_NAMESPACE="+p.name, "OVERLAY_LAND_LOCK="+filepath.Join(cfg.Projects, p.name+".lock"))
+		"OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_NAMESPACE="+p.name, "OVERLAY_LAND_LOCK="+filepath.Join(p.repo, "overlay-land.lock"))
 	for _, key := range projectKeys {
 		if value, ok := p.settings[key]; ok {
 			env = append(env, key+"="+value)

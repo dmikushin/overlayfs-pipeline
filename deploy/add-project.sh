@@ -3,7 +3,10 @@
 # canonical bare repository /var/lib/NAME/projects/PROJECT.git from
 # SOURCE_REPO (its branches and tags; owned by the service, group-readable)
 # and install SETTINGS_FILE as PROJECT.env (root:NAME 0640: the service reads
-# it, only an operator changes it). Refuses an existing project.
+# it, only an operator changes it). projects/ is root's, so the service can
+# write inside PROJECT.git but cannot rename anything in projects/. Refuses an
+# existing project. Add PROJECT.refs.heads.main to the config's
+# required_roots (provision.sh -P PROJECT when the config is created).
 set -euo pipefail
 
 say() { printf 'add-project: %s\n' "$*" >&2; }

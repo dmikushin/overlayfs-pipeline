@@ -7,13 +7,18 @@
 #   -c USER     client user added to the group NAME (repeatable; default: none)
 #   -q KIB      hard block quota of NAME on /dev/shm in KiB (required)
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
+#   -P PROJECT  project whose published ref must have a named root before any
+#               sweep (required_roots PROJECT.refs.heads.main; repeatable;
+#               only when the config is created)
 #   -N          do not enable and start the unit
 #
 # Layout:
-#   /var/lib/NAME            0750 NAME:NAME  home; group members traverse to projects
+#   /var/lib/NAME            0750 root:NAME  home; group members traverse to projects
+#   /var/lib/NAME/config.json 0640 root:NAME  the service reads it; neither it nor
+#                                            anything running as it can change or replace it
 #   /var/lib/NAME/private    0700 NAME:NAME  state/, run/plugin.sock, log/audit.jsonl
-#   /var/lib/NAME/private/config.json 0640 root:NAME  the service reads, cannot change it
-#   /var/lib/NAME/projects   0750 NAME:NAME  <project>.git (service writes, group reads), <project>.env
+#   /var/lib/NAME/projects   0750 root:NAME  <project>.git (owned by NAME: the service
+#                                            writes, the group reads), <project>.env (root:NAME 0640)
 #   /dev/shm/NAME            0700 NAME:NAME  backend/, view/, warm trees
 #   /run/NAME/control.sock   0660 NAME:NAME  clients = members of group NAME
 # A client's existing processes get the new group only with a new login
@@ -22,13 +27,14 @@ set -euo pipefail
 
 say() { printf 'provision: %s\n' "$*" >&2; }
 name=overlayfs-pipeline prefix="" quota="" start=1
-clients=()
-while getopts n:c:q:p:N opt; do
+clients=() required=()
+while getopts n:c:q:p:P:N opt; do
     case $opt in
         n) name=$OPTARG ;;
         c) clients+=("$OPTARG") ;;
         q) quota=$OPTARG ;;
         p) prefix=$OPTARG ;;
+        P) required+=(-required-root "$OPTARG.refs.heads.main") ;;
         N) start="" ;;
         *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-N]"; exit 2 ;;
     esac
@@ -55,15 +61,21 @@ for client in "${clients[@]}"; do
     fi
 done
 
-$S install -d -m 0750 -o "$name" -g "$name" "$home" "$home/projects"
+# Root owns the directories that hold the config and the project settings,
+# so the service cannot rename anything over them either.
+$S install -d -m 0750 -o root -g "$name" "$home" "$home/projects"
 $S install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
-config=$home/private/config.json
+config=$home/config.json
 if ! $S test -e "$config"; then
-    # Written by the service user (init creates its private directories),
-    # then handed to root so the service cannot rewrite its own config.
-    $S -u "$name" "$bin" init -config "$config" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
+    # init runs as the service user (it creates the private directories);
+    # root then installs its config where only root can write.
+    draft=$home/private/.config-draft.json
+    $S rm -f "$draft"
+    $S -u "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
-        -projects "$home/projects" -user-quota required -required-root refs.heads.main >/dev/null
+        -projects "$home/projects" -user-quota required "${required[@]}" >/dev/null
+    $S install -m 0640 -o root -g "$name" "$draft" "$config"
+    $S rm -f "$draft"
     say "config $config created"
 fi
 $S chown "root:$name" "$config"

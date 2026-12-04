@@ -16,7 +16,7 @@ RuntimeDirectoryMode=0750
 # The store is on tmpfs and gone after a reboot; recreate its directories
 # (privileged: /dev/shm is root-owned).
 ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
-ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/private/config.json -control /run/@NAME@/control.sock
+ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json -control /run/@NAME@/control.sock
 # SIGTERM to the daemon only: it terminates the client commands it runs
 # (cleanup_timeout_seconds each), then systemd kills what is left.
 KillMode=mixed
