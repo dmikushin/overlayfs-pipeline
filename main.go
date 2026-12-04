@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	api "github.com/containerd/containerd/api/services/snapshots/v1"
 	"github.com/containerd/containerd/v2/contrib/snapshotservice"
@@ -306,7 +307,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return list(ctx, sn, usageFlag)
 	case "sweep":
 		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { fmt.Println(name) })
-		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.LeasesRemoved, apply)
+		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.Left, result.LeasesRemoved, apply)
 		return err
 	case "remove":
 		if len(positional) != 1 {
@@ -396,6 +397,10 @@ func (b backend) repairWorkdirs() {
 // each Remove made a sweep quadratic (measured: 1000 removals 13.5 s, 1.8 s
 // without).
 func (b backend) Remove(ctx context.Context, key string) error {
+	// Tests only: a slow (or hung) removal RPC.
+	if os.Getenv(testFaultEnv) == "slow-remove" {
+		time.Sleep(time.Second)
+	}
 	if mounts, err := b.Snapshotter.Mounts(ctx, key); err == nil {
 		restoreWorkdirs(mounts)
 	}

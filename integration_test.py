@@ -2349,26 +2349,40 @@ def review_x4_publish_after_down(tmp):
 
 @scenario
 def review_y1_up_behind_maintenance(tmp):
-    """Y1: up waits for a long maintenance hold instead of failing after seeding; a no-op up needs no maintenance lock."""
+    """Y1: up waits behind a long maintenance hold after its seed instead of failing; a no-op up needs no maintenance lock."""
     import fcntl
-    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=2, publication_wait=60)
+    release(tmp, 'up-seeded')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=2, publication_wait=60, daemon_env=pause_env(tmp, 'up-seeded'))
+    (Path(tmp) / 'up-seeded.release').unlink()
+    (Path(tmp) / 'up-seeded.reached').unlink(missing_ok=True)
     file, path = f.yml('p')
     with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint:
         fcntl.flock(maint, fcntl.LOCK_EX)  # a long sweep
         started = time.monotonic()
-        r = f.d.client('up', '-f', str(file))
+        try:
+            r = f.d.client('up', '-f', str(file), timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError('a no-op up did not finish within 15 s')
         assert r.returncode == 0 and 'up to date' in r.stdout and time.monotonic() - started < 2, \
             ('a no-op up waited for the maintenance lock', r.returncode, r.stderr[-300:])
-        changed = f.tmp / 'changed.yml'
-        changed.write_text(project_yml('p', f.tmp / 'new-path'))
-        up = f.d.client('up', '-f', str(changed), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(5)  # longer than lock_timeout_seconds
-        assert up.poll() is None, ('up gave up behind the maintenance lock after seeding', up.returncode, up.stderr.read()[-400:])
         fcntl.flock(maint, fcntl.LOCK_UN)
+    changed = f.tmp / 'changed.yml'
+    changed.write_text(project_yml('p', f.tmp / 'new-path'))
+    up = f.d.client('up', '-f', str(changed), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'up-seeded') or up.poll() is not None, 'up did not seed', 30)
+        with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint:
+            fcntl.flock(maint, fcntl.LOCK_EX)  # a long sweep starts after the seed
+            release(tmp, 'up-seeded')
+            time.sleep(5)  # longer than lock_timeout_seconds
+            assert up.poll() is None, ('up gave up behind the maintenance lock after seeding', up.returncode, up.stderr.read()[-400:])
+            fcntl.flock(maint, fcntl.LOCK_UN)
+    finally:
+        release(tmp, 'up-seeded')
     out, err = up.communicate(timeout=60)
-    assert up.returncode == 0 and f.epoch() == 2, (up.returncode, err[-400:])
+    assert up.returncode == 0 and f.epoch() == 2 and 'seeded true' in out, (up.returncode, out, err[-400:])
     assert good(f.p.cli('generation', '-project', 'p')).strip() == f.snap(f.main())
-    print('PASS: Y1 a no-op up takes no maintenance lock; a reseeding up waits behind a long hold and activates its seed', flush=True)
+    print('PASS: Y1 a no-op up takes no maintenance lock; an up that seeded waits behind a long hold and activates its seed', flush=True)
     f.d.stop()
 
 
@@ -2388,8 +2402,8 @@ def review_y2_unreadable_record(tmp):
     code, err = finish(land)
     record.write_bytes(saved)
     assert f.main() == tip
-    assert code == 1 and 'cannot read the record' in err and 'is down' not in err, (code, err[-500:])
-    print('PASS: Y2 an unreadable project record fails the publication with exit 1 and says so', flush=True)
+    assert code == 1 and 'parse its record' in err and 'is down' not in err, (code, [l for l in err.splitlines() if 'overlay-land' in l or 'exit' in l][-8:])
+    print('PASS: Y2 an unreadable project record fails the publication with exit 1 naming the record error, not as down', flush=True)
     f.d.stop()
 
 
