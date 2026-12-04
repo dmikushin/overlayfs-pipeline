@@ -16,6 +16,9 @@
 #   hangup          SIGKILL of the client kills the build; its active snapshot is removed
 #   allowlist       the daemon refuses serve, init and remove -apply
 #   quota           the service has its own /dev/shm quota and admission reads it
+#   service_config  the service user cannot replace its config (rename over it)
+#   service_env     the service user cannot replace the project settings file
+#   release         every release file is root's and matches SHA256SUMS
 # --negative afterwards grants the client ACL access to the store, warm tree,
 # canonical repo and private dir, and requires the permission checks to FAIL.
 # Everything is removed at exit unless --keep.
@@ -105,7 +108,7 @@ trap cleanup EXIT
 mkdir -p "$work"
 
 "$src/install.sh" --activate "$prefix" >/dev/null
-"$here/provision.sh" -n "$name" -c "$client" -q 4194304
+"$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
 
 # Fixture project: two sources, a ninja manifest committed as ninja.in
 # (configured into build/host by OVERLAY_LAND_CONFIGURE), a CMakeLists.txt for
@@ -167,7 +170,7 @@ as_client "$bs" exec -project p -o "$out" -- sh -c "
     ls -A $store/backend > \"\$OVERLAY_LAND_OUT/backend\"
     ls -A $home/private/state > \"\$OVERLAY_LAND_OUT/state\"
     if touch $canonical/refs/heads/x 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/canonical\"
-    if touch $home/private/config.json 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/config\"
+    if touch $home/config.json 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/config\"
     id -u > \"\$OVERLAY_LAND_OUT/uid\"" 2>"$work/exec.err"
 if [[ ! -s $out/backend && ! -s $out/state && $(cat "$out/canonical") == denied && $(cat "$out/config") == denied && -e $out/uid ]]; then
     record build_hidden 0 "build saw backend='' state='' canonical=denied config=denied"
@@ -242,6 +245,28 @@ if [[ $q == 4194304 && $limit == $((4194304 * 1024)) ]]; then
     record quota 0 "service quota on /dev/shm: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
 else
     record quota 1 "service quota on /dev/shm is '$q' KiB (expected 4194304); status quota_limit_bytes='$limit'"
+fi
+
+# --- the service cannot replace its config or project settings ----------------
+config=$(systemctl show -p ExecStart --value "$name.service" | grep -o -- '-config [^ ;]*' | cut -d' ' -f2)
+service_cannot_replace() { # CHECK FILE
+    local out
+    if out=$($S -u "$name" -- sh -c 'tmp=$(mktemp "$1/.probe.XXXXXX") && cp "$2" "$tmp" && mv -f "$tmp" "$2"' \
+                probe "$home/private" "$2" 2>&1); then
+        record "$1" 1 "the service user replaced $2"
+    else
+        record "$1" 0 "the service user cannot replace $2: $(tail -1 <<<"$out")"
+    fi
+    $S sh -c 'rm -f "$1"/.probe.*' clean "$home/private"
+}
+service_cannot_replace service_config "$config"
+service_cannot_replace service_env "$home/projects/p.env"
+release=$(readlink -f "$prefix/current")
+owners=$(stat -c %U "$release" "$release"/* | sort -u | tr '\n' ' ')
+if [[ $owners == "root " ]] && (cd "$release" && sha256sum --quiet --strict -c SHA256SUMS); then
+    record release 0 "$release: every file root's and matching SHA256SUMS"
+else
+    record release 1 "$release: owners '$owners' or SHA256SUMS mismatch"
 fi
 
 # --- negative controls for the permission checks ---------------------------------
