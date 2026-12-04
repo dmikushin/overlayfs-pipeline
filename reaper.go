@@ -51,6 +51,11 @@ func (r *reaper) trigger() {
 }
 
 func (r *reaper) reap(ctx context.Context) {
+	started := time.Now()
+	walked, removed := 0, 0
+	defer func() {
+		logger.Info("reaper: run finished", "snapshots", walked, "removed", removed, "seconds", time.Since(started).Seconds())
+	}()
 	sn, closeConn, err := dial(r.cfg)
 	if err != nil {
 		logger.Error("reaper: dial plugin", "error", err)
@@ -61,6 +66,7 @@ func (r *reaper) reap(ctx context.Context) {
 	defer cancel()
 	var names []string
 	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+		walked++
 		if managedName.MatchString(info.Name) {
 			names = append(names, info.Name)
 		}
@@ -79,6 +85,7 @@ func (r *reaper) reap(ctx context.Context) {
 			logger.Warn("reaper: remove abandoned transient snapshot failed; the next sweep reclaims it", "snapshot", name, "error", err)
 		} else {
 			logger.Info("reaper: removed abandoned transient snapshot", "snapshot", name)
+			removed++
 			_ = os.Remove(path)
 		}
 		if lease != nil {
