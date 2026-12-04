@@ -379,6 +379,7 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			l.log.Info("nothing to land: the tip already contains the change", "tip", base)
 			return nil
 		}
+		testPause("train-before-publish")
 		if err := l.phaseCmd("publish", base, candidate, os.Stdout).Run(); err != nil {
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == exitTempfail {

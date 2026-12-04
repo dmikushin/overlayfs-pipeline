@@ -122,8 +122,20 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			}
 		}
 		testPause("up-seeded")
+		// One lock order: maintenance (shared), then the project's state. A
+		// sweep holds maintenance exclusive from reading the records to its
+		// last removal, so it either runs while the seed is still leased or
+		// reads the new epoch.
+		maint, err := lockMaintenance(cfg, unix.LOCK_SH)
+		if err != nil {
+			if lease != nil {
+				lease.Close()
+			}
+			return err
+		}
 		state, err := stateLock(cfg, p.name, unix.LOCK_EX)
 		if err != nil {
+			maint.Close()
 			if lease != nil {
 				lease.Close()
 			}
@@ -132,6 +144,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 		now, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		if fresh && spec.Landing != nil && now != current {
 			state.Close()
+			maint.Close()
 			lease.Close()
 			if attempt >= 3 {
 				return refusal{fmt.Errorf("up: the published line of %s kept moving while its new epoch %d was seeded; run up again", p.name, epoch)}
@@ -149,6 +162,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			}
 		}
 		state.Close()
+		maint.Close()
 		if lease != nil {
 			lease.Close()
 		}

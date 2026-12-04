@@ -179,7 +179,8 @@ if [[ ${1:-} == --phase ]]; then
         ;;
     publish)
         # A compare-and-swap of the published line, under the project's state
-        # lock and only in the epoch this landing built in: after `up`
+        # lock, only while the project is up (exit 77 -> 75 "project is down")
+        # and only in the epoch this landing built in: after `up`
         # activated another epoch its candidate would not be the project's
         # generation (exit 76; the landing exits 75 "land again"). The train
         # still pins the candidate's snapshot, which from now on is the
@@ -193,7 +194,12 @@ if [[ ${1:-} == --phase ]]; then
                 exit 75
             }
             flock 9
-            active=$("$bs" project -project "$OVERLAY_LAND_PROJECT" | sed -n 's/^epoch=//p')
+            record=$("$bs" project -project "$OVERLAY_LAND_PROJECT")
+            [[ $(sed -n 's/^down=//p' <<<"$record") == false ]] || {
+                say "project $OVERLAY_LAND_PROJECT is down; not published"
+                exit 77
+            }
+            active=$(sed -n 's/^epoch=//p' <<<"$record")
             [[ $active == "$OVERLAY_LAND_EPOCH" ]] || {
                 say "project $OVERLAY_LAND_PROJECT is now in epoch ${active:-unknown}, this landing verified in epoch $OVERLAY_LAND_EPOCH; not published"
                 exit 76
@@ -259,6 +265,10 @@ status=0
 "$bs" train -name "$OVERLAY_LAND_TRAIN" "${train_flags[@]}" -- "$0" --phase "$commit" "$@" || status=$?
 if (( status == 76 )); then
     say "the project was reseeded while this landing verified; land again"
+    exit 75
+fi
+if (( status == 77 )); then
+    say "the project is down (run up); not published"
     exit 75
 fi
 (( status == 0 )) || exit "$status"

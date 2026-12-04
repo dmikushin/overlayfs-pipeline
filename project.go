@@ -317,7 +317,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	}
 	switch command {
 	case "project":
-		fmt.Printf("repo=%s\nref=%s\nepoch=%d\n", p.repo, publishedRef, p.state.Epoch)
+		fmt.Printf("repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
 		return nil
 	case "exec":
 		if len(positional) == 0 {
