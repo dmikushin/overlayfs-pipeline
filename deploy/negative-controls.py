@@ -38,7 +38,7 @@ MUTANTS = {
                                ['review_r1_adapter_mode']),
     'adapter_mode_from_arguments': ('project.go', 'return p.adapter(append([]string{"--land"}, positional...)...)', 'return p.adapter(positional...)', ['review_r1_adapter_mode']),
     # R4 and project namespaces.
-    'no_path_chmod': ('overlay-land.sh', '    chmod 0700 "$path"\n', '', ['daemon_project']),
+    'no_path_chmod': ('compose.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
     # R5: request supervisor.
     'reaper_not_at_start': ('reaper.go', '\tr.trigger()\n\tgo func() {', '\tgo func() {', ['review_u2_reap_after_daemon_kill']),
     'reaper_not_after_request': ('daemon.go', '\treap.trigger()\n', '\t_ = reap\n', ['review_u2_hung_prepare']),
@@ -80,8 +80,8 @@ MUTANTS = {
     'hook_dotdot_allowed': ('project.go', ' || slices.Contains(strings.Split(hook.value, "/"), "..")', '', ['compose_project_file']),
     'worktree_accepted': ('project.go', '\tif file.Worktree != nil {', '\tif false {', ['compose_project_file']),
     'path_overlap_allowed': ('project.go', '\t\t\t\tif own != "" && own != "." && (', '\t\t\t\tif false && (', ['compose_project_file']),
-    'up_unlocked': ('compose.go', '\tlock, err := lockProject(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n', '', ['review_r4_seed_sandbox']),
-    'no_reseed_on_change': ('compose.go', '\t\tepoch++\n', '', ['compose_project_file']),
+    'up_unlocked': ('compose.go', '\tlock, err := upLock(cfg, spec.Project)', '\tlock, err := os.Open(os.DevNull)', ['review_r4_seed_sandbox']),
+    'no_reseed_on_change': ('compose.go', '\t\t\tepoch, fresh = epoch+1, true', '\t\t\tepoch, fresh = epoch, fresh', ['compose_project_file']),
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
     'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),
     'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
@@ -95,7 +95,7 @@ MUTANTS = {
                         'if lease, err = os.Open(os.DevNull); err != nil {', ['review_w1c_seed_kept_until_active']),
     'down_without_up_lock': ('compose.go', 'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := upLock(cfg, name)',
                              'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := os.Open(os.DevNull)', ['review_w1d_down_during_up']),
-    'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
+    'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif isDown() && false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
     'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
     'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
     # R9: release verification.

@@ -2163,7 +2163,15 @@ def review_w3_symlinked_path(tmp):
         r = f.d.client('up', '-f', str(file), '--source', str(src))
         assert r.returncode != 0 and 'symlink' in r.stderr, (path, r.returncode, r.stderr[-400:])
         assert f.projects.stat().st_mode & 0o777 == mode and not (f.projects / 'sub').exists(), oct(f.projects.stat().st_mode)
-    print('PASS: W3 a symlink anywhere in the build path is refused; the target is untouched', flush=True)
+    pre = f.tmp / 'pre-existing'
+    pre.mkdir(mode=0o755)
+    pre.chmod(0o755)
+    src = f.source('pre')
+    file = f.tmp / 'pre.yml'
+    file.write_text(project_yml('pre', pre))
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    assert pre.stat().st_mode & 0o777 == 0o700, oct(pre.stat().st_mode)
+    print('PASS: W3 a symlink anywhere in the build path is refused; the target is untouched; an existing build path becomes 0700', flush=True)
     f.d.stop()
 
 
