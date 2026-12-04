@@ -33,6 +33,15 @@
 set -euo pipefail
 
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
+# test_pause NAME: with OVERLAY_LAND_TEST_PAUSE=NAME:DIR (tests only), create
+# DIR/NAME.reached and wait for DIR/NAME.release, so a test can interleave
+# another operation at exactly this point.
+test_pause() {
+    [[ ${OVERLAY_LAND_TEST_PAUSE:-} == "$1":* ]] || return 0
+    local dir=${OVERLAY_LAND_TEST_PAUSE#*:}
+    : >"$dir/$1.reached"
+    while [[ ! -e $dir/$1.release ]]; do sleep 0.05; done
+}
 
 # advance REPO REF BASE CANDIDATE: compare-and-swap REF from BASE to
 # CANDIDATE (exit status 75 when REF is no longer BASE), then move a checkout
@@ -147,9 +156,12 @@ if [[ ${1:-} == --seed-warm ]]; then
     # Seeds of one project run one at a time.
     exec 8>>"$OVERLAY_LAND_LOCK.seed"
     flock 8
-    tip=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
     mkdir -p "$warm"
     chmod 0700 "$warm"
+    # A landing may publish between these two reads; the check before the
+    # root update (ref still at tip, root still prev) catches that.
+    tip=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
+    test_pause seed-between-reads
     prev=$("$bs" root "$(root_name "$main_ref")" 2>/dev/null) || prev=""
     if [[ $prev == "${snap}$tip" ]]; then
         say "${snap}$tip is already the seeded snapshot of $main_ref"
@@ -182,14 +194,15 @@ if [[ ${1:-} == --seed-warm-pinned ]]; then
         test -z "$dirty" || { printf "overlay-land: the seed of %s left changes in the tree:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
     ' seed "$warm" "$repo" "$tip" "$OVERLAY_LAND_PRESETS" "${OVERLAY_LAND_CONFIGURE:-}" "${seed_targets[@]}"
     fi
-    # Under the publication lock, and only if the root is still what this
-    # seed started from: a landing that published meanwhile moved it to a
-    # newer tip, which an older seed must not replace.
+    # Under the publication lock, and only if both the ref and its root are
+    # still what this seed read: a landing that published meanwhile moved
+    # them to a newer tip, which an older seed must not replace.
     (
         flock 9
         current=$("$bs" root "$(root_name "$main_ref")" 2>/dev/null) || current=""
-        if [[ $current != "$prev" ]]; then
-            say "the root $(root_name "$main_ref") moved from ${prev:-none} to $current during this seed; left alone (${snap}$tip is reclaimed by a sweep)"
+        head=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
+        if [[ $current != "$prev" || $head != "$tip" ]]; then
+            say "seed of $tip superseded: $main_ref is at $head and its root $(root_name "$main_ref") at ${current:-none} (the seed read $tip and ${prev:-none}); root left alone, ${snap}$tip is reclaimed by a sweep"
             exit 0
         fi
         "$bs" root "$(root_name "$main_ref")" "${snap}$tip"
