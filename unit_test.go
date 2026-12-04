@@ -60,7 +60,7 @@ func TestInterpretQuota(t *testing.T) {
 func validConfig() Config {
 	return Config{Root: "/p/backend", Socket: "/p/run/s.sock", State: "/p/state", View: "/p/view", LogFile: "/p/log/audit.jsonl",
 		LogMaxBytes: 4096, LogKeep: 1, CheckpointDepth: 2, UserQuota: "off", MaintenanceEvery: 1,
-		LockTimeoutSeconds: 1, PublicationWaitSeconds: 1, PublicationQueueMax: 1, CleanupTimeoutSeconds: 1}
+		LockTimeoutSeconds: 1, PublicationWaitSeconds: 1, PublicationQueueMax: 1, SpeculationDepth: 1, CleanupTimeoutSeconds: 1}
 }
 
 func TestValidateNesting(t *testing.T) {
