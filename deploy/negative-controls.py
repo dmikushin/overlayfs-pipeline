@@ -78,7 +78,7 @@ MUTANTS = {
     'prepare_cancellable': ('publication.go', 'context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())', 'context.WithTimeout(ctx, cfg.lockTimeout())',
                             ['review_s1_prepare_cancelled_early']),
     'seed_rebuilds_existing': ('overlay-land.sh', '    if "$bs" list | awk -F', '    if false && "$bs" list | awk -F', ['review_s2_seed_resumes']),
-    'seed_root_no_cas': ('overlay-land.sh', '        if [[ $current != "$prev" ]]; then', '        if false; then', ['review_s2_seed_root_cas']),
+    'seed_root_no_cas': ('overlay-land.sh', 'if [[ $current != "$prev" || $head != "$tip" ]]; then', 'if [[ $head != "$tip" ]]; then', ['review_s2_seed_root_cas']),
     'seed_no_ref_recheck': ('overlay-land.sh', 'if [[ $current != "$prev" || $head != "$tip" ]]; then', 'if [[ $current != "$prev" ]]; then',
                             ['review_t2_seed_superseded']),
     # R9: release verification.
