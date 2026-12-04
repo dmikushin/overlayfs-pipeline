@@ -388,19 +388,13 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		return
 	}
 	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "request", newID()[:12])
-	// The reply is bounded (an error quotes at most 256 bytes; the audit log
-	// has the full text), not HTML-escaped, and written within a deadline, so
-	// a client that never reads cannot hold this handler.
+	// Written within a deadline, so a client that never reads its reply
+	// (which may quote the client's own oversized request) cannot hold this
+	// handler and its slot.
 	reply := func(r controlReply) {
-		if len(r.Error) > 256 {
-			r.Error = r.Error[:256] + "... (truncated; full text in the audit log)"
-		}
-		var data bytes.Buffer
-		encoder := json.NewEncoder(&data)
-		encoder.SetEscapeHTML(false)
-		_ = encoder.Encode(r)
+		data, _ := json.Marshal(r)
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
-		_, _ = conn.Write(data.Bytes())
+		_, _ = conn.Write(append(data, '\n'))
 	}
 	// An idle or slow peer holds a client slot for at most this long.
 	_ = conn.SetReadDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))

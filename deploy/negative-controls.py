@@ -63,9 +63,8 @@ MUTANTS = {
                        ['review_r6_request_limits']),
     'descriptor_cap_per_message': ('daemon.go', '\t\t\t\tif len(files) > maxDescriptors {', '\t\t\t\tif false {', ['review_s3_descriptor_fragments']),
     'lease_fd_inherited': ('main.go', '\t\t\t\tunix.CloseOnExec(fd)\n', '\t\t\t\t_ = fd\n', ['review_s6_lease_fd']),
-    'reply_unbounded': ('daemon.go', '\t\tif len(r.Error) > 256 {', '\t\tif false {', ['review_t3_unread_error_reply']),
-    'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n\t\t_, _ = conn.Write(data.Bytes())',
-                                '\t\t_, _ = conn.Write(data.Bytes())', ['review_t3_unread_error_reply']),
+    'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
+                                ['review_t3_unread_error_reply']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
