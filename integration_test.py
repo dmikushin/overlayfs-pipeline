@@ -1421,6 +1421,9 @@ OVERLAY_LAND_CONFIGURE=for p in linux windows; do mkdir -p build/$p; cp {tmp}/ni
             time.sleep(0.05)
     finally:
         (tmp / 'seedgate').touch()  # releases a configure that outlived its client (negative control)
+        release = time.monotonic() + 5
+        while processes_mentioning(f'{tmp}/seedgate') and time.monotonic() < release:
+            time.sleep(0.05)
     print('PASS: SIGKILL of a seeding client stops its configure command (the whole process group is terminated)', flush=True)
     d.stop()
 
