@@ -2252,8 +2252,15 @@ def review_x1_lock_order(tmp):
     with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint, (f.p.state / 'locks' / 'project-p.lock').open('a') as state:
         fcntl.flock(maint, fcntl.LOCK_SH)
         broken = f.start(f.side('src/b.c', 'BROKEN\n', 'discarded'), 'src/b.c')
-        wait_for(lambda: any(b'remove' in Path(f'/proc/{pid}/cmdline').read_bytes() for pid in processes_mentioning(str(f.p.config))
-                             if Path(f'/proc/{pid}').exists()), 'the discard did not reach remove', 60)
+        def removing():
+            for pid in processes_mentioning(str(f.bs)):
+                try:
+                    if b'\0remove\0-apply\0' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                        return True
+                except OSError:
+                    pass
+            return False
+        wait_for(removing, 'the discard did not reach remove', 60)
         deadline = time.monotonic() + 3
         while True:
             try:
