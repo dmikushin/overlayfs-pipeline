@@ -102,7 +102,7 @@ if [[ ${1:-} == --phase ]]; then
             exit 1
         fi
         if [[ $tree == "$(git -C "$repo" rev-parse "$base^{tree}")" ]]; then
-            say "change $commit already present at $base"
+            say "the change of $commit (its diff against $parent) is already contained in $base; nothing to land"
             exit 0
         fi
         candidate=$(git -C "$repo" show -s --format=%B "$commit" | GIT_AUTHOR_NAME=$(git -C "$repo" show -s --format=%an "$commit") GIT_AUTHOR_EMAIL=$(git -C "$repo" show -s --format=%ae "$commit") GIT_AUTHOR_DATE=$(git -C "$repo" show -s --format=%aI "$commit") git -C "$repo" commit-tree "$tree" -p "$base")
@@ -230,8 +230,20 @@ fi
 # Resolve the commit where the caller stands: HEAD or a branch name given from
 # a worker worktree means that worktree's commit, not the shared checkout's.
 # Worktrees share the object store with REPO.
-if ! commit=$(git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null) || ! git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null; then
+where=$(git rev-parse --show-toplevel 2>/dev/null) || where=""
+if [[ -z $where ]] || ! commit=$(git rev-parse --verify --quiet "$1^{commit}" 2>/dev/null) || ! git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    where=$repo
     commit=$(git -C "$repo" rev-parse --verify "$1^{commit}")
+fi
+subject=$(git -C "$repo" show -s --format=%s "$commit")
+say "landing $commit \"$subject\" ('$1' resolved in $where)"
+# A commit already in the ref's history is never a change to land: it is the
+# wrong commit (typically HEAD resolved in a checkout that sits on the ref).
+# Reporting it as "already present" with status 0 made callers believe their
+# own, different change had landed.
+if git -C "$repo" merge-base --is-ancestor "$commit" "$ref"; then
+    say "refused: $commit is already part of $ref's history, so it cannot be the change you meant to land; '$1' resolved in $where. Pass the hash of your commit, or run from the worktree that holds it."
+    exit 1
 fi
 shift
 [[ $(git -C "$repo" rev-list --parents -1 "$commit" | wc -w) == 2 ]] || { say "expected one non-merge commit"; exit 1; }

@@ -890,6 +890,36 @@ def land_adapter(tmp):
     git(repo, 'worktree', 'remove', '--force', worktree)
     print('PASS: HEAD given from a worker worktree lands that worktree commit; publication passes the ref guard', flush=True)
 
+    landed = f.main()
+    r = run_land('HEAD', 'src/b.c', cwd=repo)  # the shared checkout sits on main
+    assert r.returncode == 1 and f"{landed} is already part of refs/heads/main's history" in r.stderr and f'resolved in {repo}' in r.stderr, r.stderr
+    r = run_land(git(repo, 'rev-parse', 'main~1'), 'src/b.c')
+    assert r.returncode == 1 and 'already part of' in r.stderr, r.stderr
+    assert f.main() == landed
+    print('PASS: a commit already in main history is refused (exit 1) and the message says where it was resolved', flush=True)
+
+    git(repo, 'checkout', '-q', '-b', 'duplicate', 'main~1')  # the worktree change again, as another commit on an older parent
+    (repo / 'src/b.c').write_text('from worktree\n')
+    git(repo, 'commit', '-qm', 'duplicate', '--', 'src/b.c')
+    dup = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'checkout', '-q', 'main')
+    r = run_land(dup, 'src/b.c')
+    good(r)
+    assert 'is already contained in' in r.stderr and f.main() == landed, r.stderr
+    print('PASS: a different commit whose diff main already contains still answers nothing to land (exit 0)', flush=True)
+
+    first = side('src/a.c', 'stacked1\n', 'stacked1')
+    good(run_land(first, 'src/a.c'))  # main gets a rewritten copy of it, not the commit itself
+    git(repo, 'checkout', '-q', '-b', 'stacked2', first)
+    (repo / 'src/b.c').write_text('stacked2\n')
+    git(repo, 'commit', '-qm', 'stacked2', '--', 'src/b.c')
+    second = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'checkout', '-q', 'main')
+    assert subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', first, 'main'], env=f.genv).returncode == 1
+    good(run_land(second, 'src/b.c'))
+    assert (repo / 'src/b.c').read_text() == 'stacked2\n' and git(repo, 'log', '-1', '--format=%s', 'main') == 'stacked2'
+    print('PASS: a commit whose parent is a landed-but-rewritten commit (not an ancestor of main) lands its own diff', flush=True)
+
     cfg = json.loads(p.config.read_text())
     holder = f.start(side('BRIEF.md', 'held again\n', 'holder2'), 'g6')
     f.wait_started('g6', holder)
