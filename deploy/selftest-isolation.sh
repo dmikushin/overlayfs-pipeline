@@ -109,7 +109,8 @@ mkdir -p "$work"
 
 # Fixture project: two sources, a ninja manifest committed as ninja.in
 # (configured into build/host by OVERLAY_LAND_CONFIGURE), a CMakeLists.txt for
-# the cmake check, and a target `gate` that blocks.
+# the cmake check, and a target `gate` that blocks (a command list, so the
+# shell stays and its command line carries the marker selftest-gate).
 fixture=$work/src
 git init -q -b main "$fixture"
 mkdir -p "$fixture/src"
@@ -127,7 +128,7 @@ build src/a.c.o: check ../../src/a.c
 build src/b.c.o: check ../../src/b.c
 build all: phony src/a.c.o src/b.c.o
 rule hold
-  command = sleep 600 # selftest-gate
+  command = sleep 600; true selftest-gate
 build gate: hold
 EOF
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" add -A
@@ -198,7 +199,11 @@ as_client git -C "$work/worker" commit -qam slow
     >/dev/null 2>"$work/hangup.err" &
 deadline=$((SECONDS + 60))
 while [[ -z $(service_pids_matching selftest-gate) ]]; do
-    (( SECONDS < deadline )) || { record hangup 1 "the gate build did not start: $(tail -3 "$work/hangup.err")"; break; }
+    if (( SECONDS >= deadline )); then
+        record hangup 1 "the gate build did not start: $(tail -3 "$work/hangup.err")"
+        kill -KILL "$(cat "$work/client.pid")" || true   # the client process started above
+        break
+    fi
     sleep 0.1
 done
 if [[ -n $(service_pids_matching selftest-gate) ]]; then
