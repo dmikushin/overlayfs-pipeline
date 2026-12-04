@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -547,6 +548,16 @@ func mounted(ctx context.Context, args []string) error {
 	// the build command itself never sees the store.
 	if err := isolate.apply(); err != nil {
 		return err
+	}
+	// The build's lease (inherited as fd 3) stays held by this process, which
+	// lives as long as any process of the build (it is their PID namespace's
+	// init); the build command itself must not get the writable lease file.
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, entry := range entries {
+			if fd, err := strconv.Atoi(entry.Name()); err == nil && fd > 2 {
+				unix.CloseOnExec(fd)
+			}
+		}
 	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.
 	cmd := exec.CommandContext(ctx, args[3], args[4:]...)
