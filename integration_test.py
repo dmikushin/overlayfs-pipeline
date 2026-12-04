@@ -2068,7 +2068,8 @@ def review_t5_request_reclaim(tmp):
         while survivors() and time.monotonic() < deadline:
             time.sleep(0.1)
         assert not survivors(), ('processes of the request outlived it', survivors())
-        deadline = time.monotonic() + 12
+        time.sleep(4)  # the server finishes the held Prepare (3 s) and creates the snapshot by now
+        deadline = time.monotonic() + 8
         while [n for n in f.p.names() if n.startswith('build-')] and time.monotonic() < deadline:
             time.sleep(0.1)
         left = [n for n in f.p.names() if n.startswith('build-')]
