@@ -719,7 +719,7 @@ def land_adapter(tmp):
     good_change = side('src/a.c', 'a2\n', 'good')
     base = f.main()
     r = run_land(good_change, 'src/a.c')
-    assert r.returncode != 0 and 'no snapshot git-' in r.stderr, r.stderr
+    assert r.returncode != 0 and 'no generation (git-<oid> or flat-git-<oid>)' in r.stderr, r.stderr
     assert f.main() == base
     print('PASS: adapter requires explicit configuration; landing without a seeded base is refused', flush=True)
 
@@ -1045,6 +1045,28 @@ def speculative_train(tmp):
     assert not any(kind == 'Active' for kind in p.kinds().values()), p.kinds()
     p.consistent()
     print('PASS: rejection in front cancels the speculative build behind it, which rebuilds on the tip and publishes alone', flush=True)
+    p.stop()
+
+
+@scenario
+def land_through_checkpoints(tmp):
+    """Landings keep working when the tip's generation is a flat- checkpoint and its layered chain was swept."""
+    p = Pipeline(tmp, checkpoint_depth=2, required_root='refs.heads.main').start()
+    f = LandFixture(p, tmp)
+    good(f.run_land('--seed'))
+    for i in range(4):  # depth reaches checkpoint_depth: the next build flattens its parent into flat-git-<oid>
+        good(f.run_land(f.side('src/a.c', f'd{i}\n', f'deep{i}'), 'src/a.c'))
+    tip = f.main()
+    good(p.build('true', '-generation', f'git-{tip}'))  # any build on the tip flattens the tip's own chain
+    good(f.run_land('--sweep', '-apply'))
+    names = p.names()
+    assert f'flat-git-{tip}' in names, names
+    tip_snapshots = {n for n in names if n.endswith(tip)}
+    assert tip_snapshots, (tip, names)
+    good(f.run_land(f.side('src/b.c', 'after\n', 'after'), 'src/b.c'))
+    assert f.git(f.repo, 'rev-parse', 'main^') == tip and (f.repo / 'src/b.c').read_text() == 'after\n'
+    print(f'PASS: the tip generation is {sorted(tip_snapshots)} after the sweep; a landing on it publishes', flush=True)
+
     p.stop()
 
 
