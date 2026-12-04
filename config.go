@@ -65,7 +65,7 @@ type Config struct {
 	// sweep and remove refuse while one is missing, so a state directory
 	// emptied by a cleanup cannot turn the published snapshots into garbage.
 	RequiredRoots []string `json:"required_roots"`
-	path    string
+	path          string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
