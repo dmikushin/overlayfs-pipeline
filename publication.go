@@ -238,7 +238,13 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		}
 		active = ""
 	}()
-	mounts, err := sn.Prepare(ctx, active, physical)
+	// Prepare runs to its end even when this build is cancelled meanwhile:
+	// the server may create the snapshot after a cancelled client gave up
+	// waiting, and the removal registered above must come after that.
+	log.Info("preparing build", "parent", parent, "layer", physical)
+	prepareCtx, cancelPrepare := context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())
+	mounts, err := sn.Prepare(prepareCtx, active, physical)
+	cancelPrepare()
 	if err == nil && os.Getenv(testFaultEnv) == "after-prepare" {
 		err = fmt.Errorf("injected fault after Prepare ($%s=after-prepare)", testFaultEnv)
 	}
