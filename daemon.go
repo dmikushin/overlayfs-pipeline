@@ -336,9 +336,13 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	// so no other request's command inherits this client's pipes.
 	oob := make([]byte, unix.CmsgSpace(maxDescriptors*4))
 	for !bytes.Contains(data, []byte{'\n'}) {
-		// Descriptors beyond maxDescriptors are discarded by the kernel; the
-		// schema's exact count then refuses the request.
-		n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+		n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
+		// The kernel drops descriptors that do not fit the control buffer
+		// and flags the message; such a request is refused, not accepted
+		// with what remained.
+		if err == nil && flags&unix.MSG_CTRUNC != 0 {
+			return req, files, fmt.Errorf("request carries more than %d descriptors in one message (not allowed)", maxDescriptors)
+		}
 		if oobn > 0 {
 			messages, perr := unix.ParseSocketControlMessage(oob[:oobn])
 			if perr != nil {

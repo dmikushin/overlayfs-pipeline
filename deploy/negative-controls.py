@@ -65,6 +65,8 @@ MUTANTS = {
     'lease_fd_inherited': ('main.go', '\t\t\t\tunix.CloseOnExec(fd)\n', '\t\t\t\t_ = fd\n', ['review_s6_lease_fd']),
     'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
                                 ['review_t3_unread_error_reply']),
+    'no_ctrunc_check': ('daemon.go', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 {', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 && false {',
+                        ['review_t4_truncated_descriptors']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
