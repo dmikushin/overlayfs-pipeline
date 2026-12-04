@@ -116,10 +116,10 @@ printf '#!/bin/sh\nid -u >> %s/planted-go.uids\nexec /usr/bin/go "$@"\n' "$work"
 chmod +x "$plant/go"
 if PATH="$plant:$PATH" GOMODCACHE="$work/empty-modcache" "$src/install.sh" --activate "$prefix" >"$work/install.log" 2>&1 &&
    ! grep -qx 0 "$work/planted-go.uids" 2>/dev/null; then
-    install_ok="the root build ran without the caller's PATH and module cache (planted go ran as uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' '))"
+    install_ok="the root build ran without the caller's PATH and module cache (planted go ran as uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' ' || true))"
 else
     install_ok=""
-    install_fail="root ran the planted go (uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' ')) or the install depended on the caller's module cache: $(tail -3 "$work/install.log")"
+    install_fail="root ran the planted go (uids: $(sort -u "$work/planted-go.uids" 2>/dev/null | tr '\n' ' ' || true)) or the install depended on the caller's module cache: $(tail -3 "$work/install.log")"
     "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
 fi
 "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
