@@ -105,6 +105,32 @@ MUTANTS = {
                       ['review_r10_pack_cleanup']),
     # Round one.
     'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {', ['daemon_project']),
+    # Worktree mode (worktree.py), each rule against its scenario.
+    'wt_no_worktree_lock': ('worktree.py', "        self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)\n", "        pass\n", ['worktree_lifecycle']),
+    'wt_remove_ignores_dirty': ('worktree.py', "            if dirty:\n                raise WtError(f'{wt} has uncommitted changes", "            if False:\n                raise WtError(f'{wt} has uncommitted changes", ['worktree_lifecycle']),
+    'wt_remove_ignores_unlanded': ('worktree.py', "            if not reach.strip() and not tags.strip():", "            if False:", ['worktree_lifecycle']),
+    'wt_remove_ignores_holders': ('worktree.py', "            held = self.holders(wt)\n            if held:", "            held = self.holders(wt)\n            if False:", ['worktree_lifecycle']),
+    'wt_no_lazy_detach': ('worktree.py', "            p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)\n            if p.returncode:\n                raise WtError(f'unmount of {wt} failed ({p.returncode})",
+                          "            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n            if p.returncode:\n                raise WtError(f'unmount of {wt} failed ({p.returncode})", ['worktree_lifecycle']),
+    'wt_recover_ignores_orphan': ('worktree.py', "        if admin is None:\n            raise WtError(f'{wt} has no git registration", "        if False:\n            raise WtError(f'{wt} has no git registration", ['worktree_lifecycle']),
+    'wt_selftest_subdir_only': ('worktree.py', "for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):", "for d in (os.path.join(root, 'm/d'),):", ['worktree_lifecycle']),
+    'wt_no_squash': ('worktree.py', "    if squash:\n", "    if False:\n", ['worktree_squash_foreign_lower']),
+    'wt_gc_ignores_registry': ('worktree.py', "            keep = {e['chain'] for e in reg.values()}", "            keep = set()", ['worktree_gc_and_compaction']),
+    'wt_no_compaction_by_size': ('worktree.py', "        return base['bytes'] > 0 and deltas > MAX_DELTA_FRACTION * base['bytes']", "        return False", ['worktree_gc_and_compaction']),
+    'wt_no_depth_limit': ('worktree.py', "        if len(layers) >= MAX_DEPTH:\n            return True\n", "", ['worktree_gc_and_compaction']),
+    'wt_no_recheck_on_handout': ('worktree.py', "            self.verify_view(self.lowers(found[1]), oid, content_paths=[])\n", "", ['worktree_gc_and_compaction']),
+    'wt_no_layer_verify': ('worktree.py', "        files = self.verify_view([tmp]", "        files = 0 and self.verify_view([tmp]", ['worktree_chain_depth']),
+    'wt_no_opaque': ('worktree.py', "            open(os.path.join(tmp, p, OPAQUE), 'w').close()\n", "", ['worktree_chain_depth']),
+    'wt_verifier_merges_through_files': ('worktree.py', "                    else:\n                        seen[n][3] = True  # a non-directory below ends the merge", "                    else:\n                        pass", ['worktree_chain_depth']),
+    'wt_import_no_manifest_check': ('worktree.py', "            if view != before_manifest:", "            if False:", ['worktree_import']),
+    'wt_import_ignores_holders': ('worktree.py', "            held = self.holders_any_ns(wt)\n            if held:\n                raise Refusal(f'{wt} is in use by {\", \".join(held)}; stop it first')\n            # A locked",
+                                  "            held = self.holders_any_ns(wt)\n            if False:\n                raise Refusal(f'{wt} is in use by {\", \".join(held)}; stop it first')\n            # A locked", ['worktree_import']),
+    'wt_import_no_restore': ('worktree.py', "            if detached:\n                # The old stack", "            if False:\n                # The old stack", ['worktree_import']),
+    'wt_import_no_relock': ('worktree.py', "            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.write_meta(", "            self.write_meta(", ['worktree_import']),
+    'wt_import_no_wait_old_daemon': ('worktree.py', "            self.detach_and_wait(wt)\n            detached = True", "            subprocess.run(['fusermount3', '-u', '-z', wt])\n            detached = True", ['worktree_import']),
+    'wt_section_unchecked': ('project.go', "\t\tif strings.Count(w.Name, \"{name}\") != 1 ||", "\t\tif false && strings.Count(w.Name, \"{name}\") != 1 ||", ['worktree_project_file']),
+    'wt_client_gc_apply': ('daemon.go', '"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps,', '"wtchain": {bools: []string{"apply"}, values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainOps,', ['worktree_project_file']),
+    'wt_no_extend_after_land': ('daemon.go', '\t\tgo extendWorktreeChain(cfg, self, flagValue(req.Argv[1:], "project"))\n', '', ['worktree_extend_after_land']),
 }
 
 
