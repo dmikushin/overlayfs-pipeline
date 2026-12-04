@@ -1722,12 +1722,12 @@ def review_r6_daemon_lifetime(tmp):
 def review_r6_request_limits(tmp):
     """R6: request-line deadline, connection cap and descriptor count."""
     import socket
-    f = project_fixture(tmp, max_clients=4, request_timeout=1)
+    f = project_fixture(tmp, max_clients=4, request_timeout=3)
     idle = idle_peers(f.d.control, 1)[0]
-    idle.settimeout(5)
+    idle.settimeout(8)
     started = time.monotonic()
     data = idle.recv(4096)
-    assert time.monotonic() - started < 4 and (data == b'' or b'"exit":2' in data), data
+    assert time.monotonic() - started < 6 and (data == b'' or b'"exit":2' in data), data
     idle.close()
     peers = idle_peers(f.d.control, 4)
     try:

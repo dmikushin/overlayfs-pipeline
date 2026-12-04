@@ -65,7 +65,7 @@ MUTANTS = {
                             ['review_r6_request_limits']),
     'no_max_clients': ('daemon.go', '\t\tcase slots <- struct{}{}:\n\t\tdefault:\n', '\t\tcase slots <- struct{}{}:\n\t\tdefault:\n\t\t\tgo func() { slots <- struct{}{} }()\n\t\t\tbreak\n',
                        ['review_r6_request_limits']),
-    'descriptor_cap_per_message': ('daemon.go', '\t\t\t\tif len(files) > maxDescriptors {', '\t\t\t\tif false {', ['review_s3_descriptor_fragments']),
+    'descriptor_cap_per_message': ('daemon.go', '\t\tif len(files) > maxDescriptors {', '\t\tif false {', ['review_s3_descriptor_fragments']),
     'lease_fd_inherited': ('main.go', '\t\t\t\tunix.CloseOnExec(fd)\n', '\t\t\t\t_ = fd\n', ['review_s6_lease_fd']),
     'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
                                 ['review_t3_unread_error_reply']),
