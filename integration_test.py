@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 
 binary = Path(sys.argv[1]).resolve(strict=True)
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
@@ -1272,6 +1273,14 @@ class Daemon:
             socket.send_fds(sock, [json.dumps({'argv': argv}).encode() + b'\n'], [null.fileno()] * (3 + extra))
             return json.loads(sock.makefile().readline())
 
+    def raw_fds(self, argv, fds):
+        """Send a request with the given descriptors (beyond stdio) and return the open socket."""
+        import socket
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(str(self.control))
+        socket.send_fds(sock, [json.dumps({'argv': argv}).encode() + b'\n'], fds)
+        return sock
+
     def stop(self):
         self.proc.terminate()
         self.proc.wait()
@@ -1289,20 +1298,18 @@ def processes_mentioning(text):
     return pids
 
 
-@scenario
-def daemon_project(tmp):
-    """Through the daemon: allow-list, seed, land with a thin pack into the canonical repo, client mirror, exec -o, client hangup."""
+def project_fixture(tmp, **settings):
+    """A pipeline with a projects directory, a canonical repository p.git, its settings p.env, a user clone and a daemon."""
     tmp = Path(tmp)
     bs = release_dir(tmp)
     projects = tmp / 'projects'
-    p = Pipeline(tmp, projects=projects, required_root='refs.heads.main', maintenance_every=1)
+    p = Pipeline(tmp, projects=projects, required_root='refs.heads.main', maintenance_every=1, **settings)
     genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                 GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
 
     def git(where, *args):
         return subprocess.run(['git', '-C', where, *args], env=genv, text=True, check=True, capture_output=True).stdout.strip()
 
-    # The canonical repository and the user's repository (a clone; workers commit in its worktrees).
     seedrepo = tmp / 'seedrepo'
     subprocess.run(['git', 'init', '-q', '-b', 'main', seedrepo], env=genv, check=True)
     (seedrepo / 'src').mkdir()
@@ -1312,25 +1319,40 @@ def daemon_project(tmp):
     (seedrepo / '.gitignore').write_text('build/\n')
     git(seedrepo, 'add', '-A')
     git(seedrepo, 'commit', '-qm', 'base')
-    canonical = projects / 'p.git'
-    subprocess.run(['git', 'clone', '-q', '--bare', seedrepo, canonical], env=genv, check=True)
-    git(canonical, 'config', 'core.sharedRepository', '0640')
     for preset, ext in (('linux', 'o'), ('windows', 'obj')):
         (tmp / f'ninja-{preset}').write_text(NINJA.format(ext=ext, tmp=tmp))
-    warm = tmp / 'warm'
-    (projects / 'p.env').write_text(f"""# test project
+
+    def add_project(name, configure_prefix=''):
+        """Canonical repository NAME.git and settings NAME.env with warm tree tmp/warm-NAME."""
+        canonical = projects / f'{name}.git'
+        subprocess.run(['git', 'clone', '-q', '--bare', seedrepo, canonical], env=genv, check=True)
+        git(canonical, 'config', 'core.sharedRepository', '0640')
+        warm = tmp / ('warm' if name == 'p' else f'warm-{name}')
+        (projects / f'{name}.env').write_text(f"""# test project
 OVERLAY_LAND_WARM={warm}
 OVERLAY_LAND_MAIN_REF=refs/heads/main
 OVERLAY_LAND_PRESETS=linux windows
 OVERLAY_LAND_OBJECT_SUFFIXES=linux=.o windows=.obj
 OVERLAY_LAND_SEED_TARGETS=all
 OVERLAY_LAND_LOCAL_FILES=BRIEF.md
-OVERLAY_LAND_CONFIGURE=for p in linux windows; do mkdir -p build/$p; cp {tmp}/ninja-$p build/$p/build.ninja; done
+OVERLAY_LAND_CONFIGURE={configure_prefix}for p in linux windows; do mkdir -p build/$p; cp {tmp}/ninja-$p build/$p/build.ninja; done
 """)
+        return canonical, warm
+
+    canonical, warm = add_project('p')
     user = tmp / 'user'
     subprocess.run(['git', 'clone', '-q', canonical, user], env=genv, check=True)
     d = Daemon(p, bs)
     d.env.update({k: genv[k] for k in genv if k.startswith('GIT_')})
+    return types.SimpleNamespace(tmp=tmp, bs=bs, p=p, d=d, git=git, genv=genv, projects=projects, canonical=canonical,
+                                 warm=warm, user=user, add_project=add_project)
+
+
+@scenario
+def daemon_project(tmp):
+    """Through the daemon: allow-list, seed, land with a thin pack into the canonical repo, client mirror, exec -o, client hangup."""
+    f = project_fixture(tmp)
+    tmp, p, d, git, genv, projects, canonical, warm, user = f.tmp, f.p, f.d, f.git, f.genv, f.projects, f.canonical, f.warm, f.user
 
     for argv in (['serve'], ['init', '-config', '/x'], ['run', '--', 'true'], ['remove', '-apply', 'x'], ['pin', 'x', '--', 'true'],
                  ['train', '-name', 'x', '--', 'true'], ['archive', '-o', '/x', 'y'], ['list', '-config', str(p.config)],
@@ -1426,6 +1448,307 @@ OVERLAY_LAND_CONFIGURE=for p in linux windows; do mkdir -p build/$p; cp {tmp}/ni
             time.sleep(0.05)
     print('PASS: SIGKILL of a seeding client stops its configure command (the whole process group is terminated)', flush=True)
     d.stop()
+
+
+def seeded(f):
+    good(f.d.client('seed', '-project', 'p'))
+    return f.git(f.canonical, 'rev-parse', 'main')
+
+
+def wait_for(predicate, what, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.05)
+
+
+@scenario
+def review_r1_adapter_mode(tmp):
+    """R1: a client cannot choose the adapter's mode through land's arguments; land takes a full OID and plain target names."""
+    f = project_fixture(tmp)
+    tip = seeded(f)
+    planted = f.tmp / 'planted'
+    reply = f.d.raw(['land', '-project', 'p', '--', '--exec', '-o', str(planted), '--', 'sh', '-c', 'echo x > "$OVERLAY_LAND_OUT/x"'])
+    assert not planted.exists(), ('land ran --exec -o into a client-chosen directory as the service', reply)
+    evil = f.tmp / 'evil'
+    subprocess.run(['git', 'clone', '-q', f.canonical, evil], env=f.genv, check=True)
+    (evil / 'src/a.c').write_text('unverified\n')
+    f.git(evil, 'commit', '-qam', 'unverified')
+    reply = f.d.raw(['land', '-project', 'p', '--', '--mirror', str(evil), 'refs/heads/main'])
+    assert f.git(f.canonical, 'rev-parse', 'main') == tip, ('land ran --mirror and moved canonical main without a build', reply)
+    reply = f.d.raw(['land', '-project', 'p', '--', '--sweep', '-apply', '-everything'])
+    assert reply['exit'] == 2, ('land ran --sweep -apply -everything', reply)
+    for argv in (['land', '-project', 'p', 'HEAD', 'all'], ['land', '-project', 'p', tip, '-x'], ['land', '-project', 'p', tip, '../x'],
+                 ['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p', 'x']):
+        reply = f.d.raw(argv)
+        assert reply['exit'] == 2, (argv, reply)
+    print('PASS: R1 land refuses adapter modes, non-OID commits, option-like or path-escaping targets; exec has no service-side -o', flush=True)
+
+
+COVERS = ('backend', 'state', 'run', 'log', 'projects')
+
+
+@scenario
+def review_r2_locked_covers(tmp):
+    """R2: a build cannot unmount, move or remount the covers over the store, state, run, log and projects."""
+    projects = Path(tmp) / 'projects'
+    p = Pipeline(tmp, projects=projects).start()
+    (projects / 'p.git').mkdir()
+    (projects / 'p.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    good(p.build('true', '-commit', 'base'))
+    paths = {'backend': p.backend, 'state': p.state, 'run': p.socket.parent, 'log': p.log.parent, 'projects': projects}
+    attack = ' ; '.join(f'{{ umount {d} 2>/dev/null || true; }}; {{ umount -l {d} 2>/dev/null || true; }}; mkdir -p mv-{n}; '
+                        f'{{ mount --move {d} mv-{n} 2>/dev/null || true; }}; {{ mount -o remount,bind,rw {d} 2>/dev/null || true; }}'
+                        for n, d in paths.items())
+    checks = [f'test -z "$(ls -A {p.backend})"', f'test -z "$(ls -A {p.state})"', f'test ! -e {p.socket}', f'test ! -e {p.log}',
+              f'! mkdir {p.backend}/x 2>/dev/null', f'! touch {p.state}/head 2>/dev/null',
+              f'! touch {projects}/p.git/HEAD 2>/dev/null', f'test -z "$(ls -A mv-backend mv-state 2>/dev/null)"']
+    probe = attack + ' ; ' + ' && '.join(f"{{ {c} || {{ echo 'isolation broken after unmount attempts: {c}' >&2; false; }}; }}" for c in checks)
+    good(p.build(probe, '-generation', 'base'))
+    assert (p.backend / 'metadata.db').exists() and p.socket.is_socket()
+    print('PASS: R2 umount, umount -l, mount --move and remount rw of every cover fail inside the build', flush=True)
+    p.stop()
+
+
+@scenario
+def review_r3_client_cannot_write(tmp):
+    """R3: clients cannot move named roots, apply sweeps, remove, pause or resume; read-only queries stay."""
+    f = project_fixture(tmp)
+    tip = seeded(f)
+    good(f.p.cli('run', '-commit', 'decoy', '--', 'true'))
+    for argv in (['root', 'refs.heads.main', 'decoy'], ['sweep', '-apply'], ['remove', '-apply', f'git-{tip}'],
+                 ['pause', '-reason', 'x'], ['resume']):
+        reply = f.d.raw(argv)
+        assert reply['exit'] == 2, (argv, reply)
+    assert good(f.d.client('root', 'refs.heads.main')).strip() == f'git-{tip}'
+    good(f.d.client('sweep'))
+    good(f.d.client('status'))
+    assert f'git-{tip}' in f.p.names() and not f.p.state.joinpath('paused').exists()
+    print('PASS: R3 root NAME SNAPSHOT, sweep -apply, remove, pause and resume are refused through the socket; queries work', flush=True)
+
+
+@scenario
+def review_r4_seed_sandbox(tmp):
+    """R4: seed builds inside the build sandbox, and concurrent seeds of one project are serialized."""
+    f = project_fixture(tmp)
+    f.add_project('leak', configure_prefix=f'mkdir -p build; ls -A {f.p.state} > build/leak.txt; ')
+    good(f.d.client('seed', '-project', 'leak'))
+    out = f.tmp / 'leakout'
+    good(f.d.client('exec', '-project', 'leak', '-o', str(out), '--', 'sh', '-c', 'cp build/leak.txt "$OVERLAY_LAND_OUT/"'))
+    assert (out / 'leak.txt').read_text() == '', ('seed configure saw the state directory', (out / 'leak.txt').read_text())
+    gate = f.tmp / 'cfggate'
+    f.add_project('slow', configure_prefix=f'mktemp {f.tmp}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done; ')
+    seeds = [f.d.client('seed', '-project', 'slow', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+             for _ in range(2)]
+    try:
+        wait_for(lambda: list(f.tmp.glob('cfg.*')), 'no seed started its configure')
+        time.sleep(1)
+        started = len(list(f.tmp.glob('cfg.*')))
+        assert started == 1, f'{started} seeds of one project configured at the same time'
+    finally:
+        gate.touch()
+    for seed in seeds:
+        assert seed.wait(60) == 0, seed.stderr.read()
+    print('PASS: R4 seed configure runs in the sandbox (state invisible); two seeds of one project run one after the other', flush=True)
+
+
+@scenario
+def review_r5_reaping(tmp):
+    """R5: after the client dies, no process of its request survives, not even one that left the session and ignores SIGTERM."""
+    f = project_fixture(tmp, cleanup_timeout=2)
+    marker = f'r5marker-{os.getpid()}'
+    gate = f.tmp / 'r5gate'
+    f.add_project('stray', configure_prefix=f'trap "" TERM; setsid sh -c \'trap "" TERM; while :; do sleep 0.2; done # {marker}\' & '
+                                            f'touch {f.tmp}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done; ')
+    client = f.d.client('seed', '-project', 'stray', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: (f.tmp / 'r5.started').exists(), 'stray configure did not start', 30)
+        wait_for(lambda: processes_mentioning(marker), 'stray process did not appear')
+        client.kill()
+        client.wait()
+        deadline = time.monotonic() + 8
+        while processes_mentioning(marker) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        left = processes_mentioning(marker)
+        assert not left, f'processes of the request survived its client: {left}'
+    finally:
+        gate.touch()
+        for pid in processes_mentioning(marker):  # only this scenario's own marker
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+    print('PASS: R5 a setsid descendant that ignores SIGTERM is gone after the client dies', flush=True)
+
+
+def idle_peers(control, count):
+    import socket
+    peers = []
+    for _ in range(count):
+        peer = socket.socket(socket.AF_UNIX)
+        peer.connect(str(control))
+        peer.sendall(b'{')
+        peers.append(peer)
+    return peers
+
+
+@scenario
+def review_r6_daemon_lifetime(tmp):
+    """R6: idle peers do not keep a stopped daemon alive, and running out of descriptors does not stop it."""
+    import resource
+    import signal
+    f = project_fixture(tmp)
+    peers = idle_peers(f.d.control, 120)
+    try:
+        good(f.d.client('status', '-json'))
+        f.d.proc.send_signal(signal.SIGTERM)
+        try:
+            code = f.d.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            raise AssertionError('daemon still running 5 s after SIGTERM while 120 idle peers are connected')
+    finally:
+        for peer in peers:
+            peer.close()
+    assert code == 0, code
+    # A daemon limited to 64 descriptors and flooded with 100 peers keeps running.
+    f.d.control.unlink(missing_ok=True)
+    err = f.tmp / 'daemon-emfile.err'
+    with open(err, 'w') as out:
+        daemon = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config, '-control', f.d.control], stderr=out,
+                                  preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
+    servers.append(daemon)
+    wait_for(lambda: 'daemon listening' in err.read_text(), 'daemon did not listen')
+    import socket
+    peers = []
+    try:
+        for _ in range(100):
+            peer = socket.socket(socket.AF_UNIX)
+            peer.connect(str(f.d.control))
+            peers.append(peer)
+        time.sleep(0.5)
+        assert daemon.poll() is None, ('daemon exited when it ran out of descriptors', err.read_text()[-500:])
+    finally:
+        for peer in peers:
+            peer.close()
+    wait_for(lambda: f.d.client('status').returncode == 0, 'daemon does not serve after the flood')
+    daemon.terminate()
+    daemon.wait()
+    print('PASS: R6 SIGTERM stops the daemon despite idle peers; EMFILE on accept does not stop it', flush=True)
+
+
+@scenario
+def review_r6_request_limits(tmp):
+    """R6: request-line deadline, connection cap and descriptor count."""
+    import socket
+    f = project_fixture(tmp, max_clients=4, request_timeout=1)
+    idle = idle_peers(f.d.control, 1)[0]
+    idle.settimeout(5)
+    started = time.monotonic()
+    data = idle.recv(4096)
+    assert time.monotonic() - started < 4 and (data == b'' or b'"exit":2' in data), data
+    idle.close()
+    peers = idle_peers(f.d.control, 4)
+    try:
+        time.sleep(0.2)
+        r = f.d.client('status')
+        assert r.returncode == 75 and 'busy' in r.stderr, (r.returncode, r.stderr)
+    finally:
+        for peer in peers:
+            peer.close()
+    wait_for(lambda: f.d.client('status').returncode == 0, 'daemon does not serve after the peers left')
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['status'], [null.fileno()] * 5)
+        reply = json.loads(sock.makefile().readline())
+        sock.close()
+    assert reply['exit'] == 2, reply
+    print('PASS: R6 an idle peer is dropped after request_timeout_seconds; max_clients refuses with 75; extra descriptors refused', flush=True)
+
+
+@scenario
+def review_r7_prepare_compensation(tmp):
+    """R7: a build cancelled after the server created its active snapshot but before Prepare returned leaves no snapshot."""
+    p = Pipeline(tmp, maintenance_every=1000).start()
+    good(p.build('true', '-commit', 'base'))
+    r = subprocess.run([binary, 'run', '-config', p.config, '-generation', 'base', '--', 'true'], text=True,
+                                     capture_output=True, env=dict(p.env, BUILD_SNAPSHOTTER_TEST_FAULT='after-prepare'))
+    assert r.returncode != 0 and 'injected' in r.stderr, (r.returncode, r.stderr)
+    assert not [n for n in p.names() if n.startswith('build-')], p.names()
+    p.consistent()
+    print('PASS: R7 the active snapshot of a build cancelled around Prepare is removed by the build itself', flush=True)
+    p.stop()
+
+
+@scenario
+def review_r8_control_hidden(tmp):
+    """R8: a build cannot reach the daemon's control socket."""
+    f = project_fixture(tmp)
+    seeded(f)
+    out = f.tmp / 'r8out'
+    good(f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-c',
+                    f'ls -A {f.d.control.parent} > "$OVERLAY_LAND_OUT/run"; if [ -e {f.d.control} ]; then echo visible; else echo hidden; fi > "$OVERLAY_LAND_OUT/control"'))
+    assert (out / 'control').read_text().strip() == 'hidden' and (out / 'run').read_text() == '', \
+        ((out / 'control').read_text(), (out / 'run').read_text())
+    print('PASS: R8 the control socket directory is empty inside builds', flush=True)
+
+
+@scenario
+def review_r10_pack_cleanup(tmp):
+    """R10: a client that dies while its objects are being indexed leaves no temporary pack in the canonical repository."""
+    f = project_fixture(tmp)
+    tip = seeded(f)
+    r, w = os.pipe()
+    # A pack header announcing more objects than will ever come.
+    os.write(w, b'PACK\x00\x00\x00\x02\x00\x00\x03\xe8')
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [r])
+    os.close(r)
+    packdir = f.canonical / 'objects'
+    wait_for(lambda: list(packdir.rglob('tmp_pack_*')) or list(packdir.glob('incoming*')), 'index-pack did not start')
+    sock.close()
+    os.close(w)
+    wait_for(lambda: not list(packdir.rglob('tmp_pack_*')) and not list(packdir.glob('incoming*')),
+             f'temporary pack files left: {list(packdir.rglob("tmp_*")) + list(packdir.glob("incoming*"))}')
+    print('PASS: R10 no temporary pack or quarantine directory survives a client that died during index-pack', flush=True)
+
+
+@scenario
+def review_r9_release_manifest(tmp):
+    """R9: activating an existing release verifies its content against the manifest written at install."""
+    install = Path(__file__).resolve().parent / 'install.sh'
+    prefix = Path(tmp) / 'prefix'
+    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
+    good(r)
+    release = Path(r.stdout.split()[0]).parent
+    current = os.readlink(prefix / 'current')
+    victim = release / 'overlay-land.sh'
+    victim.chmod(0o755)
+    victim.write_text(victim.read_text() + '\n# tampered\n')
+    (prefix / 'current').unlink()
+    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
+    assert r.returncode != 0 and 'overlay-land.sh' in r.stderr, (r.returncode, r.stderr)
+    assert not (prefix / 'current').exists(), 'a tampered release was activated'
+    print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
+
+
+@scenario
+def review_proc_isolation(tmp):
+    """A build cannot open /proc/PID/root, /fd or /cwd of the daemon or any other process of the service user."""
+    f = project_fixture(tmp)
+    seeded(f)
+    out = f.tmp / 'procout'
+    good(f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-c', f"""
+        own=$(readlink /proc/self/ns/pid)
+        for pid in {f.d.proc.pid} $(ls /proc | grep -E '^[0-9]+$'); do
+            [ "$(readlink /proc/$pid/ns/pid 2>/dev/null)" = "$own" ] && continue
+            for what in root cwd fd; do
+                if ls /proc/$pid/$what/ >/dev/null 2>&1 && [ "$(stat -c %u /proc/$pid 2>/dev/null)" = "$(stat -c %u /proc/{f.d.proc.pid})" ]; then
+                    echo "$pid/$what"
+                fi
+            done
+        done > "$OVERLAY_LAND_OUT/open" """))
+    opened = (out / 'open').read_text().split()
+    assert not opened, f'build opened /proc entries of service processes outside its sandbox: {opened[:10]}'
+    print('PASS: /proc root, cwd and fd of service processes are not readable from a build', flush=True)
 
 
 @scenario
