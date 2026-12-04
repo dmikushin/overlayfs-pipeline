@@ -111,6 +111,7 @@ MUTANTS = {
     'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
     'sweep_unbounded': ('gc.go', '\t\tif ctx.Err() != nil {\n\t\t\tresult.Left', '\t\tif false {\n\t\t\tresult.Left', ['review_y3_sweep_bound']),
+    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10
