@@ -337,12 +337,8 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	oob := make([]byte, unix.CmsgSpace(maxDescriptors*4))
 	for !bytes.Contains(data, []byte{'\n'}) {
 		n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
-		// The kernel drops descriptors that do not fit the control buffer
-		// and flags the message; such a request is refused, not accepted
-		// with what remained.
-		if err == nil && flags&unix.MSG_CTRUNC != 0 {
-			return req, files, fmt.Errorf("request carries more than %d descriptors in one message (not allowed)", maxDescriptors)
-		}
+		// Every delivered descriptor is taken over (and closed by the caller)
+		// before any refusal below.
 		if oobn > 0 {
 			messages, perr := unix.ParseSocketControlMessage(oob[:oobn])
 			if perr != nil {
@@ -356,12 +352,18 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 				for _, fd := range fds {
 					files = append(files, os.NewFile(uintptr(fd), fmt.Sprintf("client-fd-%d", len(files))))
 				}
-				// The cap holds for the whole request, not per message: a
-				// request split into fragments cannot collect more.
-				if len(files) > maxDescriptors {
-					return req, files, fmt.Errorf("request carries more than %d descriptors (not allowed)", maxDescriptors)
-				}
 			}
+		}
+		// The kernel drops descriptors that do not fit the control buffer
+		// and flags the message; such a request is refused, not accepted
+		// with what remained.
+		if err == nil && flags&unix.MSG_CTRUNC != 0 {
+			return req, files, fmt.Errorf("request carries more than %d descriptors in one message (not allowed)", maxDescriptors)
+		}
+		// The cap holds for the whole request, not per message: a request
+		// split into fragments cannot collect more.
+		if len(files) > maxDescriptors {
+			return req, files, fmt.Errorf("request carries more than %d descriptors (not allowed)", maxDescriptors)
 		}
 		if err != nil {
 			return req, files, fmt.Errorf("read request: %w", err)

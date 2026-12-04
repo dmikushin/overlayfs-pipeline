@@ -2084,6 +2084,37 @@ def review_t5_request_reclaim(tmp):
 
 
 @scenario
+def review_u1_truncated_fds_closed(tmp):
+    """U1: descriptors of a refused truncated request are closed, not kept by the daemon."""
+    import socket
+    f = project_fixture(tmp)
+    fd_dir = Path(f'/proc/{f.d.proc.pid}/fd')
+
+    def devnulls():
+        count = 0
+        for entry in fd_dir.iterdir():
+            try:
+                count += os.readlink(entry) == '/dev/null'
+            except OSError:
+                pass
+        return count
+    good(f.d.client('status'))
+    before = devnulls()
+    with open(os.devnull, 'r+b') as null:
+        for _ in range(2):
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(5)
+                peer.connect(str(f.d.control))
+                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 5)
+                assert json.loads(peer.makefile().readline())['exit'] == 2
+                assert peer.recv(1) == b''
+    time.sleep(0.2)
+    kept = devnulls() - before
+    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 5-descriptor requests'
+    print('PASS: U1 the descriptors of refused truncated requests are closed', flush=True)
+
+
+@scenario
 def review_proc_isolation(tmp):
     """A build cannot open /proc/PID/root, /fd or /cwd of the daemon or any other process of the service user."""
     f = project_fixture(tmp)
