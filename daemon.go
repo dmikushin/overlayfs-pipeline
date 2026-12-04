@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"regexp"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -191,7 +191,6 @@ func flagBefore(args []string, name string) bool {
 	}
 	return false
 }
-
 
 func daemon(ctx context.Context, cfg *Config, control string) error {
 	if !absolute(control) {

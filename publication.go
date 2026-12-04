@@ -143,6 +143,10 @@ func maintenanceIntervalElapsed(cfg *Config) bool {
 	return err != nil || time.Since(info.ModTime()) >= time.Duration(cfg.MaintenanceMinIntervalSeconds)*time.Second
 }
 
+// testFaultEnv injects failures at points tests cannot reach by timing:
+// "after-prepare" makes a successful Prepare look like a cancelled one.
+const testFaultEnv = "BUILD_SNAPSHOTTER_TEST_FAULT"
+
 func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	sn, closeConn, err := dial(cfg)
 	if err != nil {
@@ -219,25 +223,30 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		active = ""
 		return err
 	}
-	mounts, err := sn.Prepare(ctx, active, physical)
-	maint.Close()
-	if err != nil {
-		active = ""
-		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
-	}
-	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
+	// Registered before Prepare: when this build is cancelled while the
+	// server completes Prepare, the server holds an Active snapshot under
+	// this build's name although Prepare returned an error here.
 	defer func() {
 		if active == "" {
 			return
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), cfg.cleanupTimeout())
 		defer cancel()
-		if rerr := sn.Remove(cleanup, active); rerr != nil {
+		if rerr := sn.Remove(cleanup, active); rerr != nil && !errdefs.IsNotFound(rerr) {
 			log.Error("remove active snapshot failed; the next sweep reclaims it once this lease is released", "error", rerr)
 			return
 		}
 		active = ""
 	}()
+	mounts, err := sn.Prepare(ctx, active, physical)
+	if err == nil && os.Getenv(testFaultEnv) == "after-prepare" {
+		err = fmt.Errorf("injected fault after Prepare ($%s=after-prepare)", testFaultEnv)
+	}
+	maint.Close()
+	if err != nil {
+		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
+	}
+	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
 	if err := execute(ctx, cfg.View, mounts, cfg.isolation(), o.args, lease); err != nil {
 		log.Warn("build command failed", "error", err)
 		return fmt.Errorf("build command: %w", err)
