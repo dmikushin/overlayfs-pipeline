@@ -95,9 +95,12 @@ class Pipeline:
 
     def consistent(self):
         """Every backend directory has a metadata record, and no removal failed."""
+        self.consistent_with(self.serve_err)
+
+    def consistent_with(self, server_err):
         s = self.status()
         assert s['backend_dirs'] == s['records'], s
-        assert 'failed to remove directory' not in self.serve_err.read_text()
+        assert 'failed to remove directory' not in server_err.read_text()
 
 
 def good(result):
@@ -562,8 +565,10 @@ def serve_recovery_and_config(tmp):
     print('PASS: serve refuses a backend whose metadata.db is gone instead of cleaning every snapshot directory away', flush=True)
 
     env = {k: v for k, v in os.environ.items() if k != 'BUILD_SNAPSHOTTER_CONFIG'}
-    r = subprocess.run([binary, 'list'], capture_output=True, text=True, env=env)
+    r = subprocess.run([binary, 'remove', 'x'], capture_output=True, text=True, env=env)
     assert r.returncode == 2 and 'no config' in r.stderr, r.stderr
+    r = subprocess.run([binary, 'list'], capture_output=True, text=True, env=dict(env, BUILD_SNAPSHOTTER_CONTROL=str(Path(tmp) / 'none.sock')))
+    assert r.returncode == 1 and 'connect to the pipeline daemon' in r.stderr and '-config' in r.stderr, r.stderr
     bad = Path(tmp) / 'bad.json'
     cfg = json.loads(p.config.read_text())
     bad.write_text(json.dumps(dict(cfg, surprise=1)))
@@ -576,7 +581,7 @@ def serve_recovery_and_config(tmp):
     r = p.cli('init', '-config', p.config, '-root', p.backend, '-socket', p.socket, '-state', p.state, '-view', p.view, config=False)
     assert r.returncode == 1 and 'refusing to overwrite' in r.stderr, r.stderr
     refused(p.build('true', '-commit', 'build-' + '0' * 32), 'managed prefix', code=2)
-    print('PASS: config is required, strict and validated; env var works; init never overwrites; managed names rejected', flush=True)
+    print('PASS: config is required (client commands without one go to the daemon), strict and validated; env var works; init never overwrites; managed names rejected', flush=True)
 
     small = Pipeline(Path(tmp) / 'rot', log_max_bytes=4096, log_keep=2).start()
     for _ in range(12):
@@ -1203,6 +1208,182 @@ def nm_census_at_tip(tmp):
     assert r.returncode == 2 and 'OVERLAY_LAND' in r.stderr, r.stderr
     print('PASS: nmcensus.sh without OVERLAY_LAND is a configuration error (exit 2)', flush=True)
     p.stop()
+
+
+def release_dir(tmp):
+    """A release-like directory: the binary and its scripts side by side, as install.sh lays them out."""
+    release = Path(tmp) / 'release'
+    release.mkdir()
+    here = Path(__file__).resolve().parent
+    for src in (binary, here / 'overlay-land.sh', here / 'nmcensus.sh', here / 'nmcensus.py'):
+        (release / src.name).write_bytes(src.read_bytes())
+        (release / src.name).chmod(0o755)
+    return release / binary.name
+
+
+class Daemon:
+    """`daemon` of a disposable pipeline on a disposable control socket, and clients for it."""
+
+    def __init__(self, p, bs):
+        self.p, self.bs = p, bs
+        self.control = p.root / 'run-control' / 'control.sock'
+        self.control.parent.mkdir()
+        self.err = p.root / 'daemon.err'
+        with open(self.err, 'a') as err:
+            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err)
+        servers.append(self.proc)
+        deadline = time.monotonic() + 5
+        while 'daemon listening' not in self.err.read_text():
+            assert self.proc.poll() is None, f'daemon exited: {self.proc.returncode} {self.err.read_text()}'
+            assert time.monotonic() < deadline, 'daemon did not listen'
+            time.sleep(0.01)
+        self.env = {k: v for k, v in p.env.items() if k != 'BUILD_SNAPSHOTTER_CONFIG'}
+        self.env['BUILD_SNAPSHOTTER_CONTROL'] = str(self.control)
+
+    def client(self, *args, background=False, cwd=None, **kwargs):
+        cmd = [self.bs, *args]
+        if background:
+            return subprocess.Popen(cmd, env=self.env, cwd=cwd, **kwargs)
+        return subprocess.run(cmd, env=self.env, cwd=cwd, text=True, capture_output=True, **kwargs)
+
+    def raw(self, argv, extra=0):
+        """Send a request as any client could, bypassing the CLI's own routing."""
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, open(os.devnull, 'r+b') as null:
+            sock.connect(str(self.control))
+            socket.send_fds(sock, [json.dumps({'argv': argv}).encode() + b'\n'], [null.fileno()] * (3 + extra))
+            return json.loads(sock.makefile().readline())
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait()
+
+
+def processes_mentioning(text):
+    """Pids whose command line contains text (read from /proc; nothing is signalled)."""
+    pids = []
+    for entry in Path('/proc').iterdir():
+        try:
+            if entry.name.isdigit() and text.encode() in (entry / 'cmdline').read_bytes():
+                pids.append(int(entry.name))
+        except OSError:
+            pass
+    return pids
+
+
+@scenario
+def daemon_project(tmp):
+    """Through the daemon: allow-list, seed, land with a thin pack into the canonical repo, client mirror, exec -o, client hangup."""
+    tmp = Path(tmp)
+    bs = release_dir(tmp)
+    projects = tmp / 'projects'
+    p = Pipeline(tmp, projects=projects, required_root='refs.heads.main', maintenance_every=1)
+    genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+
+    def git(where, *args):
+        return subprocess.run(['git', '-C', where, *args], env=genv, text=True, check=True, capture_output=True).stdout.strip()
+
+    # The canonical repository and the user's repository (a clone; workers commit in its worktrees).
+    seedrepo = tmp / 'seedrepo'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', seedrepo], env=genv, check=True)
+    (seedrepo / 'src').mkdir()
+    (seedrepo / 'src/a.c').write_text('a1\n')
+    (seedrepo / 'src/b.c').write_text('b1\n')
+    (seedrepo / 'BRIEF.md').write_text('brief\n')
+    (seedrepo / '.gitignore').write_text('build/\n')
+    git(seedrepo, 'add', '-A')
+    git(seedrepo, 'commit', '-qm', 'base')
+    canonical = projects / 'p.git'
+    subprocess.run(['git', 'clone', '-q', '--bare', seedrepo, canonical], env=genv, check=True)
+    git(canonical, 'config', 'core.sharedRepository', '0640')
+    for preset, ext in (('linux', 'o'), ('windows', 'obj')):
+        (tmp / f'ninja-{preset}').write_text(NINJA.format(ext=ext, tmp=tmp))
+    warm = tmp / 'warm'
+    (projects / 'p.env').write_text(f"""# test project
+OVERLAY_LAND_WARM={warm}
+OVERLAY_LAND_MAIN_REF=refs/heads/main
+OVERLAY_LAND_PRESETS=linux windows
+OVERLAY_LAND_OBJECT_SUFFIXES=linux=.o windows=.obj
+OVERLAY_LAND_SEED_TARGETS=all
+OVERLAY_LAND_LOCAL_FILES=BRIEF.md
+OVERLAY_LAND_CONFIGURE=for p in linux windows; do mkdir -p build/$p; cp {tmp}/ninja-$p build/$p/build.ninja; done
+""")
+    user = tmp / 'user'
+    subprocess.run(['git', 'clone', '-q', canonical, user], env=genv, check=True)
+    d = Daemon(p, bs)
+    d.env.update({k: genv[k] for k in genv if k.startswith('GIT_')})
+
+    for argv in (['serve'], ['init', '-config', '/x'], ['run', '--', 'true'], ['remove', '-apply', 'x'], ['pin', 'x', '--', 'true'],
+                 ['train', '-name', 'x', '--', 'true'], ['archive', '-o', '/x', 'y'], ['list', '-config', str(p.config)],
+                 ['sweep', '-apply', '-everything'], ['mount-worker', '/x', '[]', 'null', 'true']):
+        reply = d.raw(argv)
+        assert reply['exit'] == 2 and 'not allowed' in reply['error'], (argv, reply)
+    assert d.raw(['status'], extra=1)['exit'] == 2  # extra descriptors only for land
+    good(d.client('list'))
+    refusals = [r for r in map(json.loads, p.log.read_text().splitlines()) if r.get('msg') == 'client request refused']
+    assert len(refusals) == 11 and all(r['peer_uid'] == os.getuid() and r['peer_pid'] > 0 for r in refusals), refusals
+    print('PASS: daemon refuses serve, init, run, remove -apply, pin, train, archive, -config, sweep -everything, mount-worker; audit names peer uid/pid', flush=True)
+
+    good(d.client('seed', '-project', 'p'))
+    base = git(canonical, 'rev-parse', 'main')
+    assert good(d.client('root', 'refs.heads.main')).strip() == f'git-{base}'
+    assert warm.stat().st_mode & 0o777 == 0o700 and git(warm, 'rev-parse', 'HEAD') == base
+    print('PASS: seed checks out canonical main into the warm tree (0700), configures, builds and snapshots it', flush=True)
+
+    worker = tmp / 'worker'
+    git(user, 'worktree', 'add', '-q', '-b', 'w', worker)
+    (worker / 'src/a.c').write_text('a2\n')
+    git(worker, 'commit', '-qam', 'good')
+    change = git(worker, 'rev-parse', 'HEAD')
+    r = d.client('land', '-project', 'p', 'HEAD', 'src/a.c', cwd=worker)
+    good(r)
+    published = git(canonical, 'rev-parse', 'main')
+    assert published != base and git(canonical, 'rev-parse', 'main^') == base and git(canonical, 'show', 'main:src/a.c') == 'a2'
+    assert git(canonical, 'cat-file', '-t', change) == 'commit'
+    assert git(user, 'rev-parse', 'main') == published and (user / 'src/a.c').read_text() == 'a2\n', r.stderr
+    assert 'mirrored refs/heads/main' in r.stderr, r.stderr
+    print('PASS: land through the socket: thin pack into the canonical repo, published there; client fast-forwarded its repo and checkout', flush=True)
+
+    (worker / 'src/b.c').write_text('')
+    git(worker, 'commit', '-qam', 'truncated')
+    r = d.client('land', '-project', 'p', 'HEAD', 'src/b.c', cwd=worker)
+    assert r.returncode == 1 and 'turns non-empty files into empty ones: src/b.c' in r.stderr, r.stderr
+    assert git(canonical, 'rev-parse', 'main') == published
+    print('PASS: a change that empties a non-empty file is refused, naming it', flush=True)
+
+    out = tmp / 'out'
+    r = d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-ec',
+                 f'echo hi; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; ls -A {p.backend} > "$OVERLAY_LAND_OUT/backend"; cp src/a.c "$OVERLAY_LAND_OUT/"')
+    good(r)
+    assert (out / 'head').read_text().strip() == published and (out / 'backend').read_text() == '' and (out / 'a.c').read_text() == 'a2\n'
+    assert 'hi' in r.stderr and r.stdout == '', (r.stdout, r.stderr)
+    assert out.stat().st_uid == os.getuid()
+    print('PASS: exec -o: results come back as a tar stream extracted by the client; the build sees an empty backend', flush=True)
+
+    git(worker, 'reset', '-q', '--hard', 'HEAD^')
+    (worker / 'src/b.c').write_text('b2\n')
+    git(worker, 'commit', '-qam', 'slow')
+    client = d.client('land', '-project', 'p', 'HEAD', 'gate', cwd=worker, background=True,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 20
+    while not (tmp / 'gate.started').exists():
+        assert client.poll() is None and time.monotonic() < deadline, f'gate did not start: {client.poll()} {client.stderr.read() if client.poll() is not None else ""}'
+        time.sleep(0.02)
+    assert any(name.startswith('build-') for name in p.names())
+    builders = processes_mentioning(f'{tmp}/gate')
+    assert builders, 'no build process found waiting on the gate'
+    client.kill()
+    client.wait()
+    deadline = time.monotonic() + 15
+    while processes_mentioning(f'{tmp}/gate') or any(n.startswith('build-') for n in p.names()):
+        assert time.monotonic() < deadline, (processes_mentioning(f'{tmp}/gate'), p.names())
+        time.sleep(0.05)
+    assert git(canonical, 'rev-parse', 'main') == published
+    assert 'client hung up; terminating its command' in d.err.read_text()
+    p.consistent_with(d.err)
+    print('PASS: SIGKILL of the client: the daemon terminates the build, its active snapshot is removed, main unchanged', flush=True)
+    d.stop()
 
 
 @scenario

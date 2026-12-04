@@ -48,6 +48,15 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
             root NAME prints the snapshot the named root protects
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
+  daemon    run the plugin and serve clients on a control socket: daemon [-control PATH]
+  land      land one commit of a project: land -project P [-pilot] COMMIT TARGET...
+  exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
+  seed      check out the project's main into its warm tree, configure, build, snapshot: seed -project P
+  project   print the project's canonical repository and refs: project -project P
+
+Without -config and $BUILD_SNAPSHOTTER_CONFIG, land, exec, seed, project,
+status, list, head, sweep, root, pause and resume are sent to the daemon at
+$BUILD_SNAPSHOTTER_CONTROL (default /run/overlayfs-pipeline/control.sock).
 
 Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low
 space, lock timeout); a failing build command keeps its own status.
@@ -61,7 +70,8 @@ func main() {
 		return
 	}
 	code := exitCode(err)
-	if !finalLogged {
+	var status exitStatus
+	if !finalLogged && !errors.As(err, &status) {
 		logger.Error(err.Error(), "exit", code)
 	}
 	os.Exit(code)
@@ -75,7 +85,10 @@ func exitCode(err error) int {
 	var exit *exec.ExitError
 	var use usageError
 	var refused refusal
+	var status exitStatus
 	switch {
+	case errors.As(err, &status):
+		return int(status)
 	case errors.As(err, &use):
 		return exitUsage
 	case errors.As(err, &refused):
@@ -95,6 +108,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return nil
 	}
 	command, args := args[0], args[1:]
+	// Without a config the client commands go to the daemon.
+	if slices.Contains(clientCommands, command) && !flagBefore(args, "config") && os.Getenv(configEnv) == "" {
+		setupLogging(nil, command)
+		return client(ctx, command, args)
+	}
 	switch command {
 	case "mount-worker":
 		return mounted(ctx, args)
@@ -104,9 +122,22 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	var generation, commit, reason, output, input, expect, trainName string
-	var publish, apply, everything, usageFlag, asJSON, setHead bool
+	var publish, apply, everything, usageFlag, asJSON, setHead, pilot, tarOut bool
 	var protect stringList
+	var control, projectFlag string
+	objectsFD := -1
 	switch command {
+	case "daemon":
+		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
+	case "land", "exec", "seed", "project":
+		flags.StringVar(&projectFlag, "project", "", "project name (required)")
+		switch command {
+		case "land":
+			flags.BoolVar(&pilot, "pilot", false, "land on the project's pilot ref")
+			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
+		case "exec":
+			flags.BoolVar(&tarOut, "tar-out", false, "write the files the command leaves in $OVERLAY_LAND_OUT as a tar stream to stdout")
+		}
 	case "serve", "head", "resume", "pin", "root":
 	case "train":
 		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
@@ -158,12 +189,16 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		audit.Close()
 	}()
 	positional := flags.Args()
-	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "root"}, command) && len(positional) != 0 {
+	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "root", "land", "exec"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
 	switch command {
 	case "serve":
 		return serve(ctx, cfg)
+	case "daemon":
+		return daemon(ctx, cfg, control)
+	case "land", "exec", "seed", "project":
+		return projectCommand(cfg, command, projectFlag, pilot, tarOut, objectsFD, positional)
 	case "head":
 		head, err := readHead(cfg.State)
 		if err == nil {

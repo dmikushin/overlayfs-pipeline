@@ -9,9 +9,10 @@
 # landing entry point already exports.
 #
 # Required environment:
-#   OVERLAY_LAND   the project's landing entry point: a command that runs
-#                  overlay-land.sh with the project's OVERLAY_LAND_* and
-#                  BUILD_SNAPSHOTTER* settings
+#   OVERLAY_LAND   the project's landing entry point: a command that accepts
+#                  `--exec -o DIR -- CMD` like overlay-land.sh (directly with
+#                  the project's settings, or through `build-snapshotter exec
+#                  -project P -o DIR -- CMD` to the pipeline daemon)
 #
 # Default run: no link is attempted. Each target's own objects are built (as
 # objects only) and read; --crosscheck additionally links each target and
@@ -41,12 +42,15 @@ tool=$(cd "$(dirname "$0")" && pwd)/nmcensus.py
 [[ -r $tool ]] || { say "$tool is missing; it is installed next to this script"; exit 2; }
 
 # Options and presets go through as separate words: count, then both lists.
-exec "$OVERLAY_LAND" --exec -- bash -euc '
-    tool=$1 out=$2 nopt=$3
-    shift 3
+# The census writes into $OVERLAY_LAND_OUT inside the snapshot; `--exec -o`
+# extracts it into OUTDIR as the caller, so the pipeline (which may run as
+# another user) never writes the caller's directories.
+exec "$OVERLAY_LAND" --exec -o "$out" -- bash -euc '
+    tool=$1 nopt=$2
+    shift 2
     options=("${@:1:nopt}")
     shift "$nopt"
     for preset; do
-        python3 "$tool" "${options[@]}" "$preset" "build/$preset" "$out"
+        python3 "$tool" "${options[@]}" "$preset" "build/$preset" "$OVERLAY_LAND_OUT"
     done
-' nmcensus "$tool" "$out" "${#options[@]}" "${options[@]}" "$@"
+' nmcensus "$tool" "${#options[@]}" "${options[@]}" "$@"

@@ -33,6 +33,71 @@
 set -euo pipefail
 
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
+
+# advance REPO REF BASE CANDIDATE: compare-and-swap REF from BASE to
+# CANDIDATE (exit status 75 when REF is no longer BASE), then move a checkout
+# attached to REF along only when that is safe; otherwise say why it was left
+# alone. local_files are the paths allowed to carry local modifications.
+advance() {
+    local repo=$1 ref=$2 base=$3 candidate=$4 sync="" head_ref file
+    if [[ $(git -C "$repo" config --bool core.bare) == true ]]; then
+        sync=bare
+    elif ! head_ref=$(git -C "$repo" symbolic-ref -q HEAD) || [[ $head_ref != "$ref" ]]; then
+        sync="checkout HEAD is ${head_ref:-detached at $(git -C "$repo" rev-parse --short HEAD)}, not $ref"
+    else
+        local exclude=()
+        for file in "${local_files[@]}"; do exclude+=(":!$file"); done
+        if [[ -n $(git -C "$repo" status --porcelain --untracked-files=no -- . "${exclude[@]}") ]]; then
+            sync="checkout has tracked changes outside OVERLAY_LAND_LOCAL_FILES"
+        fi
+        for file in "${local_files[@]}"; do
+            if [[ -z $sync ]] && ! git -C "$repo" diff --quiet HEAD -- "$file" &&
+               ! git -C "$repo" diff --quiet "$base" "$candidate" -- "$file"; then
+                sync="candidate changes locally modified $file"
+            fi
+        done
+    fi
+    OVERLAY_LAND_PUBLISH=1 git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
+        say "$ref is no longer $base; publication refused"
+        return 75
+    }
+    if [[ $sync == bare ]]; then
+        :
+    elif [[ -n $sync ]]; then
+        say "published; shared checkout $repo not updated: $sync"
+    elif ! OVERLAY_LAND_PUBLISH=1 git -C "$repo" read-tree -m -u "$base" "$candidate"; then
+        say "published; updating shared checkout $repo failed (read-tree $base -> $candidate); inspect git status there"
+    fi
+}
+
+# --mirror CANONICAL REF [LOCAL_FILE]...: run by a client (as the user) in
+# its own repository after the service published REF in the CANONICAL
+# repository: fast-forward the repository's REF to the canonical one, and its
+# checkout as a publication would. Needs no pipeline configuration.
+if [[ ${1:-} == --mirror ]]; then
+    canonical=$2 ref=$3
+    shift 3
+    local_files=("$@")
+    common=$(git rev-parse --path-format=absolute --git-common-dir)
+    repo=$common
+    [[ $(git -C "$common" config --bool core.bare) == true ]] || repo=$(dirname "$common")
+    (
+        flock 9
+        git -C "$repo" fetch -q --no-tags "$canonical" "$ref"
+        new=$(git -C "$repo" rev-parse --verify FETCH_HEAD^{commit})
+        old=$(git -C "$repo" rev-parse --verify -q "$ref^{commit}") || old=""
+        if [[ -z $old ]]; then
+            OVERLAY_LAND_PUBLISH=1 git -C "$repo" update-ref -m "overlay-land: mirror $canonical" "$ref" "$new" ""
+        elif [[ $old != "$new" ]]; then
+            git -C "$repo" merge-base --is-ancestor "$old" "$new" ||
+                { say "$ref in $repo is at $old, which is not an ancestor of $new in $canonical; not mirrored"; exit 1; }
+            advance "$repo" "$ref" "$old" "$new"
+        fi
+        say "mirrored $ref at $new from $canonical into $repo"
+    ) 9>"$common/overlay-land-mirror.lock"
+    exit
+fi
+
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_REPO OVERLAY_LAND_WARM \
            OVERLAY_LAND_MAIN_REF OVERLAY_LAND_PRESETS OVERLAY_LAND_OBJECT_SUFFIXES OVERLAY_LAND_SEED_TARGETS OVERLAY_LAND_LOCK; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
@@ -61,6 +126,25 @@ if [[ ${1:-} == --sweep ]]; then
     # Manual maintenance; the named roots are protected. Add -apply to remove.
     shift
     exec "$bs" sweep "$@"
+fi
+
+if [[ ${1:-} == --seed-warm ]]; then
+    # The service's own seed: put the warm tree (owned by the service, mode
+    # 0700, nobody else writes it) at the tip of the main ref, run the
+    # project's configure command there (OVERLAY_LAND_CONFIGURE, a bash
+    # script run in the warm tree), build the seed targets, then --seed.
+    tip=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
+    if [[ ! -e $warm/.git ]]; then
+        mkdir -p "$warm"
+        git clone -q --no-checkout "$repo" "$warm"
+    fi
+    chmod 0700 "$warm"
+    git -C "$warm" fetch -q --no-tags "$repo" "$main_ref"
+    git -C "$warm" checkout -q --detach "$tip"
+    git -C "$warm" submodule update -q --init --recursive
+    [[ -z ${OVERLAY_LAND_CONFIGURE:-} ]] || (cd "$warm" && bash -euc "$OVERLAY_LAND_CONFIGURE")
+    for preset in $OVERLAY_LAND_PRESETS; do ninja -C "$warm/build/$preset" "${seed_targets[@]}"; done
+    exec "$0" --seed
 fi
 
 if [[ ${1:-} == --seed ]]; then
@@ -98,22 +182,42 @@ if [[ ${1:-} == --exec ]]; then
     # Run a command in a throwaway snapshot at the tip of the main ref, with
     # the tree at the warm path: built on the snapshot of the ref's named root
     # (pinned), moved to the tip when the ref is ahead of it, discarded after.
+    # -o DIR: the command writes its results into the empty directory
+    # $OVERLAY_LAND_OUT, which is extracted into DIR afterwards (--tar-out
+    # writes them as a tar stream on stdout instead; the command's own stdout
+    # then goes to stderr).
     shift
+    tar_out=""
+    if [[ ${1:-} == -o ]]; then
+        out=${2:?-o needs DIR}
+        shift 2
+        [[ ${1:-} == -- ]] && shift
+        mkdir -p "$out"
+        "$0" --exec --tar-out -- "$@" | tar -x -C "$out"
+        exit
+    fi
+    [[ ${1:-} == --tar-out ]] && { tar_out=1; shift; }
     [[ ${1:-} == -- ]] && shift
-    (( $# )) || { say "usage: $0 --exec [--] COMMAND [ARG]..."; exit 2; }
+    (( $# )) || { say "usage: $0 --exec [-o DIR | --tar-out] [--] COMMAND [ARG]..."; exit 2; }
     tip=$(git -C "$repo" rev-parse --verify "$main_ref")
     snap=$("$bs" root "$(root_name "$main_ref")")
     exec "$bs" pin "$snap" -- "$bs" run -generation "$snap" -- bash -euc '
-        warm=$1 repo=$2 tip=$3
-        shift 3
-        mount --bind "$PWD" "$warm"
+        warm=$1 repo=$2 tip=$3 tar_out=$4
+        shift 4
+        view=$PWD
+        mount --bind "$view" "$warm"
         cd "$warm"
         if [[ $(git rev-parse HEAD) != "$tip" ]]; then
             git fetch -q --no-tags "$repo" "$tip"
             git checkout -q --detach "$tip"
         fi
-        exec "$@"
-    ' exec "$warm" "$repo" "$tip" "$@"
+        [[ -n $tar_out ]] || exec "$@"
+        # The view path is free once the snapshot is bound at the warm path.
+        mount -t tmpfs overlay-land-out "$view"
+        export OVERLAY_LAND_OUT=$view
+        "$@" >&2
+        tar -C "$OVERLAY_LAND_OUT" -cf - .
+    ' exec "$warm" "$repo" "$tip" "$tar_out" "$@"
 fi
 
 # Phases run by `build-snapshotter train` (see train.go): every landing on a
@@ -204,35 +308,10 @@ if [[ ${1:-} == --phase ]]; then
         # checkout attached to the ref is then brought along only when safe.
         (
             flock 9
-            sync=""
-            head_ref=$(git -C "$repo" symbolic-ref -q HEAD) || head_ref=""
-            if [[ $head_ref != "$ref" ]]; then
-                sync="checkout HEAD is ${head_ref:-detached at $(git -C "$repo" rev-parse --short HEAD)}, not $ref"
-            else
-                exclude=()
-                for file in "${local_files[@]}"; do exclude+=(":!$file"); done
-                if [[ -n $(git -C "$repo" status --porcelain --untracked-files=no -- . "${exclude[@]}") ]]; then
-                    sync="checkout has tracked changes outside OVERLAY_LAND_LOCAL_FILES"
-                fi
-                for file in "${local_files[@]}"; do
-                    if [[ -z $sync ]] && ! git -C "$repo" diff --quiet HEAD -- "$file" &&
-                       ! git -C "$repo" diff --quiet "$base" "$candidate" -- "$file"; then
-                        sync="candidate changes locally modified $file"
-                    fi
-                done
-            fi
-            OVERLAY_LAND_PUBLISH=1 git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
-                say "$ref is no longer $base; publication refused"
-                exit 75
-            }
+            advance "$repo" "$ref" "$base" "$candidate" || exit
             # The train still pins git-<candidate>, so no sweep can take it before this.
             "$bs" root "$(root_name "$ref")" "git-$candidate" ||
                 say "published; named root $(root_name "$ref") NOT moved to git-$candidate: sweeps do not protect the new tip"
-            if [[ -n $sync ]]; then
-                say "published; shared checkout $repo not updated: $sync"
-            elif ! OVERLAY_LAND_PUBLISH=1 git -C "$repo" read-tree -m -u "$base" "$candidate"; then
-                say "published; updating shared checkout $repo failed (read-tree $base -> $candidate); inspect git status there"
-            fi
         ) 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate on $ref (snapshot git-$candidate)"
         ;;
@@ -293,6 +372,15 @@ shift
 [[ $(git -C "$repo" rev-list --parents -1 "$commit" | wc -w) == 2 ]] || { say "expected one non-merge commit"; exit 1; }
 if git -C "$repo" diff --raw "$commit^" "$commit" | awk '$1==":160000" || $2=="160000" { hit=1 } END {exit !hit}'; then
     say "submodule changes require a separately prepared base"
+    exit 1
+fi
+# A change that truncates a non-empty file to nothing is refused: that is how
+# an exhausted quota showed up in commits (files written as empty).
+empty_blob=$(git -C "$repo" hash-object -t blob --stdin </dev/null)
+emptied=$(git -C "$repo" diff --raw --no-renames --no-abbrev "$commit^" "$commit" |
+    awk -v e="$empty_blob" -F'\t' '{ split($1, f, " "); if (f[5] == "M" && f[3] != e && f[4] == e) print $2 }')
+if [[ -n $emptied ]]; then
+    say "refused: $commit turns non-empty files into empty ones: $(tr '\n' ' ' <<<"$emptied")(truncated by a full disk or quota?)"
     exit 1
 fi
 # Exit 75: the train is full or a wait exceeded publication_wait_seconds.
