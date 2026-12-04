@@ -2348,6 +2348,72 @@ def review_x4_publish_after_down(tmp):
 
 
 @scenario
+def review_y1_up_behind_maintenance(tmp):
+    """Y1: up waits for a long maintenance hold instead of failing after seeding; a no-op up needs no maintenance lock."""
+    import fcntl
+    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=2, publication_wait=60)
+    file, path = f.yml('p')
+    with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint:
+        fcntl.flock(maint, fcntl.LOCK_EX)  # a long sweep
+        started = time.monotonic()
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 0 and 'up to date' in r.stdout and time.monotonic() - started < 2, \
+            ('a no-op up waited for the maintenance lock', r.returncode, r.stderr[-300:])
+        changed = f.tmp / 'changed.yml'
+        changed.write_text(project_yml('p', f.tmp / 'new-path'))
+        up = f.d.client('up', '-f', str(changed), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(5)  # longer than lock_timeout_seconds
+        assert up.poll() is None, ('up gave up behind the maintenance lock after seeding', up.returncode, up.stderr.read()[-400:])
+        fcntl.flock(maint, fcntl.LOCK_UN)
+    out, err = up.communicate(timeout=60)
+    assert up.returncode == 0 and f.epoch() == 2, (up.returncode, err[-400:])
+    assert good(f.p.cli('generation', '-project', 'p')).strip() == f.snap(f.main())
+    print('PASS: Y1 a no-op up takes no maintenance lock; a reseeding up waits behind a long hold and activates its seed', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_y2_unreadable_record(tmp):
+    """Y2: a publication that cannot read the project's record fails with its own diagnostic, not as 'project is down'."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    record = f.projects / 'p.json'
+    saved = record.read_bytes()
+    land = f.start(f.side('src/a.c', 'y2\n', 'y2'), 'src/a.c')
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        record.write_text('{not json')
+    finally:
+        release(tmp, 'train-before-publish')
+    code, err = finish(land)
+    record.write_bytes(saved)
+    assert f.main() == tip
+    assert code == 1 and 'cannot read the record' in err and 'is down' not in err, (code, err[-500:])
+    print('PASS: Y2 an unreadable project record fails the publication with exit 1 and says so', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_y3_sweep_bound(tmp):
+    """Y3: a sweep stops removing at sweep_timeout_seconds, releases the maintenance lock and reports what it left."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    good(p.build('true', '-commit', 'keep'))
+    for i in range(6):
+        good(p.build('true', '-generation', 'keep', '-commit', f'old{i}'))
+    started = time.monotonic()
+    r = p.cli('sweep', '-apply', 'keep')
+    took = time.monotonic() - started
+    assert r.returncode == 75 and 'sweep_timeout_seconds' in r.stderr and took < 5, (r.returncode, took, r.stdout, r.stderr[-400:])
+    left = [n for n in p.names() if n.startswith('old')]
+    assert left and len(left) < 6, left
+    good(p.build('true', '-generation', 'keep'))  # the maintenance lock is free again
+    assert '"msg":"sweep stopped at its bound"' in p.log.read_text()
+    print(f'PASS: Y3 the sweep stopped after {took:.1f}s at sweep_timeout_seconds=2, left {len(left)} snapshots and released the lock', flush=True)
+    p.stop()
+
+
+@scenario
 def review_proc_isolation(tmp):
     """A build cannot open /proc/PID/root, /fd or /cwd of the daemon or any other process of the service user."""
     f = project_fixture(tmp)
