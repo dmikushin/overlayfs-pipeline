@@ -75,7 +75,11 @@ type Config struct {
 	// RequestTimeoutSeconds bounds how long a client may take to send its
 	// request line.
 	RequestTimeoutSeconds int `json:"request_timeout_seconds"`
-	path                  string
+	// ReapIntervalSeconds is how often the daemon's reaper removes managed
+	// transient snapshots whose lease is free (it also runs at start and after
+	// every request).
+	ReapIntervalSeconds int `json:"reap_interval_seconds"`
+	path                string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
@@ -193,6 +197,9 @@ func (c *Config) validate() error {
 	if c.MaxClients < 1 {
 		problems = append(problems, "max_clients must be at least 1")
 	}
+	if c.ReapIntervalSeconds < 1 {
+		problems = append(problems, "reap_interval_seconds must be at least 1")
+	}
 	if c.RequestTimeoutSeconds < 1 {
 		problems = append(problems, "request_timeout_seconds must be at least 1")
 	}
@@ -242,6 +249,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
+	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	var protect, required stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
 	flags.Var(&required, "required-root", "named root that must exist before sweep or remove may run (repeatable)")

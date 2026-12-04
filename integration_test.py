@@ -1257,12 +1257,13 @@ class Daemon:
         self.control = p.root / 'run-control' / 'control.sock'
         self.control.parent.mkdir(exist_ok=True)
         self.err = p.root / 'daemon.err'
+        listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
         with open(self.err, 'a') as err:
             self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
-        while 'daemon listening' not in self.err.read_text():
+        while self.err.read_text().count('daemon listening') == listened:
             assert self.proc.poll() is None, f'daemon exited: {self.proc.returncode} {self.err.read_text()}'
             assert time.monotonic() < deadline, 'daemon did not listen'
             time.sleep(0.01)
@@ -2041,7 +2042,7 @@ def review_t5_request_reclaim(tmp):
     """T5: after a request ends, however it ends, the daemon removes that request's own transient snapshots."""
     import signal
     # No admission sweeps: they would reclaim abandoned snapshots too, and the check is that the daemon does it.
-    f = project_fixture(tmp, cleanup_timeout=1, maintenance_every=1000,
+    f = project_fixture(tmp, cleanup_timeout=1, maintenance_every=1000, reap_interval=1,
                         daemon_env={'BUILD_SNAPSHOTTER_TEST_FAULT': 'slow-prepare', 'BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS': '3'})
     seeded(f)
 
@@ -2127,8 +2128,7 @@ def review_u2_reap_after_daemon_kill(tmp):
     client.wait(30)
     wait_for(lambda: not [pid for pid in processes_mentioning(str(f.tmp)) if pid != f.d.proc.pid and b'sleep' in Path(f'/proc/{pid}/cmdline').read_bytes()]
              , 'request processes survived the daemon', 15)
-    f.d = Daemon(f.p, f.bs)
-    good(f.d.client('status'))
+    f.d = Daemon(f.p, f.bs)  # no request: only the daemon's start can trigger the reclaim
     deadline = time.monotonic() + 5
     while any(n.startswith('build-') for n in f.p.names()) and time.monotonic() < deadline:
         time.sleep(0.1)

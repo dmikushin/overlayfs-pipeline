@@ -46,9 +46,9 @@ MUTANTS = {
     'no_project_namespace': ('project.go', ' "OVERLAY_LAND_NAMESPACE="+p.name,', '', ['review_projects_isolated']),
     'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
     # R5: request supervisor.
-    'no_request_reclaim': ('daemon.go', '\treclaimRequest(cfg, request)\n', '', ['review_t5_request_reclaim']),
-    'reclaim_ignores_inflight': ('reclaim.go', '\twaitCalls(id)\n', '', ['review_t5_request_reclaim']),
-    'snapshot_id_random': ('reclaim.go', '\t\treturn id + newID()[:16]', '\t\treturn newID()', ['review_t5_request_reclaim']),
+    'reaper_not_at_start': ('reaper.go', '\tr.trigger()\n\tgo func() {', '\tgo func() {', ['review_u2_reap_after_daemon_kill']),
+    'reaper_not_after_request': ('daemon.go', '\treap.trigger()\n', '\t_ = reap\n', ['review_u2_hung_prepare']),
+    'reaper_not_periodic': ('reaper.go', '\t\t\tcase <-ticker.C:\n', '', ['review_t5_request_reclaim']),
     'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {', '\tif false {', ['review_s5_supervisor_killed', 'review_t5_request_reclaim']),
     'request_no_pid_namespace': ('supervisor.go', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID,', 'syscall.CLONE_NEWUSER,',
                                  ['review_r5_supervisor', 'review_s5_supervisor_killed']),

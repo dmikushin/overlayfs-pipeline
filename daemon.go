@@ -237,6 +237,7 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 	if err != nil {
 		return err
 	}
+	reap := startReaper(ctx, cfg)
 	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
 	// Shutdown closes the listener and every connection, idle or not, so no
 	// peer keeps a stopped daemon alive.
@@ -304,7 +305,7 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 				mu.Unlock()
 				<-slots
 			}()
-			handle(ctx, cfg, self, conn)
+			handle(ctx, cfg, self, conn, reap)
 		}()
 	}
 }
@@ -383,7 +384,7 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	return req, files, nil
 }
 
-func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
+func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, reap *reaper) {
 	defer conn.Close()
 	var cred *unix.Ucred
 	if raw, err := conn.SyscallConn(); err == nil {
@@ -393,10 +394,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		logger.Error("client request refused: no peer credentials")
 		return
 	}
-	// Known before the command starts: its transient snapshots carry it, and
-	// the daemon reclaims them by it after the request ends.
-	request := newID()[:16]
-	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "request", request)
+	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "request", newID()[:12])
 	// Written within a deadline, so a client that never reads its reply
 	// (which may quote the client's own oversized request) cannot hold this
 	// handler and its slot.
@@ -430,7 +428,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 	cmd := exec.Command(self, argv...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
-	cmd.Env = append(os.Environ(), requestEnv+"="+request)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -473,9 +470,9 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 	}
 	log.Info("client request finished", "argv", req.Argv, "exit", code)
 	reply(controlReply{Exit: code})
-	// Every process of the request is gone (its PID namespace ended with the
-	// supervisor): reclaim what it left, whatever ended it.
-	reclaimRequest(cfg, request)
+	// The request's processes are gone (its PID namespace ended): let the
+	// reaper remove what it left, without waiting here.
+	reap.trigger()
 }
 
 // terminate sends SIGTERM to the request's supervisor, which passes it to
