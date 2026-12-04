@@ -244,7 +244,12 @@ if [[ ${1:-} == --phase ]]; then
             say "the change of $commit (its diff against $parent) is already contained in $base; nothing to land"
             exit 0
         fi
-        candidate=$(git -C "$repo" show -s --format=%B "$commit" | GIT_AUTHOR_NAME=$(git -C "$repo" show -s --format=%an "$commit") GIT_AUTHOR_EMAIL=$(git -C "$repo" show -s --format=%ae "$commit") GIT_AUTHOR_DATE=$(git -C "$repo" show -s --format=%aI "$commit") git -C "$repo" commit-tree "$tree" -p "$base")
+        # The committer is the change's own committer unless the environment
+        # names one: the service user has no Git identity of its own.
+        candidate=$(git -C "$repo" show -s --format=%B "$commit" | GIT_AUTHOR_NAME=$(git -C "$repo" show -s --format=%an "$commit") GIT_AUTHOR_EMAIL=$(git -C "$repo" show -s --format=%ae "$commit") GIT_AUTHOR_DATE=$(git -C "$repo" show -s --format=%aI "$commit") \
+            GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-$(git -C "$repo" show -s --format=%cn "$commit")} \
+            GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-$(git -C "$repo" show -s --format=%ce "$commit")} \
+            git -C "$repo" commit-tree "$tree" -p "$base")
         say "prepared source=$commit candidate=$candidate parent=$base ref=$ref"
         printf '%s git-%s\n' "$candidate" "$candidate"
         ;;

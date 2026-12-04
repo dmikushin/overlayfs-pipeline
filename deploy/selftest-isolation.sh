@@ -225,7 +225,7 @@ refusals=""
 for argv in "serve" "init -config /x" "remove -apply git-x"; do
     # shellcheck disable=SC2086
     reply=$(as_client python3 "$here/control-request.py" "$ctl" $argv)
-    grep -q '"exit": 2' <<<"$reply" && grep -q 'not allowed' <<<"$reply" || refusals+="$argv -> $reply; "
+    grep -q '"exit":2' <<<"$reply" && grep -q 'not allowed' <<<"$reply" || refusals+="$argv -> $reply; "
 done
 if [[ -z $refusals ]]; then record allowlist 0 "serve, init, remove -apply refused with exit 2"; else record allowlist 1 "$refusals"; fi
 
