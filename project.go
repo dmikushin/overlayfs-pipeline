@@ -49,10 +49,18 @@ const publishedRef = "refs/heads/published"
 var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 type projectFile struct {
-	Version  int          `yaml:"version"`
-	Project  string       `yaml:"project"`
-	Landing  *landingSpec `yaml:"landing"`
-	Worktree any          `yaml:"worktree"` // reserved: refused until implemented
+	Version  int           `yaml:"version"`
+	Project  string        `yaml:"project"`
+	Landing  *landingSpec  `yaml:"landing"`
+	Worktree *worktreeSpec `yaml:"worktree"`
+}
+
+// worktreeSpec declares worktree mode: development trees mounted by clients
+// (fuse-overlayfs, as themselves) over the service's source-layer chain.
+type worktreeSpec struct {
+	Root  string `yaml:"root"`  // where mountpoints are created; under config project_paths
+	Name  string `yaml:"name"`  // mountpoint name pattern, exactly one {name}, no "/"
+	Quota string `yaml:"quota"` // optional: bytes of the project's lower layers
 }
 
 type landingSpec struct {
@@ -99,8 +107,38 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			problems = append(problems, fmt.Sprintf("project %q starts with %s, a reserved snapshot prefix", file.Project, prefix))
 		}
 	}
-	if file.Worktree != nil {
-		problems = append(problems, "worktree: not implemented yet")
+	if w := file.Worktree; w != nil {
+		if cfg.WorktreeLayers == "" {
+			problems = append(problems, fmt.Sprintf("worktree: config %s has no worktree_layers directory", cfg.path))
+		}
+		if !absolute(w.Root) {
+			problems = append(problems, fmt.Sprintf("worktree.root %q must be an absolute canonical path", w.Root))
+		} else if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return w.Root == prefix || strings.HasPrefix(w.Root, prefix+"/") }) {
+			problems = append(problems, fmt.Sprintf("worktree.root %q is not under an allowed prefix (config project_paths: %s)", w.Root, strings.Join(cfg.ProjectPaths, " ")))
+		} else {
+			// The root may hold the pipeline's directories (/dev/shm holds the
+			// store), but never lie inside one, and none of them may be named
+			// like a worktree mountpoint.
+			pre, post, _ := strings.Cut(w.Name, "{name}")
+			for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
+				if own == "" || own == "." {
+					continue
+				}
+				if w.Root == own || strings.HasPrefix(w.Root, own+"/") {
+					problems = append(problems, fmt.Sprintf("worktree.root %q lies inside the pipeline's directory %s", w.Root, own))
+				} else if base := filepath.Base(own); filepath.Dir(own) == w.Root && strings.HasPrefix(base, pre) && strings.HasSuffix(base, post) {
+					problems = append(problems, fmt.Sprintf("the pipeline's directory %s is named like a worktree of pattern %q", own, w.Name))
+				}
+			}
+		}
+		if strings.Count(w.Name, "{name}") != 1 || strings.Contains(w.Name, "/") || strings.HasPrefix(w.Name, ".") {
+			problems = append(problems, fmt.Sprintf("worktree.name %q must contain {name} exactly once, no \"/\" and not start with \".\"", w.Name))
+		}
+		if w.Quota != "" {
+			if _, err := parseSize(w.Quota); err != nil {
+				problems = append(problems, fmt.Sprintf("worktree.quota: %v", err))
+			}
+		}
 	}
 	if l := file.Landing; l != nil {
 		if !absolute(l.Path) {

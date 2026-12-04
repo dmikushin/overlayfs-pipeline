@@ -1,0 +1,148 @@
+package main
+
+// Worktree mode (COMPOSE-DESIGN.md, "Two modes in one service"): agents'
+// development trees are fuse-overlayfs mounts that the CLIENT makes as itself
+// (squash_to_uid/gid of the caller) over a chain of source layers the SERVICE
+// owns: a flat base (export of a commit of the canonical repository) plus one
+// delta layer per commit, each verified against `git ls-tree` before it is
+// marked complete, and a registry of the worktrees using them, so gc removes
+// only unused layers. The logic lives in worktree.py, installed next to the
+// binary (taken over from overlay-worktree's `wt`); this file only wires it:
+//
+//	worktree ...   client side, never through the daemon: runs
+//	               `worktree.py client ...` as the caller
+//	wtchain ...    service side, a client command the daemon runs as the
+//	               service: `worktree.py service ...` with the project's
+//	               settings in the environment
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
+
+var (
+	worktreeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	// Operations a client may request; extend (the published line's deltas),
+	// gc -apply and compact are run by the daemon itself or an operator.
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact)$`)
+)
+
+func worktreeScript() (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	script := filepath.Join(filepath.Dir(self), "worktree.py")
+	if _, err := os.Stat(script); err != nil {
+		return "", fmt.Errorf("worktree.py is installed next to the binary: %w", err)
+	}
+	return script, nil
+}
+
+// worktreeClient replaces this process with the client side of worktree mode.
+func worktreeClient(args []string) error {
+	script, err := worktreeScript()
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self)
+	return syscall.Exec("/usr/bin/python3", append([]string{"python3", script, "client"}, args...), env)
+}
+
+// wtchain runs one service-side operation of worktree mode as the service.
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool) error {
+	if !wtchainOps.MatchString(op) {
+		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
+	}
+	p, err := loadProject(cfg, name)
+	if err != nil {
+		return err
+	}
+	w := p.file.Worktree
+	if w == nil {
+		if op == "extend" || op == "compact" {
+			return nil // nothing to maintain for a project without worktree mode
+		}
+		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
+	}
+	script, err := worktreeScript()
+	if err != nil {
+		return err
+	}
+	uid := os.Getenv(peerUIDEnv)
+	if uid == "" {
+		uid = strconv.Itoa(os.Getuid()) // an operator's direct call
+	}
+	quota := uint64(0)
+	if w.Quota != "" {
+		quota, _ = parseSize(w.Quota)
+	}
+	args := []string{script, "service", op}
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}} {
+		if kv[1] != "" {
+			args = append(args, kv[0], kv[1])
+		}
+	}
+	if apply {
+		args = append(args, "--apply")
+	}
+	cmd := exec.Command("/usr/bin/python3", args...)
+	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
+		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
+		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
+	return cmd.Run()
+}
+
+// flagValue returns the value of -name (or --name) in args, "" when absent.
+func flagValue(args []string, name string) string {
+	for i, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if strings.TrimLeft(arg, "-") == name && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// extendWorktreeChain appends the published line's new commits to the
+// project's worktree chain, compacts it and collects unused layers, as the
+// service, after a landing.
+// Its failures are logged; the next landing or `ensure` retries.
+func extendWorktreeChain(cfg *Config, self, name string) {
+	if name == "" {
+		return
+	}
+	// gc -apply removes only chains and layers no registered worktree uses.
+	for _, op := range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}} {
+		cmd := exec.Command(self, append([]string{"wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)...)
+		cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				logger.Error("worktree chain maintenance after a landing failed", "project", name, "op", op[0], "exit", exit.ExitCode(), "output", string(out))
+			} else {
+				logger.Error("worktree chain maintenance after a landing failed", "project", name, "op", op[0], "error", err)
+			}
+			return
+		}
+	}
+}

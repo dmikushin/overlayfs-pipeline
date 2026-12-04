@@ -43,7 +43,7 @@ const (
 // before anything runs. Operator-only (sudo -u the service user, with
 // -config): serve, init, run, pin, train, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "project", "status", "list", "head", "sweep"}
+var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "project", "status", "list", "head", "sweep", "wtchain"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -103,6 +103,10 @@ var requestSchemas = map[string]requestSchema{
 	"head":   {},
 	// A sweep plan only.
 	"sweep": {positional: onlyNames("root", 0, 64)},
+	// wtchain: the service side of worktree mode (worktree.go). gc and
+	// compact through the socket are plans only; -apply is the operator's.
+	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
+		"name": worktreeName, "chain": chainID}, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -430,6 +434,9 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	argv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),
 		self, req.Argv[0], "-config", cfg.path}, req.Argv[1:]...)
 	cmd := exec.Command(self, argv...)
+	// The worktree registry records who registered a worktree; the peer's
+	// uid comes from the kernel (SO_PEERCRED), never from the request.
+	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -474,6 +481,11 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	}
 	log.Info("client request finished", "argv", req.Argv, "exit", code)
 	reply(controlReply{Exit: code})
+	if req.Argv[0] == "land" && code == 0 {
+		// A publication appends the published commit's delta layer to the
+		// project's worktree source chain (and compacts it), in the background.
+		go extendWorktreeChain(cfg, self, flagValue(req.Argv[1:], "project"))
+	}
 	// The request's processes are gone (its PID namespace ended): let the
 	// reaper remove what it left, without waiting here.
 	reap.trigger()

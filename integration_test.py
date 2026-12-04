@@ -13,6 +13,8 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -715,7 +717,7 @@ def release_dir(tmp):
     release = Path(tmp) / 'release'
     release.mkdir()
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'overlay-land.sh', here / 'nmcensus.sh', here / 'nmcensus.py'):
+    for src in (binary, here / 'overlay-land.sh', here / 'nmcensus.sh', here / 'nmcensus.py', here / 'worktree.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     return release / binary.name
@@ -990,7 +992,7 @@ def compose_project_file(tmp):
             (project_yml('p', '/etc/elsewhere'), 'not under an allowed prefix'),
             (project_yml('p', path).replace('tools/pipeline-seed.sh', '../seed.sh'), 'without ..'),
             (project_yml('p', path).replace('tools/pipeline-verify.sh', '/bin/true'), 'relative path'),
-            (project_yml('p', path) + 'worktree:\n  root: /dev/shm\n', 'worktree: not implemented yet'),
+            (project_yml('p', path) + 'worktree:\n  root: /dev/shm\n  name: w-{name}\n', 'has no worktree_layers directory'),
             (project_yml('P!', path), 'must match'),
             (project_yml('p', f.p.backend / 'x'), 'overlaps the pipeline'),
             ('version: 2\nproject: p\n', 'version must be 1')):
@@ -2240,6 +2242,670 @@ disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime
             daemon.terminate()
     p.stop()
     print('PASS: containerd proxy registration', flush=True)
+
+
+# ============================================================ worktree mode
+# Scenarios taken over from overlay-worktree's integration_test.py (real FUSE
+# mounts in disposable directories), adapted to the service's source chains,
+# plus the chain, gc, compaction, squash and import checks.
+WT_FUSE = os.environ.get('WT_TEST_FUSE', os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs'))
+WT_FUSE_BROKEN = os.environ.get('WT_TEST_FUSE_BROKEN', '/usr/bin/fuse-overlayfs')
+LEGACY_WT = Path(__file__).resolve().parent / 'tests' / 'legacy_wt.py'
+
+
+def wt_yml(name, root, extra=''):
+    return f'version: 1\nproject: {name}\nworktree:\n  root: {root}\n  name: w-{{name}}-src\n{extra}'
+
+
+def git_state(w):
+    """Independent copy of what import must preserve."""
+    def g(*a):
+        return subprocess.run(['git', '-C', w, *a], capture_output=True, text=True,
+                              env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).stdout
+    return {'head': g('rev-parse', 'HEAD'), 'symref': g('symbolic-ref', '-q', 'HEAD'),
+            'status': g('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
+            'diff': g('diff', '--binary'), 'cached': g('diff', '--cached', '--binary'),
+            'reflog': g('log', '-g', '--format=%H %gs', 'HEAD'),
+            'stash': g('stash', 'list', '--format=%H'), 'index': g('ls-files', '--stage', '-v')}
+
+
+def tree_content(root):
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        for n in dirnames + filenames:
+            full = os.path.join(dirpath, n)
+            p = n if rel == '.' else f'{rel}/{n}'
+            st = os.lstat(full)
+            if os.path.islink(full):
+                out[p] = ('l', os.readlink(full))
+            elif os.path.isdir(full):
+                out[p] = ('d', st.st_mode & 0o7777)
+            elif not stat.S_ISREG(st.st_mode):
+                out[p] = ('special', st.st_mode, st.st_rdev)
+            else:
+                out[p] = ('f', os.lstat(full).st_mode & 0o7777, open(full, 'rb').read())
+    return out
+
+
+def dir_digest(root):
+    """Content of a directory tree (paths, modes, bytes) as one value."""
+    return sorted(tree_content(root).items())
+
+
+def fuse_pid(path):
+    for p in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            cmd = open(f'/proc/{p}/cmdline', 'rb').read().split(b'\0')
+        except OSError:
+            continue
+        if cmd and os.path.basename(cmd[0]).startswith(b'fuse-overlayfs') and str(path).encode() in cmd:
+            return int(p)
+    return None
+
+
+def rename_save(path, text):
+    """Save the way editors and the Edit tool do: write a temp, rename over."""
+    tmp = str(path) + '.tmp-save'
+    with open(tmp, 'w') as f:
+        f.write(text)
+    os.rename(tmp, path)
+
+
+class WorktreeFixture:
+    """A pipeline with worktree_layers and a daemon; project `wp` declares only
+    `worktree:`; the user's repository is the project's source."""
+
+    def __init__(self, tmp, name='wp', layers=True, yml_extra=''):
+        self.tmp = Path(tmp)
+        self.bs = release_dir(self.tmp)
+        self.projects = self.tmp / 'projects'
+        settings = {'worktree_layers': self.tmp / 'layers'} if layers else {}
+        self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
+        self.d = Daemon(self.p, self.bs)
+        self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                         GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+        self.d.env.update({k: v for k, v in self.genv.items() if k.startswith('GIT_')})
+        self.name = name
+        self.root = self.tmp / 'wt'
+        self.root.mkdir()
+        self.uppers = self.tmp / 'uppers'
+        self.layers = self.tmp / 'layers' / name
+        self.user = self.tmp / 'user'
+        self.make_source()
+        self.yml = self.tmp / f'{name}.yml'
+        self.yml.write_text(wt_yml(name, self.root, yml_extra))
+        if layers:
+            good(self.d.client('up', '-f', str(self.yml), '--source', str(self.user)))
+        self.canonical = self.projects / f'{name}.git'
+        if layers:
+            self.chain('ensure')  # the published tip's chain, as the first create makes it
+        self.wenv = dict(self.d.env, OVERLAYFS_PIPELINE_PROJECT=name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                         OVERLAYFS_PIPELINE_WT_UPPERS=str(self.uppers))
+
+    def git(self, where, *args, check=True):
+        r = subprocess.run(['git', '-C', where, *args], env=self.genv, text=True, capture_output=True)
+        if check:
+            assert r.returncode == 0, (args, r.stderr)
+        return r.stdout.strip()
+
+    def make_source(self):
+        u = self.user
+        self.git(self.tmp, 'init', '-q', '-b', 'main', str(u))
+        for d in ('a/b', 'examples/deep/x', 'third_party/boost/include'):
+            (u / d).mkdir(parents=True)
+        for i in range(30):
+            (u / 'a/b' / f'f{i}.cpp').write_text(f'int f{i}() {{ return {i}; }}\n')
+        for i in range(20):
+            (u / 'examples/deep/x' / f'e{i}.txt').write_text('e' * 4096)
+            (u / 'third_party/boost/include' / f'h{i}.hpp').write_text('// header\n' * 200)
+        os.symlink('a/b/f1.cpp', u / 'link.cpp')
+        # Bulk, so that a few small deltas stay under 5% of the base (compaction).
+        (u / 'bulk.bin').write_bytes(os.urandom(16 << 20))
+        (u / 'top.txt').write_text('top\n')
+        (u / 'run.sh').write_text('#!/bin/sh\n')
+        (u / 'run.sh').chmod(0o755)
+        (u / '.gitignore').write_text('*.o\n')
+        self.git(u, 'add', '-A')
+        # A gitlink, the way submodules appear in the tree.
+        self.git(u, 'update-index', '--add', '--cacheinfo', '160000,' + '1' * 40 + ',third_party/zlib')
+        self.git(u, 'commit', '-q', '-m', 'base')
+        self.base = self.git(u, 'rev-parse', 'HEAD')
+
+    def wt(self, *args, check=True, env=None, cwd=None):
+        r = subprocess.run([self.bs, 'worktree', *args], env={**self.wenv, **(env or {})}, text=True,
+                           capture_output=True, cwd=cwd or self.user)
+        if check:
+            assert r.returncode == 0, (args, r.returncode, r.stdout, r.stderr)
+        return r
+
+    def chain(self, op, *args, check=True):
+        """The service side as an operator runs it (-config)."""
+        r = self.p.cli('wtchain', '-project', self.name, '-op', op, *args)
+        if check:
+            assert r.returncode == 0, (op, r.returncode, r.stdout, r.stderr)
+        return [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+
+    def path(self, name):
+        return self.root / f'w-{name}-src'
+
+    def status(self, name):
+        return json.loads(self.wt('status', name, check=False).stdout)
+
+    def publish(self, change, msg):
+        """A commit on the published line (as the train would), then the
+        post-landing maintenance the daemon runs."""
+        change(self.user)
+        self.git(self.user, 'add', '-A')
+        self.git(self.user, 'commit', '-q', '-m', msg)
+        oid = self.git(self.user, 'rev-parse', 'HEAD')
+        self.git(self.user, 'push', '-q', str(self.canonical), f'HEAD:refs/heads/published')
+        self.chain('extend')
+        return oid
+
+    def finish(self):
+        """Leave nothing mounted under the fixture."""
+        with open('/proc/self/mountinfo') as f:
+            for line in f:
+                mp = line.split()[4]
+                if mp.startswith(str(self.tmp) + '/'):
+                    subprocess.run(['fusermount3', '-u', '-z', mp], capture_output=True)
+        self.d.stop()
+
+
+@scenario
+def worktree_project_file(tmp):
+    """worktree: section strict validation; refused without config worktree_layers."""
+    f = WorktreeFixture(tmp)
+    bad = f.tmp / 'bad.yml'
+    for text, message in (
+            (wt_yml('wp', f.root, '  surprise: 1\n'), 'field surprise not found'),
+            (wt_yml('wp', '/etc/elsewhere'), 'not under an allowed prefix'),
+            (wt_yml('wp', f.root).replace('w-{name}-src', 'w-src'), 'must contain {name} exactly once'),
+            (wt_yml('wp', f.root).replace('w-{name}-src', 'a/w-{name}'), 'must contain {name} exactly once'),
+            (wt_yml('wp', f.root, '  quota: lots\n'), 'worktree.quota'),
+            (wt_yml('wp', f.p.state / 'x'), 'lies inside the pipeline'),
+            (wt_yml('wp', f.tmp).replace('w-{name}-src', "'{name}'"), 'is named like a worktree')):
+        bad.write_text(text)
+        r = f.d.client('up', '-f', str(bad))
+        assert r.returncode == 2 and message in r.stderr, (message, r.returncode, r.stderr[-400:])
+    good(f.d.client('up', '-f', str(f.yml)))
+    assert 'worktree:' in good(f.d.client('config', 'wp'))
+    info = f.chain('info')[0]
+    assert info['root'] == str(f.root) and info['published'] == f.base, info
+    (Path(tmp) / 'nolayers').mkdir()
+    g = WorktreeFixture(Path(tmp) / 'nolayers', layers=False)
+    r = g.d.client('up', '-f', str(g.yml), '--source', str(g.user))
+    assert r.returncode == 2 and 'has no worktree_layers' in r.stderr, r.stderr
+    print('PASS: worktree section validated strictly; refused without worktree_layers', flush=True)
+    # Operator-only forms are refused through the socket.
+    for argv in (['wtchain', '-project', 'wp', '-op', 'gc', '-apply'], ['wtchain', '-project', 'wp', '-op', 'extend'],
+                 ['wtchain', '-project', 'wp', '-op', 'compact']):
+        reply = f.d.raw(argv)
+        assert reply['exit'] == 2 and 'not allowed' in reply['error'], (argv, reply)
+    print('PASS: gc -apply, extend and compact are refused from clients', flush=True)
+    g.finish()
+    f.finish()
+
+
+@scenario
+def worktree_lifecycle(tmp):
+    """create/status/commit/share/remove/recover/lock/rm -rf/rename-save (taken over from wt)."""
+    f = WorktreeFixture(tmp)
+    try:
+        out = f.wt('create', 'alpha').stdout
+        assert 'worktree=' in out and f'base={f.base}' in out, out
+        a = f.path('alpha')
+        s = f.status('alpha')
+        assert s['health'] == 'ok' and s['changed'] == 0 and s['deleted'] == 0 and s['locked'] is True, s
+        assert os.path.islink(a / 'link.cpp') and os.path.isdir(a / 'third_party/zlib')
+        assert os.access(a / 'run.sh', os.X_OK)
+        print('PASS: create gives a clean, locked worktree with symlinks, gitlink dirs, exec bits', flush=True)
+
+        layers_before = dir_digest(f.layers / 'layers')
+        with open(a / 'a/b/f3.cpp', 'a') as fh:
+            fh.write('// edit\n')
+        (a / 'a/new_unit.cpp').write_text('int n() { return 1; }\n')
+        f.git(a, 'add', 'a/new_unit.cpp', 'a/b/f3.cpp')
+        f.git(a, 'commit', '-q', '-m', 'edit')
+        assert f.git(a, 'status', '--porcelain') == ''
+        s = f.status('alpha')
+        assert s['upper_bytes'] < 2 * 1024 * 1024, s
+        assert dir_digest(f.layers / 'layers') == layers_before, 'an edit leaked into the service layers'
+        upper = f.uppers / 'alpha' / 'upper'
+        assert all(os.lstat(os.path.join(d, n)).st_uid == os.getuid()
+                   for d, ds, fs in os.walk(upper) for n in ds + fs)
+        print('PASS: edits stay in the caller-owned upper; the layers are unchanged', flush=True)
+
+        f.wt('create', 'beta', '--base', f.base)
+        b = f.path('beta')
+        assert '// edit' not in (b / 'a/b/f3.cpp').read_text(), 'alpha edit visible in beta'
+        assert f.status('beta')['chain'] == f.status('alpha')['chain']
+        reg = f.chain('list')
+        assert {e['name'] for e in reg} == {'alpha', 'beta'} and all(e['uid'] == os.getuid() for e in reg), reg
+        print('PASS: a second worktree shares the chain; both are registered with the caller uid', flush=True)
+
+        # remove: unlanded HEAD refused; a dirty tree refused; a holder refused.
+        r = f.wt('remove', 'alpha', check=False)
+        assert r.returncode == 2 and 'no branch or tag' in r.stderr, r.stderr
+        (b / 'dirty.txt').write_text('x\n')
+        r = f.wt('remove', 'beta', check=False)
+        assert r.returncode == 2 and 'uncommitted changes' in r.stderr, r.stderr
+        os.remove(b / 'dirty.txt')
+        holder = subprocess.Popen(['sleep', '30'], cwd=b)
+        try:
+            r = f.wt('remove', 'beta', check=False)
+            assert r.returncode == 75 and 'in use by' in r.stderr, r.stderr
+        finally:
+            holder.kill()
+            holder.wait()
+        f.wt('remove', 'alpha', '--discard')
+        assert not os.path.exists(a) and not os.path.exists(f.uppers / 'alpha')
+        assert 'w-alpha-src' not in f.git(f.user, 'worktree', 'list')
+        assert {e['name'] for e in f.chain('list')} == {'beta'}
+        print('PASS: remove refuses unlanded, dirty and held worktrees; --discard removes and unregisters', flush=True)
+
+        # Busy peer copy in another mount namespace: lazy detach.
+        holder = subprocess.Popen(['unshare', '-rm', '--propagation', 'unchanged', 'sh', '-c', f'cd {b} && sleep 3'])
+        time.sleep(0.5)
+        try:
+            plain = subprocess.run(['fusermount3', '-u', str(b)], capture_output=True, text=True)
+            assert plain.returncode != 0 and 'busy' in plain.stderr.lower(), f'control did not reproduce EBUSY: {plain.stderr}'
+            f.wt('remove', 'beta', '--discard')
+            assert not os.path.exists(b), 'worktree still present after remove'
+        finally:
+            holder.wait()
+        print('PASS: a busy copy in another mount namespace does not block remove (EBUSY control reproduced)', flush=True)
+
+        # Recover after the daemon's death.
+        f.wt('create', 'eps')
+        e = f.path('eps')
+        os.kill(fuse_pid(e), 9)
+        time.sleep(0.3)
+        s = f.status('eps')
+        assert s['mount'] == 'stale' and s['health'] == 'needs-recover', s
+        assert 'remounted' in f.wt('recover', 'eps').stdout
+        assert f.status('eps')['health'] == 'ok'
+        f.wt('remove', 'eps', '--discard')
+        print('PASS: recover remounts a worktree whose daemon died', flush=True)
+
+        # git worktree remove --force: without the lock it empties the view (control);
+        # with it git refuses and names our remove.
+        f.wt('create', 'q2c')
+        w = f.path('q2c')
+        f.git(f.user, 'worktree', 'unlock', str(w))
+        r = subprocess.run(['git', '-C', f.user, 'worktree', 'remove', '--force', str(w)], capture_output=True, text=True)
+        assert r.returncode != 0 and 'busy' in r.stderr.lower(), r.stderr
+        assert not os.path.exists(w / '.git'), '.git survived'
+        assert f.status('q2c')['health'].startswith('orphaned')
+        r = f.wt('recover', 'q2c', check=False)
+        assert r.returncode == 2 and 'no git registration' in r.stderr, r.stderr
+        f.wt('remove', 'q2c', '--discard')
+        f.wt('create', 'q2l')
+        w = f.path('q2l')
+        r = subprocess.run(['git', '-C', f.user, 'worktree', 'remove', '--force', str(w)], capture_output=True, text=True)
+        assert r.returncode != 0 and 'worktree remove' in r.stderr and 'locked' in r.stderr, r.stderr
+        f.git(f.user, 'worktree', 'prune')
+        assert os.path.exists(w / '.git')
+        f.git(f.user, 'worktree', 'unlock', str(w))
+        assert 'locked' in f.wt('recover', 'q2l').stdout and f.status('q2l')['locked'] is True
+        print('PASS: the worktree lock makes git refuse remove --force (control without it empties the view)', flush=True)
+
+        # rm -rf through the mount is flagged.
+        r = subprocess.run(['rm', '-rf', str(w)], capture_output=True, text=True)
+        assert r.returncode != 0 and 'busy' in r.stderr.lower(), r.stderr
+        s = f.status('q2l')
+        assert s['health'].startswith('broken') and s['top_level_whiteouts'] > 0, s
+        r = f.wt('verify', check=False)
+        assert r.returncode == 1 and 'q2l: broken' in r.stdout, r.stdout
+        f.wt('remove', 'q2l', '--discard')
+        assert f.wt('verify').returncode == 0
+        print('PASS: rm -rf through the mount is reported broken by status and verify', flush=True)
+
+        # Rename-over saves then checkout / reset (the 23:00 defect), in a subdirectory and at the root.
+        f.wt('create', 'rs')
+        w = f.path('rs')
+        for rel in ('a/b/f12.cpp', 'top.txt'):
+            orig = (w / rel).read_text()
+            for i in range(3):
+                rename_save(w / rel, orig + f'// save {i}\n')
+                f.git(w, 'commit', '-q', '-am', f'save {i}')
+                r = subprocess.run(['git', '-C', w, 'checkout', 'HEAD~1', '--', rel], capture_output=True, text=True)
+                assert r.returncode == 0, f'{rel} cycle {i}: {r.stderr}'
+                f.git(w, 'checkout', 'HEAD', '--', rel)
+            rename_save(w / rel, 'x\n')
+            os.remove(w / rel)
+            assert not os.path.exists(w / rel), f'{rel}: deleted file resurrected'
+            f.git(w, 'checkout', '--', rel)
+        r = subprocess.run(['git', '-C', w, 'reset', '--hard', 'HEAD~2'], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        f.wt('remove', 'rs', '--discard')
+        print('PASS: rename-over saves, checkout and reset work at the root and in subdirectories', flush=True)
+
+        # A fuse-overlayfs that resurrects lower files is refused.
+        if os.path.exists(WT_FUSE_BROKEN) and os.path.realpath(WT_FUSE_BROKEN) != os.path.realpath(WT_FUSE):
+            r = f.wt('create', 'broken', env={'OVERLAYFS_PIPELINE_FUSE': WT_FUSE_BROKEN}, check=False)
+            assert r.returncode == 2 and 'resurrects' in r.stderr, r.stderr
+            assert not os.path.exists(f.path('broken'))
+            assert 'broken' not in {e['name'] for e in f.chain('list')}
+            print(f'PASS: {WT_FUSE_BROKEN} is refused by the self-test, nothing left behind', flush=True)
+        r = f.wt('create', '../evil', check=False)
+        assert r.returncode == 2 and 'bad name' in r.stderr, r.stderr
+    finally:
+        f.finish()
+
+
+def deep_changes(f):
+    """Published commits that exercise every kind of delta."""
+    commits = []
+    commits.append(f.publish(lambda u: (os.remove(u / 'a/b/f5.cpp'), (u / 'a/b/f6.cpp').write_text('six\n')), 'delete and edit'))
+    commits.append(f.publish(lambda u: (shutil.rmtree(u / 'examples'), (u / 'examples').write_text('now a file\n')), 'dir -> file'))
+    commits.append(f.publish(lambda u: (os.remove(u / 'top.txt'), (u / 'top.txt').mkdir(), (u / 'top.txt/inner').write_text('i\n')), 'file -> dir'))
+    commits.append(f.publish(lambda u: (shutil.rmtree(u / 'third_party/boost'), os.symlink('a', u / 'third_party/boost')), 'dir -> symlink'))
+    commits.append(f.publish(lambda u: ((u / 'run.sh').chmod(0o644), (u / 'a/b/f7.cpp').chmod(0o755)), 'modes'))
+    return commits
+
+
+@scenario
+def worktree_chain_depth(tmp):
+    """Delta layers per published commit; a worktree on a chain of depth > 1; writes at the root and in subdirectories."""
+    f = WorktreeFixture(tmp)
+    try:
+        commits = deep_changes(f)
+        info = f.chain('ensure', '-base', commits[-1])[0]
+        assert len(info['layers']) == len(commits) + 1, info
+        assert info['layers'][0] == f'base-{f.base}' and info['layers'][1].startswith('delta-'), info
+        print(f'PASS: {len(commits)} publications appended {len(commits)} verified delta layers', flush=True)
+        assert all(r['verify'] == 'ok' for r in f.chain('verify'))
+        f.wt('create', 'deep')
+        w = f.path('deep')
+        s = f.status('deep')
+        assert s['health'] == 'ok' and s['depth'] == len(commits) + 1 and s['untracked'] == 0, s
+        assert (w / 'examples').is_file() and (w / 'top.txt/inner').exists() and os.path.islink(w / 'third_party/boost')
+        assert not os.path.exists(w / 'a/b/f5.cpp') and not os.access(w / 'run.sh', os.X_OK)
+        print('PASS: the view of a depth-6 chain is the published tree (git status clean, no untracked)', flush=True)
+        layers_before = dir_digest(f.layers / 'layers')
+        for d in (w, w / 'a/b'):
+            name = 'f8.cpp' if d != w else 'link.cpp'
+            (d / 'created').write_text('c\n')
+            with open(d / ('f9.cpp' if d != w else '.gitignore'), 'a') as fh:
+                fh.write('# edit\n')
+            os.rename(d / 'created', d / 'moved')
+            rename_save(d / name, 'over\n')
+            os.unlink(d / name)
+            assert not os.path.lexists(d / name), f'{d}/{name} resurrected'
+            fd = os.open(d / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            os.unlink(d / name)
+            os.unlink(d / 'moved')
+        os.remove(w / 'a/b/f10.cpp')
+        st = f.git(w, 'status', '--porcelain')
+        assert ' D a/b/f10.cpp' in st and ' D a/b/f8.cpp' in st and ' D link.cpp' in st and 'moved' not in st, st
+        f.git(w, 'checkout', '--', '.')
+        assert f.git(w, 'status', '--porcelain') == '', f.git(w, 'status', '--porcelain')
+        assert dir_digest(f.layers / 'layers') == layers_before
+        print('PASS: edit, create, rename, rename-over-then-unlink, O_EXCL recreate and delete at the root and in a subdirectory; checkout restores; layers unchanged', flush=True)
+        f.wt('remove', 'deep', '--discard')
+        # A layer that misses a whiteout is caught before it is marked complete.
+        (f.user / 'a/b/f12.cpp').unlink()
+        f.git(f.user, 'commit', '-qam', 'delete f12')
+        oid = f.git(f.user, 'rev-parse', 'HEAD')
+        f.git(f.user, 'push', '-q', str(f.canonical), 'HEAD:refs/heads/published')
+        r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', 'wp', '-op', 'ensure', '-base', oid],
+                           env=dict(f.p.env, WTP_TEST_FAULT='skip-whiteout'), capture_output=True, text=True)
+        assert r.returncode == 1 and 'a/b/f12.cpp: extra' in r.stderr, (r.returncode, r.stderr[-600:])
+        assert not [e for e in os.listdir(f.layers / 'layers') if e.endswith('.json') and oid in e]
+        print('PASS: a delta missing a whiteout fails verification and is not marked complete', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def worktree_gc_and_compaction(tmp):
+    """gc keeps layers registered worktrees use; compaction makes a new flat base and keeps the old chain while used."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'old')
+        old_chain = f.status('old')['chain']
+        commits = deep_changes(f)
+        f.wt('create', 'new')
+        assert f.status('new')['depth'] == len(commits) + 1
+        # Intermediate commits' chains are used by nobody; old's and the tip's are.
+        used = {f.status('old')['chain'], f.status('new')['chain']}
+        plan = f.chain('gc')
+        planned = {r.get('chain') for r in plan}
+        assert planned and not planned & used, (plan, used)
+        f.chain('gc', '-apply')
+        assert f.status('old')['lowers'] == 'complete' and f.status('new')['lowers'] == 'complete'
+        assert (f.path('old') / 'examples/deep/x/e0.txt').exists()
+        print('PASS: gc removes an unused chain and keeps every layer registered worktrees use', flush=True)
+        # Compaction: deltas over 5% of the base -> a new flat base for the tip.
+        big = f.publish(lambda u: (u / 'big.bin').write_bytes(os.urandom(1200_000)), 'big')
+        before = f.chain('ensure', '-base', big)[0]
+        assert len(before['layers']) > 1, before
+        r = f.chain('compact')[0]
+        assert r['compacted'] is True and r['old_chain'] == before['chain'], r
+        after = f.chain('ensure', '-base', big)[0]
+        assert after['layers'] == [f'base-{big}'], after
+        f.wt('create', 'flat')
+        assert f.status('flat')['depth'] == 1
+        f.chain('gc', '-apply')
+        assert f.status('new')['lowers'] == 'complete' and f.status('old')['lowers'] == 'complete'
+        f.wt('remove', 'new', '--discard')
+        f.wt('remove', 'old', '--discard')
+        f.chain('gc', '-apply')
+        left = sorted(e for e in os.listdir(f.layers / 'layers') if not e.endswith('.json'))
+        assert left == [f'base-{big}'], left
+        print('PASS: compaction gives the tip a flat base; old chains stay while used and go once unregistered', flush=True)
+        # Depth limit: 32 layers -> the next commit gets a flat base.
+        for i in range(33):
+            f.publish(lambda u, i=i: (u / 'counter.txt').write_text(f'{i}\n'), f'c{i}')
+        depths = [len(json.load(open(f.layers / 'chains' / n))['layers']) for n in os.listdir(f.layers / 'chains')]
+        assert max(depths) <= 32, depths
+        print(f'PASS: no chain deeper than 32 after 33 publications (max {max(depths)})', flush=True)
+        # A damaged layer is refused at the next hand-out and by verify.
+        tipc = f.chain('ensure')[0]
+        victim = Path(tipc['lowers'][-1]) / 'a/b/f0.cpp'
+        victim.unlink()
+        r = f.wt('create', 'zeta', check=False)
+        assert r.returncode == 2 and 'missing from the view' in r.stderr, r.stderr
+        assert not os.path.exists(f.path('zeta'))
+        r = f.wt('verify', check=False)
+        assert r.returncode == 2 and 'missing from the view' in r.stderr, (r.returncode, r.stderr)
+        print('PASS: a layer that lost a file is refused by create and verify', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def worktree_squash_foreign_lower(tmp):
+    """Over lowers owned by another uid, writes work only with squash_to_uid/gid (sudo, disposable user)."""
+    user = 'overlayfs-pipeline-selftest-wt'
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for a disposable user')
+    f = WorktreeFixture(tmp)
+    subprocess.run(['sudo', '-n', '/usr/bin/useradd', '-r', '-M', '-s', '/usr/bin/nologin', user], check=True)
+    try:
+        f.chain('ensure')
+        w = f.path('sq')
+        subprocess.run(['sudo', '-n', '/usr/bin/chown', '-R', f'{user}:{user}', f.layers / 'layers'], check=True)
+        f.wt('create', 'sq')  # mounted over the foreign-owned layers
+        s = f.status('sq')
+        assert s['health'] == 'ok', s
+        assert os.lstat(w / 'a/b/f3.cpp').st_uid == os.getuid(), 'view does not show the caller as owner'
+        with open(w / 'a/b/f3.cpp', 'a') as fh:
+            fh.write('// edit\n')
+        (w / 'n.txt').write_text('n\n')
+        os.rename(w / 'n.txt', w / 'm.txt')
+        rename_save(w / 'top.txt', 'over\n')
+        os.unlink(w / 'top.txt')
+        os.remove(w / 'a/b/f4.cpp')
+        assert not os.path.exists(w / 'top.txt')
+        f.git(w, 'add', '-A')
+        f.git(w, 'commit', '-qm', 'as caller')
+        upper = f.uppers / 'sq' / 'upper'
+        assert all(os.lstat(os.path.join(d, n)).st_uid == os.getuid() for d, ds, fs in os.walk(upper) for n in ds + fs)
+        print('PASS: with squash, edit/create/rename/rename-over-unlink/delete work over foreign lowers; the upper is the caller\'s', flush=True)
+        # Control: the same mount without squash refuses writes.
+        ctl = f.tmp / 'ctl'
+        for d in ('up', 'work', 'm'):
+            (ctl / d).mkdir(parents=True)
+        lowers = json.loads((f.uppers / 'sq' / 'meta.json').read_text())['lowers']
+        subprocess.run([WT_FUSE, '-o', f'lowerdir={":".join(lowers)},upperdir={ctl}/up,workdir={ctl}/work', ctl / 'm'], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            r = subprocess.run(['sh', '-c', f'echo x >> {ctl}/m/a/b/f9.cpp'], capture_output=True, text=True)
+            assert r.returncode != 0 and 'denied' in r.stderr.lower(), f'control: write without squash: {r.returncode} {r.stderr}'
+        finally:
+            subprocess.run(['fusermount3', '-u', '-z', ctl / 'm'])
+        print('PASS: control: without squash the same lowers refuse writes (EACCES)', flush=True)
+        f.wt('remove', 'sq', '--discard')
+    finally:
+        f.finish()
+        subprocess.run(['sudo', '-n', '/usr/bin/chown', '-R', f'{os.getuid()}:{os.getgid()}', f.layers], check=False)
+        subprocess.run(['sudo', '-n', '/usr/bin/userdel', user], check=False)
+
+
+def legacy_fixture(f):
+    """overlay-worktree's wt on the same repository and mount root, as the live layout."""
+    cfg = f.tmp / 'wt-config.json'
+    cfg.write_text(json.dumps({'repo': str(f.user), 'worktree_root': str(f.root),
+                               'lower_root': str(f.tmp / 'oldbase'), 'upper_root': str(f.tmp / 'oldupper'),
+                               'fuse_overlayfs': WT_FUSE}))
+
+    def wt(*args, check=True):
+        r = subprocess.run([sys.executable, LEGACY_WT, '-c', cfg, *args], capture_output=True, text=True, env=f.genv,
+                           cwd=f.user)
+        if check:
+            assert r.returncode == 0, (args, r.stdout, r.stderr)
+        return r
+    return cfg, wt
+
+
+@scenario
+def worktree_import(tmp):
+    """Import of old-style wt worktrees with work in progress: same path, same view, same git state; faults roll back; held ones are refused."""
+    f = WorktreeFixture(tmp)
+    try:
+        commits = deep_changes(f)
+        cfg, legacy = legacy_fixture(f)
+        old_main = f.base
+        legacy('create', 'm1', '--base', commits[2])
+        legacy('create', 'm2', '--base', old_main)
+        legacy('create', 'm4', '--base', commits[-1])
+        legacy('create', 'm6', '--base', commits[-1])
+        m1, m2, m4, m6 = (f.path(n) for n in ('m1', 'm2', 'm4', 'm6'))
+        # m1: local commit, staged + dirty on top, dirty, untracked, ignored, deletion, stash, new dir with odd mode.
+        with open(m1 / 'a/b/f2.cpp', 'a') as fh:
+            fh.write('// committed locally\n')
+        f.git(m1, 'commit', '-q', '-am', 'local commit ahead')
+        (m1 / 'a/b/f20.cpp').write_text('stashed\n')
+        f.git(m1, 'stash', '-q')
+        with open(m1 / 'a/b/f4.cpp', 'a') as fh:
+            fh.write('// staged\n')
+        f.git(m1, 'add', 'a/b/f4.cpp')
+        with open(m1 / 'a/b/f4.cpp', 'a') as fh:
+            fh.write('// then dirty on top\n')
+        with open(m1 / 'a/b/f6.cpp', 'a') as fh:
+            fh.write('// dirty\n')
+        (m1 / 'untracked_probe.txt').write_text('untracked\n')
+        (m1 / 'obj.o').write_text('ignored\n')
+        (m1 / 'newdir').mkdir(mode=0o750)
+        (m1 / 'newdir/x').write_text('x\n')
+        os.remove(m1 / 'a/b/f9.cpp')
+        rename_save(m1 / 'link.cpp', 'replaced link by a file\n')
+        # m2: on the old main, a deletion through the old overlay, clean otherwise.
+        os.remove(m2 / 'a/b/f13.cpp')
+        # m4: sparse (skip-worktree whiteouts that git does not report).
+        f.git(m4, 'sparse-checkout', 'set', '--no-cone', '/*', '!/third_party/')
+        assert not os.path.exists(m4 / 'third_party/zlib') or not os.listdir(m4 / 'third_party'), 'sparse setup failed'
+        names = ['m1', 'm2', 'm4', 'm6']
+        before = {n: (git_state(f.path(n)), tree_content(f.path(n))) for n in names}
+        old_uppers = {n: dir_digest(f.tmp / 'oldupper' / n / 'upper') for n in names}
+
+        plan = f.wt('import', '--all', '--dry-run', '--wt-config', str(cfg)).stdout
+        recs = {Path(r['worktree']).name: r for r in map(json.loads, plan.splitlines()) if 'worktree' in r}
+        assert all(r['verify'] == 'planned' for r in recs.values()), plan
+        assert recs['w-m2-src']['base'] == old_main and recs['w-m4-src']['base'] == commits[-1], plan
+        assert {n: (git_state(f.path(n)), tree_content(f.path(n))) for n in names} == before, 'dry run changed a worktree'
+        print('PASS: dry run plans a base per worktree and changes nothing', flush=True)
+
+        # Faults: each must be caught and leave the old mount exactly as it was.
+        for name, fault, text in (('m1', 'drop-untracked', 'rolled back'), ('m4', 'skip-whiteout', 'rolled back'),
+                                  ('m1', 'fail-after-detach', 'rolled back')):
+            r = f.wt('import', str(f.path(name)), '--wt-config', str(cfg), env={'WT_TEST_FAULT': fault}, check=False)
+            assert r.returncode == 1 and text in r.stdout, (fault, r.stdout, r.stderr)
+            assert (git_state(f.path(name)), tree_content(f.path(name))) == before[name], f'{name}: changed by {fault}'
+            assert Client_mount_state(f.path(name)) == 'mounted'
+            assert not os.path.exists(f.uppers / name), f'{name}: new upper left by {fault}'
+            assert name not in {e['name'] for e in f.chain('list')}
+        print('PASS: a dropped untracked file, a missing whiteout (sparse) and a failure after the detach each roll back to the untouched old mount', flush=True)
+
+        holder = subprocess.Popen(['sleep', '60'], cwd=m6)
+        try:
+            r = f.wt('import', '--all', '--wt-config', str(cfg), '--jobs', '4', check=False)
+        finally:
+            holder.kill()
+            holder.wait()
+        recs = {Path(r['worktree']).name: r for r in map(json.loads, r.stdout.splitlines()) if 'worktree' in r}
+        assert r.returncode == 1 and recs['w-m6-src']['verify'] == 'failed' and 'in use by' in recs['w-m6-src']['error'], r.stdout
+        assert (git_state(m6), tree_content(m6)) == before['m6'], 'held worktree was touched'
+        for n in ('m1', 'm2', 'm4'):
+            rec = recs[f'w-{n}-src']
+            assert rec['verify'] == 'ok', rec
+            assert os.path.exists(rec['layer_file']) and os.path.exists(Path(rec['layer_file']).parent / 'manifest.json')
+            st = f.status(n)
+            assert st['mount'] == 'mounted' and st['locked'] is True and st['registered'], st
+            now = (git_state(f.path(n)), tree_content(f.path(n)))
+            assert now[0] == before[n][0], f'{n}: git state changed: {[k for k in now[0] if now[0][k] != before[n][0][k]]}'
+            assert now[1] == before[n][1], f'{n}: tree content changed'
+            assert dir_digest(f.tmp / 'oldupper' / n / 'upper') == old_uppers[n], f'{n}: old upper written'
+            assert (f.tmp / 'oldupper' / n / 'meta.imported.json').exists()
+        r = f.wt('import', str(m6), '--wt-config', str(cfg))
+        assert '"verify": "ok"' in r.stdout, r.stdout
+        print('PASS: import keeps path, view, git state (staged, stash, untracked, ignored, deletions, sparse); the held one is refused, then imported', flush=True)
+        # Ordinary worktrees afterwards; whiteouts can be overwritten again.
+        f.git(m1, 'stash', 'pop', '-q')
+        f.git(m1, 'checkout', '--', 'a/b/f9.cpp')
+        assert (m1 / 'a/b/f9.cpp').exists()
+        f.git(m1, 'add', '-A')
+        f.git(m1, 'commit', '-qm', 'after import')
+        assert f.git(m1, 'status', '--porcelain') == ''
+        # The old wt no longer lists them; its gc may now delete the old lowers.
+        assert legacy('list').stdout.strip() == ''
+        assert {e['name'] for e in f.chain('list')} == set(names)
+        print('PASS: imported worktrees work normally; the old tool no longer manages them', flush=True)
+    finally:
+        f.finish()
+
+
+def Client_mount_state(path):
+    with open('/proc/self/mountinfo') as fh:
+        return 'mounted' if any(l.split()[4] == str(path) for l in fh) else 'absent'
+
+
+@scenario
+def worktree_extend_after_land(tmp):
+    """A landing through the daemon appends the published commit's delta to the worktree chain."""
+    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
+    root = f.tmp / 'wtroot'
+    root.mkdir()
+    file, path = f.yml('p')
+    file.write_text(file.read_text() + f'worktree:\n  root: {root}\n  name: w-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(file)))
+    tip = f.main()
+    good(f.d.client('wtchain', '-project', 'p', '-op', 'ensure'))
+    change = f.side('src/a.c', 'a2\n', 'good')
+    good(f.run_land(change, 'src/a.c'))
+    published = f.main()
+    chains = f.tmp / 'layers' / 'p' / 'chains'
+    wait_for(lambda: any(json.load(open(chains / n))['oid'] == published for n in os.listdir(chains)),
+             'no chain of the published commit after the landing', 20)
+    layers = [json.load(open(chains / n)) for n in os.listdir(chains)]
+    mine = next(c for c in layers if c['oid'] == published)
+    assert mine['layers'] == [f'base-{tip}', f'delta-{tip}-{published}'], mine
+    print('PASS: the landing appended one delta layer for the published commit', flush=True)
+    f.d.stop()
 
 
 failed = []

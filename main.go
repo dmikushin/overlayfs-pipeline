@@ -58,6 +58,8 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   land      land one commit on the project's published line: land -project P COMMIT [ARG...] (ARGs go to its verify script)
   exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
   project   print the project's canonical repository and published ref: project -project P
+  worktree  worktree mode, as the caller: worktree create NAME [--base OID] | remove NAME [--discard] | ls | status [NAME] | verify | recover [NAME] | import PATH|--all [--dry-run] [--jobs N]
+  wtchain   the service side of worktree mode: wtchain -project P -op OP [-base OID] [-name N] [-chain ID]
 
 Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,
 land, exec, project, status, list, head and sweep (plan only) are sent to the
@@ -121,6 +123,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return client(ctx, command, args)
 	}
 	switch command {
+	case "worktree":
+		return worktreeClient(args)
 	case "mount-worker":
 		return mounted(ctx, args)
 	case "request-supervisor":
@@ -134,14 +138,20 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
 	var speculation, queueMax int
-	var control, projectFlag, tip string
+	var control, projectFlag, tip, wtOp, wtBase, wtName, wtChain string
 	objectsFD, fileFD := -1, -1
 	switch command {
 	case "daemon":
 		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
-	case "land", "exec", "project", "generation", "down", "config", "logs":
+	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
+		case "wtchain":
+			flags.StringVar(&wtOp, "op", "", "operation: info ensure register unregister list gc verify extend compact")
+			flags.StringVar(&wtBase, "base", "", "commit of the canonical repository")
+			flags.StringVar(&wtName, "name", "", "worktree name")
+			flags.StringVar(&wtChain, "chain", "", "chain id")
+			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 		case "land":
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
 		case "exec":
@@ -216,6 +226,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return daemon(ctx, cfg, control)
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
+	case "wtchain":
+		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply)
 	case "land", "exec", "project":
 		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, positional)
 	case "up":

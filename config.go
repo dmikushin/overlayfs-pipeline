@@ -68,6 +68,11 @@ type Config struct {
 	// ProjectPaths are the directories under which a project file may put
 	// its build path (landing.path).
 	ProjectPaths []string `json:"project_paths,omitempty"`
+	// WorktreeLayers holds, per project, the source-layer chains of worktree
+	// mode (flat bases and delta layers, owned by the service and readable by
+	// its group) and the registry of worktrees using them; empty disables the
+	// worktree section of project files.
+	WorktreeLayers string `json:"worktree_layers,omitempty"`
 	// MaxClients caps the daemon's open client connections; more are
 	// refused with exit 75 at once.
 	MaxClients int `json:"max_clients"`
@@ -145,16 +150,20 @@ func (c *Config) validate() error {
 	if c.Projects != "" && !absolute(c.Projects) {
 		problems = append(problems, fmt.Sprintf("projects must be absolute or empty, got %q", c.Projects))
 	}
+	if c.WorktreeLayers != "" && !absolute(c.WorktreeLayers) {
+		problems = append(problems, fmt.Sprintf("worktree_layers must be absolute or empty, got %q", c.WorktreeLayers))
+	}
 	if c.LogFile != "" && !absolute(c.LogFile) {
 		problems = append(problems, fmt.Sprintf("log_file must be absolute or empty, got %q", c.LogFile))
 	}
 	// No configured path may lie inside (or equal) another configured
 	// directory: the backend, the build view and the state are disjoint, and
 	// the socket and audit log live outside all three.
-	dirs := []string{"root", "state", "view", "projects"}
+	dirs := []string{"root", "state", "view", "projects", "worktree_layers"}
 	paths["log_file"] = c.LogFile
 	paths["projects"] = c.Projects
-	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects"} {
+	paths["worktree_layers"] = c.WorktreeLayers
+	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects", "worktree_layers"} {
 		for _, outer := range dirs {
 			a, b := paths[inner], paths[outer]
 			if inner == outer || a == "" || b == "" {
@@ -231,6 +240,7 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.State, "state", "", "publication/lease state directory (required)")
 	flags.StringVar(&cfg.View, "view", "", "stable build mount path (required)")
 	flags.StringVar(&cfg.Projects, "projects", "", "directory of canonical project repositories and settings (empty: none)")
+	flags.StringVar(&cfg.WorktreeLayers, "worktree-layers", "", "directory of worktree source-layer chains, readable by the service's group (empty: no worktree mode)")
 	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
@@ -270,6 +280,11 @@ func initPipeline(args []string) error {
 	if cfg.Projects != "" {
 		if err := os.MkdirAll(cfg.Projects, 0750); err != nil {
 			return fmt.Errorf("init: create projects %s: %w", cfg.Projects, err)
+		}
+	}
+	if cfg.WorktreeLayers != "" {
+		if err := os.MkdirAll(cfg.WorktreeLayers, 0750); err != nil {
+			return fmt.Errorf("init: create worktree layers %s: %w", cfg.WorktreeLayers, err)
 		}
 	}
 	if err := os.MkdirAll(cfg.View, 0755); err != nil {
