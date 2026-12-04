@@ -175,7 +175,7 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		}
 		defer r.release()
 	}
-	id := newID()
+	id := snapshotID()
 	active := "build-" + id
 	log := logger.With("build", active)
 	lease, err := acquireLease(cfg, active, unix.LOCK_EX)
@@ -383,7 +383,7 @@ type transient struct {
 }
 
 func newTransient(cfg *Config, sn snapshots.Snapshotter, prefix string) (*transient, error) {
-	t := &transient{cfg: cfg, sn: sn, id: prefix + "-" + newID()}
+	t := &transient{cfg: cfg, sn: sn, id: prefix + "-" + snapshotID()}
 	lease, err := acquireLease(cfg, t.id, unix.LOCK_EX)
 	if err != nil {
 		return nil, err

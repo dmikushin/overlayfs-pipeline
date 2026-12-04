@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	api "github.com/containerd/containerd/api/services/snapshots/v1"
 	"github.com/containerd/containerd/v2/contrib/snapshotservice"
@@ -375,16 +374,6 @@ func (b backend) repairWorkdirs() {
 			}
 		}
 	}
-}
-
-// Prepare holds every request for a second under
-// BUILD_SNAPSHOTTER_TEST_FAULT=slow-prepare, so a test can cancel a client
-// while the server has not yet created the snapshot.
-func (b backend) Prepare(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
-	if os.Getenv(testFaultEnv) == "slow-prepare" {
-		time.Sleep(time.Second)
-	}
-	return b.Snapshotter.Prepare(ctx, key, parent, opts...)
 }
 
 func (b backend) Remove(ctx context.Context, key string) error {
