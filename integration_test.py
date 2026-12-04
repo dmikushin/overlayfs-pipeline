@@ -1052,6 +1052,93 @@ def speculative_train(tmp):
 
 
 @scenario
+def nm_census(tmp):
+    """nmcensus.py on a real CMake/Ninja tree: own debt, object-library targets, freshness, failures, crosscheck."""
+    tool = Path(__file__).resolve().parent / 'nmcensus.py'
+    src, build, logs = Path(tmp) / 'src', Path(tmp) / 'build', Path(tmp) / 'logs'
+    src.mkdir()
+    (src / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.20)\nproject(p CXX)\n'
+        'add_library(liba SHARED a.cpp)\n'
+        'add_library(core OBJECT main.cpp)\nadd_library(crt OBJECT crt.cpp)\n'
+        'add_executable(app $<TARGET_OBJECTS:core> $<TARGET_OBJECTS:crt>)\n')
+    (src / 'a.cpp').write_text('int g();\nint f() { return g(); }\n')
+    (src / 'main.cpp').write_text('int h();\nint main() { return h(); }\n')
+    (src / 'crt.cpp').write_text('int crt_undefined();\nint crt() { return crt_undefined(); }\n')
+    subprocess.run(['cmake', '-G', 'Ninja', '-S', src, '-B', build, '-DCMAKE_BUILD_TYPE=Release'],
+                   check=True, capture_output=True)
+
+    def census(*opts, targets=()):
+        r = subprocess.run([sys.executable, tool, *opts, 'host', build, logs, *targets], text=True, capture_output=True)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        rows = {}
+        for line in (logs / 'host-nm.tsv').read_text().splitlines()[1:]:
+            f = line.split('\t')
+            rows[f[1]] = f
+        return r.stdout, rows
+
+    def syms(target):
+        path = logs / f'host-syms-{target}.txt'
+        return set(path.read_text().split()) if path.exists() else None
+
+    out, rows = census('--ignore-object-library', 'crt')
+    assert set(rows) == {'liba', 'app'}, rows
+    assert syms('liba') == {'_Z1gv'} and syms('app') == {'_Z1hv'}, (syms('liba'), syms('app'))
+    census(targets=['app'])
+    assert syms('app') == {'_Z1hv', '_Z13crt_undefinedv'}, syms('app')
+    print('PASS: every linked target is found; own debt is U minus own definitions; an object-library executable is measured over its objects minus ignored libraries', flush=True)
+
+    (src / 'a.cpp').write_text('int g(); int k();\nint f() { return g() + k(); }\n')
+    out, rows = census(targets=['liba'])
+    assert syms('liba') == {'_Z1gv', '_Z1kv'} and 'rebuilt: 1 of 1' in out, out
+    print('PASS: an object older than its source is rebuilt before it is read', flush=True)
+
+    (src / 'a.cpp').write_text('int f() { return }\n')
+    out, rows = census(targets=['liba'])
+    assert rows['liba'][2:] == ['0', '-', '-', '-'] and syms('liba') is None and 'BUILD FAILED' in out, (out, rows)
+    print('PASS: a target whose objects do not build gets no number and no symbol file', flush=True)
+
+    out, rows = census('--crosscheck', targets=['app'])
+    assert rows['app'][3:] == ['2', '2', '0'], (out, rows['app'])
+    print('PASS: --crosscheck: the linker reports h() and crt_undefined() demangled; both match the mangled own debt (not_subset=0)', flush=True)
+
+
+@scenario
+def nm_census_at_tip(tmp):
+    """nmcensus.sh through a project entry point: overlay-land.sh --exec runs it in a throwaway snapshot at the tip."""
+    p = Pipeline(tmp, required_root='refs.heads.main').start()
+    f = LandFixture(p, tmp)
+    repo, warm, git = f.repo, f.warm, f.git
+    (repo / 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.20)\nproject(p CXX)\nadd_library(liba SHARED lib.cpp)\n')
+    (repo / 'lib.cpp').write_text('int g();\nint f() { return g(); }\n')
+    git(repo, 'add', 'CMakeLists.txt', 'lib.cpp')
+    git(repo, 'commit', '-qm', 'cmake', OVERLAY_LAND_PUBLISH='1')
+    git(warm, 'pull', '-q', '--ff-only')
+    subprocess.run(['cmake', '-G', 'Ninja', '-S', warm, '-B', warm / 'build/cmk', '-DCMAKE_BUILD_TYPE=Release'],
+                   check=True, capture_output=True)
+    good(f.run_land('--seed'))
+    seeded = git(repo, 'rev-parse', 'main')
+    (repo / 'lib.cpp').write_text('int g(); int k();\nint f() { return g() + k(); }\n')
+    git(repo, 'commit', '-qam', 'ahead', OVERLAY_LAND_PUBLISH='1')  # main is now ahead of its seeded snapshot
+    entry = Path(tmp) / 'entry.sh'
+    entry.write_text('#!/bin/sh\nexec ' + str(f.land) + ' "$@"\n')
+    entry.chmod(0o755)
+    census = Path(__file__).resolve().parent / 'nmcensus.sh'
+    before = p.names()
+    out = Path(tmp) / 'census'
+    r = subprocess.run([census, out, 'cmk'], env=dict(f.env, OVERLAY_LAND=str(entry)), text=True, capture_output=True)
+    good(r)
+    assert (out / 'cmk-syms-liba.txt').read_text().split() == ['_Z1gv', '_Z1kv'], (out / 'cmk-syms-liba.txt').read_text()
+    assert p.names() == before and git(warm, 'rev-parse', 'HEAD') == seeded and not (warm / 'build/cmk/CMakeFiles/liba.dir/lib.cpp.o').exists()
+    p.consistent()
+    print('PASS: nmcensus.sh censuses the tip (ahead of the seeded snapshot) in a throwaway snapshot; no snapshot kept, warm tree untouched', flush=True)
+    r = subprocess.run([census, out, 'cmk'], env=f.env, text=True, capture_output=True)
+    assert r.returncode == 2 and 'OVERLAY_LAND' in r.stderr, r.stderr
+    print('PASS: nmcensus.sh without OVERLAY_LAND is a configuration error (exit 2)', flush=True)
+    p.stop()
+
+
+@scenario
 def containerd_proxy(tmp):
     if '--containerd' not in sys.argv[2:]:
         print('SKIP: containerd proxy registration (pass --containerd; needs containerd runnable as this user)', flush=True)

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # install.sh DEST -- install the committed state of this repository as an
-# immutable release DEST/<commit>/{build-snapshotter,overlay-land.sh}.
+# immutable release DEST/<commit>/{build-snapshotter,overlay-land.sh,
+# nmcensus.sh,nmcensus.py}.
 #
 # A service must run a release, never this working tree: an edit here would
 # otherwise reach live landings before it is tested or committed. The release
 # is built from `git archive HEAD`, so uncommitted changes cannot leak into it,
-# and an existing release directory is never overwritten. Prints the two paths.
+# and an existing release directory is never overwritten. Prints the entry paths.
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
@@ -25,7 +26,9 @@ git -C "$src" archive HEAD | tar -x -C "$stage"
 ( cd "$stage" && GO111MODULE=on go build -trimpath -o build-snapshotter . )
 mkdir "$stage/release"
 install -m 0555 "$stage/build-snapshotter" "$stage/release/build-snapshotter"
-install -m 0555 "$stage/overlay-land.sh" "$stage/release/overlay-land.sh"
+for script in overlay-land.sh nmcensus.sh nmcensus.py; do
+    install -m 0555 "$stage/$script" "$stage/release/$script"
+done
 mv -T "$stage/release" "$release"
 say "installed $commit"
-printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh"
+printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh" "$release/nmcensus.sh"

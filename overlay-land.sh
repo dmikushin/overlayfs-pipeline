@@ -90,6 +90,28 @@ if [[ ${1:-} == --seed-pinned ]]; then
     exec "$bs" root "$(root_name "$main_ref")" "git-$base"
 fi
 
+if [[ ${1:-} == --exec ]]; then
+    # Run a command in a throwaway snapshot at the tip of the main ref, with
+    # the tree at the warm path: built on the snapshot of the ref's named root
+    # (pinned), moved to the tip when the ref is ahead of it, discarded after.
+    shift
+    [[ ${1:-} == -- ]] && shift
+    (( $# )) || { say "usage: $0 --exec [--] COMMAND [ARG]..."; exit 2; }
+    tip=$(git -C "$repo" rev-parse --verify "$main_ref")
+    snap=$("$bs" root "$(root_name "$main_ref")")
+    exec "$bs" pin "$snap" -- "$bs" run -generation "$snap" -- bash -euc '
+        warm=$1 repo=$2 tip=$3
+        shift 3
+        mount --bind "$PWD" "$warm"
+        cd "$warm"
+        if [[ $(git rev-parse HEAD) != "$tip" ]]; then
+            git fetch -q --no-tags "$repo" "$tip"
+            git checkout -q --detach "$tip"
+        fi
+        exec "$@"
+    ' exec "$warm" "$repo" "$tip" "$@"
+fi
+
 # Phases run by `build-snapshotter train` (see train.go): every landing on a
 # ref is one ticket of the train named after the ref. The train verifies up
 # to speculation_depth landings at once, each on the candidate in front of it,
@@ -234,7 +256,7 @@ if [[ ${1:-} == --pilot ]]; then
     shift
 fi
 if (( $# < 2 )); then
-    printf 'Usage: %s [--pilot] <commit> <target-or-object-stem>...\n       %s --seed\n       %s --sweep [-apply]\n' "$0" "$0" "$0" >&2
+    printf 'Usage: %s [--pilot] <commit> <target-or-object-stem>...\n       %s --seed\n       %s --sweep [-apply]\n       %s --exec [--] COMMAND [ARG]...\n' "$0" "$0" "$0" "$0" >&2
     exit 2
 fi
 # Resolve the commit where the caller stands: HEAD or a branch name given from

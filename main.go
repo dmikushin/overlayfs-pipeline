@@ -44,7 +44,8 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME
   pin       keep NAME (existing or future) from sweep/remove while a command runs: pin NAME -- cmd...
   train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
-  root      protect SNAPSHOT from sweep/remove as named root NAME (replaces its previous snapshot): root NAME SNAPSHOT
+  root      protect SNAPSHOT from sweep/remove as named root NAME (replaces its previous snapshot): root NAME SNAPSHOT;
+            root NAME prints the snapshot the named root protects
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
 
@@ -212,8 +213,20 @@ func dispatch(ctx context.Context, args []string) error {
 		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.LeasesRemoved, apply)
 		return err
 	case "root":
+		if len(positional) == 1 {
+			roots, err := namedRoots(cfg)
+			if err != nil {
+				return err
+			}
+			snapshot, ok := roots[positional[0]]
+			if !ok {
+				return fmt.Errorf("named root %s is not set in %s", positional[0], cfg.rootDir())
+			}
+			fmt.Println(snapshot)
+			return nil
+		}
 		if len(positional) != 2 {
-			return usageError{errors.New("root requires NAME SNAPSHOT")}
+			return usageError{errors.New("root requires NAME [SNAPSHOT]")}
 		}
 		for _, name := range positional {
 			if err := checkName("root name or snapshot", name); err != nil {

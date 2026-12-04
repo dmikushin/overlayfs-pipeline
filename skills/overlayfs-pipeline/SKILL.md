@@ -81,6 +81,7 @@ The commit argument is resolved in the caller's working directory first (so `HEA
 overlay-land.sh --seed                       # snapshot git-<main> from the warm tree (warm must be clean and at main; the copy is checked again)
 overlay-land.sh [--pilot] COMMIT TARGET...   # verify, then fast-forward main (or CAS the pilot ref)
 overlay-land.sh --sweep [-apply]             # sweep; the named roots (ref snapshots) are protected
+overlay-land.sh --exec [--] CMD...           # run CMD at the tip, in a throwaway snapshot at the warm path
 ```
 
 A landing first checks that the commit is one non-merge commit without submodule changes, then joins the train named after the ref (`refs.heads.main`) and implements its phases: `prepare` applies the commit to BASE with `git merge-tree` (a conflict fails; a tree equal to BASE's is "nothing to land") and creates the candidate with `commit-tree`; `verify` builds in a snapshot of the nearest first-parent ancestor of the candidate that has a `git-<oid>` snapshot (the tip, or a verified candidate in front), pinned, and commits `git-<candidate>`; an existing `git-<candidate>` is reused as the verdict, since it is committed only after a clean build; `discard` removes an unpublished `git-<candidate>`. Publication is `git update-ref <ref> <candidate> <base>` (CAS on the ref) under `OVERLAY_LAND_LOCK`; the shared checkout's HEAD, index and work tree are never a precondition (a detached HEAD at the tip was observed in production). Afterwards a checkout attached to the ref is moved with `read-tree -m -u <base> <candidate>` only if it has no tracked changes outside `OVERLAY_LAND_LOCAL_FILES` and the candidate does not touch a locally modified file; otherwise the script says why it left the checkout alone. A conflict lists the conflicting files. A CAS refused because the ref moved out of band exits 75 from `publish`, and the train rebuilds the landing on the new tip.
@@ -97,4 +98,10 @@ The new binary keeps leases in `state/leases/` and locks in `state/locks/`. A bu
 ## Deploying
 
 A project runs a release, never this working tree: `./install.sh DEST` builds `git archive HEAD` into the immutable `DEST/<commit12>/{build-snapshotter,overlay-land.sh}` and prints both paths. The project keeps its own entry point (paths, presets, suffixes, seed targets, cover hook) in its own repository; it exports the `OVERLAY_LAND_*` and `BUILD_SNAPSHOTTER*` variables and `exec`s the release's `overlay-land.sh`. Upgrading is installing a new release and pointing the entry point at it.
+
+## Link census (`nmcensus.sh`, `nmcensus.py`)
+
+`nmcensus.py [--crosscheck] [--ignore-object-library NAME]... [--nm P] [--cxxfilt P] [--jobs N] PRESET BUILD_DIR LOG_DIR [TARGET...]` works on any configured CMake/Ninja tree. For every target with a link rule (`<KIND>_LINKER__<target>_<config>`, C and C++, shared, static, executable; all of them when none is named) it runs the re-configure, builds the target's objects with `ninja -k 0` (never the link), and reports own_undefined = U minus own definitions over those objects. A target with no objects of its own is measured over the objects it links, minus `--ignore-object-library` targets. A target whose objects did not all build, are missing or are unknown to ninja gets no number and its old symbol file is removed. `--crosscheck` links each target and counts linker undefined names (matched mangled or demangled) that are not in own_undefined.
+
+`nmcensus.sh [options] OUTDIR PRESET...` runs it for `build/<PRESET>` at the tip of the published ref through `"$OVERLAY_LAND" --exec`, where `OVERLAY_LAND` is the project's landing entry point; it has no settings of its own.
 

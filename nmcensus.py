@@ -1,53 +1,65 @@
 #!/usr/bin/env python3
-"""nmcensus.py [--crosscheck] <preset> <build-dir> <log-dir> <target>...
+"""nmcensus.py [options] <preset> <build-dir> <log-dir> [<target>...]
 
-The link census, nm-based, replacing the -k 0 based linkstat* scripts.
-
-DEFAULT (fast, seconds): no link is attempted.  For every target the objects of
-its own link rule are FIRST built from the current sources -- `ninja -k 0` over
-the objects only, never the link -- and then read with llvm-nm.  The build is
-unconditional because no dry run can prove object freshness in this tree:
-CMake's CONFIGURE_DEPENDS glob check is a FORCE edge, so `ninja -n` always lists
-the re-configure first and hides the object plan behind it (measured: 824 of
-jip_cdm's 1050 objects absent, dry run listing no compile step at all).  The
-build is a no-op when nothing is out of date (measured 0.43 s over 1044 windows
-objects), and the freshness mode of every target is printed from what that build
-actually did (`fresh:` / `rebuilt:` / `BUILD FAILED`) and written into its
-object log.  An object left over from an older commit used to be read for names
-the current tree does not own (2026-12-04, w13-c-10: two UEAA names that the
-delivery never exported; w15-nmcensus: 12 such names and one missing).  Then
+Link census of a CMake/Ninja build tree, read from the objects with llvm-nm.
+For every linked target (all of them when none is named) it reports
 
   own_undefined = (union of U over the target's own objects)
                   minus (union of the symbols those objects define)
 
---crosscheck additionally runs `ninja -k 0 <target>` and requires the linker's
-undefined set to be a SUBSET of own_undefined; a symbol no object of the target
-references means foreign objects on the link line (a broken CMake graph) and is
-printed as not_subset.
+which is that target's own unresolved debt, independent of whether its
+dependencies build and of what its link line happens to carry.
 
-Objects that do not exist yet are built as OBJECTS only (`ninja <obj>`), never
-by linking the target.  nm runs with 32 threads.
+Before reading anything it runs the CMake re-configure (`ninja build.ninja`),
+and before reading a target it builds every object of that target's link rule
+with `ninja -k 0` -- objects only, never the link. A present object is not a
+current object, and no dry run can prove freshness: CMake's CONFIGURE_DEPENDS
+glob check is a FORCE edge, so `ninja -n` lists the re-configure and hides the
+object steps behind it. With nothing out of date the build is a no-op. A
+target whose objects could not all be built, are missing or are unknown to
+ninja gets no number at all: a union over a partial set is not a statement
+about the current tree.
 
-owner: main, 2026-12-04 11:33.  The first version (11:25) ran `ninja -k 0` for
-every target and was therefore as slow as the scripts it replaces, and its
-not_subset column was contaminated by that same pass.
+Options:
+  --crosscheck        also run `ninja -k 0 <target>` (a real link) and require
+                      the linker's undefined names to be a subset of
+                      own_undefined, compared both as mangled and demangled
+                      names; the rest is printed as not_subset (objects on the
+                      link line that the target does not own)
+  --ignore-object-library NAME
+                      for a target with no objects of its own (it links
+                      another target's objects), skip objects of CMake target
+                      NAME, e.g. a runtime-startup object library (repeatable)
+  --nm PATH, --cxxfilt PATH
+                      tools to use (default: llvm-nm and llvm-cxxfilt on PATH)
+  --jobs N            parallel nm processes (default: CPU count)
+
+Writes <log-dir>/<preset>-nm.tsv, <preset>-syms-<target>.txt (the own
+undefined names, one per line), <preset>-objects-<target>.log (the object
+build), <preset>-configure.log and, with --crosscheck, <preset>-<target>.log.
 """
-import os, re, subprocess, sys, collections, concurrent.futures
+import argparse, concurrent.futures, os, re, shutil, subprocess, sys
 
-NM = "/usr/sbin/llvm-nm"
+NM = FILT = None
 KNOWN = set()
-FILT = "/usr/sbin/llvm-cxxfilt"
+# CMake's Ninja generator names every link rule <KIND>_LINKER__<target>_<config>.
+LINK_RULE = re.compile(r"^build [^:]+: \S*LINKER__([A-Za-z0-9_]+?)_(Release|Debug|RelWithDebInfo|MinSizeRel)\s")
 
 
-def own_objects(build_ninja, target):
-    # ANY linker rule kind: 48 shared + 8 static + 26 executables exist, and the
-    # 11:34 version matched only CXX_SHARED_LIBRARY, so geoview, geoviewbatch,
-    # geoview_common and every test executable were skipped entirely.
+def linked_targets(build_ninja):
+    """Every target that has a link rule (shared, static, executable)."""
+    names = set()
+    for line in open(build_ninja, errors="replace"):
+        m = LINK_RULE.match(line)
+        if m:
+            names.add(m.group(1))
+    return sorted(names)
+
+
+def own_objects(build_ninja, target, ignored=()):
     # Any linker rule spelling: CXX_SHARED_LIBRARY_LINKER__, EXECUTABLE_LINKER__,
-    # CXX_EXECUTABLE_LINKER__ (geoview), CXX_STATIC_LIBRARY_LINKER__.  The
-    # 11:40 version listed the kinds explicitly and, because re.match anchors
-    # right after "build <out>: ", missed CXX_EXECUTABLE_LINKER__ -- so
-    # geoview itself was still absent from the census.
+    # CXX_EXECUTABLE_LINKER__, CXX_STATIC_LIBRARY_LINKER__. Listing the kinds
+    # explicitly once missed CXX_EXECUTABLE_LINKER__ and dropped executables.
     pat = re.compile(r"^build ([^:]+): \S*LINKER__%s_[A-Za-z]+ (.*)$" % re.escape(target))
     for line in open(build_ninja, errors="replace"):
         m = pat.match(line)
@@ -63,13 +75,13 @@ def own_objects(build_ninja, target):
         if objs:
             return objs
         # No objects of its own: this target links another target's objects
-        # (geoview.exe links 666 objects of geoview_units plus one CRT object).
-        # Its debt IS those objects' debt, so measure them under this target.
+        # (an executable over an object library). Its debt IS those objects'
+        # debt, so measure them under this target.
         for tok in m.group(2).split():
             if tok.startswith("|") or not tok.endswith((".o", ".obj")):
                 continue
             own = re.search(r"CMakeFiles/([A-Za-z0-9_]+)\.dir/", tok)
-            if own and own.group(1) not in ("hrs_crt_stdio_options_objects",):
+            if own and own.group(1) not in ignored:
                 objs.append(tok)
         return objs
     return []
@@ -112,81 +124,66 @@ def pending_work(out):
     """The [n/m] step lines of a ninja listing, minus its [0/..] bookkeeping.
 
     `ninja -n` with a CMake re-configure pending prints THAT step alone and
-    hides every object it would rebuild (measured 2026-12-04, w13-c-10: 824 of
-    jip_cdm's 1041 objects absent and the dry run showed only "[1/2] Re-running
-    CMake...").  Callers must therefore never read "no [n/m] line" as "fresh"
-    before the re-configure has been run.
+    hides every object it would rebuild, so callers must never read "no [n/m]
+    line" as "fresh" before the re-configure has been run.
     """
     return [l for l in out.splitlines()
             if re.match(r"^\[\d+/\d+\]", l) and not l.startswith("[0/")]
 
 
+def tool(path, name):
+    found = path or shutil.which(name)
+    if not found or not os.access(found, os.X_OK):
+        sys.exit("nmcensus: %s not found (pass --%s PATH)" % (path or name, name.split("-")[-1]))
+    return found
+
+
 def main():
-    args = sys.argv[1:]
-    cross = "--crosscheck" in args
-    args = [a for a in args if a != "--crosscheck"]
-    preset, build, logdir = args[0], args[1], args[2]
-    targets = args[3:]
+    global NM, FILT
+    ap = argparse.ArgumentParser(description="Link census of a CMake/Ninja build tree; see the module docstring.")
+    ap.add_argument("--crosscheck", action="store_true")
+    ap.add_argument("--ignore-object-library", action="append", default=[])
+    ap.add_argument("--nm")
+    ap.add_argument("--cxxfilt")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count())
+    ap.add_argument("preset")
+    ap.add_argument("build")
+    ap.add_argument("logdir")
+    ap.add_argument("targets", nargs="*")
+    a = ap.parse_args()
+    NM = tool(a.nm, "llvm-nm")
+    FILT = tool(a.cxxfilt, "llvm-cxxfilt") if a.crosscheck else None
+    cross, preset, build, logdir = a.crosscheck, a.preset, a.build, a.logdir
     build_ninja = os.path.join(build, "build.ninja")
+    if not os.path.isfile(build_ninja):
+        sys.exit("nmcensus: %s does not exist; <build-dir> must be a configured CMake/Ninja tree" % build_ninja)
+    os.makedirs(logdir, exist_ok=True)
     tsv = open(os.path.join(logdir, "%s-nm.tsv" % preset), "w")
     tsv.write("preset\ttarget\tobjs\town_undefined\tlinker_undefined\tnot_subset\n")
     print("%-8s %-28s %6s %14s %15s %11s" %
           (preset, "target", "objs", "own_undefined", "linker_undefined", "not_subset"))
     total_u = total_o = 0
-    # CONFIGURE FIRST (owner defect report 2026-12-04, w13-c-10).  A pending
-    # CMake re-configure makes `ninja -n` print that ONE step and hide every
-    # object it would rebuild -- measured: with 824 of jip_cdm's 1041 objects
-    # absent from the tree, the dry run reported "[1/2] Re-running CMake..." and
-    # nothing else, and a freshness rule that trusted it declared the tree fresh
-    # and censused 217 objects instead of 1041.  The re-configure is therefore
-    # run unconditionally before any object list is read: build.ninja is its
-    # target and the command is a no-op when it is current.  The glob it runs
-    # can change the object list, which is the second reason to do it first.
+    # CONFIGURE FIRST. A pending CMake re-configure makes `ninja -n` print that
+    # one step and hide every object it would rebuild, and the glob it runs can
+    # change the object lists. build.ninja is its target; a no-op when current.
     with open(os.path.join(logdir, "%s-configure.log" % preset), "w") as cf:
         r = subprocess.run(["ninja", "-C", build, "build.ninja"],
                            capture_output=True, text=True)
         cf.write(r.stdout + r.stderr)
-    print("         configure: %s" % ("ran CMake"
-                                      if pending_work(r.stdout) else "up to date"))
+    if r.returncode != 0:
+        sys.exit("nmcensus: re-configure (`ninja -C %s build.ninja`) failed with exit %d; see %s"
+                 % (build, r.returncode, os.path.join(logdir, "%s-configure.log" % preset)))
+    print("         configure: %s" % ("ran CMake" if pending_work(r.stdout) else "up to date"))
+    targets = a.targets or linked_targets(build_ninja)
     for t in targets:
-        objs = own_objects(build_ninja, t)
+        objs = own_objects(build_ninja, t, a.ignore_object_library)
         if not objs:
             continue
         paths = [o if o.startswith("/") else os.path.join(build, o) for o in objs]
-        # FRESHNESS -- a present object is NOT a current object (owner defect
-        # report 2026-12-04, w13-c-10).  This block used to build only the
-        # MISSING objects and nm the rest as they lay, so an object left over
-        # from an older commit was read for the symbol names of a tree that no
-        # longer exists -- ?GetName and ?GetUnitSetDeprecated of
-        # PropertyClassDeprecated were reported under their non-const `UEAA`
-        # spellings long after af04d29bf corrected the header to `UEBA`, and
-        # those `UEAA` names exist nowhere in the delivery.  Re-measured
-        # 2026-12-04 15:04 (w15-nmcensus) as an A/B on ONE tree: the
-        # stale-reading version of this file reported 12 names the current tree
-        # does not own (?GetName x3 and ?GetUnitSetDeprecated under `UEAA`, the
-        # four CollectionOfIndexableArtifact names, three can_delete_detail
-        # names) and missed ?GetChildIDs@IndexableObject, which the current
-        # sources do reference.
-        #
-        # EVERY object of the target's link rule is therefore built in every
-        # run: `-k 0`, objects only, never a link.  Those objects are the ones
-        # ninja itself compiles from the current sources and the current
-        # command lines, so no staleness rule of ours can read past them.  This
-        # is not the slow `ninja -k 0 <target>` of the 11:25 version (that one
-        # LINKED); with nothing out of date it is a no-op -- measured over
-        # jip_cdm's 1044 windows objects: 0.43 s, against 0.32 s for the dry run
-        # alone.
-        #
-        # The `ninja -n` probe is kept and its verdict is printed, but it can
-        # never decide freshness in this tree: CMake's CONFIGURE_DEPENDS glob
-        # verification is a FORCE edge (`CMakeFiles/VerifyGlobs.cmake_force` ->
-        # `CMakeFiles/cmake.verify_globs`), so every dry run lists "[1/2]
-        # Re-running CMake..." and ninja stops the plan there, hiding the object
-        # steps behind it.  MEASURED 2026-12-04 (w15-nmcensus): with 824 of
-        # jip_cdm's 1050 objects absent, `ninja -n` over all of them printed the
-        # re-configure step and no compile step at all; a probe trusting "no
-        # object step" would have censused 226 objects and called that fresh.
-        # Hence: probe for information, build always.
+        # FRESHNESS: every object of the link rule is built (`-k 0`, objects
+        # only, never the link), so no object left over from an older commit
+        # is read. The dry run is recorded for information only: the CMake
+        # glob check is a FORCE edge that hides the object steps from it.
         if not KNOWN:
             out = subprocess.run(["ninja", "-C", build, "-t", "targets", "all"],
                                  capture_output=True, text=True).stdout
@@ -256,12 +253,13 @@ def main():
             print("         WARNING %s: the nm pass for this target is SKIPPED "
                   "-- it would not be a statement about the current tree -- %s"
                   % (t, mode))
-            # A number is still not published: with any object of the link rule
-            # unbuilt, unreadable or unknown the union is over a partial set,
-            # and the consumers of this census (~/scratch/openhrs/gapall.py,
-            # qtportable.py) read <preset>-syms-<target>.txt with no way to see
-            # how complete it is.  No file, no number -- the row says why in the
-            # tsv instead of carrying a figure nobody can qualify.
+            # No number is published: with any object of the link rule unbuilt,
+            # unreadable or unknown the union is over a partial set, and readers
+            # of <preset>-syms-<target>.txt cannot see how complete it is. A
+            # file left by an earlier run is removed for the same reason.
+            stale = os.path.join(logdir, "%s-syms-%s.txt" % (preset, t.replace("/", "_")))
+            if os.path.exists(stale):
+                os.remove(stale)
             print("%-8s %-28s %6d %14s %15s %11s" %
                   (preset, t, 0, "-", "-", "-"))
             tsv.write("%s\t%s\t%d\t%s\t%s\t%s\n" % (preset, t, 0, "-", "-", "-"))
@@ -270,7 +268,7 @@ def main():
         if not paths:
             continue
         U, D = set(), set()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
             for u, d in ex.map(nm_one, paths):
                 U |= u
                 D |= d
@@ -287,7 +285,9 @@ def main():
                            stdout=open(log, "w"), stderr=subprocess.STDOUT)
             link = linker_undefined(log)
             if link is not None:
-                cmp_own = demangle(own) if preset == "linux" else own
+                # Linkers report names mangled (lld-link) or demangled (GNU ld,
+                # ld.lld): compare against both spellings.
+                cmp_own = own | demangle(own)
                 notsub = len(link - cmp_own)
                 if notsub:
                     print("         not-a-subset samples: %s" %
