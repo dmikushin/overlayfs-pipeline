@@ -2352,7 +2352,7 @@ class WorktreeFixture:
     def make_source(self):
         u = self.user
         self.git(self.tmp, 'init', '-q', '-b', 'main', str(u))
-        for d in ('a/b', 'examples/deep/x', 'third_party/boost/include'):
+        for d in ('a/b', 'examples/deep/x', 'third_party/boost/include', 'vendor/lib'):
             (u / d).mkdir(parents=True)
         for i in range(30):
             (u / 'a/b' / f'f{i}.cpp').write_text(f'int f{i}() {{ return {i}; }}\n')
@@ -2360,6 +2360,7 @@ class WorktreeFixture:
             (u / 'examples/deep/x' / f'e{i}.txt').write_text('e' * 4096)
             (u / 'third_party/boost/include' / f'h{i}.hpp').write_text('// header\n' * 200)
         os.symlink('a/b/f1.cpp', u / 'link.cpp')
+        (u / 'vendor/lib/x.c').write_text('x\n')
         # Bulk, so that a few small deltas stay under 5% of the base (compaction).
         (u / 'bulk.bin').write_bytes(os.urandom(16 << 20))
         (u / 'top.txt').write_text('top\n')
@@ -2589,6 +2590,12 @@ def worktree_lifecycle(tmp):
             assert not os.path.exists(f.path('broken'))
             assert 'broken' not in {e['name'] for e in f.chain('list')}
             print(f'PASS: {WT_FUSE_BROKEN} is refused by the self-test, nothing left behind', flush=True)
+        upstream = os.environ.get('WT_TEST_FUSE_UPSTREAM', os.path.expanduser('~/scratch/overlayfs-pipeline/worktree/fuse-upstream-9afb0e41dae1'))
+        if os.path.exists(upstream):
+            # Upstream 2.0.0 passes in a subdirectory and fails at the mount root.
+            r = f.wt('create', 'upstream', env={'OVERLAYFS_PIPELINE_FUSE': upstream, 'OVERLAYFS_PIPELINE_WT_UPPERS': str(f.tmp / 'uppers2')}, check=False)
+            assert r.returncode == 2 and "resurrects" in r.stderr and "['m']" in r.stderr, r.stderr
+            print(f'PASS: upstream {upstream} is refused for the mount-root defect', flush=True)
         r = f.wt('create', '../evil', check=False)
         assert r.returncode == 2 and 'bad name' in r.stderr, r.stderr
     finally:
@@ -2603,6 +2610,16 @@ def deep_changes(f):
     commits.append(f.publish(lambda u: (os.remove(u / 'top.txt'), (u / 'top.txt').mkdir(), (u / 'top.txt/inner').write_text('i\n')), 'file -> dir'))
     commits.append(f.publish(lambda u: (shutil.rmtree(u / 'third_party/boost'), os.symlink('a', u / 'third_party/boost')), 'dir -> symlink'))
     commits.append(f.publish(lambda u: ((u / 'run.sh').chmod(0o644), (u / 'a/b/f7.cpp').chmod(0o755)), 'modes'))
+    # A directory that became a file becomes a directory again: the old
+    # directory's entries must not show through the file in between.
+    commits.append(f.publish(lambda u: (os.remove(u / 'examples'), (u / 'examples').mkdir(), (u / 'examples/new.txt').write_text('n\n')), 'file -> dir again'))
+
+    def to_gitlink(u):
+        shutil.rmtree(u / 'vendor/lib')
+        f.git(u, 'rm', '-rq', '--cached', 'vendor/lib')
+        f.git(u, 'update-index', '--add', '--cacheinfo', '160000,' + '2' * 40 + ',vendor/lib')
+        (u / 'vendor/lib').mkdir()  # as an uninitialised submodule: `add -A` keeps the gitlink
+    commits.append(f.publish(to_gitlink, 'dir -> gitlink'))
     return commits
 
 
@@ -2621,9 +2638,11 @@ def worktree_chain_depth(tmp):
         w = f.path('deep')
         s = f.status('deep')
         assert s['health'] == 'ok' and s['depth'] == len(commits) + 1 and s['untracked'] == 0, s
-        assert (w / 'examples').is_file() and (w / 'top.txt/inner').exists() and os.path.islink(w / 'third_party/boost')
+        assert (w / 'examples').is_dir() and (w / 'top.txt/inner').exists() and os.path.islink(w / 'third_party/boost')
         assert not os.path.exists(w / 'a/b/f5.cpp') and not os.access(w / 'run.sh', os.X_OK)
-        print('PASS: the view of a depth-6 chain is the published tree (git status clean, no untracked)', flush=True)
+        assert (w / 'examples/new.txt').exists() and not (w / 'examples/deep').exists()
+        assert (w / 'vendor/lib').is_dir() and os.listdir(w / 'vendor/lib') == []
+        print(f'PASS: the view of a depth-{s["depth"]} chain is the published tree (git status clean, no untracked)', flush=True)
         layers_before = dir_digest(f.layers / 'layers')
         for d in (w, w / 'a/b'):
             name = 'f8.cpp' if d != w else 'link.cpp'
@@ -2819,6 +2838,7 @@ def worktree_import(tmp):
         # m4: sparse (skip-worktree whiteouts that git does not report).
         f.git(m4, 'sparse-checkout', 'set', '--no-cone', '/*', '!/third_party/')
         assert not os.path.exists(m4 / 'third_party/zlib') or not os.listdir(m4 / 'third_party'), 'sparse setup failed'
+        f.git(f.user, 'worktree', 'unlock', str(m2))  # made before wt locked worktrees
         names = ['m1', 'm2', 'm4', 'm6']
         before = {n: (git_state(f.path(n)), tree_content(f.path(n))) for n in names}
         old_uppers = {n: dir_digest(f.tmp / 'oldupper' / n / 'upper') for n in names}

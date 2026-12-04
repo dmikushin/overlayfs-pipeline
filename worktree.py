@@ -150,9 +150,12 @@ def merged_view(layers):
                 opaque = kind == 'd' and os.path.lexists(os.path.join(full, OPAQUE))
                 if n not in seen:
                     seen[n] = [kind, full, [full] if kind == 'd' else [], opaque]
-                elif seen[n][0] == 'd' and kind == 'd' and not seen[n][3]:
-                    seen[n][2].append(full)
-                    seen[n][3] = opaque
+                elif seen[n][0] == 'd' and not seen[n][3]:
+                    if kind == 'd':
+                        seen[n][2].append(full)
+                        seen[n][3] = opaque
+                    else:
+                        seen[n][3] = True  # a non-directory below ends the merge
             hidden |= {n[4:] for n in names if n.startswith('.wh.') and n != OPAQUE}
             if OPAQUE in names:
                 break
@@ -1316,9 +1319,6 @@ class Client:
         old_upper = os.path.join(legacy.upper_dir(name), 'upper')
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `wt recover {name}` first')
-        held = self.holders_any_ns(wt)
-        if held:
-            raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
         ops, nbytes = self.stage(wt, old_upper, tree_index(legacy.repo, old['base']),
                                  tree_index(self.repo, base, env=env))
         rec.update(upper_entries=len(ops), est_layer_bytes=nbytes, old_base=old['base'],
