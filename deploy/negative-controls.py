@@ -64,7 +64,7 @@ MUTANTS = {
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    ['review_r7_prepare_compensation']),
-    'prepare_cancellable': ('publication.go', '\tmounts, err := sn.Prepare(prepareCtx, active, physical)', '\tmounts, err := sn.Prepare(ctx, active, physical)',
+    'prepare_cancellable': ('publication.go', 'context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())', 'context.WithTimeout(ctx, cfg.lockTimeout())',
                             ['review_s1_prepare_cancelled_early']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
