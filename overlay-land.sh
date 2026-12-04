@@ -121,7 +121,14 @@ read -r -a local_files <<<"${OVERLAY_LAND_LOCAL_FILES:-}"
 # The snapshot of each published ref is a named root of the snapshotter
 # (`root <ref with / as .> git-<oid>`), set under the publication lock right
 # after the ref moves, so every sweep protects the current tip.
-root_name() { printf '%s' "${1//\//.}"; }
+#
+# OVERLAY_LAND_NAMESPACE (optional; the daemon sets it to the project name)
+# prefixes every snapshot, named root and train name of this adapter, so
+# projects sharing one pipeline never share or overwrite each other's
+# snapshots, roots or landing queues, even when their histories share commits.
+ns=${OVERLAY_LAND_NAMESPACE:+$OVERLAY_LAND_NAMESPACE.}
+snap=${ns}git-
+root_name() { printf '%s%s' "$ns" "${1//\//.}"; }
 
 if [[ ${1:-} == --sweep ]]; then
     # Manual maintenance; the named roots are protected. Add -apply to remove.
@@ -130,22 +137,45 @@ if [[ ${1:-} == --sweep ]]; then
 fi
 
 if [[ ${1:-} == --seed-warm ]]; then
-    # The service's own seed: put the warm tree (owned by the service, mode
-    # 0700, nobody else writes it) at the tip of the main ref, run the
-    # project's configure command there (OVERLAY_LAND_CONFIGURE, a bash
-    # script run in the warm tree), build the seed targets, then --seed.
+    # The service's own seed, built like every landing: in a snapshot, inside
+    # the build sandbox (the configure command and seed targets are project
+    # code). The snapshot starts from the ref's current seeded snapshot (or
+    # empty), is moved to the tip of the main ref, configured with
+    # OVERLAY_LAND_CONFIGURE (a bash script run in the tree at the warm path),
+    # built, checked clean, committed as git-<tip> and only then made the
+    # ref's named root. The warm path itself stays an empty mount point.
+    # Seeds of one project run one at a time.
+    exec 8>>"$OVERLAY_LAND_LOCK.seed"
+    flock 8
     tip=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
-    if [[ ! -e $warm/.git ]]; then
-        mkdir -p "$warm"
-        git clone -q --no-checkout "$repo" "$warm"
-    fi
+    mkdir -p "$warm"
     chmod 0700 "$warm"
-    git -C "$warm" fetch -q --no-tags "$repo" "$main_ref"
-    git -C "$warm" checkout -q --detach "$tip"
-    git -C "$warm" submodule update -q --init --recursive
-    [[ -z ${OVERLAY_LAND_CONFIGURE:-} ]] || (cd "$warm" && bash -euc "$OVERLAY_LAND_CONFIGURE")
-    for preset in $OVERLAY_LAND_PRESETS; do ninja -C "$warm/build/$preset" "${seed_targets[@]}"; done
-    exec "$0" --seed
+    prev=$("$bs" root "$(root_name "$main_ref")" 2>/dev/null) || prev=""
+    if [[ $prev == "${snap}$tip" ]]; then
+        say "${snap}$tip is already the seeded snapshot of $main_ref"
+        exit 0
+    fi
+    exec "$bs" pin "${snap}$tip" -- "$0" --seed-warm-pinned "$tip" "$prev"
+fi
+if [[ ${1:-} == --seed-warm-pinned ]]; then
+    tip=$2 prev=$3
+    generation=()
+    [[ -z $prev ]] || generation=(-generation "$prev")
+    "$bs" run "${generation[@]}" -commit "${snap}$tip" -- bash -euc '
+        warm=$1 repo=$2 tip=$3 presets=$4 configure=$5
+        shift 5
+        mount --bind "$PWD" "$warm"
+        cd "$warm"
+        [ -e .git ] || git init -q .
+        git fetch -q --no-tags "$repo" "$tip"
+        git checkout -q --detach "$tip"
+        git submodule update -q --init --recursive
+        [ -z "$configure" ] || bash -euc "$configure"
+        for preset in $presets; do ninja -C "build/$preset" "$@"; done
+        dirty=$(git status --porcelain --ignore-submodules=none)
+        test -z "$dirty" || { printf "overlay-land: the seed of %s left changes in the tree:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
+    ' seed "$warm" "$repo" "$tip" "$OVERLAY_LAND_PRESETS" "${OVERLAY_LAND_CONFIGURE:-}" "${seed_targets[@]}"
+    exec "$bs" root "$(root_name "$main_ref")" "${snap}$tip"
 fi
 
 if [[ ${1:-} == --seed ]]; then
@@ -157,13 +187,13 @@ if [[ ${1:-} == --seed ]]; then
             { say "warm tree has no configured preset $preset ($warm/build/$preset/build.ninja is missing); configure it before --seed, a generation without it fails every landing on that preset"; exit 1; }
     done
     # Pinned until it is the named root of the ref.
-    exec "$bs" pin "git-$base" -- "$0" --seed-pinned "$base"
+    exec "$bs" pin "${snap}$base" -- "$0" --seed-pinned "$base"
 fi
 if [[ ${1:-} == --seed-pinned ]]; then
     base=$2
     # The warm tree is shared and mutable: the copy is checked, not the
     # source, so a snapshot named git-<base> always holds exactly <base>.
-    "$bs" run -commit "git-$base" -- bash -euc '
+    "$bs" run -commit "${snap}$base" -- bash -euc '
         warm=$1 base=$2 presets=$3
         shift 3
         cp -a -- "$warm/." .
@@ -176,7 +206,7 @@ if [[ ${1:-} == --seed-pinned ]]; then
         test -z "$dirty" || { printf "overlay-land: warm tree %s has local changes; seed refused:\n%s\n" "$warm" "$dirty" >&2; exit 1; }
         for preset in $presets; do ninja -C "build/$preset" "$@"; done
     ' seed "$warm" "$base" "$OVERLAY_LAND_PRESETS" "${seed_targets[@]}"
-    exec "$bs" root "$(root_name "$main_ref")" "git-$base"
+    exec "$bs" root "$(root_name "$main_ref")" "${snap}$base"
 fi
 
 if [[ ${1:-} == --exec ]]; then
@@ -201,8 +231,8 @@ if [[ ${1:-} == --exec ]]; then
     [[ ${1:-} == -- ]] && shift
     (( $# )) || { say "usage: $0 --exec [-o DIR | --tar-out] [--] COMMAND [ARG]..."; exit 2; }
     tip=$(git -C "$repo" rev-parse --verify "$main_ref")
-    snap=$("$bs" root "$(root_name "$main_ref")")
-    exec "$bs" pin "$snap" -- "$bs" run -generation "$snap" -- bash -euc '
+    tip_snap=$("$bs" root "$(root_name "$main_ref")")
+    exec "$bs" pin "$tip_snap" -- "$bs" run -generation "$tip_snap" -- bash -euc '
         warm=$1 repo=$2 tip=$3 tar_out=$4
         shift 4
         view=$PWD
@@ -251,7 +281,7 @@ if [[ ${1:-} == --phase ]]; then
             GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-$(git -C "$repo" show -s --format=%ce "$commit")} \
             git -C "$repo" commit-tree "$tree" -p "$base")
         say "prepared source=$commit candidate=$candidate parent=$base ref=$ref"
-        printf '%s git-%s\n' "$candidate" "$candidate"
+        printf '%s %s%s\n' "$candidate" "$snap" "$candidate"
         ;;
     verify)
         # git-<X> is committed only after X built cleanly, so an existing
@@ -260,9 +290,9 @@ if [[ ${1:-} == --phase ]]; then
         # snapshotter flattened its chain and a sweep removed the chain; the
         # snapshotter resolves git-<oid> to either for pin and run.
         inventory=$("$bs" list)
-        has_generation() { grep -qE "^(flat-)?git-$1"$'\t'"Committed"$'\t' <<<"$inventory"; }
+        has_generation() { grep -qE "^(flat-)?${snap//./\\.}$1"$'\t'"Committed"$'\t' <<<"$inventory"; }
         if has_generation "$candidate"; then
-            say "git-$candidate already verified"
+            say "${snap}$candidate already verified"
             exit 0
         fi
         # Build on the nearest first-parent ancestor that has a snapshot: the
@@ -276,10 +306,10 @@ if [[ ${1:-} == --phase ]]; then
             say "no generation (git-<oid> or flat-git-<oid>) for any of the 256 first-parent ancestors of $candidate; committed snapshots: ${committed:-none}; run --seed at the tip"
             exit 1
         fi
-        say "verifying candidate=$candidate on snapshot git-$gen"
+        say "verifying candidate=$candidate on snapshot ${snap}$gen"
         # exec: the train cancels this phase with SIGTERM, which `pin` passes
         # on to `run`, which then removes its active snapshot.
-        exec "$bs" pin "git-$gen" -- "$bs" run -generation "git-$gen" -commit "git-$candidate" -- bash -euc '
+        exec "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
             warm=$1 repo=$2 candidate=$3 gen=$4 base=$5 presets=$6 cover=$7 suffixes=" $8 "
             shift 8
             mount --bind "$PWD" "$warm"
@@ -316,15 +346,15 @@ if [[ ${1:-} == --phase ]]; then
             flock 9
             advance "$repo" "$ref" "$base" "$candidate" || exit
             # The train still pins git-<candidate>, so no sweep can take it before this.
-            "$bs" root "$(root_name "$ref")" "git-$candidate" ||
-                say "published; named root $(root_name "$ref") NOT moved to git-$candidate: sweeps do not protect the new tip"
+            "$bs" root "$(root_name "$ref")" "${snap}$candidate" ||
+                say "published; named root $(root_name "$ref") NOT moved to ${snap}$candidate: sweeps do not protect the new tip"
         ) 9>"$OVERLAY_LAND_LOCK"
-        say "published $candidate on $ref (snapshot git-$candidate)"
+        say "published $candidate on $ref (snapshot ${snap}$candidate)"
         ;;
     discard)
         # Reclaim an unpublished candidate unless a published ref contains it.
         inventory=$("$bs" list)  # not piped into grep -q: SIGPIPE under pipefail read as "absent"
-        grep -q "^git-$candidate"$'\t' <<<"$inventory" || exit 0
+        awk -F'\t' -v name="$snap$candidate" '$1 == name { found = 1 } END { exit !found }' <<<"$inventory" || exit 0
         (
             flock 9
             for protected_ref in "$main_ref" ${pilot_ref:+"$pilot_ref"}; do
@@ -335,8 +365,8 @@ if [[ ${1:-} == --phase ]]; then
                     [[ $? == 1 ]] || exit 1
                 fi
             done
-            "$bs" remove -apply "git-$candidate"
-        ) 9>"$OVERLAY_LAND_LOCK" || say "could not reclaim git-$candidate now; the next sweep reclaims it once unpinned"
+            "$bs" remove -apply "${snap}$candidate"
+        ) 9>"$OVERLAY_LAND_LOCK" || say "could not reclaim ${snap}$candidate now; the next sweep reclaims it once unpinned"
         ;;
     *)
         say "unknown train phase '${BUILD_SNAPSHOTTER_PHASE:-}'"
@@ -393,4 +423,4 @@ if [[ -n $emptied ]]; then
     exit 1
 fi
 # Exit 75: the train is full or a wait exceeded publication_wait_seconds.
-exec "$bs" train -name "${ref//\//.}" -- "$0" --phase "$ref" "$commit" "$@"
+exec "$bs" train -name "$(root_name "$ref")" -- "$0" --phase "$ref" "$commit" "$@"

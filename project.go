@@ -68,7 +68,7 @@ func (p *project) environ(cfg *Config) ([]string, error) {
 		return nil, err
 	}
 	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+cfg.path,
-		"OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_LOCK="+filepath.Join(cfg.Projects, p.name+".lock"))
+		"OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_NAMESPACE="+p.name, "OVERLAY_LAND_LOCK="+filepath.Join(cfg.Projects, p.name+".lock"))
 	for _, key := range projectKeys {
 		if value, ok := p.settings[key]; ok {
 			env = append(env, key+"="+value)

@@ -1312,7 +1312,7 @@ def project_fixture(tmp, **settings):
     tmp = Path(tmp)
     bs = release_dir(tmp)
     projects = tmp / 'projects'
-    p = Pipeline(tmp, projects=projects, required_root='refs.heads.main', maintenance_every=1, **settings)
+    p = Pipeline(tmp, projects=projects, required_root='p.refs.heads.main', maintenance_every=1, **settings)
     genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                 GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
 
@@ -1376,9 +1376,13 @@ def daemon_project(tmp):
 
     good(d.client('seed', '-project', 'p'))
     base = git(canonical, 'rev-parse', 'main')
-    assert good(d.client('root', 'refs.heads.main')).strip() == f'git-{base}'
-    assert warm.stat().st_mode & 0o777 == 0o700 and git(warm, 'rev-parse', 'HEAD') == base
-    print('PASS: seed checks out canonical main into the warm tree (0700), configures, builds and snapshots it', flush=True)
+    assert good(d.client('root', 'p.refs.heads.main')).strip() == f'p.git-{base}'
+    seeded_head = f.tmp / 'seeded-head'
+    good(d.client('exec', '-project', 'p', '-o', str(seeded_head), '--', 'sh', '-c',
+                  'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/obj"'))
+    assert (seeded_head / 'head').read_text().strip() == base and (seeded_head / 'obj').read_text() == 'a1\n'
+    assert warm.stat().st_mode & 0o777 == 0o700 and not any(warm.iterdir())
+    print('PASS: seed checks out canonical main, configures and builds it in a snapshot at the warm path; the warm path stays an empty 0700 mount point', flush=True)
 
     worker = tmp / 'worker'
     git(user, 'worktree', 'add', '-q', '-b', 'w', worker)
@@ -1525,14 +1529,14 @@ def review_r3_client_cannot_write(tmp):
     f = project_fixture(tmp)
     tip = seeded(f)
     good(f.p.cli('run', '-commit', 'decoy', '--', 'true'))
-    for argv in (['root', 'refs.heads.main', 'decoy'], ['sweep', '-apply'], ['remove', '-apply', f'git-{tip}'],
+    for argv in (['root', 'p.refs.heads.main', 'decoy'], ['sweep', '-apply'], ['remove', '-apply', f'p.git-{tip}'],
                  ['pause', '-reason', 'x'], ['resume']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
-    assert good(f.d.client('root', 'refs.heads.main')).strip() == f'git-{tip}'
+    assert good(f.d.client('root', 'p.refs.heads.main')).strip() == f'p.git-{tip}'
     good(f.d.client('sweep'))
     good(f.d.client('status'))
-    assert f'git-{tip}' in f.p.names() and not f.p.state.joinpath('paused').exists()
+    assert f'p.git-{tip}' in f.p.names() and not f.p.state.joinpath('paused').exists()
     print('PASS: R3 root NAME SNAPSHOT, sweep -apply, remove, pause and resume are refused through the socket; queries work', flush=True)
 
 
@@ -1550,7 +1554,10 @@ def review_r4_seed_sandbox(tmp):
     seeds = [f.d.client('seed', '-project', 'slow', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
              for _ in range(2)]
     try:
-        wait_for(lambda: list(f.tmp.glob('cfg.*')), 'no seed started its configure')
+        wait_for(lambda: list(f.tmp.glob('cfg.*')) or any(seed.poll() is not None for seed in seeds),
+                 'no seed started its configure')
+        ended = [seed.stderr.read() for seed in seeds if seed.poll() is not None]
+        assert not ended, ('a seed ended before configuring', ended)
         time.sleep(1)
         started = len(list(f.tmp.glob('cfg.*')))
         assert started == 1, f'{started} seeds of one project configured at the same time'
@@ -1559,6 +1566,22 @@ def review_r4_seed_sandbox(tmp):
     for seed in seeds:
         assert seed.wait(60) == 0, seed.stderr.read()
     print('PASS: R4 seed configure runs in the sandbox (state invisible); two seeds of one project run one after the other', flush=True)
+
+
+@scenario
+def review_projects_isolated(tmp):
+    """Two projects sharing history in one pipeline keep their own snapshots, named roots and trains."""
+    f = project_fixture(tmp)
+    f.add_project('q', configure_prefix='mkdir -p build; echo q > build/who; ')
+    good(f.d.client('seed', '-project', 'p'))
+    r = f.d.client('seed', '-project', 'q')
+    assert r.returncode == 0, ('seeding a second project with the same tip failed', r.stderr[-800:])
+    for project, expected in (('p', 'none'), ('q', 'q')):
+        out = f.tmp / f'who-{project}'
+        good(f.d.client('exec', '-project', project, '-o', str(out), '--', 'sh', '-c',
+                        'cat build/who 2>/dev/null > "$OVERLAY_LAND_OUT/who" || echo none > "$OVERLAY_LAND_OUT/who"'))
+        assert (out / 'who').read_text().strip() == expected, (project, (out / 'who').read_text())
+    print('PASS: projects p and q with a shared tip are seeded separately; each exec sees its own tree', flush=True)
 
 
 @scenario
