@@ -103,7 +103,7 @@ MUTANTS = {
     'discard_remove_under_state_lock': ('overlay-land.sh', 'if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && echo no; fi',
                                         'if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && "$bs" remove -apply "${snap}$candidate" >&2 && echo removed; fi',
                                         ['review_x1_lock_order']),
-    'activation_without_maintenance': ('compose.go', '\t\tmaint, err := lockMaintenance(cfg, unix.LOCK_SH)\n', '\t\tmaint, err := os.Open(os.DevNull)\n', ['review_x2_sweep_vs_epoch_activation']),
+    'activation_without_maintenance': ('compose.go', '\t\tmaint, err := lockFile(cfg, filepath.Base(cfg.maintLock()), unix.LOCK_SH, cfg.publicationWait(), "maintenance")\n', '\t\tmaint, err := os.Open(os.DevNull)\n', ['review_x2_sweep_vs_epoch_activation']),
     'publish_ignores_down': ('overlay-land.sh', '[[ $(sed -n \'s/^down=//p\' <<<"$record") == false ]] || {', '[[ -n x ]] || {', ['review_x4_publish_after_down']),
     # Round 8.
     'noop_up_takes_locks': ('compose.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch {', '\tif false {',
