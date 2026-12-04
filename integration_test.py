@@ -2246,12 +2246,24 @@ def review_x1_lock_order(tmp):
         assert all(s.returncode == 0 for s in sweeps), (i, [s.stderr.read()[-300:] for s in sweeps])
     tip = f.main()
     assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), (tip, f.p.names())
-    # Deterministically: while something holds the maintenance lock shared (as a publication does), a
-    # discard waiting for it must not hold the project's state lock.
+    # Deterministically: while something holds the maintenance lock shared (as a publication does), the
+    # discard of an unpublished candidate, waiting for that lock in `remove`, must not hold the project's state lock.
     import fcntl
+    stray = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', 'unpublished candidate')
+    good(f.p.cli('run', '-commit', f.snap(stray), '--', 'true'))
+    adapter_env = dict(f.p.env, BUILD_SNAPSHOTTER=str(f.bs), BUILD_SNAPSHOTTER_CONFIG=str(f.p.config), OVERLAY_LAND_PROJECT='p',
+                       OVERLAY_LAND_REPO=str(f.canonical), OVERLAY_LAND_REF='refs/heads/published', OVERLAY_LAND_PATH=str(f.warm),
+                       OVERLAY_LAND_SEED='tools/pipeline-seed.sh', OVERLAY_LAND_VERIFY='tools/pipeline-verify.sh',
+                       OVERLAY_LAND_LOCK=str(f.p.state / 'locks' / 'project-p.lock'),
+                       OVERLAY_LAND_MAINT_LOCK=str(f.p.state / 'locks' / 'maintenance.lock'), OVERLAY_LAND_LOCK_TIMEOUT='60',
+                       OVERLAY_LAND_PREFIX=f'p.{f.epoch()}.git-', OVERLAY_LAND_EPOCH=str(f.epoch()), OVERLAY_LAND_TRAIN='p',
+                       BUILD_SNAPSHOTTER_PHASE='discard', BUILD_SNAPSHOTTER_CANDIDATE=stray)
     with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint, (f.p.state / 'locks' / 'project-p.lock').open('a') as state:
         fcntl.flock(maint, fcntl.LOCK_SH)
-        broken = f.start(f.side('src/b.c', 'BROKEN\n', 'discarded'), 'src/b.c')
+        discard = subprocess.Popen([f.bs.parent / 'overlay-land.sh', '--phase', stray], env=adapter_env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        servers.append(discard)
+
         def removing():
             for pid in processes_mentioning(str(f.bs)):
                 try:
@@ -2260,18 +2272,19 @@ def review_x1_lock_order(tmp):
                 except OSError:
                     pass
             return False
-        wait_for(removing, 'the discard did not reach remove', 60)
-        deadline = time.monotonic() + 3
-        while True:
+        try:
+            wait_for(lambda: removing() or discard.poll() is not None, 'the discard did not reach remove', 60)
+            assert removing(), ('the discard ended without removing', discard.returncode, discard.stderr.read()[-400:])
+            time.sleep(0.5)
             try:
                 fcntl.flock(state, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(state, fcntl.LOCK_UN)
-                break
             except BlockingIOError:
-                assert time.monotonic() < deadline, 'the discard holds the project state lock while it waits for the maintenance lock'
-                time.sleep(0.05)
-        fcntl.flock(maint, fcntl.LOCK_UN)
-        finish(broken)
+                raise AssertionError('the discard holds the project state lock while it waits for the maintenance lock')
+        finally:
+            fcntl.flock(maint, fcntl.LOCK_UN)
+        discard.wait(60)
+    assert f.snap(stray) not in f.p.names(), f.p.names()
     f.p.consistent_with(f.d.err)
     print('PASS: X1 six rounds of concurrent landings (one rejected, so discarded), publications and sweeps finish; the tip keeps its snapshot; '
           'a discard never waits for the maintenance lock under the state lock', flush=True)
