@@ -9,6 +9,82 @@ Read `review/overlay-review-m4.md` before changing lifecycle or publication. Sep
 
 - Run builds in private mount namespaces at stable absolute paths. Reuse immutable warmed objects and keep the compiler cache outside snapshots. Do not copy the base per job or mount disk-backed project symlinks into the RAM tree.
 - Verify the exact candidate before Git publication. Never mark a rejected or stale candidate as landed. Preserve active leases and their ancestry; remove unneeded snapshots through the snapshotter API, leaf first. Do not delete backend directories or active build state directly.
-- Use a disposable backend, socket, and Git fixture for tests. Never aim the prototype or an isolated test at the live OpenHRS service. `overlay-land.sh` is the imported OpenHRS adapter and still hardcodes production paths in this baseline.
+- Use a disposable backend, socket, and Git fixture for tests. Never aim the prototype or an isolated test at the live OpenHRS service.
 - For lifecycle changes, reproduce the failure first. Test normal operation, interrupted builds, stale publication, low space, and recovery; verify warm objects are reused and retained storage stays bounded. Report component, operation, cause, and tested outcome. Keep an audit trail with job, snapshot, and Git identifiers.
 - The coordinator owns live deployment and any changes to shared refs. Do not restart workers, migrate live storage, or push without authorization.
+
+## Build and test
+
+```sh
+GO111MODULE=on go build -o ~/scratch/<project>/build-snapshotter .
+GO111MODULE=on go test -count=1 .                                       # unit: mountinfo, dqblk, config nesting, lease retry
+python3 integration_test.py ~/scratch/<project>/build-snapshotter     # 11 scenarios, about 20 s
+python3 integration_test.py BINARY -k land_adapter                      # one scenario
+```
+
+Each scenario runs its own `serve` in a private `/dev/shm/bs-*` directory (real files, no symlinks) and removes it; `quota_reading` additionally uses a temporary directory under `$BS_DISK_TMP` (default `~/scratch`) to check a filesystem without quota accounting. `--containerd` adds the proxy-plugin check; containerd cannot start as an unprivileged user on this host, so it is skipped by default. Every safety mechanism needs a negative control: remove the mechanism and show the matching scenario fails.
+
+## Configuration
+
+The binary has no built-in paths. Every command reads the JSON config named by `-config` or `$BUILD_SNAPSHOTTER_CONFIG`; unknown fields and invalid values are rejected. `init` writes one (never overwrites, creates private directories, requires an empty view):
+
+```sh
+build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -state STATE -view VIEW \
+  [-log-file LOG] [-min-free-bytes N] [-max-backend-bytes N] [-user-quota auto|required|off] \
+  [-checkpoint-depth 24] [-maintenance-every 8] [-maintenance-min-interval 60] \
+  [-lock-timeout 600] [-publication-wait 3600] [-publication-queue-max 32] [-speculation-depth 8] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]...
+```
+
+`root`, `state` and `view` must be disjoint, and `socket` and `log_file` must lie outside all three.
+
+`user_quota=auto` reads the caller's quota with `quotactl_fd(2)` on the backend filesystem when its mount has a quota option (per-mount or super options), `required` always reads it; both fail closed if the read fails or is meaningless. The effective limit is the smaller non-zero of the soft and hard block limits. A reply with no limit and no accounted space is treated as meaningless, not unlimited: bcachefs without quota answers success with an all-zero dqblk (measured). `max_backend_bytes` caps the snapshotter's own usage accounting (0 disables it); it scans active uppers on every admission, measured at about 0.85 s for an active build holding 200,000 files (4 µs per file), so keep it off on hosts whose quota already bounds the backend.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `serve` | Upstream containerd OverlayFS snapshotter over gRPC. One server per socket (lock file); a stale socket left by a killed server is replaced. Reclaims orphaned backend directories at start. |
+| `run [-publish \| -commit NAME] [-generation G] [-protect R]... -- cmd` | Validation (no base, missing parent, existing name: exit 1/2 without counting or sweeping), admission, then the build in a private namespace at `view`. `-publish` takes the publication reservation and compare-and-swaps `state/head`. |
+| `status [-json]` | Head, pause flag, counter, last sweep, record counts, backend directories, held leases, space and quota. |
+| `list [-usage]`, `head` | Inventory; published generation. |
+| `sweep [-apply] [-everything] [ROOT...]` | Plan (default) or reclaim everything not reachable from head, config `protect`, the given roots, or a held lease. Refuses an empty root set unless `-everything`. |
+| `remove [-apply] NAME` | Delete one committed leaf that is not a root and not leased. Dry run by default. |
+| `archive -o FILE NAME` / `restore -i FILE [-head [-expect OLD]] NAME` | Tar of the merged view (sha256 printed); restore into a new snapshot, optionally publishing it as head by CAS. Both check space first (archive: on the backend's filesystem the full admission check, elsewhere free space for the chain's stored usage). `restore -head` does not take the publication reservation: it is the operator's override, and a publisher in flight then fails its CAS and is reclaimed. |
+| `train -name TRAIN -- cmd` | Land one change through the speculative landing train TRAIN (below). cmd is run once per phase with `$BUILD_SNAPSHOTTER_PHASE` = `tip`, `prepare`, `verify`, `publish` or `discard` and its operands in `$BUILD_SNAPSHOTTER_BASE` / `$BUILD_SNAPSHOTTER_CANDIDATE`; the protocol is documented at the top of `train.go`. |
+| `pin NAME -- cmd` | Keep NAME (existing or not yet committed) from sweep/remove while cmd runs. |
+| `pause -reason TEXT` / `resume` | Operator stop for admissions; maintenance still works. |
+
+Exit status: 0 ok, 1 failure, 2 usage/config, 75 refused for now (paused, low space, lock timeout); a failing build keeps its own status. Logs go to stderr (text) and, with `log_file`, to a size-rotated JSON audit log; every record carries `component`, `op`, `invocation`, `pid`, and snapshot or build names where relevant.
+
+## Lifecycle rules the code enforces
+
+- Leases: every build (`build-<id>`) and every checkpoint/archive/restore transient (`ckpt-`, `arch-`, `rest-`) holds a flock in `state/leases`, inherited by the namespace. A record whose lease is free is abandoned and sweepable; a SIGKILLed client is reclaimed by the next sweep.
+- Maintenance lock (`state/locks/maintenance.lock`): sweep and remove hold it exclusively; builds hold it shared only around name resolution + Prepare and around Commit + publication. A sweep never waits for a running build. Waits are bounded by `lock_timeout_seconds`; the refusal names the holder pids.
+- Admission: every `maintenance_every`-th build sweeps; low space forces a sweep at most once per `maintenance_min_interval_seconds`; a failing sweep is logged and does not block; insufficient space afterwards refuses with exit 75 naming the failing check. A build's own `-generation` parent is protected from the sweep its admission runs. Other non-root bases are collectable: protect long-lived ones with `-protect` or config `protect`.
+- Ticket queues: one flocked, sequence-numbered ticket file per publisher; live tickets in sequence order are the queue; tickets of dead holders are discarded. Arrival is refused at once (exit 75, "queue full") when `publication_queue_max` tickets are live.
+- Publication reservation (`run -publish`): the ticket queue `state/locks/publication.queue/`; the lowest live ticket owns head from before reading it until after publishing. The wait is bounded by `publication_wait_seconds` ("publication queue saturated", naming the holder pids).
+- Landing train (`train -name TRAIN`), a Mergify-style speculative merge queue on the ticket queue `state/locks/train-TRAIN.queue/`. The first `speculation_depth` landings verify at the same time, each on the candidate of the landing in front (landing k verifies tip+1+...+k), and publish strictly in ticket order, each a fast-forward from the candidate in front. Each ticket advertises `BASE CANDIDATE` to the landing behind. When the landing in front advertises another candidate (it was rebuilt) or leaves without publishing, the landings behind cancel their verification (SIGTERM, passed on by `pin` to `run`, which removes its active snapshot) and rebuild without it. A failure or "nothing to land" on a speculative base is tentative: the landing advertises its base as its candidate, so the ones behind rebuild without it at once, and the verdict becomes final only when nothing is in front and the tip is still its base. A base that is not the tip once nothing is in front (rejected landing in front, or the ref moved out of band) is rebuilt on the tip. The train pins each candidate snapshot from prepare until it exits; verification dies with the train process (parent-death SIGTERM). Waits for a speculation slot and for the landings in front are each bounded by `publication_wait_seconds` (exit 75, "queue saturated", naming the front holder). Throughput with no rejections is about `speculation_depth` landings per verification time; size `publication_wait_seconds >= queued / speculation_depth x verification time` (100 queued, depth 8, 175 s: about 2200 s), and `speculation_depth` by how many verifications the host builds at once. `speculation_depth=1` is the old serial queue.
+- Lease acquisition verifies the locked inode and retries at most 6 times with exponential backoff when a concurrent sweep prunes the file.
+- Checkpoint: at `checkpoint_depth` layers the merged view is copied once into `flat-<parent>` (per-parent lock), after checking space for the chain's stored usage.
+- OverlayFS in a user namespace leaves `work/work` with mode 000; `serve` restores owner access before Remove/Cleanup, which otherwise left backend directories without records.
+
+## OpenHRS adapter
+
+`overlay-land.sh` takes everything from the environment, with no defaults: `BUILD_SNAPSHOTTER`, `BUILD_SNAPSHOTTER_CONFIG`, `OVERLAY_LAND_REPO`, `OVERLAY_LAND_WARM`, `OVERLAY_LAND_MAIN_REF`, `OVERLAY_LAND_PRESETS`, `OVERLAY_LAND_SEED_TARGETS`, `OVERLAY_LAND_LOCK`; optional `OVERLAY_LAND_PILOT_REF`, `OVERLAY_LAND_LOCAL_FILES`.
+
+```sh
+overlay-land.sh --seed                       # snapshot git-<main> from the warm tree (warm must be at main)
+overlay-land.sh [--pilot] COMMIT TARGET...   # verify, then fast-forward main (or CAS the pilot ref)
+overlay-land.sh --sweep [-apply]             # sweep with the ref snapshots protected
+```
+
+A landing first checks that the commit is one non-merge commit without submodule changes, then joins the train named after the ref (`refs.heads.main`) and implements its phases: `prepare` applies the commit to BASE with `git merge-tree` (a conflict fails; a tree equal to BASE's is "nothing to land") and creates the candidate with `commit-tree`; `verify` builds in a snapshot of the nearest first-parent ancestor of the candidate that has a `git-<oid>` snapshot (the tip, or a verified candidate in front), pinned, and commits `git-<candidate>`; an existing `git-<candidate>` is reused as the verdict, since it is committed only after a clean build; `discard` removes an unpublished `git-<candidate>`. Publication is `git update-ref <ref> <candidate> <base>` (CAS on the ref) under `OVERLAY_LAND_LOCK`; the shared checkout's HEAD, index and work tree are never a precondition (a detached HEAD at the tip was observed in production). Afterwards a checkout attached to the ref is moved with `read-tree -m -u <base> <candidate>` only if it has no tracked changes outside `OVERLAY_LAND_LOCAL_FILES` and the candidate does not touch a locally modified file; otherwise the script says why it left the checkout alone. Run manual maintenance for this adapter through `--sweep`, not bare `sweep`, so the ref snapshots stay protected.
+
+## Migrating a live backend to this binary (not yet done; not tested live)
+
+The new binary keeps leases in `state/leases/` and locks in `state/locks/`. A build started by an older binary has no lease there, so a new sweep would treat its active snapshot as abandoned. Drain, then switch:
+
+1. Stop new landings at their source (the coordinator stops dispatching; the old wrapper has no pause flag).
+2. Wait until no old build runs: no process holds a lock on the old `state/*.lease` files (`/proc/locks`), and the old `list` shows no `build-*` Active records that are still in progress.
+3. Stop the old `serve` (SIGTERM). Write a config with `init` that points `root` at the existing backend; use a fresh `state` directory or the old one after removing its old `*.lease`, `admissions` and `*.lock` files. Start the new `serve`. It reclaims orphaned directories at startup.
+4. Review `overlay-land.sh --sweep` (dry run) and check that the main and pilot snapshots are kept. Then run `--sweep -apply`, and after that resume landings.

@@ -13,124 +13,352 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 
 	api "github.com/containerd/containerd/api/services/snapshots/v1"
 	"github.com/containerd/containerd/v2/contrib/snapshotservice"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/containerd/v2/core/snapshots/proxy"
 	"github.com/containerd/containerd/v2/plugins/snapshots/overlay"
+	"github.com/containerd/errdefs"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+const usage = `usage: build-snapshotter <command> [-config FILE] [flags]
+
+Every command except init reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
+
+  init      create a config and its private directories
+  serve     run the OverlayFS snapshot plugin on the configured socket
+  status    show configuration, head, pause flag, space and inventory
+  head      print the published generation
+  list      list snapshots (-usage adds bytes and inodes)
+  run       build in a mounted snapshot: run [-publish|-commit NAME] [-generation G] [-protect R]... -- cmd...
+  sweep     reclaim unprotected snapshots: sweep [-apply] [-everything] [ROOT...]
+  remove    delete one unprotected committed leaf: remove [-apply] NAME
+  archive   write a committed snapshot as tar: archive -o FILE NAME
+  restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME
+  pin       keep NAME (existing or future) from sweep/remove while a command runs: pin NAME -- cmd...
+  train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
+  pause     refuse new builds: pause -reason TEXT
+  resume    admit builds again
+
+Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low
+space, lock timeout); a failing build command keeps its own status.
+`
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := dispatch(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "build-snapshotter:", err)
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() > 0 {
-			os.Exit(exit.ExitCode())
-		}
-		os.Exit(1)
+	err := dispatch(ctx, os.Args[1:])
+	if err == nil {
+		return
 	}
+	var exit *exec.ExitError
+	var use usageError
+	var refused refusal
+	code := exitFailure
+	switch {
+	case errors.As(err, &use):
+		code = exitUsage
+	case errors.As(err, &refused):
+		code = exitTempfail
+	case errors.As(err, &exit) && exit.ExitCode() > 0:
+		code = exit.ExitCode()
+	}
+	logger.Error(err.Error(), "exit", code)
+	os.Exit(code)
 }
 
 func dispatch(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return errors.New("expected serve, head or run; use <command> -h for options")
+	if len(args) == 0 || args[0] == "-h" || args[0] == "help" || args[0] == "--help" {
+		fmt.Fprint(os.Stderr, usage)
+		if len(args) == 0 {
+			return usageError{errors.New("no command given")}
+		}
+		return nil
 	}
 	command, args := args[0], args[1:]
-	if command == "list" || command == "sweep" || command == "remove" {
-		return manage(ctx, command, args)
-	}
-	if command == "mount-worker" {
+	switch command {
+	case "mount-worker":
 		return mounted(ctx, args)
+	case "init":
+		return initPipeline(args)
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	var state, socket, root, path, generation, commit string
-	var publish bool
+	configPath := configFlag(flags)
+	var generation, commit, reason, output, input, expect, trainName string
+	var publish, apply, everything, usageFlag, asJSON, setHead bool
+	var protect stringList
 	switch command {
-	case "serve":
-		flags.StringVar(&root, "root", "", "absolute path to dedicated OverlayFS backend storage")
-		flags.StringVar(&socket, "socket", "", "absolute path to a new Unix socket in a private directory")
-	case "head", "run":
-		flags.StringVar(&state, "state", "", "absolute path to publication state; one directory per build tree")
-		if command == "run" {
-			flags.StringVar(&socket, "socket", "", "absolute path to the dedicated plugin Unix socket (not the containerd socket)")
-			flags.StringVar(&path, "path", "", "absolute path to an existing empty mount directory")
-			flags.StringVar(&generation, "generation", "", "committed parent; defaults to current head")
-			flags.BoolVar(&publish, "publish", false, "commit and publish only after the command exits zero")
-			flags.StringVar(&commit, "commit", "", "commit a named snapshot without updating head (requires explicit -generation, empty for seed)")
+	case "serve", "head", "resume", "pin":
+	case "train":
+		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
+	case "status":
+		flags.BoolVar(&asJSON, "json", false, "print one JSON object")
+	case "list":
+		flags.BoolVar(&usageFlag, "usage", false, "add size and inode columns (scans active uppers)")
+	case "run":
+		flags.StringVar(&generation, "generation", "", "committed parent; defaults to current head")
+		flags.BoolVar(&publish, "publish", false, "commit and publish as head only after the command exits zero")
+		flags.StringVar(&commit, "commit", "", "commit a named snapshot without updating head")
+		flags.Var(&protect, "protect", "root kept by automatic maintenance (repeatable)")
+	case "sweep", "remove":
+		flags.BoolVar(&apply, "apply", false, "perform removals; without it only the plan is printed")
+		if command == "sweep" {
+			flags.BoolVar(&everything, "everything", false, "allow a sweep with no roots at all")
 		}
+	case "archive":
+		flags.StringVar(&output, "o", "", "absolute path of the tar file to create")
+	case "restore":
+		flags.StringVar(&input, "i", "", "absolute path of a tar file written by archive")
+		flags.BoolVar(&setHead, "head", false, "publish the restored snapshot as head (compare-and-swap)")
+		flags.StringVar(&expect, "expect", "", "current head required by -head (empty: no head)")
+	case "pause":
+		flags.StringVar(&reason, "reason", "", "why builds are paused (required)")
 	default:
-		return fmt.Errorf("unknown command %q", command)
+		fmt.Fprint(os.Stderr, usage)
+		return usageError{fmt.Errorf("unknown command %q", command)}
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return usageError{err}
+	}
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
 		return err
 	}
-	if command == "serve" {
-		if flags.NArg() != 0 || !absolute(root) || !absolute(socket) {
-			return errors.New("serve requires absolute -root and -socket, and no positional arguments")
-		}
-		return serve(ctx, root, socket)
+	defer setupLogging(cfg, command).Close()
+	positional := flags.Args()
+	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train"}, command) && len(positional) != 0 {
+		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
-	if !absolute(state) {
-		return errors.New("expected an absolute, canonical -state path")
-	}
-	if command == "head" {
-		if flags.NArg() != 0 {
-			return errors.New("head takes no positional arguments")
-		}
-		head, err := readHead(state)
+	switch command {
+	case "serve":
+		return serve(ctx, cfg)
+	case "head":
+		head, err := readHead(cfg.State)
 		if err == nil {
 			fmt.Println(head)
 		}
 		return err
+	case "pause":
+		if strings.TrimSpace(reason) == "" {
+			return usageError{errors.New("pause requires -reason")}
+		}
+		if err := writeAtomic(cfg.pausedFile(), []byte(reason+"\n")); err != nil {
+			return fmt.Errorf("pause: %w", err)
+		}
+		logger.Info("admission paused", "reason", reason)
+		return nil
+	case "resume":
+		if err := os.Remove(cfg.pausedFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("resume: %w", err)
+		}
+		logger.Info("admission resumed")
+		return nil
+	case "train":
+		// flag.Parse consumes the "--" separator.
+		if len(positional) == 0 {
+			return usageError{errors.New("train requires -name TRAIN -- command [args...]")}
+		}
+		if err := checkName("train name", trainName); err != nil {
+			return err
+		}
+		return land(ctx, cfg, trainName, positional)
+	case "pin":
+		if len(positional) < 3 || positional[1] != "--" {
+			return usageError{errors.New("pin requires NAME -- command [args...]")}
+		}
+		if err := checkName("snapshot name", positional[0]); err != nil {
+			return err
+		}
+		return pin(ctx, cfg, positional[0], positional[2:])
+	case "run":
+		if len(positional) == 0 {
+			return usageError{errors.New("run requires -- command [args...]")}
+		}
+		if commit != "" && publish {
+			return usageError{errors.New("-commit and -publish are mutually exclusive")}
+		}
+		for _, name := range append([]string{commit, generation}, protect...) {
+			if name != "" {
+				if err := checkName("snapshot name", name); err != nil {
+					return err
+				}
+			}
+		}
+		return runBuild(ctx, cfg, buildOptions{parent: generation, name: commit, publish: publish, protect: protect, args: positional})
 	}
-	if !absolute(socket) || !absolute(path) || flags.NArg() == 0 {
-		return errors.New("run requires absolute -socket and -path, followed by -- command [args...]")
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		return err
 	}
-	if commit != "" && publish {
-		return errors.New("-commit and -publish are mutually exclusive")
+	defer closeConn()
+	switch command {
+	case "status":
+		return status(ctx, cfg, sn, asJSON)
+	case "list":
+		return list(ctx, sn, usageFlag)
+	case "sweep":
+		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { fmt.Println(name) })
+		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.LeasesRemoved, apply)
+		return err
+	case "remove":
+		if len(positional) != 1 {
+			return usageError{errors.New("remove requires exactly one snapshot name")}
+		}
+		return safeRemove(ctx, cfg, sn, positional[0], apply)
+	case "archive":
+		if len(positional) != 1 {
+			return usageError{errors.New("archive requires -o FILE and one snapshot name")}
+		}
+		return archiveSnapshot(ctx, cfg, sn, positional[0], output)
+	case "restore":
+		if len(positional) != 1 {
+			return usageError{errors.New("restore requires -i FILE and one snapshot name")}
+		}
+		if err := checkName("snapshot name", positional[0]); err != nil {
+			return err
+		}
+		if expect != "" && !setHead {
+			return usageError{errors.New("-expect requires -head")}
+		}
+		return restoreSnapshot(ctx, cfg, sn, positional[0], input, setHead, expect)
 	}
-	return runBuild(ctx, state, socket, path, generation, commit, publish, flags.Args())
+	return usageError{fmt.Errorf("unknown command %q", command)}
+}
+
+// pin holds a shared lease on name for the lifetime of command, so a
+// committed-but-unpublished snapshot survives concurrent maintenance.
+func pin(ctx context.Context, cfg *Config, name string, command []string) error {
+	lease, err := acquireLease(cfg, name, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// A cancelled pin passes SIGTERM on, so a pinned `run` removes its active
+	// snapshot itself instead of being SIGKILLed and leaving it to a sweep.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = cfg.cleanupTimeout()
+	logger.Info("pinned", "snapshot", name)
+	return cmd.Run()
 }
 
 func absolute(path string) bool {
 	return filepath.IsAbs(path) && filepath.Clean(path) == path && path != "/"
 }
 
-func serve(ctx context.Context, root, socket string) error {
-	dir, err := os.Stat(filepath.Dir(socket))
+// dial connects to the plugin and checks the socket exists first, so a
+// stopped plugin is reported as such instead of as an RPC failure.
+func dial(cfg *Config) (snapshots.Snapshotter, func(), error) {
+	info, err := os.Stat(cfg.Socket)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil, nil, fmt.Errorf("plugin socket %s is missing or not a socket (is `serve` running?): %v", cfg.Socket, err)
+	}
+	conn, err := grpc.NewClient("unix://"+cfg.Socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return fmt.Errorf("inspect socket directory: %w", err)
+		return nil, nil, fmt.Errorf("connect to plugin %s: %w", cfg.Socket, err)
 	}
-	if !dir.IsDir() || dir.Mode().Perm()&0077 != 0 || int(dir.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
-		return errors.New("socket directory must be private and owned by the plugin user")
-	}
-	// Acquire the socket before opening the backend. Never unlink another server's socket.
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		return fmt.Errorf("listen on plugin socket: %w", err)
-	}
-	defer listener.Close()
-	backend, err := overlay.NewSnapshotter(root)
-	if err != nil {
-		return fmt.Errorf("open OverlayFS backend: %w", err)
-	}
-	defer backend.Close()
-	server := grpc.NewServer()
-	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(backend))
-	go func() { <-ctx.Done(); server.GracefulStop() }()
-	return server.Serve(listener)
+	return proxy.NewSnapshotter(api.NewSnapshotsClient(conn), "build-overlay"), func() { conn.Close() }, nil
 }
 
-func connect(socket string) (*grpc.ClientConn, error) {
-	return grpc.NewClient("unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+// backend wraps the upstream OverlayFS snapshotter. OverlayFS mounted in a
+// user namespace leaves <id>/work/work with mode 000; upstream RemoveAll then
+// fails with EACCES and leaves the directory behind without a record. The
+// wrapper restores owner access before every Remove and Cleanup.
+type backend struct {
+	snapshots.Snapshotter
+	root string
+}
+
+func (b backend) repairWorkdirs() {
+	dirs, _ := filepath.Glob(filepath.Join(b.root, "snapshots", "*", "work", "work"))
+	for _, dir := range dirs {
+		var st unix.Stat_t
+		if unix.Lstat(dir, &st) == nil && st.Mode&0700 != 0700 && int(st.Uid) == os.Geteuid() {
+			if err := unix.Chmod(dir, 0700); err != nil {
+				logger.Warn("cannot restore owner access to overlay workdir", "path", dir, "error", err)
+			}
+		}
+	}
+}
+
+func (b backend) Remove(ctx context.Context, key string) error {
+	b.repairWorkdirs()
+	return b.Snapshotter.Remove(ctx, key)
+}
+
+// Walk treats a store that has never held a snapshot as empty; upstream
+// reports its missing bucket as NotFound.
+func (b backend) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
+	if err := b.Snapshotter.Walk(ctx, fn, filters...); err != nil && !errdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func (b backend) Cleanup(ctx context.Context) error {
+	b.repairWorkdirs()
+	if err := b.Snapshotter.(snapshots.Cleaner).Cleanup(ctx); err != nil && !errdefs.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+func serve(ctx context.Context, cfg *Config) error {
+	socketDir := filepath.Dir(cfg.Socket)
+	dir, err := os.Stat(socketDir)
+	if err != nil {
+		return fmt.Errorf("serve: inspect socket directory: %w", err)
+	}
+	if !dir.IsDir() || dir.Mode().Perm()&0077 != 0 || int(dir.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return fmt.Errorf("serve: socket directory %s must be private (0700) and owned by uid %d", socketDir, os.Geteuid())
+	}
+	// One server per socket. Holding this lock proves a leftover socket file
+	// is stale, so it can be replaced after a crash.
+	lock, err := os.OpenFile(cfg.Socket+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("serve: open server lock: %w", err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fmt.Errorf("serve: another server holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
+	}
+	if _, err := os.Lstat(cfg.Socket); err == nil {
+		logger.Warn("replacing stale socket left by a dead server", "socket", cfg.Socket)
+		if err := os.Remove(cfg.Socket); err != nil {
+			return fmt.Errorf("serve: remove stale socket: %w", err)
+		}
+	}
+	listener, err := net.Listen("unix", cfg.Socket)
+	if err != nil {
+		return fmt.Errorf("serve: listen on plugin socket: %w", err)
+	}
+	defer listener.Close()
+	upstream, err := overlay.NewSnapshotter(cfg.Root)
+	if err != nil {
+		return fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)
+	}
+	defer upstream.Close()
+	sn := backend{upstream, cfg.Root}
+	// Reclaim directories orphaned before this server started.
+	if err := sn.Cleanup(ctx); err != nil {
+		logger.Warn("startup cleanup failed", "error", err)
+	}
+	server := grpc.NewServer()
+	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
+	go func() { <-ctx.Done(); server.GracefulStop() }()
+	logger.Info("serving", "root", cfg.Root, "socket", cfg.Socket)
+	return server.Serve(listener)
 }
 
 func execute(ctx context.Context, path string, mounts []mount.Mount, args []string, leases ...*os.File) error {
@@ -156,7 +384,7 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, args []stri
 
 func mounted(ctx context.Context, args []string) error {
 	if len(args) < 3 || !absolute(args[0]) {
-		return errors.New("invalid mount-worker arguments")
+		return usageError{errors.New("invalid mount-worker arguments")}
 	}
 	path := args[0]
 	resolved, err := filepath.EvalSymlinks(path)
@@ -164,14 +392,14 @@ func mounted(ctx context.Context, args []string) error {
 		return err
 	}
 	if resolved != path {
-		return errors.New("mount path cannot contain symlinks")
+		return fmt.Errorf("mount path %s cannot contain symlinks (resolves to %s)", path, resolved)
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return err
 	}
 	if len(entries) != 0 {
-		return errors.New("mount path must be empty")
+		return fmt.Errorf("mount path %s must be empty", path)
 	}
 	var mounts []mount.Mount
 	if err := json.Unmarshal([]byte(args[1]), &mounts); err != nil {

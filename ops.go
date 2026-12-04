@@ -1,0 +1,277 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Exit codes. Build commands keep their own exit status.
+const (
+	exitFailure   = 1
+	exitUsage     = 2
+	exitTempfail  = 75 // EX_TEMPFAIL: paused, low space or lock timeout; retry later
+	componentName = "build-snapshotter"
+)
+
+// usageError marks invalid invocations (exit 2).
+type usageError struct{ error }
+
+func (e usageError) Unwrap() error { return e.error }
+
+// refusal marks an admission refused for an operational reason (exit 75).
+type refusal struct{ error }
+
+func (e refusal) Unwrap() error { return e.error }
+
+var logger = slog.New(slog.NewTextHandler(os.Stderr, nil)).With("component", componentName)
+
+func newID() string {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	return hex.EncodeToString(nonce[:])
+}
+
+// setupLogging attaches the invocation identity to every record and, when the
+// config names a log file, mirrors records there as JSON lines.
+func setupLogging(cfg *Config, op string) io.Closer {
+	invocation := newID()[:12]
+	stderr := slog.NewTextHandler(os.Stderr, nil)
+	handler := slog.Handler(stderr)
+	var closer io.Closer = io.NopCloser(nil)
+	if cfg != nil && cfg.LogFile != "" {
+		file, err := openRotating(cfg)
+		if err != nil {
+			slog.New(stderr).Warn("audit log unavailable; logging to stderr only", "component", componentName, "op", op, "path", cfg.LogFile, "error", err)
+		} else {
+			handler = slog.NewMultiHandler(stderr, slog.NewJSONHandler(file, nil))
+			closer = file
+		}
+	}
+	logger = slog.New(handler).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
+	return closer
+}
+
+// openRotating opens the audit log for appending. Rotation happens at open
+// time under a lock, so the file is bounded by log_max_bytes plus the output
+// of the invocations that opened it before it crossed the limit.
+func openRotating(cfg *Config) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0700); err != nil {
+		return nil, err
+	}
+	lock, err := os.OpenFile(cfg.LogFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(cfg.LogFile); err == nil && info.Size() >= cfg.LogMaxBytes {
+		for i := cfg.LogKeep - 1; i >= 1; i-- {
+			_ = os.Rename(fmt.Sprintf("%s.%d", cfg.LogFile, i), fmt.Sprintf("%s.%d", cfg.LogFile, i+1))
+		}
+		if err := os.Rename(cfg.LogFile, cfg.LogFile+".1"); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(fmt.Sprintf("%s.%d", cfg.LogFile, cfg.LogKeep+1))
+	}
+	return os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+}
+
+// flockWithin takes a flock, polling until the deadline. On timeout it names
+// the processes holding the lock, read from /proc/locks.
+func flockWithin(file *os.File, how int, timeout time.Duration, what string) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := unix.Flock(int(file.Fd()), how|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			return fmt.Errorf("lock %s (%s): %w", what, file.Name(), err)
+		}
+		if time.Now().After(deadline) {
+			return refusal{fmt.Errorf("lock %s (%s) not acquired within %s; held by pids %s", what, file.Name(), timeout, lockHolders(file))}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func lockHolders(file *os.File) string {
+	var st unix.Stat_t
+	if unix.Fstat(int(file.Fd()), &st) != nil {
+		return "unknown"
+	}
+	data, err := os.ReadFile("/proc/locks")
+	if err != nil {
+		return "unknown"
+	}
+	suffix := fmt.Sprintf(":%d", st.Ino)
+	var pids []string
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 6 && fields[1] == "FLOCK" && strings.HasSuffix(fields[5], suffix) {
+			pids = append(pids, fields[4])
+		}
+	}
+	if len(pids) == 0 {
+		return "none-visible"
+	}
+	return strings.Join(pids, ",")
+}
+
+// maintenance is the backend-wide lock: sweep and remove hold it exclusively;
+// builds hold it shared only around name resolution + Prepare and around
+// Commit + publication, never during the build command.
+func lockMaintenance(cfg *Config, how int) (*os.File, error) {
+	return lockFile(cfg, filepath.Base(cfg.maintLock()), how, cfg.lockTimeout(), "maintenance")
+}
+
+// lockFile takes a named lock in state/locks with a bounded wait.
+func lockFile(cfg *Config, name string, how int, timeout time.Duration, what string) (*os.File, error) {
+	if err := os.MkdirAll(cfg.lockDir(), 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(cfg.lockDir(), name)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open %s lock: %w", what, err)
+	}
+	if err := flockWithin(file, how, timeout, what); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// Leases. A snapshot whose lease file is flocked (shared or exclusive) by a
+// live process is never reclaimed. Managed transient records carry the
+// lease of their owner: build-<id>, ckpt-<id>-{view,root}, arch-<id>-view,
+// rest-<id>-root.
+var managedName = regexp.MustCompile(`^(build|ckpt|arch|rest)-[0-9a-f]{32}`)
+
+func leaseKey(name string) string {
+	if prefix := managedName.FindString(name); prefix != "" {
+		return prefix
+	}
+	return name
+}
+
+func leasePath(cfg *Config, name string) string {
+	return filepath.Join(cfg.leaseDir(), leaseKey(name)+".lease")
+}
+
+// acquireLease locks the lease file and verifies that the locked inode is the
+// one at the path, so a concurrent sweep unlinking a free lease cannot leave
+// the holder protecting an orphaned inode. A sweep unlinks only free leases,
+// so a mismatch means a sweep pruned the file between open and flock; the
+// retry is bounded with exponential backoff.
+func acquireLease(cfg *Config, name string, how int) (*os.File, error) {
+	if err := os.MkdirAll(cfg.leaseDir(), 0700); err != nil {
+		return nil, err
+	}
+	path := leasePath(cfg, name)
+	backoff := 10 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC, 0600)
+		if err != nil {
+			return nil, fmt.Errorf("open lease %s: %w", path, err)
+		}
+		if err := flockWithin(file, how, cfg.lockTimeout(), "lease "+name); err != nil {
+			file.Close()
+			return nil, err
+		}
+		if leaseRaceHook != nil {
+			leaseRaceHook(path)
+		}
+		var held, current unix.Stat_t
+		if unix.Fstat(int(file.Fd()), &held) == nil && unix.Stat(path, &current) == nil && held.Ino == current.Ino {
+			return file, nil
+		}
+		file.Close()
+		if attempt == leaseAttempts {
+			return nil, fmt.Errorf("lease %s was replaced %d times while being locked (concurrent sweep pruning leases?); giving up", path, attempt)
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+	}
+}
+
+const leaseAttempts = 6
+
+// leaseRaceHook lets tests replace the lease file between flock and the
+// inode check; nil in production.
+var leaseRaceHook func(path string)
+
+// probeLease reports whether a live process holds the lease; when it is free
+// the returned file holds it exclusively until closed.
+func probeLease(path string) (held bool, file *os.File, err error) {
+	file, err = os.OpenFile(path, os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return true, nil, nil
+		}
+		return false, nil, err
+	}
+	return false, file, nil
+}
+
+func atoiFile(path string) (int, bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	return value, err == nil && value >= 0, nil
+}
+
+// writeAtomic replaces path with data via a synced temporary file in the
+// same directory; the temporary is removed on every failure path.
+func writeAtomic(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, werr := file.Write(data)
+	if werr == nil {
+		werr = file.Sync()
+	}
+	if err := errors.Join(werr, file.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}

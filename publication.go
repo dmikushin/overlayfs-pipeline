@@ -2,24 +2,33 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
-	api "github.com/containerd/containerd/api/services/snapshots/v1"
+	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/containerd/v2/core/snapshots/proxy"
 	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
 var errStaleHead = errors.New("stale generation")
+
+// snapshotName restricts user-supplied names to what is safe as a lease or
+// lock file name and cannot collide with managed transients.
+var snapshotName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$`)
+
+func checkName(kind, name string) error {
+	if !snapshotName.MatchString(name) || managedName.MatchString(name) {
+		return usageError{fmt.Errorf("%s %q must match %s and must not use a managed prefix (build-, ckpt-, arch-, rest-)", kind, name, snapshotName)}
+	}
+	return nil
+}
 
 func readHead(state string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(state, "head"))
@@ -31,115 +40,257 @@ func readHead(state string) (string, error) {
 	}
 	head := strings.TrimSpace(string(data))
 	if head == "" {
-		return "", errors.New("generation head file is empty")
+		return "", fmt.Errorf("generation head file %s is empty; restore it with `restore -head` or remove it to reseed", filepath.Join(state, "head"))
 	}
 	return head, nil
 }
 
-func runBuild(ctx context.Context, state, socket, path, parent, name string, publish bool, args []string) error {
-	if err := os.MkdirAll(state, 0700); err != nil {
-		return fmt.Errorf("create publication directory: %w", err)
+type buildOptions struct {
+	parent, name string
+	publish      bool
+	protect      []string
+	args         []string
+}
+
+// admit decides whether a build may start. Every maintenance_every-th
+// admission sweeps; low space forces a sweep at most once per
+// maintenance_min_interval_seconds. A failing sweep is logged and does not
+// block admission; insufficient space after it refuses with exit 75.
+func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, protect []string) error {
+	if reason, err := os.ReadFile(cfg.pausedFile()); err == nil {
+		return refusal{fmt.Errorf("admission paused by operator: %s (run `resume` to admit builds)", strings.TrimSpace(string(reason)))}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("admission: read pause flag: %w", err)
 	}
-	head, err := readHead(state)
+	due, err := countAdmission(cfg)
 	if err != nil {
 		return err
 	}
-	if parent == "" && name == "" {
+	h, err := measure(ctx, cfg, sn)
+	low := err != nil || h.shortfall(cfg, 0) != ""
+	if due || low {
+		reason := "scheduled"
+		if low {
+			reason = "low space"
+		}
+		if low && !due && !maintenanceIntervalElapsed(cfg) {
+			logger.Warn("low space; sweep skipped, last sweep is more recent than maintenance_min_interval_seconds", "interval_s", cfg.MaintenanceMinIntervalSeconds)
+		} else {
+			logger.Info("automatic maintenance", "reason", reason)
+			if _, serr := sweep(ctx, cfg, sn, protect, true, false, nil); serr != nil {
+				logger.Warn("automatic maintenance failed; admission continues on the space check", "error", serr)
+			}
+			h, err = measure(ctx, cfg, sn)
+		}
+	}
+	if err != nil {
+		return refusal{fmt.Errorf("admission refused: %w", err)}
+	}
+	if short := h.shortfall(cfg, 0); short != "" {
+		return refusal{fmt.Errorf("admission refused (space): %s", short)}
+	}
+	return nil
+}
+
+func countAdmission(cfg *Config) (bool, error) {
+	if err := os.MkdirAll(cfg.lockDir(), 0700); err != nil {
+		return false, err
+	}
+	lock, err := os.OpenFile(filepath.Join(cfg.lockDir(), "admission.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false, fmt.Errorf("admission: open counter lock: %w", err)
+	}
+	defer lock.Close()
+	if err := flockWithin(lock, unix.LOCK_EX, cfg.lockTimeout(), "admission counter"); err != nil {
+		return false, err
+	}
+	path := filepath.Join(cfg.State, "admissions")
+	count, valid, err := atoiFile(path)
+	if err != nil {
+		return false, fmt.Errorf("admission: read counter: %w", err)
+	}
+	if !valid {
+		logger.Warn("invalid admission counter; resetting and scheduling maintenance", "path", path)
+		count = 0
+	}
+	due := count%cfg.MaintenanceEvery == 0
+	if err := writeAtomic(path, []byte(fmt.Sprintln((count+1)%cfg.MaintenanceEvery))); err != nil {
+		return false, fmt.Errorf("admission: write counter: %w", err)
+	}
+	return due, nil
+}
+
+func maintenanceIntervalElapsed(cfg *Config) bool {
+	info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp"))
+	return err != nil || time.Since(info.ModTime()) >= time.Duration(cfg.MaintenanceMinIntervalSeconds)*time.Second
+}
+
+func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeConn()
+	// The build's own base is protected from the sweep admission may run.
+	protect := o.protect
+	if o.parent != "" {
+		protect = append(protect, o.parent)
+	}
+	// Reject an unusable invocation before admission can sweep or count it.
+	if _, _, _, err := resolveBuild(ctx, cfg, sn, o); err != nil {
+		return err
+	}
+	if err := admit(ctx, cfg, sn, protect); err != nil {
+		return err
+	}
+	if o.publish {
+		// Depth-1 base reservation: one publisher at a time reads head, builds
+		// on it and publishes, so concurrent publishers queue instead of losing
+		// the compare-and-swap. The wait is bounded and names the holder.
+		r, err := reserve(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer r.release()
+	}
+	id := newID()
+	active := "build-" + id
+	log := logger.With("build", active)
+	lease, err := acquireLease(cfg, active, unix.LOCK_EX)
+	if err != nil {
+		return fmt.Errorf("acquire build lease: %w", err)
+	}
+	defer lease.Close()
+	// Runs last: drop the lease file once the active record is gone.
+	defer func() {
+		if active == "" {
+			_ = os.Remove(lease.Name())
+		}
+	}()
+	if o.name != "" {
+		// Shared: the caller may pin the same name until it publishes.
+		pin, err := acquireLease(cfg, o.name, unix.LOCK_SH)
+		if err != nil {
+			active = ""
+			return fmt.Errorf("pin %q: %w", o.name, err)
+		}
+		defer pin.Close()
+	}
+	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
+	if err != nil {
+		active = ""
+		return err
+	}
+	physical, parent, compact, err := resolveBuild(ctx, cfg, sn, o)
+	if err == nil && compact {
+		maint.Close()
+		maint = nil
+		if _, err = checkpoint(ctx, cfg, sn, parent); err == nil {
+			if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err == nil {
+				physical, parent, compact, err = resolveBuild(ctx, cfg, sn, o)
+				if err == nil && compact {
+					err = fmt.Errorf("checkpoint of %q vanished before prepare", parent)
+				}
+			}
+		}
+	}
+	if err != nil {
+		if maint != nil {
+			maint.Close()
+		}
+		active = ""
+		return err
+	}
+	mounts, err := sn.Prepare(ctx, active, physical)
+	maint.Close()
+	if err != nil {
+		active = ""
+		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
+	}
+	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
+	defer func() {
+		if active == "" {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), cfg.cleanupTimeout())
+		defer cancel()
+		if rerr := sn.Remove(cleanup, active); rerr != nil {
+			log.Error("remove active snapshot failed; the next sweep reclaims it once this lease is released", "error", rerr)
+			return
+		}
+		active = ""
+	}()
+	if err := execute(ctx, cfg.View, mounts, o.args, lease); err != nil {
+		log.Warn("build command failed", "error", err)
+		return fmt.Errorf("build command: %w", err)
+	}
+	if o.name == "" && !o.publish {
+		log.Info("build finished; result discarded")
+		return nil
+	}
+	if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err != nil {
+		return err
+	}
+	defer maint.Close()
+	target := o.name
+	if target == "" {
+		target = "gen-" + id
+	}
+	if err := sn.Commit(ctx, target, active); err != nil {
+		return fmt.Errorf("commit snapshot %q: %w", target, err)
+	}
+	active = ""
+	log.Info("snapshot committed", "snapshot", target, "parent", parent)
+	if !o.publish {
+		return nil
+	}
+	if err := publishHead(cfg.State, parent, target); err != nil {
+		// Rename may have succeeded even if syncing the directory failed.
+		// A stale publisher never changed head, so only then reclaim.
+		if errors.Is(err, errStaleHead) {
+			cleanup, cancel := context.WithTimeout(context.Background(), cfg.cleanupTimeout())
+			defer cancel()
+			return errors.Join(err, sn.Remove(cleanup, target))
+		}
+		return err
+	}
+	log.Info("published", "snapshot", target, "previous", parent)
+	return nil
+}
+
+// resolveBuild runs under the shared maintenance lock and returns the
+// physical parent layer. compact means the parent chain reached
+// checkpoint_depth and must be flattened first.
+func resolveBuild(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, o buildOptions) (physical, parent string, compact bool, err error) {
+	head, err := readHead(cfg.State)
+	if err != nil {
+		return "", "", false, err
+	}
+	parent = o.parent
+	if parent == "" && o.name == "" {
 		parent = head
 	}
-	if head == "" && parent == "" && !publish && name == "" {
-		return errors.New("no base generation; initialize with run -publish")
+	if head == "" && parent == "" && !o.publish && o.name == "" {
+		return "", "", false, usageError{errors.New("no base generation; initialize with run -publish, run -commit or restore")}
 	}
-	if publish && parent != head {
-		return fmt.Errorf("publication requires the current head: expected %q, got %q", head, parent)
+	if o.publish && parent != head {
+		return "", "", false, fmt.Errorf("publication requires the current head: expected %q, got %q", head, parent)
 	}
-	conn, err := connect(socket)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	sn := proxy.NewSnapshotter(api.NewSnapshotsClient(conn), "build-overlay")
-	if name != "" {
-		if _, err := sn.Stat(ctx, name); err == nil {
-			return fmt.Errorf("snapshot %q already exists; refusing to run build", name)
+	if o.name != "" {
+		if _, err := sn.Stat(ctx, o.name); err == nil {
+			return "", "", false, fmt.Errorf("snapshot %q already exists; refusing to run build", o.name)
 		} else if !errdefs.IsNotFound(err) {
-			return fmt.Errorf("inspect destination %q: %w", name, err)
+			return "", "", false, fmt.Errorf("inspect destination %q: %w", o.name, err)
 		}
 	}
 	physical, depth, err := snapshotDepth(ctx, sn, parent)
 	if err != nil {
-		return err
+		return "", "", false, err
 	}
-	if depth >= 24 {
-		physical, err = checkpoint(ctx, sn, state, path, parent)
-		if err != nil {
-			return fmt.Errorf("compact build base %q: %w", parent, err)
-		}
+	if depth >= cfg.CheckpointDepth {
+		return "", parent, true, nil
 	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
-	id := hex.EncodeToString(nonce[:])
-	active := "build-" + id
-	lease, err := os.OpenFile(filepath.Join(state, active+".lease"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if err != nil {
-		return fmt.Errorf("create build lease: %w", err)
-	}
-	defer lease.Close()
-	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
-		return fmt.Errorf("lock build lease: %w", err)
-	}
-	leaseName := lease.Name()
-	mounts, err := sn.Prepare(ctx, active, physical)
-	if err != nil {
-		return fmt.Errorf("prepare build from %q: %w", parent, err)
-	}
-	defer func() {
-		if active == "" {
-			_ = os.Remove(leaseName)
-			return
-		}
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := sn.Remove(cleanup, active); err != nil {
-			fmt.Fprintf(os.Stderr, "build-snapshotter: remove active snapshot %s: %v\n", active, err)
-			return
-		}
-		_ = os.Remove(leaseName)
-	}()
-	if err := execute(ctx, path, mounts, args, lease); err != nil {
-		return fmt.Errorf("build command: %w", err)
-	}
-	if name != "" {
-		if err := sn.Commit(ctx, name, active); err != nil {
-			return fmt.Errorf("commit snapshot %q: %w", name, err)
-		}
-		active = ""
-		return nil
-	}
-	if !publish {
-		return nil
-	}
-	// Commit before taking the publication lock: scanning the upper can be slow.
-	// A crash between commit and publication leaves a retained, unpublished generation.
-	generation := "gen-" + id
-	if err := sn.Commit(ctx, generation, active); err != nil {
-		return fmt.Errorf("commit snapshot: %w", err)
-	}
-	active = ""
-	if err := publishHead(state, parent, generation); err != nil {
-		// Rename may have succeeded even if syncing the directory failed.
-		// A stale publisher never changed head, so only then reclaim its snapshot.
-		if errors.Is(err, errStaleHead) {
-			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			return errors.Join(err, sn.Remove(cleanup, generation))
-		}
-		return err
-	}
-	fmt.Fprintln(os.Stderr, "build-snapshotter: published", generation)
-	return nil
+	return physical, parent, false, nil
 }
 
 func snapshotDepth(ctx context.Context, sn snapshots.Snapshotter, parent string) (string, int, error) {
@@ -168,48 +319,130 @@ func snapshotDepth(ctx context.Context, sn snapshots.Snapshotter, parent string)
 	return parent, depth, nil
 }
 
+// chainUsage sums the stored usage of a committed chain: an upper bound on
+// the size of its merged view.
+func chainUsage(ctx context.Context, sn snapshots.Snapshotter, name string) (uint64, error) {
+	var total uint64
+	for key := name; key != ""; {
+		usage, err := sn.Usage(ctx, key)
+		if err != nil {
+			return 0, fmt.Errorf("usage of %q: %w", key, err)
+		}
+		total += uint64(max(usage.Size, 0))
+		info, err := sn.Stat(ctx, key)
+		if err != nil {
+			return 0, fmt.Errorf("inspect %q: %w", key, err)
+		}
+		key = info.Parent
+	}
+	return total, nil
+}
+
+// transient owns lease-protected temporary snapshots and a private
+// mountpoint for one checkpoint, archive or restore operation.
+type transient struct {
+	cfg   *Config
+	sn    snapshots.Snapshotter
+	id    string
+	lease *os.File
+	keys  []string
+	mnt   string
+}
+
+func newTransient(cfg *Config, sn snapshots.Snapshotter, prefix string) (*transient, error) {
+	t := &transient{cfg: cfg, sn: sn, id: prefix + "-" + newID()}
+	lease, err := acquireLease(cfg, t.id, unix.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	t.lease = lease
+	t.mnt = filepath.Join(cfg.mountDir(), t.id)
+	if err := os.MkdirAll(t.mnt, 0700); err != nil {
+		t.close()
+		return nil, err
+	}
+	return t, nil
+}
+
+func (t *transient) track(key string) { t.keys = append(t.keys, key) }
+
+// forget unregisters a key that was committed under another name.
+func (t *transient) forget(key string) {
+	for i, k := range t.keys {
+		if k == key {
+			t.keys = append(t.keys[:i], t.keys[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *transient) close() {
+	cleanup, cancel := context.WithTimeout(context.Background(), t.cfg.cleanupTimeout())
+	defer cancel()
+	clean := true
+	for i := len(t.keys) - 1; i >= 0; i-- {
+		if err := t.sn.Remove(cleanup, t.keys[i]); err != nil && !errdefs.IsNotFound(err) {
+			clean = false
+			logger.Error("remove temporary snapshot failed; the next sweep reclaims it", "snapshot", t.keys[i], "error", err)
+		}
+	}
+	_ = os.Remove(t.mnt)
+	if clean {
+		_ = os.Remove(t.lease.Name())
+	}
+	t.lease.Close()
+}
+
 // checkpoint copies the merged view, not raw OverlayFS uppers: deletions
-// and opaque directories must already be resolved in the new root.
-func checkpoint(ctx context.Context, sn snapshots.Snapshotter, state, path, parent string) (string, error) {
+// and opaque directories must already be resolved in the new root. Space for
+// the copy is checked first. The copy lands in the backend; the temporary
+// mountpoint is only mounted inside the private namespace.
+func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, parent string) (string, error) {
 	name := "flat-" + parent
-	lock, err := os.OpenFile(filepath.Join(state, name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(cfg.lockDir(), name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return "", err
 	}
 	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+	if err := flockWithin(lock, unix.LOCK_EX, cfg.lockTimeout(), "checkpoint "+name); err != nil {
+		return "", err
+	}
+	t, err := newTransient(cfg, sn, "ckpt")
+	if err != nil {
+		return "", err
+	}
+	defer t.close()
+	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
+	if err != nil {
 		return "", err
 	}
 	physical, depth, err := snapshotDepth(ctx, sn, parent)
-	if err != nil {
-		return "", err
+	if err != nil || depth == 1 {
+		maint.Close()
+		return physical, err
 	}
-	if depth == 1 {
-		return physical, nil
-	}
-	dest, err := os.MkdirTemp(state, ".compact-")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(dest)
-	viewKey, active := filepath.Base(dest)+"-view", filepath.Base(dest)+"-root"
-	remove := func(key string) {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := sn.Remove(cleanup, key); err != nil && !errdefs.IsNotFound(err) {
-			fmt.Fprintf(os.Stderr, "build-snapshotter: remove checkpoint temporary %q: %v\n", key, err)
+	need, err := chainUsage(ctx, sn, physical)
+	if err == nil {
+		var h headroom
+		if h, err = measure(ctx, cfg, sn); err == nil {
+			if short := h.shortfall(cfg, need); short != "" {
+				err = refusal{fmt.Errorf("checkpoint of %q (%d layers, up to %d bytes) refused: %s", parent, depth, need, short)}
+			}
 		}
 	}
-	view, err := sn.View(ctx, viewKey, physical)
+	var view, root []mount.Mount
+	if err == nil {
+		if view, err = sn.View(ctx, t.id+"-view", physical); err == nil {
+			t.track(t.id + "-view")
+			if root, err = sn.Prepare(ctx, t.id+"-root", ""); err == nil {
+				t.track(t.id + "-root")
+			}
+		}
+	}
+	maint.Close()
 	if err != nil {
 		return "", err
 	}
-	defer remove(viewKey)
-	root, err := sn.Prepare(ctx, active, "")
-	if err != nil {
-		return "", err
-	}
-	defer remove(active)
 	payload, err := json.Marshal(view)
 	if err != nil {
 		return "", err
@@ -218,16 +451,22 @@ func checkpoint(ctx context.Context, sn snapshots.Snapshotter, state, path, pare
 	if err != nil {
 		return "", err
 	}
-	if err := execute(ctx, dest, root, []string{binary, "mount-worker", path, string(payload), "cp", "-a", "--", path + "/.", dest}); err != nil {
+	if err := execute(ctx, t.mnt, root, []string{binary, "mount-worker", cfg.View, string(payload), "cp", "-a", "--", cfg.View + "/.", t.mnt}, t.lease); err != nil {
 		return "", fmt.Errorf("copy merged snapshot: %w", err)
 	}
-	if err := sn.Commit(ctx, name, active); err != nil {
+	if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err != nil {
 		return "", err
 	}
-	fmt.Fprintf(os.Stderr, "build-snapshotter: compacted %q (%d layers) into %q\n", parent, depth, name)
+	defer maint.Close()
+	if err := sn.Commit(ctx, name, t.id+"-root"); err != nil {
+		return "", fmt.Errorf("commit checkpoint %q: %w", name, err)
+	}
+	t.forget(t.id + "-root")
+	logger.Info("compacted", "parent", parent, "layers", depth, "checkpoint", name, "bytes_bound", need)
 	return name, nil
 }
 
+// publishHead is a compare-and-swap of the head file under publish.lock.
 func publishHead(state, expected, next string) error {
 	lock, err := os.OpenFile(filepath.Join(state, "publish.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -244,25 +483,8 @@ func publishHead(state, expected, next string) error {
 	if current != expected {
 		return fmt.Errorf("%w: built on %q, head is %q; %q was not published", errStaleHead, expected, current, next)
 	}
-	file, err := os.CreateTemp(state, ".head-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := fmt.Fprintln(file, next)
-	if writeErr == nil {
-		writeErr = file.Sync()
-	}
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), filepath.Join(state, "head")); err != nil {
+	if err := writeAtomic(filepath.Join(state, "head"), []byte(next+"\n")); err != nil {
 		return fmt.Errorf("publish %q: %w", next, err)
 	}
-	dir, err := os.Open(state)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return nil
 }

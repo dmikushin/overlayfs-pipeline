@@ -1,0 +1,182 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/errdefs"
+	"golang.org/x/sys/unix"
+)
+
+// archiveSnapshot writes the merged view of a committed snapshot (or its
+// flat- checkpoint) as a tar file. Ownership is recorded numerically as seen
+// inside the build user namespace, which is what restore reproduces.
+func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, output string) error {
+	if !filepath.IsAbs(output) {
+		return usageError{errors.New("archive requires an absolute -o path")}
+	}
+	if _, err := os.Lstat(output); err == nil {
+		return fmt.Errorf("archive: %s exists; refusing to overwrite", output)
+	}
+	t, err := newTransient(cfg, sn, "arch")
+	if err != nil {
+		return err
+	}
+	defer t.close()
+	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	source, _, err := snapshotDepth(ctx, sn, name)
+	if err == nil {
+		err = archiveSpace(ctx, cfg, sn, source, output)
+	}
+	if err != nil {
+		maint.Close()
+		return fmt.Errorf("archive %q: %w", name, err)
+	}
+	mounts, err := sn.View(ctx, t.id+"-view", source)
+	maint.Close()
+	if err != nil {
+		return fmt.Errorf("archive %q: view: %w", name, err)
+	}
+	t.track(t.id + "-view")
+	tmp := output + ".partial-" + t.id
+	defer os.Remove(tmp)
+	if err := execute(ctx, t.mnt, mounts, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", tmp, "."}, t.lease); err != nil {
+		return fmt.Errorf("archive %q: tar: %w", name, err)
+	}
+	sum, err := fileSHA256(tmp)
+	if err != nil {
+		return err
+	}
+	// link(2) refuses an existing destination, unlike rename(2).
+	if err := os.Link(tmp, output); err != nil {
+		return fmt.Errorf("archive: publish %s: %w", output, err)
+	}
+	logger.Info("archived", "snapshot", name, "layer", source, "output", output, "sha256", sum)
+	fmt.Printf("%s  %s\n", sum, output)
+	return nil
+}
+
+// archiveSpace refuses an archive whose tar (bounded by the chain's stored
+// usage) does not fit. On the backend's filesystem the full admission check
+// applies (min_free_bytes, user quota, backend cap); elsewhere the tar must
+// fit in the destination's free space.
+func archiveSpace(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, source, output string) error {
+	need, err := chainUsage(ctx, sn, source)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(output)
+	var root, dest unix.Stat_t
+	if err := unix.Stat(cfg.Root, &root); err != nil {
+		return err
+	}
+	if err := unix.Stat(dir, &dest); err != nil {
+		return fmt.Errorf("inspect archive directory %s: %w", dir, err)
+	}
+	if root.Dev == dest.Dev {
+		h, err := measure(ctx, cfg, sn)
+		if err != nil {
+			return refusal{err}
+		}
+		if short := h.shortfall(cfg, need); short != "" {
+			return refusal{fmt.Errorf("archive of up to %d bytes refused (space): %s", need, short)}
+		}
+		return nil
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil {
+		return fmt.Errorf("statfs %s: %w", dir, err)
+	}
+	if avail := fs.Bavail * uint64(fs.Bsize); avail < need {
+		return refusal{fmt.Errorf("archive of up to %d bytes refused (space): %s has %d bytes available", need, dir, avail)}
+	}
+	return nil
+}
+
+// restoreSnapshot creates committed snapshot name from a tar file written by
+// archive. With setHead it then publishes name as head by compare-and-swap
+// against expectHead.
+func restoreSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, input string, setHead bool, expectHead string) error {
+	if !filepath.IsAbs(input) {
+		return usageError{errors.New("restore requires an absolute -i path")}
+	}
+	info, err := os.Stat(input)
+	if err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if _, err := sn.Stat(ctx, name); err == nil {
+		return fmt.Errorf("restore: snapshot %q already exists", name)
+	} else if !errdefs.IsNotFound(err) {
+		return fmt.Errorf("restore: inspect %q: %w", name, err)
+	}
+	h, err := measure(ctx, cfg, sn)
+	if err != nil {
+		return refusal{fmt.Errorf("restore refused: %w", err)}
+	}
+	if short := h.shortfall(cfg, uint64(info.Size())); short != "" {
+		return refusal{fmt.Errorf("restore of %d-byte archive refused (space): %s", info.Size(), short)}
+	}
+	t, err := newTransient(cfg, sn, "rest")
+	if err != nil {
+		return err
+	}
+	defer t.close()
+	pin, err := acquireLease(cfg, name, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	mounts, err := sn.Prepare(ctx, t.id+"-root", "")
+	maint.Close()
+	if err != nil {
+		return fmt.Errorf("restore: prepare: %w", err)
+	}
+	t.track(t.id + "-root")
+	if err := execute(ctx, t.mnt, mounts, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-xpf", input}, t.lease); err != nil {
+		return fmt.Errorf("restore %q: tar: %w", name, err)
+	}
+	if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err != nil {
+		return err
+	}
+	defer maint.Close()
+	if err := sn.Commit(ctx, name, t.id+"-root"); err != nil {
+		return fmt.Errorf("restore: commit %q: %w", name, err)
+	}
+	t.forget(t.id + "-root")
+	logger.Info("restored", "snapshot", name, "input", input)
+	if setHead {
+		if err := publishHead(cfg.State, expectHead, name); err != nil {
+			return fmt.Errorf("restore: snapshot %q kept but not published: %w", name, err)
+		}
+		logger.Info("published", "snapshot", name, "previous", expectHead)
+	}
+	fmt.Println(name)
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}

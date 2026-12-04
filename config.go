@@ -1,0 +1,259 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Config is the only source of paths, thresholds and operational settings.
+// The binary has no built-in deployment paths: every command except
+// mount-worker loads a config file named by -config or by
+// $BUILD_SNAPSHOTTER_CONFIG, and `init` writes one.
+type Config struct {
+	// Root is the dedicated OverlayFS backend directory owned by `serve`.
+	Root string `json:"root"`
+	// Socket is the plugin's Unix socket; its directory must be private.
+	Socket string `json:"socket"`
+	// State holds publication head, leases, locks and counters.
+	State string `json:"state"`
+	// View is the stable absolute path at which every build sees its tree.
+	View string `json:"view"`
+	// LogFile receives JSON audit records; empty disables the file log.
+	LogFile     string `json:"log_file"`
+	LogMaxBytes int64  `json:"log_max_bytes"`
+	LogKeep     int    `json:"log_keep"`
+	// CheckpointDepth: a build whose parent chain reaches this many layers
+	// first flattens the parent into flat-<parent>.
+	CheckpointDepth int `json:"checkpoint_depth"`
+	// MinFreeBytes must stay available on the backend filesystem (and in the
+	// user quota, when one is enforced) before a build is admitted.
+	MinFreeBytes uint64 `json:"min_free_bytes"`
+	// MaxBackendBytes caps the sum of snapshot usage; 0 disables the cap.
+	MaxBackendBytes uint64 `json:"max_backend_bytes"`
+	// UserQuota: "auto" checks the user quota when the backend mount has a
+	// quota option (fail closed if unreadable), "required" always checks,
+	// "off" never checks.
+	UserQuota string `json:"user_quota"`
+	// MaintenanceEvery schedules a sweep on every Nth admission.
+	MaintenanceEvery int `json:"maintenance_every"`
+	// MaintenanceMinIntervalSeconds rate-limits sweeps forced by low space.
+	MaintenanceMinIntervalSeconds int `json:"maintenance_min_interval_seconds"`
+	// LockTimeoutSeconds bounds every wait for the maintenance lock.
+	LockTimeoutSeconds int `json:"lock_timeout_seconds"`
+	// PublicationWaitSeconds bounds how long a -publish build waits for the
+	// publication reservation, and each wait of a train landing for a
+	// speculation slot or for the landings in front of it.
+	PublicationWaitSeconds int `json:"publication_wait_seconds"`
+	// PublicationQueueMax refuses a new publisher at once when this many are
+	// already queued for the reservation or for one landing train.
+	PublicationQueueMax int `json:"publication_queue_max"`
+	// SpeculationDepth is how many landings at the front of a train verify
+	// at once, each on top of the candidates in front of it.
+	SpeculationDepth int `json:"speculation_depth"`
+	// CleanupTimeoutSeconds bounds RPCs issued while unwinding a failure.
+	CleanupTimeoutSeconds int `json:"cleanup_timeout_seconds"`
+	// Protect lists snapshot names every sweep keeps, with their ancestry.
+	Protect []string `json:"protect"`
+	path    string
+}
+
+const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
+
+func (c *Config) lockTimeout() time.Duration {
+	return time.Duration(c.LockTimeoutSeconds) * time.Second
+}
+
+func (c *Config) publicationWait() time.Duration {
+	return time.Duration(c.PublicationWaitSeconds) * time.Second
+}
+
+func (c *Config) cleanupTimeout() time.Duration {
+	return time.Duration(c.CleanupTimeoutSeconds) * time.Second
+}
+
+func (c *Config) leaseDir() string   { return filepath.Join(c.State, "leases") }
+func (c *Config) lockDir() string    { return filepath.Join(c.State, "locks") }
+func (c *Config) mountDir() string   { return filepath.Join(c.State, "mnt") }
+func (c *Config) maintLock() string  { return filepath.Join(c.lockDir(), "maintenance.lock") }
+func (c *Config) pausedFile() string { return filepath.Join(c.State, "paused") }
+
+func configFlag(flags *flag.FlagSet) *string {
+	return flags.String("config", "", "pipeline config file (default $"+configEnv+")")
+}
+
+func loadConfig(path string) (*Config, error) {
+	if path == "" {
+		path = os.Getenv(configEnv)
+	}
+	if path == "" {
+		return nil, usageError{fmt.Errorf("no config: pass -config or set $%s (create one with `init`)", configEnv)}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config loader: read %s: %w", path, err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var cfg Config
+	if err := decoder.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("config loader: parse %s: %w", path, err)
+	}
+	cfg.path = path
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("config loader: %s: %w", path, err)
+	}
+	return &cfg, nil
+}
+
+func (c *Config) validate() error {
+	var problems []string
+	paths := map[string]string{"root": c.Root, "socket": c.Socket, "state": c.State, "view": c.View}
+	for _, key := range []string{"root", "socket", "state", "view"} {
+		if !absolute(paths[key]) {
+			problems = append(problems, fmt.Sprintf("%s must be an absolute canonical path other than /, got %q", key, paths[key]))
+		}
+	}
+	if c.LogFile != "" && !absolute(c.LogFile) {
+		problems = append(problems, fmt.Sprintf("log_file must be absolute or empty, got %q", c.LogFile))
+	}
+	// No configured path may lie inside (or equal) another configured
+	// directory: the backend, the build view and the state are disjoint, and
+	// the socket and audit log live outside all three.
+	dirs := []string{"root", "state", "view"}
+	paths["log_file"] = c.LogFile
+	for _, inner := range []string{"root", "state", "view", "socket", "log_file"} {
+		for _, outer := range dirs {
+			a, b := paths[inner], paths[outer]
+			if inner == outer || a == "" || b == "" {
+				continue
+			}
+			if a == b || strings.HasPrefix(a, b+"/") {
+				problems = append(problems, fmt.Sprintf("%s %q must not be inside or equal to %s %q", inner, a, outer, b))
+			}
+		}
+	}
+	if c.LogMaxBytes < 4096 {
+		problems = append(problems, "log_max_bytes must be at least 4096")
+	}
+	if c.LogKeep < 1 {
+		problems = append(problems, "log_keep must be at least 1")
+	}
+	if c.CheckpointDepth < 2 {
+		problems = append(problems, "checkpoint_depth must be at least 2")
+	}
+	switch c.UserQuota {
+	case "auto", "required", "off":
+	default:
+		problems = append(problems, fmt.Sprintf("user_quota must be auto, required or off, got %q", c.UserQuota))
+	}
+	if c.MaintenanceEvery < 1 {
+		problems = append(problems, "maintenance_every must be at least 1")
+	}
+	if c.MaintenanceMinIntervalSeconds < 0 {
+		problems = append(problems, "maintenance_min_interval_seconds must not be negative")
+	}
+	if c.LockTimeoutSeconds < 1 {
+		problems = append(problems, "lock_timeout_seconds must be at least 1")
+	}
+	if c.PublicationQueueMax < 1 {
+		problems = append(problems, "publication_queue_max must be at least 1")
+	}
+	if c.SpeculationDepth < 1 {
+		problems = append(problems, "speculation_depth must be at least 1")
+	}
+	if c.PublicationWaitSeconds < 1 {
+		problems = append(problems, "publication_wait_seconds must be at least 1")
+	}
+	if c.CleanupTimeoutSeconds < 1 {
+		problems = append(problems, "cleanup_timeout_seconds must be at least 1")
+	}
+	for _, name := range c.Protect {
+		if name == "" {
+			problems = append(problems, "protect must not contain empty names")
+		}
+	}
+	if len(problems) != 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// initPipeline writes a new config and creates the private directories it
+// names. It refuses to overwrite an existing config or reuse a non-empty view.
+func initPipeline(args []string) error {
+	flags := flag.NewFlagSet("init", flag.ContinueOnError)
+	out := flags.String("config", "", "path of the config file to create (required)")
+	cfg := Config{}
+	flags.StringVar(&cfg.Root, "root", "", "backend directory (required)")
+	flags.StringVar(&cfg.Socket, "socket", "", "plugin socket path inside a private directory (required)")
+	flags.StringVar(&cfg.State, "state", "", "publication/lease state directory (required)")
+	flags.StringVar(&cfg.View, "view", "", "stable build mount path (required)")
+	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
+	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
+	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
+	flags.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", 24, "flatten a parent chain of this many layers")
+	flags.Uint64Var(&cfg.MinFreeBytes, "min-free-bytes", 1<<30, "free bytes required to admit a build")
+	flags.Uint64Var(&cfg.MaxBackendBytes, "max-backend-bytes", 0, "cap on total snapshot usage; 0 disables")
+	flags.StringVar(&cfg.UserQuota, "user-quota", "auto", "auto, required or off")
+	flags.IntVar(&cfg.MaintenanceEvery, "maintenance-every", 8, "sweep on every Nth admission")
+	flags.IntVar(&cfg.MaintenanceMinIntervalSeconds, "maintenance-min-interval", 60, "seconds between sweeps forced by low space")
+	flags.IntVar(&cfg.LockTimeoutSeconds, "lock-timeout", 600, "seconds to wait for the maintenance lock")
+	flags.IntVar(&cfg.PublicationWaitSeconds, "publication-wait", 3600, "seconds a -publish build waits for the publisher in front of it")
+	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the reservation or one landing train")
+	flags.IntVar(&cfg.SpeculationDepth, "speculation-depth", 8, "landings at the front of a train verified at once, stacked")
+	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
+	var protect stringList
+	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
+	if err := flags.Parse(args); err != nil {
+		return usageError{err}
+	}
+	cfg.Protect = protect
+	if flags.NArg() != 0 || !absolute(*out) {
+		return usageError{errors.New("init requires an absolute -config path and no positional arguments")}
+	}
+	if err := cfg.validate(); err != nil {
+		return usageError{err}
+	}
+	for _, dir := range []string{cfg.Root, filepath.Dir(cfg.Socket), cfg.State, cfg.leaseDir(), cfg.lockDir(), cfg.mountDir()} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return fmt.Errorf("init: create %s: %w", dir, err)
+		}
+	}
+	if err := os.MkdirAll(cfg.View, 0755); err != nil {
+		return fmt.Errorf("init: create view %s: %w", cfg.View, err)
+	}
+	if entries, err := os.ReadDir(cfg.View); err != nil || len(entries) != 0 {
+		return fmt.Errorf("init: view %s must be an empty directory (err=%v)", cfg.View, err)
+	}
+	if cfg.LogFile != "" {
+		if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0700); err != nil {
+			return fmt.Errorf("init: create log directory: %w", err)
+		}
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(*out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("init: create config %s (refusing to overwrite): %w", *out, err)
+	}
+	_, werr := file.Write(append(data, '\n'))
+	if err := errors.Join(werr, file.Sync(), file.Close()); err != nil {
+		return fmt.Errorf("init: write config %s: %w", *out, err)
+	}
+	fmt.Println(*out)
+	return nil
+}
+
+type stringList []string
+
+func (s *stringList) String() string     { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }

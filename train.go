@@ -1,0 +1,371 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// A landing train is a speculative merge queue in the manner of Mergify's
+// merge queue with speculative checks. Landings on one train take tickets in
+// arrival order. The first speculation_depth of them verify at the same time,
+// each on top of the candidate of the landing in front of it, so landing k
+// verifies tip+1+...+k. Publication stays strictly in ticket order and each
+// one is a fast-forward of the ref from the candidate in front.
+//
+// When a landing in front is rejected or rebuilt, its candidate stops being
+// the base of the landings behind it: they cancel their verification and
+// rebuild on the new candidate in front, without the rejected change. A
+// verdict reached on a speculative base is therefore tentative. Failure (or
+// "nothing to land") becomes final only once every landing in front has
+// published and the ref tip is still this landing's base; until then the
+// landing is transparent: its ticket advertises its base as its candidate, so
+// the landings behind rebuild without it at once.
+//
+// The train knows nothing about Git. It runs the command given after `--`
+// once per phase, with the phase in $BUILD_SNAPSHOTTER_PHASE and its operands
+// in $BUILD_SNAPSHOTTER_BASE and $BUILD_SNAPSHOTTER_CANDIDATE:
+//
+//	tip      print the current tip of the published ref
+//	prepare  print "CANDIDATE SNAPSHOT": the change applied to BASE and the
+//	         snapshot verify commits for it; print nothing when BASE already
+//	         contains the change; fail when it does not apply
+//	verify   build CANDIDATE and commit SNAPSHOT; a non-zero status rejects
+//	         it. Cancelled with SIGTERM when BASE is invalidated.
+//	publish  compare-and-swap the ref from BASE to CANDIDATE
+//	discard  reclaim the SNAPSHOT of an unpublished CANDIDATE
+//
+// The train holds a shared lease on SNAPSHOT from prepare until it exits, so
+// maintenance keeps a verified candidate that is waiting for its turn.
+const (
+	phaseEnv     = "BUILD_SNAPSHOTTER_PHASE"
+	baseEnv      = "BUILD_SNAPSHOTTER_BASE"
+	candidateEnv = "BUILD_SNAPSHOTTER_CANDIDATE"
+	trainPoll    = 50 * time.Millisecond
+	trainPrefix  = "train-"
+	trainSuffix  = ".queue"
+)
+
+func trainQueue(cfg *Config, name string) ticketQueue {
+	return ticketQueue{filepath.Join(cfg.lockDir(), trainPrefix+name+trainSuffix), trainPrefix + name + trainSuffix + ".lock", "train " + name}
+}
+
+// trainNames lists the trains that have a queue directory, for status.
+func trainNames(cfg *Config) ([]string, error) {
+	entries, err := os.ReadDir(cfg.lockDir())
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		rest, ok := strings.CutPrefix(entry.Name(), trainPrefix)
+		if name, ok2 := strings.CutSuffix(rest, trainSuffix); ok && ok2 && entry.IsDir() {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// position is a landing's view of the queue in front of it.
+type position struct {
+	ahead int    // live landings in front
+	pred  string // candidate advertised by the landing directly in front; "" while it has none
+	first uint64 // ticket at the front of the queue, when ahead > 0
+}
+
+func (p position) head() bool { return p.ahead == 0 }
+
+type lander struct {
+	ctx     context.Context
+	cfg     *Config
+	q       ticketQueue
+	t       *heldTicket
+	command []string
+	log     *slog.Logger
+}
+
+func (l *lander) observe() (position, error) {
+	var p position
+	err := l.q.withLock(l.cfg, func() error {
+		live, err := l.q.scan()
+		for _, other := range live {
+			if other.seq >= l.t.seq {
+				break
+			}
+			if p.ahead == 0 {
+				p.first = other.seq
+			}
+			p.ahead++
+			p.pred = ""
+			if fields := strings.Fields(other.data); len(fields) == 2 {
+				p.pred = fields[1]
+			}
+		}
+		return err
+	})
+	return p, err
+}
+
+// advertise publishes this landing's base and candidate to the landing
+// behind; an empty record means it has none yet.
+func (l *lander) advertise(base, candidate string) error {
+	record := ""
+	if candidate != "" {
+		record = base + " " + candidate + "\n"
+	}
+	return l.q.write(l.cfg, l.t, record)
+}
+
+func (l *lander) phaseCmd(phase, base, candidate string, stdout io.Writer) *exec.Cmd {
+	cmd := exec.Command(l.command[0], l.command[1:]...)
+	cmd.Env = append(os.Environ(), phaseEnv+"="+phase, baseEnv+"="+base, candidateEnv+"="+candidate)
+	cmd.Stdout, cmd.Stderr = stdout, os.Stderr
+	return cmd
+}
+
+// output runs a short phase and returns its trimmed standard output.
+func (l *lander) output(phase, base, candidate string) (string, error) {
+	var out bytes.Buffer
+	cmd := l.phaseCmd(phase, base, candidate, &out)
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("train phase %s (base %s candidate %s): %w", phase, base, candidate, err)
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// waitUntil polls the queue until ready says so. publication_wait_seconds
+// bounds the wait; the refusal exits 75 and names the front of the queue.
+func (l *lander) waitUntil(what string, ready func(position) (bool, error)) (position, error) {
+	deadline := time.Now().Add(l.cfg.publicationWait())
+	for {
+		p, err := l.observe()
+		if err != nil {
+			return p, err
+		}
+		if done, err := ready(p); err != nil || done {
+			return p, err
+		}
+		if err := l.ctx.Err(); err != nil {
+			return p, err
+		}
+		if time.Now().After(deadline) {
+			return p, refusal{fmt.Errorf("%s queue saturated: waited %s (publication_wait_seconds) for %s with %d landings ahead; the front ticket is held by pids %s", l.q.what, l.cfg.publicationWait(), what, p.ahead, l.q.holders(p.first))}
+		}
+		time.Sleep(trainPoll)
+	}
+}
+
+// settle waits until base is decided: invalid as soon as the landing in front
+// advertises another candidate, valid once nothing is in front and the ref
+// tip is base.
+func (l *lander) settle(base string) (bool, error) {
+	valid := false
+	_, err := l.waitUntil("the landings in front to publish", func(p position) (bool, error) {
+		if !p.head() {
+			return p.pred != base, nil
+		}
+		tip, err := l.output("tip", "", "")
+		valid = err == nil && tip == base
+		return true, err
+	})
+	return valid, err
+}
+
+// verify runs the verify phase and cancels it (SIGTERM, then SIGKILL after
+// cleanup_timeout_seconds) as soon as the landing in front stops advertising
+// base. invalidated reports that cancellation.
+func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
+	cmd := l.phaseCmd("verify", base, candidate, os.Stdout)
+	// The verification dies with the train process, so a killed train does
+	// not leave a build running for a ticket nobody holds.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	started, done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		// Pdeathsig fires when the creating OS thread exits; keep it until
+		// the child is reaped.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := cmd.Start(); err != nil {
+			started <- err
+			return
+		}
+		started <- nil
+		done <- cmd.Wait()
+	}()
+	if err := <-started; err != nil {
+		return false, fmt.Errorf("train phase verify: %w", err)
+	}
+	stop := func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(l.cfg.cleanupTimeout()):
+			l.log.Warn("verification ignored SIGTERM; killing it", "pid", cmd.Process.Pid, "candidate", candidate)
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	}
+	ticker := time.NewTicker(trainPoll)
+	defer ticker.Stop()
+	tipChecked := false
+	for {
+		select {
+		case err := <-done:
+			return false, err
+		case <-l.ctx.Done():
+			stop()
+			return false, l.ctx.Err()
+		case <-ticker.C:
+			p, err := l.observe()
+			if err != nil {
+				stop()
+				return false, err
+			}
+			if !p.head() && p.pred != base {
+				l.log.Info("base invalidated by the landing in front; cancelling verification", "base", base, "candidate", candidate, "front", p.pred)
+				stop()
+				return true, nil
+			}
+			// Once nothing is in front, the tip decides: the last landing in
+			// front either published base or left without publishing it.
+			if p.head() && !tipChecked {
+				tipChecked = true
+				tip, err := l.output("tip", "", "")
+				if err != nil {
+					stop()
+					return false, err
+				}
+				if tip != base {
+					l.log.Info("base is not the tip after the landings in front left; cancelling verification", "base", base, "candidate", candidate, "tip", tip)
+					stop()
+					return true, nil
+				}
+			}
+		}
+	}
+}
+
+// land runs one change through the train. The final status is the status of
+// the decisive phase: prepare or verify on a valid base, or publish.
+func land(ctx context.Context, cfg *Config, name string, command []string) error {
+	q := trainQueue(cfg, name)
+	t, err := q.enqueue(cfg)
+	if err != nil {
+		return err
+	}
+	defer t.release()
+	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq)}
+
+	// The candidate snapshot of the current attempt, its pin, and whether it
+	// was published; an unpublished one is discarded on every exit path.
+	var snapshot, candidate string
+	var pin *os.File
+	published := false
+	drop := func() {
+		if pin != nil {
+			pin.Close()
+			pin = nil
+		}
+		if snapshot != "" && !published {
+			if _, err := l.output("discard", "", candidate); err != nil {
+				l.log.Warn("could not discard unpublished candidate; the next sweep reclaims it once unpinned", "snapshot", snapshot, "error", err)
+			}
+		}
+		snapshot, candidate = "", ""
+	}
+	defer drop()
+
+	for attempt := 1; ; attempt++ {
+		p, err := l.waitUntil("a speculation slot", func(p position) (bool, error) {
+			return p.ahead < cfg.SpeculationDepth && (p.head() || p.pred != ""), nil
+		})
+		if err != nil {
+			return err
+		}
+		base := p.pred
+		if p.head() {
+			if base, err = l.output("tip", "", ""); err != nil {
+				return err
+			}
+			if base == "" {
+				return errors.New("train: the tip phase printed nothing")
+			}
+		}
+		l.log.Info("attempt", "n", attempt, "base", base, "ahead", p.ahead)
+		out, verdict := l.output("prepare", base, "")
+		candidate = base // transparent until a candidate verifies
+		if verdict == nil && out != "" {
+			fields := strings.Fields(out)
+			if len(fields) != 2 {
+				return fmt.Errorf("train: prepare printed %q; expected \"CANDIDATE SNAPSHOT\"", out)
+			}
+			candidate, snapshot = fields[0], fields[1]
+			if err := checkName("snapshot name", snapshot); err != nil {
+				return err
+			}
+			if pin, err = acquireLease(cfg, snapshot, unix.LOCK_SH); err != nil {
+				return err
+			}
+		}
+		if err := l.advertise(base, candidate); err != nil {
+			return err
+		}
+		if snapshot != "" {
+			invalidated, err := l.verify(base, candidate)
+			if err != nil && l.ctx.Err() != nil {
+				return err
+			}
+			if invalidated {
+				drop()
+				if err := l.advertise("", ""); err != nil {
+					return err
+				}
+				continue
+			}
+			if verdict = err; verdict != nil {
+				// Tentatively rejected: the landings behind rebuild without it.
+				if err := l.advertise(base, base); err != nil {
+					return err
+				}
+			}
+		}
+		valid, err := l.settle(base)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			l.log.Info("base is no longer the tip or the candidate in front; rebuilding", "base", base)
+			drop()
+			if err := l.advertise("", ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if verdict != nil {
+			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict)
+			return verdict
+		}
+		if snapshot == "" {
+			l.log.Info("nothing to land: the tip already contains the change", "tip", base)
+			return nil
+		}
+		if err := l.phaseCmd("publish", base, candidate, os.Stdout).Run(); err != nil {
+			return fmt.Errorf("train phase publish (base %s candidate %s): %w", base, candidate, err)
+		}
+		published = true
+		l.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt)
+		return nil
+	}
+}

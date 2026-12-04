@@ -1,0 +1,118 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// Synthetic /proc/self/mountinfo lines; layout per proc_pid_mountinfo(5):
+// id parent major:minor root mountpoint mount-options [optional...] - fstype source super-options
+const mountinfo = `21 1 0:20 / /dev/shm rw,nosuid,nodev shared:3 - tmpfs tmpfs rw,inode64,usrquota
+22 1 8:1 / /data rw,relatime,usrquota shared:4 master:1 - ext4 /dev/sda1 rw
+23 1 8:2 / /plain rw,relatime shared:5 - ext4 /dev/sda2 rw,quota_not_an_option
+24 1 8:3 / /jq rw - ext4 /dev/sda3 rw,usrjquota=aquota.user,jqfmt=vfsv1
+25 1 8:4 / /noopt rw - ext4 /dev/sda4 rw
+26 1 8:5 / /broken rw shared:6
+`
+
+func TestQuotaInMountinfo(t *testing.T) {
+	for id, want := range map[string]bool{"21": true, "22": true, "23": false, "24": true, "25": false} {
+		got, err := quotaInMountinfo(mountinfo, id)
+		if err != nil || got != want {
+			t.Errorf("mount %s: got %v, %v; want %v", id, got, err, want)
+		}
+	}
+	if _, err := quotaInMountinfo(mountinfo, "99"); err == nil {
+		t.Error("missing mount id: want error")
+	}
+	if _, err := quotaInMountinfo(mountinfo+"27 1 8:6 / /x rw a b c d - \n", "27"); err == nil {
+		t.Error("malformed line: want error")
+	}
+}
+
+func TestInterpretQuota(t *testing.T) {
+	valid := uint32(63)
+	cases := []struct {
+		name        string
+		q           ifDqblk
+		limit, used uint64
+		fails       bool
+	}{
+		{"tmpfs reading measured on this host", ifDqblk{BHardLimit: 211288566, BSoftLimit: 211288566, CurSpace: 174592524288, Valid: valid}, 211288566 * 1024, 174592524288, false},
+		{"zeroed reply measured on bcachefs", ifDqblk{Valid: valid}, 0, 0, true},
+		{"no valid block limits", ifDqblk{BHardLimit: 10, CurSpace: 5, Valid: 8}, 0, 0, true},
+		{"unlimited with accounting", ifDqblk{CurSpace: 4096, Valid: valid}, 0, 4096, false},
+		{"soft below hard wins", ifDqblk{BHardLimit: 100, BSoftLimit: 60, CurSpace: 1, Valid: valid}, 60 * 1024, 1, false},
+		{"soft only", ifDqblk{BSoftLimit: 60, CurSpace: 1, Valid: valid}, 60 * 1024, 1, false},
+	}
+	for _, c := range cases {
+		limit, used, err := interpretQuota(c.q)
+		if (err != nil) != c.fails || limit != c.limit || used != c.used {
+			t.Errorf("%s: got %d %d %v", c.name, limit, used, err)
+		}
+	}
+}
+
+func validConfig() Config {
+	return Config{Root: "/p/backend", Socket: "/p/run/s.sock", State: "/p/state", View: "/p/view", LogFile: "/p/log/audit.jsonl",
+		LogMaxBytes: 4096, LogKeep: 1, CheckpointDepth: 2, UserQuota: "off", MaintenanceEvery: 1,
+		LockTimeoutSeconds: 1, PublicationWaitSeconds: 1, PublicationQueueMax: 1, CleanupTimeoutSeconds: 1}
+}
+
+func TestValidateNesting(t *testing.T) {
+	ok := validConfig()
+	if err := ok.validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	bad := map[string]func(*Config){
+		"state inside view":    func(c *Config) { c.State = "/p/view/state" },
+		"view inside state":    func(c *Config) { c.View = "/p/state/v" },
+		"root inside state":    func(c *Config) { c.Root = "/p/state/b" },
+		"socket inside root":   func(c *Config) { c.Socket = "/p/backend/s.sock" },
+		"socket inside view":   func(c *Config) { c.Socket = "/p/view/s.sock" },
+		"socket inside state":  func(c *Config) { c.Socket = "/p/state/s.sock" },
+		"log inside root":      func(c *Config) { c.LogFile = "/p/backend/a.log" },
+		"log inside view":      func(c *Config) { c.LogFile = "/p/view/a.log" },
+		"log inside state":     func(c *Config) { c.LogFile = "/p/state/a.log" },
+		"publication wait < 1": func(c *Config) { c.PublicationWaitSeconds = 0 },
+	}
+	for name, mutate := range bad {
+		c := validConfig()
+		mutate(&c)
+		if err := c.validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestAcquireLeaseBounded(t *testing.T) {
+	cfg := validConfig()
+	cfg.State = t.TempDir()
+	defer func() { leaseRaceHook = nil }()
+	replaced := 0
+	leaseRaceHook = func(path string) { replaced++; os.Remove(path) } // a sweep prunes every time
+	if _, err := acquireLease(&cfg, "x", unix.LOCK_SH); err == nil || !strings.Contains(err.Error(), "replaced 6 times") {
+		t.Fatalf("want bounded failure, got %v", err)
+	}
+	if replaced != leaseAttempts {
+		t.Fatalf("attempts=%d want %d", replaced, leaseAttempts)
+	}
+	replaced = 0
+	leaseRaceHook = func(path string) {
+		if replaced++; replaced == 1 {
+			os.Remove(path) // one prune, then the retry wins
+		}
+	}
+	file, err := acquireLease(&cfg, "y", unix.LOCK_SH)
+	if err != nil || replaced != 2 {
+		t.Fatalf("want success on attempt 2, got attempts=%d err=%v", replaced, err)
+	}
+	defer file.Close()
+	if _, err := os.Stat(filepath.Join(cfg.State, "leases", "y.lease")); err != nil {
+		t.Fatalf("held lease file missing: %v", err)
+	}
+}
