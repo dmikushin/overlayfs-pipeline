@@ -71,7 +71,7 @@ func rootNames(cfg *Config, extra []string) ([]string, error) {
 
 // planSweep must run under the exclusive maintenance lock. A missing or
 // non-committed root fails the whole plan (fail closed).
-func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots []string) (_ *sweepPlan, err error) {
+func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots []string, everything bool) (_ *sweepPlan, err error) {
 	plan := &sweepPlan{keep: map[string]string{}, leases: map[string]*os.File{}, records: map[string]snapshots.Info{}}
 	defer func() {
 		if err != nil {
@@ -80,6 +80,17 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 	}()
 	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { plan.records[info.Name] = info; return nil }); err != nil {
 		return nil, fmt.Errorf("walk snapshots: %w", err)
+	}
+	// A project's published line protects the snapshot of its tip (or its
+	// nearest first-parent ancestor with one), derived here from the canonical
+	// repository, so no stale named root can expose it.
+	generations, err := projectGenerations(cfg, plan.records)
+	if err != nil {
+		return nil, err
+	}
+	roots = append(slices.Clone(roots), generations...)
+	if len(roots) == 0 && !everything {
+		return nil, errors.New("sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything")
 	}
 	var protect func(string, string) error
 	protect = func(name, reason string) error {
@@ -206,10 +217,7 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 	if err != nil {
 		return result, err
 	}
-	if len(roots) == 0 && !everything {
-		return result, errors.New("sweep has no roots (no head, no config protect, no arguments); refusing to reclaim every unleased snapshot without -everything")
-	}
-	plan, err := planSweep(ctx, cfg, sn, roots)
+	plan, err := planSweep(ctx, cfg, sn, roots, everything)
 	if err != nil {
 		return result, err
 	}
@@ -342,9 +350,13 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 	if err != nil {
 		return err
 	}
-	for _, root := range roots {
+	generations, err := projectGenerations(cfg, records)
+	if err != nil {
+		return err
+	}
+	for _, root := range append(roots, generations...) {
 		if name == root || name == resolveRoot(records, root) {
-			return fmt.Errorf("remove refuses %q: it is protected root %q (head, config protect or named root)", name, root)
+			return fmt.Errorf("remove refuses %q: it is protected root %q (head, config protect, named root or project generation)", name, root)
 		}
 	}
 	for _, other := range records {

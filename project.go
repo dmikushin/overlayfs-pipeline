@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // A project is one canonical bare repository <projects>/<name>.git, written
@@ -354,5 +356,86 @@ func receiveObjects(repo string, objects *os.File) error {
 			return fmt.Errorf("land: move %s into %s: %w", file, store, err)
 		}
 	}
+	return nil
+}
+
+// generationOf is the snapshot of the nearest first-parent ancestor of ref (ref
+// itself first) in the project's canonical repository that has one, named
+// <project>.git-<oid> (or its flat- checkpoint); "" when none of the 256
+// nearest has.
+func generationOf(p *project, records map[string]snapshots.Info, ref string) (string, error) {
+	out, err := exec.Command("git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", ref, "--").Output()
+	if err != nil {
+		return "", fmt.Errorf("project %s: list the history of %s: %w", p.name, ref, err)
+	}
+	for _, oid := range strings.Fields(string(out)) {
+		name := p.name + ".git-" + oid
+		for _, candidate := range []string{name, "flat-" + name} {
+			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
+				return name, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// projectGenerations lists the generation of every project's published refs.
+func projectGenerations(cfg *Config, records map[string]snapshots.Info) ([]string, error) {
+	if cfg.Projects == "" {
+		return nil, nil
+	}
+	files, err := filepath.Glob(filepath.Join(cfg.Projects, "*.env"))
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, file := range files {
+		p, err := loadProject(cfg, strings.TrimSuffix(filepath.Base(file), ".env"))
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range []string{"OVERLAY_LAND_MAIN_REF", "OVERLAY_LAND_PILOT_REF"} {
+			ref := p.settings[key]
+			if ref == "" {
+				continue
+			}
+			if exec.Command("git", "-C", p.repo, "rev-parse", "--verify", "--quiet", ref).Run() != nil {
+				continue // not published yet
+			}
+			name, err := generationOf(p, records, ref)
+			if err != nil {
+				return nil, err
+			}
+			if name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names, nil
+}
+
+// printGeneration prints the generation of the project's main ref.
+func printGeneration(ctx context.Context, cfg *Config, name string) error {
+	p, err := loadProject(cfg, name)
+	if err != nil {
+		return err
+	}
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeConn()
+	records := map[string]snapshots.Info{}
+	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { records[info.Name] = info; return nil }); err != nil {
+		return err
+	}
+	generation, err := generationOf(p, records, p.settings["OVERLAY_LAND_MAIN_REF"])
+	if err != nil {
+		return err
+	}
+	if generation == "" {
+		return fmt.Errorf("project %s: no snapshot for any of the 256 first-parent ancestors of %s; seed it", name, p.settings["OVERLAY_LAND_MAIN_REF"])
+	}
+	fmt.Println(generation)
 	return nil
 }

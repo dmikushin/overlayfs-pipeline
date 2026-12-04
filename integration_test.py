@@ -1315,7 +1315,7 @@ def project_fixture(tmp, daemon_env=None, **settings):
     bs = release_dir(tmp)
     projects = tmp / 'projects'
     settings.setdefault('maintenance_every', 1)
-    p = Pipeline(tmp, projects=projects, required_root='p.refs.heads.main', **settings)
+    p = Pipeline(tmp, projects=projects, **settings)
     genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                 GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
 
@@ -1379,7 +1379,7 @@ def daemon_project(tmp):
 
     good(d.client('seed', '-project', 'p'))
     base = git(canonical, 'rev-parse', 'main')
-    assert good(d.client('root', 'p.refs.heads.main')).strip() == f'p.git-{base}'
+    assert good(p.cli('generation', '-project', 'p')).strip() == f'p.git-{base}'
     seeded_head = f.tmp / 'seeded-head'
     good(d.client('exec', '-project', 'p', '-o', str(seeded_head), '--', 'sh', '-c',
                   'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/obj"'))
@@ -1558,7 +1558,6 @@ def review_r3_client_cannot_write(tmp):
                  ['pause', '-reason', 'x'], ['resume']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
-    assert good(f.d.client('root', 'p.refs.heads.main')).strip() == f'p.git-{tip}'
     good(f.d.client('sweep'))
     good(f.d.client('status'))
     assert f'p.git-{tip}' in f.p.names() and not f.p.state.joinpath('paused').exists()
@@ -1847,26 +1846,8 @@ def review_s2_seed_resumes(tmp):
     good(f.p.cli('run', '-commit', f'p.git-{tip}', '--', 'true'))  # left by a seed whose client died before the root update
     r = f.d.client('seed', '-project', 'p')
     assert r.returncode == 0, ('a repeated seed refused the snapshot its predecessor committed', r.stderr[-600:])
-    assert good(f.d.client('root', 'p.refs.heads.main')).strip() == f'p.git-{tip}'
+    assert good(f.p.cli('generation', '-project', 'p')).strip() == f'p.git-{tip}'
     print('PASS: S2 a repeated seed takes the committed snapshot of the tip and sets the root', flush=True)
-
-
-@scenario
-def review_s2_seed_root_cas(tmp):
-    """S2: a seed does not overwrite a root that moved while it built (e.g. a landing published a newer tip)."""
-    f = project_fixture(tmp)
-    gate = f.tmp / 'casgate'
-    f.add_project('late', configure_prefix=f'touch {f.tmp}/cas.started; while [ ! -e {gate} ]; do sleep 0.05; done; ')
-    good(f.p.cli('run', '-commit', 'newer', '--', 'true'))
-    seed = f.d.client('seed', '-project', 'late', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    try:
-        wait_for(lambda: (f.tmp / 'cas.started').exists() or seed.poll() is not None, 'late seed did not configure', 30)
-        good(f.p.cli('root', 'late.refs.heads.main', 'newer'))  # as a publication would, under the publication lock
-    finally:
-        gate.touch()
-    assert seed.wait(60) == 0, seed.stderr.read()
-    assert good(f.p.cli('root', 'late.refs.heads.main')).strip() == 'newer', 'the seed overwrote a root that moved during it'
-    print('PASS: S2 a seed leaves a root that moved during its build alone', flush=True)
 
 
 @scenario
@@ -1991,8 +1972,8 @@ def review_t2_seed_superseded(tmp):
     assert seed.wait(60) == 0, seed.stderr.read()[-800:]
     published = f.git(f.canonical, 'rev-parse', 'main')
     assert published not in (base, ahead)
-    root = good(f.d.client('root', 'p.refs.heads.main')).strip()
-    assert root == f'p.git-{published}', ('the seed moved the root back from the landing', root, published, ahead)
+    generation = good(f.p.cli('generation', '-project', 'p')).strip()
+    assert generation == f'p.git-{published}', ('the published line is not protected by the landing\'s snapshot', generation, published, ahead)
     print('PASS: T2 a landing between the seed\'s reads keeps its root; the seed reports its result superseded', flush=True)
 
 
@@ -2161,6 +2142,29 @@ def review_u2_hung_prepare(tmp):
     left = [n for n in f.p.names() if n.startswith('build-')]
     assert not left, ('the snapshot created after its request ended was not reclaimed', left)
     print('PASS: U2 a hung Prepare does not hold a client slot; its late snapshot is reclaimed after the next request', flush=True)
+
+
+@scenario
+def review_u3_stale_root(tmp):
+    """U3: a sweep protects the snapshot of a project's published tip even when a named root is stale."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    base = seeded(f)
+    worker = f.tmp / 'worker'
+    f.git(f.user, 'worktree', 'add', '-q', '-b', 'w', worker)
+    (worker / 'src/a.c').write_text('a2\n')
+    f.git(worker, 'commit', '-qam', 'landed')
+    good(f.d.client('land', '-project', 'p', 'HEAD', 'src/a.c', cwd=worker))
+    tip = f.git(f.canonical, 'rev-parse', 'main')
+    assert tip != base and f'p.git-{tip}' in f.p.names()
+    # The root write after a publication failed (or a root went stale otherwise).
+    f.p.root.joinpath('state', 'roots').mkdir(exist_ok=True)
+    good(f.p.cli('root', 'p.refs.heads.main', f'p.git-{base}'))
+    r = f.p.cli('sweep', '-apply')
+    assert f'p.git-{tip}' in f.p.names(), ('a sweep removed the published tip while a root was stale', r.stdout, r.stderr[-400:])
+    out = f.tmp / 'u3out'
+    good(f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-c', 'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"'))
+    assert (out / 'head').read_text().strip() == tip
+    print('PASS: U3 the published tip\'s snapshot survives a sweep with a stale root; exec runs at the tip', flush=True)
 
 
 @scenario

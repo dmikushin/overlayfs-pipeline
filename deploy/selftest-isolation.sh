@@ -130,7 +130,7 @@ else
     install_ok=""
     "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
 fi
-planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -P p
+planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304
 
 # Fixture project: two sources, a ninja manifest committed as ninja.in
 # (configured into build/host by OVERLAY_LAND_CONFIGURE), and a target `gate`

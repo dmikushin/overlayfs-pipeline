@@ -73,16 +73,13 @@ MUTANTS = {
                         ['review_t4_truncated_descriptors']),
     'ctrunc_fds_not_taken': ('daemon.go', 'return req, files, fmt.Errorf("request carries more than %d descriptors in one message', 'return req, nil, fmt.Errorf("request carries more than %d descriptors in one message',
                              ['review_u1_truncated_fds_closed']),
+    'sweep_ignores_projects': ('gc.go', '\troots = append(slices.Clone(roots), generations...)\n', '\t_ = generations\n', ['review_u3_stale_root']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    ['review_r7_prepare_compensation']),
     'prepare_cancellable': ('publication.go', 'context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())', 'context.WithTimeout(ctx, cfg.lockTimeout())',
                             ['review_s1_prepare_cancelled_early']),
-    'seed_rebuilds_existing': ('overlay-land.sh', '    if "$bs" list | awk -F', '    if false && "$bs" list | awk -F', ['review_s2_seed_resumes']),
-    'seed_root_no_cas': ('overlay-land.sh', 'if [[ $current != "$prev" || $head != "$tip" ]]; then', 'if [[ $head != "$tip" ]]; then', ['review_s2_seed_root_cas']),
-    'seed_no_ref_recheck': ('overlay-land.sh', 'if [[ $current != "$prev" || $head != "$tip" ]]; then', 'if [[ $current != "$prev" ]]; then',
-                            ['review_t2_seed_superseded']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10

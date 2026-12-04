@@ -134,7 +134,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	switch command {
 	case "daemon":
 		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
-	case "land", "exec", "seed", "project":
+	case "land", "exec", "seed", "project", "generation":
 		flags.StringVar(&projectFlag, "project", "", "project name (required)")
 		switch command {
 		case "land":
@@ -202,6 +202,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return serve(ctx, cfg)
 	case "daemon":
 		return daemon(ctx, cfg, control)
+	case "generation":
+		return printGeneration(ctx, cfg, projectFlag)
 	case "land", "exec", "seed", "project":
 		return projectCommand(cfg, command, projectFlag, pilot, tarOut, objectsFD, positional)
 	case "head":

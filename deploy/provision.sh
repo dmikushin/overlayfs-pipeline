@@ -8,9 +8,6 @@
 #   -c USER     client user added to the group NAME (repeatable; default: none)
 #   -q KIB      hard block quota of NAME on /dev/shm in KiB (required)
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
-#   -P PROJECT  project whose published ref must have a named root before any
-#               sweep (required_roots PROJECT.refs.heads.main; repeatable;
-#               only when the config is created)
 #   -N          do not enable and start the unit
 #
 # Layout:
@@ -28,14 +25,13 @@ set -euo pipefail
 
 say() { printf 'provision: %s\n' "$*" >&2; }
 name=overlayfs-pipeline prefix="" quota="" start=1
-clients=() required=()
-while getopts n:c:q:p:P:N opt; do
+clients=()
+while getopts n:c:q:p:N opt; do
     case $opt in
         n) name=$OPTARG ;;
         c) clients+=("$OPTARG") ;;
         q) quota=$OPTARG ;;
         p) prefix=$OPTARG ;;
-        P) required+=(-required-root "$OPTARG.refs.heads.main") ;;
         N) start="" ;;
         *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-N]"; exit 2 ;;
     esac
@@ -78,7 +74,7 @@ if ! "${S[@]}" test -e "$config"; then
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
-        -projects "$home/projects" -user-quota required "${required[@]}" >/dev/null
+        -projects "$home/projects" -user-quota required >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"

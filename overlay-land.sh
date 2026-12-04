@@ -152,17 +152,18 @@ if [[ ${1:-} == --seed-warm ]]; then
     # empty), is moved to the tip of the main ref, configured with
     # OVERLAY_LAND_CONFIGURE (a bash script run in the tree at the warm path),
     # built, checked clean, committed as git-<tip> and only then made the
-    # ref's named root. The warm path itself stays an empty mount point.
-    # Seeds of one project run one at a time.
+    # ref's generation. The warm path itself stays an empty mount point.
+    # Seeds of one project run one at a time. A project's generation is
+    # derived from its canonical repository (`build-snapshotter generation`):
+    # the snapshot of the nearest first-parent ancestor of the ref that has
+    # one; no named root is written, so none can go stale.
     exec 8>>"$OVERLAY_LAND_LOCK.seed"
     flock 8
     mkdir -p "$warm"
     chmod 0700 "$warm"
-    # A landing may publish between these two reads; the check before the
-    # root update (ref still at tip, root still prev) catches that.
     tip=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
     test_pause seed-between-reads
-    prev=$("$bs" root "$(root_name "$main_ref")" 2>/dev/null) || prev=""
+    prev=$("$bs" generation -project "$OVERLAY_LAND_NAMESPACE" 2>/dev/null) || prev=""
     if [[ $prev == "${snap}$tip" ]]; then
         say "${snap}$tip is already the seeded snapshot of $main_ref"
         exit 0
@@ -173,12 +174,6 @@ if [[ ${1:-} == --seed-warm-pinned ]]; then
     tip=$2 prev=$3
     generation=()
     [[ -z $prev ]] || generation=(-generation "$prev")
-    # A committed snapshot of exactly this tip is a finished seed (it is
-    # committed only after a clean build) whose root update did not happen,
-    # e.g. because its client died: resume at the root update.
-    if "$bs" list | awk -F'\t' -v name="${snap}$tip" '$1 == name && $2 == "Committed" { found = 1 } END { exit !found }'; then
-        say "${snap}$tip is already built; setting the root only"
-    else
     "$bs" run "${generation[@]}" -commit "${snap}$tip" -- bash -euc '
         warm=$1 repo=$2 tip=$3 presets=$4 configure=$5
         shift 5
@@ -193,20 +188,6 @@ if [[ ${1:-} == --seed-warm-pinned ]]; then
         dirty=$(git status --porcelain --ignore-submodules=none)
         test -z "$dirty" || { printf "overlay-land: the seed of %s left changes in the tree:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
     ' seed "$warm" "$repo" "$tip" "$OVERLAY_LAND_PRESETS" "${OVERLAY_LAND_CONFIGURE:-}" "${seed_targets[@]}"
-    fi
-    # Under the publication lock, and only if both the ref and its root are
-    # still what this seed read: a landing that published meanwhile moved
-    # them to a newer tip, which an older seed must not replace.
-    (
-        flock 9
-        current=$("$bs" root "$(root_name "$main_ref")" 2>/dev/null) || current=""
-        head=$(git -C "$repo" rev-parse --verify "$main_ref^{commit}")
-        if [[ $current != "$prev" || $head != "$tip" ]]; then
-            say "seed of $tip superseded: $main_ref is at $head and its root $(root_name "$main_ref") at ${current:-none} (the seed read $tip and ${prev:-none}); root left alone, ${snap}$tip is reclaimed by a sweep"
-            exit 0
-        fi
-        "$bs" root "$(root_name "$main_ref")" "${snap}$tip"
-    ) 9>"$OVERLAY_LAND_LOCK"
     exit
 fi
 
@@ -263,7 +244,11 @@ if [[ ${1:-} == --exec ]]; then
     [[ ${1:-} == -- ]] && shift
     (( $# )) || { say "usage: $0 --exec [-o DIR | --tar-out] [--] COMMAND [ARG]..."; exit 2; }
     tip=$(git -C "$repo" rev-parse --verify "$main_ref")
-    tip_snap=$("$bs" root "$(root_name "$main_ref")")
+    if [[ -n $ns ]]; then
+        tip_snap=$("$bs" generation -project "$OVERLAY_LAND_NAMESPACE")
+    else
+        tip_snap=$("$bs" root "$(root_name "$main_ref")")
+    fi
     exec "$bs" pin "$tip_snap" -- "$bs" run -generation "$tip_snap" -- bash -euc '
         warm=$1 repo=$2 tip=$3 tar_out=$4
         shift 4
@@ -378,7 +363,8 @@ if [[ ${1:-} == --phase ]]; then
             flock 9
             advance "$repo" "$ref" "$base" "$candidate" || exit
             # The train still pins git-<candidate>, so no sweep can take it before this.
-            "$bs" root "$(root_name "$ref")" "${snap}$candidate" ||
+            # A project's generation follows its ref by itself (no named root).
+            [[ -n $ns ]] || "$bs" root "$(root_name "$ref")" "${snap}$candidate" ||
                 say "published; named root $(root_name "$ref") NOT moved to ${snap}$candidate: sweeps do not protect the new tip"
         ) 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate on $ref (snapshot ${snap}$candidate)"
