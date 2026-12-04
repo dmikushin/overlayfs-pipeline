@@ -1401,6 +1401,24 @@ OVERLAY_LAND_CONFIGURE=for p in linux windows; do mkdir -p build/$p; cp {tmp}/ni
     assert 'client hung up; terminating its command' in d.err.read_text()
     p.consistent_with(d.err)
     print('PASS: SIGKILL of the client: the daemon terminates the build, its active snapshot is removed, main unchanged', flush=True)
+
+    # A seed runs the configure command outside any snapshot, under bash: only
+    # signalling the whole process group stops it when the client dies.
+    subprocess.run(['git', 'clone', '-q', '--bare', canonical, projects / 'slow.git'], env=genv, check=True)
+    (projects / 'slow.env').write_text((projects / 'p.env').read_text().replace(str(warm), str(tmp / 'warm-slow')).replace(
+        'OVERLAY_LAND_CONFIGURE=', f'OVERLAY_LAND_CONFIGURE=touch {tmp}/seedgate.started; while [ ! -e {tmp}/seedgate ]; do sleep 0.05; done; '))
+    client = d.client('seed', '-project', 'slow', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 20
+    while not (tmp / 'seedgate.started').exists():
+        assert client.poll() is None and time.monotonic() < deadline, 'slow configure did not start'
+        time.sleep(0.02)
+    client.kill()
+    client.wait()
+    deadline = time.monotonic() + 15
+    while processes_mentioning(f'{tmp}/seedgate'):
+        assert time.monotonic() < deadline, ('configure outlived its client', processes_mentioning(f'{tmp}/seedgate'))
+        time.sleep(0.05)
+    print('PASS: SIGKILL of a seeding client stops its configure command (the whole process group is terminated)', flush=True)
     d.stop()
 
 
