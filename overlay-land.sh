@@ -64,16 +64,21 @@ if [[ ${1:-} == --seed ]]; then
 fi
 if [[ ${1:-} == --seed-pinned ]]; then
     base=$2
+    # The warm tree is shared and mutable: the copy is checked, not the
+    # source, so a snapshot named git-<base> always holds exactly <base>.
     "$bs" run -commit "git-$base" -- bash -euc '
-        warm=$1 presets=$2
-        shift 2
+        warm=$1 base=$2 presets=$3
+        shift 3
         cp -a -- "$warm/." .
         mount --bind "$PWD" "$warm"
         cd "$warm"
+        head=$(git rev-parse --verify HEAD) && test "$head" = "$base" ||
+            { printf "overlay-land: seed copy of %s is at %s, not %s; the warm tree moved during --seed\n" "$warm" "${head:-no commit}" "$base" >&2; exit 1; }
         git submodule update --init --recursive --no-fetch
-        test -z "$(git status --porcelain --ignore-submodules=none)"
+        dirty=$(git status --porcelain --ignore-submodules=none)
+        test -z "$dirty" || { printf "overlay-land: warm tree %s has local changes; seed refused:\n%s\n" "$warm" "$dirty" >&2; exit 1; }
         for preset in $presets; do ninja -C "build/$preset" "$@"; done
-    ' seed "$warm" "$OVERLAY_LAND_PRESETS" "${seed_targets[@]}"
+    ' seed "$warm" "$base" "$OVERLAY_LAND_PRESETS" "${seed_targets[@]}"
     exec "$bs" root "$(root_name "$main_ref")" "git-$base"
 fi
 

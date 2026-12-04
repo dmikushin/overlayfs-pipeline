@@ -702,6 +702,20 @@ def land_adapter(tmp):
     assert f.main() == base
     print('PASS: adapter requires explicit configuration; landing without a seeded base is refused', flush=True)
 
+    (f.warm / 'src/b.c').write_text('probe edit\n')
+    r = run_land('--seed')
+    assert r.returncode == 1 and 'has local changes; seed refused' in r.stderr and ' M src/b.c' in r.stderr, r.stderr
+    git(f.warm, 'checkout', '-q', '--', 'src/b.c')
+    git(f.warm, 'commit', '-q', '--allow-empty', '-m', 'probe')
+    r = run_land('--seed')
+    assert r.returncode == 1 and 'advance' in r.stderr, r.stderr
+    probe = git(f.warm, 'rev-parse', 'HEAD')
+    git(f.warm, 'checkout', '-q', '--detach', base)
+    r = run_land('--seed-pinned', probe)  # the warm tree moved after the outer check
+    assert r.returncode == 1 and 'the warm tree moved during --seed' in r.stderr, r.stderr
+    assert f'git-{base}' not in p.names() and f'git-{probe}' not in p.names(), p.names()
+    print('PASS: --seed refuses a warm tree that is dirty or on another commit; no git-<base> snapshot is made', flush=True)
+
     good(run_land('--seed'))
     assert f'git-{base}' in p.names()
     good(run_land(good_change, 'src/a.c'))
