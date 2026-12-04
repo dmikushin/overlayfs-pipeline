@@ -77,14 +77,14 @@ class Pipeline:
     def control(self):
         return self.root / 'run-control' / 'control.sock'
 
-    def start(self):
+    def start(self, **env):
         served = self.serve_err.read_text().count('msg=serving') if self.serve_err.exists() else 0
         server = [binary, 'serve', '-config', self.config]
         if via_daemon:
             self.control.parent.mkdir(exist_ok=True)
             server = [binary, 'daemon', '-config', self.config, '-control', self.control]
         with open(self.serve_err, 'a') as err:
-            self.plugin = subprocess.Popen(server, stderr=err)
+            self.plugin = subprocess.Popen(server, stderr=err, env=dict(os.environ, **env))
         servers.append(self.plugin)
         deadline = time.monotonic() + 3
         while self.serve_err.read_text().count('daemon listening' if via_daemon else 'msg=serving') == served:
@@ -1808,6 +1808,152 @@ def review_r9_release_manifest(tmp):
     assert r.returncode != 0 and 'overlay-land.sh' in r.stderr, (r.returncode, r.stderr)
     assert not (prefix / 'current').exists(), 'a tampered release was activated'
     print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
+
+
+@scenario
+def review_s1_prepare_cancelled_early(tmp):
+    """S1: a build cancelled while the server is still creating its active snapshot leaves no snapshot behind."""
+    import signal
+    p = Pipeline(tmp, maintenance_every=1000)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-prepare')
+    good(p.build('true', '-commit', 'base'))
+    run = subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'base', '--', 'true'], env=p.env,
+                           stderr=subprocess.PIPE, text=True)
+    lines = []
+    for line in run.stderr:
+        lines.append(line)
+        if 'preparing build' in line:
+            break
+    assert any('preparing build' in l for l in lines), ('run never reported preparing its build', lines, run.wait())
+    time.sleep(0.2)  # the server holds Prepare for a second (slow-prepare)
+    run.send_signal(signal.SIGTERM)
+    run.wait(20)
+    time.sleep(2)
+    left = [n for n in p.names() if n.startswith('build-')]
+    assert not left, ('active snapshot left by a build cancelled before the server created it', left)
+    p.consistent()
+    print('PASS: S1 cancellation during a slow server-side Prepare: the build waits for the outcome and removes its snapshot', flush=True)
+    p.stop()
+
+
+@scenario
+def review_s2_seed_resumes(tmp):
+    """S2: a seed whose snapshot of the tip was committed but whose root was not set completes on the next seed."""
+    f = project_fixture(tmp)
+    tip = f.git(f.canonical, 'rev-parse', 'main')
+    good(f.p.cli('run', '-commit', f'p.git-{tip}', '--', 'true'))  # left by a seed whose client died before the root update
+    r = f.d.client('seed', '-project', 'p')
+    assert r.returncode == 0, ('a repeated seed refused the snapshot its predecessor committed', r.stderr[-600:])
+    assert good(f.d.client('root', 'p.refs.heads.main')).strip() == f'p.git-{tip}'
+    print('PASS: S2 a repeated seed takes the committed snapshot of the tip and sets the root', flush=True)
+
+
+@scenario
+def review_s2_seed_root_cas(tmp):
+    """S2: a seed does not overwrite a root that moved while it built (e.g. a landing published a newer tip)."""
+    f = project_fixture(tmp)
+    gate = f.tmp / 'casgate'
+    f.add_project('late', configure_prefix=f'touch {f.tmp}/cas.started; while [ ! -e {gate} ]; do sleep 0.05; done; ')
+    good(f.p.cli('run', '-commit', 'newer', '--', 'true'))
+    seed = f.d.client('seed', '-project', 'late', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: (f.tmp / 'cas.started').exists() or seed.poll() is not None, 'late seed did not configure', 30)
+        good(f.p.cli('root', 'late.refs.heads.main', 'newer'))  # as a publication would, under the publication lock
+    finally:
+        gate.touch()
+    assert seed.wait(60) == 0, seed.stderr.read()
+    assert good(f.p.cli('root', 'late.refs.heads.main')).strip() == 'newer', 'the seed overwrote a root that moved during it'
+    print('PASS: S2 a seed leaves a root that moved during its build alone', flush=True)
+
+
+@scenario
+def review_s3_descriptor_fragments(tmp):
+    """S3: descriptors sent in many fragments of one request are capped per request, not per message."""
+    import socket
+    f = project_fixture(tmp)
+    pid = f.d.proc.pid
+    before = len(os.listdir(f'/proc/{pid}/fd'))
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(str(f.d.control))
+    closed = False
+    with open(os.devnull, 'r+b') as null:
+        for _ in range(30):
+            try:
+                socket.send_fds(sock, [b' '], [null.fileno()] * 4)
+            except (BrokenPipeError, ConnectionResetError):
+                closed = True
+                break
+    sock.settimeout(3)
+    try:
+        data = sock.recv(4096)
+        closed = closed or data == b'' or b'"exit":2' in data
+    except socket.timeout:
+        pass
+    except ConnectionResetError:
+        closed = True
+    held = len(os.listdir(f'/proc/{pid}/fd')) - before
+    sock.close()
+    assert closed and held < 8, (f'daemon kept the connection open={not closed} holding {held} more descriptors after 30 fragments')
+    print('PASS: S3 a request whose fragments carry more than 4 descriptors in total is rejected at once', flush=True)
+
+
+@scenario
+def review_s4_unread_reply(tmp):
+    """S4: a client that never reads its reply does not keep a handler or its slot."""
+    import socket
+    f = project_fixture(tmp, max_clients=1)
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['status'], [null.fileno()] * 3)
+    try:
+        time.sleep(0.5)
+        wait_for(lambda: f.d.client('status').returncode == 0, 'the slot of a client that never read its reply stays taken', 10)
+    finally:
+        sock.close()
+    print('PASS: S4 the reply to a client that never reads does not block the handler (one-line replies fit the socket buffer)', flush=True)
+
+
+@scenario
+def review_s5_supervisor_killed(tmp):
+    """S5: when the request supervisor itself is killed, nothing of its request remains, forking descendants included."""
+    import signal
+    mark = f's5-{os.getpid()}-{Path(tmp).name}'
+    stray = f'trap "" TERM; while :; do sleep 0.2; done # {mark}'
+    forker = f'trap "" TERM; while :; do (sleep 30; true {mark}) & sleep 0.01; done # {mark}'
+    try:
+        sup = subprocess.Popen([binary, 'request-supervisor', '30', '0', 'sh', '-c',
+                                f"setsid sh -c '{stray}' & setsid sh -c '{forker}' & sleep 600 # {mark}"])
+        servers.append(sup)
+        wait_for(lambda: len(processes_mentioning(mark)) >= 6, 'request processes did not start')
+        sup.send_signal(signal.SIGKILL)
+        sup.wait()
+        deadline = time.monotonic() + 5
+        while processes_mentioning(mark) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        left = processes_mentioning(mark)
+        assert not left, f'{len(left)} processes of the request survived SIGKILL of its supervisor'
+    finally:
+        for _ in range(50):
+            pids = processes_mentioning(mark)
+            if not pids:
+                break
+            for pid in pids:  # only this scenario's own marker
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.05)
+    print('PASS: S5 SIGKILL of the supervisor ends its whole request, a forking descendant ignoring SIGTERM included', flush=True)
+
+
+@scenario
+def review_s6_lease_fd(tmp):
+    """S6: a build command does not inherit the build's lease file."""
+    p = Pipeline(tmp).start()
+    good(p.build('true', '-commit', 'base'))
+    good(p.build('for fd in /proc/$$/fd/*; do case $(readlink $fd) in *lease*) echo "lease open in build: $fd -> $(readlink $fd)" >&2; exit 1;; esac; done',
+                 '-generation', 'base'))
+    print('PASS: S6 no lease file is open in the build command', flush=True)
+    p.stop()
 
 
 @scenario
