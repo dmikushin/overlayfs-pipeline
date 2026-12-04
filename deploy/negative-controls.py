@@ -66,6 +66,8 @@ MUTANTS = {
                                    ['review_r7_prepare_compensation']),
     'prepare_cancellable': ('publication.go', 'context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())', 'context.WithTimeout(ctx, cfg.lockTimeout())',
                             ['review_s1_prepare_cancelled_early']),
+    'seed_rebuilds_existing': ('overlay-land.sh', '    if "$bs" list | awk -F', '    if false && "$bs" list | awk -F', ['review_s2_seed_resumes']),
+    'seed_root_no_cas': ('overlay-land.sh', '        if [[ $current != "$prev" ]]; then', '        if false; then', ['review_s2_seed_root_cas']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10

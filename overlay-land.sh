@@ -161,6 +161,12 @@ if [[ ${1:-} == --seed-warm-pinned ]]; then
     tip=$2 prev=$3
     generation=()
     [[ -z $prev ]] || generation=(-generation "$prev")
+    # A committed snapshot of exactly this tip is a finished seed (it is
+    # committed only after a clean build) whose root update did not happen,
+    # e.g. because its client died: resume at the root update.
+    if "$bs" list | awk -F'\t' -v name="${snap}$tip" '$1 == name && $2 == "Committed" { found = 1 } END { exit !found }'; then
+        say "${snap}$tip is already built; setting the root only"
+    else
     "$bs" run "${generation[@]}" -commit "${snap}$tip" -- bash -euc '
         warm=$1 repo=$2 tip=$3 presets=$4 configure=$5
         shift 5
@@ -175,7 +181,20 @@ if [[ ${1:-} == --seed-warm-pinned ]]; then
         dirty=$(git status --porcelain --ignore-submodules=none)
         test -z "$dirty" || { printf "overlay-land: the seed of %s left changes in the tree:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
     ' seed "$warm" "$repo" "$tip" "$OVERLAY_LAND_PRESETS" "${OVERLAY_LAND_CONFIGURE:-}" "${seed_targets[@]}"
-    exec "$bs" root "$(root_name "$main_ref")" "${snap}$tip"
+    fi
+    # Under the publication lock, and only if the root is still what this
+    # seed started from: a landing that published meanwhile moved it to a
+    # newer tip, which an older seed must not replace.
+    (
+        flock 9
+        current=$("$bs" root "$(root_name "$main_ref")" 2>/dev/null) || current=""
+        if [[ $current != "$prev" ]]; then
+            say "the root $(root_name "$main_ref") moved from ${prev:-none} to $current during this seed; left alone (${snap}$tip is reclaimed by a sweep)"
+            exit 0
+        fi
+        "$bs" root "$(root_name "$main_ref")" "${snap}$tip"
+    ) 9>"$OVERLAY_LAND_LOCK"
+    exit
 fi
 
 if [[ ${1:-} == --seed ]]; then
