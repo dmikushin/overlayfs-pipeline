@@ -1426,6 +1426,8 @@ def daemon_project(tmp):
     assert any(name.startswith('build-') for name in p.names())
     builders = processes_mentioning(f'{tmp}/gate')
     assert builders, 'no build process found waiting on the gate'
+    assert any(b'request-supervisor' in Path(f'/proc/{pid}/cmdline').read_bytes() for pid in processes_mentioning('request-supervisor')
+               if str(d.proc.pid) == Path(f'/proc/{pid}/stat').read_text().split(') ')[1].split()[1]), 'the request does not run under a supervisor'
     client.kill()
     client.wait()
     deadline = time.monotonic() + 15
@@ -1613,6 +1615,32 @@ def review_r5_reaping(tmp):
     print('PASS: R5 a setsid descendant that ignores SIGTERM is gone after the client dies', flush=True)
 
 
+@scenario
+def review_r5_supervisor(tmp):
+    """R5: the request supervisor leaves no descendant behind, on SIGTERM and after a normal exit."""
+    import signal
+    mark = f'r5sup-{os.getpid()}-{Path(tmp).name}'
+    stray = f'trap "" TERM; while :; do sleep 0.2; done # {mark}'
+    try:
+        sup = subprocess.Popen([binary, 'request-supervisor', '1', '0', 'sh', '-c',
+                                f"trap '' TERM; setsid sh -c '{stray}' & sleep 600 # {mark}"])
+        servers.append(sup)
+        wait_for(lambda: len(processes_mentioning(mark)) >= 2, 'stray processes did not start')
+        sup.send_signal(signal.SIGTERM)
+        assert sup.wait(10) == 128 + signal.SIGKILL, sup.returncode  # the command ignored SIGTERM and was killed
+        assert not processes_mentioning(mark), ('descendants survived SIGTERM of the supervisor', processes_mentioning(mark))
+        sup = subprocess.Popen([binary, 'request-supervisor', '1', '0', 'sh', '-c', f"setsid sh -c '{stray}' & sleep 0.3; exit 3 # {mark}"])
+        assert sup.wait(10) == 3, sup.returncode
+        assert not processes_mentioning(mark), ('a descendant survived the command\'s exit', processes_mentioning(mark))
+    finally:
+        for pid in processes_mentioning(mark):
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+    print('PASS: R5 request-supervisor kills a setsid descendant ignoring SIGTERM, on SIGTERM and after the command exits; status relayed', flush=True)
+
+
 def idle_peers(control, count):
     import socket
     peers = []
@@ -1641,7 +1669,7 @@ def review_r6_daemon_lifetime(tmp):
     finally:
         for peer in peers:
             peer.close()
-    assert code == 0, code
+    assert code == 0, (code, f.d.err.read_text()[-1500:])
     # A daemon limited to 64 descriptors and flooded with 100 peers keeps running.
     f.d.control.unlink(missing_ok=True)
     err = f.tmp / 'daemon-emfile.err'

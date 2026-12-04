@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,7 +34,8 @@ import (
 const (
 	controlEnv     = "BUILD_SNAPSHOTTER_CONTROL"
 	defaultControl = "/run/overlayfs-pipeline/control.sock"
-	maxRequest     = 1 << 20
+	maxRequest     = 64 << 10
+	maxDescriptors = 4 // stdin, stdout, stderr and land's objects
 )
 
 // clientCommands are the commands a client may ask the daemon to run; each
@@ -234,10 +237,24 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 	if err != nil {
 		return err
 	}
-	logger.Info("daemon listening", "control", control, "socket", cfg.Socket)
-	go func() { <-ctx.Done(); listener.Close() }()
+	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
+	// Shutdown closes the listener and every connection, idle or not, so no
+	// peer keeps a stopped daemon alive.
+	var mu sync.Mutex
+	conns := map[*net.UnixConn]struct{}{}
+	go func() {
+		<-ctx.Done()
+		listener.Close()
+		mu.Lock()
+		for conn := range conns {
+			conn.Close()
+		}
+		mu.Unlock()
+	}()
+	slots := make(chan struct{}, cfg.MaxClients)
 	var running sync.WaitGroup
 	defer running.Wait()
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -249,11 +266,44 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 				return fmt.Errorf("daemon: plugin server stopped: %v", err)
 			default:
 			}
-			return fmt.Errorf("daemon: accept: %w", err)
+			if errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("daemon: accept: %w", err)
+			}
+			// EMFILE and the like: the connection stays queued; retry.
+			logger.Warn("accept failed; retrying", "error", err, "backoff", backoff)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			backoff = min(2*backoff, time.Second)
+			continue
+		}
+		backoff = 5 * time.Millisecond
+		select {
+		case slots <- struct{}{}:
+		default:
+			logger.Warn("client refused: max_clients connections are open", "max_clients", cfg.MaxClients)
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = conn.Write([]byte(fmt.Sprintf(`{"exit":%d,"error":"busy: %d clients are connected (max_clients); retry"}`+"\n", exitTempfail, cfg.MaxClients)))
+			conn.Close()
+			continue
+		}
+		mu.Lock()
+		conns[conn] = struct{}{}
+		mu.Unlock()
+		if ctx.Err() != nil {
+			conn.Close()
 		}
 		running.Add(1)
 		go func() {
 			defer running.Done()
+			defer func() {
+				mu.Lock()
+				delete(conns, conn)
+				mu.Unlock()
+				<-slots
+			}()
 			handle(ctx, cfg, self, conn)
 		}()
 	}
@@ -284,9 +334,12 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	buf := make([]byte, 64<<10)
 	// Received descriptors are close-on-exec (Go reads with MSG_CMSG_CLOEXEC),
 	// so no other request's command inherits this client's pipes.
-	oob := make([]byte, unix.CmsgSpace(16*4))
+	oob := make([]byte, unix.CmsgSpace(maxDescriptors*4))
 	for !bytes.Contains(data, []byte{'\n'}) {
-		n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+		n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
+		if flags&unix.MSG_CTRUNC != 0 {
+			return req, files, fmt.Errorf("request carries more than %d descriptors (not allowed)", maxDescriptors)
+		}
 		if oobn > 0 {
 			messages, perr := unix.ParseSocketControlMessage(oob[:oobn])
 			if perr != nil {
@@ -302,10 +355,10 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 				}
 			}
 		}
-		data = append(data, buf[:n]...)
 		if err != nil {
 			return req, files, fmt.Errorf("read request: %w", err)
 		}
+		data = append(data, buf[:n]...)
 		if n == 0 || len(data) > maxRequest {
 			return req, files, errors.New("request line missing or too long")
 		}
@@ -335,7 +388,10 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		data, _ := json.Marshal(r)
 		_, _ = conn.Write(append(data, '\n'))
 	}
+	// An idle or slow peer holds a client slot for at most this long.
+	_ = conn.SetReadDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
 	req, files, err := readRequest(conn)
+	_ = conn.SetReadDeadline(time.Time{})
 	defer func() {
 		for _, f := range files {
 			f.Close()
@@ -349,11 +405,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
-	cmd := exec.Command(self, append([]string{req.Argv[0], "-config", cfg.path}, req.Argv[1:]...)...)
+	// The request runs under its own supervisor (a child subreaper), which
+	// accounts for every descendant and leaves none behind; it gets
+	// SIGTERM when this daemon thread dies.
+	argv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),
+		self, req.Argv[0], "-config", cfg.path}, req.Argv[1:]...)
+	cmd := exec.Command(self, argv...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
-	// Its own process group: a hangup signals the whole command tree.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := cmd.Start(); err != nil {
 		log.Error("client request failed to start", "argv", req.Argv, "error", err)
 		reply(controlReply{Exit: exitFailure, Error: err.Error()})
@@ -395,16 +457,18 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 	reply(controlReply{Exit: code})
 }
 
-// terminate sends SIGTERM to the command's process group (the existing
-// cancellation path: pin and run remove their active snapshot, the train
-// discards its candidate), and SIGKILL after cleanup_timeout_seconds.
+// terminate sends SIGTERM to the request's supervisor, which passes it to
+// every descendant (the existing cancellation path: pin and run remove their
+// active snapshot, the train discards its candidate) and kills what is left
+// after cleanup_timeout_seconds. Should the supervisor itself not finish in
+// that time plus a margin, it is killed.
 func terminate(cfg *Config, cmd *exec.Cmd, done chan struct{}) {
-	_ = unix.Kill(-cmd.Process.Pid, unix.SIGTERM)
+	_ = cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case <-done:
-	case <-time.After(cfg.cleanupTimeout()):
-		logger.Warn("client command ignored SIGTERM; killing its process group", "child", cmd.Process.Pid)
-		_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+	case <-time.After(cfg.cleanupTimeout() + 5*time.Second):
+		logger.Error("request supervisor did not finish; killing it", "supervisor", cmd.Process.Pid)
+		_ = cmd.Process.Kill()
 		<-done
 	}
 }

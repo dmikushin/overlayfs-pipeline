@@ -69,7 +69,13 @@ type Config struct {
 	// settings file <project>.env per project served by `daemon`; empty
 	// disables the project commands (land, exec, seed, project).
 	Projects string `json:"projects,omitempty"`
-	path     string
+	// MaxClients caps the daemon's open client connections; more are
+	// refused with exit 75 at once.
+	MaxClients int `json:"max_clients"`
+	// RequestTimeoutSeconds bounds how long a client may take to send its
+	// request line.
+	RequestTimeoutSeconds int `json:"request_timeout_seconds"`
+	path                  string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
@@ -184,6 +190,12 @@ func (c *Config) validate() error {
 	if c.PublicationWaitSeconds < 1 {
 		problems = append(problems, "publication_wait_seconds must be at least 1")
 	}
+	if c.MaxClients < 1 {
+		problems = append(problems, "max_clients must be at least 1")
+	}
+	if c.RequestTimeoutSeconds < 1 {
+		problems = append(problems, "request_timeout_seconds must be at least 1")
+	}
 	if c.CleanupTimeoutSeconds < 1 {
 		problems = append(problems, "cleanup_timeout_seconds must be at least 1")
 	}
@@ -228,6 +240,8 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the reservation or one landing train")
 	flags.IntVar(&cfg.SpeculationDepth, "speculation-depth", 8, "landings at the front of a train verified at once, stacked")
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
+	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
+	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
 	var protect, required stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
 	flags.Var(&required, "required-root", "named root that must exist before sweep or remove may run (repeatable)")

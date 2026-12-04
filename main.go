@@ -118,6 +118,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	switch command {
 	case "mount-worker":
 		return mounted(ctx, args)
+	case "request-supervisor":
+		return superviseRequest(args)
 	case "init":
 		return initPipeline(args)
 	}
