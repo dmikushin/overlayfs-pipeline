@@ -84,7 +84,6 @@ MUTANTS = {
     'no_reseed_on_change': ('compose.go', '\t\tepoch++\n', '', ['compose_project_file']),
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
     'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),
-    'land_when_down': ('project.go', '\tif p.state.Down {', '\tif false {', ['compose_project_file']),
     'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
                           '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
     'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),

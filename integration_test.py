@@ -1027,7 +1027,7 @@ def compose_project_file(tmp):
     code, err = finish(lander)
     assert code == 75 and 'project is down' in err, (code, err[-500:])
     r = f.run_land(f.side('src/b.c', 'refused\n', 'refused'), 'src/b.c')
-    assert r.returncode == 75 and 'project p is down' in r.stderr, r.stderr
+    assert r.returncode == 75 and 'project is down' in r.stderr, r.stderr
     assert not [n for n in f.p.names() if n.startswith('p.') or n.startswith('flat-p.') or n.startswith('build-')], f.p.names()
     ps = good(f.d.client('ps'))
     assert re.search(r'^p\tdown\t', ps, re.M), ps
@@ -1936,7 +1936,7 @@ def review_u1_truncated_fds_closed(tmp):
                 assert peer.recv(1) == b''
     time.sleep(0.2)
     kept = devnulls() - before
-    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 5-descriptor requests'
+    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 6-descriptor requests'
     print('PASS: U1 the descriptors of refused truncated requests are closed', flush=True)
 
 

@@ -315,9 +315,6 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	if len(positional) < 1 {
 		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
 	}
-	if p.state.Down {
-		return refusal{fmt.Errorf("project %s is down (run up)", p.name)}
-	}
 	if err := p.checkQuota(ctx); err != nil {
 		return err
 	}
