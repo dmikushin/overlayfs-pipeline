@@ -145,11 +145,13 @@ func projectCommand(cfg *Config, command, name string, pilot, tarOut bool, objec
 		}
 		objects.Close()
 	}
-	args := positional
+	// The adapter's mode is fixed here, never taken from the request: the
+	// daemon has already checked that positional is a commit id and targets.
+	args := []string{"--land"}
 	if pilot {
-		args = append([]string{"--pilot"}, args...)
+		args = append(args, "--pilot")
 	}
-	return p.adapter(cfg, args...)
+	return p.adapter(cfg, append(args, positional...)...)
 }
 
 // client runs a client command through the daemon.

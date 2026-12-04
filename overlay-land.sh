@@ -346,6 +346,9 @@ if [[ ${1:-} == --phase ]]; then
     exit 0
 fi
 
+# --land names this mode explicitly (the daemon always passes it, so no
+# argument of a request can select another mode).
+[[ ${1:-} == --land ]] && shift
 ref=$main_ref
 if [[ ${1:-} == --pilot ]]; then
     [[ -n $pilot_ref ]] || { say "--pilot requires OVERLAY_LAND_PILOT_REF"; exit 2; }

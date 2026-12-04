@@ -26,7 +26,16 @@ only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
 # calls of the client commands go through the control socket.
 via_daemon = '--via-daemon' in sys.argv[2:]
 routed = []
-CLIENT_COMMANDS = {'status', 'list', 'head', 'sweep', 'root', 'pause', 'resume'}
+CLIENT_COMMANDS = {'status', 'list', 'head', 'sweep', 'root'}
+
+
+def client_form(args):
+    """The daemon serves only read-only forms: root NAME, and sweep without -apply or -everything."""
+    if args[0] == 'root':
+        return len(args) == 2
+    if args[0] == 'sweep':
+        return not {'-apply', '-everything'} & set(args)
+    return args[0] in CLIENT_COMMANDS
 servers = []
 
 
@@ -55,8 +64,8 @@ class Pipeline:
 
     def cli(self, *args, background=False, config=True, **kwargs):
         env = self.env
-        # sweep -everything is operator-only: run locally, as an operator would with sudo -u.
-        if via_daemon and config and args[0] in CLIENT_COMMANDS and '-everything' not in args:
+        # Writing forms are operator-only: run locally, as an operator would with sudo -u.
+        if via_daemon and config and client_form(args):
             config, env = False, dict(env, BUILD_SNAPSHOTTER_CONTROL=str(self.control))
             routed.append(args[0])
         cmd = [binary, args[0], *(['-config', self.config] if config else []), *args[1:]]

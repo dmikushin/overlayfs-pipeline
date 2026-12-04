@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"regexp"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -34,11 +35,134 @@ const (
 	maxRequest     = 1 << 20
 )
 
-// clientCommands are the commands a client may ask the daemon to run.
-// Operator-only (run as the service user with sudo -u): serve, init, run,
-// pin, train, restore, remove, archive (writes as the service to a path the
-// client names), and sweep -everything.
-var clientCommands = []string{"land", "exec", "seed", "project", "status", "list", "head", "sweep", "root", "pause", "resume"}
+// clientCommands are the commands a client may ask the daemon to run; each
+// request is a typed operation checked field by field against its schema
+// before anything runs. Operator-only (sudo -u the service user, with
+// -config): serve, init, run, pin, train, restore, remove, archive, pause,
+// resume, root NAME SNAPSHOT and sweep -apply/-everything.
+var clientCommands = []string{"land", "exec", "seed", "project", "status", "list", "head", "sweep", "root"}
+
+var (
+	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+	// A ninja target or source path: segments that never start with '-' or
+	// '.', so neither an option nor a path that climbs out.
+	targetPattern = regexp.MustCompile(`^[A-Za-z0-9_+][A-Za-z0-9_+.=@-]*(/[A-Za-z0-9_+][A-Za-z0-9_+.=@-]*)*$`)
+	fdPattern     = regexp.MustCompile(`^3$`)
+)
+
+// requestSchema describes one client operation.
+type requestSchema struct {
+	bools  []string                  // flags without a value
+	values map[string]*regexp.Regexp // flags with a value, and the value's pattern
+	needs  []string                  // flags that must be present
+	// positional checks the arguments after the flags; nil allows none.
+	positional func([]string) error
+	command    bool // "--" and a command follow the flags (exec)
+	extra      int  // descriptors after stdin, stdout and stderr
+}
+
+func onlyNames(kind string, min, max int) func([]string) error {
+	return func(args []string) error {
+		if len(args) < min || len(args) > max {
+			return fmt.Errorf("expects %d to %d %s arguments, got %d", min, max, kind, len(args))
+		}
+		for _, arg := range args {
+			if !snapshotName.MatchString(arg) {
+				return fmt.Errorf("%s %q must match %s", kind, arg, snapshotName)
+			}
+		}
+		return nil
+	}
+}
+
+var requestSchemas = map[string]requestSchema{
+	"land": {bools: []string{"pilot"}, values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern},
+		needs: []string{"project", "objects-fd"}, extra: 1,
+		positional: func(args []string) error {
+			if len(args) < 2 || !oidPattern.MatchString(args[0]) {
+				return errors.New("expects a full commit id (40 or 64 hex digits) and at least one target")
+			}
+			for _, target := range args[1:] {
+				if !targetPattern.MatchString(target) {
+					return fmt.Errorf("target %q must match %s", target, targetPattern)
+				}
+			}
+			return nil
+		}},
+	"exec":    {bools: []string{"tar-out"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}, command: true},
+	"seed":    {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
+	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
+	"status":  {bools: []string{"json"}},
+	"list":    {bools: []string{"usage"}},
+	"head":    {},
+	// Read-only forms: the snapshot a named root protects, and a sweep plan.
+	"root":  {positional: onlyNames("root name", 1, 1)},
+	"sweep": {positional: onlyNames("root", 0, 64)},
+}
+
+// checkRequest validates a client request against its schema.
+func checkRequest(argv []string, extra int) error {
+	if len(argv) == 0 {
+		return errors.New("empty request")
+	}
+	schema, ok := requestSchemas[argv[0]]
+	if !ok {
+		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user with -config", argv[0], strings.Join(clientCommands, " "))
+	}
+	if extra != schema.extra {
+		return fmt.Errorf("%s through the control socket takes exactly %d descriptors, got %d (not allowed)", argv[0], 3+schema.extra, 3+extra)
+	}
+	seen := map[string]bool{}
+	args := argv[1:]
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			if !schema.command || len(args) == 0 {
+				return fmt.Errorf("%s: \"--\" is not allowed here through the control socket", argv[0])
+			}
+			args = nil
+			seen["--"] = true
+			break
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		switch pattern, isValue := schema.values[name]; {
+		case slices.Contains(schema.bools, name):
+		case isValue:
+			if len(args) == 0 || !pattern.MatchString(args[0]) {
+				return fmt.Errorf("%s: -%s needs a value matching %s (not allowed otherwise)", argv[0], name, pattern)
+			}
+			args = args[1:]
+		default:
+			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)
+		}
+		if seen[name] {
+			return fmt.Errorf("%s: -%s given twice (not allowed)", argv[0], name)
+		}
+		seen[name] = true
+	}
+	for _, name := range schema.needs {
+		if !seen[name] {
+			return fmt.Errorf("%s requires -%s (not allowed without it)", argv[0], name)
+		}
+	}
+	if schema.command {
+		if !seen["--"] {
+			return fmt.Errorf("%s requires -- COMMAND (not allowed without it)", argv[0])
+		}
+		return nil
+	}
+	if schema.positional == nil {
+		if len(args) != 0 {
+			return fmt.Errorf("%s takes no arguments through the control socket (not allowed)", argv[0])
+		}
+		return nil
+	}
+	if err := schema.positional(args); err != nil {
+		return fmt.Errorf("%s: %w (not allowed through the control socket)", argv[0], err)
+	}
+	return nil
+}
 
 type controlRequest struct {
 	Argv []string `json:"argv"`
@@ -68,25 +192,6 @@ func flagBefore(args []string, name string) bool {
 	return false
 }
 
-// checkRequest is the daemon's allow-list.
-func checkRequest(argv []string, extra int) error {
-	if len(argv) == 0 {
-		return errors.New("empty request")
-	}
-	if !slices.Contains(clientCommands, argv[0]) {
-		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user", argv[0], strings.Join(clientCommands, " "))
-	}
-	if flagBefore(argv[1:], "config") {
-		return errors.New("-config is not allowed through the control socket: the daemon runs its own config")
-	}
-	if argv[0] == "sweep" && flagBefore(argv[1:], "everything") {
-		return errors.New("sweep -everything is not allowed through the control socket")
-	}
-	if extra > 1 || (extra == 1 && argv[0] != "land") {
-		return fmt.Errorf("%s accepts %d extra descriptors, got %d", argv[0], map[bool]int{true: 1}[argv[0] == "land"], extra)
-	}
-	return nil
-}
 
 func daemon(ctx context.Context, cfg *Config, control string) error {
 	if !absolute(control) {

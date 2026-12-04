@@ -55,8 +55,10 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   project   print the project's canonical repository and refs: project -project P
 
 Without -config and $BUILD_SNAPSHOTTER_CONFIG, land, exec, seed, project,
-status, list, head, sweep, root, pause and resume are sent to the daemon at
-$BUILD_SNAPSHOTTER_CONTROL (default /run/overlayfs-pipeline/control.sock).
+status, list, head, sweep (plan only) and root NAME (query only) are sent to
+the daemon at $BUILD_SNAPSHOTTER_CONTROL (default
+/run/overlayfs-pipeline/control.sock). Everything else is for operators, run
+as the service user with -config.
 
 Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low
 space, lock timeout); a failing build command keeps its own status.
