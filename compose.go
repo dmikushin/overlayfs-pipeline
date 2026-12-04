@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,8 +22,11 @@ import (
 // analogue): a new project gets its canonical repository with the client's
 // source tip as the first published commit; an unchanged file changes
 // nothing; a changed seed or build path seeds again in a new epoch (the old
-// generation keeps serving until the new one is committed); finally the
-// project's train is open.
+// generation keeps serving until the new one is active); finally the
+// project's train is open. A fresh epoch (new, changed, or after down) is
+// activated only if the published line still is the tip it seeded; when a
+// landing published meanwhile, the new tip is seeded too. The seeded
+// snapshot stays leased until its epoch is recorded.
 func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) error {
 	if _, err := projectsDir(cfg); err != nil {
 		return err
@@ -42,12 +44,17 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 	if err != nil {
 		return err
 	}
-	lock, err := lockProject(cfg, spec.Project)
+	lock, err := upLock(cfg, spec.Project)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	p := &project{name: spec.Project, repo: filepath.Join(cfg.Projects, spec.Project+".git"), cfg: cfg}
+	p := &project{name: spec.Project, repo: filepath.Join(cfg.Projects, spec.Project+".git"), cfg: cfg, file: spec}
+	if spec.Landing != nil {
+		if err := preparePath(spec.Landing.Path); err != nil {
+			return err
+		}
+	}
 	old, oldErr := loadProject(cfg, spec.Project)
 	if _, err := os.Stat(p.repo); errors.Is(err, os.ErrNotExist) {
 		if objectsFD < 0 {
@@ -61,74 +68,164 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 		os.NewFile(uintptr(objectsFD), "objects").Close()
 		fmt.Fprintf(os.Stderr, "up: project %s exists; --source ignored\n", p.name)
 	}
-	p.file = spec
+	epoch, fresh := 1, true
 	if oldErr == nil {
-		p.state = old.state
-	} else {
-		p.state = projectState{Epoch: 1, Down: true}
-	}
-	epoch := p.state.Epoch
-	if oldErr == nil && spec.Landing != nil && (old.file.Landing == nil || old.file.Landing.Path != spec.Landing.Path || old.file.Landing.Seed != spec.Landing.Seed) {
-		epoch++
+		epoch, fresh = old.state.Epoch, old.state.Down
+		if spec.Landing != nil && (old.file.Landing == nil || old.file.Landing.Path != spec.Landing.Path || old.file.Landing.Seed != spec.Landing.Seed) {
+			epoch, fresh = epoch+1, true
+		}
 	}
 	seeded := false
-	if spec.Landing != nil {
-		probe := *p
-		probe.state.Epoch = epoch
-		sn, closeConn, err := dial(cfg)
+	for attempt := 1; ; attempt++ {
+		current, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		if err != nil {
-			return err
+			return fmt.Errorf("up: read the published line of %s: %w", p.name, err)
 		}
-		records, err := walkRecords(ctx, sn)
-		closeConn()
-		if err != nil {
-			return err
-		}
-		generation, err := generationOf(&probe, records)
-		if err != nil {
-			return err
-		}
-		if generation == "" {
-			if err := probe.checkQuota(ctx); err != nil {
-				return err
-			}
-			cmd, err := probe.adapterCmd(epoch, "--seed")
+		var lease *os.File
+		if spec.Landing != nil {
+			probe := *p
+			probe.state.Epoch = epoch
+			sn, closeConn, err := dial(cfg)
 			if err != nil {
 				return err
 			}
-			cmd.Stdout = os.Stderr
-			logger.Info("seeding project", "project", p.name, "epoch", epoch)
-			if err := cmd.Run(); err != nil {
-				return fmt.Errorf("up: seed of project %s (epoch %d) failed; the project keeps its previous state: %w", p.name, epoch, err)
+			records, err := walkRecords(ctx, sn)
+			closeConn()
+			if err != nil {
+				return err
 			}
-			seeded = true
+			generation, err := generationOf(&probe, records)
+			if err != nil {
+				return err
+			}
+			if fresh && generation != probe.prefix(epoch)+current || generation == "" {
+				if err := probe.checkQuota(ctx); err != nil {
+					return err
+				}
+				// Leased from before the seed until the epoch is recorded, so no
+				// sweep can take it in between.
+				if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {
+					return err
+				}
+				cmd, err := probe.adapterCmd(epoch, "--seed", current)
+				if err != nil {
+					lease.Close()
+					return err
+				}
+				cmd.Stdout = os.Stderr
+				logger.Info("seeding project", "project", p.name, "epoch", epoch, "tip", current)
+				if err := cmd.Run(); err != nil {
+					lease.Close()
+					return fmt.Errorf("up: seed of project %s (epoch %d) failed; the project keeps its previous state: %w", p.name, epoch, err)
+				}
+				seeded = true
+			}
 		}
+		testPause("up-seeded")
+		state, err := stateLock(cfg, p.name, unix.LOCK_EX)
+		if err != nil {
+			if lease != nil {
+				lease.Close()
+			}
+			return err
+		}
+		now, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+		if fresh && spec.Landing != nil && now != current {
+			state.Close()
+			lease.Close()
+			if attempt >= 3 {
+				return refusal{fmt.Errorf("up: the published line of %s kept moving while its new epoch %d was seeded; run up again", p.name, epoch)}
+			}
+			logger.Info("published line moved while seeding; seeding its new tip", "project", p.name, "seeded", current, "now", now)
+			continue
+		}
+		unchanged := oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch && !seeded
+		p.state = projectState{File: string(data), Epoch: epoch, Down: false}
+		err = p.saveState()
+		if err == nil {
+			err = os.Remove(trainClosedPath(cfg, p.name))
+			if errors.Is(err, os.ErrNotExist) {
+				err = nil
+			}
+		}
+		state.Close()
+		if lease != nil {
+			lease.Close()
+		}
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			fmt.Printf("project %s is up to date (epoch %d, published %s)\n", p.name, epoch, now)
+		} else {
+			fmt.Printf("project %s is up (epoch %d, published %s, seeded %t)\n", p.name, epoch, now, seeded)
+		}
+		logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", seeded, "unchanged", unchanged)
+		return nil
 	}
-	unchanged := oldErr == nil && bytes.Equal(old.fileBytes(), data) && !p.state.Down && epoch == p.state.Epoch && !seeded
-	if err := writeAtomic(p.filePath(), data); err != nil {
-		return err
-	}
-	p.state = projectState{Epoch: epoch, Down: false}
-	if err := p.saveState(); err != nil {
-		return err
-	}
-	if err := os.Remove(trainClosedPath(cfg, p.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-	if unchanged {
-		fmt.Printf("project %s is up to date (epoch %d, published %s)\n", p.name, epoch, published)
-	} else {
-		fmt.Printf("project %s is up (epoch %d, published %s, seeded %t)\n", p.name, epoch, published, seeded)
-	}
-	logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", seeded, "unchanged", unchanged)
-	return nil
 }
 
-func (p *project) fileBytes() []byte {
-	data, _ := os.ReadFile(p.filePath())
-	return data
+// preparePath creates the build path (0700, the service's) without following
+// any symbolic link: a link anywhere in it is refused, and the mode is set
+// on the opened directory, never through a path.
+func preparePath(path string) error {
+	how := func(flags uint64) *unix.OpenHow {
+		return &unix.OpenHow{Flags: flags | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS}
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, "/", how(unix.O_PATH))
+	if err != nil {
+		return fmt.Errorf("up: open /: %w", err)
+	}
+	components := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for i, component := range components {
+		flags := uint64(unix.O_PATH)
+		if i == len(components)-1 {
+			flags = unix.O_RDONLY
+		}
+		next, err := unix.Openat2(fd, component, how(flags))
+		if errors.Is(err, unix.ENOENT) {
+			if err = unix.Mkdirat(fd, component, 0700); err == nil || errors.Is(err, unix.EEXIST) {
+				next, err = unix.Openat2(fd, component, how(flags))
+			}
+		}
+		unix.Close(fd)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				return usageError{fmt.Errorf("up: landing.path %s: %s is a symlink or not a directory; symlinks are refused in the build path", path, "/"+strings.Join(components[:i+1], "/"))}
+			}
+			return fmt.Errorf("up: landing.path %s: %w", path, err)
+		}
+		fd = next
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if int(st.Uid) != os.Geteuid() {
+		return usageError{fmt.Errorf("up: landing.path %s belongs to uid %d, not to the service", path, st.Uid)}
+	}
+	return unix.Fchmod(fd, 0700)
 }
+
+// testPause, under BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR (tests only),
+// creates DIR/NAME.reached and waits for DIR/NAME.release, so a test can
+// interleave another operation at exactly this point.
+func testPause(name string) {
+	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_PAUSE"), ":")
+	if !ok || at != name {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, name+".reached"), nil, 0600)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, name+".release")); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (p *project) fileBytes() []byte { return []byte(p.state.File) }
 
 func gitText(dir string, args ...string) (string, error) {
 	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
@@ -172,20 +269,25 @@ func trainClosedPath(cfg *Config, name string) string {
 // every snapshot of the project; the canonical repository and the stored
 // file stay, so up reopens it. purge (operator only) deletes them too.
 func down(ctx context.Context, cfg *Config, name string, purge bool) error {
-	p, err := loadProject(cfg, name)
-	if err != nil {
-		return err
-	}
-	lock, err := lockProject(cfg, name)
+	lock, err := upLock(cfg, name)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	p.state.Down = true
-	if err := p.saveState(); err != nil {
+	state, err := stateLock(cfg, name, unix.LOCK_EX)
+	if err != nil {
 		return err
 	}
-	if err := writeAtomic(trainClosedPath(cfg, name), []byte("project is down\n")); err != nil {
+	p, err := loadProject(cfg, name)
+	if err == nil {
+		p.state.Down = true
+		err = p.saveState()
+	}
+	if err == nil {
+		err = writeAtomic(trainClosedPath(cfg, name), []byte("project is down\n"))
+	}
+	state.Close()
+	if err != nil {
 		return err
 	}
 	q := trainQueue(cfg, name)
@@ -203,12 +305,19 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		}
 		time.Sleep(trainPoll)
 	}
+	// Running execs see the down flag and cancel themselves; they hold the
+	// exec lock shared until they are gone.
+	execs, err := execLock(cfg, name, unix.LOCK_EX, cfg.publicationWait())
+	if err != nil {
+		return refusal{fmt.Errorf("down: execs of project %s are still running: %w", name, err)}
+	}
+	execs.Close()
 	removed, err := releaseProjectSnapshots(ctx, cfg, name)
 	if err != nil {
 		return err
 	}
 	if purge {
-		for _, path := range []string{p.repo, p.filePath(), p.statePath(), trainClosedPath(cfg, name)} {
+		for _, path := range []string{p.repo, p.recordPath(), trainClosedPath(cfg, name)} {
 			if err := os.RemoveAll(path); err != nil {
 				return err
 			}

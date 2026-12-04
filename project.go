@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"golang.org/x/sys/unix"
@@ -31,8 +32,14 @@ import (
 //
 //	<project>.git    the canonical bare repository; its one published line is
 //	                 publishedRef, owned by the train
-//	<project>.yml    the service's copy of the last accepted project file
-//	<project>.state  {"epoch": N, "down": bool}
+//	<project>.json   the project's one state record: the accepted project
+//	                 file, the active epoch and the down flag, replaced
+//	                 atomically and changed only under the project's state lock
+//
+// Decisions that pair the record with the published line (publication,
+// epoch activation, a sweep's protected generations) are made under the
+// state lock (locks/project-<project>.lock); up and down as a whole are
+// serialized by locks/project-<project>.up.lock.
 //
 // Snapshots of a project are named <project>.<epoch>.git-<oid>; the epoch
 // changes when a changed seed or build path requires a new seed, so the old
@@ -62,9 +69,14 @@ type limitsSpec struct {
 }
 
 type projectState struct {
-	Epoch int  `json:"epoch"`
-	Down  bool `json:"down"`
+	File  string `json:"file"`
+	Epoch int    `json:"epoch"`
+	Down  bool   `json:"down"`
 }
+
+// reservedPrefixes are the managed and checkpoint prefixes of snapshot
+// names; a project named like them would share their namespace.
+var reservedPrefixes = []string{"flat-", "build-", "ckpt-", "arch-", "rest-"}
 
 // parseProjectFile decodes and validates a project file; unknown keys are
 // errors.
@@ -81,6 +93,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 	}
 	if !projectName.MatchString(file.Project) {
 		problems = append(problems, fmt.Sprintf("project %q must match %s", file.Project, projectName))
+	}
+	for _, prefix := range reservedPrefixes {
+		if strings.HasPrefix(file.Project, prefix) {
+			problems = append(problems, fmt.Sprintf("project %q starts with %s, a reserved snapshot prefix", file.Project, prefix))
+		}
 	}
 	if file.Worktree != nil {
 		problems = append(problems, "worktree: not implemented yet")
@@ -148,9 +165,12 @@ func projectsDir(cfg *Config) (string, error) {
 	return cfg.Projects, nil
 }
 
-func (p *project) filePath() string  { return filepath.Join(p.cfg.Projects, p.name+".yml") }
-func (p *project) statePath() string { return filepath.Join(p.cfg.Projects, p.name+".state") }
-func (p *project) lockPath() string  { return filepath.Join(p.repo, "overlay-land.lock") }
+func (p *project) recordPath() string { return filepath.Join(p.cfg.Projects, p.name+".json") }
+func (p *project) lockPath() string   { return stateLockPath(p.cfg, p.name) }
+
+func stateLockPath(cfg *Config, name string) string {
+	return filepath.Join(cfg.lockDir(), "project-"+name+".lock")
+}
 
 // prefix names the project's snapshots of one epoch.
 func (p *project) prefix(epoch int) string { return fmt.Sprintf("%s.%d.git-", p.name, epoch) }
@@ -164,22 +184,18 @@ func loadProject(cfg *Config, name string) (*project, error) {
 		return nil, usageError{fmt.Errorf("project name %q must match %s", name, projectName)}
 	}
 	p := &project{name: name, repo: filepath.Join(dir, name+".git"), cfg: cfg}
-	data, err := os.ReadFile(p.filePath())
+	data, err := os.ReadFile(p.recordPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("project %s does not exist (run up)", name)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if p.file, err = parseProjectFile(cfg, data); err != nil {
+	if err := json.Unmarshal(data, &p.state); err != nil {
+		return nil, fmt.Errorf("project %s: parse its record: %w", name, err)
+	}
+	if p.file, err = parseProjectFile(cfg, []byte(p.state.File)); err != nil {
 		return nil, fmt.Errorf("stored file of project %s: %w", name, err)
-	}
-	state, err := os.ReadFile(p.statePath())
-	if err != nil {
-		return nil, fmt.Errorf("project %s: read state: %w", name, err)
-	}
-	if err := json.Unmarshal(state, &p.state); err != nil {
-		return nil, fmt.Errorf("project %s: parse state: %w", name, err)
 	}
 	return p, nil
 }
@@ -189,7 +205,7 @@ func (p *project) saveState() error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(p.statePath(), append(data, '\n'))
+	return writeAtomic(p.recordPath(), append(data, '\n'))
 }
 
 // environ is the adapter's environment for the given epoch.
@@ -205,7 +221,8 @@ func (p *project) environ(epoch int) ([]string, error) {
 	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+p.cfg.path,
 		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef,
 		"OVERLAY_LAND_PATH="+l.Path, "OVERLAY_LAND_SEED="+l.Seed, "OVERLAY_LAND_VERIFY="+l.Verify,
-		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_TRAIN="+p.name)
+		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
+		"OVERLAY_LAND_TRAIN="+p.name)
 	var train []string
 	if lim := l.Limits; lim != nil {
 		if lim.SpeculationDepth > 0 {
@@ -299,7 +316,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	}
 	switch command {
 	case "project":
-		fmt.Printf("repo=%s\nref=%s\n", p.repo, publishedRef)
+		fmt.Printf("repo=%s\nref=%s\nepoch=%d\n", p.repo, publishedRef, p.state.Epoch)
 		return nil
 	case "exec":
 		if len(positional) == 0 {
@@ -309,7 +326,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		if tarOut {
 			args = append(args, "--tar-out")
 		}
-		return p.adapter(append(append(args, "--"), positional...)...)
+		return p.exec(ctx, append(append(args, "--"), positional...))
 	}
 	// land
 	if len(positional) < 1 {
@@ -598,13 +615,13 @@ func projectNames(cfg *Config) ([]string, error) {
 	if cfg.Projects == "" {
 		return nil, nil
 	}
-	files, err := filepath.Glob(filepath.Join(cfg.Projects, "*.yml"))
+	files, err := filepath.Glob(filepath.Join(cfg.Projects, "*.json"))
 	if err != nil {
 		return nil, err
 	}
 	var names []string
 	for _, file := range files {
-		names = append(names, strings.TrimSuffix(filepath.Base(file), ".yml"))
+		names = append(names, strings.TrimSuffix(filepath.Base(file), ".json"))
 	}
 	return names, nil
 }
@@ -669,7 +686,70 @@ func printGeneration(ctx context.Context, cfg *Config, name string) error {
 	return nil
 }
 
-// lockProject serializes up and down of one project.
-func lockProject(cfg *Config, name string) (*os.File, error) {
-	return lockFile(cfg, "project-"+name+".lock", unix.LOCK_EX, cfg.publicationWait(), "project "+name)
+// stateLock guards the decisions that pair a project's record with its
+// published line; held only for short critical sections.
+func stateLock(cfg *Config, name string, how int) (*os.File, error) {
+	return lockFile(cfg, "project-"+name+".lock", how, cfg.lockTimeout(), "project "+name+" state")
+}
+
+// upLock serializes up and down of one project as a whole.
+func upLock(cfg *Config, name string) (*os.File, error) {
+	return lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, cfg.publicationWait(), "project "+name)
+}
+
+// execLock is held shared by every exec of the project; down takes it
+// exclusively once running ones are cancelled.
+func execLock(cfg *Config, name string, how int, timeout time.Duration) (*os.File, error) {
+	return lockFile(cfg, "project-"+name+".exec.lock", how, timeout, "project "+name+" exec")
+}
+
+// exec runs a command at the project's tip while the project is up: it holds
+// the exec lock shared (down waits for it exclusively), refuses a project
+// that is down, and cancels the command (SIGTERM, then SIGKILL after
+// cleanup_timeout_seconds) as soon as the project goes down.
+func (p *project) exec(ctx context.Context, args []string) error {
+	lock, err := execLock(p.cfg, p.name, unix.LOCK_SH, p.cfg.lockTimeout())
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	isDown := func() bool {
+		current, err := loadProject(p.cfg, p.name)
+		return err != nil || current.state.Down
+	}
+	if isDown() {
+		return refusal{fmt.Errorf("project %s is down (run up)", p.name)}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	plain, err := p.adapterCmd(p.state.Epoch, args...)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, plain.Path, plain.Args[1:]...)
+	cmd.Env, cmd.Dir = plain.Env, plain.Dir
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = p.cfg.cleanupTimeout()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	wentDown := make(chan struct{})
+	go func() {
+		for ctx.Err() == nil {
+			if isDown() {
+				close(wentDown)
+				cancel()
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}()
+	err = cmd.Wait()
+	select {
+	case <-wentDown:
+		return refusal{fmt.Errorf("project %s went down; exec cancelled", p.name)}
+	default:
+	}
+	return err
 }

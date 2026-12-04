@@ -208,6 +208,7 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 	if err != nil {
 		return result, err
 	}
+	testPause("sweep-planned")
 	defer plan.close()
 	result.Kept, result.Eligible = len(plan.keep), len(plan.order)
 	logger.Info("sweep planned", "roots", strings.Join(roots, ","), "kept", result.Kept, "eligible", result.Eligible, "apply", apply)

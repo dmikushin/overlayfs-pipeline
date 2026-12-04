@@ -15,7 +15,8 @@
 #   OVERLAY_LAND_PATH          build path: where the tree appears in every build
 #   OVERLAY_LAND_SEED          seed script, relative to the tree
 #   OVERLAY_LAND_VERIFY        verify script, relative to the tree
-#   OVERLAY_LAND_LOCK          publication lock file
+#   OVERLAY_LAND_LOCK          the project's state lock (publication takes it)
+#   OVERLAY_LAND_EPOCH         the epoch this landing builds in
 #   OVERLAY_LAND_PREFIX        snapshot name prefix, <project>.<epoch>.git-
 #   OVERLAY_LAND_TRAIN         train name
 #   OVERLAY_LAND_TRAIN_FLAGS   extra train flags (project limits), may be empty
@@ -32,7 +33,7 @@ set -euo pipefail
 
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
-           OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_PREFIX OVERLAY_LAND_TRAIN; do
+           OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
 done
 export BUILD_SNAPSHOTTER_CONFIG
@@ -44,20 +45,17 @@ snap=$OVERLAY_LAND_PREFIX
 read -r -a train_flags <<<"${OVERLAY_LAND_TRAIN_FLAGS:-}"
 
 if [[ ${1:-} == --seed ]]; then
-    # Seed the published tip: in a fresh snapshot inside the build sandbox,
-    # check out the tip at the build path, run the project's seed script,
-    # require a clean tree, commit <prefix><tip>. That snapshot then is the
-    # project's generation (derived by `build-snapshotter generation` from the
-    # canonical repository; no named root). The build path itself stays an
-    # empty mount point. (`up`, the only caller, holds the project's lock.)
-    mkdir -p "$path"
-    chmod 0700 "$path"
-    tip=$(git -C "$repo" rev-parse --verify "$ref^{commit}")
+    # Seed TIP: in a fresh snapshot inside the build sandbox, check out TIP at
+    # the build path, run the project's seed script, require a clean tree,
+    # commit <prefix><TIP>. `up`, the only caller, creates the build path
+    # (without following symlinks), leases the snapshot until its epoch is
+    # recorded, and holds the project's lock.
+    tip=${2:?--seed needs TIP}
     if "$bs" list | awk -F'\t' -v name="${snap}$tip" '$1 == name && $2 == "Committed" { found = 1 } END { exit !found }'; then
         say "${snap}$tip is already seeded"
         exit 0
     fi
-    exec "$bs" pin "${snap}$tip" -- "$bs" run -commit "${snap}$tip" -- bash -euc '
+    exec "$bs" run -commit "${snap}$tip" -- bash -euc '
         path=$1 repo=$2 tip=$3 seed=$4
         mount --bind "$PWD" "$path"
         cd "$path"
@@ -176,10 +174,19 @@ if [[ ${1:-} == --phase ]]; then
         ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" "$@"
         ;;
     publish)
-        # A compare-and-swap of the published line. The train still pins the
-        # candidate's snapshot, which from now on is the project's generation.
+        # A compare-and-swap of the published line, under the project's state
+        # lock and only in the epoch this landing built in: after `up`
+        # activated another epoch its candidate would not be the project's
+        # generation (exit 76; the landing exits 75 "land again"). The train
+        # still pins the candidate's snapshot, which from now on is the
+        # project's generation.
         (
             flock 9
+            active=$("$bs" project -project "$OVERLAY_LAND_PROJECT" | sed -n 's/^epoch=//p')
+            [[ $active == "$OVERLAY_LAND_EPOCH" ]] || {
+                say "project $OVERLAY_LAND_PROJECT is now in epoch ${active:-unknown}, this landing verified in epoch $OVERLAY_LAND_EPOCH; not published"
+                exit 76
+            }
             git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
                 say "the published line is no longer $base; publication refused"
                 exit 75
@@ -231,5 +238,11 @@ fi
 # Exit 75: the train is full, closed (project down), or a wait exceeded
 # publication_wait_seconds. On success the published OID (which contains the
 # change) is the only output on stdout.
-"$bs" train -name "$OVERLAY_LAND_TRAIN" "${train_flags[@]}" -- "$0" --phase "$commit" "$@"
+status=0
+"$bs" train -name "$OVERLAY_LAND_TRAIN" "${train_flags[@]}" -- "$0" --phase "$commit" "$@" || status=$?
+if (( status == 76 )); then
+    say "the project was reseeded while this landing verified; land again"
+    exit 75
+fi
+(( status == 0 )) || exit "$status"
 git -C "$repo" rev-parse --verify "$ref"

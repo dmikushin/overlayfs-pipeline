@@ -944,7 +944,10 @@ class ProjectFixture:
         return self.git(self.canonical, 'log', '--format=%s', f'{since}..refs/heads/published').split()
 
     def epoch(self):
-        return json.loads((self.projects / f'{self.name}.state').read_text())['epoch']
+        record = self.projects / f'{self.name}.json'
+        if not record.exists():
+            record = self.projects / f'{self.name}.state'
+        return json.loads(record.read_text())['epoch']
 
     def snap(self, oid):
         return f'{self.name}.{self.epoch()}.git-{oid}'
@@ -2003,6 +2006,180 @@ def review_u3_stale_root(tmp):
     out = f.exec_out('git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"')
     assert (out / 'head').read_text().strip() == tip
     print('PASS: U3 the published tip\'s snapshot survives a sweep and remove; exec runs at the tip', flush=True)
+
+def pause_env(tmp, name):
+    return {'BUILD_SNAPSHOTTER_TEST_PAUSE': f'{name}:{tmp}'}
+
+
+def reached(tmp, name):
+    return (Path(tmp) / f'{name}.reached').exists()
+
+
+def release(tmp, name):
+    (Path(tmp) / f'{name}.release').touch()
+
+
+@scenario
+def review_w1a_epoch_switch(tmp):
+    """W1a: landings that publish while a new epoch seeds, or after it is active, never leave an older generation live."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    gate, ready = f.tmp / 'seedgate', f.tmp / 'seedready'
+    script = SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done')
+    good(f.run_land(f.side('tools/pipeline-seed.sh', script, 'gated seed'), 'all'))
+    gate.touch()  # the published tip's seed itself is not gated
+    file = f.tmp / 'changed.yml'
+    file.write_text(project_yml('p', f.tmp / 'new-path'))
+    gate.unlink()
+    proc = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    land = None
+    try:
+        wait_for(ready.exists, 'the new epoch\'s seed did not start', 20)
+        good(f.run_land(f.side('src/a.c', 'during\n', 'during seed'), 'all'))  # publishes in epoch 1
+        land = f.start(f.side('src/b.c', 'crossing\n', 'crossing epoch'), 'gate2')
+        f.wait_started('gate2', land)
+        gate.touch()
+        out, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, (out, err[-800:])
+        f.open_gate('gate2')
+        code, lerr = finish(land)
+    finally:
+        gate.touch()
+        f.open_gate('gate2')
+    now = f.main()
+    generation = good(f.p.cli('generation', '-project', 'p')).strip()
+    assert generation == f.snap(now), ('the live generation is not the published tip\'s snapshot', generation, now, f.epoch())
+    assert code == 0 or (code == 75 and 'land again' in lerr), (code, lerr[-600:])
+    print(f'PASS: W1a after an epoch switch the generation is the published tip\'s (crossing landing exit {code})', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w1b_sweep_during_publish(tmp):
+    """W1b: a landing that publishes while a sweep is between its plan and its removals keeps its snapshot."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, **pause_env(tmp, 'sweep-planned')),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    servers.append(sweep)
+    try:
+        wait_for(lambda: reached(tmp, 'sweep-planned') or sweep.poll() is not None, 'the sweep did not pause after planning', 20)
+        land = f.start(f.side('src/a.c', 'during sweep\n', 'during sweep'), 'all')
+        time.sleep(3)
+    finally:
+        release(tmp, 'sweep-planned')
+    code, err = finish(land)
+    sweep.wait(30)
+    assert code in (0, 75), err[-500:]
+    if code == 75:
+        good(f.run_land(f.side('src/a.c', 'after sweep\n', 'after sweep'), 'all'))
+    tip = f.main()
+    assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), ('the published tip\'s snapshot is gone', tip, f.p.names())
+    print('PASS: W1b a publication racing a sweep keeps the published tip\'s snapshot', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w1c_seed_kept_until_active(tmp):
+    """W1c: a sweep between a new epoch's seed and its activation does not remove the seeded snapshot."""
+    release(tmp, 'up-seeded')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'up-seeded'))
+    file = f.tmp / 'changed.yml'
+    file.write_text(project_yml('p', f.tmp / 'new-path'))
+    (f.tmp / 'up-seeded.release').unlink()
+    (f.tmp / 'up-seeded.reached').unlink(missing_ok=True)
+    proc = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'up-seeded') or proc.poll() is not None, 'up did not pause between seed and activation', 30)
+        good(f.p.cli('sweep', '-apply'))
+    finally:
+        release(tmp, 'up-seeded')
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err[-600:]
+    generation = good(f.p.cli('generation', '-project', 'p')).strip()
+    assert generation == f.snap(f.main()) and generation in f.p.names(), (generation, f.p.names())
+    print('PASS: W1c the new epoch\'s seed stays pinned until its epoch is recorded; a sweep in between keeps it', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w1d_down_during_up(tmp):
+    """W1d: a down that arrives while up seeds a new epoch does not write the old epoch back."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    gate, ready = f.tmp / 'seedgate', f.tmp / 'seedready'
+    good(f.run_land(f.side('tools/pipeline-seed.sh', SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done'),
+                           'gated seed'), 'all'))
+    file = f.tmp / 'changed.yml'
+    file.write_text(project_yml('p', f.tmp / 'new-path'))
+    proc = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(ready.exists, 'the new epoch\'s seed did not start', 20)
+        down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1)
+    finally:
+        gate.touch()
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err[-500:]
+    dout, derr = down.communicate(timeout=60)
+    assert down.returncode == 0, derr[-500:]
+    assert f.epoch() == 2, ('down wrote back the epoch it read before up switched', f.epoch())
+    assert re.search(r'^p\tdown\t', good(f.d.client('ps')), re.M), 'the down that came after up was lost'
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == 2
+    print('PASS: W1d down after a concurrent up keeps up\'s epoch', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w2_down_stops_exec(tmp):
+    """W2: down cancels a running exec and refuses new ones with exit 75."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=30)
+    ready, gate = f.tmp / 'exec-ready', f.tmp / 'exec-gate'
+    proc = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', f'touch {ready}; while ! test -e {gate}; do sleep .02; done',
+                      background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(ready.exists, 'exec did not begin', 20)
+        good(f.d.client('down', 'p'))
+        assert proc.poll() is not None, 'down returned while an exec still runs'
+        after = f.d.client('exec', '-project', 'p', '--', 'true')
+        assert after.returncode == 75 and 'is down' in after.stderr, (after.returncode, after.stderr[-300:])
+    finally:
+        gate.touch()
+        proc.wait(30)
+    wait_for(lambda: not [n for n in f.p.names() if n.startswith('build-')], f'active snapshot left: {f.p.names()}', 10)
+    print('PASS: W2 down cancels the running exec and refuses new ones (75)', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w3_symlinked_path(tmp):
+    """W3: a build path that is, or runs through, a symlink is refused; nothing is created or chmodded through it."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    mode = f.projects.stat().st_mode & 0o777
+    link = f.tmp / 'linked'
+    link.symlink_to(f.projects)
+    for path in (link, link / 'sub'):
+        file = f.tmp / 'q.yml'
+        src = f.source(f'q{len(str(path))}')
+        file.write_text(project_yml(f'q{len(str(path))}', path))
+        r = f.d.client('up', '-f', str(file), '--source', str(src))
+        assert r.returncode != 0 and 'symlink' in r.stderr, (path, r.returncode, r.stderr[-400:])
+        assert f.projects.stat().st_mode & 0o777 == mode and not (f.projects / 'sub').exists(), oct(f.projects.stat().st_mode)
+    print('PASS: W3 a symlink anywhere in the build path is refused; the target is untouched', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w4_reserved_names(tmp):
+    """W4: project names that collide with snapshot prefixes (flat-, build-, ckpt-, arch-, rest-) are refused before anything runs."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    for name in ('flat-p', 'build-' + '0' * 32, 'ckpt-x', 'arch-x', 'rest-x'):
+        file = f.tmp / 'r.yml'
+        file.write_text(project_yml(name, f.tmp / f'warm-{name}'))
+        r = f.d.client('up', '-f', str(file), '--source', str(f.tmp / 'src-p'))
+        assert r.returncode == 2 and 'reserved' in r.stderr, (name, r.returncode, r.stderr[-300:])
+        assert not (f.projects / f'{name}.git').exists(), name
+    print('PASS: W4 names with a snapshot prefix are refused before any repository is created', flush=True)
+    f.d.stop()
+
 
 @scenario
 def review_proc_isolation(tmp):

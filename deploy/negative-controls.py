@@ -88,6 +88,18 @@ MUTANTS = {
                           '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
     'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),
     'land_prints_nothing': ('overlay-land.sh', '\ngit -C "$repo" rev-parse --verify "$ref"\n', '\ntrue\n', ['compose_land']),
+    # Round 6: one project record, its locks, exec under down, build path, names.
+    'publish_ignores_epoch': ('overlay-land.sh', '[[ $active == "$OVERLAY_LAND_EPOCH" ]] || {', '[[ -n x ]] || {', ['review_w1a_epoch_switch']),
+    'activation_ignores_ref': ('compose.go', 'if fresh && spec.Landing != nil && now != current {', 'if false {', ['review_w1a_epoch_switch']),
+    'seed_not_leased': ('compose.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
+                        'if lease, err = os.Open(os.DevNull); err != nil {', ['review_w1c_seed_kept_until_active']),
+    'down_without_up_lock': ('compose.go', 'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := upLock(cfg, name)',
+                             'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := os.Open(os.DevNull)', ['review_w1d_down_during_up']),
+    'exec_ignores_down': ('project.go', '\tif isDown() {\n\t\treturn refusal{fmt.Errorf("project %s is down (run up)", p.name)}', '\tif false {\n\t\treturn refusal{fmt.Errorf("project %s is down (run up)", p.name)}',
+                          ['review_w2_down_stops_exec']),
+    'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
+    'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
+    'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10
