@@ -46,8 +46,9 @@ MUTANTS = {
     'no_project_namespace': ('project.go', ' "OVERLAY_LAND_NAMESPACE="+p.name,', '', ['review_projects_isolated']),
     'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
     # R5: request supervisor.
-    'no_subreaper': ('supervisor.go', '\tif err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {', '\tif err := error(nil); err != nil {',
-                     ['review_r5_supervisor']),
+    'request_no_pid_namespace': ('supervisor.go', '\t\tCloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID,\n', '',
+                                 ['review_r5_supervisor', 'review_s5_supervisor_killed']),
+    'request_no_pdeathsig': ('supervisor.go', '\t\tPdeathsig:   syscall.SIGKILL,\n', '', ['review_s5_supervisor_killed']),
     'daemon_without_supervisor': ('daemon.go', '\targv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),\n\t\tself, req.Argv[0]',
                                   '\t_ = strconv.Itoa\n\targv := append([]string{req.Argv[0]', ['daemon_project']),
     'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
