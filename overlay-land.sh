@@ -67,6 +67,10 @@ if [[ ${1:-} == --seed ]]; then
     base=$(git -C "$repo" rev-parse --verify "$main_ref")
     warm_head=$(git -C "$warm" rev-parse HEAD)
     [[ $warm_head == "$base" ]] || { say "warm tree is at $warm_head, $main_ref is at $base; advance $warm first"; exit 1; }
+    for preset in $OVERLAY_LAND_PRESETS; do
+        [[ -f $warm/build/$preset/build.ninja ]] ||
+            { say "warm tree has no configured preset $preset ($warm/build/$preset/build.ninja is missing); configure it before --seed, a generation without it fails every landing on that preset"; exit 1; }
+    done
     # Pinned until it is the named root of the ref.
     exec "$bs" pin "git-$base" -- "$0" --seed-pinned "$base"
 fi
@@ -142,8 +146,12 @@ if [[ ${1:-} == --phase ]]; then
     verify)
         # git-<X> is committed only after X built cleanly, so an existing
         # snapshot of this exact candidate is already its verdict.
+        # The generation of <oid> is git-<oid>, or flat-git-<oid> once the
+        # snapshotter flattened its chain and a sweep removed the chain; the
+        # snapshotter resolves git-<oid> to either for pin and run.
         inventory=$("$bs" list)
-        if grep -q "^git-$candidate"$'\t'"Committed"$'\t' <<<"$inventory"; then
+        has_generation() { grep -qE "^(flat-)?git-$1"$'\t'"Committed"$'\t' <<<"$inventory"; }
+        if has_generation "$candidate"; then
             say "git-$candidate already verified"
             exit 0
         fi
@@ -151,9 +159,13 @@ if [[ ${1:-} == --phase ]]; then
         # tip, or the verified candidate of a landing in front of this one.
         gen=""
         while read -r oid; do
-            if grep -q "^git-$oid"$'\t'"Committed"$'\t' <<<"$inventory"; then gen=$oid; break; fi
+            if has_generation "$oid"; then gen=$oid; break; fi
         done < <(git -C "$repo" rev-list --first-parent --max-count=256 "$candidate^")
-        [[ -n $gen ]] || { say "no snapshot git-<oid> for any of the 256 first-parent ancestors of $candidate; run --seed"; exit 1; }
+        if [[ -z $gen ]]; then
+            committed=$(awk -F'\t' '$2 == "Committed" {print $1}' <<<"$inventory" | head -5 | tr '\n' ' ')
+            say "no generation (git-<oid> or flat-git-<oid>) for any of the 256 first-parent ancestors of $candidate; committed snapshots: ${committed:-none}; run --seed at the tip"
+            exit 1
+        fi
         say "verifying candidate=$candidate on snapshot git-$gen"
         # exec: the train cancels this phase with SIGTERM, which `pin` passes
         # on to `run`, which then removes its active snapshot.

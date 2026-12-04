@@ -7,6 +7,7 @@ Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
+import re
 import fcntl
 import json
 import os
@@ -353,6 +354,7 @@ def space_and_bounded_storage(tmp):
     r = p.build('true')
     refused(r, 'admission refused (space)')
     assert 'msg="automatic maintenance"' not in r.stderr and 'sweep skipped' in r.stderr, r.stderr
+    assert re.search(r'snapshot store holds \d+ bytes, .*last sweep \d+s ago', r.stderr), r.stderr
     print('PASS: pinned snapshots survive the sweep; low space refuses with exit 75; forced sweeps are rate-limited', flush=True)
     for pin in pins:
         pin.close()
@@ -722,10 +724,14 @@ def land_adapter(tmp):
     good_change = side('src/a.c', 'a2\n', 'good')
     base = f.main()
     r = run_land(good_change, 'src/a.c')
-    assert r.returncode != 0 and 'no snapshot git-' in r.stderr, r.stderr
+    assert r.returncode != 0 and 'no generation (git-<oid> or flat-git-<oid>)' in r.stderr and 'run --seed at the tip' in r.stderr, r.stderr
     assert f.main() == base
     print('PASS: adapter requires explicit configuration; landing without a seeded base is refused', flush=True)
 
+    (f.warm / 'build/windows/build.ninja').rename(f.warm / 'build/windows/build.ninja.aside')
+    r = run_land('--seed')
+    assert r.returncode == 1 and 'no configured preset windows' in r.stderr, r.stderr
+    (f.warm / 'build/windows/build.ninja.aside').rename(f.warm / 'build/windows/build.ninja')
     (f.warm / 'src/b.c').write_text('probe edit\n')
     r = run_land('--seed')
     assert r.returncode == 1 and 'has local changes; seed refused' in r.stderr and ' M src/b.c' in r.stderr, r.stderr
@@ -929,6 +935,7 @@ def land_adapter(tmp):
     p.config.write_text(json.dumps(dict(cfg, publication_queue_max=1)))
     r = run_land(side('src/b.c', 'f2\n', 'full2'), 'src/b.c')
     assert r.returncode == 75 and 'train refs.heads.main queue full: 1 tickets queued, publication_queue_max=1' in r.stderr, r.stderr
+    assert '"msg":"train refs.heads.main queue full' in p.log.read_text() and '"exit":75' in p.log.read_text()
     p.config.write_text(json.dumps(dict(cfg, publication_queue_max=4, publication_wait_seconds=1, speculation_depth=1)))
     r = run_land(side('src/b.c', 'f3\n', 'full3'), 'src/b.c')
     assert r.returncode == 75 and 'queue saturated' in r.stderr and 'a speculation slot' in r.stderr and f'pids {holder.pid}' in r.stderr, r.stderr
@@ -1048,6 +1055,46 @@ def speculative_train(tmp):
     assert not any(kind == 'Active' for kind in p.kinds().values()), p.kinds()
     p.consistent()
     print('PASS: rejection in front cancels the speculative build behind it, which rebuilds on the tip and publishes alone', flush=True)
+    p.stop()
+
+
+@scenario
+def land_through_checkpoints(tmp):
+    """Landings keep working when the tip's generation is a flat- checkpoint and its layered chain was swept."""
+    p = Pipeline(tmp, checkpoint_depth=2, required_root='refs.heads.main').start()
+    f = LandFixture(p, tmp)
+    good(f.run_land('--seed'))
+    for i in range(4):  # depth reaches checkpoint_depth: the next build flattens its parent into flat-git-<oid>
+        good(f.run_land(f.side('src/a.c', f'd{i}\n', f'deep{i}'), 'src/a.c'))
+    tip = f.main()
+    good(f.run_land('--exec', 'true'))  # any build on the tip flattens the tip's own chain
+    good(f.run_land('--sweep', '-apply'))
+    names = p.names()
+    assert f'flat-git-{tip}' in names, names
+    tip_snapshots = {n for n in names if n.endswith(tip)}
+    assert tip_snapshots, (tip, names)
+    good(f.run_land(f.side('src/b.c', 'after\n', 'after'), 'src/b.c'))
+    assert f.git(f.repo, 'rev-parse', 'main^') == tip and (f.repo / 'src/b.c').read_text() == 'after\n'
+    print(f'PASS: the tip generation is {sorted(tip_snapshots)} after the sweep; a landing on it publishes', flush=True)
+
+    old = f.main()
+    good(f.run_land('--exec', 'true'))
+    good(f.run_land('--sweep', '-apply'))
+    assert f'flat-git-{old}' in p.names() and f'git-{old}' not in p.names(), p.names()
+    held = subprocess.Popen([binary, 'pin', f'git-{old}', '--', 'sleep', '30'], env=f.env)  # only the checkpoint is left
+    servers.append(held)
+    deadline = time.monotonic() + 5
+    while not list((p.state / 'leases').glob(f'git-{old}.lease')):
+        assert held.poll() is None and time.monotonic() < deadline, 'pin did not take its lease'
+        time.sleep(0.05)
+    good(f.run_land(f.side('src/a.c', 'later\n', 'later'), 'src/a.c'))
+    good(f.run_land('--exec', 'true'))  # the new tip is flattened too: flat-git-<old> is no ancestor of any root
+    good(f.run_land('--sweep', '-apply'))
+    assert f'flat-git-{old}' in p.names(), (old, p.names())
+    held.terminate()
+    held.wait()
+    p.consistent()
+    print('PASS: a pin on git-<oid> keeps the generation of <oid> through sweeps, layered or flattened', flush=True)
     p.stop()
 
 

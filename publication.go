@@ -87,9 +87,27 @@ func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, protect [
 		return refusal{fmt.Errorf("admission refused: %w", err)}
 	}
 	if short := h.shortfall(cfg, 0); short != "" {
-		return refusal{fmt.Errorf("admission refused (space): %s", short)}
+		return refusal{fmt.Errorf("admission refused (space): %s; %s", short, spaceAccount(ctx, cfg, sn, h))}
 	}
 	return nil
+}
+
+// spaceAccount says where the space went, so a refusal names what a sweep
+// can and cannot reclaim: the snapshot store's own bytes, the part of the
+// quota used outside the store, and when the store was last swept.
+func spaceAccount(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, h headroom) string {
+	store, err := backendUsage(ctx, sn)
+	if err != nil {
+		return fmt.Sprintf("snapshot store usage unknown: %v", err)
+	}
+	parts := []string{fmt.Sprintf("snapshot store holds %d bytes", store)}
+	if h.QuotaChecked && h.QuotaUsed > store {
+		parts = append(parts, fmt.Sprintf("%d bytes of the user quota are used outside the store and no sweep can reclaim them", h.QuotaUsed-store))
+	}
+	if info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp")); err == nil {
+		parts = append(parts, fmt.Sprintf("last sweep %s ago (maintenance_min_interval_seconds=%d)", time.Since(info.ModTime()).Round(time.Second), cfg.MaintenanceMinIntervalSeconds))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func countAdmission(cfg *Config) (bool, error) {

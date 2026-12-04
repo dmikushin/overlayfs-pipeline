@@ -60,23 +60,33 @@ func main() {
 	if err == nil {
 		return
 	}
-	var exit *exec.ExitError
-	var use usageError
-	var refused refusal
-	code := exitFailure
-	switch {
-	case errors.As(err, &use):
-		code = exitUsage
-	case errors.As(err, &refused):
-		code = exitTempfail
-	case errors.As(err, &exit) && exit.ExitCode() > 0:
-		code = exit.ExitCode()
+	code := exitCode(err)
+	if !finalLogged {
+		logger.Error(err.Error(), "exit", code)
 	}
-	logger.Error(err.Error(), "exit", code)
 	os.Exit(code)
 }
 
-func dispatch(ctx context.Context, args []string) error {
+// finalLogged reports that dispatch already wrote the final error to the
+// audit log; main then only exits.
+var finalLogged bool
+
+func exitCode(err error) int {
+	var exit *exec.ExitError
+	var use usageError
+	var refused refusal
+	switch {
+	case errors.As(err, &use):
+		return exitUsage
+	case errors.As(err, &refused):
+		return exitTempfail
+	case errors.As(err, &exit) && exit.ExitCode() > 0:
+		return exit.ExitCode()
+	}
+	return exitFailure
+}
+
+func dispatch(ctx context.Context, args []string) (err error) {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "help" || args[0] == "--help" {
 		fmt.Fprint(os.Stderr, usage)
 		if len(args) == 0 {
@@ -136,7 +146,17 @@ func dispatch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer setupLogging(cfg, command).Close()
+	audit := setupLogging(cfg, command)
+	defer func() {
+		// The final error goes to the audit log before it is closed: refusals
+		// (exit 75) and failures were otherwise visible only on the caller's
+		// stderr.
+		if err != nil {
+			logger.Error(err.Error(), "exit", exitCode(err))
+			finalLogged = true
+		}
+		audit.Close()
+	}()
 	positional := flags.Args()
 	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "root"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}

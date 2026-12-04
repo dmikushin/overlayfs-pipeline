@@ -124,6 +124,20 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 			}
 		}
 		lease, known := plan.leases[key]
+		if base, ok := strings.CutPrefix(name, "flat-"); ok && !(known && lease == nil) {
+			// A checkpoint is the same generation as the name it flattens:
+			// a pin on that name protects it.
+			if held, file, err := probeLease(leasePath(cfg, base)); err != nil {
+				return nil, fmt.Errorf("probe lease of %s: %w", base, err)
+			} else {
+				if file != nil {
+					file.Close()
+				}
+				if held {
+					known, lease = true, nil
+				}
+			}
+		}
 		switch {
 		case known && lease == nil:
 			if err := protect(name, "lease held"); err != nil {
