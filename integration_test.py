@@ -538,6 +538,27 @@ def serve_recovery_and_config(tmp):
     good(p.build('test -f a'))
     print('PASS: second server refused; stale socket after server SIGKILL is replaced on restart', flush=True)
 
+    p.stop()
+    dirs = sorted(os.listdir(p.backend / 'snapshots'))
+    assert dirs
+    db = p.backend / 'metadata.db'
+    db.rename(p.backend / 'metadata.db.saved')
+    server = subprocess.Popen([binary, 'serve', '-config', p.config], stderr=subprocess.PIPE, text=True)
+    servers.append(server)
+    try:
+        err = server.communicate(timeout=3)[1]
+    except subprocess.TimeoutExpired:
+        server.terminate()
+        err = server.communicate()[1]
+        raise AssertionError(f'serve started on a backend without metadata.db; snapshot dirs now {os.listdir(p.backend / "snapshots")}, were {dirs}: {err}')
+    assert server.returncode == 1 and 'refusing to start' in err and f'holds {len(dirs)} directories' in err, err
+    assert sorted(os.listdir(p.backend / 'snapshots')) == dirs and not db.exists()
+    (p.backend / 'metadata.db.saved').rename(db)
+    p.start()
+    good(p.build('test -f a'))
+    p.consistent()
+    print('PASS: serve refuses a backend whose metadata.db is gone instead of cleaning every snapshot directory away', flush=True)
+
     env = {k: v for k, v in os.environ.items() if k != 'BUILD_SNAPSHOTTER_CONFIG'}
     r = subprocess.run([binary, 'list'], capture_output=True, text=True, env=env)
     assert r.returncode == 2 and 'no config' in r.stderr, r.stderr
@@ -686,7 +707,7 @@ def finish(proc):
 @scenario
 def land_adapter(tmp):
     """overlay-land.sh against a disposable Git fixture: seed, land, reject, local files, pin, sweep."""
-    p = Pipeline(tmp, maintenance_every=1).start()
+    p = Pipeline(tmp, maintenance_every=1, required_root='refs.heads.main').start()
     f = LandFixture(p, tmp)
     repo, git, run_land, side = f.repo, f.git, f.run_land, f.side
     land = f.land
@@ -889,6 +910,15 @@ def land_adapter(tmp):
     good(p.cli('sweep', '-apply', f'git-{stale}'))  # a sweep whose caller read an older tip
     assert f'git-{tip}' in p.names(), p.names()
     print('PASS: the published tip is a named root: a sweep given a stale tip as its root still keeps it', flush=True)
+
+    (p.state / 'roots' / 'refs.heads.main').unlink()  # a cleanup emptied the state directory
+    r = run_land('--sweep', '-apply', f'git-{stale}')  # any other root present: the no-roots refusal does not apply
+    assert r.returncode == 1 and 'required named root refs.heads.main is missing' in r.stderr, r.stderr
+    r = p.cli('remove', '-apply', f'git-{tip}')
+    assert r.returncode == 1 and 'required named root' in r.stderr, r.stderr
+    assert f'git-{tip}' in p.names()
+    good(p.cli('root', 'refs.heads.main', f'git-{tip}'))
+    print('PASS: with a required named root missing, sweep and remove refuse and the published snapshot stays', flush=True)
 
     good(p.build('true', '-generation', f'git-{tip}', '-commit', 'git-unpublished'))
     good(subprocess.run([binary, 'pin', 'git-unpublished', '--', land, '--sweep', '-apply'], env=f.env, text=True, capture_output=True))

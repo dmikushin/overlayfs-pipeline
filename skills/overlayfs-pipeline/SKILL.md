@@ -32,7 +32,7 @@ The binary has no built-in paths. Every command reads the JSON config named by `
 build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -state STATE -view VIEW \
   [-log-file LOG] [-min-free-bytes N] [-max-backend-bytes N] [-user-quota auto|required|off] \
   [-checkpoint-depth 24] [-maintenance-every 8] [-maintenance-min-interval 60] \
-  [-lock-timeout 600] [-publication-wait 3600] [-publication-queue-max 32] [-speculation-depth 8] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]...
+  [-lock-timeout 600] [-publication-wait 3600] [-publication-queue-max 32] [-speculation-depth 8] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]... [-required-root NAME]...
 ```
 
 `root`, `state` and `view` must be disjoint, and `socket` and `log_file` must lie outside all three.
@@ -43,7 +43,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 | Command | Purpose |
 |---|---|
-| `serve` | Upstream containerd OverlayFS snapshotter over gRPC. One server per socket (lock file); a stale socket left by a killed server is replaced. Reclaims orphaned backend directories at start. |
+| `serve` | Upstream containerd OverlayFS snapshotter over gRPC. One server per socket (lock file); a stale socket left by a killed server is replaced. Reclaims orphaned backend directories at start. Refuses to start when `metadata.db` is missing or empty while `snapshots/` holds directories: an empty store reuses ids from 1, and the first Prepare collides with directory 1 and its failure path deletes it (measured). |
 | `run [-publish \| -commit NAME] [-generation G] [-protect R]... -- cmd` | Validation (no base, missing parent, existing name: exit 1/2 without counting or sweeping), admission, then the build in a private namespace at `view`. `-publish` takes the publication reservation and compare-and-swaps `state/head`. |
 | `status [-json]` | Head, pause flag, counter, last sweep, record counts, backend directories, held leases, space and quota. |
 | `list [-usage]`, `head` | Inventory; published generation. |
@@ -58,6 +58,8 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 Exit status: 0 ok, 1 failure, 2 usage/config, 75 refused for now (paused, low space, lock timeout); a failing build keeps its own status. Logs go to stderr (text) and, with `log_file`, to a size-rotated JSON audit log; every record carries `component`, `op`, `invocation`, `pid`, and snapshot or build names where relevant.
 
 ## Lifecycle rules the code enforces
+
+- Reclaiming storage goes only through `sweep` (records, then directories without a record) or `remove`; never `rm` in the backend or the state directory. Guards against a cleanup that deleted service files: `serve` refuses a backend whose `metadata.db` is gone; config `required_roots` (adapter: `refs.heads.main`) makes `sweep` and `remove` refuse while a listed named root file in `state/roots/` is missing, so an emptied state directory cannot turn the published snapshots into garbage (restore with `root NAME SNAPSHOT` or `--seed`).
 
 - Leases: every build (`build-<id>`) and every checkpoint/archive/restore transient (`ckpt-`, `arch-`, `rest-`) holds a flock in `state/leases`, inherited by the namespace. A record whose lease is free is abandoned and sweepable; a SIGKILLed client is reclaimed by the next sweep.
 - Maintenance lock (`state/locks/maintenance.lock`): sweep and remove hold it exclusively; builds hold it shared only around name resolution + Prepare and around Commit + publication. A sweep never waits for a running build. Waits are bounded by `lock_timeout_seconds`; the refusal names the holder pids.

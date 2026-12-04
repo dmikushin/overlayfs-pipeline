@@ -325,6 +325,30 @@ func (b backend) Cleanup(ctx context.Context) error {
 	return nil
 }
 
+// checkMetadata refuses to open a backend whose metadata store is gone while
+// snapshot directories remain. The upstream snapshotter would create an empty
+// store whose ids start again at 1; measured: the first Prepare then collides
+// with the existing directory 1 and its failure path deletes that directory,
+// so one stray `rm` of metadata.db destroys published snapshots one by one.
+func checkMetadata(root string) error {
+	db := filepath.Join(root, "metadata.db")
+	info, err := os.Stat(db)
+	if err == nil && info.Size() > 0 {
+		return nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("serve: inspect %s: %w", db, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
+	}
+	return fmt.Errorf("serve: %s is missing or empty but %s/snapshots holds %d directories; refusing to start, because an empty metadata store reuses their ids and its failure paths delete them. Restore metadata.db, or move the snapshot directories away yourself", db, root, len(entries))
+}
+
 func serve(ctx context.Context, cfg *Config) error {
 	socketDir := filepath.Dir(cfg.Socket)
 	dir, err := os.Stat(socketDir)
@@ -355,6 +379,9 @@ func serve(ctx context.Context, cfg *Config) error {
 		return fmt.Errorf("serve: listen on plugin socket: %w", err)
 	}
 	defer listener.Close()
+	if err := checkMetadata(cfg.Root); err != nil {
+		return err
+	}
 	upstream, err := overlay.NewSnapshotter(cfg.Root)
 	if err != nil {
 		return fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)

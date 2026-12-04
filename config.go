@@ -61,6 +61,10 @@ type Config struct {
 	CleanupTimeoutSeconds int `json:"cleanup_timeout_seconds"`
 	// Protect lists snapshot names every sweep keeps, with their ancestry.
 	Protect []string `json:"protect"`
+	// RequiredRoots lists named roots (`root NAME SNAPSHOT`) that must exist:
+	// sweep and remove refuse while one is missing, so a state directory
+	// emptied by a cleanup cannot turn the published snapshots into garbage.
+	RequiredRoots []string `json:"required_roots"`
 	path    string
 }
 
@@ -175,6 +179,11 @@ func (c *Config) validate() error {
 	if c.CleanupTimeoutSeconds < 1 {
 		problems = append(problems, "cleanup_timeout_seconds must be at least 1")
 	}
+	for _, name := range c.RequiredRoots {
+		if !snapshotName.MatchString(name) {
+			problems = append(problems, fmt.Sprintf("required_roots entry %q must match %s", name, snapshotName))
+		}
+	}
 	for _, name := range c.Protect {
 		if name == "" {
 			problems = append(problems, "protect must not contain empty names")
@@ -210,12 +219,14 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the reservation or one landing train")
 	flags.IntVar(&cfg.SpeculationDepth, "speculation-depth", 8, "landings at the front of a train verified at once, stacked")
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
-	var protect stringList
+	var protect, required stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
+	flags.Var(&required, "required-root", "named root that must exist before sweep or remove may run (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
 	cfg.Protect = protect
+	cfg.RequiredRoots = required
 	if flags.NArg() != 0 || !absolute(*out) {
 		return usageError{errors.New("init requires an absolute -config path and no positional arguments")}
 	}

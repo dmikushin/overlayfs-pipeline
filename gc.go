@@ -51,6 +51,11 @@ func rootNames(cfg *Config, extra []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, name := range cfg.RequiredRoots {
+		if _, ok := named[name]; !ok {
+			return nil, fmt.Errorf("required named root %s is missing from %s; nothing is removed until it is set again with `root %s SNAPSHOT` (for overlay-land: --seed)", name, cfg.rootDir(), name)
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(named)) {
 		roots = append(roots, named[name])
 	}
