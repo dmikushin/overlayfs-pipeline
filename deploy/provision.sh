@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # provision.sh [options] -- create (idempotently) the system user and group,
 # directories, config, /dev/shm quota and systemd unit of an overlayfs-pipeline
-# service. Run as a user with sudo; every privileged step uses `sudo -n`.
+# service. Run as a user with sudo; every privileged step runs through
+# /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin.
 #
 #   -n NAME     user, group, unit and directory name (default overlayfs-pipeline)
 #   -c USER     client user added to the group NAME (repeatable; default: none)
@@ -47,53 +48,57 @@ store=/dev/shm/$name
 bin=$prefix/current/build-snapshotter
 [[ -x $bin ]] || { say "$bin is missing: install a release first (install.sh --activate $prefix)"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
-S="sudo -n"
+# Every privileged step runs as root with an empty environment and the
+# system's PATH only: sudo here keeps the caller's PATH, so a relative tool
+# name would resolve through directories the caller can write.
+S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
 
-getent group "$name" >/dev/null || { $S groupadd --system "$name"; say "group $name created"; }
+getent group "$name" >/dev/null || { "${S[@]}" groupadd --system "$name"; say "group $name created"; }
 if ! id -u "$name" >/dev/null 2>&1; then
-    $S useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/bin/nologin "$name"
+    "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/bin/nologin "$name"
     say "user $name created"
 fi
 for client in "${clients[@]}"; do
     if ! id -nG "$client" | tr ' ' '\n' | grep -qx "$name"; then
-        $S usermod -aG "$name" "$client"
+        "${S[@]}" usermod -aG "$name" "$client"
         say "$client added to group $name (new login sessions get it)"
     fi
 done
 
 # Root owns the directories that hold the config and the project settings,
 # so the service cannot rename anything over them either.
-$S install -d -m 0750 -o root -g "$name" "$home" "$home/projects"
-$S install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
+"${S[@]}" install -d -m 0750 -o root -g "$name" "$home" "$home/projects"
+"${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
 config=$home/config.json
-if ! $S test -e "$config"; then
+if ! "${S[@]}" test -e "$config"; then
     # init runs as the service user (it creates the private directories);
     # root then installs its config where only root can write.
     draft=$home/private/.config-draft.json
-    $S rm -f "$draft"
-    $S -u "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
+    "${S[@]}" rm -f "$draft"
+    as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
         -projects "$home/projects" -user-quota required "${required[@]}" >/dev/null
-    $S install -m 0640 -o root -g "$name" "$draft" "$config"
-    $S rm -f "$draft"
+    "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
+    "${S[@]}" rm -f "$draft"
     say "config $config created"
 fi
-$S chown "root:$name" "$config"
-$S chmod 0640 "$config"
+"${S[@]}" chown "root:$name" "$config"
+"${S[@]}" chmod 0640 "$config"
 
 # Own quota: admission (space.go) reads the service's quota, so agents'
 # files cannot starve landings and landings cannot fill the agents' quota.
-$S setquota -u "$name" 0 "$quota" 0 0 /dev/shm
+"${S[@]}" setquota -u "$name" 0 "$quota" 0 0 /dev/shm
 
 unit=/etc/systemd/system/$name.service
 rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" "$here/overlayfs-pipeline.service")
-if ! $S cmp -s "$unit" <(printf '%s\n' "$rendered") 2>/dev/null; then
-    printf '%s\n' "$rendered" | $S tee "$unit" >/dev/null
-    $S systemctl daemon-reload
+if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
+    printf '%s\n' "$rendered" | "${S[@]}" tee "$unit" >/dev/null
+    "${S[@]}" systemctl daemon-reload
     say "unit $unit written"
 fi
 if [[ -n $start ]]; then
-    $S systemctl enable --now "$name.service" >/dev/null 2>&1 || { $S systemctl status --no-pager "$name.service" >&2; exit 1; }
+    "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2; exit 1; }
     say "unit $name.service enabled and started"
 fi
 say "provisioned $name: control socket /run/$name/control.sock"

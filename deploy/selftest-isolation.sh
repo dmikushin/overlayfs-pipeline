@@ -40,7 +40,11 @@ work=${SELFTEST_WORK:-$HOME/scratch/overlayfs-pipeline/service/selftest}
 prefix=/opt/$name home=/var/lib/$name store=/dev/shm/$name
 ctl=/run/$name/control.sock
 canonical=$home/projects/p.git warm=$store/warm-p
-S="sudo -n"
+# Every privileged step runs as root with an empty environment and the
+# system's PATH only: sudo here keeps the caller's PATH, so a relative tool
+# name would resolve through directories the caller can write.
+S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
 bs=$prefix/current/build-snapshotter
 
 say() { printf 'selftest: %s\n' "$*" >&2; }
@@ -53,22 +57,22 @@ record() { # NAME STATUS DETAIL
 
 cleanup() {
     [[ -z $keep ]] || { say "kept $name (--keep)"; return; }
-    $S systemctl disable --now "$name.service" >/dev/null 2>&1 || true
-    $S rm -f "/etc/systemd/system/$name.service"
-    $S systemctl daemon-reload
+    "${S[@]}" systemctl disable --now "$name.service" >/dev/null 2>&1 || true
+    "${S[@]}" rm -f "/etc/systemd/system/$name.service"
+    "${S[@]}" systemctl daemon-reload
     if id -u "$name" >/dev/null 2>&1; then
-        $S setquota -u "$name" 0 0 0 0 /dev/shm || true
-        $S userdel "$name"
+        "${S[@]}" setquota -u "$name" 0 0 0 0 /dev/shm || true
+        "${S[@]}" userdel "$name"
     fi
-    ! getent group "$name" >/dev/null || $S groupdel "$name"
-    $S rm -rf "$home" "$store" "$prefix" "/run/$name"
+    ! getent group "$name" >/dev/null || "${S[@]}" groupdel "$name"
+    "${S[@]}" rm -rf "$home" "$store" "$prefix" "/run/$name"
     rm -rf "$work"
 }
 
 # The client: the caller with its groups initialised again (so it has the new
 # group), a fixed environment, and the daemon's control socket.
 as_client() {
-    $S -u "$client" -- env PATH="$PATH" HOME="$HOME" BUILD_SNAPSHOTTER_CONTROL="$ctl" \
+    /usr/bin/sudo -n -u "$client" -- /usr/bin/env PATH="$PATH" HOME="$HOME" BUILD_SNAPSHOTTER_CONTROL="$ctl" \
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
         GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t "$@"
 }
@@ -175,7 +179,7 @@ fi
 # --- permission checks -------------------------------------------------------
 permission_checks() {
     denied store_rm "rm -rf $store/backend/snapshots" rm -rf "$store/backend/snapshots"
-    $S test -d "$store/backend/snapshots" || record store_rm_intact 1 "snapshots directory is gone"
+    "${S[@]}" test -d "$store/backend/snapshots" || record store_rm_intact 1 "snapshots directory is gone"
     denied warm_write "touch $warm/x" touch "$warm/x"
     denied canonical_write "touch $canonical/refs/heads/x" touch "$canonical/refs/heads/x"
     denied private_write "touch $home/private/x" touch "$home/private/x"
@@ -258,7 +262,7 @@ if [[ -z $refusals ]]; then record allowlist 0 "serve, init, remove -apply refus
 
 # --- quota -----------------------------------------------------------------------
 limit=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("quota_limit_bytes", ""))')
-q=$($S quota -w -u "$name" 2>/dev/null | awk '$1 == "tmpfs" || $1 ~ /shm/ {print $4}' | head -1)
+q=$("${S[@]}" quota -w -u "$name" 2>/dev/null | awk '$1 == "tmpfs" || $1 ~ /shm/ {print $4}' | head -1)
 if [[ $q == 4194304 && $limit == $((4194304 * 1024)) ]]; then
     record quota 0 "service quota on /dev/shm: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
 else
@@ -269,13 +273,13 @@ fi
 config=$(systemctl show -p ExecStart --value "$name.service" | grep -o -- '-config [^ ;]*' | cut -d' ' -f2)
 service_cannot_replace() { # CHECK FILE
     local out
-    if out=$($S -u "$name" -- sh -c 'tmp=$(mktemp "$1/.probe.XXXXXX") && cp "$2" "$tmp" && mv -f "$tmp" "$2"' \
+    if out=$(as_user "$name" sh -c 'tmp=$(mktemp "$1/.probe.XXXXXX") && cp "$2" "$tmp" && mv -f "$tmp" "$2"' \
                 probe "$home/private" "$2" 2>&1); then
         record "$1" 1 "the service user replaced $2"
     else
         record "$1" 0 "the service user cannot replace $2: $(tail -1 <<<"$out")"
     fi
-    $S sh -c 'rm -f "$1"/.probe.*' clean "$home/private"
+    "${S[@]}" sh -c 'rm -f "$1"/.probe.*' clean "$home/private"
 }
 service_cannot_replace service_config "$config"
 service_cannot_replace service_env "$home/projects/p.env"
@@ -290,8 +294,8 @@ fi
 # --- negative controls for the permission checks ---------------------------------
 if [[ -n $negative ]]; then
     say "negative control: granting $client ACL rwx on the store, warm tree, canonical repo and private dir"
-    $S setfacl -R -m "u:$client:rwX" "$store" "$canonical" "$home/private"
-    $S setfacl -m "u:$client:rX" "$home" "$home/projects"
+    "${S[@]}" setfacl -R -m "u:$client:rwX" "$store" "$canonical" "$home/private"
+    "${S[@]}" setfacl -m "u:$client:rX" "$home" "$home/projects"
     before_total=$total before_failed=${#failed[@]}
     permission_checks
     negfail=$(( ${#failed[@]} - before_failed ))

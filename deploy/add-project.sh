@@ -16,14 +16,18 @@ name=overlayfs-pipeline
 project=$1 source=$2 settings=$3
 [[ $project =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { say "invalid project name $project"; exit 2; }
 projects=/var/lib/$name/projects
-S="sudo -n"
-$S test ! -e "$projects/$project.git" || { say "$projects/$project.git exists"; exit 1; }
+# Every privileged step runs as root with an empty environment and the
+# system's PATH only: sudo here keeps the caller's PATH, so a relative tool
+# name would resolve through directories the caller can write.
+S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
+"${S[@]}" test ! -e "$projects/$project.git" || { say "$projects/$project.git exists"; exit 1; }
 # Cloned by root (the source may be private to its owner), then handed over.
-$S git clone -q --bare --no-local "$source" "$projects/$project.git.new"
-$S git -C "$projects/$project.git.new" config core.sharedRepository 0640
-$S git -C "$projects/$project.git.new" config receive.denyNonFastForwards true
-$S chown -R "$name:$name" "$projects/$project.git.new"
-$S chmod -R g+rX,g-w,o-rwx "$projects/$project.git.new"
-$S mv -T "$projects/$project.git.new" "$projects/$project.git"
-$S install -m 0640 -o root -g "$name" "$settings" "$projects/$project.env"
+"${S[@]}" git clone -q --bare --no-local "$source" "$projects/$project.git.new"
+"${S[@]}" git -C "$projects/$project.git.new" config core.sharedRepository 0640
+"${S[@]}" git -C "$projects/$project.git.new" config receive.denyNonFastForwards true
+"${S[@]}" chown -R "$name:$name" "$projects/$project.git.new"
+"${S[@]}" chmod -R g+rX,g-w,o-rwx "$projects/$project.git.new"
+"${S[@]}" mv -T "$projects/$project.git.new" "$projects/$project.git"
+"${S[@]}" install -m 0640 -o root -g "$name" "$settings" "$projects/$project.env"
 say "project $project: $projects/$project.git and $projects/$project.env"

@@ -37,7 +37,10 @@ files=(build-snapshotter overlay-land.sh nmcensus.sh nmcensus.py)
 
 sudo=() owner=()
 if ! mkdir -p "$prefix/releases" 2>/dev/null || [[ ! -w $prefix/releases ]]; then
-    sudo=(sudo -n)
+    # Root with an empty environment and the system's PATH only: sudo here
+    # keeps the caller's PATH, so a relative tool name would resolve through
+    # directories the caller can write.
+    sudo=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
     owner=(-o root -g root)
 fi
 "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$prefix" "$prefix/releases"
@@ -60,7 +63,7 @@ else
         # writable directory before the system's), root's own module cache
         # filled from the module proxy and verified against go.sum and the
         # checksum database, root's own build cache.
-        "${sudo[@]}" env -i PATH=/usr/bin:/bin HOME=/root GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
+        "${sudo[@]}" GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             GOMODCACHE="$prefix/.gomodcache" GOCACHE="$prefix/.gocache" \
             sh -c 'cd "$1" && go mod download && go build -trimpath -o build-snapshotter .' build "$stage"
     else
