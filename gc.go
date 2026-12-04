@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,18 +46,6 @@ func (p *sweepPlan) close() {
 func rootNames(cfg *Config, extra []string) ([]string, error) {
 	roots := slices.Clone(extra)
 	roots = append(roots, cfg.Protect...)
-	named, err := namedRoots(cfg)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range cfg.RequiredRoots {
-		if _, ok := named[name]; !ok {
-			return nil, fmt.Errorf("required named root %s is missing from %s; nothing is removed until it is set again with `root %s SNAPSHOT` (for overlay-land: --seed)", name, cfg.rootDir(), name)
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(named)) {
-		roots = append(roots, named[name])
-	}
 	head, err := readHead(cfg.State)
 	if err != nil {
 		return nil, err
@@ -393,60 +380,4 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 	logger.Info("snapshot removed", "snapshot", name, "parent", info.Parent)
 	fmt.Println("removed", name)
 	return cleanupBackend(ctx, sn)
-}
-
-// namedRoots reads state/roots: one file per root name holding the snapshot
-// it protects. An adapter keeps the snapshot of each published ref there, so
-// every sweep protects the current tip, not the tip its caller saw earlier.
-func namedRoots(cfg *Config) (map[string]string, error) {
-	entries, err := os.ReadDir(cfg.rootDir())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read named roots: %w", err)
-	}
-	roots := map[string]string{}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(cfg.rootDir(), entry.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("read named root %s: %w", entry.Name(), err)
-		}
-		snapshot := strings.TrimSpace(string(data))
-		if snapshot == "" {
-			return nil, fmt.Errorf("named root %s is empty; set it with `root %s SNAPSHOT`", entry.Name(), entry.Name())
-		}
-		roots[entry.Name()] = snapshot
-	}
-	return roots, nil
-}
-
-// setRoot points named root NAME at a committed snapshot. It waits for a
-// running sweep (shared maintenance lock), so the sweep either planned with
-// the old root while the caller still leased the new snapshot, or plans with
-// the new root.
-func setRoot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, snapshot string) error {
-	lock, err := lockMaintenance(cfg, unix.LOCK_SH)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	info, err := sn.Stat(ctx, snapshot)
-	if err != nil {
-		return fmt.Errorf("root %s: inspect %q: %w", name, snapshot, err)
-	}
-	if info.Kind != snapshots.KindCommitted {
-		return fmt.Errorf("root %s: %q is %s, not committed", name, snapshot, info.Kind)
-	}
-	if err := os.MkdirAll(cfg.rootDir(), 0700); err != nil {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(cfg.rootDir(), name), []byte(snapshot+"\n")); err != nil {
-		return fmt.Errorf("root %s: %w", name, err)
-	}
-	logger.Info("named root set", "root", name, "snapshot", snapshot)
-	return nil
 }

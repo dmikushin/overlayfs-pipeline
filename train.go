@@ -95,10 +95,19 @@ type lander struct {
 	t       *heldTicket
 	command []string
 	log     *slog.Logger
+	closed  string // a file whose existence closes the train (`down`)
+}
+
+// errTrainClosed is the refusal of a closed train (exit 75).
+func trainClosed(name string) error {
+	return refusal{fmt.Errorf("train %s is closed: the project is down (run up)", name)}
 }
 
 func (l *lander) observe() (position, error) {
 	var p position
+	if _, err := os.Stat(l.closed); err == nil {
+		return p, trainClosed(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(l.closed), trainPrefix), ".closed"))
+	}
 	err := l.q.withLock(l.cfg, func() error {
 		live, err := l.q.scan()
 		for _, other := range live {
@@ -263,13 +272,17 @@ func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 // land runs one change through the train. The final status is the status of
 // the decisive phase: prepare or verify on a valid base, or publish.
 func land(ctx context.Context, cfg *Config, name string, command []string) error {
+	closed := filepath.Join(cfg.lockDir(), trainPrefix+name+".closed")
+	if _, err := os.Stat(closed); err == nil {
+		return trainClosed(name)
+	}
 	q := trainQueue(cfg, name)
 	t, err := q.enqueue(cfg)
 	if err != nil {
 		return err
 	}
 	defer t.release()
-	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq)}
+	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq), closed: closed}
 
 	// The candidate snapshot of the current attempt, its pin, and whether it
 	// was published; an unpublished one is discarded on every exit path.

@@ -3,99 +3,219 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
+	"golang.org/x/sys/unix"
+	"gopkg.in/yaml.v3"
 )
 
-// A project is one canonical bare repository <projects>/<name>.git, written
-// only by the service (its locks live inside it), and its settings
-// <projects>/<name>.env (owned by root in a deployment), KEY=VALUE
-// lines (value verbatim to the end of the line, # comments). Clients name
-// only the project; every path and setting comes from these files.
-var (
-	projectName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	// Settings a project file may set; overlay-land.sh documents them.
-	projectKeys = []string{"OVERLAY_LAND_WARM", "OVERLAY_LAND_MAIN_REF", "OVERLAY_LAND_PRESETS",
-		"OVERLAY_LAND_OBJECT_SUFFIXES", "OVERLAY_LAND_SEED_TARGETS", "OVERLAY_LAND_PILOT_REF",
-		"OVERLAY_LAND_LOCAL_FILES", "OVERLAY_LAND_COVER", "OVERLAY_LAND_CONFIGURE"}
-)
+// A project is declared by its own file, overlayfs-pipeline.yml (the
+// docker-compose analogue). The pipeline knows nothing else about it: how it
+// seeds and verifies is the business of two scripts in the project's tree,
+// run in the build sandbox at the project's build path. The service keeps,
+// under its projects directory:
+//
+//	<project>.git    the canonical bare repository; its one published line is
+//	                 publishedRef, owned by the train
+//	<project>.yml    the service's copy of the last accepted project file
+//	<project>.state  {"epoch": N, "down": bool}
+//
+// Snapshots of a project are named <project>.<epoch>.git-<oid>; the epoch
+// changes when a changed seed or build path requires a new seed, so the old
+// generation keeps serving until the new one is committed.
+const publishedRef = "refs/heads/published"
+
+var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+type projectFile struct {
+	Version  int          `yaml:"version"`
+	Project  string       `yaml:"project"`
+	Landing  *landingSpec `yaml:"landing"`
+	Worktree any          `yaml:"worktree"` // reserved: refused until implemented
+}
+
+type landingSpec struct {
+	Path   string      `yaml:"path"`
+	Seed   string      `yaml:"seed"`
+	Verify string      `yaml:"verify"`
+	Limits *limitsSpec `yaml:"limits"`
+}
+
+type limitsSpec struct {
+	SpeculationDepth int    `yaml:"speculation_depth"`
+	QueueMax         int    `yaml:"queue_max"`
+	Quota            string `yaml:"quota"`
+}
+
+type projectState struct {
+	Epoch int  `json:"epoch"`
+	Down  bool `json:"down"`
+}
+
+// parseProjectFile decodes and validates a project file; unknown keys are
+// errors.
+func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	var file projectFile
+	if err := decoder.Decode(&file); err != nil {
+		return nil, usageError{fmt.Errorf("project file: %w", err)}
+	}
+	var problems []string
+	if file.Version != 1 {
+		problems = append(problems, fmt.Sprintf("version must be 1, got %d", file.Version))
+	}
+	if !projectName.MatchString(file.Project) {
+		problems = append(problems, fmt.Sprintf("project %q must match %s", file.Project, projectName))
+	}
+	if file.Worktree != nil {
+		problems = append(problems, "worktree: not implemented yet")
+	}
+	if l := file.Landing; l != nil {
+		if !absolute(l.Path) {
+			problems = append(problems, fmt.Sprintf("landing.path %q must be an absolute canonical path", l.Path))
+		} else if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(l.Path, prefix+"/") }) {
+			problems = append(problems, fmt.Sprintf("landing.path %q is not under an allowed prefix (config project_paths: %s)", l.Path, strings.Join(cfg.ProjectPaths, " ")))
+		} else {
+			// Never over or around the pipeline's own directories.
+			for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
+				if own != "" && own != "." && (l.Path == own || strings.HasPrefix(l.Path, own+"/") || strings.HasPrefix(own, l.Path+"/")) {
+					problems = append(problems, fmt.Sprintf("landing.path %q overlaps the pipeline's directory %s", l.Path, own))
+				}
+			}
+		}
+		for _, hook := range []struct{ key, value string }{{"seed", l.Seed}, {"verify", l.Verify}} {
+			if hook.value == "" || path.IsAbs(hook.value) || path.Clean(hook.value) != hook.value || slices.Contains(strings.Split(hook.value, "/"), "..") {
+				problems = append(problems, fmt.Sprintf("landing.%s %q must be a relative path inside the project tree, without ..", hook.key, hook.value))
+			}
+		}
+		if lim := l.Limits; lim != nil {
+			if lim.SpeculationDepth < 0 || lim.QueueMax < 0 {
+				problems = append(problems, "landing.limits must not be negative")
+			}
+			if lim.Quota != "" {
+				if _, err := parseSize(lim.Quota); err != nil {
+					problems = append(problems, fmt.Sprintf("landing.limits.quota: %v", err))
+				}
+			}
+		}
+	}
+	if len(problems) != 0 {
+		return nil, usageError{fmt.Errorf("project file: %s", strings.Join(problems, "; "))}
+	}
+	return &file, nil
+}
+
+// parseSize reads 64G, 512M, 1024K or a plain byte count.
+func parseSize(text string) (uint64, error) {
+	units := map[byte]uint64{'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30, 'T': 1 << 40}
+	multiplier := uint64(1)
+	if n := len(text); n > 0 && units[text[n-1]] != 0 {
+		multiplier, text = units[text[n-1]], text[:n-1]
+	}
+	value, err := strconv.ParseUint(text, 10, 64)
+	if err != nil || value == 0 {
+		return 0, fmt.Errorf("size %q must be a positive number with an optional K, M, G or T", text)
+	}
+	return value * multiplier, nil
+}
 
 type project struct {
 	name, repo string
-	settings   map[string]string
+	file       *projectFile
+	state      projectState
+	cfg        *Config
 }
 
-func loadProject(cfg *Config, name string) (*project, error) {
+func projectsDir(cfg *Config) (string, error) {
 	if cfg.Projects == "" {
-		return nil, usageError{fmt.Errorf("config %s has no projects directory", cfg.path)}
+		return "", usageError{fmt.Errorf("config %s has no projects directory", cfg.path)}
+	}
+	return cfg.Projects, nil
+}
+
+func (p *project) filePath() string  { return filepath.Join(p.cfg.Projects, p.name+".yml") }
+func (p *project) statePath() string { return filepath.Join(p.cfg.Projects, p.name+".state") }
+func (p *project) lockPath() string  { return filepath.Join(p.repo, "overlay-land.lock") }
+
+// prefix names the project's snapshots of one epoch.
+func (p *project) prefix(epoch int) string { return fmt.Sprintf("%s.%d.git-", p.name, epoch) }
+
+func loadProject(cfg *Config, name string) (*project, error) {
+	dir, err := projectsDir(cfg)
+	if err != nil {
+		return nil, err
 	}
 	if !projectName.MatchString(name) {
 		return nil, usageError{fmt.Errorf("project name %q must match %s", name, projectName)}
 	}
-	path := filepath.Join(cfg.Projects, name+".env")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("project %s: read settings: %w", name, err)
+	p := &project{name: name, repo: filepath.Join(dir, name+".git"), cfg: cfg}
+	data, err := os.ReadFile(p.filePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("project %s does not exist (run up)", name)
 	}
-	p := &project{name: name, repo: filepath.Join(cfg.Projects, name+".git"), settings: map[string]string{}}
-	for n, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok || !slices.Contains(projectKeys, key) {
-			return nil, fmt.Errorf("project %s: %s:%d: expected KEY=VALUE with KEY one of %s, got %q", name, path, n+1, strings.Join(projectKeys, " "), line)
-		}
-		p.settings[key] = value
+	if err != nil {
+		return nil, err
+	}
+	if p.file, err = parseProjectFile(cfg, data); err != nil {
+		return nil, fmt.Errorf("stored file of project %s: %w", name, err)
+	}
+	state, err := os.ReadFile(p.statePath())
+	if err != nil {
+		return nil, fmt.Errorf("project %s: read state: %w", name, err)
+	}
+	if err := json.Unmarshal(state, &p.state); err != nil {
+		return nil, fmt.Errorf("project %s: parse state: %w", name, err)
 	}
 	return p, nil
 }
 
-// environ is the adapter's environment: the service's own environment plus
-// the project's settings (later entries win).
-func (p *project) environ(cfg *Config) ([]string, error) {
+func (p *project) saveState() error {
+	data, err := json.Marshal(p.state)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(p.statePath(), append(data, '\n'))
+}
+
+// environ is the adapter's environment for the given epoch.
+func (p *project) environ(epoch int) ([]string, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+cfg.path,
-		"OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_NAMESPACE="+p.name, "OVERLAY_LAND_LOCK="+filepath.Join(p.repo, "overlay-land.lock"))
-	for _, key := range projectKeys {
-		if value, ok := p.settings[key]; ok {
-			env = append(env, key+"="+value)
+	l := p.file.Landing
+	if l == nil {
+		return nil, fmt.Errorf("project %s declares no landing section", p.name)
+	}
+	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+p.cfg.path,
+		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef,
+		"OVERLAY_LAND_PATH="+l.Path, "OVERLAY_LAND_SEED="+l.Seed, "OVERLAY_LAND_VERIFY="+l.Verify,
+		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_TRAIN="+p.name)
+	var train []string
+	if lim := l.Limits; lim != nil {
+		if lim.SpeculationDepth > 0 {
+			train = append(train, "-speculation-depth", strconv.Itoa(lim.SpeculationDepth))
+		}
+		if lim.QueueMax > 0 {
+			train = append(train, "-queue-max", strconv.Itoa(lim.QueueMax))
 		}
 	}
-	return env, nil
-}
-
-// adapter replaces this process with overlay-land.sh installed next to the
-// binary, running in the canonical repository.
-func (p *project) adapter(cfg *Config, args ...string) error {
-	env, err := p.environ(cfg)
-	if err != nil {
-		return err
-	}
-	script, err := adapterPath()
-	if err != nil {
-		return err
-	}
-	if err := os.Chdir(p.repo); err != nil {
-		return fmt.Errorf("project %s: %w", p.name, err)
-	}
-	logger.Info("running landing adapter", "project", p.name, "args", args)
-	return syscall.Exec(script, append([]string{script}, args...), env)
+	return append(env, "OVERLAY_LAND_TRAIN_FLAGS="+strings.Join(train, " ")), nil
 }
 
 func adapterPath() (string, error) {
@@ -110,19 +230,77 @@ func adapterPath() (string, error) {
 	return script, nil
 }
 
-// projectCommand runs land, exec, seed and project as the service.
-func projectCommand(cfg *Config, command, name string, pilot, tarOut bool, objectsFD int, positional []string) error {
+// adapter runs overlay-land.sh for the project; mode is always fixed here.
+func (p *project) adapterCmd(epoch int, args ...string) (*exec.Cmd, error) {
+	env, err := p.environ(epoch)
+	if err != nil {
+		return nil, err
+	}
+	script, err := adapterPath()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(script, args...)
+	cmd.Env, cmd.Dir = env, p.repo
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd, nil
+}
+
+// adapter replaces this process with overlay-land.sh.
+func (p *project) adapter(args ...string) error {
+	cmd, err := p.adapterCmd(p.state.Epoch, args...)
+	if err != nil {
+		return err
+	}
+	if err := os.Chdir(cmd.Dir); err != nil {
+		return err
+	}
+	logger.Info("running landing adapter", "project", p.name, "args", args)
+	return syscall.Exec(cmd.Path, append([]string{cmd.Path}, args...), cmd.Env)
+}
+
+// checkQuota refuses work (exit 75) while the project's snapshots use more
+// than its limits.quota.
+func (p *project) checkQuota(ctx context.Context) error {
+	l := p.file.Landing
+	if l == nil || l.Limits == nil || l.Limits.Quota == "" {
+		return nil
+	}
+	quota, _ := parseSize(l.Limits.Quota)
+	sn, closeConn, err := dial(p.cfg)
+	if err != nil {
+		return err
+	}
+	defer closeConn()
+	var used uint64
+	err = sn.Walk(ctx, func(ctx context.Context, info snapshots.Info) error {
+		if strings.HasPrefix(info.Name, p.name+".") || strings.HasPrefix(info.Name, "flat-"+p.name+".") {
+			usage, err := sn.Usage(ctx, info.Name)
+			if err == nil {
+				used += uint64(usage.Size)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if used > quota {
+		return refusal{fmt.Errorf("project %s uses %d bytes of snapshots, over its quota %s; a sweep or down releases them", p.name, used, l.Limits.Quota)}
+	}
+	return nil
+}
+
+// projectCommand runs the project commands as the service.
+func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, objectsFD int, positional []string) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
 	}
 	switch command {
 	case "project":
-		fmt.Printf("repo=%s\nmain_ref=%s\npilot_ref=%s\nlocal_files=%s\n", p.repo, p.settings["OVERLAY_LAND_MAIN_REF"],
-			p.settings["OVERLAY_LAND_PILOT_REF"], p.settings["OVERLAY_LAND_LOCAL_FILES"])
+		fmt.Printf("repo=%s\nref=%s\n", p.repo, publishedRef)
 		return nil
-	case "seed":
-		return p.adapter(cfg, "--seed-warm")
 	case "exec":
 		if len(positional) == 0 {
 			return usageError{errors.New("exec requires -project P -- command [args...]")}
@@ -131,24 +309,24 @@ func projectCommand(cfg *Config, command, name string, pilot, tarOut bool, objec
 		if tarOut {
 			args = append(args, "--tar-out")
 		}
-		return p.adapter(cfg, append(append(args, "--"), positional...)...)
+		return p.adapter(append(append(args, "--"), positional...)...)
 	}
 	// land
-	if len(positional) < 2 {
-		return usageError{errors.New("land requires -project P [-pilot] COMMIT TARGET...")}
+	if len(positional) < 1 {
+		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
+	}
+	if p.state.Down {
+		return refusal{fmt.Errorf("project %s is down (run up)", p.name)}
+	}
+	if err := p.checkQuota(ctx); err != nil {
+		return err
 	}
 	if objectsFD >= 0 {
 		if err := receiveObjects(p.repo, os.NewFile(uintptr(objectsFD), "objects")); err != nil {
 			return err
 		}
 	}
-	// The adapter's mode is fixed here, never taken from the request: the
-	// daemon has already checked that positional is a commit id and targets.
-	args := []string{"--land"}
-	if pilot {
-		args = append(args, "--pilot")
-	}
-	return p.adapter(cfg, append(args, positional...)...)
+	return p.adapter(append([]string{"--land"}, positional...)...)
 }
 
 // client runs a client command through the daemon.
@@ -156,6 +334,19 @@ func client(ctx context.Context, command string, args []string) error {
 	switch command {
 	case "land":
 		return clientLand(ctx, args)
+	case "up":
+		return clientUp(ctx, args)
+	case "down", "config", "logs":
+		// down [PROJECT], config [PROJECT], logs [PROJECT]
+		var argv []string
+		for _, arg := range args {
+			if !strings.HasPrefix(arg, "-") {
+				argv = append(argv, "-project", arg)
+			} else {
+				argv = append(argv, arg)
+			}
+		}
+		return relay(ctx, append([]string{command}, argv...))
 	case "exec":
 		flags := flag.NewFlagSet("exec", flag.ContinueOnError)
 		name := flags.String("project", "", "project name")
@@ -171,8 +362,8 @@ func client(ctx context.Context, command string, args []string) error {
 	return relay(ctx, append([]string{command}, args...))
 }
 
-func relay(ctx context.Context, argv []string) error {
-	code, err := call(ctx, argv, os.Stdin, os.Stdout, os.Stderr)
+func relay(ctx context.Context, argv []string, extra ...*os.File) error {
+	code, err := call(ctx, argv, os.Stdin, os.Stdout, os.Stderr, extra...)
 	if err != nil {
 		return err
 	}
@@ -221,14 +412,14 @@ func capture(ctx context.Context, argv []string) (string, error) {
 	<-read
 	r.Close()
 	if err == nil && code != 0 {
-		err = fmt.Errorf("client: %s failed with exit status %d", argv[0], code)
+		err = statusError(code)
 	}
 	return out.String(), err
 }
 
-func gitOutput(args ...string) (string, error) {
+func gitOutput(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
-	cmd.Stderr = os.Stderr
+	cmd.Dir, cmd.Stderr = dir, os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
@@ -236,20 +427,37 @@ func gitOutput(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// clientLand sends the commit (resolved in the client's repository) as a
-// thin pack against the canonical ref, lands it through the daemon, and
-// after a publication mirrors the canonical ref into the client's
-// repository as the client.
+// packObjects streams `git pack-objects` of revs from dir into a pipe whose
+// read end is returned; wait reports the packer's outcome.
+func packObjects(dir string, revs ...string) (*os.File, func() error, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	pack := exec.Command("git", "pack-objects", "--stdout", "--revs", "--thin", "-q")
+	pack.Dir = dir
+	pack.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
+	pack.Stdout, pack.Stderr = w, os.Stderr
+	if err := pack.Start(); err != nil {
+		return nil, nil, err
+	}
+	w.Close()
+	return r, pack.Wait, nil
+}
+
+// clientLand sends COMMIT (resolved in the caller's repository) as a thin pack
+// against the published line and lands it; the daemon prints the published
+// OID. Following the line in a developer repository is the project's own
+// business.
 func clientLand(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("land", flag.ContinueOnError)
 	name := flags.String("project", "", "project name")
-	pilot := flags.Bool("pilot", false, "land on the project's pilot ref")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
 	positional := flags.Args()
-	if *name == "" || len(positional) < 2 {
-		return usageError{errors.New("land requires -project P [-pilot] COMMIT TARGET...")}
+	if *name == "" || len(positional) < 1 {
+		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
 	}
 	text, err := capture(ctx, []string{"project", "-project", *name})
 	if err != nil {
@@ -261,77 +469,84 @@ func clientLand(ctx context.Context, args []string) error {
 			info[key] = value
 		}
 	}
-	ref := info["main_ref"]
-	if *pilot {
-		ref = info["pilot_ref"]
-	}
-	if info["repo"] == "" || ref == "" {
+	if info["repo"] == "" || info["ref"] == "" {
 		return fmt.Errorf("client: project %s did not name its repository and ref (got %q)", *name, text)
 	}
-	commit, err := gitOutput("rev-parse", "--verify", positional[0]+"^{commit}")
+	commit, err := gitOutput("", "rev-parse", "--verify", positional[0]+"^{commit}")
 	if err != nil {
 		return err
 	}
-	// The pack excludes what the canonical ref already has.
-	// The canonical repository belongs to the service user: git refuses to
-	// read a repository owned by another user unless it is named safe.
-	if _, err := gitOutput("-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", info["repo"], ref); err != nil {
+	// The pack excludes what the published line already has. The canonical
+	// repository belongs to the service user: git refuses to read a
+	// repository owned by another user unless it is named safe.
+	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", info["repo"], info["ref"]); err != nil {
 		return err
 	}
-	tip, err := gitOutput("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	tip, err := gitOutput("", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
 	if err != nil {
 		return err
 	}
-	r, w, err := os.Pipe()
+	objects, wait, err := packObjects("", commit, "^"+tip)
 	if err != nil {
 		return err
 	}
-	pack := exec.Command("git", "pack-objects", "--stdout", "--revs", "--thin", "-q")
-	pack.Stdin = strings.NewReader(commit + "\n^" + tip + "\n")
-	pack.Stdout, pack.Stderr = w, os.Stderr
-	if err := pack.Start(); err != nil {
-		return err
-	}
-	w.Close()
-	argv := []string{"land", "-project", *name, "-objects-fd", "3"}
-	if *pilot {
-		argv = append(argv, "-pilot")
-	}
-	code, err := call(ctx, append(append(argv, commit), positional[1:]...), os.Stdin, os.Stdout, os.Stderr, r)
-	r.Close()
-	if perr := pack.Wait(); perr != nil && err == nil && code == 0 {
+	code, err := call(ctx, append([]string{"land", "-project", *name, "-objects-fd", "3", commit}, positional[1:]...), os.Stdin, os.Stdout, os.Stderr, objects)
+	objects.Close()
+	if perr := wait(); perr != nil && err == nil && code == 0 {
 		return fmt.Errorf("client: git pack-objects: %w", perr)
 	}
-	if err != nil || code != 0 {
-		if err == nil {
-			err = statusError(code)
-		}
+	if err != nil {
 		return err
 	}
-	// Bring the client's repository along; a failure here does not undo the
-	// publication, and the next landing's client catches up.
-	script, err := adapterPath()
-	if err == nil {
-		mirror := exec.Command(script, append([]string{"--mirror", info["repo"], ref}, strings.Fields(info["local_files"])...)...)
-		mirror.Stdout, mirror.Stderr = os.Stderr, os.Stderr
-		err = mirror.Run()
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "build-snapshotter: published; mirroring %s into this repository failed: %v\n", ref, err)
-	}
-	return nil
+	return statusError(code)
 }
 
-// receiveObjects indexes the client's thin pack in a quarantine directory
-// (as git receive-pack does) and moves the pack into the repository only once
-// it is complete: index-pack writes its temporary pack where it does not
-// clean it up when it is killed, and a client that hangs up kills it.
+// clientUp sends the project file (and, with --source, the source's HEAD as
+// the first published commit of a new project) to the daemon.
+func clientUp(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("up", flag.ContinueOnError)
+	file := flags.String("f", "overlayfs-pipeline.yml", "project file")
+	source := flags.String("source", "", "repository whose HEAD becomes the first published commit of a new project")
+	if err := flags.Parse(args); err != nil {
+		return usageError{err}
+	}
+	data, err := os.Open(*file)
+	if err != nil {
+		return fmt.Errorf("client: read project file: %w", err)
+	}
+	defer data.Close()
+	if *source == "" {
+		return relay(ctx, []string{"up", "-file-fd", "3"}, data)
+	}
+	tip, err := gitOutput(*source, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return err
+	}
+	objects, wait, err := packObjects(*source, tip)
+	if err != nil {
+		return err
+	}
+	code, err := call(ctx, []string{"up", "-file-fd", "3", "-objects-fd", "4", "-tip", tip}, os.Stdin, os.Stdout, os.Stderr, data, objects)
+	objects.Close()
+	if perr := wait(); perr != nil && err == nil && code == 0 {
+		return fmt.Errorf("client: git pack-objects: %w", perr)
+	}
+	if err != nil {
+		return err
+	}
+	return statusError(code)
+}
+
+// receiveObjects indexes a client's pack in a quarantine directory (as git
+// receive-pack does) and moves the pack into the repository only once it is
+// complete: index-pack writes its temporary pack where it does not clean it
+// up when it is killed, and a client that hangs up kills it.
 func receiveObjects(repo string, objects *os.File) error {
 	defer objects.Close()
 	store := filepath.Join(repo, "objects")
 	quarantine, err := os.MkdirTemp(store, "incoming-")
 	if err != nil {
-		return fmt.Errorf("land: create quarantine in %s: %w", store, err)
+		return fmt.Errorf("receive objects: create quarantine in %s: %w", store, err)
 	}
 	defer os.RemoveAll(quarantine)
 	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin")
@@ -341,7 +556,7 @@ func receiveObjects(repo string, objects *os.File) error {
 		return err
 	}
 	if err := index.Run(); err != nil {
-		return fmt.Errorf("land: store the client's objects in %s: %w", repo, err)
+		return fmt.Errorf("receive objects into %s: %w", repo, err)
 	}
 	// The .idx last: git uses a pack once its index exists.
 	packs, err := filepath.Glob(filepath.Join(quarantine, "pack", "*"))
@@ -353,23 +568,26 @@ func receiveObjects(repo string, objects *os.File) error {
 	})
 	for _, file := range packs {
 		if err := os.Rename(file, filepath.Join(store, "pack", filepath.Base(file))); err != nil {
-			return fmt.Errorf("land: move %s into %s: %w", file, store, err)
+			return fmt.Errorf("receive objects: move %s into %s: %w", file, store, err)
 		}
 	}
 	return nil
 }
 
-// generationOf is the snapshot of the nearest first-parent ancestor of ref (ref
-// itself first) in the project's canonical repository that has one, named
-// <project>.git-<oid> (or its flat- checkpoint); "" when none of the 256
-// nearest has.
-func generationOf(p *project, records map[string]snapshots.Info, ref string) (string, error) {
-	out, err := exec.Command("git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", ref, "--").Output()
+// generationOf is the snapshot of the nearest first-parent ancestor of the
+// published line (its tip first) that has one in the project's current epoch,
+// named <project>.<epoch>.git-<oid> (or its flat- checkpoint); "" when none of
+// the 256 nearest has.
+func generationOf(p *project, records map[string]snapshots.Info) (string, error) {
+	if exec.Command("git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run() != nil {
+		return "", nil // nothing published
+	}
+	out, err := exec.Command("git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef, "--").Output()
 	if err != nil {
-		return "", fmt.Errorf("project %s: list the history of %s: %w", p.name, ref, err)
+		return "", fmt.Errorf("project %s: list the history of %s: %w", p.name, publishedRef, err)
 	}
 	for _, oid := range strings.Fields(string(out)) {
-		name := p.name + ".git-" + oid
+		name := p.prefix(p.state.Epoch) + oid
 		for _, candidate := range []string{name, "flat-" + name} {
 			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
 				return name, nil
@@ -379,42 +597,56 @@ func generationOf(p *project, records map[string]snapshots.Info, ref string) (st
 	return "", nil
 }
 
-// projectGenerations lists the generation of every project's published refs.
-func projectGenerations(cfg *Config, records map[string]snapshots.Info) ([]string, error) {
+func projectNames(cfg *Config) ([]string, error) {
 	if cfg.Projects == "" {
 		return nil, nil
 	}
-	files, err := filepath.Glob(filepath.Join(cfg.Projects, "*.env"))
+	files, err := filepath.Glob(filepath.Join(cfg.Projects, "*.yml"))
 	if err != nil {
 		return nil, err
 	}
 	var names []string
 	for _, file := range files {
-		p, err := loadProject(cfg, strings.TrimSuffix(filepath.Base(file), ".env"))
-		if err != nil {
-			return nil, err
-		}
-		for _, key := range []string{"OVERLAY_LAND_MAIN_REF", "OVERLAY_LAND_PILOT_REF"} {
-			ref := p.settings[key]
-			if ref == "" {
-				continue
-			}
-			if exec.Command("git", "-C", p.repo, "rev-parse", "--verify", "--quiet", ref).Run() != nil {
-				continue // not published yet
-			}
-			name, err := generationOf(p, records, ref)
-			if err != nil {
-				return nil, err
-			}
-			if name != "" {
-				names = append(names, name)
-			}
-		}
+		names = append(names, strings.TrimSuffix(filepath.Base(file), ".yml"))
 	}
 	return names, nil
 }
 
-// printGeneration prints the generation of the project's main ref.
+// projectGenerations lists the generation of every project that is up: a
+// sweep protects them (derived from the canonical repositories, so nothing can
+// go stale).
+func projectGenerations(cfg *Config, records map[string]snapshots.Info) ([]string, error) {
+	names, err := projectNames(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var generations []string
+	for _, name := range names {
+		p, err := loadProject(cfg, name)
+		if err != nil {
+			return nil, err
+		}
+		if p.state.Down {
+			continue
+		}
+		generation, err := generationOf(p, records)
+		if err != nil {
+			return nil, err
+		}
+		if generation != "" {
+			generations = append(generations, generation)
+		}
+	}
+	return generations, nil
+}
+
+func walkRecords(ctx context.Context, sn snapshots.Snapshotter) (map[string]snapshots.Info, error) {
+	records := map[string]snapshots.Info{}
+	err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { records[info.Name] = info; return nil })
+	return records, err
+}
+
+// printGeneration prints the generation of the project's published line.
 func printGeneration(ctx context.Context, cfg *Config, name string) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
@@ -425,17 +657,22 @@ func printGeneration(ctx context.Context, cfg *Config, name string) error {
 		return err
 	}
 	defer closeConn()
-	records := map[string]snapshots.Info{}
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { records[info.Name] = info; return nil }); err != nil {
+	records, err := walkRecords(ctx, sn)
+	if err != nil {
 		return err
 	}
-	generation, err := generationOf(p, records, p.settings["OVERLAY_LAND_MAIN_REF"])
+	generation, err := generationOf(p, records)
 	if err != nil {
 		return err
 	}
 	if generation == "" {
-		return fmt.Errorf("project %s: no snapshot for any of the 256 first-parent ancestors of %s; seed it", name, p.settings["OVERLAY_LAND_MAIN_REF"])
+		return fmt.Errorf("project %s: no snapshot of its published line in epoch %d (run up)", name, p.state.Epoch)
 	}
 	fmt.Println(generation)
 	return nil
+}
+
+// lockProject serializes up and down of one project.
+func lockProject(cfg *Config, name string) (*os.File, error) {
+	return lockFile(cfg, "project-"+name+".lock", unix.LOCK_EX, cfg.publicationWait(), "project "+name)
 }

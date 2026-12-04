@@ -35,7 +35,7 @@ const (
 	controlEnv     = "BUILD_SNAPSHOTTER_CONTROL"
 	defaultControl = "/run/overlayfs-pipeline/control.sock"
 	maxRequest     = 64 << 10
-	maxDescriptors = 4 // stdin, stdout, stderr and land's objects
+	maxDescriptors = 5 // stdin, stdout, stderr, and up's project file and pack
 )
 
 // clientCommands are the commands a client may ask the daemon to run; each
@@ -43,14 +43,11 @@ const (
 // before anything runs. Operator-only (sudo -u the service user, with
 // -config): serve, init, run, pin, train, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"land", "exec", "seed", "project", "status", "list", "head", "sweep", "root"}
+var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "project", "status", "list", "head", "sweep"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
-	// A ninja target or source path: segments that never start with '-' or
-	// '.', so neither an option nor a path that climbs out.
-	targetPattern = regexp.MustCompile(`^[A-Za-z0-9_+][A-Za-z0-9_+.=@-]*(/[A-Za-z0-9_+][A-Za-z0-9_+.=@-]*)*$`)
-	fdPattern     = regexp.MustCompile(`^3$`)
+	fdPattern  = regexp.MustCompile(`^3$`)
 )
 
 // requestSchema describes one client operation.
@@ -60,8 +57,8 @@ type requestSchema struct {
 	needs  []string                  // flags that must be present
 	// positional checks the arguments after the flags; nil allows none.
 	positional func([]string) error
-	command    bool // "--" and a command follow the flags (exec)
-	extra      int  // descriptors after stdin, stdout and stderr
+	command    bool  // "--" and a command follow the flags (exec)
+	extra      []int // allowed numbers of descriptors after stdin, stdout and stderr (none: 0)
 }
 
 func onlyNames(kind string, min, max int) func([]string) error {
@@ -79,27 +76,32 @@ func onlyNames(kind string, min, max int) func([]string) error {
 }
 
 var requestSchemas = map[string]requestSchema{
-	"land": {bools: []string{"pilot"}, values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern},
-		needs: []string{"project", "objects-fd"}, extra: 1,
+	// land: a full commit id, then the landing's own arguments, passed to
+	// the project's verify script verbatim (opaque to the pipeline; the
+	// adapter's mode is fixed by the daemon, so no argument can select one).
+	"land": {values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern},
+		needs: []string{"project", "objects-fd"}, extra: []int{1},
 		positional: func(args []string) error {
-			if len(args) < 2 || !oidPattern.MatchString(args[0]) {
-				return errors.New("expects a full commit id (40 or 64 hex digits) and at least one target")
-			}
-			for _, target := range args[1:] {
-				if !targetPattern.MatchString(target) {
-					return fmt.Errorf("target %q must match %s", target, targetPattern)
-				}
+			if len(args) < 1 || !oidPattern.MatchString(args[0]) {
+				return errors.New("expects a full commit id (40 or 64 hex digits), then the landing's arguments")
 			}
 			return nil
 		}},
 	"exec":    {bools: []string{"tar-out"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}, command: true},
-	"seed":    {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
-	"status":  {bools: []string{"json"}},
-	"list":    {bools: []string{"usage"}},
-	"head":    {},
-	// Read-only forms: the snapshot a named root protects, and a sweep plan.
-	"root":  {positional: onlyNames("root name", 1, 1)},
+	// up: the project file on descriptor 3; a new project's first commit as
+	// a pack on descriptor 4 with its id.
+	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "tip": oidPattern},
+		needs: []string{"file-fd"}, extra: []int{1, 2}},
+	// down: any client (reversible by up); --purge is the operator's.
+	"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
+	"ps":     {},
+	"config": {values: map[string]*regexp.Regexp{"project": projectName}},
+	"logs":   {values: map[string]*regexp.Regexp{"project": projectName}},
+	"status": {bools: []string{"json"}},
+	"list":   {bools: []string{"usage"}},
+	"head":   {},
+	// A sweep plan only.
 	"sweep": {positional: onlyNames("root", 0, 64)},
 }
 
@@ -112,8 +114,8 @@ func checkRequest(argv []string, extra int) error {
 	if !ok {
 		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user with -config", argv[0], strings.Join(clientCommands, " "))
 	}
-	if extra != schema.extra {
-		return fmt.Errorf("%s through the control socket takes exactly %d descriptors, got %d (not allowed)", argv[0], 3+schema.extra, 3+extra)
+	if allowed := append([]int{}, schema.extra...); !slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {
+		return fmt.Errorf("%s through the control socket takes %v descriptors after stdio, got %d (not allowed)", argv[0], allowed, extra)
 	}
 	seen := map[string]bool{}
 	args := argv[1:]

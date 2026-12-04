@@ -45,19 +45,23 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME
   pin       keep NAME (existing or future) from sweep/remove while a command runs: pin NAME -- cmd...
   train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
-  root      protect SNAPSHOT from sweep/remove as named root NAME (replaces its previous snapshot): root NAME SNAPSHOT;
-            root NAME prints the snapshot the named root protects
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
   daemon    run the plugin and serve clients on a control socket: daemon [-control PATH]
-  land      land one commit of a project: land -project P [-pilot] COMMIT TARGET...
-  exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
-  seed      check out the project's main into its warm tree, configure, build, snapshot: seed -project P
-  project   print the project's canonical repository and refs: project -project P
 
-Without -config and $BUILD_SNAPSHOTTER_CONFIG, land, exec, seed, project,
-status, list, head, sweep (plan only) and root NAME (query only) are sent to
-the daemon at $BUILD_SNAPSHOTTER_CONTROL (default
+Projects (declared by overlayfs-pipeline.yml in the project's repository):
+  up        converge a project to its file: up [-f FILE] [--source REPO] (--source: first published commit of a new project)
+  down      close the project's train and release its snapshots: down PROJECT (operator: -project P -purge also deletes it)
+  ps        one line per project
+  config    print the stored project file: config [PROJECT]
+  logs      audit records about a project: logs [PROJECT]
+  land      land one commit on the project's published line: land -project P COMMIT [ARG...] (ARGs go to its verify script)
+  exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
+  project   print the project's canonical repository and published ref: project -project P
+
+Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,
+land, exec, project, status, list, head and sweep (plan only) are sent to the
+daemon at $BUILD_SNAPSHOTTER_CONTROL (default
 /run/overlayfs-pipeline/control.sock). Everything else is for operators, run
 as the service user with -config.
 
@@ -127,25 +131,33 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	var generation, commit, reason, output, input, expect, trainName string
-	var publish, apply, everything, usageFlag, asJSON, setHead, pilot, tarOut bool
+	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
-	var control, projectFlag string
-	objectsFD := -1
+	var speculation, queueMax int
+	var control, projectFlag, tip string
+	objectsFD, fileFD := -1, -1
 	switch command {
 	case "daemon":
 		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
-	case "land", "exec", "seed", "project", "generation":
-		flags.StringVar(&projectFlag, "project", "", "project name (required)")
+	case "land", "exec", "project", "generation", "down", "config", "logs":
+		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
 		case "land":
-			flags.BoolVar(&pilot, "pilot", false, "land on the project's pilot ref")
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
 		case "exec":
 			flags.BoolVar(&tarOut, "tar-out", false, "write the files the command leaves in $OVERLAY_LAND_OUT as a tar stream to stdout")
+		case "down":
+			flags.BoolVar(&purge, "purge", false, "also delete the canonical repository and the stored file (operator only)")
 		}
-	case "serve", "head", "resume", "pin", "root":
+	case "up":
+		flags.IntVar(&fileFD, "file-fd", -1, "descriptor carrying the project file (required)")
+		flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project")
+		flags.StringVar(&tip, "tip", "", "the first published commit of a new project")
+	case "serve", "head", "resume", "pin", "ps":
 	case "train":
 		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
+		flags.IntVar(&speculation, "speculation-depth", 0, "override speculation_depth for this train (0: config)")
+		flags.IntVar(&queueMax, "queue-max", 0, "override publication_queue_max for this train (0: config)")
 	case "status":
 		flags.BoolVar(&asJSON, "json", false, "print one JSON object")
 	case "list":
@@ -194,7 +206,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		audit.Close()
 	}()
 	positional := flags.Args()
-	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "root", "land", "exec"}, command) && len(positional) != 0 {
+	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "land", "exec"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
 	switch command {
@@ -204,8 +216,24 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return daemon(ctx, cfg, control)
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
-	case "land", "exec", "seed", "project":
-		return projectCommand(cfg, command, projectFlag, pilot, tarOut, objectsFD, positional)
+	case "land", "exec", "project":
+		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, positional)
+	case "up":
+		if fileFD < 0 {
+			return usageError{errors.New("up requires -file-fd (the client sends the project file)")}
+		}
+		return up(ctx, cfg, fileFD, objectsFD, tip)
+	case "down":
+		if projectFlag == "" {
+			return usageError{errors.New("down requires -project P")}
+		}
+		return down(ctx, cfg, projectFlag, purge)
+	case "ps":
+		return ps(ctx, cfg)
+	case "config":
+		return showConfig(cfg, projectFlag)
+	case "logs":
+		return logs(cfg, projectFlag)
 	case "head":
 		head, err := readHead(cfg.State)
 		if err == nil {
@@ -234,6 +262,12 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		}
 		if err := checkName("train name", trainName); err != nil {
 			return err
+		}
+		if speculation > 0 {
+			cfg.SpeculationDepth = speculation
+		}
+		if queueMax > 0 {
+			cfg.PublicationQueueMax = queueMax
 		}
 		return land(ctx, cfg, trainName, positional)
 	case "pin":
@@ -274,28 +308,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { fmt.Println(name) })
 		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.LeasesRemoved, apply)
 		return err
-	case "root":
-		if len(positional) == 1 {
-			roots, err := namedRoots(cfg)
-			if err != nil {
-				return err
-			}
-			snapshot, ok := roots[positional[0]]
-			if !ok {
-				return fmt.Errorf("named root %s is not set in %s", positional[0], cfg.rootDir())
-			}
-			fmt.Println(snapshot)
-			return nil
-		}
-		if len(positional) != 2 {
-			return usageError{errors.New("root requires NAME [SNAPSHOT]")}
-		}
-		for _, name := range positional {
-			if err := checkName("root name or snapshot", name); err != nil {
-				return err
-			}
-		}
-		return setRoot(ctx, cfg, sn, positional[0], positional[1])
 	case "remove":
 		if len(positional) != 1 {
 			return usageError{errors.New("remove requires exactly one snapshot name")}

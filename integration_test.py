@@ -26,13 +26,11 @@ only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
 # calls of the client commands go through the control socket.
 via_daemon = '--via-daemon' in sys.argv[2:]
 routed = []
-CLIENT_COMMANDS = {'status', 'list', 'head', 'sweep', 'root'}
+CLIENT_COMMANDS = {'status', 'list', 'head', 'sweep'}
 
 
 def client_form(args):
-    """The daemon serves only read-only forms: root NAME, and sweep without -apply or -everything."""
-    if args[0] == 'root':
-        return len(args) == 2
+    """The daemon serves only the read-only form of sweep (without -apply or -everything)."""
     if args[0] == 'sweep':
         return not {'-apply', '-everything'} & set(args)
     return args[0] in CLIENT_COMMANDS
@@ -660,497 +658,6 @@ def build_isolation(tmp):
     p.stop()
 
 
-class LandFixture:
-    """A disposable Git repository, warm clone and overlay-land.sh environment on one pipeline."""
-
-    def __init__(self, p, tmp):
-        self.p, self.tmp = p, Path(tmp)
-        self.land = Path(__file__).resolve().parent / 'overlay-land.sh'
-        self.repo, self.warm = self.tmp / 'repo', self.tmp / 'warm'
-        self.genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
-                         GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
-        repo, warm = self.repo, self.warm
-        subprocess.run(['git', 'init', '-q', '-b', 'main', repo], env=self.genv, check=True)
-        (repo / 'src').mkdir()
-        (repo / 'src/a.c').write_text('a1\n')
-        (repo / 'src/b.c').write_text('b1\n')
-        (repo / 'BRIEF.md').write_text('brief\n')
-        (repo / '.gitignore').write_text('build/\n')
-        self.git(repo, 'add', '-A')
-        self.git(repo, 'commit', '-qm', 'base')
-        # The live repository refuses writes of refs/heads/main without the publication token.
-        hook = repo / '.git/hooks/reference-transaction'
-        hook.write_text('#!/bin/sh\n[ "$1" = prepared ] || exit 0\n[ "$OVERLAY_LAND_PUBLISH" = 1 ] && exit 0\n'
-                        'while read -r old new ref; do [ "$ref" = refs/heads/main ] && [ "$old" != "$new" ] && '
-                        '{ echo "ref guard: refusing $ref" >&2; exit 1; }; done; exit 0\n')
-        hook.chmod(0o755)
-        self.cover = self.tmp / 'cover.sh'
-        self.cover.write_text('printf "%s\\n" "$*" >> ' + str(self.tmp / 'cover.calls') + '\n'
-                              '! git diff "$1" "$2" | grep -q COVERFAIL\n')
-        subprocess.run(['git', 'clone', '-q', repo, warm], env=self.genv, check=True)
-        for preset, ext in (('linux', 'o'), ('windows', 'obj')):
-            (warm / 'build' / preset).mkdir(parents=True)
-            (warm / 'build' / preset / 'build.ninja').write_text(NINJA.format(ext=ext, tmp=tmp))
-        self.env = dict(self.genv, BUILD_SNAPSHOTTER=str(binary), BUILD_SNAPSHOTTER_CONFIG=str(p.config),
-                        OVERLAY_LAND_REPO=str(repo), OVERLAY_LAND_WARM=str(warm), OVERLAY_LAND_MAIN_REF='refs/heads/main',
-                        OVERLAY_LAND_PRESETS='linux windows', OVERLAY_LAND_OBJECT_SUFFIXES='windows=.obj linux=.o',
-                        OVERLAY_LAND_SEED_TARGETS='all',
-                        OVERLAY_LAND_LOCK=str(self.tmp / 'git-publish.lock'), OVERLAY_LAND_LOCAL_FILES='BRIEF.md',
-                        OVERLAY_LAND_COVER=str(self.cover))
-
-    def git(self, where, *args, **extra):
-        return subprocess.run(['git', '-C', where, *args], env=dict(self.genv, **extra), text=True, check=True,
-                              capture_output=True).stdout.strip()
-
-    def main(self):
-        return self.git(self.repo, 'rev-parse', 'main')
-
-    def run_land(self, *args, cwd=None, **extra):
-        return subprocess.run([self.land, *args], env=dict(self.env, **extra), text=True, capture_output=True,
-                              cwd=cwd or self.tmp)
-
-    def side(self, path, text, msg):
-        self.git(self.repo, 'checkout', '-q', '-b', msg, 'main')
-        (self.repo / path).write_text(text)
-        self.git(self.repo, 'add', '--', path)
-        self.git(self.repo, 'commit', '-qm', msg, '--', path)  # never sweep local edits into the commit
-        oid = self.git(self.repo, 'rev-parse', 'HEAD')
-        self.git(self.repo, 'checkout', '-q', 'main')
-        return oid
-
-    def start(self, change, *targets):
-        proc = subprocess.Popen([self.land, change, *targets], env=self.env, text=True, start_new_session=True, cwd=self.tmp,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        servers.append(proc)  # a failing scenario terminates landings still waiting on a gate
-        return proc
-
-    def started(self, flag):
-        return (self.tmp / (flag + '.started')).exists()
-
-    def wait_started(self, flag, proc):
-        deadline = time.monotonic() + 10
-        while not self.started(flag):
-            if proc.poll() is not None or time.monotonic() > deadline:
-                if proc.poll() is None:
-                    proc.terminate()
-                raise AssertionError(f'{flag} did not start; landing exit={proc.wait()} stderr={proc.stderr.read()}')
-            time.sleep(0.02)
-
-    def open_gate(self, flag):
-        (self.tmp / flag).touch()
-
-    def depth(self):
-        return self.p.status()['train_queue_depth'].get('refs.heads.main', 0)
-
-    def wait_depth(self, depth):
-        deadline = time.monotonic() + 10
-        while self.depth() != depth:
-            assert time.monotonic() < deadline, f'train depth did not reach {depth}'
-            time.sleep(0.02)
-
-    def subjects(self, since):
-        return self.git(self.repo, 'log', '--format=%s', f'{since}..main').split()
-
-    def candidates(self):
-        return {n for n in self.p.names() if n.startswith('git-')}
-
-
-def finish(proc):
-    out, err = proc.communicate(timeout=60)
-    return proc.returncode, err
-
-
-@scenario
-def land_adapter(tmp):
-    """overlay-land.sh against a disposable Git fixture: seed, land, reject, local files, pin, sweep."""
-    p = Pipeline(tmp, maintenance_every=1, required_root='refs.heads.main').start()
-    f = LandFixture(p, tmp)
-    repo, git, run_land, side = f.repo, f.git, f.run_land, f.side
-    land = f.land
-
-    r = run_land('--seed', OVERLAY_LAND_LOCK='')
-    assert r.returncode == 2 and 'OVERLAY_LAND_LOCK is not set' in r.stderr, r.stderr
-    r = run_land('--seed', OVERLAY_LAND_OBJECT_SUFFIXES='linux=.o')
-    assert r.returncode == 2 and 'has no <suffix> for preset windows' in r.stderr, r.stderr
-    r = run_land('--pilot', 'HEAD', 'all')
-    assert r.returncode == 2 and 'OVERLAY_LAND_PILOT_REF' in r.stderr, r.stderr
-    good_change = side('src/a.c', 'a2\n', 'good')
-    base = f.main()
-    r = run_land(good_change, 'src/a.c')
-    assert r.returncode != 0 and 'no generation (git-<oid> or flat-git-<oid>)' in r.stderr and 'run --seed at the tip' in r.stderr, r.stderr
-    assert f.main() == base
-    print('PASS: adapter requires explicit configuration; landing without a seeded base is refused', flush=True)
-
-    (f.warm / 'build/windows/build.ninja').rename(f.warm / 'build/windows/build.ninja.aside')
-    r = run_land('--seed')
-    assert r.returncode == 1 and 'no configured preset windows' in r.stderr, r.stderr
-    (f.warm / 'build/windows/build.ninja.aside').rename(f.warm / 'build/windows/build.ninja')
-    (f.warm / 'src/b.c').write_text('probe edit\n')
-    r = run_land('--seed')
-    assert r.returncode == 1 and 'has local changes; seed refused' in r.stderr and ' M src/b.c' in r.stderr, r.stderr
-    git(f.warm, 'checkout', '-q', '--', 'src/b.c')
-    git(f.warm, 'commit', '-q', '--allow-empty', '-m', 'probe')
-    r = run_land('--seed')
-    assert r.returncode == 1 and 'advance' in r.stderr, r.stderr
-    probe = git(f.warm, 'rev-parse', 'HEAD')
-    git(f.warm, 'checkout', '-q', '--detach', base)
-    r = run_land('--seed-pinned', probe)  # the warm tree moved after the outer check
-    assert r.returncode == 1 and 'the warm tree moved during --seed' in r.stderr, r.stderr
-    assert f'git-{base}' not in p.names() and f'git-{probe}' not in p.names(), p.names()
-    print('PASS: --seed refuses a warm tree that is dirty or on another commit; no git-<base> snapshot is made', flush=True)
-
-    good(run_land('--seed'))
-    assert f'git-{base}' in p.names()
-    good(run_land(good_change, 'src/a.c'))
-    candidate = f.main()
-    assert candidate != base and git(repo, 'rev-parse', 'main^') == base
-    assert (repo / 'src/a.c').read_text() == 'a2\n'
-    assert f'git-{candidate}' in p.names()
-    good(p.build('test "$(cat build/linux/src/a.c.o)" = a2 && test "$(cat build/windows/src/a.c.obj)" = a2',
-                 '-generation', f'git-{candidate}'))
-    print('PASS: seed then land: main fast-forwarded to the verified candidate; both presets built in the snapshot', flush=True)
-
-    bad = side('src/b.c', 'BROKEN\n', 'bad')
-    r = run_land(bad, 'src/b.c')
-    assert r.returncode != 0 and f.main() == candidate, r.stderr
-    assert f.candidates() == {f'git-{base}', f'git-{candidate}'}, p.names()
-    print('PASS: failing build leaves main unchanged and no candidate snapshot', flush=True)
-
-    (repo / 'BRIEF.md').write_text('local edit\n')
-    other = side('src/b.c', 'b2\n', 'other')
-    good(run_land(other, 'src/b.c'))
-    assert (repo / 'BRIEF.md').read_text() == 'local edit\n' and (repo / 'src/b.c').read_text() == 'b2\n'
-    assert git(repo, 'symbolic-ref', 'HEAD') == 'refs/heads/main' and git(repo, 'diff', '--cached', '--name-only') == ''
-    print('PASS: attached clean checkout follows the published ref; a local edit outside the candidate survives', flush=True)
-
-    tip = f.main()
-    git(repo, 'checkout', '-q', '--detach', 'main')
-    detached = side('src/a.c', 'a3\n', 'detached')
-    git(repo, 'checkout', '-q', '--detach', tip)
-    r = run_land(detached, 'src/a.c')
-    good(r)
-    assert git(repo, 'rev-parse', 'main^') == tip and f.main() != tip
-    assert git(repo, 'rev-parse', 'HEAD') == tip and (repo / 'src/a.c').read_text() == 'a2\n'
-    assert 'not updated: checkout HEAD is detached' in r.stderr, r.stderr
-    git(repo, 'checkout', '-q', 'main')
-    assert (repo / 'src/a.c').read_text() == 'a3\n' and (repo / 'BRIEF.md').read_text() == 'local edit\n'
-    print('PASS: detached shared checkout at main tip does not block publication; ref advances, checkout untouched', flush=True)
-
-    tip = f.main()
-    overlap = side('BRIEF.md', 'upstream edit\n', 'overlap')
-    (repo / 'BRIEF.md').write_text('local edit\n')
-    r = run_land(overlap, 'all')
-    good(r)
-    assert git(repo, 'rev-parse', 'main^') == tip and 'not updated: candidate changes locally modified BRIEF.md' in r.stderr, (r.returncode, r.stdout, r.stderr)
-    assert (repo / 'BRIEF.md').read_text() == 'local edit\n'
-    git(repo, 'reset', '-q', '--hard', 'main')
-    print('PASS: candidate touching a locally modified file publishes; the local file is left alone', flush=True)
-
-    tip = f.main()
-    racing = side('src/b.c', 'b3\n', 'racing')
-    lander = f.start(racing, 'gate')
-    f.wait_started('gate', lander)
-    (repo / 'src/a.c').write_text('moved\n')
-    r = subprocess.run(['git', '-C', repo, 'commit', '-qam', 'moved'], env=f.genv, text=True, capture_output=True)
-    assert r.returncode != 0 and 'ref guard' in r.stderr, r.stderr  # the fixture guards main like the live repository
-    git(repo, 'commit', '-qam', 'moved', OVERLAY_LAND_PUBLISH='1')
-    moved = f.main()
-    f.open_gate('gate')
-    code, err = finish(lander)
-    assert code == 0 and 'rebuilding' in err, err
-    assert git(repo, 'rev-parse', 'main^') == moved and git(repo, 'rev-parse', 'main^^') == tip
-    assert all(subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', n[4:], 'main'], env=f.genv).returncode == 0
-               for n in f.candidates() if n != 'git-unpublished'), f.candidates()
-    print('PASS: ref moved out of band during the build -> the landing rebuilds on the new tip and publishes on top of it; stale candidate reclaimed', flush=True)
-
-    tip = f.main()
-    first = f.start(side('src/a.c', 'q1\n', 'queue1'), 'gate2')
-    f.wait_started('gate2', first)
-    second = f.start(side('src/b.c', 'q2\n', 'queue2'), 'src/b.c')
-    time.sleep(0.5)
-    assert second.poll() is None, second.communicate()
-    assert f.depth() == 2
-    f.open_gate('gate2')
-    (c1, err1), (c2, err2) = finish(first), finish(second)
-    assert c1 == 0 and c2 == 0, (err1, err2)
-    assert 'is no longer' not in err1 + err2
-    chain = git(repo, 'rev-list', '--first-parent', f'{tip}..main').split()
-    assert len(chain) == 2 and git(repo, 'rev-parse', 'main^^') == tip, chain
-    assert (repo / 'src/a.c').read_text() == 'q1\n' and (repo / 'src/b.c').read_text() == 'q2\n'
-    print('PASS: two concurrent adapter landings: the second waits for the first to publish; both publish, linear, no CAS loss', flush=True)
-
-    tip = f.main()
-    a_before = (repo / 'src/a.c').read_text()
-    first = f.start(side('src/a.c', 'k1\n', 'kill1'), 'gate3')
-    f.wait_started('gate3', first)
-    second = f.start(side('src/b.c', 'k2\n', 'kill2'), 'src/b.c')
-    f.wait_depth(2)
-    os.kill(first.pid, 9)  # the train process only; its verification receives SIGTERM as parent-death signal
-    finish(first)
-    code, err2 = finish(second)
-    assert code == 0, err2
-    assert git(repo, 'rev-parse', 'main^') == tip and (repo / 'src/b.c').read_text() == 'k2\n'
-    assert (repo / 'src/a.c').read_text() == a_before
-    deadline = time.monotonic() + 5
-    while any(kind == 'Active' for kind in p.kinds().values()):
-        assert time.monotonic() < deadline, p.kinds()
-        time.sleep(0.05)
-    print('PASS: SIGKILL of a train process stops its verification and releases its ticket; the landing behind rebuilds without it and publishes', flush=True)
-
-    tip = f.main()
-    first = f.start(side('src/a.c', 'g1\n', 'group1'), 'gate4')
-    f.wait_started('gate4', first)
-    second = f.start(side('src/b.c', 'g2\n', 'group2'), 'src/b.c')
-    time.sleep(0.3)
-    os.killpg(first.pid, 9)  # the whole landing dies
-    finish(first)
-    code, err2 = finish(second)
-    assert code == 0, err2
-    assert git(repo, 'rev-parse', 'main^') == tip and (repo / 'src/b.c').read_text() == 'g2\n'
-    assert (repo / 'src/a.c').read_text() == a_before
-    print('PASS: SIGKILL of a whole landing releases its ticket; the next landing publishes', flush=True)
-
-    tip = f.main()
-    holder = f.start(side('BRIEF.md', 'held\n', 'holder'), 'g5')
-    f.wait_started('g5', holder)
-    order = []
-    for i, path in enumerate(('src/a.c', 'src/b.c', 'src/c.c')):
-        order.append(f.start(side(path, f'o{i}\n', f'order{i}'), 'all'))
-        f.wait_depth(i + 2)
-    f.open_gate('g5')
-    for proc in [holder, *order]:
-        code, err = finish(proc)
-        assert code == 0, err
-    subjects = f.subjects(tip)
-    assert subjects == ['order2', 'order1', 'order0', 'holder'], subjects
-    print('PASS: the train is FIFO: three queued landings publish in arrival order behind the one in front', flush=True)
-    git(repo, 'checkout', '-q', '-b', 'conflict', tip)
-    (repo / 'src/a.c').write_text('conflicting\n')
-    git(repo, 'commit', '-qm', 'conflict', '--', 'src/a.c')
-    conflict = git(repo, 'rev-parse', 'HEAD')
-    git(repo, 'checkout', '-q', 'main')
-    r = run_land(conflict, 'src/a.c')
-    assert r.returncode == 1 and 'conflicts with refs/heads/main' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
-    print('PASS: a commit that conflicts with the current tip is refused with a diagnostic naming the file', flush=True)
-
-    tip = f.main()
-    calls = f.tmp / 'cover.calls'
-    calls.unlink(missing_ok=True)
-    r = run_land(side('BRIEF.md', 'COVERFAIL\n', 'uncovered'), 'all')
-    assert r.returncode == 1 and f.main() == tip, r.stderr
-    base_arg, candidate_arg, *presets = calls.read_text().split()
-    assert base_arg == tip and candidate_arg != tip and presets == ['linux', 'windows'], calls.read_text()
-    print('PASS: OVERLAY_LAND_COVER runs in the snapshot with base, candidate and presets; its failure rejects the candidate', flush=True)
-
-    worktree = f.tmp / 'worker'
-    git(repo, 'worktree', 'add', '-q', '--detach', worktree, 'main')
-    (worktree / 'src/b.c').write_text('from worktree\n')
-    git(worktree, 'commit', '-qam', 'worktree')
-    r = run_land('HEAD', 'src/b.c', cwd=worktree)
-    good(r)
-    assert git(repo, 'log', '-1', '--format=%s', 'main') == 'worktree' and (repo / 'src/b.c').read_text() == 'from worktree\n'
-    git(repo, 'worktree', 'remove', '--force', worktree)
-    print('PASS: HEAD given from a worker worktree lands that worktree commit; publication passes the ref guard', flush=True)
-
-    landed = f.main()
-    r = run_land('HEAD', 'src/b.c', cwd=repo)  # the shared checkout sits on main
-    assert r.returncode == 1 and f"{landed} is already part of refs/heads/main's history" in r.stderr and f'resolved in {repo}' in r.stderr, r.stderr
-    r = run_land(git(repo, 'rev-parse', 'main~1'), 'src/b.c')
-    assert r.returncode == 1 and 'already part of' in r.stderr, r.stderr
-    assert f.main() == landed
-    print('PASS: a commit already in main history is refused (exit 1) and the message says where it was resolved', flush=True)
-
-    git(repo, 'checkout', '-q', '-b', 'duplicate', 'main~1')  # the worktree change again, as another commit on an older parent
-    (repo / 'src/b.c').write_text('from worktree\n')
-    git(repo, 'commit', '-qm', 'duplicate', '--', 'src/b.c')
-    dup = git(repo, 'rev-parse', 'HEAD')
-    git(repo, 'checkout', '-q', 'main')
-    r = run_land(dup, 'src/b.c')
-    good(r)
-    assert 'is already contained in' in r.stderr and f.main() == landed, r.stderr
-    print('PASS: a different commit whose diff main already contains still answers nothing to land (exit 0)', flush=True)
-
-    first = side('src/a.c', 'stacked1\n', 'stacked1')
-    good(run_land(first, 'src/a.c'))  # main gets a rewritten copy of it, not the commit itself
-    git(repo, 'checkout', '-q', '-b', 'stacked2', first)
-    (repo / 'src/b.c').write_text('stacked2\n')
-    git(repo, 'commit', '-qm', 'stacked2', '--', 'src/b.c')
-    second = git(repo, 'rev-parse', 'HEAD')
-    git(repo, 'checkout', '-q', 'main')
-    assert subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', first, 'main'], env=f.genv).returncode == 1
-    good(run_land(second, 'src/b.c'))
-    assert (repo / 'src/b.c').read_text() == 'stacked2\n' and git(repo, 'log', '-1', '--format=%s', 'main') == 'stacked2'
-    print('PASS: a commit whose parent is a landed-but-rewritten commit (not an ancestor of main) lands its own diff', flush=True)
-
-    cfg = json.loads(p.config.read_text())
-    holder = f.start(side('BRIEF.md', 'held again\n', 'holder2'), 'g6')
-    f.wait_started('g6', holder)
-    p.config.write_text(json.dumps(dict(cfg, publication_queue_max=1)))
-    r = run_land(side('src/b.c', 'f2\n', 'full2'), 'src/b.c')
-    assert r.returncode == 75 and 'train refs.heads.main queue full: 1 tickets queued, publication_queue_max=1' in r.stderr, r.stderr
-    assert '"msg":"train refs.heads.main queue full' in p.log.read_text() and '"exit":75' in p.log.read_text()
-    p.config.write_text(json.dumps(dict(cfg, publication_queue_max=4, publication_wait_seconds=1, speculation_depth=1)))
-    r = run_land(side('src/b.c', 'f3\n', 'full3'), 'src/b.c')
-    assert r.returncode == 75 and 'queue saturated' in r.stderr and 'a speculation slot' in r.stderr and f'pids {holder.pid}' in r.stderr, r.stderr
-    os.killpg(holder.pid, 9)
-    holder.wait()
-    p.config.write_text(json.dumps(cfg))
-    print('PASS: train saturation is explicit: full at publication_queue_max, slot wait bound names the front holder (exit 75)', flush=True)
-
-    tip = f.main()
-    assert p.status()['named_roots'] == {'refs.heads.main': f'git-{tip}'}, p.status()['named_roots']
-    stale = git(repo, 'rev-parse', 'main~2')
-    good(p.cli('sweep', '-apply', f'git-{stale}'))  # a sweep whose caller read an older tip
-    assert f'git-{tip}' in p.names(), p.names()
-    print('PASS: the published tip is a named root: a sweep given a stale tip as its root still keeps it', flush=True)
-
-    (p.state / 'roots' / 'refs.heads.main').unlink()  # a cleanup emptied the state directory
-    r = run_land('--sweep', '-apply', f'git-{stale}')  # any other root present: the no-roots refusal does not apply
-    assert r.returncode == 1 and 'required named root refs.heads.main is missing' in r.stderr, r.stderr
-    r = p.cli('remove', '-apply', f'git-{tip}')
-    assert r.returncode == 1 and 'required named root' in r.stderr, r.stderr
-    assert f'git-{tip}' in p.names()
-    good(p.cli('root', 'refs.heads.main', f'git-{tip}'))
-    print('PASS: with a required named root missing, sweep and remove refuse and the published snapshot stays', flush=True)
-
-    good(p.build('true', '-generation', f'git-{tip}', '-commit', 'git-unpublished'))
-    good(subprocess.run([binary, 'pin', 'git-unpublished', '--', land, '--sweep', '-apply'], env=f.env, text=True, capture_output=True))
-    assert 'git-unpublished' in p.names() and f'git-{tip}' in p.names()
-    good(run_land('--sweep', '-apply'))
-    names = p.names()
-    assert 'git-unpublished' not in names and f'git-{tip}' in names, names
-    p.consistent()
-    print('PASS: pinned unpublished candidate survives a sweep; --sweep protects the published ref snapshot', flush=True)
-    p.stop()
-
-
-@scenario
-def speculative_train(tmp):
-    """Landings verify in parallel on stacked candidates; a rejection in front rebuilds only the landings behind it."""
-    p = Pipeline(tmp, speculation_depth=3).start()
-    f = LandFixture(p, tmp)
-    good(f.run_land('--seed'))
-
-    # Three landings whose builds block: all three must be building at once.
-    tip = f.main()
-    procs = []
-    for i, (path, gate) in enumerate((('src/a.c', 'g7'), ('src/b.c', 'g8'), ('BRIEF.md', 'g9'))):
-        procs.append(f.start(f.side(path, f'p{i}\n', f'par{i}'), gate, 'all'))
-        f.wait_depth(i + 1)  # arrival order is ticket order
-    for gate, proc in zip(('g7', 'g8', 'g9'), procs):
-        f.wait_started(gate, proc)
-    assert f.main() == tip
-    for gate in ('g9', 'g8', 'g7'):  # finish in reverse: publication order must still be arrival order
-        f.open_gate(gate)
-    for proc in procs:
-        code, err = finish(proc)
-        assert code == 0, err
-    assert f.subjects(tip) == ['par2', 'par1', 'par0'], f.subjects(tip)
-    for name, text in (('src/a.c', 'p0\n'), ('src/b.c', 'p1\n'), ('BRIEF.md', 'p2\n')):
-        assert (f.repo / name).read_text() == text
-    print('PASS: speculation_depth=3: three landings build at the same time on stacked candidates and publish in arrival order', flush=True)
-
-    # A verified candidate waiting for its turn survives a sweep, so the tip it becomes keeps its snapshot.
-    tip = f.main()
-    known = f.candidates()
-    front = f.start(f.side('src/a.c', 's0\n', 'swept0'), 'g12')
-    f.wait_started('g12', front)
-    behind = f.start(f.side('src/b.c', 's1\n', 'swept1'), 'src/b.c')
-    deadline = time.monotonic() + 10
-    while not f.candidates() - known:  # behind's candidate committed; the front's is still being built
-        assert behind.poll() is None and time.monotonic() < deadline, f.candidates()
-        time.sleep(0.05)
-    good(f.run_land('--sweep', '-apply'))
-    f.open_gate('g12')
-    for proc in (front, behind):
-        code, err = finish(proc)
-        assert code == 0, err
-    assert f.subjects(tip) == ['swept1', 'swept0'] and f'git-{f.main()}' in f.p.names(), f.p.names()
-    print('PASS: a verified candidate waiting for its turn is pinned through a sweep; the published tip keeps its snapshot', flush=True)
-
-    # A broken landing in the middle: rejected, and the landing behind it publishes without it.
-    tip = f.main()
-    front = f.start(f.side('src/a.c', 'm0\n', 'mid0'), 'g10', 'all')
-    f.wait_started('g10', front)
-    broken = f.start(f.side('src/b.c', 'BROKEN\n', 'mid1'), 'all')
-    f.wait_depth(2)
-    behind = f.start(f.side('BRIEF.md', 'm2\n', 'mid2'), 'all')
-    f.wait_depth(3)
-    time.sleep(1)  # the broken one fails tentatively; the one behind rebuilds without it
-    assert broken.poll() is None, 'a verdict on a speculative base was made final'
-    f.open_gate('g10')
-    (c0, e0), (c1, e1), (c2, e2) = finish(front), finish(broken), finish(behind)
-    assert c0 == 0 and c2 == 0, (e0, e2)
-    assert c1 == 1 and 'rejected' in e1, e1
-    assert f.subjects(tip) == ['mid2', 'mid0'], f.subjects(tip)
-    assert (f.repo / 'src/b.c').read_text() == 's1\n'
-    assert all(subprocess.run(['git', '-C', f.repo, 'merge-base', '--is-ancestor', n[4:], 'main'], env=f.genv).returncode == 0
-               for n in f.candidates()), f.candidates()
-    print('PASS: a rejected landing in the middle fails only itself; the landing behind publishes without it; no stray candidates', flush=True)
-
-    # The landing in front fails after the one behind started: its verification is cancelled and rebuilt.
-    tip = f.main()
-    front = f.start(f.side('src/a.c', 'c0\n', 'cancel0'), 'failgate')
-    f.wait_started('failgate', front)
-    behind = f.start(f.side('src/b.c', 'c1\n', 'cancel1'), 'g11')
-    f.wait_started('g11', behind)
-    (f.tmp / 'g11.started').unlink()
-    f.open_gate('failgate')
-    code, err0 = finish(front)
-    assert code == 1, err0
-    f.wait_started('g11', behind)  # started again, on the new base
-    f.open_gate('g11')
-    code, err1 = finish(behind)
-    assert code == 0, err1
-    assert 'cancelling verification' in err1 or 'rebuilding' in err1, err1
-    assert f.subjects(tip) == ['cancel1'], f.subjects(tip)
-    assert (f.repo / 'src/a.c').read_text() == 'm0\n'
-    assert not any(kind == 'Active' for kind in p.kinds().values()), p.kinds()
-    p.consistent()
-    print('PASS: rejection in front cancels the speculative build behind it, which rebuilds on the tip and publishes alone', flush=True)
-    p.stop()
-
-
-@scenario
-def land_through_checkpoints(tmp):
-    """Landings keep working when the tip's generation is a flat- checkpoint and its layered chain was swept."""
-    p = Pipeline(tmp, checkpoint_depth=2, required_root='refs.heads.main').start()
-    f = LandFixture(p, tmp)
-    good(f.run_land('--seed'))
-    for i in range(4):  # depth reaches checkpoint_depth: the next build flattens its parent into flat-git-<oid>
-        good(f.run_land(f.side('src/a.c', f'd{i}\n', f'deep{i}'), 'src/a.c'))
-    tip = f.main()
-    good(f.run_land('--exec', 'true'))  # any build on the tip flattens the tip's own chain
-    good(f.run_land('--sweep', '-apply'))
-    names = p.names()
-    assert f'flat-git-{tip}' in names, names
-    tip_snapshots = {n for n in names if n.endswith(tip)}
-    assert tip_snapshots, (tip, names)
-    good(f.run_land(f.side('src/b.c', 'after\n', 'after'), 'src/b.c'))
-    assert f.git(f.repo, 'rev-parse', 'main^') == tip and (f.repo / 'src/b.c').read_text() == 'after\n'
-    print(f'PASS: the tip generation is {sorted(tip_snapshots)} after the sweep; a landing on it publishes', flush=True)
-
-    old = f.main()
-    good(f.run_land('--exec', 'true'))
-    good(f.run_land('--sweep', '-apply'))
-    assert f'flat-git-{old}' in p.names() and f'git-{old}' not in p.names(), p.names()
-    held = subprocess.Popen([binary, 'pin', f'git-{old}', '--', 'sleep', '30'], env=f.env)  # only the checkpoint is left
-    servers.append(held)
-    deadline = time.monotonic() + 5
-    while not list((p.state / 'leases').glob(f'git-{old}.lease')):
-        assert held.poll() is None and time.monotonic() < deadline, 'pin did not take its lease'
-        time.sleep(0.05)
-    good(f.run_land(f.side('src/a.c', 'later\n', 'later'), 'src/a.c'))
-    good(f.run_land('--exec', 'true'))  # the new tip is flattened too: flat-git-<old> is no ancestor of any root
-    good(f.run_land('--sweep', '-apply'))
-    assert f'flat-git-{old}' in p.names(), (old, p.names())
-    held.terminate()
-    held.wait()
-    p.consistent()
-    print('PASS: a pin on git-<oid> keeps the generation of <oid> through sweeps, layered or flattened', flush=True)
-    p.stop()
-
-
 @scenario
 def nm_census(tmp):
     """nmcensus.py on a real CMake/Ninja tree: own debt, object-library targets, freshness, failures, crosscheck."""
@@ -1201,41 +708,6 @@ def nm_census(tmp):
     out, rows = census('--crosscheck', targets=['app'])
     assert rows['app'][3:] == ['2', '2', '0'], (out, rows['app'])
     print('PASS: --crosscheck: the linker reports h() and crt_undefined() demangled; both match the mangled own debt (not_subset=0)', flush=True)
-
-
-@scenario
-def nm_census_at_tip(tmp):
-    """nmcensus.sh through a project entry point: overlay-land.sh --exec runs it in a throwaway snapshot at the tip."""
-    p = Pipeline(tmp, required_root='refs.heads.main').start()
-    f = LandFixture(p, tmp)
-    repo, warm, git = f.repo, f.warm, f.git
-    (repo / 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.20)\nproject(p CXX)\nadd_library(liba SHARED lib.cpp)\n')
-    (repo / 'lib.cpp').write_text('int g();\nint f() { return g(); }\n')
-    git(repo, 'add', 'CMakeLists.txt', 'lib.cpp')
-    git(repo, 'commit', '-qm', 'cmake', OVERLAY_LAND_PUBLISH='1')
-    git(warm, 'pull', '-q', '--ff-only')
-    subprocess.run(['cmake', '-G', 'Ninja', '-S', warm, '-B', warm / 'build/cmk', '-DCMAKE_BUILD_TYPE=Release'],
-                   check=True, capture_output=True)
-    good(f.run_land('--seed'))
-    seeded = git(repo, 'rev-parse', 'main')
-    (repo / 'lib.cpp').write_text('int g(); int k();\nint f() { return g() + k(); }\n')
-    git(repo, 'commit', '-qam', 'ahead', OVERLAY_LAND_PUBLISH='1')  # main is now ahead of its seeded snapshot
-    entry = Path(tmp) / 'entry.sh'
-    entry.write_text('#!/bin/sh\nexec ' + str(f.land) + ' "$@"\n')
-    entry.chmod(0o755)
-    census = Path(__file__).resolve().parent / 'nmcensus.sh'
-    before = p.names()
-    out = Path(tmp) / 'census'
-    r = subprocess.run([census, out, 'cmk'], env=dict(f.env, OVERLAY_LAND=str(entry)), text=True, capture_output=True)
-    good(r)
-    assert (out / 'cmk-syms-liba.txt').read_text().split() == ['_Z1gv', '_Z1kv'], (out / 'cmk-syms-liba.txt').read_text()
-    assert p.names() == before and git(warm, 'rev-parse', 'HEAD') == seeded and not (warm / 'build/cmk/CMakeFiles/liba.dir/lib.cpp.o').exists()
-    p.consistent()
-    print('PASS: nmcensus.sh censuses the tip (ahead of the seeded snapshot) in a throwaway snapshot; no snapshot kept, warm tree untouched', flush=True)
-    r = subprocess.run([census, out, 'cmk'], env=f.env, text=True, capture_output=True)
-    assert r.returncode == 2 and 'OVERLAY_LAND' in r.stderr, r.stderr
-    print('PASS: nmcensus.sh without OVERLAY_LAND is a configuration error (exit 2)', flush=True)
-    p.stop()
 
 
 def release_dir(tmp):
@@ -1309,104 +781,571 @@ def processes_mentioning(text):
     return pids
 
 
+SEED_SCRIPT = '''#!/usr/bin/env bash
+# Fixture project's seed: configure both presets, build everything.
+set -euo pipefail
+{extra}
+for p in linux windows; do mkdir -p build/$p; cp tools/ninja-$p.in build/$p/build.ninja; done
+for p in linux windows; do ninja -C build/$p all; done
+'''
+
+VERIFY_SCRIPT = r'''#!/usr/bin/env bash
+# Fixture project's verify (what the pipeline used to do itself before
+# project files): a C source argument names its object in every preset; the
+# cover check rejects a change whose diff contains COVERFAIL; a change that
+# turns a non-empty file into an empty one is refused, naming the files.
+set -euo pipefail
+printf '%s\0' "$@" > {tmp}/verify.args
+targets=("$@")
+for preset in linux windows; do
+    ext=.o
+    [ "$preset" = windows ] && ext=.obj
+    objects=()
+    for target in "${{targets[@]}}"; do
+        case $target in *.c) objects+=("$target$ext") ;; *) objects+=("$target") ;; esac
+    done
+    ninja -C "build/$preset" build.ninja >/dev/null
+    ninja -C "build/$preset" "${{objects[@]}}"
+done
+printf '%s %s\n' "$PIPELINE_BASE" "$PIPELINE_CANDIDATE" >> {tmp}/cover.calls
+if git diff "$PIPELINE_BASE" "$PIPELINE_CANDIDATE" | grep -q COVERFAIL; then
+    echo "cover: the change contains COVERFAIL" >&2
+    exit 1
+fi
+empty=$(git hash-object -t blob --stdin </dev/null)
+emptied=$(git diff --raw --no-renames --no-abbrev "$PIPELINE_BASE" "$PIPELINE_CANDIDATE" |
+    awk -v e="$empty" -F'\t' '{{ split($1, f, " "); if (f[5] == "M" && f[3] != e && f[4] == e) print $2 }}')
+if [ -n "$emptied" ]; then
+    echo "refused: the change turns non-empty files into empty ones: $emptied" >&2
+    exit 1
+fi
+'''
+
+
+def project_yml(name, path, limits=''):
+    return f'''version: 1
+project: {name}
+landing:
+  path: {path}
+  seed: tools/pipeline-seed.sh
+  verify: tools/pipeline-verify.sh
+{limits}'''
+
+
+class ProjectFixture:
+    """A pipeline with a projects directory and a daemon; projects declared by overlayfs-pipeline.yml and brought up by clients."""
+
+    def __init__(self, tmp, daemon_env=None, **settings):
+        self.tmp = Path(tmp)
+        self.bs = release_dir(self.tmp)
+        self.projects = self.tmp / 'projects'
+        settings.setdefault('maintenance_every', 1)
+        self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
+        self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                         GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+        self.d = Daemon(self.p, self.bs, daemon_env)
+        self.d.env.update({k: v for k, v in self.genv.items() if k.startswith('GIT_')})
+        self.name = 'p'
+        self.canonical, self.warm = self.add_project('p')
+        self.user = self.tmp / 'user'
+        subprocess.run(['git', 'clone', '-q', self.canonical, self.user], env=self.genv, check=True)
+        self.branch = 0
+
+    def git(self, where, *args, check=True):
+        r = subprocess.run(['git', '-C', where, *args], env=self.genv, text=True, capture_output=True)
+        if check:
+            assert r.returncode == 0, (args, r.stderr)
+        return r.stdout.strip()
+
+    def source(self, name, seed_extra='', files=None):
+        """The project's own repository: sources, ninja manifests, seed and verify scripts, overlayfs-pipeline.yml."""
+        src = self.tmp / f'src-{name}'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', src], env=self.genv, check=True)
+        (src / 'src').mkdir()
+        (src / 'tools').mkdir()
+        (src / 'src/a.c').write_text('a1\n')
+        (src / 'src/b.c').write_text('b1\n')
+        (src / 'BRIEF.md').write_text('brief\n')
+        (src / '.gitignore').write_text('build/\n')
+        for preset, ext in (('linux', 'o'), ('windows', 'obj')):
+            (src / 'tools' / f'ninja-{preset}.in').write_text(NINJA.format(ext=ext, tmp=self.tmp))
+        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.tmp))):
+            (src / 'tools' / script).write_text(text)
+            (src / 'tools' / script).chmod(0o755)
+        for path, text in (files or {}).items():
+            (src / path).write_text(text)
+        self.git(src, 'add', '-A')
+        self.git(src, 'commit', '-qm', 'base')
+        return src
+
+    def yml(self, name, limits=''):
+        path = self.tmp / ('warm' if name == 'p' else f'warm-{name}')
+        file = self.tmp / f'{name}.yml'
+        file.write_text(project_yml(name, path, limits))
+        return file, path
+
+    def add_project(self, name, seed_extra='', files=None, background=False, **kwargs):
+        """Create the project's repository and bring it up (`up -f FILE --source REPO`)."""
+        src = self.source(name, seed_extra, files)
+        file, path = self.yml(name)
+        if background:
+            return self.d.client('up', '-f', str(file), '--source', str(src), background=True, **kwargs)
+        good(self.d.client('up', '-f', str(file), '--source', str(src)))
+        return self.projects / f'{name}.git', path
+
+    def main(self):
+        return self.git(self.canonical, 'rev-parse', 'refs/heads/published')
+
+    def show(self, path, rev='refs/heads/published'):
+        return self.git(self.canonical, 'show', f'{rev}:{path}') + '\n'
+
+    def side(self, path, text, msg, base=None):
+        """A commit changing PATH on top of the published tip (or BASE), made in the user's repository."""
+        self.git(self.user, '-c', f'safe.directory={self.canonical}', 'fetch', '-q', self.canonical, 'refs/heads/published')
+        self.branch += 1
+        self.git(self.user, 'checkout', '-q', '-B', f'w{self.branch}', base or 'FETCH_HEAD')
+        (self.user / path).write_text(text)
+        self.git(self.user, 'add', '--', path)
+        self.git(self.user, 'commit', '-qm', msg, '--', path)
+        return self.git(self.user, 'rev-parse', 'HEAD')
+
+    def run_land(self, *args, cwd=None):
+        return self.d.client('land', '-project', self.name, *args, cwd=cwd or self.user)
+
+    def start(self, change, *args):
+        proc = self.d.client('land', '-project', self.name, change, *args, cwd=self.user, background=True, text=True,
+                             start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        servers.append(proc)  # a failing scenario terminates landings still waiting on a gate
+        return proc
+
+    def started(self, flag):
+        return (self.tmp / (flag + '.started')).exists()
+
+    def wait_started(self, flag, proc):
+        deadline = time.monotonic() + 20
+        while not self.started(flag):
+            if proc.poll() is not None or time.monotonic() > deadline:
+                if proc.poll() is None:
+                    proc.terminate()
+                raise AssertionError(f'{flag} did not start; landing exit={proc.wait()} stderr={proc.stderr.read()}')
+            time.sleep(0.02)
+
+    def open_gate(self, flag):
+        (self.tmp / flag).touch()
+
+    def depth(self):
+        return self.p.status()['train_queue_depth'].get(self.name, 0)
+
+    def wait_depth(self, depth):
+        wait_for(lambda: self.depth() == depth, f'train depth did not reach {depth}', 20)
+
+    def subjects(self, since):
+        return self.git(self.canonical, 'log', '--format=%s', f'{since}..refs/heads/published').split()
+
+    def epoch(self):
+        return json.loads((self.projects / f'{self.name}.state').read_text())['epoch']
+
+    def snap(self, oid):
+        return f'{self.name}.{self.epoch()}.git-{oid}'
+
+    def candidates(self):
+        return {n for n in self.p.names() if n.startswith(f'{self.name}.{self.epoch()}.git-')}
+
+    def exec_out(self, script):
+        out = self.tmp / f'exec-{time.monotonic_ns()}'
+        good(self.d.client('exec', '-project', self.name, '-o', str(out), '--', 'sh', '-c', script))
+        return out
+
+
 def project_fixture(tmp, daemon_env=None, **settings):
-    """A pipeline with a projects directory, a canonical repository p.git, its settings p.env, a user clone and a daemon."""
-    tmp = Path(tmp)
-    bs = release_dir(tmp)
-    projects = tmp / 'projects'
-    settings.setdefault('maintenance_every', 1)
-    p = Pipeline(tmp, projects=projects, **settings)
-    genv = dict(p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
-                GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+    return ProjectFixture(tmp, daemon_env, **settings)
 
-    def git(where, *args):
-        return subprocess.run(['git', '-C', where, *args], env=genv, text=True, check=True, capture_output=True).stdout.strip()
 
-    seedrepo = tmp / 'seedrepo'
-    subprocess.run(['git', 'init', '-q', '-b', 'main', seedrepo], env=genv, check=True)
-    (seedrepo / 'src').mkdir()
-    (seedrepo / 'src/a.c').write_text('a1\n')
-    (seedrepo / 'src/b.c').write_text('b1\n')
-    (seedrepo / 'BRIEF.md').write_text('brief\n')
-    (seedrepo / '.gitignore').write_text('build/\n')
-    git(seedrepo, 'add', '-A')
-    git(seedrepo, 'commit', '-qm', 'base')
-    for preset, ext in (('linux', 'o'), ('windows', 'obj')):
-        (tmp / f'ninja-{preset}').write_text(NINJA.format(ext=ext, tmp=tmp))
+def finish(proc):
+    out, err = proc.communicate(timeout=120)
+    return proc.returncode, err
 
-    def add_project(name, configure_prefix=''):
-        """Canonical repository NAME.git and settings NAME.env with warm tree tmp/warm-NAME."""
-        canonical = projects / f'{name}.git'
-        subprocess.run(['git', 'clone', '-q', '--bare', seedrepo, canonical], env=genv, check=True)
-        git(canonical, 'config', 'core.sharedRepository', '0640')
-        warm = tmp / ('warm' if name == 'p' else f'warm-{name}')
-        (projects / f'{name}.env').write_text(f"""# test project
-OVERLAY_LAND_WARM={warm}
-OVERLAY_LAND_MAIN_REF=refs/heads/main
-OVERLAY_LAND_PRESETS=linux windows
-OVERLAY_LAND_OBJECT_SUFFIXES=linux=.o windows=.obj
-OVERLAY_LAND_SEED_TARGETS=all
-OVERLAY_LAND_LOCAL_FILES=BRIEF.md
-OVERLAY_LAND_CONFIGURE={configure_prefix}for p in linux windows; do mkdir -p build/$p; cp {tmp}/ninja-$p build/$p/build.ninja; done
-""")
-        return canonical, warm
 
-    canonical, warm = add_project('p')
-    user = tmp / 'user'
-    subprocess.run(['git', 'clone', '-q', canonical, user], env=genv, check=True)
-    d = Daemon(p, bs, daemon_env)
-    d.env.update({k: genv[k] for k in genv if k.startswith('GIT_')})
-    return types.SimpleNamespace(tmp=tmp, bs=bs, p=p, d=d, git=git, genv=genv, projects=projects, canonical=canonical,
-                                 warm=warm, user=user, add_project=add_project)
+def seeded(f):
+    return f.main()
+
+
+@scenario
+def compose_project_file(tmp):
+    """Project files: strict validation, up is idempotent, a changed seed reseeds, down/up, ps, config, logs, client limits."""
+    f = project_fixture(tmp)
+    file, path = f.yml('p')
+    r = f.d.client('up', '-f', str(file))
+    assert r.returncode == 0 and 'up to date' in r.stdout, (r.stdout, r.stderr)
+    epoch = f.epoch()
+    print('PASS: up with an unchanged file is a no-op', flush=True)
+
+    bad = f.tmp / 'bad.yml'
+    for text, message in (
+            (project_yml('p', path) + 'surprise: 1\n', 'field surprise not found'),
+            (project_yml('p', '/etc/elsewhere'), 'not under an allowed prefix'),
+            (project_yml('p', path).replace('tools/pipeline-seed.sh', '../seed.sh'), 'without ..'),
+            (project_yml('p', path).replace('tools/pipeline-verify.sh', '/bin/true'), 'relative path'),
+            (project_yml('p', path) + 'worktree:\n  root: /dev/shm\n', 'worktree: not implemented yet'),
+            (project_yml('P!', path), 'must match'),
+            (project_yml('p', f.p.backend / 'x'), 'overlaps the pipeline'),
+            ('version: 2\nproject: p\n', 'version must be 1')):
+        bad.write_text(text)
+        r = f.d.client('up', '-f', str(bad))
+        assert r.returncode == 2 and message in r.stderr, (message, r.returncode, r.stderr[-400:])
+    r = f.d.client('up', '-f', str(f.tmp / 'q.yml'))
+    assert r.returncode != 0, r.stderr
+    bad.write_text(project_yml('newone', f.tmp / 'warm-newone'))
+    r = f.d.client('up', '-f', str(bad))
+    assert r.returncode == 2 and 'give its first published commit with --source' in r.stderr, r.stderr
+    print('PASS: unknown keys, a build path outside the allowed prefixes, hook paths with .. or absolute, worktree, bad names and a new project without --source are refused', flush=True)
+
+    # A changed seed: a new epoch is seeded; the old generation serves until it is committed.
+    tip = f.main()
+    change = f.side('tools/pipeline-seed.sh', SEED_SCRIPT.format(extra='mkdir -p build; echo reseeded > build/marker'), 'new seed')
+    good(f.run_land(change, 'all'))
+    (f.tmp / 'p.yml').write_text(project_yml('p', path, '  limits:\n    queue_max: 64\n'))
+    r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+    good(r)
+    assert f.epoch() == epoch and 'seeded false' in r.stdout, r.stdout  # limits only: no reseed
+    newpath = f.tmp / 'warm2'
+    (f.tmp / 'p.yml').write_text(project_yml('p', newpath))
+    r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+    good(r)
+    assert f.epoch() == epoch + 1 and 'seeded true' in r.stdout, r.stdout
+    out = f.exec_out('pwd > "$OVERLAY_LAND_OUT/pwd"; cat build/marker > "$OVERLAY_LAND_OUT/marker"')
+    assert (out / 'pwd').read_text().strip() == str(newpath) and (out / 'marker').read_text() == 'reseeded\n'
+    good(f.run_land(f.side('src/a.c', 'after reseed\n', 'after reseed'), 'src/a.c'))
+    print('PASS: a changed limit does not reseed; a changed build path reseeds in a new epoch with the published seed script; landings keep working', flush=True)
+
+    # down: new landings 75, in-flight cancelled, no active snapshot; up reseeds from the published tip.
+    lander = f.start(f.side('src/b.c', 'down\n', 'during down'), 'gate')
+    f.wait_started('gate', lander)
+    r = f.d.client('down', 'p')
+    good(r)
+    code, err = finish(lander)
+    assert code == 75 and 'project is down' in err, (code, err[-500:])
+    r = f.run_land(f.side('src/b.c', 'refused\n', 'refused'), 'src/b.c')
+    assert r.returncode == 75 and 'project p is down' in r.stderr, r.stderr
+    assert not [n for n in f.p.names() if n.startswith('p.') or n.startswith('flat-p.') or n.startswith('build-')], f.p.names()
+    ps = good(f.d.client('ps'))
+    assert re.search(r'^p\tdown\t', ps, re.M), ps
+    published = f.main()
+    good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
+    assert good(f.p.cli('generation', '-project', 'p')).strip() == f.snap(published)
+    good(f.run_land(f.side('src/b.c', 'back up\n', 'back up'), 'src/b.c'))
+    print('PASS: down refuses new landings with 75, cancels the one in flight, releases every snapshot; up reseeds from the published tip', flush=True)
+
+    reply = f.d.raw(['down', '-project', 'p', '-purge'])
+    assert reply['exit'] == 2 and 'not allowed' in reply['error'], reply
+    assert 'landing:' in good(f.d.client('config', 'p'))
+    logs = good(f.d.client('logs', 'p'))
+    assert 'project down' in logs and 'project up' in logs, logs[-800:]
+    print('PASS: down --purge is refused from a client; config and logs show the project', flush=True)
+    f.d.stop()
+
+
+@scenario
+def compose_land(tmp):
+    """Landing through a project: verify decides with the landing's own arguments; train order, conflicts, refusals, saturation."""
+    f = project_fixture(tmp)
+    base = f.main()
+    good_change = f.side('src/a.c', 'a2\n', 'good')
+    r = f.run_land(good_change, 'src/a.c')
+    good(r)
+    candidate = f.main()
+    assert r.stdout.strip() == candidate and candidate != base and f.git(f.canonical, 'rev-parse', 'refs/heads/published^') == base
+    assert f.snap(candidate) in f.p.names()
+    out = f.exec_out('cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/linux"; cat build/windows/src/a.c.obj > "$OVERLAY_LAND_OUT/windows"')
+    assert (out / 'linux').read_text() == 'a2\n' and (out / 'windows').read_text() == 'a2\n'
+    print('PASS: land prints the published OID; the project verify built both presets\' objects in the snapshot', flush=True)
+
+    args = ['src/b.c', 'with space', '--weird', '-x=1', '']
+    r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), *args)
+    assert r.returncode != 0  # ninja does not know '--weird'
+    assert (f.tmp / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.tmp / 'verify.args').read_bytes()
+    print('PASS: verify receives the landing\'s arguments verbatim and its exit code decides', flush=True)
+
+    tip = f.main()
+    r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad'), 'src/b.c')
+    assert r.returncode != 0 and f.main() == tip, r.stderr
+    assert f.candidates() == {f.snap(base), f.snap(candidate)}, f.p.names()
+    calls = f.tmp / 'cover.calls'
+    calls.unlink(missing_ok=True)
+    r = f.run_land(f.side('BRIEF.md', 'COVERFAIL\n', 'uncovered'), 'all')
+    assert r.returncode == 1 and f.main() == tip and 'COVERFAIL' in r.stderr, r.stderr
+    base_arg, candidate_arg = calls.read_text().split()
+    assert base_arg == tip and candidate_arg != tip, calls.read_text()
+    r = f.run_land(f.side('src/b.c', '', 'truncated'), 'src/b.c')
+    assert r.returncode == 1 and 'non-empty files into empty ones: src/b.c' in r.stderr and f.main() == tip, r.stderr
+    print('PASS: the fixture\'s verify rejects a failing build, a cover failure (with base and candidate) and an emptied file; nothing published, no candidate kept', flush=True)
+
+    tip = f.main()
+    racing = f.side('src/b.c', 'b3\n', 'racing')
+    lander = f.start(racing, 'gate')
+    f.wait_started('gate', lander)
+    moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', 'moved')
+    f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)  # out of band (an operator)
+    f.open_gate('gate')
+    code, err = finish(lander)
+    assert code == 0 and 'rebuilding' in err, err
+    assert f.git(f.canonical, 'rev-parse', 'refs/heads/published^') == moved
+    print('PASS: the line moved out of band during the build -> the landing rebuilds on the new tip and publishes on top of it', flush=True)
+
+    tip = f.main()
+    first = f.start(f.side('src/a.c', 'q1\n', 'queue1'), 'gate2')
+    f.wait_started('gate2', first)
+    second = f.start(f.side('src/b.c', 'q2\n', 'queue2'), 'src/b.c')
+    f.wait_depth(2)
+    f.open_gate('gate2')
+    (c1, err1), (c2, err2) = finish(first), finish(second)
+    assert c1 == 0 and c2 == 0, (err1, err2)
+    assert f.subjects(tip) == ['queue2', 'queue1'] and f.show('src/a.c') == 'q1\n' and f.show('src/b.c') == 'q2\n'
+    print('PASS: two concurrent landings publish linearly in arrival order', flush=True)
+
+    tip = f.main()
+    first = f.start(f.side('src/a.c', 'g1\n', 'group1'), 'gate4')
+    f.wait_started('gate4', first)
+    second = f.start(f.side('src/b.c', 'g2\n', 'group2'), 'src/b.c')
+    f.wait_depth(2)
+    os.killpg(first.pid, 9)  # the client dies: its request ends
+    finish(first)
+    code, err2 = finish(second)
+    assert code == 0, err2
+    assert f.git(f.canonical, 'rev-parse', 'refs/heads/published^') == tip and f.show('src/b.c') == 'g2\n' and f.show('src/a.c') == 'q1\n'
+    print('PASS: SIGKILL of a landing client releases its ticket; the next landing publishes without it', flush=True)
+
+    tip = f.main()
+    holder = f.start(f.side('BRIEF.md', 'held\n', 'holder'), 'g5')
+    f.wait_started('g5', holder)
+    order = []
+    for i, path in enumerate(('src/a.c', 'src/b.c', 'src/c.c')):
+        order.append(f.start(f.side(path, f'o{i}\n', f'order{i}'), 'all'))
+        f.wait_depth(i + 2)
+    f.open_gate('g5')
+    for proc in [holder, *order]:
+        code, err = finish(proc)
+        assert code == 0, err
+    assert f.subjects(tip) == ['order2', 'order1', 'order0', 'holder'], f.subjects(tip)
+    print('PASS: the train is FIFO: three queued landings publish in arrival order behind the one in front', flush=True)
+
+    tip = f.main()
+    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~3'))
+    r = f.run_land(conflict, 'src/a.c')
+    assert r.returncode == 1 and 'conflicts with the published line' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
+    r = f.run_land(tip, 'src/b.c')
+    assert r.returncode == 1 and 'already part of the published line' in r.stderr, r.stderr
+    worktree = f.tmp / 'worker'
+    f.git(f.user, 'worktree', 'add', '-q', '--detach', worktree, f.side('BRIEF.md', 'wt base\n', 'wtbase'))
+    f.git(f.user, 'checkout', '-q', '--detach')
+    good(f.run_land(f.git(worktree, 'rev-parse', 'HEAD'), 'all'))
+    (worktree / 'src/b.c').write_text('from worktree\n')
+    f.git(worktree, 'commit', '-qam', 'worktree')
+    good(f.run_land('HEAD', 'src/b.c', cwd=worktree))
+    assert f.git(f.canonical, 'log', '-1', '--format=%s', 'refs/heads/published') == 'worktree'
+    landed = f.main()
+    dup = f.side('src/b.c', 'from worktree\n', 'duplicate', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~1'))
+    r = f.run_land(dup, 'src/b.c')
+    good(r)
+    assert 'is already contained in' in r.stderr and f.main() == landed and r.stdout.strip() == landed, r.stderr
+    print('PASS: conflicts are named; a commit already in the line is refused; HEAD from a worker worktree lands; an already contained diff is nothing to land and prints the tip', flush=True)
+
+    # Saturation: queue_max and speculation_depth from the project file's limits, publication_wait from the config.
+    holder = f.start(f.side('BRIEF.md', 'held again\n', 'holder2'), 'g6')
+    f.wait_started('g6', holder)
+    file, path = f.yml('p', '  limits:\n    queue_max: 1\n')
+    good(f.d.client('up', '-f', str(file)))
+    r = f.run_land(f.side('src/b.c', 'f2\n', 'full2'), 'src/b.c')
+    assert r.returncode == 75 and 'train p queue full: 1 tickets queued, publication_queue_max=1' in r.stderr, r.stderr
+    cfg = json.loads(f.p.config.read_text())
+    f.p.config.write_text(json.dumps(dict(cfg, publication_wait_seconds=1)))
+    file, path = f.yml('p', '  limits:\n    queue_max: 4\n    speculation_depth: 1\n')
+    good(f.d.client('up', '-f', str(file)))
+    r = f.run_land(f.side('src/b.c', 'f3\n', 'full3'), 'src/b.c')
+    assert r.returncode == 75 and 'queue saturated' in r.stderr and 'a speculation slot' in r.stderr, r.stderr
+    os.killpg(holder.pid, 9)
+    holder.wait()
+    f.p.config.write_text(json.dumps(cfg))
+    print('PASS: train saturation from the project limits: full at queue_max, slot wait bound (exit 75)', flush=True)
+
+    tip = f.main()
+    good(f.p.build('true', '-generation', f.snap(tip), '-commit', 'p.unpublished'))
+    held = subprocess.run([binary, 'pin', '-config', f.p.config, 'p.unpublished', '--', binary, 'sweep', '-config', f.p.config, '-apply'],
+                          env=f.p.env, text=True, capture_output=True)
+    good(held)
+    assert 'p.unpublished' in f.p.names() and f.snap(tip) in f.p.names()
+    good(f.p.cli('sweep', '-apply'))
+    assert 'p.unpublished' not in f.p.names() and f.snap(tip) in f.p.names(), f.p.names()
+    f.p.consistent_with(f.d.err)
+    print('PASS: a pinned unpublished snapshot survives a sweep; the published tip\'s snapshot is protected without any named root', flush=True)
+    f.d.stop()
+
+
+@scenario
+def speculative_train(tmp):
+    """Landings verify in parallel on stacked candidates; a rejection in front rebuilds only the landings behind it."""
+    f = project_fixture(tmp, speculation_depth=3)
+    tip = f.main()
+    procs = []
+    for i, (path, gate) in enumerate((('src/a.c', 'g7'), ('src/b.c', 'g8'), ('BRIEF.md', 'g9'))):
+        procs.append(f.start(f.side(path, f'p{i}\n', f'par{i}'), gate, 'all'))
+        f.wait_depth(i + 1)  # arrival order is ticket order
+    for gate, proc in zip(('g7', 'g8', 'g9'), procs):
+        f.wait_started(gate, proc)
+    assert f.main() == tip
+    for gate in ('g9', 'g8', 'g7'):  # finish in reverse: publication order must still be arrival order
+        f.open_gate(gate)
+    for proc in procs:
+        code, err = finish(proc)
+        assert code == 0, err
+    assert f.subjects(tip) == ['par2', 'par1', 'par0'], f.subjects(tip)
+    print('PASS: speculation_depth=3: three landings build at the same time on stacked candidates and publish in arrival order', flush=True)
+
+    tip = f.main()
+    known = f.candidates()
+    front = f.start(f.side('src/a.c', 's0\n', 'swept0'), 'g12')
+    f.wait_started('g12', front)
+    behind = f.start(f.side('src/b.c', 's1\n', 'swept1'), 'src/b.c')
+    wait_for(lambda: f.candidates() - known, 'the candidate behind was not committed', 20)
+    good(f.p.cli('sweep', '-apply'))
+    f.open_gate('g12')
+    for proc in (front, behind):
+        code, err = finish(proc)
+        assert code == 0, err
+    assert f.subjects(tip) == ['swept1', 'swept0'] and f.snap(f.main()) in f.p.names(), f.p.names()
+    print('PASS: a verified candidate waiting for its turn is pinned through a sweep; the published tip keeps its snapshot', flush=True)
+
+    tip = f.main()
+    front = f.start(f.side('src/a.c', 'm0\n', 'mid0'), 'g10', 'all')
+    f.wait_started('g10', front)
+    broken = f.start(f.side('src/b.c', 'BROKEN\n', 'mid1'), 'all')
+    f.wait_depth(2)
+    behind = f.start(f.side('BRIEF.md', 'm2\n', 'mid2'), 'all')
+    f.wait_depth(3)
+    time.sleep(1)  # the broken one fails tentatively; the one behind rebuilds without it
+    assert broken.poll() is None, 'a verdict on a speculative base was made final'
+    f.open_gate('g10')
+    (c0, e0), (c1, e1), (c2, e2) = finish(front), finish(broken), finish(behind)
+    assert c0 == 0 and c2 == 0, (e0, e2)
+    assert c1 == 1 and 'rejected' in e1, e1
+    assert f.subjects(tip) == ['mid2', 'mid0'], f.subjects(tip)
+    print('PASS: a rejected landing in the middle fails only itself; the landing behind publishes without it', flush=True)
+
+    tip = f.main()
+    front = f.start(f.side('src/a.c', 'c0\n', 'cancel0'), 'failgate')
+    f.wait_started('failgate', front)
+    behind = f.start(f.side('src/b.c', 'c1\n', 'cancel1'), 'g11')
+    f.wait_started('g11', behind)
+    (f.tmp / 'g11.started').unlink()
+    f.open_gate('failgate')
+    code, err0 = finish(front)
+    assert code == 1, err0
+    f.wait_started('g11', behind)  # started again, on the new base
+    f.open_gate('g11')
+    code, err1 = finish(behind)
+    assert code == 0, err1
+    assert 'cancelling verification' in err1 or 'rebuilding' in err1, err1
+    assert f.subjects(tip) == ['cancel1'], f.subjects(tip)
+    wait_for(lambda: not any(kind == 'Active' for kind in f.p.kinds().values()), f'active snapshots left: {f.p.kinds()}', 10)
+    f.p.consistent_with(f.d.err)
+    print('PASS: rejection in front cancels the speculative build behind it, which rebuilds on the tip and publishes alone', flush=True)
+    f.d.stop()
+
+
+@scenario
+def land_through_checkpoints(tmp):
+    """Landings keep working when the tip's generation is a flat- checkpoint and its layered chain was swept."""
+    f = project_fixture(tmp, checkpoint_depth=2)
+    for i in range(4):  # depth reaches checkpoint_depth: the next build flattens its parent
+        good(f.run_land(f.side('src/a.c', f'd{i}\n', f'deep{i}'), 'src/a.c'))
+    tip = f.main()
+    f.exec_out('true')  # any build on the tip flattens the tip's own chain
+    good(f.p.cli('sweep', '-apply'))
+    names = f.p.names()
+    assert f'flat-{f.snap(tip)}' in names, names
+    good(f.run_land(f.side('src/b.c', 'after\n', 'after'), 'src/b.c'))
+    assert f.git(f.canonical, 'rev-parse', 'refs/heads/published^') == tip and f.show('src/b.c') == 'after\n'
+    print('PASS: the tip generation is a flat- checkpoint after the sweep; a landing on it publishes', flush=True)
+
+    old = f.main()
+    f.exec_out('true')
+    good(f.p.cli('sweep', '-apply'))
+    assert f'flat-{f.snap(old)}' in f.p.names() and f.snap(old) not in f.p.names(), f.p.names()
+    held = subprocess.Popen([binary, 'pin', '-config', f.p.config, f.snap(old), '--', 'sleep', '30'], env=f.p.env)
+    servers.append(held)
+    wait_for(lambda: list((f.p.state / 'leases').glob(f'{f.snap(old)}.lease')), 'pin did not take its lease', 5)
+    good(f.run_land(f.side('src/a.c', 'later\n', 'later'), 'src/a.c'))
+    f.exec_out('true')
+    good(f.p.cli('sweep', '-apply'))
+    assert f'flat-{f.snap(old)}' in f.p.names(), (old, f.p.names())
+    held.terminate()
+    held.wait()
+    f.p.consistent_with(f.d.err)
+    print('PASS: a pin on <prefix><oid> keeps the generation of <oid> through sweeps, layered or flattened', flush=True)
+    f.d.stop()
+
+
+@scenario
+def nm_census_at_tip(tmp):
+    """nmcensus.sh through a project entry point: exec -o runs it in a throwaway snapshot at the tip."""
+    f = project_fixture(tmp)
+    f.name = 'cmk'
+    f.add_project('cmk', seed_extra='cmake -G Ninja -S . -B build/cmk -DCMAKE_BUILD_TYPE=Release >/dev/null',
+                  files={'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.20)\nproject(p CXX)\nadd_library(liba SHARED lib.cpp)\n',
+                         'lib.cpp': 'int g();\nint f() { return g(); }\n'})
+    f.canonical = f.projects / 'cmk.git'
+    good(f.run_land(f.side('lib.cpp', 'int g(); int k();\nint f() { return g() + k(); }\n', 'k'), 'all'))
+    entry = f.tmp / 'entry.sh'
+    entry.write_text(f'#!/bin/sh\n[ "$1" = --exec ] && shift\nexec {f.bs} exec -project cmk "$@"\n')
+    entry.chmod(0o755)
+    census = Path(__file__).resolve().parent / 'nmcensus.sh'
+    before = f.p.names()
+    out = f.tmp / 'census'
+    r = subprocess.run([census, out, 'cmk'], env=dict(f.d.env, OVERLAY_LAND=str(entry)), text=True, capture_output=True)
+    good(r)
+    assert (out / 'cmk-syms-liba.txt').read_text().split() == ['_Z1gv', '_Z1kv'], (out / 'cmk-syms-liba.txt').read_text()
+    wait_for(lambda: f.p.names() == before, f'a snapshot was kept: {set(f.p.names()) ^ set(before)}', 10)
+    print('PASS: nmcensus.sh censuses the tip in a throwaway snapshot through the client; results extracted by the caller; no snapshot kept', flush=True)
+    r = subprocess.run([census, out, 'cmk'], env=f.d.env, text=True, capture_output=True)
+    assert r.returncode == 2 and 'OVERLAY_LAND' in r.stderr, r.stderr
+    print('PASS: nmcensus.sh without OVERLAY_LAND is a configuration error (exit 2)', flush=True)
+    f.d.stop()
 
 
 @scenario
 def daemon_project(tmp):
-    """Through the daemon: allow-list, seed, land with a thin pack into the canonical repo, client mirror, exec -o, client hangup."""
+    """Through the daemon: allow-list, up, land with a thin pack, exec -o, client hangup, a seeding client's death."""
     f = project_fixture(tmp)
-    tmp, p, d, git, genv, projects, canonical, warm, user = f.tmp, f.p, f.d, f.git, f.genv, f.projects, f.canonical, f.warm, f.user
-
+    tmp, p, d = f.tmp, f.p, f.d
     for argv in (['serve'], ['init', '-config', '/x'], ['run', '--', 'true'], ['remove', '-apply', 'x'], ['pin', 'x', '--', 'true'],
                  ['train', '-name', 'x', '--', 'true'], ['archive', '-o', '/x', 'y'], ['list', '-config', str(p.config)],
                  ['sweep', '-apply', '-everything'], ['mount-worker', '/x', '[]', 'null', 'true']):
         reply = d.raw(argv)
         assert reply['exit'] == 2 and 'not allowed' in reply['error'], (argv, reply)
-    assert d.raw(['status'], extra=1)['exit'] == 2  # extra descriptors only for land
+    assert d.raw(['status'], extra=1)['exit'] == 2  # extra descriptors only for land and up
     good(d.client('list'))
     refusals = [r for r in map(json.loads, p.log.read_text().splitlines()) if r.get('msg') == 'client request refused']
     assert len(refusals) == 11 and all(r['peer_uid'] == os.getuid() and r['peer_pid'] > 0 for r in refusals), refusals
     print('PASS: daemon refuses serve, init, run, remove -apply, pin, train, archive, -config, sweep -everything, mount-worker; audit names peer uid/pid', flush=True)
 
-    good(d.client('seed', '-project', 'p'))
-    base = git(canonical, 'rev-parse', 'main')
-    assert good(p.cli('generation', '-project', 'p')).strip() == f'p.git-{base}'
-    seeded_head = f.tmp / 'seeded-head'
-    good(d.client('exec', '-project', 'p', '-o', str(seeded_head), '--', 'sh', '-c',
-                  'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/obj"'))
-    assert (seeded_head / 'head').read_text().strip() == base and (seeded_head / 'obj').read_text() == 'a1\n'
-    assert warm.stat().st_mode & 0o777 == 0o700 and not any(warm.iterdir())
-    print('PASS: seed checks out canonical main, configures and builds it in a snapshot at the warm path; the warm path stays an empty 0700 mount point', flush=True)
+    base = f.main()
+    assert good(p.cli('generation', '-project', 'p')).strip() == f.snap(base)
+    out = f.exec_out('git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/obj"')
+    assert (out / 'head').read_text().strip() == base and (out / 'obj').read_text() == 'a1\n'
+    assert f.warm.stat().st_mode & 0o777 == 0o700 and not any(f.warm.iterdir())
+    print('PASS: up seeds the published tip in a snapshot at the build path with the project\'s seed; the build path stays an empty 0700 mount point', flush=True)
 
     worker = tmp / 'worker'
-    git(user, 'worktree', 'add', '-q', '-b', 'w', worker)
+    f.git(f.user, 'worktree', 'add', '-q', '-b', 'wk', worker, 'origin/published')
     (worker / 'src/a.c').write_text('a2\n')
-    git(worker, 'commit', '-qam', 'good')
-    change = git(worker, 'rev-parse', 'HEAD')
-    r = d.client('land', '-project', 'p', 'HEAD', 'src/a.c', cwd=worker)
+    f.git(worker, 'commit', '-qam', 'good')
+    change = f.git(worker, 'rev-parse', 'HEAD')
+    r = f.run_land('HEAD', 'src/a.c', cwd=worker)
     good(r)
-    published = git(canonical, 'rev-parse', 'main')
-    assert published != base and git(canonical, 'rev-parse', 'main^') == base and git(canonical, 'show', 'main:src/a.c') == 'a2'
-    assert git(canonical, 'cat-file', '-t', change) == 'commit'
-    assert git(user, 'rev-parse', 'main') == published and (user / 'src/a.c').read_text() == 'a2\n', r.stderr
-    assert 'mirrored refs/heads/main' in r.stderr, r.stderr
-    print('PASS: land through the socket: thin pack into the canonical repo, published there; client fast-forwarded its repo and checkout', flush=True)
-
-    (worker / 'src/b.c').write_text('')
-    git(worker, 'commit', '-qam', 'truncated')
-    r = d.client('land', '-project', 'p', 'HEAD', 'src/b.c', cwd=worker)
-    assert r.returncode == 1 and 'turns non-empty files into empty ones: src/b.c' in r.stderr, r.stderr
-    assert git(canonical, 'rev-parse', 'main') == published
-    print('PASS: a change that empties a non-empty file is refused, naming it', flush=True)
+    published = f.main()
+    assert r.stdout.strip() == published and published != base and f.show('src/a.c') == 'a2\n'
+    assert f.git(f.canonical, 'cat-file', '-t', change) == 'commit'
+    print('PASS: land through the socket: thin pack into the canonical repo, published there, OID printed', flush=True)
 
     out = tmp / 'out'
     r = d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-ec',
@@ -1414,63 +1353,34 @@ def daemon_project(tmp):
     good(r)
     assert (out / 'head').read_text().strip() == published and (out / 'backend').read_text() == '' and (out / 'a.c').read_text() == 'a2\n'
     assert 'hi' in r.stderr and r.stdout == '', (r.stdout, r.stderr)
-    assert out.stat().st_uid == os.getuid()
     print('PASS: exec -o: results come back as a tar stream extracted by the client; the build sees an empty backend', flush=True)
 
-    git(worker, 'reset', '-q', '--hard', 'HEAD^')
-    (worker / 'src/b.c').write_text('b2\n')
-    git(worker, 'commit', '-qam', 'slow')
-    client = d.client('land', '-project', 'p', 'HEAD', 'gate', cwd=worker, background=True,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    deadline = time.monotonic() + 20
-    while not (tmp / 'gate.started').exists():
-        assert client.poll() is None and time.monotonic() < deadline, f'gate did not start: {client.poll()} {client.stderr.read() if client.poll() is not None else ""}'
-        time.sleep(0.02)
+    client = f.start(f.side('src/b.c', 'b2\n', 'slow'), 'gate')
+    f.wait_started('gate', client)
     assert any(name.startswith('build-') for name in p.names())
-    builders = processes_mentioning(f'{tmp}/gate')
-    assert builders, 'no build process found waiting on the gate'
-    assert any(b'request-supervisor' in Path(f'/proc/{pid}/cmdline').read_bytes() for pid in processes_mentioning('request-supervisor')
-               if str(d.proc.pid) == Path(f'/proc/{pid}/stat').read_text().split(') ')[1].split()[1]), 'the request does not run under a supervisor'
-    client.kill()
+    assert processes_mentioning(f'{tmp}/gate'), 'no build process found waiting on the gate'
+    assert request_supervisors(d.proc.pid), 'the request does not run under a supervisor'
+    os.killpg(client.pid, 9)
     client.wait()
-    deadline = time.monotonic() + 15
-    while processes_mentioning(f'{tmp}/gate') or any(n.startswith('build-') for n in p.names()):
-        assert time.monotonic() < deadline, (processes_mentioning(f'{tmp}/gate'), p.names())
-        time.sleep(0.05)
-    assert git(canonical, 'rev-parse', 'main') == published
+    wait_for(lambda: not processes_mentioning(f'{tmp}/gate') and not any(n.startswith('build-') for n in p.names()),
+             f'build left: {processes_mentioning(f"{tmp}/gate")} {p.names()}', 15)
+    assert f.main() == published
     assert 'client hung up; terminating its command' in d.err.read_text()
     p.consistent_with(d.err)
-    print('PASS: SIGKILL of the client: the daemon terminates the build, its active snapshot is removed, main unchanged', flush=True)
+    print('PASS: SIGKILL of the client: the daemon terminates the build, its active snapshot is removed, the line unchanged', flush=True)
 
-    # A seed runs the configure command outside any snapshot, under bash: only
-    # signalling the whole process group stops it when the client dies.
-    subprocess.run(['git', 'clone', '-q', '--bare', canonical, projects / 'slow.git'], env=genv, check=True)
-    (projects / 'slow.env').write_text((projects / 'p.env').read_text().replace(str(warm), str(tmp / 'warm-slow')).replace(
-        'OVERLAY_LAND_CONFIGURE=', f'OVERLAY_LAND_CONFIGURE=touch {tmp}/seedgate.started; while [ ! -e {tmp}/seedgate ]; do sleep 0.05; done; '))
-    client = d.client('seed', '-project', 'slow', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 20
-    while not (tmp / 'seedgate.started').exists():
-        assert client.poll() is None and time.monotonic() < deadline, 'slow configure did not start'
-        time.sleep(0.02)
+    client = f.add_project('slow', seed_extra=f'touch {tmp}/seedgate.started; while [ ! -e {tmp}/seedgate ]; do sleep 0.05; done',
+                           background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_for(lambda: (tmp / 'seedgate.started').exists() or client.poll() is not None, 'slow seed did not start', 30)
+    assert client.poll() is None
     client.kill()
     client.wait()
-    deadline = time.monotonic() + 15
     try:
-        while processes_mentioning(f'{tmp}/seedgate'):
-            assert time.monotonic() < deadline, ('configure outlived its client', processes_mentioning(f'{tmp}/seedgate'))
-            time.sleep(0.05)
+        wait_for(lambda: not processes_mentioning(f'{tmp}/seedgate'), 'the seed outlived its client', 15)
     finally:
-        (tmp / 'seedgate').touch()  # releases a configure that outlived its client (negative control)
-        release = time.monotonic() + 5
-        while processes_mentioning(f'{tmp}/seedgate') and time.monotonic() < release:
-            time.sleep(0.05)
-    print('PASS: SIGKILL of a seeding client stops its configure command (the whole process group is terminated)', flush=True)
+        (tmp / 'seedgate').touch()
+    print('PASS: SIGKILL of a client bringing a project up stops its seed', flush=True)
     d.stop()
-
-
-def seeded(f):
-    good(f.d.client('seed', '-project', 'p'))
-    return f.git(f.canonical, 'rev-parse', 'main')
 
 
 def wait_for(predicate, what, seconds=15):
@@ -1482,21 +1392,12 @@ def wait_for(predicate, what, seconds=15):
 
 @scenario
 def review_r1_adapter_mode(tmp):
-    """R1: a client cannot choose the adapter's mode through land's arguments; land takes a full OID and plain target names."""
+    """R1: a client cannot choose the adapter's mode through land's arguments; land takes a full OID, its arguments are opaque."""
     f = project_fixture(tmp)
-    tip = seeded(f)
+    tip = f.main()
     planted = f.tmp / 'planted'
     reply = f.d.raw(['land', '-project', 'p', '--', '--exec', '-o', str(planted), '--', 'sh', '-c', 'echo x > "$OVERLAY_LAND_OUT/x"'])
-    assert not planted.exists(), ('land ran --exec -o into a client-chosen directory as the service', reply)
-    evil = f.tmp / 'evil'
-    subprocess.run(['git', 'clone', '-q', f.canonical, evil], env=f.genv, check=True)
-    (evil / 'src/a.c').write_text('unverified\n')
-    f.git(evil, 'commit', '-qam', 'unverified')
-    reply = f.d.raw(['land', '-project', 'p', '--', '--mirror', str(evil), 'refs/heads/main'])
-    assert f.git(f.canonical, 'rev-parse', 'main') == tip, ('land ran --mirror and moved canonical main without a build', reply)
-    reply = f.d.raw(['land', '-project', 'p', '--', '--sweep', '-apply', '-everything'])
-    assert reply['exit'] == 2, ('land ran --sweep -apply -everything', reply)
-    # Well-formed land requests (four descriptors, a valid if empty pack) with bad fields.
+    assert reply['exit'] == 2 and not planted.exists(), reply
     empty_pack = f.tmp / 'empty.pack'
     empty_pack.write_bytes(subprocess.run(['git', '-C', f.canonical, 'pack-objects', '--stdout', '-q'], stdin=subprocess.DEVNULL,
                                           capture_output=True, check=True).stdout)
@@ -1508,23 +1409,22 @@ def review_r1_adapter_mode(tmp):
             sock.close()
         return reply
 
-    for args in (['--', '--exec', '-o', str(planted), '--', 'true'], ['HEAD', 'all'], [tip[:12], 'all'], [tip, '-x'], [tip, '../x'],
-                 [tip, 'src/../../x'], [tip], ['-pilot=1', tip, 'all']):
+    for args in (['HEAD', 'all'], [tip[:12], 'all'], ['-pilot=1', tip, 'all'], ['--', tip]):
         reply = land(*args)
         assert reply['exit'] == 2, (args, reply)
-    assert not planted.exists()
-    for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p', 'x']):
+    change = f.side('src/a.c', 'r1\n', 'r1')
+    for args in (['--exec', '-o', str(planted), '--', 'true'], ['--mirror', str(f.tmp), 'refs/heads/published'], ['--sweep', '-apply', '-everything']):
+        r = f.run_land(change, *args)
+        assert r.returncode != 0 and not planted.exists() and f.main() == tip, (args, r.returncode, r.stderr[-300:])
+    assert (f.tmp / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
+    for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
-    # Below the daemon's checks too: land never lets its arguments pick the adapter's mode.
-    r = subprocess.run([f.bs, 'land', '-config', f.p.config, '-project', 'p', '--', '--mirror', evil, 'refs/heads/main'],
+    # Below the daemon's checks too: land's arguments never pick the adapter's mode.
+    r = subprocess.run([f.bs, 'land', '-config', f.p.config, '-project', 'p', '--', '--exec', '--', 'touch', str(planted)],
                        env=f.p.env, text=True, capture_output=True)
-    assert r.returncode != 0 and f.git(f.canonical, 'rev-parse', 'main') == tip, ('land ran --mirror from its arguments', r.stderr[-500:])
-    print('PASS: R1 land refuses adapter modes, non-OID commits, option-like or path-escaping targets; exec has no service-side -o', flush=True)
-
-
-COVERS = ('backend', 'state', 'run', 'log', 'projects')
-
+    assert r.returncode != 0 and not planted.exists(), ('land ran --exec from its arguments', r.stderr[-500:])
+    print('PASS: R1 land refuses non-OID commits and option-like flags; mode-like arguments reach verify as arguments; exec has no service-side -o', flush=True)
 
 @scenario
 def review_r2_locked_covers(tmp):
@@ -1554,52 +1454,48 @@ def review_r3_client_cannot_write(tmp):
     f = project_fixture(tmp)
     tip = seeded(f)
     good(f.p.cli('run', '-commit', 'decoy', '--', 'true'))
-    for argv in (['root', 'p.refs.heads.main', 'decoy'], ['sweep', '-apply'], ['remove', '-apply', f'p.git-{tip}'],
+    for argv in (['root', 'p.refs.heads.main', 'decoy'], ['sweep', '-apply'], ['remove', '-apply', f.snap(tip)],
                  ['pause', '-reason', 'x'], ['resume']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
     good(f.d.client('sweep'))
     good(f.d.client('status'))
-    assert f'p.git-{tip}' in f.p.names() and not f.p.state.joinpath('paused').exists()
+    assert f.snap(tip) in f.p.names() and not f.p.state.joinpath('paused').exists()
     print('PASS: R3 root NAME SNAPSHOT, sweep -apply, remove, pause and resume are refused through the socket; queries work', flush=True)
 
 
 @scenario
 def review_r4_seed_sandbox(tmp):
-    """R4: seed builds inside the build sandbox, and concurrent seeds of one project are serialized."""
+    """R4: the seed builds inside the build sandbox, and concurrent ups of one new project seed it once."""
     f = project_fixture(tmp)
-    f.add_project('leak', configure_prefix=f'mkdir -p build; ls -A {f.p.state} > build/leak.txt; ')
-    good(f.d.client('seed', '-project', 'leak'))
+    f.add_project('leak', seed_extra=f'mkdir -p build; ls -A {f.p.state} > build/leak.txt')
     out = f.tmp / 'leakout'
     good(f.d.client('exec', '-project', 'leak', '-o', str(out), '--', 'sh', '-c', 'cp build/leak.txt "$OVERLAY_LAND_OUT/"'))
-    assert (out / 'leak.txt').read_text() == '', ('seed configure saw the state directory', (out / 'leak.txt').read_text())
+    assert (out / 'leak.txt').read_text() == '', ('seed saw the state directory', (out / 'leak.txt').read_text())
     gate = f.tmp / 'cfggate'
-    f.add_project('slow', configure_prefix=f'mktemp {f.tmp}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done; ')
-    seeds = [f.d.client('seed', '-project', 'slow', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-             for _ in range(2)]
+    src = f.source('slow', seed_extra=f'mktemp {f.tmp}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
+    file, path = f.yml('slow')
+    ups = [f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+           for _ in range(2)]
     try:
-        wait_for(lambda: list(f.tmp.glob('cfg.*')) or any(seed.poll() is not None for seed in seeds),
-                 'no seed started its configure')
-        ended = [seed.stderr.read() for seed in seeds if seed.poll() is not None]
-        assert not ended, ('a seed ended before configuring', ended)
+        wait_for(lambda: list(f.tmp.glob('cfg.*')) or any(u.poll() is not None for u in ups), 'no up started its seed', 30)
+        ended = [u.stderr.read() for u in ups if u.poll() is not None]
+        assert not ended, ('an up ended before seeding', ended)
         time.sleep(1)
         started = len(list(f.tmp.glob('cfg.*')))
-        assert started == 1, f'{started} seeds of one project configured at the same time'
+        assert started == 1, f'{started} seeds of one project ran at the same time'
     finally:
         gate.touch()
-    for seed in seeds:
-        assert seed.wait(60) == 0, seed.stderr.read()
-    print('PASS: R4 seed configure runs in the sandbox (state invisible); two seeds of one project run one after the other', flush=True)
-
+    for u in ups:
+        assert u.wait(60) == 0, u.stderr.read()
+    assert len(list(f.tmp.glob('cfg.*'))) == 1
+    print('PASS: R4 the seed runs in the sandbox (state invisible); two concurrent ups of one project seed it once', flush=True)
 
 @scenario
 def review_projects_isolated(tmp):
-    """Two projects sharing history in one pipeline keep their own snapshots, named roots and trains."""
+    """Two projects sharing history in one pipeline keep their own snapshots and trains."""
     f = project_fixture(tmp)
-    f.add_project('q', configure_prefix='mkdir -p build; echo q > build/who; ')
-    good(f.d.client('seed', '-project', 'p'))
-    r = f.d.client('seed', '-project', 'q')
-    assert r.returncode == 0, ('seeding a second project with the same tip failed', r.stderr[-800:])
+    f.add_project('q', seed_extra='mkdir -p build; echo q > build/who')
     for project, expected in (('p', 'none'), ('q', 'q')):
         out = f.tmp / f'who-{project}'
         good(f.d.client('exec', '-project', project, '-o', str(out), '--', 'sh', '-c',
@@ -1607,16 +1503,15 @@ def review_projects_isolated(tmp):
         assert (out / 'who').read_text().strip() == expected, (project, (out / 'who').read_text())
     print('PASS: projects p and q with a shared tip are seeded separately; each exec sees its own tree', flush=True)
 
-
 @scenario
 def review_r5_reaping(tmp):
     """R5: after the client dies, no process of its request survives, not even one that left the session and ignores SIGTERM."""
     f = project_fixture(tmp, cleanup_timeout=2)
     marker = f'r5marker-{os.getpid()}'
     gate = f.tmp / 'r5gate'
-    f.add_project('stray', configure_prefix=f'trap "" TERM; setsid sh -c \'trap "" TERM; while :; do sleep 0.2; done # {marker}\' & '
-                                            f'touch {f.tmp}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done; ')
-    client = f.d.client('seed', '-project', 'stray', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    client = f.add_project('stray', seed_extra=f'trap "" TERM; setsid sh -c \'trap "" TERM; while :; do sleep 0.2; done # {marker}\' & '
+                                               f'touch {f.tmp}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done',
+                           background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_for(lambda: (f.tmp / 'r5.started').exists(), 'stray configure did not start', 30)
         wait_for(lambda: processes_mentioning(marker), 'stray process did not appear')
@@ -1739,7 +1634,7 @@ def review_r6_request_limits(tmp):
             peer.close()
     wait_for(lambda: f.d.client('status').returncode == 0, 'daemon does not serve after the peers left')
     with open(os.devnull, 'r+b') as null:
-        sock = f.d.raw_fds(['status'], [null.fileno()] * 5)
+        sock = f.d.raw_fds(['status'], [null.fileno()] * 6)
         reply = json.loads(sock.makefile().readline())
         sock.close()
     assert reply['exit'] == 2, reply
@@ -1839,18 +1734,6 @@ def review_s1_prepare_cancelled_early(tmp):
 
 
 @scenario
-def review_s2_seed_resumes(tmp):
-    """S2: a seed whose snapshot of the tip was committed but whose root was not set completes on the next seed."""
-    f = project_fixture(tmp)
-    tip = f.git(f.canonical, 'rev-parse', 'main')
-    good(f.p.cli('run', '-commit', f'p.git-{tip}', '--', 'true'))  # left by a seed whose client died before the root update
-    r = f.d.client('seed', '-project', 'p')
-    assert r.returncode == 0, ('a repeated seed refused the snapshot its predecessor committed', r.stderr[-600:])
-    assert good(f.p.cli('generation', '-project', 'p')).strip() == f'p.git-{tip}'
-    print('PASS: S2 a repeated seed takes the committed snapshot of the tip and sets the root', flush=True)
-
-
-@scenario
 def review_s3_descriptor_fragments(tmp):
     """S3: descriptors sent in many fragments of one request are capped per request, not per message."""
     import socket
@@ -1941,43 +1824,6 @@ def review_s6_lease_fd(tmp):
 
 
 @scenario
-def review_t2_seed_superseded(tmp):
-    """T2: a landing published between a seed's reading of the tip and of the root: the seed must not move the root back."""
-    tmpp = Path(tmp)
-    f = project_fixture(tmp, daemon_env={'OVERLAY_LAND_TEST_PAUSE': f'seed-between-reads:{tmpp}'})
-    (tmpp / 'seed-between-reads.release').touch()
-    base = seeded(f)
-    (tmpp / 'seed-between-reads.release').unlink()
-    (tmpp / 'seed-between-reads.reached').unlink(missing_ok=True)
-    # main moves ahead of its seeded snapshot (as an out-of-band push would).
-    ahead = f.git(f.canonical, 'commit-tree', f'{base}^{{tree}}', '-p', base, '-m', 'ahead')
-    f.git(f.canonical, 'update-ref', 'refs/heads/main', ahead, base)
-    worker = f.tmp / 'worker'
-    f.git(f.user, 'fetch', '-q', f.canonical, 'main')
-    f.git(f.user, 'worktree', 'add', '-q', '-b', 'w', worker, 'FETCH_HEAD')
-    (worker / 'src/a.c').write_text('a2\n')
-    f.git(worker, 'commit', '-qam', 'landed during the seed')
-    seed = f.d.client('seed', '-project', 'p', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    land = None
-    try:
-        wait_for(lambda: (tmpp / 'seed-between-reads.reached').exists() or seed.poll() is not None,
-                 'the seed did not pause between reading the tip and the root', 20)
-        assert seed.poll() is None, seed.stderr.read()
-        land = f.d.client('land', '-project', 'p', 'HEAD', 'src/a.c', cwd=worker, background=True,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        time.sleep(2)
-    finally:
-        (tmpp / 'seed-between-reads.release').touch()
-    assert land.wait(60) == 0, land.stderr.read()[-800:]
-    assert seed.wait(60) == 0, seed.stderr.read()[-800:]
-    published = f.git(f.canonical, 'rev-parse', 'main')
-    assert published not in (base, ahead)
-    generation = good(f.p.cli('generation', '-project', 'p')).strip()
-    assert generation == f'p.git-{published}', ('the published line is not protected by the landing\'s snapshot', generation, published, ahead)
-    print('PASS: T2 a landing between the seed\'s reads keeps its root; the seed reports its result superseded', flush=True)
-
-
-@scenario
 def review_t3_unread_error_reply(tmp):
     """T3: an oversized invalid request from a client that never reads does not pin a handler."""
     import socket
@@ -1995,16 +1841,16 @@ def review_t3_unread_error_reply(tmp):
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
-    tip = f.git(f.canonical, 'rev-parse', 'main')
+    tip = f.main()
     pack = f.tmp / 'empty.pack'
     pack.write_bytes(subprocess.run(['git', '-C', f.canonical, 'pack-objects', '--stdout', '-q'], stdin=subprocess.DEVNULL,
                                     capture_output=True, check=True).stdout)
     with open(os.devnull, 'r+b') as null, open(pack, 'rb') as objects:
-        sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [objects.fileno(), null.fileno()])
+        sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [objects.fileno(), null.fileno(), null.fileno()])
         reply = json.loads(sock.makefile().readline())
         sock.close()
-    assert reply['exit'] == 2, ('a land request carrying 5 descriptors in one message was accepted', reply)
-    print('PASS: T4 five descriptors in one message are refused', flush=True)
+    assert reply['exit'] == 2, ('a land request carrying 6 descriptors in one message was accepted', reply)
+    print('PASS: T4 six descriptors in one message are refused', flush=True)
 
 
 def request_supervisors(daemon_pid):
@@ -2087,7 +1933,7 @@ def review_u1_truncated_fds_closed(tmp):
             with socket.socket(socket.AF_UNIX) as peer:
                 peer.settimeout(5)
                 peer.connect(str(f.d.control))
-                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 5)
+                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 6)
                 assert json.loads(peer.makefile().readline())['exit'] == 2
                 assert peer.recv(1) == b''
     time.sleep(0.2)
@@ -2146,26 +1992,19 @@ def review_u2_hung_prepare(tmp):
 
 @scenario
 def review_u3_stale_root(tmp):
-    """U3: a sweep protects the snapshot of a project's published tip even when a named root is stale."""
+    """U3: a sweep protects the snapshot of a project's published tip, derived from the canonical repository (no named root)."""
     f = project_fixture(tmp, maintenance_every=1000)
-    base = seeded(f)
-    worker = f.tmp / 'worker'
-    f.git(f.user, 'worktree', 'add', '-q', '-b', 'w', worker)
-    (worker / 'src/a.c').write_text('a2\n')
-    f.git(worker, 'commit', '-qam', 'landed')
-    good(f.d.client('land', '-project', 'p', 'HEAD', 'src/a.c', cwd=worker))
-    tip = f.git(f.canonical, 'rev-parse', 'main')
-    assert tip != base and f'p.git-{tip}' in f.p.names()
-    # The root write after a publication failed (or a root went stale otherwise).
-    f.p.root.joinpath('state', 'roots').mkdir(exist_ok=True)
-    good(f.p.cli('root', 'p.refs.heads.main', f'p.git-{base}'))
-    r = f.p.cli('sweep', '-apply')
-    assert f'p.git-{tip}' in f.p.names(), ('a sweep removed the published tip while a root was stale', r.stdout, r.stderr[-400:])
-    out = f.tmp / 'u3out'
-    good(f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-c', 'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"'))
+    base = f.main()
+    good(f.run_land(f.side('src/a.c', 'a2\n', 'landed'), 'src/a.c'))
+    tip = f.main()
+    assert tip != base and f.snap(tip) in f.p.names()
+    r = f.p.cli('sweep', '-apply', f.snap(base))  # a sweep whose caller read an older tip
+    assert f.snap(tip) in f.p.names(), ('a sweep removed the published tip', r.stdout, r.stderr[-400:])
+    r = f.p.cli('remove', '-apply', f.snap(tip))
+    assert r.returncode == 1 and 'project generation' in r.stderr and f.snap(tip) in f.p.names(), r.stderr
+    out = f.exec_out('git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"')
     assert (out / 'head').read_text().strip() == tip
-    print('PASS: U3 the published tip\'s snapshot survives a sweep with a stale root; exec runs at the tip', flush=True)
-
+    print('PASS: U3 the published tip\'s snapshot survives a sweep and remove; exec runs at the tip', flush=True)
 
 @scenario
 def review_proc_isolation(tmp):

@@ -61,14 +61,13 @@ type Config struct {
 	CleanupTimeoutSeconds int `json:"cleanup_timeout_seconds"`
 	// Protect lists snapshot names every sweep keeps, with their ancestry.
 	Protect []string `json:"protect"`
-	// RequiredRoots lists named roots (`root NAME SNAPSHOT`) that must exist:
-	// sweep and remove refuse while one is missing, so a state directory
-	// emptied by a cleanup cannot turn the published snapshots into garbage.
-	RequiredRoots []string `json:"required_roots"`
 	// Projects holds one bare canonical repository <project>.git and one
 	// settings file <project>.env per project served by `daemon`; empty
 	// disables the project commands (land, exec, seed, project).
 	Projects string `json:"projects,omitempty"`
+	// ProjectPaths are the directories under which a project file may put
+	// its build path (landing.path).
+	ProjectPaths []string `json:"project_paths,omitempty"`
 	// MaxClients caps the daemon's open client connections; more are
 	// refused with exit 75 at once.
 	MaxClients int `json:"max_clients"`
@@ -98,7 +97,6 @@ func (c *Config) cleanupTimeout() time.Duration {
 
 func (c *Config) leaseDir() string   { return filepath.Join(c.State, "leases") }
 func (c *Config) lockDir() string    { return filepath.Join(c.State, "locks") }
-func (c *Config) rootDir() string    { return filepath.Join(c.State, "roots") }
 func (c *Config) mountDir() string   { return filepath.Join(c.State, "mnt") }
 func (c *Config) maintLock() string  { return filepath.Join(c.lockDir(), "maintenance.lock") }
 func (c *Config) pausedFile() string { return filepath.Join(c.State, "paused") }
@@ -137,6 +135,11 @@ func (c *Config) validate() error {
 	for _, key := range []string{"root", "socket", "state", "view"} {
 		if !absolute(paths[key]) {
 			problems = append(problems, fmt.Sprintf("%s must be an absolute canonical path other than /, got %q", key, paths[key]))
+		}
+	}
+	for _, prefix := range c.ProjectPaths {
+		if !absolute(prefix) {
+			problems = append(problems, fmt.Sprintf("project_paths entry %q must be an absolute canonical path other than /", prefix))
 		}
 	}
 	if c.Projects != "" && !absolute(c.Projects) {
@@ -206,11 +209,6 @@ func (c *Config) validate() error {
 	if c.CleanupTimeoutSeconds < 1 {
 		problems = append(problems, "cleanup_timeout_seconds must be at least 1")
 	}
-	for _, name := range c.RequiredRoots {
-		if !snapshotName.MatchString(name) {
-			problems = append(problems, fmt.Sprintf("required_roots entry %q must match %s", name, snapshotName))
-		}
-	}
 	for _, name := range c.Protect {
 		if name == "" {
 			problems = append(problems, "protect must not contain empty names")
@@ -250,14 +248,14 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
-	var protect, required stringList
+	var protect, projectPaths stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
-	flags.Var(&required, "required-root", "named root that must exist before sweep or remove may run (repeatable)")
+	flags.Var(&projectPaths, "project-path", "directory under which project build paths may lie (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
 	cfg.Protect = protect
-	cfg.RequiredRoots = required
+	cfg.ProjectPaths = projectPaths
 	if flags.NArg() != 0 || !absolute(*out) {
 		return usageError{errors.New("init requires an absolute -config path and no positional arguments")}
 	}

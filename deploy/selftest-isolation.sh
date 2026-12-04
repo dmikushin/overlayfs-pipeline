@@ -4,19 +4,18 @@
 #
 # Installs this repository's HEAD as a release under /opt/NAME, provisions
 # NAME=overlayfs-pipeline-selftest with deploy/provision.sh (user, group,
-# dirs, quota, unit) and a fixture project with deploy/add-project.sh, then
+# dirs, quota, unit) and brings a fixture project up as the client (`up`), then
 # checks, as the client user (the caller, made a member of the group):
 #   store_rm        rm -rf of the snapshot store fails with EACCES
 #   warm_write      writing into the warm tree fails with EACCES
 #   canonical_write writing the canonical repository fails with EACCES
 #   private_write   writing the service's private state/config fails with EACCES
 #   build_hidden    a build command sees an empty backend and state, and cannot write the canonical repo
-#   land            a landing through the socket publishes to the canonical repo; the client mirrors it
+#   land            a landing through the socket publishes on the canonical repo's line and prints its OID
 #   hangup          SIGKILL of the client kills the build; its active snapshot is removed
 #   allowlist       the daemon refuses serve, init and remove -apply
 #   quota           the service has its own /dev/shm quota and admission reads it
 #   service_config  the service user cannot replace its config (rename over it)
-#   service_env     the service user cannot replace the project settings file
 #   release         every release file is root's and matches SHA256SUMS
 #   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
 # --negative afterwards grants the client ACL access to the store, warm tree,
@@ -114,7 +113,7 @@ mkdir -p "$work"
 # Root must never run a program found through the caller's PATH (S7, T1):
 # every tool the deployment scripts run with sudo is planted first on PATH as
 # a wrapper recording who ran it, and the caller's Go module cache is an
-# empty directory. install.sh, provision.sh and add-project.sh run with it.
+# empty directory. install.sh and provision.sh run with it.
 plant=$work/plant
 mkdir -p "$plant" "$work/empty-modcache"
 for tool in env install tar sh bash mv ln chmod chown rm cp mkdir sha256sum git go groupadd useradd usermod \
@@ -130,19 +129,19 @@ else
     install_ok=""
     "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
 fi
-planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304
+planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store"
 
-# Fixture project: two sources, a ninja manifest committed as ninja.in
-# (configured into build/host by OVERLAY_LAND_CONFIGURE), and a target `gate`
-# that blocks (a command list, so the
-# shell stays and its command line carries the marker selftest-gate).
+# Fixture project: two sources, a ninja manifest committed as tools/ninja.in,
+# its own seed (configure + build) and verify (build the named objects)
+# scripts, and a target `gate` that blocks (a command list, so the shell stays
+# and its command line carries the marker selftest-gate).
 fixture=$work/src
 git init -q -b main "$fixture"
-mkdir -p "$fixture/src"
+mkdir -p "$fixture/src" "$fixture/tools"
 printf 'a1\n' >"$fixture/src/a.c"
 printf 'b1\n' >"$fixture/src/b.c"
 printf 'build/\n' >"$fixture/.gitignore"
-cat >"$fixture/ninja.in" <<'EOF'
+cat >"$fixture/tools/ninja.in" <<'NINJA'
 rule regen
   command = touch $out
 build build.ninja: regen
@@ -154,24 +153,39 @@ build all: phony src/a.c.o src/b.c.o
 rule hold
   command = sleep 600; true selftest-gate
 build gate: hold
-EOF
+NINJA
+cat >"$fixture/tools/pipeline-seed.sh" <<'SEED'
+#!/bin/sh
+set -eu
+mkdir -p build/host
+cp tools/ninja.in build/host/build.ninja
+ninja -C build/host all
+SEED
+cat >"$fixture/tools/pipeline-verify.sh" <<'VERIFY'
+#!/usr/bin/env bash
+set -euo pipefail
+targets=()
+for target; do case $target in *.c) targets+=("$target.o") ;; *) targets+=("$target") ;; esac; done
+ninja -C build/host build.ninja >/dev/null
+ninja -C build/host "${targets[@]}"
+VERIFY
+chmod +x "$fixture/tools/pipeline-seed.sh" "$fixture/tools/pipeline-verify.sh"
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" add -A
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" -c user.name=t -c user.email=t@t commit -qm base
-cat >"$work/p.env" <<EOF
-OVERLAY_LAND_WARM=$warm
-OVERLAY_LAND_MAIN_REF=refs/heads/main
-OVERLAY_LAND_PRESETS=host
-OVERLAY_LAND_OBJECT_SUFFIXES=host=.o
-OVERLAY_LAND_SEED_TARGETS=all
-OVERLAY_LAND_CONFIGURE=mkdir -p build/host && cp ninja.in build/host/build.ninja
-EOF
-planted "$here/add-project.sh" -n "$name" p "$fixture" "$work/p.env"
-as_client "$bs" seed -project p
-say "seeded project p"
+cat >"$work/p.yml" <<YML
+version: 1
+project: p
+landing:
+  path: $warm
+  seed: tools/pipeline-seed.sh
+  verify: tools/pipeline-verify.sh
+YML
+as_client "$bs" up -f "$work/p.yml" --source "$fixture"
+say "project p is up"
 
 root_ran=$(awk '$1 == 0 {print $2}' "$work/planted.uids" 2>/dev/null | sort -u | tr '\n' ' ' || true)
 if [[ -n $install_ok && -z $root_ran ]]; then
-    record install_env 0 "install, provision and add-project as root ran no tool from the caller's PATH; the build ignored the caller's module cache"
+    record install_env 0 "install and provision as root ran no tool from the caller's PATH; the build ignored the caller's module cache"
 else
     record install_env 1 "root ran planted tools: '${root_ran}'; install without the caller's module cache ok=${install_ok:-no}: $(tail -2 "$work/install.log")"
 fi
@@ -202,19 +216,18 @@ fi
 
 # --- a landing through the socket ----------------------------------------------
 user=$work/user
+cgit() { as_client git -c safe.directory="$canonical" -C "$canonical" "$@"; }
 as_client git -c safe.directory="$canonical" clone -q "$canonical" "$user"
 as_client git -C "$user" worktree add -q -b w "$work/worker"
 printf 'a2\n' >"$work/worker/src/a.c"
 as_client git -C "$work/worker" commit -qam good
-base=$(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main)
-(cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.c) 2>"$work/land.err" || true
-published=$(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main)
-mirrored=$(as_client git -C "$user" rev-parse main)
-if [[ $published != "$base" && $(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main^) == "$base" && $mirrored == "$published" &&
-      $(cat "$user/src/a.c") == a2 ]]; then
-    record land 0 "canonical main $base -> $published; user main mirrored, checkout updated"
+base=$(cgit rev-parse refs/heads/published)
+printed=$(cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.c 2>"$work/land.err") || true
+published=$(cgit rev-parse refs/heads/published)
+if [[ $published != "$base" && $(cgit rev-parse refs/heads/published^) == "$base" && $printed == "$published" ]]; then
+    record land 0 "published line $base -> $published; land printed the published OID"
 else
-    record land 1 "canonical $base -> $published, user main $mirrored; $(tail -3 "$work/land.err")"
+    record land 1 "published line $base -> $published, printed '$printed'; $(tail -3 "$work/land.err")"
 fi
 
 # --- the client's death kills its build ----------------------------------------
@@ -243,8 +256,8 @@ if [[ -n $(service_pids_matching selftest-gate) ]]; then
     done
     left=$(service_pids_matching selftest-gate | tr '\n' ' ')
     remaining=$(as_client "$bs" list | awk '$1 ~ /^build-/ {print $1}' | tr '\n' ' ')
-    if [[ -n $active && -z $left && -z $remaining && $(as_client git -c safe.directory="$canonical" -C "$canonical" rev-parse main) == "$published" ]]; then
-        record hangup 0 "client pid $pid killed: build processes gone, active snapshot $active removed, main unchanged"
+    if [[ -n $active && -z $left && -z $remaining && $(cgit rev-parse refs/heads/published) == "$published" ]]; then
+        record hangup 0 "client pid $pid killed: build processes gone, active snapshot $active removed, published line unchanged"
     else
         record hangup 1 "after killing client $pid: build pids '$left', active snapshots '$remaining' (was '$active')"
     fi
@@ -282,7 +295,6 @@ service_cannot_replace() { # CHECK FILE
     "${S[@]}" sh -c 'rm -f "$1"/.probe.*' clean "$home/private"
 }
 service_cannot_replace service_config "$config"
-service_cannot_replace service_env "$home/projects/p.env"
 release=$(readlink -f "$prefix/current")
 owners=$(stat -c %U "$release" "$release"/* | sort -u | tr '\n' ' ')
 if [[ $owners == "root " ]] && (cd "$release" && sha256sum --quiet --strict -c SHA256SUMS); then

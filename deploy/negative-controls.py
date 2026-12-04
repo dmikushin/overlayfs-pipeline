@@ -34,17 +34,12 @@ MUTANTS = {
     'no_flag_check': ('daemon.go', '\t\t\treturn fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)', '\t\t\tcontinue',
                       ['daemon_project']),
     'no_descriptor_count': ('daemon.go', '\tif extra != schema.extra {', '\tif false && extra != schema.extra {', ['daemon_project']),
-    'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 2 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
+    'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 1 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
                                ['review_r1_adapter_mode']),
-    'adapter_mode_from_arguments': ('project.go', '\targs := []string{"--land"}', '\targs := []string{}', ['review_r1_adapter_mode']),
-    'root_write_allowed': ('daemon.go', '\t"root":  {positional: onlyNames("root name", 1, 1)},', '\t"root":  {positional: onlyNames("root name", 1, 2)},',
-                           ['review_r3_client_cannot_write']),
-    'sweep_apply_allowed': ('daemon.go', '\t"sweep": {positional: onlyNames("root", 0, 64)},', '\t"sweep": {bools: []string{"apply"}, positional: onlyNames("root", 0, 64)},',
-                            ['review_r3_client_cannot_write']),
+    'adapter_mode_from_arguments': ('project.go', 'return p.adapter(append([]string{"--land"}, positional...)...)', 'return p.adapter(positional...)', ['review_r1_adapter_mode']),
     # R4 and project namespaces.
     'no_seed_lock': ('overlay-land.sh', '    flock 8\n', '', ['review_r4_seed_sandbox']),
-    'no_project_namespace': ('project.go', ' "OVERLAY_LAND_NAMESPACE="+p.name,', '', ['review_projects_isolated']),
-    'no_warm_chmod': ('overlay-land.sh', '    chmod 0700 "$warm"\n', '', ['daemon_project']),
+    'no_path_chmod': ('overlay-land.sh', '    chmod 0700 "$path"\n', '', ['daemon_project']),
     # R5: request supervisor.
     'reaper_not_at_start': ('reaper.go', '\tr.trigger()\n\tgo func() {', '\tgo func() {', ['review_u2_reap_after_daemon_kill']),
     'reaper_not_after_request': ('daemon.go', '\treap.trigger()\n', '\t_ = reap\n', ['review_u2_hung_prepare']),
@@ -80,14 +75,26 @@ MUTANTS = {
                                    ['review_r7_prepare_compensation']),
     'prepare_cancellable': ('publication.go', 'context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())', 'context.WithTimeout(ctx, cfg.lockTimeout())',
                             ['review_s1_prepare_cancelled_early']),
+    # Part V: project files.
+    'project_file_unknown_keys': ('project.go', '\tdecoder.KnownFields(true)\n', '', ['compose_project_file']),
+    'path_prefix_unchecked': ('project.go', 'return strings.HasPrefix(l.Path, prefix+"/") }) {', 'return true }) {', ['compose_project_file']),
+    'hook_dotdot_allowed': ('project.go', ' || slices.Contains(strings.Split(hook.value, "/"), "..")', '', ['compose_project_file']),
+    'worktree_accepted': ('project.go', '\tif file.Worktree != nil {', '\tif false {', ['compose_project_file']),
+    'path_overlap_allowed': ('project.go', '\t\t\t\tif own != "" && own != "." && (', '\t\t\t\tif false && (', ['compose_project_file']),
+    'no_reseed_on_change': ('compose.go', '\t\tepoch++\n', '', ['compose_project_file']),
+    'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
+    'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),
+    'land_when_down': ('project.go', '\tif p.state.Down {', '\tif false {', ['compose_project_file']),
+    'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
+                          '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
+    'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),
+    'land_prints_nothing': ('overlay-land.sh', '\ngit -C "$repo" rev-parse --verify "$ref"\n', '\ntrue\n', ['compose_land']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10
     'no_quarantine': ('project.go', '\tindex.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)\n', '',
                       ['review_r10_pack_cleanup']),
     # Round one.
-    'no_empty_file_refusal': ('overlay-land.sh', 'if [[ -n $emptied ]]; then', 'if false; then', ['daemon_project']),
-    'no_client_mirror': ('project.go', '\t\terr = mirror.Run()', '\t\terr = nil', ['daemon_project']),
     'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {', ['daemon_project']),
 }
 
