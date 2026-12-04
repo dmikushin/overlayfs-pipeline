@@ -1497,6 +1497,10 @@ def review_r1_adapter_mode(tmp):
                  ['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p', 'x']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
+    # Below the daemon's checks too: land never lets its arguments pick the adapter's mode.
+    r = subprocess.run([f.bs, 'land', '-config', f.p.config, '-project', 'p', '--', '--mirror', evil, 'refs/heads/main'],
+                       env=f.p.env, text=True, capture_output=True)
+    assert r.returncode != 0 and f.git(f.canonical, 'rev-parse', 'main') == tip, ('land ran --mirror from its arguments', r.stderr[-500:])
     print('PASS: R1 land refuses adapter modes, non-OID commits, option-like or path-escaping targets; exec has no service-side -o', flush=True)
 
 
