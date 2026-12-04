@@ -27,7 +27,7 @@ MUTANTS = {
                            '', ['daemon_project']),
     'hangup_signals_child_only': ('daemon.go', '\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGTERM)', '\t_ = unix.Kill(cmd.Process.Pid, unix.SIGTERM)',
                                   ['daemon_project']),
-    'no_allow_list': ('daemon.go', '\tif !slices.Contains(clientCommands, argv[0]) {', '\tif false {',
+    'no_allow_list': ('daemon.go', '\tif !slices.Contains(clientCommands, argv[0]) {', '\tif _ = slices.Contains(clientCommands, argv[0]); false {',
                       ['daemon_project']),
     'no_config_flag_refusal': ('daemon.go', '\tif flagBefore(argv[1:], "config") {', '\tif false {',
                                ['daemon_project']),
