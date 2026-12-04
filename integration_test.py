@@ -2043,14 +2043,28 @@ def review_t5_request_reclaim(tmp):
     seeded(f)
 
     def mid_prepare(kill):
-        client = f.d.client('exec', '-project', 'p', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        client = f.d.client('exec', '-project', 'p', '--', 'sleep', '20', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         for line in client.stderr:
             if 'preparing build' in line:
                 break
         else:
             raise AssertionError(('the request never reached Prepare', client.wait()))
+        time.sleep(0.3)  # the Prepare request has reached the server, which holds it (slow-prepare)
         kill(client)
         client.wait(30)
+        def survivors():
+            found = []
+            for pid in processes_mentioning(str(f.tmp)):
+                try:
+                    if any(w in Path(f'/proc/{pid}/cmdline').read_bytes() for w in (b'\0pin\0', b'\0run\0')):
+                        found.append(pid)
+                except OSError:
+                    pass
+            return found
+        deadline = time.monotonic() + 5
+        while survivors() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not survivors(), ('processes of the request outlived it', survivors())
         deadline = time.monotonic() + 12
         while [n for n in f.p.names() if n.startswith('build-')] and time.monotonic() < deadline:
             time.sleep(0.1)
