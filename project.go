@@ -704,9 +704,9 @@ func execLock(cfg *Config, name string, how int, timeout time.Duration) (*os.Fil
 }
 
 // exec runs a command at the project's tip while the project is up: it holds
-// the exec lock shared (down waits for it exclusively), refuses a project
-// that is down, and cancels the command (SIGTERM, then SIGKILL after
-// cleanup_timeout_seconds) as soon as the project goes down.
+// the exec lock shared (down waits for it exclusively) and cancels the
+// command (SIGTERM, then SIGKILL after cleanup_timeout_seconds) as soon as
+// it sees the project down, which for a project already down is at once.
 func (p *project) exec(ctx context.Context, args []string) error {
 	lock, err := execLock(p.cfg, p.name, unix.LOCK_SH, p.cfg.lockTimeout())
 	if err != nil {
@@ -716,9 +716,6 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	isDown := func() bool {
 		current, err := loadProject(p.cfg, p.name)
 		return err != nil || current.state.Down
-	}
-	if isDown() {
-		return refusal{fmt.Errorf("project %s is down (run up)", p.name)}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -748,7 +745,7 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	err = cmd.Wait()
 	select {
 	case <-wentDown:
-		return refusal{fmt.Errorf("project %s went down; exec cancelled", p.name)}
+		return refusal{fmt.Errorf("project %s is down (run up); exec cancelled", p.name)}
 	default:
 	}
 	return err
