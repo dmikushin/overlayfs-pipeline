@@ -105,6 +105,12 @@ MUTANTS = {
                                         ['review_x1_lock_order']),
     'activation_without_maintenance': ('compose.go', '\t\tmaint, err := lockMaintenance(cfg, unix.LOCK_SH)\n', '\t\tmaint, err := os.Open(os.DevNull)\n', ['review_x2_sweep_vs_epoch_activation']),
     'publish_ignores_down': ('overlay-land.sh', '[[ $(sed -n \'s/^down=//p\' <<<"$record") == false ]] || {', '[[ -n x ]] || {', ['review_x4_publish_after_down']),
+    # Round 8.
+    'noop_up_takes_locks': ('compose.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch {', '\tif false {',
+                            ['review_y1_up_behind_maintenance']),
+    'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
+                              ['review_y1_up_behind_maintenance']),
+    'sweep_unbounded': ('gc.go', '\t\tif ctx.Err() != nil {\n\t\t\tresult.Left', '\t\tif false {\n\t\t\tresult.Left', ['review_y3_sweep_bound']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10
