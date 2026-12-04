@@ -337,7 +337,9 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	buf := make([]byte, 64<<10)
 	// Received descriptors are close-on-exec (Go reads with MSG_CMSG_CLOEXEC),
 	// so no other request's command inherits this client's pipes.
-	oob := make([]byte, unix.CmsgSpace(maxDescriptors*4))
+	// CmsgLen, not CmsgSpace: the alignment padding of CmsgSpace would admit
+	// one more descriptor without truncation.
+	oob := make([]byte, unix.CmsgLen(maxDescriptors*4))
 	for !bytes.Contains(data, []byte{'\n'}) {
 		n, oobn, flags, _, err := conn.ReadMsgUnix(buf, oob)
 		// Every delivered descriptor is taken over (and closed by the caller)

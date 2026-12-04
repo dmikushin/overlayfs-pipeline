@@ -33,12 +33,11 @@ MUTANTS = {
                       ['daemon_project']),
     'no_flag_check': ('daemon.go', '\t\t\treturn fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)', '\t\t\tcontinue',
                       ['daemon_project']),
-    'no_descriptor_count': ('daemon.go', '\tif extra != schema.extra {', '\tif false && extra != schema.extra {', ['daemon_project']),
+    'no_descriptor_count': ('daemon.go', '!slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {', 'false {', ['daemon_project']),
     'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 1 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
                                ['review_r1_adapter_mode']),
     'adapter_mode_from_arguments': ('project.go', 'return p.adapter(append([]string{"--land"}, positional...)...)', 'return p.adapter(positional...)', ['review_r1_adapter_mode']),
     # R4 and project namespaces.
-    'no_seed_lock': ('overlay-land.sh', '    flock 8\n', '', ['review_r4_seed_sandbox']),
     'no_path_chmod': ('overlay-land.sh', '    chmod 0700 "$path"\n', '', ['daemon_project']),
     # R5: request supervisor.
     'reaper_not_at_start': ('reaper.go', '\tr.trigger()\n\tgo func() {', '\tgo func() {', ['review_u2_reap_after_daemon_kill']),
@@ -81,6 +80,7 @@ MUTANTS = {
     'hook_dotdot_allowed': ('project.go', ' || slices.Contains(strings.Split(hook.value, "/"), "..")', '', ['compose_project_file']),
     'worktree_accepted': ('project.go', '\tif file.Worktree != nil {', '\tif false {', ['compose_project_file']),
     'path_overlap_allowed': ('project.go', '\t\t\t\tif own != "" && own != "." && (', '\t\t\t\tif false && (', ['compose_project_file']),
+    'up_unlocked': ('compose.go', '\tlock, err := lockProject(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n', '', ['review_r4_seed_sandbox']),
     'no_reseed_on_change': ('compose.go', '\t\tepoch++\n', '', ['compose_project_file']),
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
     'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),

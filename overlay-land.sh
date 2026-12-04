@@ -49,9 +49,7 @@ if [[ ${1:-} == --seed ]]; then
     # require a clean tree, commit <prefix><tip>. That snapshot then is the
     # project's generation (derived by `build-snapshotter generation` from the
     # canonical repository; no named root). The build path itself stays an
-    # empty mount point. Seeds of one project run one at a time.
-    exec 8>>"$OVERLAY_LAND_LOCK.seed"
-    flock 8
+    # empty mount point. (`up`, the only caller, holds the project's lock.)
     mkdir -p "$path"
     chmod 0700 "$path"
     tip=$(git -C "$repo" rev-parse --verify "$ref^{commit}")

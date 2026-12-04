@@ -797,6 +797,7 @@ VERIFY_SCRIPT = r'''#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\0' "$@" > {tmp}/verify.args
 targets=("$@")
+[ $# -gt 0 ] || targets=(all)
 for preset in linux windows; do
     ext=.o
     [ "$preset" = windows ] && ext=.obj
@@ -973,7 +974,7 @@ def seeded(f):
 @scenario
 def compose_project_file(tmp):
     """Project files: strict validation, up is idempotent, a changed seed reseeds, down/up, ps, config, logs, client limits."""
-    f = project_fixture(tmp)
+    f = project_fixture(tmp, publication_wait=20)
     file, path = f.yml('p')
     r = f.d.client('up', '-f', str(file))
     assert r.returncode == 0 and 'up to date' in r.stdout, (r.stdout, r.stderr)
@@ -1841,28 +1842,14 @@ def review_t3_unread_error_reply(tmp):
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
-    tip = f.main()
-    pack = f.tmp / 'empty.pack'
-    pack.write_bytes(subprocess.run(['git', '-C', f.canonical, 'pack-objects', '--stdout', '-q'], stdin=subprocess.DEVNULL,
-                                    capture_output=True, check=True).stdout)
-    with open(os.devnull, 'r+b') as null, open(pack, 'rb') as objects:
-        sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [objects.fileno(), null.fileno(), null.fileno()])
+    file, path = f.yml('p')
+    with open(os.devnull, 'r+b') as null, open(file, 'rb') as project_file:
+        # up takes at most 5 descriptors; the kernel would drop the sixth and leave an acceptable request.
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno(), null.fileno(), null.fileno()])
         reply = json.loads(sock.makefile().readline())
         sock.close()
-    assert reply['exit'] == 2, ('a land request carrying 6 descriptors in one message was accepted', reply)
+    assert reply['exit'] == 2, ('an up request carrying 6 descriptors in one message was accepted', reply)
     print('PASS: T4 six descriptors in one message are refused', flush=True)
-
-
-def request_supervisors(daemon_pid):
-    found = []
-    for pid in processes_mentioning('request-supervisor'):
-        try:
-            if Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(daemon_pid):
-                found.append(pid)
-        except (OSError, IndexError):
-            pass
-    return found
-
 
 @scenario
 def review_t5_request_reclaim(tmp):
