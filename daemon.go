@@ -352,6 +352,11 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 				for _, fd := range fds {
 					files = append(files, os.NewFile(uintptr(fd), fmt.Sprintf("client-fd-%d", len(files))))
 				}
+				// The cap holds for the whole request, not per message: a
+				// request split into fragments cannot collect more.
+				if len(files) > maxDescriptors {
+					return req, files, fmt.Errorf("request carries more than %d descriptors (not allowed)", maxDescriptors)
+				}
 			}
 		}
 		if err != nil {
