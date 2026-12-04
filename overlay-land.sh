@@ -16,6 +16,10 @@
 #   OVERLAY_LAND_SEED          seed script, relative to the tree
 #   OVERLAY_LAND_VERIFY        verify script, relative to the tree
 #   OVERLAY_LAND_LOCK          the project's state lock (publication takes it)
+#   OVERLAY_LAND_MAINT_LOCK    the snapshotter's maintenance lock (publication
+#                              takes it shared first: one lock order everywhere,
+#                              maintenance -> project state)
+#   OVERLAY_LAND_LOCK_TIMEOUT  seconds to wait for the maintenance lock
 #   OVERLAY_LAND_EPOCH         the epoch this landing builds in
 #   OVERLAY_LAND_PREFIX        snapshot name prefix, <project>.<epoch>.git-
 #   OVERLAY_LAND_TRAIN         train name
@@ -33,7 +37,7 @@ set -euo pipefail
 
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
-           OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
+           OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_MAINT_LOCK OVERLAY_LAND_LOCK_TIMEOUT OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
 done
 export BUILD_SNAPSHOTTER_CONFIG
@@ -179,8 +183,15 @@ if [[ ${1:-} == --phase ]]; then
         # activated another epoch its candidate would not be the project's
         # generation (exit 76; the landing exits 75 "land again"). The train
         # still pins the candidate's snapshot, which from now on is the
-        # project's generation.
+        # project's generation. The maintenance lock is held shared around
+        # it (a sweep holds it exclusive from reading the published lines to
+        # its last removal): a sweep either runs first, while the train still
+        # pins the candidate, or reads the new tip.
         (
+            flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {
+                say "the maintenance lock stayed busy for $OVERLAY_LAND_LOCK_TIMEOUT s (lock_timeout_seconds); publication retried"
+                exit 75
+            }
             flock 9
             active=$("$bs" project -project "$OVERLAY_LAND_PROJECT" | sed -n 's/^epoch=//p')
             [[ $active == "$OVERLAY_LAND_EPOCH" ]] || {
@@ -191,22 +202,28 @@ if [[ ${1:-} == --phase ]]; then
                 say "the published line is no longer $base; publication refused"
                 exit 75
             }
-        ) 9>"$OVERLAY_LAND_LOCK"
+        ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate (snapshot ${snap}$candidate)"
         ;;
     discard)
         # Reclaim an unpublished candidate unless the published line contains it.
         inventory=$("$bs" list)  # not piped into grep -q: SIGPIPE under pipefail read as "absent"
         awk -F'\t' -v name="$snap$candidate" '$1 == name { found = 1 } END { exit !found }' <<<"$inventory" || exit 0
-        (
-            flock 9
-            if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then
-                exit 0
-            else
-                [[ $? == 1 ]] || exit 1
-            fi
-            "$bs" remove -apply "${snap}$candidate"
-        ) 9>"$OVERLAY_LAND_LOCK" || say "could not reclaim ${snap}$candidate now; the next sweep reclaims it once unpinned"
+        # The check alone is under the project's state lock; `remove` takes the
+        # maintenance lock, which must never be taken under the state lock
+        # (publication takes them in the other order). Removing outside is
+        # safe: `remove` refuses a snapshot that a project's generation or
+        # another snapshot still uses.
+        contained=$(
+            (
+                flock 9
+                if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && echo no; fi
+            ) 9>"$OVERLAY_LAND_LOCK"
+        ) || contained=""
+        if [[ $contained == no ]]; then
+            "$bs" remove -apply "${snap}$candidate" ||
+                say "could not reclaim ${snap}$candidate now; the next sweep reclaims it once unpinned"
+        fi
         ;;
     *)
         say "unknown train phase '${BUILD_SNAPSHOTTER_PHASE:-}'"

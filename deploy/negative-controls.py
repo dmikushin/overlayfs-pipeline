@@ -98,6 +98,11 @@ MUTANTS = {
     'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif isDown() && false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
     'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
     'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
+    # Round 7: one lock order, maintenance -> project state.
+    'publish_without_maintenance': ('overlay-land.sh', '            flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {', '            true || {', ['review_x1_sweep_roots_race']),
+    'discard_remove_under_state_lock': ('overlay-land.sh', 'if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && echo no; fi',
+                                        'if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && "$bs" remove -apply "${snap}$candidate" >&2 && echo removed; fi',
+                                        ['review_x1_lock_order']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10

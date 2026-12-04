@@ -902,9 +902,9 @@ class ProjectFixture:
 
     def side(self, path, text, msg, base=None):
         """A commit changing PATH on top of the published tip (or BASE), made in the user's repository."""
-        self.git(self.user, '-c', f'safe.directory={self.canonical}', 'fetch', '-q', self.canonical, 'refs/heads/published')
+        self.git(self.user, '-c', f'safe.directory={self.canonical}', 'fetch', '-q', self.canonical, '+refs/heads/published:refs/remotes/canon/published')
         self.branch += 1
-        self.git(self.user, 'checkout', '-q', '-B', f'w{self.branch}', base or 'FETCH_HEAD')
+        self.git(self.user, 'checkout', '-q', '-B', f'w{self.branch}', base or 'refs/remotes/canon/published')
         (self.user / path).write_text(text)
         self.git(self.user, 'add', '--', path)
         self.git(self.user, 'commit', '-qm', msg, '--', path)
@@ -2186,6 +2186,68 @@ def review_w4_reserved_names(tmp):
         assert r.returncode == 2 and 'reserved' in r.stderr, (name, r.returncode, r.stderr[-300:])
         assert not (f.projects / f'{name}.git').exists(), name
     print('PASS: W4 names with a snapshot prefix are refused before any repository is created', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_x1_sweep_roots_race(tmp):
+    """X1: a landing that publishes after a sweep derived its roots, but before it probes leases, keeps its snapshot."""
+    import fcntl
+    f = project_fixture(tmp, maintenance_every=1000)
+    old = f.main()
+    flag = 'sweep-roots-read'
+    land = sweep = None
+    try:
+        # Hold the landing at its publication until the sweep has read its roots.
+        with (f.p.state / 'locks' / 'project-p.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            land = f.start(f.side('src/a.c', 'race\n', 'gc race'), 'all')
+            wait_for(lambda: len(f.candidates()) >= 2, 'no committed candidate', 30)
+            assert f.main() == old
+            sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, **pause_env(tmp, flag)),
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            servers.append(sweep)
+            wait_for(lambda: reached(tmp, flag) or sweep.poll() is not None, 'the sweep did not pause after reading its roots', 30)
+        # The landing publishes now if it can (before the fix it does, while the sweep holds an old root).
+        time.sleep(2)
+        release(tmp, flag)
+        out, err = sweep.communicate(timeout=60)
+        code, lerr = finish(land)
+        assert code == 0, lerr[-500:]
+    finally:
+        release(tmp, flag)
+    tip = f.main()
+    assert tip != old
+    assert f.snap(tip) in f.p.names(), ('the sweep removed the snapshot of the tip published during it', tip, out, err[-300:])
+    print('PASS: X1 a publication racing a sweep\'s root derivation keeps the published tip\'s snapshot', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_x1_lock_order(tmp):
+    """X1: sweeps, publications and discards running concurrently never deadlock (one lock order: maintenance, then project state)."""
+    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=60)
+    deadline = time.monotonic() + 240
+    for i in range(6):
+        procs = [f.start(f.side('src/a.c', f'good {i}\n', f'good{i}'), 'src/a.c'),
+                 f.start(f.side('src/b.c', 'BROKEN\n', f'broken{i}'), 'src/b.c'),
+                 f.start(f.side('BRIEF.md', f'brief {i}\n', f'brief{i}'), 'all')]
+        sweeps = [subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=f.p.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        for proc in procs + sweeps:
+            servers.append(proc)
+            left = deadline - time.monotonic()
+            try:
+                proc.wait(max(1, left))
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f'round {i}: a landing or sweep did not finish (deadlock?): {proc.args}')
+        codes = [p.returncode for p in procs]
+        assert codes[1] != 0 and all(c in (0, 75) for c in (codes[0], codes[2])), (i, codes)
+        assert all(s.returncode == 0 for s in sweeps), (i, [s.stderr.read()[-300:] for s in sweeps])
+    tip = f.main()
+    assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), (tip, f.p.names())
+    f.p.consistent_with(f.d.err)
+    print('PASS: X1 six rounds of concurrent landings (one rejected, so discarded), publications and sweeps finish; the tip keeps its snapshot', flush=True)
     f.d.stop()
 
 

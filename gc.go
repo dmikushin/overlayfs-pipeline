@@ -76,6 +76,7 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 		return nil, err
 	}
 	roots = append(slices.Clone(roots), generations...)
+	testPause("sweep-roots-read")
 	if len(roots) == 0 && !everything {
 		return nil, errors.New("sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything")
 	}
