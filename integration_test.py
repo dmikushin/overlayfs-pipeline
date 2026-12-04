@@ -1255,7 +1255,7 @@ class Daemon:
     def __init__(self, p, bs, env=None):
         self.p, self.bs = p, bs
         self.control = p.root / 'run-control' / 'control.sock'
-        self.control.parent.mkdir()
+        self.control.parent.mkdir(exist_ok=True)
         self.err = p.root / 'daemon.err'
         with open(self.err, 'a') as err:
             self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err,
@@ -2112,6 +2112,55 @@ def review_u1_truncated_fds_closed(tmp):
     kept = devnulls() - before
     assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 5-descriptor requests'
     print('PASS: U1 the descriptors of refused truncated requests are closed', flush=True)
+
+
+@scenario
+def review_u2_reap_after_daemon_kill(tmp):
+    """U2: a build's active snapshot left by a SIGKILLed daemon is reclaimed when the daemon starts again."""
+    import signal
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    client = f.d.client('exec', '-project', 'p', '--', 'sleep', '30', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_for(lambda: any(n.startswith('build-') for n in f.p.names()), 'the build did not start')
+    f.d.proc.send_signal(signal.SIGKILL)
+    f.d.proc.wait()
+    client.wait(30)
+    wait_for(lambda: not [pid for pid in processes_mentioning(str(f.tmp)) if pid != f.d.proc.pid and b'sleep' in Path(f'/proc/{pid}/cmdline').read_bytes()]
+             , 'request processes survived the daemon', 15)
+    f.d = Daemon(f.p, f.bs)
+    good(f.d.client('status'))
+    deadline = time.monotonic() + 5
+    while any(n.startswith('build-') for n in f.p.names()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = [n for n in f.p.names() if n.startswith('build-')]
+    assert not left, ('active snapshot left by the killed daemon is still there after a restart', left)
+    print('PASS: U2 the restarted daemon reclaims the active snapshot of a request its predecessor lost', flush=True)
+
+
+@scenario
+def review_u2_hung_prepare(tmp):
+    """U2: a request whose server-side Prepare hangs does not hold its client slot; the late snapshot is reclaimed."""
+    f = project_fixture(tmp, cleanup_timeout=1, maintenance_every=1000, max_clients=1, lock_timeout=30,
+                        daemon_env={'BUILD_SNAPSHOTTER_TEST_FAULT': 'slow-prepare', 'BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS': '8'})
+    seeded(f)
+    client = f.d.client('exec', '-project', 'p', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    for line in client.stderr:
+        if 'preparing build' in line:
+            break
+    time.sleep(0.3)
+    client.kill()
+    client.wait()
+    started = time.monotonic()
+    wait_for(lambda: f.d.client('status').returncode == 0, 'the slot of a request with a hung Prepare stays taken', 4)
+    print(f'slot free after {time.monotonic() - started:.1f}s', flush=True)
+    time.sleep(max(0, 9 - (time.monotonic() - started)))  # the held Prepare has completed on the server
+    good(f.d.client('status'))  # a request end runs the reaper
+    deadline = time.monotonic() + 5
+    while any(n.startswith('build-') for n in f.p.names()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    left = [n for n in f.p.names() if n.startswith('build-')]
+    assert not left, ('the snapshot created after its request ended was not reclaimed', left)
+    print('PASS: U2 a hung Prepare does not hold a client slot; its late snapshot is reclaimed after the next request', flush=True)
 
 
 @scenario
