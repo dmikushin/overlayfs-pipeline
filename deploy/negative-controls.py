@@ -120,8 +120,8 @@ MUTANTS = {
                                 ['review_s4_slow_modules_stream']),
     'claims_unchecked': ('compose.go', '\t\t\t\tif overlaps(dir, their) {', '\t\t\t\tif false && overlaps(dir, their) {', ['review_s1_path_claims']),
     'claims_unlocked': ('compose.go', '\tlock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")', '\tlock, err := os.Open(os.DevNull)', ['review_s1_path_claims']),
-    'pins_never_collected': ('gc.go', '\t\t\t\t\tif n, err := p.collectPins(); err != nil {', '\t\t\t\t\tif n, err := 0, error(nil); err != nil {', ['review_s6_pins_collected']),
-    'pins_tip_dropped': ('modules.go', '\t\t\tif oid == used[modPath] || time.Since', '\t\t\tif time.Since', ['review_s6_pins_collected']),
+    'pins_never_collected': ('gc.go', '\t\t\t\t\tif n, err := p.collectPins(); err != nil {', '\t\t\t\t\tif n, err := len(p.name)*0, error(nil); err != nil {', ['review_s6_pins_collected']),
+    'pins_tip_dropped': ('modules.go', '\t\t\tif oid == used[modPath] || time.Since', '\t\t\tif _, _ = used, modPath; time.Since', ['review_s6_pins_collected']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
