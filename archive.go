@@ -62,7 +62,7 @@ func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 		return fmt.Errorf("archive: publish %s: %w", output, err)
 	}
 	logger.Info("archived", "snapshot", name, "layer", source, "output", output, "sha256", sum)
-	fmt.Printf("%s  %s\n", sum, output)
+	fmt.Fprintf(clientStdout, "%s  %s\n", sum, output)
 	return nil
 }
 
@@ -164,7 +164,7 @@ func restoreSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 		}
 		logger.Info("published", "snapshot", name, "previous", expectHead)
 	}
-	fmt.Println(name)
+	fmt.Fprintln(clientStdout, name)
 	return nil
 }
 

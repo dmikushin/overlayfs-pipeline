@@ -323,14 +323,14 @@ func list(ctx context.Context, sn snapshots.Snapshotter, usage bool) error {
 	slices.SortFunc(infos, func(a, b snapshots.Info) int { return strings.Compare(a.Name, b.Name) })
 	for _, info := range infos {
 		if !usage {
-			fmt.Printf("%s\t%s\t%s\n", info.Name, info.Kind, info.Parent)
+			fmt.Fprintf(clientStdout, "%s\t%s\t%s\n", info.Name, info.Kind, info.Parent)
 			continue
 		}
 		u, err := sn.Usage(ctx, info.Name)
 		if err != nil {
 			return fmt.Errorf("usage of %q: %w", info.Name, err)
 		}
-		fmt.Printf("%s\t%s\t%s\t%d\t%d\n", info.Name, info.Kind, info.Parent, u.Size, u.Inodes)
+		fmt.Fprintf(clientStdout, "%s\t%s\t%s\t%d\t%d\n", info.Name, info.Kind, info.Parent, u.Size, u.Inodes)
 	}
 	return nil
 }
@@ -389,7 +389,7 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 		defer lease.Close()
 	}
 	if !apply {
-		fmt.Printf("would remove %s (committed leaf, unprotected); rerun with -apply\n", name)
+		fmt.Fprintf(clientStdout, "would remove %s (committed leaf, unprotected); rerun with -apply\n", name)
 		return nil
 	}
 	if err := sn.Remove(ctx, name); err != nil {
@@ -399,6 +399,6 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 		_ = os.Remove(path)
 	}
 	logger.Info("snapshot removed", "snapshot", name, "parent", info.Parent)
-	fmt.Println("removed", name)
+	fmt.Fprintln(clientStdout, "removed", name)
 	return cleanupBackend(ctx, sn)
 }

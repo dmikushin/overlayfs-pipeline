@@ -66,6 +66,9 @@ func setupLogging(cfg *Config, op string) io.Closer {
 		if err != nil {
 			slog.New(stderr).Warn("audit log unavailable; logging to stderr only", "component", componentName, "op", op, "path", cfg.LogFile, "error", err)
 		} else {
+			// Synchronous by design: every record reaches the audit log before
+			// the caller goes on. A stalled audit filesystem therefore stalls
+			// callers, lock holders included.
 			handler = slog.NewMultiHandler(stderr, slog.NewJSONHandler(file, nil))
 			closer = file
 		}
@@ -327,3 +330,41 @@ func (w *asyncWriter) flush() {
 }
 
 var clientStderr = newAsyncWriter(os.Stderr, 256)
+
+// clientStdout holds everything a command prints for its client; it is
+// written when the process ends, after every lock is released, so a client
+// that does not read (or closed) its stdout can neither keep a lock nor
+// change an outcome. The commands print little; nothing streams through it.
+var clientStdout = &lockedBuffer{}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// flush writes the buffered output; errors (a closed stdout) are ignored.
+func (b *lockedBuffer) flush() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, _ = os.Stdout.Write(b.buf.Bytes())
+	b.buf.Reset()
+}
+
+// buildOutput carries the output of the train's phases (the project's
+// verify build among them) to the client without ever blocking the train,
+// which holds a ticket every later landing waits for. It drops and counts
+// only beyond 65536 queued writes.
+var buildOutput = newAsyncWriter(os.Stderr, 65536)
+
+// flushClient writes what the client is owed; called when no lock is held.
+func flushClient() {
+	clientStdout.flush()
+	buildOutput.flush()
+	clientStderr.flush()
+}

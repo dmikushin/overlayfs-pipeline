@@ -81,7 +81,10 @@ type Config struct {
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
 	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
-	path                string
+	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
+	// in front was rejected); past it the landing exits 75.
+	MaxAttempts int `json:"max_attempts"`
+	path        string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
@@ -203,6 +206,9 @@ func (c *Config) validate() error {
 	if c.MaxClients < 1 {
 		problems = append(problems, "max_clients must be at least 1")
 	}
+	if c.MaxAttempts < 1 {
+		problems = append(problems, "max_attempts must be at least 1")
+	}
 	if c.SweepTimeoutSeconds < 1 {
 		problems = append(problems, "sweep_timeout_seconds must be at least 1")
 	}
@@ -253,6 +259,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
+	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	var protect, projectPaths stringList
@@ -302,7 +309,7 @@ func initPipeline(args []string) error {
 	if err := errors.Join(werr, file.Sync(), file.Close()); err != nil {
 		return fmt.Errorf("init: write config %s: %w", *out, err)
 	}
-	fmt.Println(*out)
+	fmt.Fprintln(clientStdout, *out)
 	return nil
 }
 

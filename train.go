@@ -141,7 +141,7 @@ func (l *lander) advertise(base, candidate string) error {
 func (l *lander) phaseCmd(phase, base, candidate string, stdout io.Writer) *exec.Cmd {
 	cmd := exec.Command(l.command[0], l.command[1:]...)
 	cmd.Env = append(os.Environ(), phaseEnv+"="+phase, baseEnv+"="+base, candidateEnv+"="+candidate)
-	cmd.Stdout, cmd.Stderr = stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = stdout, buildOutput
 	return cmd
 }
 
@@ -199,7 +199,7 @@ func (l *lander) settle(base string) (bool, error) {
 // cleanup_timeout_seconds) as soon as the landing in front stops advertising
 // base. invalidated reports that cancellation.
 func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
-	cmd := l.phaseCmd("verify", base, candidate, os.Stdout)
+	cmd := l.phaseCmd("verify", base, candidate, buildOutput)
 	// The verification dies with the train process, so a killed train does
 	// not leave a build running for a ticket nobody holds.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -303,7 +303,14 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 	}
 	defer drop()
 
+	moved := 0
 	for attempt := 1; ; attempt++ {
+		// Every rebuild (the line moved out of band, or a landing in front was
+		// rejected) is bounded: a landing that cannot settle gives its ticket
+		// up instead of holding it forever.
+		if attempt > cfg.MaxAttempts {
+			return refusal{fmt.Errorf("%s: gave up after %d attempts (max_attempts=%d); land again", l.q.what, attempt-1, cfg.MaxAttempts)}
+		}
 		p, err := l.waitUntil("a speculation slot", func(p position) (bool, error) {
 			return p.ahead < cfg.SpeculationDepth && (p.head() || p.pred != ""), nil
 		})
@@ -380,11 +387,15 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return nil
 		}
 		testPause("train-before-publish")
-		if err := l.phaseCmd("publish", base, candidate, os.Stdout).Run(); err != nil {
+		if err := l.phaseCmd("publish", base, candidate, buildOutput).Run(); err != nil {
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == exitTempfail {
-				// The ref moved out of band between settle and the CAS.
-				l.log.Info("publication refused: the ref moved; rebuilding", "base", base)
+				// The ref moved out of band between settle and the CAS; the
+				// rebuild waits longer each time it happens.
+				moved++
+				backoff := min(100*time.Millisecond<<min(moved, 6), 5*time.Second)
+				l.log.Info("publication refused: the ref moved; rebuilding", "base", base, "backoff", backoff)
+				time.Sleep(backoff)
 				if err := l.advertise("", ""); err != nil {
 					return err
 				}

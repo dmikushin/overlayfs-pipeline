@@ -106,7 +106,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(data))
+		fmt.Fprintln(clientStdout, string(data))
 		return nil
 	}
 	keys := make([]string, 0, len(facts))
@@ -115,7 +115,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
-		fmt.Printf("%s=%v\n", key, facts[key])
+		fmt.Fprintf(clientStdout, "%s=%v\n", key, facts[key])
 	}
 	return nil
 }

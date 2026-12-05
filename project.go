@@ -264,18 +264,31 @@ func (p *project) adapterCmd(epoch int, args ...string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-// adapter replaces this process with overlay-land.sh.
-func (p *project) adapter(args ...string) error {
+// adapter runs overlay-land.sh as a child whose stdout is buffered for the
+// client (printed when this process ends) and whose stderr goes through
+// buildOutput: whatever the client does with its descriptors, the landing
+// reaches its outcome, and its exit status is relayed unchanged.
+func (p *project) adapter(ctx context.Context, args ...string) error {
 	cmd, err := p.adapterCmd(p.state.Epoch, args...)
 	if err != nil {
 		return err
 	}
-	if err := os.Chdir(cmd.Dir); err != nil {
+	cmd.Stdout, cmd.Stderr = clientStdout, buildOutput
+	logger.Info("running landing adapter", "project", p.name, "args", args)
+	if err := cmd.Start(); err != nil {
 		return err
 	}
-	logger.Info("running landing adapter", "project", p.name, "args", args)
-	clientStderr.flush()
-	return syscall.Exec(cmd.Path, append([]string{cmd.Path}, args...), cmd.Env)
+	// Cancelled with SIGTERM, which the adapter passes on to its train.
+	stop := context.AfterFunc(ctx, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })
+	defer stop()
+	if err := cmd.Wait(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exitStatus(exitStatusOf(exit.ProcessState))
+		}
+		return err
+	}
+	return nil
 }
 
 // checkQuota refuses work (exit 75) while the project's snapshots use more
@@ -318,7 +331,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	}
 	switch command {
 	case "project":
-		fmt.Printf("repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
+		fmt.Fprintf(clientStdout, "repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
 		return nil
 	case "exec":
 		if len(positional) == 0 {
@@ -342,7 +355,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 			return err
 		}
 	}
-	return p.adapter(append([]string{"--land"}, positional...)...)
+	return p.adapter(ctx, append([]string{"--land"}, positional...)...)
 }
 
 // client runs a client command through the daemon.
@@ -688,7 +701,7 @@ func printGeneration(ctx context.Context, cfg *Config, name string) error {
 	if generation == "" {
 		return fmt.Errorf("project %s: no snapshot of its published line in epoch %d (run up)", name, p.state.Epoch)
 	}
-	fmt.Println(generation)
+	fmt.Fprintln(clientStdout, generation)
 	return nil
 }
 

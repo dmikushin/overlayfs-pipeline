@@ -38,7 +38,10 @@ set -euo pipefail
 # Messages to the client never change an outcome: a client whose stderr cannot
 # take them (non-blocking and full, or closed) must not turn a publication
 # that succeeded into a failure under set -e.
-say() { printf 'overlay-land: %s\n' "$*" >&2 || true; }
+# The write runs in a subshell, so a SIGPIPE (the client closed its stderr)
+# ends only that subshell, never this script; the message goes to the
+# original stderr (fd 3), bash's own complaint about a failed write nowhere.
+say() { (printf 'overlay-land: %s\n' "$*" >&3) 3>&2 2>/dev/null || true; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
            OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_MAINT_LOCK OVERLAY_LAND_LOCK_TIMEOUT OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
@@ -218,15 +221,21 @@ if [[ ${1:-} == --phase ]]; then
                 say "project $OVERLAY_LAND_PROJECT is now in epoch ${active:-unknown}, this landing verified in epoch $OVERLAY_LAND_EPOCH; not published"
                 exit 76
             }
+            # Only a line that moved is "retry" (75); any other failure of the
+            # update (a refusing hook, a full disk) is final, with its cause.
             git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
-                say "the published line is no longer $base; publication refused"
-                exit 75
+                if [[ $(git -C "$repo" rev-parse --verify "$ref") != "$base" ]]; then
+                    say "the published line is no longer $base; publication refused"
+                    exit 75
+                fi
+                say "publication failed: git update-ref of $ref to $candidate failed although the line is still at $base (see git's message above)"
+                exit 1
             }
         ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK" 2>&1
         )
         status=$?
         set -e
-        [[ -z $messages ]] || printf '%s\n' "$messages" >&2 || true
+        [[ -z $messages ]] || (printf '%s\n' "$messages" >&3) 3>&2 2>/dev/null || true
         (( status == 0 )) || exit "$status"
         say "published $candidate (snapshot ${snap}$candidate)"
         ;;
@@ -291,4 +300,7 @@ if (( status == 77 )); then
     exit 75
 fi
 (( status == 0 )) || exit "$status"
-git -C "$repo" rev-parse --verify "$ref"
+# The outcome is established; printing it cannot change it (a client that
+# closed its stdout must not turn a publication into a failure).
+published=$(git -C "$repo" rev-parse --verify "$ref")
+(printf '%s\n' "$published") 2>/dev/null || true
