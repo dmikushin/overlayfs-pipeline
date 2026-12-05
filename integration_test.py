@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import shutil
 import traceback
 import types
 
@@ -3016,6 +3017,188 @@ def review_r12_5_transient_publish_failure(tmp):
     assert len(re.findall(r'msg=attempt ', r.stderr)) == 1, 'the candidate was rebuilt instead of its publication retried'
     print('PASS: R5 a transient update failure is retried with the same candidate and publishes', flush=True)
     f.d.stop()
+
+
+def submodule_source(f, name):
+    """A project repository with submodule lib (and lib's own submodule deep) whose recorded URLs are unreachable ssh:
+    only the client's .git/modules has their objects, as for a developer whose clone came from gitea."""
+    genv = dict(f.genv, GIT_ALLOW_PROTOCOL='file:ssh')
+    def git(where, *args):
+        r = subprocess.run(['git', '-c', 'protocol.file.allow=always', '-C', where, *args], env=genv, text=True, capture_output=True)
+        assert r.returncode == 0, (args, r.stderr)
+        return r.stdout.strip()
+    deep = f.tmp / f'{name}-deep-origin'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', deep], env=genv, check=True)
+    (deep / 'deep.txt').write_text('deep1\n')
+    git(deep, 'add', '-A')
+    git(deep, 'commit', '-qm', 'deep')
+    lib = f.tmp / f'{name}-lib-origin'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', lib], env=genv, check=True)
+    (lib / 'lib.txt').write_text('lib1\n')
+    git(lib, 'add', '-A')
+    git(lib, 'commit', '-qm', 'lib')
+    git(lib, 'submodule', 'add', '-q', f'file://{deep}', 'deep')
+    git(lib, 'config', '-f', '.gitmodules', 'submodule.deep.url', 'ssh://git@unreachable.invalid/deep.git')
+    git(lib, 'commit', '-qam', 'deep submodule')
+    src = f.source(name)
+    git(src, 'submodule', 'add', '-q', f'file://{lib}', 'lib')
+    git(src, '-c', f'url.file://{deep}.insteadOf=ssh://git@unreachable.invalid/deep.git', 'submodule', 'update', '-q', '--init', '--recursive')
+    git(src, 'config', '-f', '.gitmodules', 'submodule.lib.url', 'ssh://git@unreachable.invalid/lib.git')
+    git(src, 'commit', '-qam', 'lib submodule')
+    # The origins go away: the client's .git/modules is the only copy, as on a developer's machine.
+    shutil.rmtree(lib)
+    shutil.rmtree(deep)
+    return src, git
+
+
+@scenario
+def review_p1_submodules(tmp):
+    """P1: submodule commits travel from the client; the service checks submodules out from its own mirrors, no network or credentials."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    r = f.d.client('up', '-f', str(file), '--source', str(src))
+    assert r.returncode == 0, ('up of a project with submodules failed', r.stderr[-700:])
+    f.name, f.canonical = 'sm', f.projects / 'sm.git'
+    out = f.exec_out('cat lib/lib.txt lib/deep/deep.txt > "$OVERLAY_LAND_OUT/seen"')
+    assert (out / 'seen').read_text() == 'lib1\ndeep1\n', (out / 'seen').read_text()
+    # A landing that moves the gitlink: a new lib commit made in the developer's checkout.
+    (src / 'lib' / 'lib.txt').write_text('lib2\n')
+    git(src / 'lib', 'commit', '-qam', 'lib2')
+    git(src, 'commit', '-qam', 'bump lib')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode == 0, ('landing a gitlink change failed', r.stderr[-700:])
+    out = f.exec_out('cat lib/lib.txt > "$OVERLAY_LAND_OUT/seen"')
+    assert (out / 'seen').read_text() == 'lib2\n', (out / 'seen').read_text()
+    mirrors = f.projects / 'sm.modules'
+    assert (mirrors / 'lib.git').is_dir() and (mirrors / 'lib' / 'deep.git').is_dir(), sorted(p.name for p in mirrors.rglob('*.git'))
+    print('PASS: P1 up and a gitlink landing deliver submodule commits from the client; seed and verify check out from the service mirrors', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p1_missing_submodule_commit(tmp):
+    """P1: a landing whose gitlink names a commit the client cannot supply is refused with the path and commit, before any build."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    bogus = 'f' * 40
+    git(src, 'update-index', '--cacheinfo', f'160000,{bogus},lib')
+    git(src, 'commit', '-qm', 'gitlink to a commit nobody has')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode != 0 and 'lib' in r.stderr and bogus[:12] in r.stderr, (r.returncode, r.stderr[-500:])
+    print('PASS: P1 a gitlink to a commit the client does not have is refused, naming the submodule and commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p2_caches(tmp):
+    """P2: a project's cache volumes outlive snapshots, are writable only in that project's builds, and go only with down -purge."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'p-ccache'
+    file = f.tmp / 'p-cached.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    assert cache.is_dir() and cache.stat().st_mode & 0o777 == 0o700, cache
+    f.exec_out(f'echo one >> {cache}/hits')
+    good(f.run_land(f.side('src/a.c', 'cached\n', 'cached'), 'src/a.c'))
+    out = f.exec_out(f'echo two >> {cache}/hits; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
+    assert (out / 'hits').read_text() == 'one\ntwo\n', (out / 'hits').read_text()
+    f.add_project('q')
+    out = f.tmp / 'q-view'
+    good(f.d.client('exec', '-project', 'q', '-o', str(out), '--', 'sh', '-c',
+                    f'ls -A {cache} > "$OVERLAY_LAND_OUT/ls" 2>&1; echo x > {cache}/q 2>/dev/null && echo wrote > "$OVERLAY_LAND_OUT/w" || echo denied > "$OVERLAY_LAND_OUT/w"'))
+    assert (out / 'ls').read_text() == '' and (out / 'w').read_text().strip() == 'denied', ((out / 'ls').read_text(), (out / 'w').read_text())
+    bad = f.tmp / 'bad-cache.yml'
+    for caches, message in ((f'    x: {f.p.state}/c\n', 'overlaps the pipeline'), ('    x: relative\n', 'absolute'), (f'    "bad name": {f.tmp}/c2\n', 'cache name')):
+        bad.write_text(project_yml('p', f.warm, '  caches:\n' + caches))
+        r = f.d.client('up', '-f', str(bad))
+        assert r.returncode == 2 and message in r.stderr, (caches, r.returncode, r.stderr[-300:])
+    good(f.d.client('down', 'p'))
+    assert (cache / 'hits').exists(), 'down without -purge removed the cache'
+    good(f.p.cli('down', '-project', 'p', '-purge'))
+    assert not cache.exists(), 'down -purge left the cache'
+    print('PASS: P2 cache volumes persist across snapshots and landings, are invisible to other projects, validated, removed only by down -purge', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p3_network(tmp):
+    """P3: a project's builds have only loopback unless its file says network: true."""
+    import socket as socketlib
+    import threading
+    f = project_fixture(tmp, maintenance_every=1000)
+    server = socketlib.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(8)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        server.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+                conn.sendall(b'host\n')
+                conn.close()
+            except OSError:
+                pass
+    thread = threading.Thread(target=serve)
+    thread.start()
+    probe = (f'python3 -c "import socket; s = socket.create_connection((\'127.0.0.1\', {port}), timeout=2); print(s.recv(5).decode().strip())" '
+             f'> "$OVERLAY_LAND_OUT/host" 2>/dev/null || echo unreachable > "$OVERLAY_LAND_OUT/host"; '
+             'python3 -c "import socket; a = socket.socket(); a.bind((\'127.0.0.1\', 0)); a.listen(1); '
+             'b = socket.create_connection(a.getsockname()); print(\'loopback\')" > "$OVERLAY_LAND_OUT/lo" 2>&1')
+    try:
+        out = f.exec_out(probe)
+        assert (out / 'host').read_text().strip() == 'unreachable' and (out / 'lo').read_text().strip() == 'loopback', \
+            ((out / 'host').read_text(), (out / 'lo').read_text())
+        file = f.tmp / 'p-net.yml'
+        file.write_text(project_yml('p', f.warm, '  network: true\n'))
+        good(f.d.client('up', '-f', str(file)))
+        out = f.exec_out(probe)
+        assert (out / 'host').read_text().strip() == 'host', (out / 'host').read_text()
+    finally:
+        stop.set()
+        thread.join()
+        server.close()
+    print('PASS: P3 without network: true a build reaches only its own loopback; with it, the host network', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p4_daemon_signals(tmp):
+    """P4: a daemon detached from any terminal survives SIGHUP and says why it stops on SIGTERM; every exit is logged."""
+    import signal
+    p = Pipeline(tmp, maintenance_every=1000)
+    control = p.root / 'ctl' / 'c.sock'
+    control.parent.mkdir()
+    out = p.root / 'daemon.out'
+    with open(out, 'w') as o, open(os.devnull) as null:
+        d = subprocess.Popen([binary, 'daemon', '-config', p.config, '-control', control], stdin=null, stdout=o, stderr=o, start_new_session=True)
+    servers.append(d)
+    wait_for(lambda: 'daemon listening' in out.read_text(), 'daemon did not listen', 10)
+    d.send_signal(signal.SIGHUP)
+    time.sleep(1)
+    assert d.poll() is None, ('SIGHUP stopped the daemon', d.returncode, out.read_text()[-300:])
+    assert 'SIGHUP' in p.log.read_text(), 'SIGHUP was not logged'
+    d.send_signal(signal.SIGTERM)
+    d.wait(30)
+    log = p.log.read_text()
+    assert d.returncode == 0 and 'daemon stopping' in log and 'terminated' in log and 'daemon stopped' in log, (d.returncode, log[-600:])
+    print('PASS: P4 a detached daemon ignores SIGHUP (logged) and logs why and when it stops', flush=True)
+
+
+@scenario
+def review_p5_sandbox_chown(tmp):
+    """P5 (documented behaviour): inside a build, chown to another id fails; chown to the build's own ids works."""
+    p = Pipeline(tmp, maintenance_every=1000).start()
+    good(p.build('true', '-commit', 'base'))
+    r = p.build('touch f; chown 0:0 f && echo own-ok >&2; if chown 1234:1234 f 2>/dev/null; then echo other-ok >&2; else echo other-failed >&2; fi', '-generation', 'base')
+    assert r.returncode == 0 and 'own-ok' in r.stderr and 'other-failed' in r.stderr, r.stderr[-300:]
+    print('PASS: P5 chown to the build\'s own (mapped) ids works, to any other id fails', flush=True)
+    p.stop()
 
 
 @scenario
