@@ -531,4 +531,3 @@ func publishHead(state, expected, next string) error {
 	}
 	return nil
 }
-
