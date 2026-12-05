@@ -6026,7 +6026,7 @@ def snapshot_git_borrows_and_never_gcs(tmp):
     sizes = sorted(git_bytes(l) for l in layers)
     whiteouts = [str(p) for l in layers for p in (l / '.git' / 'objects').rglob('*')
                  if p.is_char_device() or p.name.startswith('.wh.')] if layers else []
-    assert sizes[-1] < (1 << 20), ('a layer\'s .git holds the repository\'s objects', sizes)
+    assert sizes[-1] < 4096, ('a layer\'s .git holds the repository\'s objects', sizes)
     assert not whiteouts, whiteouts[:5]
     print(f'PASS: snapshot git: gc.auto=0, maintenance.auto=false, objects borrowed; {len(layers)} layers, largest .git/objects {sizes[-1]} bytes, no pack whiteouts', flush=True)
     f.d.stop()
