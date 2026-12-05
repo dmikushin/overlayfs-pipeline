@@ -5702,6 +5702,139 @@ def release2_client_spool_enospc(tmp):
     f.d.stop()
 
 
+
+# ------------------------------------------------- exec -commit (unpublished candidates)
+def exec_state(f):
+    """What exec -commit must leave untouched: the canonical repository's refs, the record, the train queue."""
+    refs = f.git(f.canonical, 'for-each-ref', '--format=%(refname) %(objectname)')
+    record = (f.projects / f'{f.name}.json').read_bytes()
+    locks = f.p.state / 'locks'
+    train = sorted(str(p.relative_to(locks)) for p in locks.rglob('*') if p.name.startswith('train-') or 'train-' in str(p.parent))
+    return refs, record, train
+
+
+def exec_repos(f):
+    d = f.canonical / 'pipeline-exec'
+    return sorted(p.name for p in d.iterdir()) if d.exists() else []
+
+
+@scenario
+def exec_commit_candidate(tmp):
+    """exec -commit builds an unpublished commit and returns its output; no ref, record, train or canonical object changes; its private repository goes after success, failure and a client's death."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    change = f.side('src/a.c', 'candidate\n', 'candidate')
+    before = exec_state(f)
+    out = f.tmp / 'exec-out'
+    r = f.d.client('exec', '-project', 'p', '-commit', change, '-o', str(out), '--', 'sh', '-c',
+                   'cat src/a.c > "$OVERLAY_LAND_OUT/a"; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"', cwd=f.user)
+    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+    assert (out / 'a').read_text() == 'candidate\n' and (out / 'head').read_text().strip() == change, \
+        ((out / 'a').read_text(), (out / 'head').read_text())
+    assert exec_state(f) == before, 'exec -commit changed a ref, the record or the train'
+    assert f.git(f.canonical, 'cat-file', '-e', change, check=False) == '' and \
+        subprocess.run(['git', '-C', f.canonical, 'cat-file', '-e', change]).returncode != 0, 'the candidate entered the canonical repository'
+    assert exec_repos(f) == [], exec_repos(f)
+    print('PASS: exec -commit returns the unpublished candidate\'s output (tree and HEAD at it); refs, record, train and canonical objects unchanged; nothing left', flush=True)
+    r = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'false', cwd=f.user)
+    assert r.returncode != 0 and exec_repos(f) == [], (r.returncode, exec_repos(f))
+    print('PASS: a failing exec -commit leaves nothing', flush=True)
+    client = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sleep', '60', cwd=f.user, background=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_for(lambda: any(n.endswith('.git') for n in exec_repos(f)), 'exec -commit made no private repository', 60)
+    client.kill()
+    client.wait()
+    wait_for(lambda: exec_repos(f) == [], 'the private repository outlived the killed client', 60)
+    assert exec_state(f) == before
+    print('PASS: when the client is killed, the request ends and its private repository is removed', flush=True)
+    # One left by a request killed outright (no cleanup ran) is swept by the next.
+    stale = f.canonical / 'pipeline-exec'
+    (stale / 'exec-stale.git').mkdir(parents=True)
+    (stale / 'exec-stale.lease').write_text('')
+    good(f.d.client('exec', '-project', 'p', '-commit', change, '--', 'true', cwd=f.user))
+    assert exec_repos(f) == [], exec_repos(f)
+    print('PASS: a private repository whose lease is free is swept by the next exec -commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def exec_commit_down_cancels(tmp):
+    """down cancels a running exec -commit like any exec; nothing is left."""
+    f = project_fixture(tmp, maintenance_every=1000, cleanup_timeout=2)
+    seeded(f)
+    change = f.side('src/a.c', 'candidate\n', 'candidate')
+    client = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sleep', '120', cwd=f.user, background=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: any(n.endswith('.git') for n in exec_repos(f)), 'exec -commit made no private repository', 60)
+    time.sleep(1)
+    good(f.d.client('down', 'p'))
+    code, err = finish(client)
+    assert code == 75 and 'exec cancelled' in err, (code, err[-400:])
+    assert exec_repos(f) == [], exec_repos(f)
+    print('PASS: down cancels a running exec -commit (75) and nothing is left', flush=True)
+    f.d.stop()
+
+
+@scenario
+def exec_commit_refusals(tmp):
+    """The schema takes -commit only as a full commit id with its objects descriptor; a commit with no generation among its 256 first-parent ancestors is refused with the remedy."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    for argv, extra in ((['exec', '-project', 'p', '-commit', 'HEAD', '-objects-fd', '3', '--', 'true'], 1),
+                        (['exec', '-project', 'p', '-commit', 'a' * 39, '-objects-fd', '3', '--', 'true'], 1),
+                        (['exec', '-project', 'p', '-commit', 'a' * 40, '--', 'true'], 0),
+                        (['exec', '-project', 'p', '-objects-fd', '3', '--', 'true'], 1),
+                        (['exec', '-project', 'p', '-commit', 'a' * 40, '-objects-fd', '3', '--', 'true'], 0)):
+        reply = f.d.raw(argv, extra)
+        assert reply['exit'] == 2 and 'not allowed' in reply.get('error', ''), (argv, reply)
+    print('PASS: the schema refuses a non-OID commit, a commit without its objects, objects without a commit, and a descriptor count mismatch', flush=True)
+    orphan = f.git(f.user, 'commit-tree', f.git(f.user, 'rev-parse', 'HEAD^{tree}'), '-m', 'orphan')
+    r = f.d.client('exec', '-project', 'p', '-commit', orphan, '--', 'true', cwd=f.user)
+    assert r.returncode != 0 and '256 first-parent ancestors' in r.stderr and 'rebase' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert exec_repos(f) == []
+    print('PASS: a commit with no generation among its first-parent ancestors is refused, naming the remedy', flush=True)
+    f.d.stop()
+
+
+@scenario
+def exec_commit_submodules(tmp):
+    """exec -commit of a candidate that moves a gitlink builds with the new submodule commit, sent by the client."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    f.name, f.canonical = 'sm', f.projects / 'sm.git'
+    (src / 'lib' / 'lib.txt').write_text('lib-candidate\n')
+    git(src / 'lib', 'commit', '-qam', 'lib candidate')
+    git(src, 'commit', '-qam', 'bump lib (not landed)')
+    out = f.tmp / 'exec-sm'
+    r = f.d.client('exec', '-project', 'sm', '-commit', 'HEAD', '-o', str(out), '--', 'sh', '-c',
+                   'cat lib/lib.txt > "$OVERLAY_LAND_OUT/seen"', cwd=src)
+    assert r.returncode == 0, (r.returncode, r.stderr[-600:])
+    assert (out / 'seen').read_text() == 'lib-candidate\n', (out / 'seen').read_text()
+    assert exec_repos(f) == []
+    print('PASS: exec -commit of a gitlink change builds with the client\'s new submodule commit', flush=True)
+    # While a candidate builds, pin collection reads its gitlinks in the
+    # request's private repository (the canonical one does not have it).
+    (src / 'lib' / 'lib.txt').write_text('lib-candidate-2\n')
+    git(src / 'lib', 'commit', '-qam', 'lib candidate 2')
+    git(src, 'commit', '-qam', 'bump lib again (not landed)')
+    lib2 = git(src / 'lib', 'rev-parse', 'HEAD')
+    client = f.d.client('exec', '-project', 'sm', '-commit', 'HEAD', '--', 'sleep', '30', cwd=src, background=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pins = f.projects / 'sm.modules' / 'lib.git' / 'pipeline-pins.json'
+    wait_for(lambda: list((f.projects / 'sm.live').glob('landing-*')) and pins.exists() and lib2 in pins.read_text(),
+             'the candidate\'s submodule commit was not imported', 60)
+    mark = f.p.log.read_text().count('collecting submodule pins failed')
+    good(f.p.cli('sweep', '-apply'))
+    assert f.p.log.read_text().count('collecting submodule pins failed') == mark, 'pin collection failed while a candidate built'
+    client.kill()
+    client.wait()
+    wait_for(lambda: exec_repos(f) == [], 'the private repository outlived the killed client', 60)
+    print('PASS: pin collection during an exec -commit reads the candidate in its private repository', flush=True)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

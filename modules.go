@@ -332,6 +332,13 @@ func (p *project) liveModulesDir() string { return filepath.Join(p.cfg.Projects,
 // holdModules marks a landing's commit as live; the returned file is the
 // lease (closed when the landing process ends, however it ends).
 func (p *project) holdModules(commit string) (*os.File, error) {
+	return p.holdModulesIn(commit, "")
+}
+
+// holdModulesIn is holdModules for a commit that lives in REPO (an exec
+// -commit request's private repository; "": the canonical one), recorded
+// in the marker so pin collection reads its gitlinks there.
+func (p *project) holdModulesIn(commit, repo string) (*os.File, error) {
 	// Created, written and locked under the modules lock: pin collection
 	// (which takes it too) never sees an unlocked marker of a live landing.
 	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
@@ -346,7 +353,7 @@ func (p *project) holdModules(commit string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := lease.WriteString(commit); err != nil {
+	if _, err := lease.WriteString(strings.TrimSpace(commit + " " + repo)); err != nil {
 		lease.Close()
 		return nil, err
 	}
@@ -360,9 +367,12 @@ func (p *project) holdModules(commit string) (*os.File, error) {
 
 // liveCommits lists the commits of landings in flight; stale markers (their
 // landing is gone: the lock is free) are removed.
-func (p *project) liveCommits() []string {
+// liveCommit is a commit in flight and the repository that has it.
+type liveCommit struct{ commit, repo string }
+
+func (p *project) liveCommits() []liveCommit {
 	files, _ := filepath.Glob(filepath.Join(p.liveModulesDir(), "landing-*"))
-	var commits []string
+	var commits []liveCommit
 	for _, file := range files {
 		f, err := os.Open(file)
 		if err != nil {
@@ -375,9 +385,14 @@ func (p *project) liveCommits() []string {
 		}
 		data, _ := io.ReadAll(f)
 		f.Close()
-		if oidLine.MatchString(strings.TrimSpace(string(data))) {
-			commits = append(commits, strings.TrimSpace(string(data)))
+		commit, repo, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
+		if !oidLine.MatchString(commit) {
+			continue
 		}
+		if repo == "" || !strings.HasPrefix(repo, p.execRepoDir()+"/") {
+			repo = p.repo
+		}
+		commits = append(commits, liveCommit{commit, repo})
 	}
 	return commits
 }
@@ -386,6 +401,11 @@ func (p *project) liveCommits() []string {
 // checks that commit's submodule commits are all there, under the modules
 // lock.
 func (p *project) importModules(modules *os.File, commit string) error {
+	return p.importModulesIn(modules, commit, p.repo)
+}
+
+// importModulesIn is importModules for a commit that lives in REPO.
+func (p *project) importModulesIn(modules *os.File, commit, repo string) error {
 	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
 	if err != nil {
 		if modules != nil {
@@ -400,7 +420,7 @@ func (p *project) importModules(modules *os.File, commit string) error {
 			return err
 		}
 	}
-	return p.checkModules(p.repo, commit, "")
+	return p.checkModules(repo, commit, "")
 }
 
 // Every received submodule commit is pinned (refs/pipeline/<oid>) and its
@@ -453,10 +473,10 @@ func (p *project) usedModules() (map[string]map[string]bool, error) {
 	// The published tip and every landing in flight.
 	roots := p.liveCommits()
 	if tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef); err == nil {
-		roots = append(roots, tip)
+		roots = append(roots, liveCommit{tip, p.repo})
 	}
 	for _, root := range roots {
-		if err := walk(p.repo, root, ""); err != nil {
+		if err := walk(root.repo, root.commit, ""); err != nil {
 			return used, err
 		}
 	}

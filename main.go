@@ -146,7 +146,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
 	var speculation, queueMax int
-	var projectFlag, tip, wtOp, wtBase, wtName, wtChain string
+	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
@@ -164,6 +164,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
 		case "exec":
 			flags.BoolVar(&tarOut, "tar-out", false, "write the files the command leaves in $OVERLAY_LAND_OUT as a tar stream to stdout")
+			flags.StringVar(&execCommit, "commit", "", "build this full commit id (unpublished; its objects on -objects-fd) instead of the published tip")
+			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
+			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
 		case "down":
 			flags.BoolVar(&purge, "purge", false, "also delete the canonical repository and the stored file (operator only)")
 		}
@@ -238,7 +241,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "wtchain":
 		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply)
 	case "land", "exec", "project":
-		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, modulesFD, positional)
+		return projectCommand(ctx, cfg, command, projectFlag, tarOut, execCommit, objectsFD, modulesFD, positional)
 	case "up":
 		if fileFD < 0 {
 			return usageError{errors.New("up requires -file-fd (the client sends the project file)")}

@@ -61,6 +61,11 @@ type requestSchema struct {
 	positional func([]string) error
 	command    bool  // "--" and a command follow the flags (exec)
 	extra      []int // allowed numbers of descriptors after stdin, stdout and stderr (none: 0)
+	// requires: a flag present needs these flags too.
+	requires map[string][]string
+	// fdFlags: when set, the number of these flags present must equal the
+	// number of descriptors sent after stdio.
+	fdFlags []string
 }
 
 func onlyNames(kind string, min, max int) func([]string) error {
@@ -89,7 +94,13 @@ var requestSchemas = map[string]requestSchema{
 			}
 			return nil
 		}},
-	"exec":    {bools: []string{"tar-out"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}, command: true},
+	// exec -commit OID: an unpublished candidate, its objects as a pack on
+	// descriptor 3 and its submodule packs on 4, built and discarded.
+	"exec": {bools: []string{"tar-out"}, values: map[string]*regexp.Regexp{"project": projectName, "commit": oidPattern,
+		"objects-fd": regexp.MustCompile(`^3$`), "modules-fd": regexp.MustCompile(`^4$`)},
+		needs: []string{"project"}, command: true, extra: []int{0, 1, 2},
+		requires: map[string][]string{"commit": {"objects-fd"}, "objects-fd": {"commit"}, "modules-fd": {"objects-fd"}},
+		fdFlags:  []string{"objects-fd", "modules-fd"}},
 	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	// up: the project file on descriptor 3; a new project's first commit as
 	// a pack on descriptor 4 with its id.
@@ -155,6 +166,24 @@ func checkRequest(argv []string, extra int) error {
 	for _, name := range schema.needs {
 		if !seen[name] {
 			return fmt.Errorf("%s requires -%s (not allowed without it)", argv[0], name)
+		}
+	}
+	for name, others := range schema.requires {
+		for _, other := range others {
+			if seen[name] && !seen[other] {
+				return fmt.Errorf("%s: -%s requires -%s (not allowed without it)", argv[0], name, other)
+			}
+		}
+	}
+	if schema.fdFlags != nil {
+		n := 0
+		for _, name := range schema.fdFlags {
+			if seen[name] {
+				n++
+			}
+		}
+		if n != extra {
+			return fmt.Errorf("%s: %d descriptors sent for %d descriptor flags (not allowed)", argv[0], extra, n)
 		}
 	}
 	if schema.command {

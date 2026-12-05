@@ -431,7 +431,7 @@ func (p *project) checkQuota(ctx context.Context) error {
 }
 
 // projectCommand runs the project commands as the service.
-func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, objectsFD, modulesFD int, positional []string) error {
+func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, execCommit string, objectsFD, modulesFD int, positional []string) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
@@ -447,6 +447,9 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		args := []string{"--exec"}
 		if tarOut {
 			args = append(args, "--tar-out")
+		}
+		if execCommit != "" {
+			return p.execCandidate(ctx, cfg, execCommit, objectsFD, modulesFD, args, positional)
 		}
 		return p.exec(ctx, append(append(args, "--"), positional...))
 	}
@@ -510,8 +513,12 @@ func client(ctx context.Context, command string, args []string) error {
 		flags := flag.NewFlagSet("exec", flag.ContinueOnError)
 		name := flags.String("project", "", "project name")
 		out := flags.String("o", "", "extract the files the command writes to $OVERLAY_LAND_OUT into this directory")
+		commit := flags.String("commit", "", "build this commit of the caller's repository (unpublished; nothing is landed) instead of the published tip")
 		if err := flags.Parse(args); err != nil {
 			return usageError{err}
+		}
+		if *commit != "" {
+			return clientExecCommit(ctx, *name, *commit, *out, flags.Args())
 		}
 		if *out == "" {
 			return relay(ctx, append([]string{command}, args...))
@@ -525,6 +532,48 @@ func relay(ctx context.Context, argv []string, extra ...*os.File) error {
 	code, err := call(ctx, argv, os.Stdin, os.Stdout, os.Stderr, extra...)
 	if err != nil {
 		return err
+	}
+	return statusError(code)
+}
+
+// clientExecCommit builds an unpublished commit of the caller's repository:
+// its objects and submodule packs are prepared (as `land` prepares them)
+// before connecting; with OUT the results are extracted there.
+func clientExecCommit(ctx context.Context, name, rev, out string, command []string) error {
+	if len(command) == 0 {
+		return usageError{errors.New("exec -commit requires -project P -commit REV [-o DIR] -- COMMAND [ARG...]")}
+	}
+	commit, objects, modules, err := candidateStreams(ctx, name, rev)
+	if err != nil {
+		return err
+	}
+	defer objects.Close()
+	defer modules.Close()
+	argv := []string{"exec", "-project", name, "-commit", commit, "-objects-fd", "3", "-modules-fd", "4"}
+	if out == "" {
+		return relay(ctx, append(append(argv, "--"), command...), objects, modules)
+	}
+	if err := os.MkdirAll(out, 0755); err != nil {
+		return err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	tar := exec.Command("tar", "-x", "-C", out)
+	tar.Stdin, tar.Stdout, tar.Stderr = r, os.Stderr, os.Stderr
+	if err := tar.Start(); err != nil {
+		return err
+	}
+	r.Close()
+	code, err := call(ctx, append(append(argv, "-tar-out", "--"), command...), os.Stdin, w, os.Stderr, objects, modules)
+	w.Close()
+	terr := tar.Wait()
+	if err != nil {
+		return err
+	}
+	if code == 0 && terr != nil {
+		return fmt.Errorf("client: extract results into %s: %w", out, terr)
 	}
 	return statusError(code)
 }
@@ -672,6 +721,62 @@ func packObjects(dir string, revs ...string) (*os.File, func() error, error) {
 	return r, pack.Wait, nil
 }
 
+// candidateStreams resolves REV in the caller's repository and prepares its
+// objects as a thin pack against the project's published line, and its
+// submodule packs, as `land` sends them (exec -commit sends the same).
+func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, *os.File, error) {
+	text, err := capture(ctx, []string{"project", "-project", name})
+	if err != nil {
+		return "", nil, nil, err
+	}
+	info := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			info[key] = value
+		}
+	}
+	if info["repo"] == "" || info["ref"] == "" {
+		return "", nil, nil, fmt.Errorf("client: project %s did not name its repository and ref (got %q)", name, text)
+	}
+	commit, err := gitOutput("", "rev-parse", "--verify", rev+"^{commit}")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	// The pack excludes what the published line already has. The canonical
+	// repository belongs to the service user: git refuses to read a
+	// repository owned by another user unless it is named safe.
+	// The tip is read with ls-remote and the objects fetched without
+	// writing FETCH_HEAD: several landings (or any other fetch) in one
+	// repository must not read each other's FETCH_HEAD (measured: a
+	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
+	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
+	if err != nil {
+		return "", nil, nil, err
+	}
+	tip, _, _ := strings.Cut(listed, "\t")
+	if !oidPattern.MatchString(tip) {
+		return "", nil, nil, fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
+	}
+	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
+		return "", nil, nil, err
+	}
+	exclude := "^" + tip
+	if _, err := gitOutput("", "cat-file", "-e", tip+"^{commit}"); err != nil {
+		exclude = "" // the line moved since ls-remote: send without exclusion
+	}
+	revs := []string{commit}
+	if exclude != "" {
+		revs = append(revs, exclude)
+	}
+	// A root commit has no parent: all its submodule commits are sent.
+	parent, _ := gitOutput("", "rev-parse", "--verify", "--quiet", commit+"^")
+	objects, modules, err := prepareStreams("", ".", revs, commit, parent)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return commit, objects, modules, nil
+}
+
 // clientLand sends COMMIT (resolved in the caller's repository) as a thin pack
 // against the published line and lands it; the daemon prints the published
 // OID. Following the line in a developer repository is the project's own
@@ -686,54 +791,7 @@ func clientLand(ctx context.Context, args []string) error {
 	if *name == "" || len(positional) < 1 {
 		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
 	}
-	text, err := capture(ctx, []string{"project", "-project", *name})
-	if err != nil {
-		return err
-	}
-	info := map[string]string{}
-	for _, line := range strings.Split(text, "\n") {
-		if key, value, ok := strings.Cut(line, "="); ok {
-			info[key] = value
-		}
-	}
-	if info["repo"] == "" || info["ref"] == "" {
-		return fmt.Errorf("client: project %s did not name its repository and ref (got %q)", *name, text)
-	}
-	commit, err := gitOutput("", "rev-parse", "--verify", positional[0]+"^{commit}")
-	if err != nil {
-		return err
-	}
-	// The pack excludes what the published line already has. The canonical
-	// repository belongs to the service user: git refuses to read a
-	// repository owned by another user unless it is named safe.
-	// The tip is read with ls-remote and the objects fetched without
-	// writing FETCH_HEAD: several landings (or any other fetch) in one
-	// repository must not read each other's FETCH_HEAD (measured: a
-	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
-	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
-	if err != nil {
-		return err
-	}
-	tip, _, _ := strings.Cut(listed, "\t")
-	if !oidPattern.MatchString(tip) {
-		return fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
-	}
-	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
-		return err
-	}
-	exclude := "^" + tip
-	if _, err := gitOutput("", "cat-file", "-e", tip+"^{commit}"); err != nil {
-		exclude = "" // the line moved since ls-remote: send without exclusion
-	}
-	revs := []string{commit}
-	if exclude != "" {
-		revs = append(revs, exclude)
-	}
-	parent, err := gitOutput("", "rev-parse", "--verify", commit+"^")
-	if err != nil {
-		return err
-	}
-	objects, modules, err := prepareStreams("", ".", revs, commit, parent)
+	commit, objects, modules, err := candidateStreams(ctx, *name, positional[0])
 	if err != nil {
 		return err
 	}
@@ -937,6 +995,103 @@ func stateLock(cfg *Config, name string, how int) (*os.File, error) {
 // upLock serializes up and down of one project as a whole.
 func upLock(cfg *Config, name string) (*os.File, error) {
 	return lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, cfg.publicationWait(), "project "+name)
+}
+
+// execRepoDir holds the private repositories of `exec -commit` requests,
+// inside the canonical repository (so a build sees them where it sees the
+// canonical repository: read-only, nothing else exposed).
+func (p *project) execRepoDir() string { return filepath.Join(p.repo, "pipeline-exec") }
+
+// execCandidate builds an unpublished commit: its objects go into a private
+// repository of this request (its own object store, the canonical one as an
+// alternate, the commit referenced only there), never into the canonical
+// repository; no ref, record or train changes. The private repository is
+// removed when the request ends; one left by a request killed outright is
+// removed by the next exec -commit (its lease is free).
+func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string, objectsFD, modulesFD int, args, command []string) error {
+	if !oidPattern.MatchString(commit) {
+		return usageError{fmt.Errorf("exec -commit %q: a full commit id is required", commit)}
+	}
+	if objectsFD < 0 {
+		return usageError{errors.New("exec -commit requires -objects-fd (the client sends the commit's objects)")}
+	}
+	if err := p.checkQuota(ctx); err != nil {
+		return err
+	}
+	objects, err := spool(cfg, objectsFD, "objects")
+	if err != nil {
+		return err
+	}
+	var modules *os.File
+	if modulesFD >= 0 {
+		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
+			objects.Close()
+			return err
+		}
+	}
+	if err := os.MkdirAll(p.execRepoDir(), 0750); err != nil {
+		return err
+	}
+	p.sweepExecRepos()
+	// The lease first (created and locked), then the repository it names:
+	// a sweep never sees a repository without its locked lease.
+	lease, err := os.CreateTemp(p.execRepoDir(), "exec-*.lease")
+	if err != nil {
+		return err
+	}
+	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
+		lease.Close()
+		os.Remove(lease.Name())
+		return err
+	}
+	repo := strings.TrimSuffix(lease.Name(), ".lease") + ".git"
+	defer func() {
+		os.RemoveAll(repo)
+		os.Remove(lease.Name())
+		lease.Close()
+	}()
+	testPause("exec-repo-created")
+	if out, err := exec.Command("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
+		return fmt.Errorf("exec -commit: init %s: %w: %s", repo, err, out)
+	}
+	alternates := filepath.Join(repo, "objects", "info", "alternates")
+	if err := os.WriteFile(alternates, []byte(filepath.Join(p.repo, "objects")+"\n"), 0640); err != nil {
+		return err
+	}
+	if err := receiveObjects(repo, objects); err != nil {
+		return err
+	}
+	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/pipeline/exec", commit).CombinedOutput(); err != nil {
+		return usageError{fmt.Errorf("exec -commit: %s is not a commit the client sent: %v: %s", commit, err, strings.TrimSpace(string(out)))}
+	}
+	// The candidate's submodule commits stay pinned while it builds.
+	live, err := p.holdModulesIn(commit, repo)
+	if err != nil {
+		return err
+	}
+	defer live.Close()
+	if err := p.importModulesIn(modules, commit, repo); err != nil {
+		return err
+	}
+	os.Setenv("OVERLAY_LAND_EXEC_REPO", repo)
+	return p.exec(ctx, append(append(args, "--commit", commit, "--"), command...))
+}
+
+// sweepExecRepos removes private repositories of exec -commit requests that
+// ended without removing them (killed outright): their lease is free.
+func (p *project) sweepExecRepos() {
+	leases, _ := filepath.Glob(filepath.Join(p.execRepoDir(), "exec-*.lease"))
+	for _, name := range leases {
+		f, err := os.OpenFile(name, os.O_RDWR, 0)
+		if err != nil {
+			continue
+		}
+		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+			os.RemoveAll(strings.TrimSuffix(name, ".lease") + ".git")
+			os.Remove(name)
+		}
+		f.Close()
+	}
 }
 
 // execLock is held shared by every exec of the project; down takes it

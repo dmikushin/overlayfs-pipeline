@@ -99,13 +99,36 @@ if [[ ${1:-} == --exec ]]; then
     # after. --tar-out: the command writes its results into the empty
     # directory $OVERLAY_LAND_OUT, which is written as a tar stream on stdout
     # (the command's own stdout then goes to stderr).
+    # --commit OID: an unpublished candidate instead of the tip, fetched from
+    # the request's own repository $OVERLAY_LAND_EXEC_REPO (its objects never
+    # enter the canonical one) and built on the nearest first-parent ancestor
+    # of OID^ that has a snapshot, the rule verify uses.
     shift
-    tar_out=""
+    tar_out="" commit=""
     [[ ${1:-} == --tar-out ]] && { tar_out=1; shift; }
+    [[ ${1:-} == --commit ]] && { commit=$2; shift 2; }
     [[ ${1:-} == -- ]] && shift
-    (( $# )) || { say "usage: $0 --exec [--tar-out] -- COMMAND [ARG]..."; exit 2; }
-    tip=$(git -C "$repo" rev-parse --verify "$ref")
-    generation=$("$bs" generation -project "$OVERLAY_LAND_PROJECT")
+    (( $# )) || { say "usage: $0 --exec [--tar-out] [--commit OID] -- COMMAND [ARG]..."; exit 2; }
+    source_repo=$repo
+    if [[ -n $commit ]]; then
+        source_repo=${OVERLAY_LAND_EXEC_REPO:?--commit needs OVERLAY_LAND_EXEC_REPO}
+        tip=$commit
+        inventory=$("$bs" list)
+        has_generation() { grep -qE "^(flat-)?${snap//./\\.}$1"$'\t'"Committed"$'\t' <<<"$inventory"; }
+        gen=""
+        while read -r oid; do
+            if has_generation "$oid"; then gen=$oid; break; fi
+        done < <(git -C "$source_repo" rev-list --first-parent --max-count=256 "$commit^" 2>/dev/null)
+        if [[ -z $gen ]]; then
+            say "no snapshot ${snap}<oid> for any of the 256 first-parent ancestors of $commit; rebase it onto the published line (or run up to seed the project)"
+            exit 1
+        fi
+        generation=${snap}$gen
+        say "exec of $commit on snapshot $generation"
+    else
+        tip=$(git -C "$repo" rev-parse --verify "$ref")
+        generation=$("$bs" generation -project "$OVERLAY_LAND_PROJECT")
+    fi
     exec "$bs" pin "$generation" -- "$bs" run -generation "$generation" -- bash -euc '
         path=$1 repo=$2 tip=$3 tar_out=$4
         shift 4
@@ -137,7 +160,7 @@ if [[ ${1:-} == --exec ]]; then
         export OVERLAY_LAND_OUT=$view
         "$@" >&2
         tar -C "$OVERLAY_LAND_OUT" -cf - .
-    ' exec "$path" "$repo" "$tip" "$tar_out" "$@"
+    ' exec "$path" "$source_repo" "$tip" "$tar_out" "$@"
 fi
 
 # Phases run by `build-snapshotter train` (see train.go): every landing is one

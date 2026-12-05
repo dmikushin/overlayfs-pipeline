@@ -276,6 +276,17 @@ MUTANTS = {
     'rel2_no_resolve_bind': ('isolation.go', '\tif iso.Network {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', '\tif false {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', ['release2_network_dns']),
     'rel2_client_streams_unprepared': ('project.go', '\tmodules, err := prepared(stream, waitModules, "modules")\n\tif err != nil {\n\t\tobjects.Close()\n\t\treturn nil, nil, err\n\t}\n\treturn objects, modules, nil', '\t_ = waitModules\n\treturn objects, stream, nil', ['release2_slow_client_preparation']),
     'rel2_spool_wait_before_close': ('project.go', '\tstream.Close()\n\twaitErr := wait()', '\twaitErr := wait()\n\tstream.Close()', ['release2_client_spool_enospc']),
+    # exec -commit: unpublished candidates.
+    'xc_objects_into_canonical': ('project.go', '\tif err := receiveObjects(repo, objects); err != nil {', '\tif err := receiveObjects(p.repo, objects); err != nil {', ['exec_commit_candidate']),
+    'xc_private_repo_kept': ('project.go', '\tdefer func() {\n\t\tos.RemoveAll(repo)\n', '\tdefer func() {\n', ['exec_commit_candidate']),
+    'xc_no_sweep': ('project.go', '\tp.sweepExecRepos()\n', '', ['exec_commit_candidate']),
+    'xc_builds_tip': ('overlay-land.sh', '        tip=$commit\n', '        tip=$(git -C "$repo" rev-parse --verify "$ref")\n', ['exec_commit_candidate']),
+    'xc_bypasses_exec_lock': ('project.go', '\treturn p.exec(ctx, append(append(args, "--commit", commit, "--"), command...))', '\treturn p.adapter(ctx, append(append(args, "--commit", commit, "--"), command...)...)', ['exec_commit_down_cancels']),
+    'xc_schema_unpaired': ('daemon.go', '\t\trequires: map[string][]string{"commit": {"objects-fd"}, "objects-fd": {"commit"}, "modules-fd": {"objects-fd"}},\n\t\tfdFlags:  []string{"objects-fd", "modules-fd"}},', '\t},', ['exec_commit_refusals']),
+    'xc_schema_any_commit': ('daemon.go', '"project": projectName, "commit": oidPattern,', '"project": projectName, "commit": regexp.MustCompile(`.`),', ['exec_commit_refusals']),
+    'xc_no_generation_falls_back': ('overlay-land.sh', '            say "no snapshot ${snap}<oid> for any of the 256 first-parent ancestors of $commit; rebase it onto the published line (or run up to seed the project)"\n            exit 1', '            gen=$(git -C "$repo" rev-parse --verify "$ref")', ['exec_commit_refusals']),
+    'xc_no_module_import': ('project.go', '\tif err := p.importModulesIn(modules, commit, repo); err != nil {', '\tif err := p.importModulesIn(nil, commit, p.repo); err != nil && false {', ['exec_commit_submodules']),
+    'xc_live_marker_without_repo': ('project.go', '\tlive, err := p.holdModulesIn(commit, repo)', '\tlive, err := p.holdModulesIn(commit, "")', ['exec_commit_submodules']),
 }
 
 
