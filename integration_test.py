@@ -2646,6 +2646,51 @@ def review_z5b_published_despite_stderr(tmp):
 
 
 @scenario
+def review_z5b_refused_despite_stderr(tmp):
+    """Z5b: a refusal under the locks keeps its exit status (75 'project is down') when the client's stderr cannot take more."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    r, w = os.pipe()
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', f.side('src/a.c', 'nb2\n', 'refused nonblocking'), 'src/a.c'], env=f.d.env,
+                            cwd=f.user, stdout=subprocess.PIPE, stderr=w, text=True)
+    servers.append(land)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        os.set_blocking(w, False)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(w, b'x' * size)
+            except BlockingIOError:
+                pass
+        data = json.loads((f.projects / 'p.json').read_text())
+        (f.projects / 'p.json').write_text(json.dumps(dict(data, down=True)))
+        release(tmp, 'train-before-publish')
+        time.sleep(3)
+        os.set_blocking(r, False)
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(r, 1 << 20)
+            except BlockingIOError:
+                if land.poll() is not None:
+                    break
+                time.sleep(0.05)
+        land.communicate(timeout=30)
+    finally:
+        release(tmp, 'train-before-publish')
+        if land.poll() is None:
+            land.kill()
+            land.wait()
+        os.close(r)
+        os.close(w)
+    assert f.main() == tip
+    assert land.returncode == 75, ('the refusal lost its exit status to a failed write', land.returncode, got.replace(b'x', b'')[-400:])
+    print('PASS: Z5b a refusal keeps exit 75 when the client cannot take its message', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_z3_bounded_sweep_stamp(tmp):
     """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
     p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)

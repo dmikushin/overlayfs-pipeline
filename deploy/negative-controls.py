@@ -72,6 +72,8 @@ MUTANTS = {
                                       ['review_z5b_publish_section_quiet']),
     'say_fatal': ("overlay-land.sh", "say() { printf 'overlay-land: %s\\n' \"$*\" >&2 || true; }", "say() { printf 'overlay-land: %s\\n' \"$*\" >&2; }",
                   ['review_z5b_published_despite_stderr']),
+    'replay_fatal': ('overlay-land.sh', '[[ -z $messages ]] || printf \'%s\\n\' "$messages" >&2 || true', '[[ -z $messages ]] || printf \'%s\\n\' "$messages" >&2',
+                     ['review_z5b_refused_despite_stderr']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
