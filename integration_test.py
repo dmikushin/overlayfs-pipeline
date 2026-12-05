@@ -4418,7 +4418,10 @@ def worktree_gc_and_compaction(tmp):
 @scenario
 def worktree_squash_foreign_lower(tmp):
     """Over lowers owned by another uid, writes work only with squash_to_uid/gid (sudo, disposable user)."""
-    user = 'overlayfs-pipeline-selftest-wt'
+    # Unique per run (32 characters at most): concurrent runs, e.g. a
+    # reviewer's alongside this suite, would otherwise share the user
+    # (useradd exit 9, seen once).
+    user = f'overlayfs-pipeline-selftest-{os.getpid() & 0xffff:04x}'
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for a disposable user')
     f = WorktreeFixture(tmp)
