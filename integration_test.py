@@ -3567,6 +3567,30 @@ def review_u1_mount_identity(tmp):
 
 
 @scenario
+def review_w1_foreign_owner(tmp):
+    """W1 (round 18): a mount directory owned by a non-root user other than the service, inside a root-only prefix, is refused at up.
+    Needs sudo for a disposable /opt/overlayfs-pipeline-selftest-* prefix."""
+    prefix = Path(f'/opt/overlayfs-pipeline-selftest-w1-{os.getpid()}')
+    sudo = ['/usr/bin/sudo', '-n', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin']
+    subprocess.run(sudo + ['install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', prefix, prefix / 'root-tool'], check=True)
+    subprocess.run(sudo + ['install', '-d', '-m', '0755', '-o', '4242', '-g', '4242', prefix / 'foreign'], check=True)
+    try:
+        f = project_fixture(tmp, maintenance_every=1000, allowed_mount=prefix)
+        for mount, ok in ((prefix / 'foreign', False), (prefix / 'root-tool', True)):
+            file = f.tmp / 'm.yml'
+            file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
+            r = f.d.client('up', '-f', str(file))
+            if ok:
+                good(r)
+            else:
+                assert r.returncode == 2 and 'uid 4242' in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
+        f.d.stop()
+    finally:
+        subprocess.run(sudo + ['rm', '-rf', prefix], check=True)
+    print('PASS: W1 a mount owned by uid 4242 under a root-only prefix is refused; a root-owned one is accepted', flush=True)
+
+
+@scenario
 def review_u2_live_marker_race(tmp):
     """U2 (round 16): a sweep between a landing's creating its live marker and locking it does not remove the marker."""
     f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1,
