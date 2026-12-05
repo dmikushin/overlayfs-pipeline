@@ -4600,7 +4600,10 @@ def review2_detach_timeout(tmp):
         holder.kill()
         holder.wait()
         holder = None
-        deadline = time.monotonic() + 20
+        # Any mount namespace created while the old mount existed holds a
+        # copy of it (and so keeps its daemon); on a busy host other
+        # processes' namespaces can, for a while (seen once in a full run).
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             r = f.wt('recover', 'm1', check=False)
             if r.returncode != 75:
