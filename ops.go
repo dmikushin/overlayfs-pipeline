@@ -51,8 +51,12 @@ func newID() string {
 
 // setupLogging attaches the invocation identity to every record and, when the
 // config names a log file, mirrors records there as JSON lines.
+// invocationID identifies this process's invocation in the audit log.
+var invocationID string
+
 func setupLogging(cfg *Config, op string) io.Closer {
 	invocation := newID()[:12]
+	invocationID = invocation
 	// The client's copy of the log never blocks the logging caller, which may
 	// hold the maintenance lock or a project's state lock: lines are queued
 	// and written by one goroutine; when the queue is full (a client that

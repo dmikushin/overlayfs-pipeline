@@ -11,7 +11,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -96,6 +98,9 @@ type lander struct {
 	command []string
 	log     *slog.Logger
 	closed  string // a file whose existence closes the train (`down`)
+	name    string // the train's (project's) name
+	// verifyOutput keeps the last bytes of the latest verification's output.
+	verifyOutput *tailBuffer
 }
 
 // errTrainClosed is the refusal of a closed train (exit 75).
@@ -201,6 +206,12 @@ func (l *lander) settle(base string) (bool, error) {
 func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 	testPause("train-before-verify")
 	cmd := l.phaseCmd("verify", base, candidate, os.Stdout)
+	// Its output also goes into a bounded buffer: a rejected candidate's
+	// output is kept server-side (keepRejection), as the client may have
+	// shown it to nobody.
+	l.verifyOutput = newTailBuffer(l.cfg.verifyLogMaxBytes())
+	cmd.Stdout = io.MultiWriter(cmd.Stdout, l.verifyOutput)
+	cmd.Stderr = io.MultiWriter(cmd.Stderr, l.verifyOutput)
 	// The verification dies with the train process, so a killed train does
 	// not leave a build running for a ticket nobody holds.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -283,7 +294,7 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		return err
 	}
 	defer t.release()
-	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq), closed: closed}
+	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq), closed: closed, name: name}
 
 	// The candidate snapshot of the current attempt, its pin, and whether it
 	// was published; an unpublished one is discarded on every exit path.
@@ -380,7 +391,14 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			continue
 		}
 		if verdict != nil {
-			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict)
+			kept, kerr := l.keepRejection(base, candidate, verdict)
+			if kerr != nil {
+				l.log.Error("keeping the rejected candidate's output failed", "error", kerr)
+			}
+			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept)
+			if kept != "" {
+				return fmt.Errorf("%w; verify output kept in %s", verdict, kept)
+			}
 			return verdict
 		}
 		if snapshot == "" {
@@ -453,4 +471,68 @@ func (l *lander) pause(d time.Duration) error {
 		time.Sleep(min(50*time.Millisecond, time.Until(deadline)))
 	}
 	return nil
+}
+
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	mu      sync.Mutex
+	max     int64
+	data    []byte
+	dropped int64
+}
+
+func newTailBuffer(max int64) *tailBuffer { return &tailBuffer{max: max} }
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data = append(b.data, p...)
+	if over := int64(len(b.data)) - b.max; over > 0 {
+		b.dropped += over
+		b.data = append(b.data[:0:0], b.data[over:]...)
+	}
+	return len(p), nil
+}
+
+// keepRejection writes the rejected candidate's verification output (its
+// last verify_log_max_bytes) with candidate, base and exit status into
+// <projects>/<project>.rejected/, group-readable like the canonical
+// repository (the project's clients), and keeps the newest verify_log_keep
+// files. It returns the file's path.
+func (l *lander) keepRejection(base, candidate string, verdict error) (string, error) {
+	if l.verifyOutput == nil || l.cfg.Projects == "" {
+		return "", nil
+	}
+	dir := filepath.Join(l.cfg.Projects, l.name+".rejected")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return "", err
+	}
+	status := verdict.Error()
+	var exit *exec.ExitError
+	if errors.As(verdict, &exit) {
+		status = fmt.Sprintf("exit status %d", exit.ExitCode())
+	}
+	short := candidate
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	name := filepath.Join(dir, fmt.Sprintf("%s-%s-%d.log", time.Now().UTC().Format("20060102T150405.000000000Z"), short, os.Getpid()))
+	l.verifyOutput.mu.Lock()
+	header := fmt.Sprintf("project: %s\ncandidate: %s\nbase: %s\nverify: %s\ntime: %s\ninvocation: %s\noutput: last %d bytes (%d earlier bytes dropped)\n\n",
+		l.name, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(l.verifyOutput.data), l.verifyOutput.dropped)
+	body := append([]byte(header), l.verifyOutput.data...)
+	l.verifyOutput.mu.Unlock()
+	if err := os.WriteFile(name+".tmp", body, 0640); err != nil {
+		return "", err
+	}
+	if err := os.Rename(name+".tmp", name); err != nil {
+		return "", err
+	}
+	logs, _ := filepath.Glob(filepath.Join(dir, "*.log"))
+	sort.Strings(logs)
+	for len(logs) > l.cfg.verifyLogKeep() {
+		_ = os.Remove(logs[0])
+		logs = logs[1:]
+	}
+	return name, nil
 }

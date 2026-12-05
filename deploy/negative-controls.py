@@ -304,6 +304,12 @@ MUTANTS = {
     'xs_fetch_recurses': ('overlay-land.sh', '            git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"\n', '            git fetch -q --no-tags "$repo" "$tip"\n', ['exec_commit_submodules_private']),
     'e1_worker_stays_in_host_tree': ('main.go', '\treturn leaveOldNamespace(cmd.Process.Pid)', '\treturn cmd.Wait()', ['build_releases_host_unmounts']),
     'cancel_logged_as_failure': ('main.go', '\t\t\tif ctx.Err() != nil {\n\t\t\t\t// Stopped on purpose', '\t\t\tif false {\n\t\t\t\t// Stopped on purpose', ['speculative_train']),
+    # Rejected candidates keep their verify output.
+    'vl_not_captured': ('train.go', '\tcmd.Stderr = io.MultiWriter(cmd.Stderr, l.verifyOutput)\n', '', ['verify_log_kept_for_rejection']),
+    'vl_not_kept': ('train.go', '\t\t\tkept, kerr := l.keepRejection(base, candidate, verdict)', '\t\t\tkept, kerr := "", error(nil)', ['verify_log_kept_for_rejection']),
+    'vl_unbounded': ('train.go', '\tif over := int64(len(b.data)) - b.max; over > 0 {', '\tif over := int64(len(b.data)) - b.max; false && over > 0 {', ['verify_log_kept_for_rejection']),
+    'vl_no_rotation': ('train.go', '\tfor len(logs) > l.cfg.verifyLogKeep() {', '\tfor false && len(logs) > l.cfg.verifyLogKeep() {', ['verify_log_kept_for_rejection']),
+    'vl_world_readable': ('train.go', '\tif err := os.WriteFile(name+".tmp", body, 0640); err != nil {', '\tif err := os.WriteFile(name+".tmp", body, 0644); err != nil {', ['verify_log_kept_for_rejection']),
 }
 
 

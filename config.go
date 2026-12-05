@@ -29,6 +29,11 @@ type Config struct {
 	LogFile     string `json:"log_file"`
 	LogMaxBytes int64  `json:"log_max_bytes"`
 	LogKeep     int    `json:"log_keep"`
+	// VerifyLogMaxBytes bounds the output kept for each rejected candidate
+	// (its last bytes; 0: 1 MiB); VerifyLogKeep is how many rejection logs a
+	// project keeps (0: 20).
+	VerifyLogMaxBytes int64 `json:"verify_log_max_bytes,omitempty"`
+	VerifyLogKeep     int   `json:"verify_log_keep,omitempty"`
 	// CheckpointDepth: a build whose parent chain reaches this many layers
 	// first flattens the parent into flat-<parent>.
 	CheckpointDepth int `json:"checkpoint_depth"`
@@ -116,7 +121,21 @@ func (c *Config) cleanupTimeout() time.Duration {
 	return time.Duration(c.CleanupTimeoutSeconds) * time.Second
 }
 
-func (c *Config) leaseDir() string   { return filepath.Join(c.State, "leases") }
+func (c *Config) leaseDir() string { return filepath.Join(c.State, "leases") }
+func (c *Config) verifyLogMaxBytes() int64 {
+	if c.VerifyLogMaxBytes > 0 {
+		return c.VerifyLogMaxBytes
+	}
+	return 1 << 20
+}
+
+func (c *Config) verifyLogKeep() int {
+	if c.VerifyLogKeep > 0 {
+		return c.VerifyLogKeep
+	}
+	return 20
+}
+
 func (c *Config) lockDir() string    { return filepath.Join(c.State, "locks") }
 func (c *Config) mountDir() string   { return filepath.Join(c.State, "mnt") }
 func (c *Config) maintLock() string  { return filepath.Join(c.lockDir(), "maintenance.lock") }
@@ -202,6 +221,9 @@ func (c *Config) validate() error {
 	if c.LogMaxBytes < 4096 {
 		problems = append(problems, "log_max_bytes must be at least 4096")
 	}
+	if c.VerifyLogMaxBytes < 0 || c.VerifyLogKeep < 0 {
+		problems = append(problems, "verify_log_max_bytes and verify_log_keep must not be negative (0: default)")
+	}
 	if c.LogKeep < 1 {
 		problems = append(problems, "log_keep must be at least 1")
 	}
@@ -278,6 +300,8 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
+	flags.Int64Var(&cfg.VerifyLogMaxBytes, "verify-log-max-bytes", 0, "bytes of output kept per rejected candidate (0: 1 MiB)")
+	flags.IntVar(&cfg.VerifyLogKeep, "verify-log-keep", 0, "rejection logs kept per project (0: 20)")
 	flags.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", 24, "flatten a parent chain of this many layers")
 	flags.Uint64Var(&cfg.MinFreeBytes, "min-free-bytes", 1<<30, "free bytes required to admit a build")
 	flags.Uint64Var(&cfg.MaxBackendBytes, "max-backend-bytes", 0, "cap on total snapshot usage; 0 disables")

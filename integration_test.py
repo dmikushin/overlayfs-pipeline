@@ -6087,6 +6087,37 @@ def build_releases_host_unmounts(tmp):
         subprocess.run(['fusermount3', '-u', '-z', d / 'm'], capture_output=True)
         if os.path.exists(f'/proc/{daemon}'):
             os.kill(daemon, 9)
+# ------------------------------------------------- rejected candidates keep their verify output
+@scenario
+def verify_log_kept_for_rejection(tmp):
+    """A rejected candidate's verify output is kept server-side (bounded, rotated, group-readable), named in the refusal; the published ref is unchanged."""
+    f = project_fixture(tmp, maintenance_every=1000, verify_log_max_bytes=1000, verify_log_keep=2)
+    seeded(f)
+    tip = f.main()
+    before = snapshot_names(f)
+    bad = f.side('src/a.c', 'COVERFAIL\n', 'rejected change')
+    r = f.run_land(bad, 'src/a.c')
+    assert r.returncode != 0 and 'verify output kept in ' in r.stderr, (r.returncode, r.stderr[-500:])
+    path = Path(r.stderr.split('verify output kept in ')[1].split()[0].rstrip('"'))
+    assert f.main() == tip, 'the published ref moved'
+    assert path.exists() and path.parent == f.projects / 'p.rejected', path
+    assert not any(bad in n for n in snapshot_names(f)), 'the rejected candidate\'s snapshot is still there'
+    text = path.read_text()
+    head, _, body = text.partition('\n\n')
+    assert f'base: {tip}' in head and 'verify: exit status 1' in head and 'candidate: ' in head, head
+    assert 'cover: the change contains COVERFAIL' in body, text
+    assert len(body.encode()) <= 1000 and 'earlier bytes dropped' in head and '(0 earlier' not in head, (len(body), head)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640 and stat.S_IMODE(path.parent.stat().st_mode) == 0o750, \
+        (oct(path.stat().st_mode), oct(path.parent.stat().st_mode))
+    assert path.stat().st_gid == (f.projects / 'p.git').stat().st_gid, 'not in the canonical repository\'s group'
+    print('PASS: the rejection names its kept output; it survives the snapshot\'s removal, holds candidate, base, exit status and the last 1000 bytes; 0640 in a 0750 directory, the repository\'s group', flush=True)
+    for i in range(3):
+        r = f.run_land(f.side('src/a.c', f'COVERFAIL {i}\n', f'rejected {i}'), 'src/a.c')
+        assert r.returncode != 0
+    logs = sorted((f.projects / 'p.rejected').glob('*.log'))
+    assert len(logs) == 2 and path not in logs, logs
+    assert f.main() == tip
+    print('PASS: rejection logs rotate (verify_log_keep=2)', flush=True)
     f.d.stop()
 
 
