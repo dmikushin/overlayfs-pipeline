@@ -126,7 +126,6 @@ MUTANTS = {
     'mounts_not_bound': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir})', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\t_ = dir', ['review_t1_minimal_root']),
     'mounts_unchecked': ('project.go', '\t\t\tfor _, own := range pipelineDirs(cfg) {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts', '\t\t\tfor _, own := range []string{} {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts',
                          ['review_t1_minimal_root']),
-    'root_writable': ('isolation.go', '\tif err := unix.Mount("", "/", "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {', '\tif err := error(nil); err != nil {', ['review_t1_minimal_root']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

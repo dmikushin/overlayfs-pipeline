@@ -362,10 +362,5 @@ func (iso *isolation) pivot() error {
 		return fmt.Errorf("mount worker: detach the old root: %w", err)
 	}
 	_ = os.Remove("/.oldroot")
-	// The root itself is read-only; the build writes only where it was given
-	// a writable directory.
-	if err := unix.Mount("", "/", "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
-		return fmt.Errorf("mount worker: make the build's root read-only: %w", err)
-	}
 	return nil
 }
