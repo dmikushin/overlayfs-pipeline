@@ -1052,18 +1052,28 @@ class Client:
 
     @staticmethod
     def copies_elsewhere(wt):
-        """Pids (one per foreign mount namespace) whose namespace mounts WT."""
+        """Pids (one per foreign mount namespace) whose namespace mounts WT.
+        A namespace of another uid (its ns link is unreadable) is identified
+        by its mountinfo, which stays readable."""
         own = os.readlink('/proc/self/ns/mnt')
         seen, found = set(), []
         for pid in filter(str.isdigit, os.listdir('/proc')):
             try:
-                ns = os.readlink(f'/proc/{pid}/ns/mnt')
-                if ns == own or ns in seen:
+                try:
+                    ns = os.readlink(f'/proc/{pid}/ns/mnt')
+                except PermissionError:
+                    ns = None
+                if ns == own or (ns is not None and ns in seen):
                     continue
-                seen.add(ns)
                 with open(f'/proc/{pid}/mountinfo') as f:
-                    if any(l.split()[4] == wt for l in f):
-                        found.append(int(pid))
+                    text = f.read()
+                key = ns or hashlib.sha1(text.encode()).hexdigest()
+                if key in seen:
+                    continue
+                seen.add(key)
+                if any(l.split()[4] == wt for l in text.splitlines()):
+                    owner = os.stat(f'/proc/{pid}').st_uid
+                    found.append(int(pid) if owner == os.getuid() else f'{pid} (uid {owner})')
             except OSError:
                 continue
         return found

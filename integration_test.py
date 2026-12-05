@@ -5835,6 +5835,39 @@ def exec_commit_submodules(tmp):
     f.d.stop()
 
 
+
+@scenario
+def release3_requests_release_worktree_mounts(tmp):
+    """A daemon request (here an exec) running while a worktree mount is detached does not keep its FUSE daemon alive: request namespaces receive the host's unmounts (with private propagation a live build held every worktree's daemon, and imports timed out)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    d = f.tmp / 'wtmount'
+    for x in ('low', 'up', 'work', 'm'):
+        (d / x).mkdir(parents=True)
+    (d / 'low/f').write_text('f\n')
+    subprocess.run([WT_FUSE, '-o', f'lowerdir={d}/low,upperdir={d}/up,workdir={d}/work,threads=4', d / 'm'], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    daemon = fuse_pid(d / 'm')
+    busy = f.d.client('exec', '-project', 'p', '--', 'sleep', '60', background=True,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: any(open(f'/proc/{p}/cmdline', 'rb').read() == b'sleep\x0060\x00'
+                             for p in filter(str.isdigit, os.listdir('/proc')) if os.access(f'/proc/{p}/cmdline', os.R_OK)),
+                 'the exec did not start', 60)
+        subprocess.run(['fusermount3', '-u', '-z', d / 'm'], check=True)
+        try:
+            wait_for(lambda: not os.path.exists(f'/proc/{daemon}'), 'x', 15)
+        except AssertionError:
+            raise AssertionError(f'the fuse daemon {daemon} stays alive while a daemon request runs (its namespace keeps a copy of the mount)')
+        print('PASS: a FUSE mount detached while a daemon request runs releases its daemon at once', flush=True)
+    finally:
+        busy.kill()
+        busy.wait()
+        if os.path.exists(f'/proc/{daemon}'):
+            os.kill(daemon, 9)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
