@@ -3414,6 +3414,87 @@ def review_s8_cancel_during_writes(tmp):
 
 
 @scenario
+def review_t1_minimal_root(tmp):
+    """T1 (round 15): a project build sees a minimal root: system directories read-only, its own view, path, caches, repository,
+    mirrors and declared mounts; no other host path, with or without network."""
+    import socket as socketlib
+    f = project_fixture(tmp, maintenance_every=1000)
+    tag = f'bs-t1-{os.getpid()}'
+    socks = []
+    for where in (Path('/dev/shm') / f'{tag}.sock', Path('/var/tmp') / f'{tag}.sock'):
+        s = socketlib.socket(socketlib.AF_UNIX)
+        s.bind(str(where))
+        os.chmod(where, 0o777)
+        s.listen(1)
+        socks.append((s, where))
+    shared = f.tmp / 'host-ro'
+    shared.mkdir()
+    (shared / 'tool.txt').write_text('tool\n')
+    try:
+        for network in (False, True):
+            file = f.tmp / f'p-t1-{network}.yml'
+            file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {shared}\n', network=network))
+            good(f.d.client('up', '-f', str(file)))
+            probe = ' ; '.join([
+                f'python3 -c "import socket; socket.socket(socket.AF_UNIX).connect(\'{w}\')" 2>/dev/null && echo "reached {w}" >> "$OVERLAY_LAND_OUT/r"'
+                for _, w in socks] + [
+                f'touch /dev/shm/{tag}.made 2>/dev/null; true',
+                f'ls -A /home > "$OVERLAY_LAND_OUT/home" 2>/dev/null || true',
+                f'ls -A /var/tmp > "$OVERLAY_LAND_OUT/vartmp" 2>/dev/null || true',
+                f'cat {shared}/tool.txt > "$OVERLAY_LAND_OUT/mount" 2>/dev/null; touch {shared}/w 2>/dev/null && echo writable >> "$OVERLAY_LAND_OUT/r"',
+                f'cat /etc/os-release > /dev/null && echo etc > "$OVERLAY_LAND_OUT/etc"',
+                f'touch /usr/{tag} 2>/dev/null && echo usr-writable >> "$OVERLAY_LAND_OUT/r"',
+                'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"',
+                'echo x > /tmp/t1 && cat /tmp/t1 > "$OVERLAY_LAND_OUT/tmp"',
+                'head -c 4 /dev/urandom | wc -c > "$OVERLAY_LAND_OUT/dev"',
+            ])
+            out = f.exec_out(f'touch "$OVERLAY_LAND_OUT/r"; {probe}')
+            assert (out / 'r').read_text() == '', (network, (out / 'r').read_text())
+            assert not (Path('/dev/shm') / f'{tag}.made').exists(), (network, 'the build created a file in host /dev/shm')
+            assert (out / 'home').read_text() == '' and tag not in (out / 'vartmp').read_text(), (network, (out / 'home').read_text()[:200])
+            assert (out / 'mount').read_text() == 'tool\n' and (out / 'etc').read_text().strip() == 'etc', network
+            assert (out / 'head').read_text().strip() == f.main() and (out / 'tmp').read_text() == 'x\n' and (out / 'dev').read_text().strip() == '4', network
+        bad = f.tmp / 'bad-mount.yml'
+        for mounts, message in ((f'    - {f.p.state}\n', 'overlaps the pipeline'), ('    - relative\n', 'absolute')):
+            bad.write_text(project_yml('p', f.warm, '  mounts:\n' + mounts))
+            r = f.d.client('up', '-f', str(bad))
+            assert r.returncode == 2 and message in r.stderr, (mounts, r.returncode, r.stderr[-300:])
+    finally:
+        for s, where in socks:
+            s.close()
+            where.unlink(missing_ok=True)
+        (Path('/dev/shm') / f'{tag}.made').unlink(missing_ok=True)
+    print('PASS: T1 project builds (network false and true) see only system directories, their own paths and declared mounts', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_t2_live_pins(tmp):
+    """T2 (round 15): a landing held longer than the pin retention keeps its submodule commits through a sweep."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1, daemon_env=pause_env(tmp, 'train-before-verify'))
+    release(tmp, 'train-before-verify')  # nothing to hold until the landing
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    (Path(tmp) / 'train-before-verify.release').unlink()
+    (Path(tmp) / 'train-before-verify.reached').unlink(missing_ok=True)
+    (src / 'lib' / 'lib.txt').write_text('lib-held\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-held')
+    git(src, 'commit', '-qam', 'bump lib, held')
+    land = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-verify') or land.poll() is not None, 'the landing did not pause before verify', 30)
+        time.sleep(2)  # older than the retention
+        good(f.p.cli('sweep', '-apply'))
+    finally:
+        release(tmp, 'train-before-verify')
+    out, err = land.communicate(timeout=120)
+    assert land.returncode == 0, ('a landing in flight lost its submodule commits to a sweep', err[-500:])
+    print('PASS: T2 the pins of a landing in flight survive a sweep past their retention', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_z3_bounded_sweep_stamp(tmp):
     """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
     p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
