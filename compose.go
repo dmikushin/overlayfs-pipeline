@@ -649,12 +649,16 @@ func claim(cfg *Config, spec *projectFile) error {
 		}
 	}
 	mine := claims(spec)
+	var mounts []string
+	if spec.Landing != nil {
+		mounts = spec.Landing.Mounts
+	}
 	var problems []string
 	for other, theirs := range claimed {
 		if other == spec.Project {
 			continue
 		}
-		for _, dir := range mine {
+		for _, dir := range append(slices.Clone(mine), mounts...) {
 			for _, their := range theirs {
 				if overlaps(dir, their) {
 					problems = append(problems, fmt.Sprintf("%s overlaps %s, claimed by project %s", dir, their, other))

@@ -825,10 +825,16 @@ fi
 '''
 
 
+IO_ROOT = None  # set by ProjectFixture: <tmp>/io/<project> is each fixture project's test I/O cache volume
+
+
 def project_yml(name, path, limits='', network=True):
-    """The fixture's project file. network: true by default: the fixture's seed and verify scripts and gates
-    read and write the test's own directory, which a build without network does not see."""
+    """The fixture's project file. A project build sees no host path but what its file declares, so every fixture
+    project declares a cache volume testio = <tmp>/io/<project> for its gates and records. network: true by default."""
     net = '  network: true\n' if network and 'network:' not in limits else ''
+    if IO_ROOT is not None:
+        io = f'    testio: {IO_ROOT / name}\n'
+        limits = limits.replace('  caches:\n', '  caches:\n' + io, 1) if '  caches:\n' in limits else limits + '  caches:\n' + io
     return f'''version: 1
 project: {name}
 landing:
@@ -843,6 +849,8 @@ class ProjectFixture:
 
     def __init__(self, tmp, daemon_env=None, **settings):
         self.tmp = Path(tmp)
+        global IO_ROOT
+        IO_ROOT = self.tmp / 'io'
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
         settings.setdefault('maintenance_every', 1)
@@ -874,8 +882,8 @@ class ProjectFixture:
         (src / 'BRIEF.md').write_text('brief\n')
         (src / '.gitignore').write_text('build/\n')
         for preset, ext in (('linux', 'o'), ('windows', 'obj')):
-            (src / 'tools' / f'ninja-{preset}.in').write_text(NINJA.format(ext=ext, tmp=self.tmp))
-        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.tmp))):
+            (src / 'tools' / f'ninja-{preset}.in').write_text(NINJA.format(ext=ext, tmp=self.io(name)))
+        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.io(name)))):
             (src / 'tools' / script).write_text(text)
             (src / 'tools' / script).chmod(0o755)
         for path, text in (files or {}).items():
@@ -924,8 +932,12 @@ class ProjectFixture:
         servers.append(proc)  # a failing scenario terminates landings still waiting on a gate
         return proc
 
+    def io(self, name=None):
+        """The project's test I/O directory (its testio cache volume): what its builds may write for the test to see."""
+        return self.tmp / 'io' / (name or self.name)
+
     def started(self, flag):
-        return (self.tmp / (flag + '.started')).exists()
+        return (self.io() / (flag + '.started')).exists()
 
     def wait_started(self, flag, proc):
         deadline = time.monotonic() + 20
@@ -937,7 +949,7 @@ class ProjectFixture:
             time.sleep(0.02)
 
     def open_gate(self, flag):
-        (self.tmp / flag).touch()
+        (self.io() / flag).touch()
 
     def depth(self):
         return self.p.status()['train_queue_depth'].get(self.name, 0)
@@ -1072,14 +1084,14 @@ def compose_land(tmp):
     args = ['src/b.c', 'with space', '--weird', '-x=1', '']
     r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), *args)
     assert r.returncode != 0  # ninja does not know '--weird'
-    assert (f.tmp / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.tmp / 'verify.args').read_bytes()
+    assert (f.io() / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.io() / 'verify.args').read_bytes()
     print('PASS: verify receives the landing\'s arguments verbatim and its exit code decides', flush=True)
 
     tip = f.main()
     r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad'), 'src/b.c')
     assert r.returncode != 0 and f.main() == tip, r.stderr
     assert f.candidates() == {f.snap(base), f.snap(candidate)}, f.p.names()
-    calls = f.tmp / 'cover.calls'
+    calls = f.io() / 'cover.calls'
     calls.unlink(missing_ok=True)
     r = f.run_land(f.side('BRIEF.md', 'COVERFAIL\n', 'uncovered'), 'all')
     assert r.returncode == 1 and f.main() == tip and 'COVERFAIL' in r.stderr, r.stderr
@@ -1245,7 +1257,7 @@ def speculative_train(tmp):
     f.wait_started('failgate', front)
     behind = f.start(f.side('src/b.c', 'c1\n', 'cancel1'), 'g11')
     f.wait_started('g11', behind)
-    (f.tmp / 'g11.started').unlink()
+    (f.io() / 'g11.started').unlink()
     f.open_gate('failgate')
     code, err0 = finish(front)
     assert code == 1, err0
@@ -1367,27 +1379,28 @@ def daemon_project(tmp):
     client = f.start(f.side('src/b.c', 'b2\n', 'slow'), 'gate')
     f.wait_started('gate', client)
     assert any(name.startswith('build-') for name in p.names())
-    assert processes_mentioning(f'{tmp}/gate'), 'no build process found waiting on the gate'
+    assert processes_mentioning(f'{f.io()}/gate'), 'no build process found waiting on the gate'
     assert request_supervisors(d.proc.pid), 'the request does not run under a supervisor'
     os.killpg(client.pid, 9)
     client.wait()
-    wait_for(lambda: not processes_mentioning(f'{tmp}/gate') and not any(n.startswith('build-') for n in p.names()),
-             f'build left: {processes_mentioning(f"{tmp}/gate")} {p.names()}', 15)
+    wait_for(lambda: not processes_mentioning(f'{f.io()}/gate') and not any(n.startswith('build-') for n in p.names()),
+             f'build left: {processes_mentioning(f"{f.io()}/gate")} {p.names()}', 15)
     assert f.main() == published
     assert 'client hung up; terminating its command' in d.err.read_text()
     p.consistent_with(d.err)
     print('PASS: SIGKILL of the client: the daemon terminates the build, its active snapshot is removed, the line unchanged', flush=True)
 
-    client = f.add_project('slow', seed_extra=f'touch {tmp}/seedgate.started; while [ ! -e {tmp}/seedgate ]; do sleep 0.05; done',
+    sio = f.io('slow')
+    client = f.add_project('slow', seed_extra=f'touch {sio}/seedgate.started; while [ ! -e {sio}/seedgate ]; do sleep 0.05; done',
                            background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_for(lambda: (tmp / 'seedgate.started').exists() or client.poll() is not None, 'slow seed did not start', 30)
+    wait_for(lambda: (sio / 'seedgate.started').exists() or client.poll() is not None, 'slow seed did not start', 30)
     assert client.poll() is None
     client.kill()
     client.wait()
     try:
-        wait_for(lambda: not processes_mentioning(f'{tmp}/seedgate'), 'the seed outlived its client', 15)
+        wait_for(lambda: not processes_mentioning(f'{sio}/seedgate'), 'the seed outlived its client', 15)
     finally:
-        (tmp / 'seedgate').touch()
+        (sio / 'seedgate').touch()
     print('PASS: SIGKILL of a client bringing a project up stops its seed', flush=True)
     d.stop()
 
@@ -1425,7 +1438,7 @@ def review_r1_adapter_mode(tmp):
     for args in (['--exec', '-o', str(planted), '--', 'true'], ['--mirror', str(f.tmp), 'refs/heads/published'], ['--sweep', '-apply', '-everything']):
         r = f.run_land(change, *args)
         assert r.returncode != 0 and not planted.exists() and f.main() == tip, (args, r.returncode, r.stderr[-300:])
-    assert (f.tmp / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
+    assert (f.io() / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
     for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
@@ -1477,27 +1490,27 @@ def review_r3_client_cannot_write(tmp):
 def review_r4_seed_sandbox(tmp):
     """R4: the seed builds inside the build sandbox, and concurrent ups of one new project seed it once."""
     f = project_fixture(tmp)
-    f.add_project('leak', seed_extra=f'mkdir -p build; ls -A {f.p.state} > build/leak.txt')
+    f.add_project('leak', seed_extra=f'mkdir -p build; (ls -A {f.p.state} 2>/dev/null || true) > build/leak.txt')
     out = f.tmp / 'leakout'
     good(f.d.client('exec', '-project', 'leak', '-o', str(out), '--', 'sh', '-c', 'cp build/leak.txt "$OVERLAY_LAND_OUT/"'))
     assert (out / 'leak.txt').read_text() == '', ('seed saw the state directory', (out / 'leak.txt').read_text())
-    gate = f.tmp / 'cfggate'
-    src = f.source('slow', seed_extra=f'mktemp {f.tmp}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
+    gate = f.io('slow') / 'cfggate'
+    src = f.source('slow', seed_extra=f'mktemp {f.io("slow")}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
     file, path = f.yml('slow')
     ups = [f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
            for _ in range(2)]
     try:
-        wait_for(lambda: list(f.tmp.glob('cfg.*')) or any(u.poll() is not None for u in ups), 'no up started its seed', 30)
+        wait_for(lambda: list(f.io('slow').glob('cfg.*')) or any(u.poll() is not None for u in ups), 'no up started its seed', 30)
         ended = [u.stderr.read() for u in ups if u.poll() is not None]
         assert not ended, ('an up ended before seeding', ended)
         time.sleep(1)
-        started = len(list(f.tmp.glob('cfg.*')))
+        started = len(list(f.io('slow').glob('cfg.*')))
         assert started == 1, f'{started} seeds of one project ran at the same time'
     finally:
         gate.touch()
     for u in ups:
         assert u.wait(60) == 0, u.stderr.read()
-    assert len(list(f.tmp.glob('cfg.*'))) == 1
+    assert len(list(f.io('slow').glob('cfg.*'))) == 1
     print('PASS: R4 the seed runs in the sandbox (state invisible); two concurrent ups of one project seed it once', flush=True)
 
 @scenario
@@ -1517,12 +1530,12 @@ def review_r5_reaping(tmp):
     """R5: after the client dies, no process of its request survives, not even one that left the session and ignores SIGTERM."""
     f = project_fixture(tmp, cleanup_timeout=2)
     marker = f'r5marker-{os.getpid()}'
-    gate = f.tmp / 'r5gate'
+    gate = f.io('stray') / 'r5gate'
     client = f.add_project('stray', seed_extra=f'trap "" TERM; setsid sh -c \'trap "" TERM; while :; do sleep 0.2; done # {marker}\' & '
-                                               f'touch {f.tmp}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done',
+                                               f'touch {f.io("stray")}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done',
                            background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        wait_for(lambda: (f.tmp / 'r5.started').exists(), 'stray configure did not start', 30)
+        wait_for(lambda: (f.io('stray') / 'r5.started').exists(), 'stray configure did not start', 30)
         wait_for(lambda: processes_mentioning(marker), 'stray process did not appear')
         client.kill()
         client.wait()
@@ -2029,7 +2042,7 @@ def release(tmp, name):
 def review_w1a_epoch_switch(tmp):
     """W1a: landings that publish while a new epoch seeds, or after it is active, never leave an older generation live."""
     f = project_fixture(tmp, maintenance_every=1000)
-    gate, ready = f.tmp / 'seedgate', f.tmp / 'seedready'
+    gate, ready = f.io() / 'seedgate', f.io() / 'seedready'
     script = SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done')
     good(f.run_land(f.side('tools/pipeline-seed.sh', script, 'gated seed'), 'all'))
     gate.touch()  # the published tip's seed itself is not gated
@@ -2110,7 +2123,7 @@ def review_w1c_seed_kept_until_active(tmp):
 def review_w1d_down_during_up(tmp):
     """W1d: a down that arrives while up seeds a new epoch does not write the old epoch back."""
     f = project_fixture(tmp, maintenance_every=1000)
-    gate, ready = f.tmp / 'seedgate', f.tmp / 'seedready'
+    gate, ready = f.io() / 'seedgate', f.io() / 'seedready'
     good(f.run_land(f.side('tools/pipeline-seed.sh', SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done'),
                            'gated seed'), 'all'))
     file = f.tmp / 'changed.yml'
@@ -2138,7 +2151,7 @@ def review_w1d_down_during_up(tmp):
 def review_w2_down_stops_exec(tmp):
     """W2: down cancels a running exec and refuses new ones with exit 75."""
     f = project_fixture(tmp, maintenance_every=1000, publication_wait=30)
-    ready, gate = f.tmp / 'exec-ready', f.tmp / 'exec-gate'
+    ready, gate = f.io() / 'exec-ready', f.io() / 'exec-gate'
     proc = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', f'touch {ready}; while ! test -e {gate}; do sleep .02; done',
                       background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:

@@ -27,7 +27,18 @@ type isolation struct {
 	// Network keeps the host's network; without it the build gets a network
 	// namespace of its own with only loopback.
 	Network bool `json:"network"`
+	// MinimalRoot (project builds) replaces the whole tree with a new root:
+	// the system directories read-only, a minimal /dev, its own /proc, private
+	// /tmp and /run, and the Exposes; Covers are then not used.
+	MinimalRoot bool `json:"minimal_root"`
 }
+
+// systemDirs are bound read-only into a minimal root (symlinks, as /bin on
+// merged-/usr systems, are recreated as symlinks).
+var systemDirs = []string{"/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/lib32"}
+
+// devices are bound from the host's /dev into a minimal root.
+var devices = []string{"null", "zero", "full", "random", "urandom", "tty"}
 
 type cover struct {
 	Dir      string `json:"dir"`
@@ -75,17 +86,18 @@ func (c *Config) isolation() *isolation {
 		covers = append(covers, cover{Dir: dir})
 	}
 	if current != "" {
+		// A project build gets a minimal root, with or without network:
+		// nothing of the host but the system directories, its own view,
+		// build path, caches, repository, mirrors and declared mounts.
+		iso.MinimalRoot = true
 		iso.Network = os.Getenv("OVERLAY_LAND_NETWORK") == "true"
-		iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")})
-		if !iso.Network {
-			covers = append(covers, cover{Dir: "/run"}, cover{Dir: "/tmp", Writable: true})
-			for _, prefix := range c.ProjectPaths {
-				covers = append(covers, cover{Dir: prefix, Writable: true})
-			}
-			iso.Exposes = append(iso.Exposes, cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true})
-			for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {
-				iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})
-			}
+		iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")},
+			cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true})
+		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})
+		}
+		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir})
 		}
 	}
 	iso.Exposes = slices.DeleteFunc(iso.Exposes, func(e cover) bool { return !absolute(e.Dir) })
@@ -117,6 +129,9 @@ const lockedFlags = unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC | unix.MS_NO
 func (iso *isolation) apply() error {
 	if iso == nil {
 		return nil
+	}
+	if iso.MinimalRoot {
+		return iso.pivot()
 	}
 	// The directories to bind back are opened before anything covers them.
 	type opened struct {
@@ -208,6 +223,149 @@ func isolateNetwork() error {
 	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
 	if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
 		return fmt.Errorf("mount worker: bring loopback up: %w", err)
+	}
+	return nil
+}
+
+// pivot builds the minimal root of a project build and makes it the root of
+// this mount namespace; the old root is detached. Every source is opened
+// (O_PATH) before the new root's tmpfs exists, then bound from
+// /proc/self/fd.
+func (iso *isolation) pivot() error {
+	type source struct {
+		cover
+		fd      int
+		link    string
+		isFile  bool
+		missing bool
+	}
+	open := func(path string, file bool) (int, error) {
+		flags := unix.O_PATH | unix.O_CLOEXEC
+		if !file {
+			flags |= unix.O_DIRECTORY
+		}
+		return unix.Open(path, flags, 0)
+	}
+	var sources []source
+	add := func(c cover, file bool) error {
+		if target, err := os.Readlink(c.Dir); err == nil && !file {
+			sources = append(sources, source{cover: c, link: target})
+			return nil
+		}
+		fd, err := open(c.Dir, file)
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("mount worker: open %s for the build's root: %w", c.Dir, err)
+		}
+		sources = append(sources, source{cover: c, fd: fd, isFile: file})
+		return nil
+	}
+	for _, dir := range systemDirs {
+		if err := add(cover{Dir: dir}, false); err != nil {
+			return err
+		}
+	}
+	for _, ex := range iso.Exposes {
+		if err := add(ex, false); err != nil {
+			return err
+		}
+	}
+	for _, dev := range devices {
+		if err := add(cover{Dir: "/dev/" + dev, Writable: true}, true); err != nil {
+			return err
+		}
+	}
+	defer func() {
+		for _, src := range sources {
+			if src.link == "" {
+				unix.Close(src.fd)
+			}
+		}
+	}()
+	// The new root lives on a tmpfs mounted over /tmp of this namespace
+	// (every source is already open).
+	const newRoot = "/tmp"
+	if err := unix.Mount("build-snapshotter-root", newRoot, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0755"); err != nil {
+		return fmt.Errorf("mount worker: new root: %w", err)
+	}
+	at := func(path string) string { return filepath.Join(newRoot, path) }
+	// Private /tmp, /run and /dev/shm first: a source under one of them (a view
+	// under /dev/shm) is bound into it, not covered by it.
+	for _, dir := range []struct{ path, mode string }{{"/tmp", "1777"}, {"/run", "0755"}, {"/dev/shm", "1777"}} {
+		if err := os.MkdirAll(at(dir.path), 0755); err != nil {
+			return err
+		}
+		if err := unix.Mount("build-snapshotter-private", at(dir.path), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode="+dir.mode); err != nil {
+			return fmt.Errorf("mount worker: private %s: %w", dir.path, err)
+		}
+	}
+	for _, src := range sources {
+		target := at(src.Dir)
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return err
+		}
+		if src.link != "" {
+			if err := os.Symlink(src.link, target); err != nil {
+				return fmt.Errorf("mount worker: link %s: %w", src.Dir, err)
+			}
+			continue
+		}
+		if src.isFile {
+			if err := os.WriteFile(target, nil, 0666); err != nil {
+				return err
+			}
+		} else if err := os.MkdirAll(target, 0755); err != nil {
+			return err
+		}
+		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("mount worker: bind %s into the build's root: %w", src.Dir, err)
+		}
+		if !src.Writable {
+			var st unix.Statfs_t
+			if err := unix.Statfs(target, &st); err != nil {
+				return err
+			}
+			if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|uintptr(st.Flags)&lockedFlags, ""); err != nil {
+				return fmt.Errorf("mount worker: remount %s read-only: %w", src.Dir, err)
+			}
+		}
+	}
+	// A /dev/pts of its own and the usual links.
+	if err := os.MkdirAll(at("/dev/pts"), 0755); err != nil {
+		return err
+	}
+	if err := unix.Mount("devpts", at("/dev/pts"), "devpts", unix.MS_NOSUID|unix.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620"); err == nil {
+		_ = os.Symlink("pts/ptmx", at("/dev/ptmx"))
+	}
+	for link, target := range map[string]string{"/dev/fd": "/proc/self/fd", "/dev/stdin": "/proc/self/fd/0", "/dev/stdout": "/proc/self/fd/1", "/dev/stderr": "/proc/self/fd/2"} {
+		_ = os.Symlink(target, at(link))
+	}
+	if err := os.MkdirAll(at("/proc"), 0555); err != nil {
+		return err
+	}
+	if err := unix.Mount("proc", at("/proc"), "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("mount worker: mount the build's /proc: %w", err)
+	}
+	// Into the new root; the old one is detached.
+	if err := os.MkdirAll(at("/.oldroot"), 0700); err != nil {
+		return err
+	}
+	if err := unix.PivotRoot(newRoot, at("/.oldroot")); err != nil {
+		return fmt.Errorf("mount worker: pivot_root: %w", err)
+	}
+	if err := unix.Chdir("/"); err != nil {
+		return err
+	}
+	if err := unix.Unmount("/.oldroot", unix.MNT_DETACH); err != nil {
+		return fmt.Errorf("mount worker: detach the old root: %w", err)
+	}
+	_ = os.Remove("/.oldroot")
+	// The root itself is read-only; the build writes only where it was given
+	// a writable directory.
+	if err := unix.Mount("", "/", "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
+		return fmt.Errorf("mount worker: make the build's root read-only: %w", err)
 	}
 	return nil
 }

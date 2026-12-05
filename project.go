@@ -67,6 +67,9 @@ type landingSpec struct {
 	// Network gives the project's builds the host network (default: only
 	// loopback, in a network namespace of their own).
 	Network *bool `yaml:"network"`
+	// Mounts are host directories the project's builds need besides the
+	// system directories (a toolchain, an SDK), bound read-only.
+	Mounts []string `yaml:"mounts"`
 }
 
 var cacheName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -79,8 +82,8 @@ func pathProblems(cfg *Config, key, dir string) []string {
 		return []string{fmt.Sprintf("%s %q is not under an allowed prefix (config project_paths: %s)", key, dir, strings.Join(cfg.ProjectPaths, " "))}
 	}
 	var problems []string
-	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
-		if own != "" && own != "." && (dir == own || strings.HasPrefix(dir, own+"/") || strings.HasPrefix(own, dir+"/")) {
+	for _, own := range pipelineDirs(cfg) {
+		if overlapsDir(dir, own) {
 			problems = append(problems, fmt.Sprintf("%s %q overlaps the pipeline's directory %s", key, dir, own))
 		}
 	}
@@ -143,6 +146,17 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 				problems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)
 				if dir == l.Path || strings.HasPrefix(dir, l.Path+"/") || strings.HasPrefix(l.Path, dir+"/") {
 					problems = append(problems, fmt.Sprintf("landing.caches.%s %q overlaps landing.path", name, dir))
+				}
+			}
+		}
+		for _, dir := range l.Mounts {
+			if !absolute(dir) {
+				problems = append(problems, fmt.Sprintf("landing.mounts entry %q must be an absolute canonical path", dir))
+				continue
+			}
+			for _, own := range pipelineDirs(cfg) {
+				if overlapsDir(dir, own) {
+					problems = append(problems, fmt.Sprintf("landing.mounts entry %q overlaps the pipeline's directory %s", dir, own))
 				}
 			}
 		}
@@ -261,7 +275,8 @@ func (p *project) environ(epoch int) ([]string, error) {
 		caches = append(caches, dir)
 	}
 	slices.Sort(caches)
-	env = append(env, "OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
+	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
+		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
 		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
 	var train []string
 	if lim := l.Limits; lim != nil {
@@ -881,4 +896,23 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	default:
 	}
 	return err
+}
+
+// pipelineDirs are the pipeline's own directories, which no project file may
+// name, overlap or mount.
+func pipelineDirs(cfg *Config) []string {
+	var dirs []string
+	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
+		if own != "" && own != "." {
+			dirs = append(dirs, own)
+		}
+	}
+	if control := os.Getenv(controlEnv); absolute(control) {
+		dirs = append(dirs, filepath.Dir(control))
+	}
+	return dirs
+}
+
+func overlapsDir(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
