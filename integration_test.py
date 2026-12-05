@@ -5713,6 +5713,11 @@ def exec_state(f):
     return refs, record, train
 
 
+def snapshot_names(f):
+    """Every snapshot the backend has (the throwaway one of an exec must be gone after it)."""
+    return sorted(l.split('\t')[0] for l in good(f.p.cli('list')).splitlines() if l.strip())
+
+
 def exec_repos(f):
     d = f.canonical / 'pipeline-exec'
     return sorted(p.name for p in d.iterdir()) if d.exists() else []
@@ -5725,28 +5730,48 @@ def exec_commit_candidate(tmp):
     seeded(f)
     change = f.side('src/a.c', 'candidate\n', 'candidate')
     before = exec_state(f)
+    snaps = snapshot_names(f)
     out = f.tmp / 'exec-out'
     r = f.d.client('exec', '-project', 'p', '-commit', change, '-o', str(out), '--', 'sh', '-c',
-                   'cat src/a.c > "$OVERLAY_LAND_OUT/a"; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"', cwd=f.user)
+                   'cat src/a.c > "$OVERLAY_LAND_OUT/a"; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; '
+                   'git rev-parse "HEAD^{tree}" > "$OVERLAY_LAND_OUT/tree"; git status --porcelain --ignore-submodules=none > "$OVERLAY_LAND_OUT/status"; '
+                   'mkdir -p "$OVERLAY_LAND_OUT/artifacts/bin" && echo built > "$OVERLAY_LAND_OUT/artifacts/bin/tool"', cwd=f.user)
     assert r.returncode == 0, (r.returncode, r.stderr[-500:])
-    assert (out / 'a').read_text() == 'candidate\n' and (out / 'head').read_text().strip() == change, \
-        ((out / 'a').read_text(), (out / 'head').read_text())
+    want_tree = f.git(f.user, 'rev-parse', f'{change}^{{tree}}')
+    got = {n: (out / n).read_text() for n in ('a', 'head', 'tree', 'status')}
+    assert got == {'a': 'candidate\n', 'head': change + '\n', 'tree': want_tree + '\n', 'status': ''}, got
+    assert (out / 'artifacts/bin/tool').read_text() == 'built\n', 'artifacts not exported through -o'
     assert exec_state(f) == before, 'exec -commit changed a ref, the record or the train'
     assert f.git(f.canonical, 'cat-file', '-e', change, check=False) == '' and \
         subprocess.run(['git', '-C', f.canonical, 'cat-file', '-e', change]).returncode != 0, 'the candidate entered the canonical repository'
     assert exec_repos(f) == [], exec_repos(f)
+    assert snapshot_names(f) == snaps, 'a snapshot outlived the exec'
     print('PASS: exec -commit returns the unpublished candidate\'s output (tree and HEAD at it); refs, record, train and canonical objects unchanged; nothing left', flush=True)
-    r = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'false', cwd=f.user)
-    assert r.returncode != 0 and exec_repos(f) == [], (r.returncode, exec_repos(f))
-    print('PASS: a failing exec -commit leaves nothing', flush=True)
+    r = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sh', '-c', 'exit 7', cwd=f.user)
+    assert r.returncode == 7 and exec_repos(f) == [], (r.returncode, exec_repos(f))
+    r = f.d.client('exec', '-project', 'p', '-commit', change, '-o', str(f.tmp / 'out7'), '--', 'sh', '-c', 'exit 7', cwd=f.user)
+    assert r.returncode == 7 and exec_repos(f) == [], (r.returncode, exec_repos(f))
+    assert snapshot_names(f) == snaps, 'a snapshot outlived the failed exec'
+    print('PASS: a failing command\'s exit status (7) reaches the client unchanged, with and without -o, and nothing (snapshot, private repository) is left', flush=True)
+    # The same privilege boundary as a published-tip exec: the same mounts,
+    # identity and network.
+    probe = ('{ id -u; awk \'{print $5, $6}\' /proc/self/mountinfo | sort; ip -o link 2>/dev/null | wc -l; '
+             'ls -A / | sort; } > "$OVERLAY_LAND_OUT/boundary"')
+    plain = f.exec_out(probe)
+    cand = f.tmp / 'exec-boundary'
+    good(f.d.client('exec', '-project', 'p', '-commit', change, '-o', str(cand), '--', 'sh', '-c', probe, cwd=f.user))
+    assert (cand / 'boundary').read_text() == (plain / 'boundary').read_text(), \
+        sorted(set((cand / 'boundary').read_text().splitlines()) ^ set((plain / 'boundary').read_text().splitlines()))[:10]
+    print('PASS: exec -commit builds inside the same boundary as a published-tip exec (mounts, uid, network, root)', flush=True)
     client = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sleep', '60', cwd=f.user, background=True,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for(lambda: any(n.endswith('.git') for n in exec_repos(f)), 'exec -commit made no private repository', 60)
     client.kill()
     client.wait()
     wait_for(lambda: exec_repos(f) == [], 'the private repository outlived the killed client', 60)
+    wait_for(lambda: snapshot_names(f) == snaps, 'the throwaway snapshot outlived the killed client', 60)
     assert exec_state(f) == before
-    print('PASS: when the client is killed, the request ends and its private repository is removed', flush=True)
+    print('PASS: when the client is killed, the request ends; its snapshot and private repository are removed', flush=True)
     # One left by a request killed outright (no cleanup ran) is swept by the next.
     stale = f.canonical / 'pipeline-exec'
     (stale / 'exec-stale.git').mkdir(parents=True)
