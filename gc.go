@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/errdefs"
@@ -210,7 +212,8 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 	// calls (record, lock and lease files), which do not hang on a healthy
 	// filesystem. Its log lines never block it (ops.go asyncWriter).
 	bound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second
-	ctx, cancelBound := context.WithTimeout(ctx, bound)
+	stopAt := time.Now().Add(bound)
+	ctx, cancelBound := context.WithDeadline(ctx, stopAt)
 	defer cancelBound()
 	roots, err := rootNames(cfg, extraRoots)
 	if err != nil {
@@ -238,7 +241,13 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			blocked[info.Parent] = true
 			continue
 		}
-		if ctx.Err() != nil {
+		err := error(nil)
+		if ctx.Err() == nil && time.Now().Before(stopAt) {
+			err = sn.Remove(ctx, name)
+		}
+		// Past the bound, or a removal cut by it (its RPC error may arrive
+		// before the context reports the deadline): stop here.
+		if ctx.Err() != nil || !time.Now().Before(stopAt) || errors.Is(err, context.DeadlineExceeded) || grpcstatus.Code(err) == codes.DeadlineExceeded || grpcstatus.Code(err) == codes.Canceled {
 			result.Left = len(plan.order) - result.Removed - result.Failed
 			logger.Warn("sweep stopped at its bound", "sweep_timeout_seconds", cfg.SweepTimeoutSeconds, "removed", result.Removed, "left", result.Left)
 			// It did work: the stamp keeps admissions from sweeping on every build.
@@ -246,7 +255,7 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			return result, refusal{fmt.Errorf("sweep stopped after sweep_timeout_seconds=%d: removed %d, left %d eligible snapshots for the next sweep",
 				cfg.SweepTimeoutSeconds, result.Removed, result.Left)}
 		}
-		if err := sn.Remove(ctx, name); err != nil && !errdefs.IsNotFound(err) {
+		if err != nil && !errdefs.IsNotFound(err) {
 			logger.Error("sweep removal failed; ancestors skipped", "snapshot", name, "kind", info.Kind.String(), "error", err)
 			failures = append(failures, fmt.Errorf("remove %q: %w", name, err))
 			blocked[info.Parent] = true
