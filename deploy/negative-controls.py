@@ -120,12 +120,13 @@ MUTANTS = {
     'claims_unchecked': ('compose.go', '\t\t\t\tif overlaps(dir, their) {', '\t\t\t\tif false && overlaps(dir, their) {', ['review_s1_path_claims']),
     'claims_unlocked': ('compose.go', '\tlock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")', '\tlock, err := os.Open(os.DevNull)', ['review_s1_path_claims']),
     'pins_never_collected': ('gc.go', '\t\t\t\t\tif n, err := p.collectPins(); err != nil {', '\t\t\t\t\tif n, err := len(p.name)*0, error(nil); err != nil {', ['review_s6_pins_collected']),
-    'pins_tip_dropped': ('modules.go', '\t\t\tif oid == used[modPath] || time.Since', '\t\t\tif _, _ = used, modPath; time.Since', ['review_s6_pins_collected']),
+    'pins_tip_dropped': ('modules.go', '\t\t\tif used[modPath][oid] || time.Since', '\t\t\tif _, _ = used, modPath; time.Since', ['review_s6_pins_collected']),
     # Round 15.
     'no_minimal_root': ('isolation.go', '\t\tiso.MinimalRoot = true\n', '', ['review_t1_minimal_root']),
     'mounts_not_bound': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir})', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\t_ = dir', ['review_t1_minimal_root']),
     'mounts_unchecked': ('project.go', '\t\t\tfor _, own := range pipelineDirs(cfg) {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts', '\t\t\tfor _, own := range []string{} {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts',
                          ['review_t1_minimal_root']),
+    'live_pins_ignored': ('modules.go', '\troots := p.liveCommits()\n', '\tvar roots []string\n', ['review_t2_live_pins']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

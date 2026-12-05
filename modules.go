@@ -295,6 +295,56 @@ func modulesLock(cfg *Config, name string, how int) (*os.File, error) {
 	return lockFile(cfg, "project-"+name+".modules.lock", how, cfg.publicationWait(), "project "+name+" modules")
 }
 
+// liveModulesDir holds one lease per landing in flight: a file naming its
+// commit, held locked by the landing until it ends. Pin collection keeps
+// every submodule commit such a commit (recursively) names, whatever its age.
+func (p *project) liveModulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".live") }
+
+// holdModules marks a landing's commit as live; the returned file is the
+// lease (closed when the landing process ends, however it ends).
+func (p *project) holdModules(commit string) (*os.File, error) {
+	if err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {
+		return nil, err
+	}
+	lease, err := os.CreateTemp(p.liveModulesDir(), "landing-*")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := lease.WriteString(commit); err != nil {
+		lease.Close()
+		return nil, err
+	}
+	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
+		lease.Close()
+		return nil, err
+	}
+	return lease, nil
+}
+
+// liveCommits lists the commits of landings in flight; stale markers (their
+// landing is gone: the lock is free) are removed.
+func (p *project) liveCommits() []string {
+	files, _ := filepath.Glob(filepath.Join(p.liveModulesDir(), "landing-*"))
+	var commits []string
+	for _, file := range files {
+		f, err := os.Open(file)
+		if err != nil {
+			continue
+		}
+		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+			_ = os.Remove(file)
+			f.Close()
+			continue
+		}
+		data, _ := io.ReadAll(f)
+		f.Close()
+		if oidLine.MatchString(strings.TrimSpace(string(data))) {
+			commits = append(commits, strings.TrimSpace(string(data)))
+		}
+	}
+	return commits
+}
+
 // importModules stores a spooled submodule stream (if any) in the mirrors and
 // checks that commit's submodule commits are all there, under the modules
 // lock.
@@ -339,14 +389,10 @@ func touchPin(mirror, commit string) error {
 	return writeAtomic(pinsPath(mirror), data)
 }
 
-// usedModules maps each submodule path (nested joined with /) to the commit
-// the published tip uses, recursively.
-func (p *project) usedModules() (map[string]string, error) {
-	used := map[string]string{}
-	tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-	if err != nil {
-		return used, nil // nothing published
-	}
+// usedModules maps each submodule path (nested joined with /) to the commits
+// the published tip and the landings in flight use, recursively.
+func (p *project) usedModules() (map[string]map[string]bool, error) {
+	used := map[string]map[string]bool{}
 	var walk func(dir, commit, prefix string) error
 	walk = func(dir, commit, prefix string) error {
 		links, err := gitlinks(dir, commit)
@@ -354,7 +400,10 @@ func (p *project) usedModules() (map[string]string, error) {
 			return err
 		}
 		for _, l := range links {
-			used[prefix+l.path] = l.commit
+			if used[prefix+l.path] == nil {
+				used[prefix+l.path] = map[string]bool{}
+			}
+			used[prefix+l.path][l.commit] = true
 			if mirror := p.mirrorPath(prefix + l.path); dirExists(mirror) {
 				if err := walk(mirror, l.commit, prefix+l.path+"/"); err != nil {
 					return err
@@ -363,7 +412,17 @@ func (p *project) usedModules() (map[string]string, error) {
 		}
 		return nil
 	}
-	return used, walk(p.repo, tip, "")
+	// The published tip and every landing in flight.
+	roots := p.liveCommits()
+	if tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef); err == nil {
+		roots = append(roots, tip)
+	}
+	for _, root := range roots {
+		if err := walk(p.repo, root, ""); err != nil {
+			return used, err
+		}
+	}
+	return used, nil
 }
 
 func dirExists(dir string) bool {
@@ -400,7 +459,7 @@ func (p *project) collectPins() (dropped int, err error) {
 		}
 		changed := false
 		for _, oid := range strings.Fields(refs) {
-			if oid == used[modPath] || time.Since(time.Unix(pins[oid], 0)) < retention {
+			if used[modPath][oid] || time.Since(time.Unix(pins[oid], 0)) < retention {
 				continue
 			}
 			if _, err := gitIn(dir, "update-ref", "-d", "refs/pipeline/"+oid); err != nil {

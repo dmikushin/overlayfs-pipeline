@@ -435,6 +435,12 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 			return err
 		}
 	}
+	// The landing's submodule commits stay pinned while it is in flight.
+	live, err := p.holdModules(positional[0])
+	if err != nil {
+		return err
+	}
+	defer live.Close()
 	// Every submodule commit the change names must be in the mirrors before
 	// anything is built: the build has no other source for it.
 	if err := p.importModules(modules, positional[0]); err != nil {
