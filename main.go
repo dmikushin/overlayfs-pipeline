@@ -48,7 +48,7 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
-  daemon    run the plugin and serve clients on a control socket: daemon [-control PATH]
+  daemon    run the plugin and serve clients on the config's control socket
 
 Projects (declared by overlayfs-pipeline.yml in the project's repository):
   up        converge a project to its file: up [-f FILE] [--source REPO] (--source: first published commit of a new project)
@@ -146,11 +146,10 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
 	var speculation, queueMax int
-	var control, projectFlag, tip, wtOp, wtBase, wtName, wtChain string
-	objectsFD, fileFD := -1, -1
+	var projectFlag, tip, wtOp, wtBase, wtName, wtChain string
+	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
-		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
 	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
@@ -162,6 +161,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 		case "land":
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
+			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
 		case "exec":
 			flags.BoolVar(&tarOut, "tar-out", false, "write the files the command leaves in $OVERLAY_LAND_OUT as a tar stream to stdout")
 		case "down":
@@ -171,6 +171,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		flags.IntVar(&fileFD, "file-fd", -1, "descriptor carrying the project file (required)")
 		flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project")
 		flags.StringVar(&tip, "tip", "", "the first published commit of a new project")
+		flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip")
 	case "serve", "head", "resume", "pin", "ps":
 	case "train":
 		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
@@ -231,18 +232,18 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "serve":
 		return serve(ctx, cfg)
 	case "daemon":
-		return daemon(ctx, cfg, control)
+		return daemon(ctx, cfg, cfg.Control)
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
 		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply)
 	case "land", "exec", "project":
-		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, positional)
+		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, modulesFD, positional)
 	case "up":
 		if fileFD < 0 {
 			return usageError{errors.New("up requires -file-fd (the client sends the project file)")}
 		}
-		return up(ctx, cfg, fileFD, objectsFD, tip)
+		return up(ctx, cfg, fileFD, objectsFD, modulesFD, tip)
 	case "down":
 		if projectFlag == "" {
 			return usageError{errors.New("down requires -project P")}
@@ -536,13 +537,28 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *is
 	if err != nil {
 		return err
 	}
-	// PID namespace ensures background children cannot outlive a completed build.
-	cmd := exec.CommandContext(ctx, "unshare", append([]string{"--user", "--map-root-user", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", executable, "mount-worker", path, string(payload), string(hidden)}, args...)...)
+	// The mount worker is the init of a new PID namespace (in a new user and
+	// mount namespace, root mapped to this uid), started directly, not
+	// through unshare(1): when it is killed (cancellation), the kernel kills
+	// and reaps every process of the namespace before the worker itself is
+	// reaped, so when Run returns no process of the build is left and its
+	// mounts are gone. With unshare(1) in between, Run returned as soon as
+	// unshare was killed, and the build's overlay could still be live while
+	// the snapshot was removed ("failed to remove directory ...: directory
+	// not empty").
+	cmd := exec.CommandContext(ctx, executable, append([]string{"mount-worker", path, string(payload), string(hidden)}, args...)...)
 	// Linux delivers Pdeathsig when the creating OS thread exits. Keep
-	// that thread alive until unshare has reaped the namespace worker.
+	// that thread alive until the worker is reaped.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	uid, gid := os.Getuid(), os.Getgid()
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: uid, Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: gid, Size: 1}},
+		GidMappingsEnableSetgroups: false,
+		Pdeathsig:                  syscall.SIGKILL,
+	}
 	cmd.ExtraFiles = leases
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
@@ -573,6 +589,10 @@ func mounted(ctx context.Context, args []string) error {
 		return usageError{errors.New("invalid mount-worker arguments")}
 	}
 	path := args[0]
+	// Nothing mounted here propagates back to the host.
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("mount worker: make mounts private: %w", err)
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return err
@@ -617,6 +637,13 @@ func mounted(ctx context.Context, args []string) error {
 			if fd, err := strconv.Atoi(entry.Name()); err == nil && fd > 2 {
 				unix.CloseOnExec(fd)
 			}
+		}
+	}
+	if isolate != nil && !isolate.Network {
+		// The build is forked from this thread, which holds the namespace.
+		runtime.LockOSThread()
+		if err := isolateNetwork(); err != nil {
+			return err
 		}
 	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.

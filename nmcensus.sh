@@ -45,12 +45,14 @@ tool=$(cd "$(dirname "$0")" && pwd)/nmcensus.py
 # The census writes into $OVERLAY_LAND_OUT inside the snapshot; `--exec -o`
 # extracts it into OUTDIR as the caller, so the pipeline (which may run as
 # another user) never writes the caller's directories.
+# The census script travels as an argument: a project build sees no host
+# path but its own (the pipeline gives it a minimal root).
 exec "$OVERLAY_LAND" --exec -o "$out" -- bash -euc '
-    tool=$1 nopt=$2
+    source=$1 nopt=$2
     shift 2
     options=("${@:1:nopt}")
     shift "$nopt"
     for preset; do
-        python3 "$tool" "${options[@]}" "$preset" "build/$preset" "$OVERLAY_LAND_OUT"
+        python3 -c "$source" "${options[@]}" "$preset" "build/$preset" "$OVERLAY_LAND_OUT"
     done
-' nmcensus "$tool" "${#options[@]}" "${options[@]}" "$@"
+' nmcensus "$(cat "$tool")" "${#options[@]}" "${options[@]}" "$@"

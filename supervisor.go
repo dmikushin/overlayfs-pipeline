@@ -55,10 +55,17 @@ func superviseRequest(args []string) error {
 		inner.ExtraFiles = files
 		inner.Env = append(os.Environ(), supervisorInitEnv+"=1")
 		uid, gid := os.Getuid(), os.Getgid()
+		// A mount namespace too, with CAP_SYS_ADMIN kept across exec only so
+		// the inner supervisor can mount the namespace's own /proc: Go writes
+		// the ID maps of every user namespace a command of the request
+		// creates through /proc/<pid>, and with the host's /proc a pid of
+		// this namespace names another process (measured: the build's mount
+		// worker then failed to exec).
 		inner.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID,
+			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
 			UidMappings: []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
 			GidMappings: []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
+			AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN},
 			Pdeathsig:   syscall.SIGKILL,
 		}
 		// Pdeathsig fires when the creating OS thread exits; keep it.
@@ -91,6 +98,16 @@ func superviseRequest(args []string) error {
 		return fmt.Errorf("request-supervisor: inner supervisor is pid %d, not the init of its own PID namespace; refusing to run", os.Getpid())
 	}
 	os.Unsetenv(supervisorInitEnv)
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("request-supervisor: make mounts private: %w", err)
+	}
+	if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+		return fmt.Errorf("request-supervisor: mount the request's /proc: %w", err)
+	}
+	// The command gets no capability.
+	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
+		return fmt.Errorf("request-supervisor: clear ambient capabilities: %w", err)
+	}
 	command, err := os.StartProcess(lookPath(args[2]), args[2:], &os.ProcAttr{Files: append([]*os.File{os.Stdin, os.Stdout, os.Stderr}, files...)})
 	if err != nil {
 		return fmt.Errorf("request-supervisor: start %s: %w", args[2], err)

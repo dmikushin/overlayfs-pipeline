@@ -68,6 +68,34 @@ type landingSpec struct {
 	Seed   string      `yaml:"seed"`
 	Verify string      `yaml:"verify"`
 	Limits *limitsSpec `yaml:"limits"`
+	// Caches are the project's cache volumes: name -> absolute directory,
+	// created by up like the build path, writable in this project's builds
+	// only, kept across snapshots and epochs, removed by down -purge.
+	Caches map[string]string `yaml:"caches"`
+	// Network gives the project's builds the host network (default: only
+	// loopback, in a network namespace of their own).
+	Network *bool `yaml:"network"`
+	// Mounts are host directories the project's builds need besides the
+	// system directories (a toolchain, an SDK), bound read-only.
+	Mounts []string `yaml:"mounts"`
+}
+
+var cacheName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// pathProblems checks a directory a project file names (its build path or a
+// cache): under an allowed prefix, and never over or around the pipeline's
+// own directories.
+func pathProblems(cfg *Config, key, dir string) []string {
+	if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(dir, prefix+"/") }) {
+		return []string{fmt.Sprintf("%s %q is not under an allowed prefix (config project_paths: %s)", key, dir, strings.Join(cfg.ProjectPaths, " "))}
+	}
+	var problems []string
+	for _, own := range pipelineDirs(cfg) {
+		if overlapsDir(dir, own) {
+			problems = append(problems, fmt.Sprintf("%s %q overlaps the pipeline's directory %s", key, dir, own))
+		}
+	}
+	return problems
 }
 
 type limitsSpec struct {
@@ -120,10 +148,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			// store), but never lie inside one, and none of them may be named
 			// like a worktree mountpoint.
 			pre, post, _ := strings.Cut(w.Name, "{name}")
-			for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
-				if own == "" || own == "." {
-					continue
-				}
+			for _, own := range pipelineDirs(cfg) {
 				if w.Root == own || strings.HasPrefix(w.Root, own+"/") {
 					problems = append(problems, fmt.Sprintf("worktree.root %q lies inside the pipeline's directory %s", w.Root, own))
 				} else if base := filepath.Base(own); filepath.Dir(own) == w.Root && strings.HasPrefix(base, pre) && strings.HasSuffix(base, post) {
@@ -143,14 +168,30 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 	if l := file.Landing; l != nil {
 		if !absolute(l.Path) {
 			problems = append(problems, fmt.Sprintf("landing.path %q must be an absolute canonical path", l.Path))
-		} else if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(l.Path, prefix+"/") }) {
-			problems = append(problems, fmt.Sprintf("landing.path %q is not under an allowed prefix (config project_paths: %s)", l.Path, strings.Join(cfg.ProjectPaths, " ")))
 		} else {
-			// Never over or around the pipeline's own directories.
-			for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
-				if own != "" && own != "." && (l.Path == own || strings.HasPrefix(l.Path, own+"/") || strings.HasPrefix(own, l.Path+"/")) {
-					problems = append(problems, fmt.Sprintf("landing.path %q overlaps the pipeline's directory %s", l.Path, own))
+			problems = append(problems, pathProblems(cfg, "landing.path", l.Path)...)
+		}
+		for name, dir := range l.Caches {
+			switch {
+			case !cacheName.MatchString(name):
+				problems = append(problems, fmt.Sprintf("landing.caches: cache name %q must match %s", name, cacheName))
+			case !absolute(dir):
+				problems = append(problems, fmt.Sprintf("landing.caches.%s %q must be an absolute canonical path", name, dir))
+			default:
+				problems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)
+				if dir == l.Path || strings.HasPrefix(dir, l.Path+"/") || strings.HasPrefix(l.Path, dir+"/") {
+					problems = append(problems, fmt.Sprintf("landing.caches.%s %q overlaps landing.path", name, dir))
 				}
+			}
+		}
+		for _, dir := range l.Mounts {
+			if !absolute(dir) {
+				problems = append(problems, fmt.Sprintf("landing.mounts entry %q must be an absolute canonical path", dir))
+				continue
+			}
+			if !slices.ContainsFunc(cfg.AllowedMounts, func(prefix string) bool { return dir == prefix || strings.HasPrefix(dir, prefix+"/") }) {
+				problems = append(problems, fmt.Sprintf("landing.mounts entry %q is not under an operator-allowed prefix (config allowed_mounts: %s)", dir, strings.Join(cfg.AllowedMounts, " ")))
+				continue
 			}
 		}
 		for _, hook := range []struct{ key, value string }{{"seed", l.Seed}, {"verify", l.Verify}} {
@@ -204,6 +245,7 @@ func projectsDir(cfg *Config) (string, error) {
 }
 
 func (p *project) recordPath() string { return filepath.Join(p.cfg.Projects, p.name+".json") }
+func (p *project) modulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".modules") }
 func (p *project) lockPath() string   { return stateLockPath(p.cfg, p.name) }
 
 func stateLockPath(cfg *Config, name string) string {
@@ -257,11 +299,24 @@ func (p *project) environ(epoch int) ([]string, error) {
 		return nil, fmt.Errorf("project %s declares no landing section", p.name)
 	}
 	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+p.cfg.path,
-		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef,
+		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef, "OVERLAY_LAND_MODULES="+p.modulesDir(),
 		"OVERLAY_LAND_PATH="+l.Path, "OVERLAY_LAND_SEED="+l.Seed, "OVERLAY_LAND_VERIFY="+l.Verify,
 		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_MAINT_LOCK="+p.cfg.maintLock(),
 		"OVERLAY_LAND_LOCK_TIMEOUT="+strconv.Itoa(p.cfg.LockTimeoutSeconds), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
 		"OVERLAY_LAND_TRAIN="+p.name)
+	var caches []string
+	for _, dir := range l.Caches {
+		caches = append(caches, dir)
+	}
+	slices.Sort(caches)
+	// The hooks' view of the project: its build path and cache volumes.
+	env = append(env, "PIPELINE_PATH="+l.Path)
+	for name, dir := range l.Caches {
+		env = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+dir)
+	}
+	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
+		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
+		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
 	var train []string
 	if lim := l.Limits; lim != nil {
 		if lim.SpeculationDepth > 0 {
@@ -376,7 +431,7 @@ func (p *project) checkQuota(ctx context.Context) error {
 }
 
 // projectCommand runs the project commands as the service.
-func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, objectsFD int, positional []string) error {
+func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, objectsFD, modulesFD int, positional []string) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
@@ -402,10 +457,33 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	if err := p.checkQuota(ctx); err != nil {
 		return err
 	}
+	// The client's streams are read completely first, holding no lock.
+	var objects, modules *os.File
 	if objectsFD >= 0 {
-		if err := receiveObjects(p.repo, os.NewFile(uintptr(objectsFD), "objects")); err != nil {
+		if objects, err = spool(cfg, objectsFD, "objects"); err != nil {
 			return err
 		}
+	}
+	if modulesFD >= 0 {
+		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
+			return err
+		}
+	}
+	if objects != nil {
+		if err := receiveObjects(p.repo, objects); err != nil {
+			return err
+		}
+	}
+	// The landing's submodule commits stay pinned while it is in flight.
+	live, err := p.holdModules(positional[0])
+	if err != nil {
+		return err
+	}
+	defer live.Close()
+	// Every submodule commit the change names must be in the mirrors before
+	// anything is built: the build has no other source for it.
+	if err := p.importModules(modules, positional[0]); err != nil {
+		return err
 	}
 	return p.adapter(ctx, append([]string{"--land"}, positional...)...)
 }
@@ -560,19 +638,48 @@ func clientLand(ctx context.Context, args []string) error {
 	// The pack excludes what the published line already has. The canonical
 	// repository belongs to the service user: git refuses to read a
 	// repository owned by another user unless it is named safe.
-	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", info["repo"], info["ref"]); err != nil {
-		return err
-	}
-	tip, err := gitOutput("", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	// The tip is read with ls-remote and the objects fetched without
+	// writing FETCH_HEAD: several landings (or any other fetch) in one
+	// repository must not read each other's FETCH_HEAD (measured: a
+	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
+	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
 	if err != nil {
 		return err
 	}
-	objects, wait, err := packObjects("", commit, "^"+tip)
+	tip, _, _ := strings.Cut(listed, "\t")
+	if !oidPattern.MatchString(tip) {
+		return fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
+	}
+	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
+		return err
+	}
+	exclude := "^" + tip
+	if _, err := gitOutput("", "cat-file", "-e", tip+"^{commit}"); err != nil {
+		exclude = "" // the line moved since ls-remote: send without exclusion
+	}
+	revs := []string{commit}
+	if exclude != "" {
+		revs = append(revs, exclude)
+	}
+	objects, wait, err := packObjects("", revs...)
 	if err != nil {
 		return err
 	}
-	code, err := call(ctx, append([]string{"land", "-project", *name, "-objects-fd", "3", commit}, positional[1:]...), os.Stdin, os.Stdout, os.Stderr, objects)
+	parent, err := gitOutput("", "rev-parse", "--verify", commit+"^")
+	if err != nil {
+		return err
+	}
+	modules, waitModules, err := modulePacks(".", commit, parent)
+	if err != nil {
+		return err
+	}
+	code, err := call(ctx, append([]string{"land", "-project", *name, "-objects-fd", "3", "-modules-fd", "4", commit}, positional[1:]...),
+		os.Stdin, os.Stdout, os.Stderr, objects, modules)
 	objects.Close()
+	modules.Close()
+	if merr := waitModules(); merr != nil && err == nil && code == 0 {
+		return merr
+	}
 	if perr := wait(); perr != nil && err == nil && code == 0 {
 		return fmt.Errorf("client: git pack-objects: %w", perr)
 	}
@@ -607,8 +714,16 @@ func clientUp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	code, err := call(ctx, []string{"up", "-file-fd", "3", "-objects-fd", "4", "-tip", tip}, os.Stdin, os.Stdout, os.Stderr, data, objects)
+	modules, waitModules, err := modulePacks(*source, tip, "")
+	if err != nil {
+		return err
+	}
+	code, err := call(ctx, []string{"up", "-file-fd", "3", "-objects-fd", "4", "-modules-fd", "5", "-tip", tip}, os.Stdin, os.Stdout, os.Stderr, data, objects, modules)
 	objects.Close()
+	modules.Close()
+	if merr := waitModules(); merr != nil && err == nil && code == 0 {
+		return merr
+	}
 	if perr := wait(); perr != nil && err == nil && code == 0 {
 		return fmt.Errorf("client: git pack-objects: %w", perr)
 	}
@@ -624,6 +739,11 @@ func clientUp(ctx context.Context, args []string) error {
 // up when it is killed, and a client that hangs up kills it.
 func receiveObjects(repo string, objects *os.File) error {
 	defer objects.Close()
+	return receiveObjectsFrom(repo, objects)
+}
+
+// receiveObjectsFrom is receiveObjects for any reader.
+func receiveObjectsFrom(repo string, objects io.Reader) error {
 	store := filepath.Join(repo, "objects")
 	quarantine, err := os.MkdirTemp(store, "incoming-")
 	if err != nil {
@@ -634,12 +754,13 @@ func receiveObjects(repo string, objects *os.File) error {
 	// name (which would write outside a worktree layer) never enters.
 	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin", "--strict")
 	index.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)
-	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, os.Stderr
+	var indexErr bytes.Buffer
+	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, &indexErr
 	if err := os.MkdirAll(filepath.Join(quarantine, "pack"), 0750); err != nil {
 		return err
 	}
 	if err := index.Run(); err != nil {
-		return fmt.Errorf("receive objects into %s: %w", repo, err)
+		return fmt.Errorf("receive objects into %s: %w: %s", repo, err, strings.TrimSpace(indexErr.String()))
 	}
 	// The .idx last: git uses a pack once its index exists.
 	packs, err := filepath.Glob(filepath.Join(quarantine, "pack", "*"))
@@ -822,4 +943,20 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	default:
 	}
 	return err
+}
+
+// pipelineDirs are the pipeline's own directories, which no project file may
+// name, overlap or mount.
+func pipelineDirs(cfg *Config) []string {
+	var dirs []string
+	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)} {
+		if own != "" && own != "." {
+			dirs = append(dirs, own)
+		}
+	}
+	return dirs
+}
+
+func overlapsDir(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }

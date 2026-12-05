@@ -1,0 +1,495 @@
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Submodules travel like the main line: the client has every submodule
+// commit in its own .git/modules, so `up --source` and `land` send packs of
+// the submodule commits a commit names, as one tar stream on a descriptor
+// (an entry <path>.pack per submodule, nested paths joined with /). The
+// service keeps one bare mirror per submodule path, projects/<p>.modules/
+// <path>.git (service-owned, group-readable), and seed, verify and exec
+// check submodules out from those mirrors only: no network, no credentials.
+
+// gitlink is one submodule entry of a commit's tree.
+type gitlink struct{ path, name, commit string }
+
+var oidLine = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+
+func gitIn(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git -C %s %s: %w: %s", dir, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimRight(string(out), "\n"), nil
+}
+
+// gitlinks lists the submodules a commit of the repository at dir names,
+// with their names from that commit's .gitmodules.
+func gitlinks(dir, commit string) ([]gitlink, error) {
+	out, err := gitIn(dir, "ls-tree", "-r", "-z", commit)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]string{}
+	if config, err := gitIn(dir, "config", "--blob", commit+":.gitmodules", "--get-regexp", `^submodule\..*\.path$`); err == nil {
+		for _, line := range strings.Split(config, "\n") {
+			key, value, ok := strings.Cut(line, " ")
+			if ok {
+				names[value] = strings.TrimSuffix(strings.TrimPrefix(key, "submodule."), ".path")
+			}
+		}
+	}
+	var links []gitlink
+	for _, entry := range strings.Split(out, "\x00") {
+		meta, file, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 3 || fields[0] != "160000" {
+			continue
+		}
+		name := names[file]
+		if name == "" {
+			name = file
+		}
+		links = append(links, gitlink{path: file, name: name, commit: fields[2]})
+	}
+	return links, nil
+}
+
+// collectModulePacks writes, into tw, packs of the submodule commits that
+// commit (in the repository whose git dir is gitDir) names, recursively;
+// with old (the parent commit), only submodules whose commit changed, and
+// only what the old commit lacks.
+func collectModulePacks(tw *tar.Writer, gitDir, commit, old, prefix string) error {
+	links, err := gitlinks(gitDir, commit)
+	if err != nil {
+		return err
+	}
+	before := map[string]string{}
+	if old != "" {
+		if prev, err := gitlinks(gitDir, old); err == nil {
+			for _, l := range prev {
+				before[l.path] = l.commit
+			}
+		}
+	}
+	for _, l := range links {
+		if old != "" && before[l.path] == l.commit {
+			continue
+		}
+		moduleDir := filepath.Join(gitDir, "modules", l.name)
+		if _, err := os.Stat(moduleDir); err != nil {
+			continue // the service names what is missing
+		}
+		if _, err := gitIn(moduleDir, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
+			continue
+		}
+		// The whole history of the new commit: the service's mirror may lack
+		// the old one (a thin pack against it then cannot be completed).
+		revs := l.commit + "\n"
+		previous := before[l.path]
+		pack := exec.Command("git", "-C", moduleDir, "pack-objects", "--stdout", "--revs", "-q")
+		pack.Stdin = strings.NewReader(revs)
+		var data bytes.Buffer
+		pack.Stdout, pack.Stderr = &data, os.Stderr
+		if err := pack.Run(); err != nil {
+			return fmt.Errorf("client: pack submodule %s%s at %s: %w", prefix, l.path, l.commit, err)
+		}
+		header := &tar.Header{Name: prefix + l.path + ".pack", Mode: 0644, Size: int64(data.Len()), Typeflag: tar.TypeReg,
+			PAXRecords: map[string]string{"OVERLAY.commit": l.commit}}
+		if err := tw.WriteHeader(header); err != nil {
+			return err
+		}
+		if _, err := tw.Write(data.Bytes()); err != nil {
+			return err
+		}
+		if err := collectModulePacks(tw, moduleDir, l.commit, previous, prefix+l.path+"/"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// modulePacks returns a pipe carrying the tar stream of submodule packs for
+// commit (old: its parent for a landing, "" for a whole tree).
+func modulePacks(repoDir, commit, old string) (*os.File, func() error, error) {
+	gitDir, err := gitIn(repoDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return nil, nil, err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		tw := tar.NewWriter(w)
+		err := collectModulePacks(tw, gitDir, commit, old, "")
+		if cerr := tw.Close(); err == nil {
+			err = cerr
+		}
+		w.Close()
+		done <- err
+	}()
+	return r, func() error { return <-done }, nil
+}
+
+// mirrorPath is the service's mirror of the submodule at path (relative to
+// the project's top, nested paths joined with /).
+func (p *project) mirrorPath(modPath string) string {
+	return filepath.Join(p.modulesDir(), filepath.FromSlash(modPath)+".git")
+}
+
+// receiveModules stores the submodule packs of a tar stream in the
+// project's mirrors, each received like the main line (quarantine), and
+// keeps every received commit referenced so it is never pruned.
+func (p *project) receiveModules(stream *os.File) error {
+	defer stream.Close()
+	tr := tar.NewReader(bufio.NewReader(stream))
+	for entries := 0; ; entries++ {
+		if entries > maxModuleEntries {
+			return usageError{fmt.Errorf("receive submodules: more than %d entries", maxModuleEntries)}
+		}
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("receive submodules: %w", err)
+		}
+		modPath, ok := strings.CutSuffix(header.Name, ".pack")
+		clean := path.Clean(modPath)
+		commit := header.PAXRecords["OVERLAY.commit"]
+		if !ok || clean != modPath || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || clean == "." || !oidLine.MatchString(commit) {
+			return usageError{fmt.Errorf("receive submodules: bad entry %q (commit %q)", header.Name, commit)}
+		}
+		mirror := p.mirrorPath(modPath)
+		if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(filepath.Dir(mirror), 0750); err != nil {
+				return err
+			}
+			for _, args := range [][]string{
+				{"init", "-q", "--bare", mirror},
+				{"-C", mirror, "config", "core.sharedRepository", "0640"},
+				{"-C", mirror, "config", "uploadpack.allowAnySHA1InWant", "true"},
+			} {
+				if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+					return fmt.Errorf("receive submodules: git %s: %w: %s", strings.Join(args, " "), err, out)
+				}
+			}
+		}
+		if err := receiveObjectsFrom(mirror, tr); err != nil {
+			return fmt.Errorf("receive submodule %s: %w", modPath, err)
+		}
+		if _, err := gitIn(mirror, "update-ref", "refs/pipeline/"+commit, commit); err != nil {
+			return fmt.Errorf("receive submodule %s: %w", modPath, err)
+		}
+		if err := touchPin(mirror, commit); err != nil {
+			return fmt.Errorf("receive submodule %s: %w", modPath, err)
+		}
+	}
+}
+
+// checkModules refuses a commit whose submodule commits (recursively) are
+// not all in the project's mirrors, naming the first one missing.
+func (p *project) checkModules(dir, commit, prefix string) error {
+	links, err := gitlinks(dir, commit)
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		mirror := p.mirrorPath(prefix + l.path)
+		if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
+			return fmt.Errorf("submodule %s%s at %s is not available to the pipeline: the client did not send it (its checkout lacks that commit); fetch the submodule and land again",
+				prefix, l.path, l.commit)
+		}
+		if err := p.checkModules(mirror, l.commit, prefix+l.path+"/"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxSpoolBytes and maxModuleEntries bound what a client may send.
+const (
+	maxSpoolBytes    = 16 << 30
+	maxModuleEntries = 4096
+)
+
+// spool reads a client's stream into a temporary file under the projects
+// directory before any project lock is taken: a client that stalls is cut
+// off after idle (no byte for that long) and holds nothing meanwhile.
+func spool(cfg *Config, fd int, what string) (*os.File, error) {
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, fmt.Errorf("receive %s: %w", what, err)
+	}
+	src := os.NewFile(uintptr(fd), what)
+	defer src.Close()
+	dir := filepath.Join(cfg.Projects, ".incoming")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	dst, err := os.CreateTemp(dir, what+"-*")
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(dst.Name()) // anonymous: gone with the descriptor
+	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	buf := make([]byte, 1<<20)
+	var total int64
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(idle))
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if total += int64(n); total > maxSpoolBytes {
+				dst.Close()
+				return nil, usageError{fmt.Errorf("receive %s: more than %d bytes", what, int64(maxSpoolBytes))}
+			}
+			if _, err := dst.Write(buf[:n]); err != nil {
+				dst.Close()
+				return nil, fmt.Errorf("receive %s: %w", what, err)
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if errors.Is(rerr, os.ErrDeadlineExceeded) {
+			dst.Close()
+			return nil, refusal{fmt.Errorf("receive %s: the client sent nothing for %s (request_timeout_seconds); cut off", what, idle)}
+		}
+		if rerr != nil {
+			dst.Close()
+			return nil, fmt.Errorf("receive %s: %w", what, rerr)
+		}
+	}
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		dst.Close()
+		return nil, err
+	}
+	return dst, nil
+}
+
+// modulesLock serializes changes to a project's submodule mirrors (import,
+// collection, purge). Order: a project's up lock, if held, before it; it is
+// released before the maintenance, state and train locks are taken.
+func modulesLock(cfg *Config, name string, how int) (*os.File, error) {
+	return lockFile(cfg, "project-"+name+".modules.lock", how, cfg.publicationWait(), "project "+name+" modules")
+}
+
+// liveModulesDir holds one lease per landing in flight: a file naming its
+// commit, held locked by the landing until it ends. Pin collection keeps
+// every submodule commit such a commit (recursively) names, whatever its age.
+func (p *project) liveModulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".live") }
+
+// holdModules marks a landing's commit as live; the returned file is the
+// lease (closed when the landing process ends, however it ends).
+func (p *project) holdModules(commit string) (*os.File, error) {
+	// Created, written and locked under the modules lock: pin collection
+	// (which takes it too) never sees an unlocked marker of a live landing.
+	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {
+		return nil, err
+	}
+	lease, err := os.CreateTemp(p.liveModulesDir(), "landing-*")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := lease.WriteString(commit); err != nil {
+		lease.Close()
+		return nil, err
+	}
+	testPause("live-marker-written")
+	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
+		lease.Close()
+		return nil, err
+	}
+	return lease, nil
+}
+
+// liveCommits lists the commits of landings in flight; stale markers (their
+// landing is gone: the lock is free) are removed.
+func (p *project) liveCommits() []string {
+	files, _ := filepath.Glob(filepath.Join(p.liveModulesDir(), "landing-*"))
+	var commits []string
+	for _, file := range files {
+		f, err := os.Open(file)
+		if err != nil {
+			continue
+		}
+		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+			_ = os.Remove(file)
+			f.Close()
+			continue
+		}
+		data, _ := io.ReadAll(f)
+		f.Close()
+		if oidLine.MatchString(strings.TrimSpace(string(data))) {
+			commits = append(commits, strings.TrimSpace(string(data)))
+		}
+	}
+	return commits
+}
+
+// importModules stores a spooled submodule stream (if any) in the mirrors and
+// checks that commit's submodule commits are all there, under the modules
+// lock.
+func (p *project) importModules(modules *os.File, commit string) error {
+	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
+	if err != nil {
+		if modules != nil {
+			modules.Close()
+		}
+		return err
+	}
+	defer lock.Close()
+	if modules != nil {
+		if err := p.receiveModules(modules); err != nil {
+			return err
+		}
+	}
+	return p.checkModules(p.repo, commit, "")
+}
+
+// Every received submodule commit is pinned (refs/pipeline/<oid>) and its
+// last receipt recorded in <mirror>/pipeline-pins.json, so collectPins can
+// drop pins the published line no longer uses once they are older than
+// module_pin_retention_seconds (a landing in flight is younger).
+func pinsPath(mirror string) string { return filepath.Join(mirror, "pipeline-pins.json") }
+
+func readPins(mirror string) map[string]int64 {
+	pins := map[string]int64{}
+	if data, err := os.ReadFile(pinsPath(mirror)); err == nil {
+		_ = json.Unmarshal(data, &pins)
+	}
+	return pins
+}
+
+func touchPin(mirror, commit string) error {
+	pins := readPins(mirror)
+	pins[commit] = time.Now().Unix()
+	data, err := json.Marshal(pins)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(pinsPath(mirror), data)
+}
+
+// usedModules maps each submodule path (nested joined with /) to the commits
+// the published tip and the landings in flight use, recursively.
+func (p *project) usedModules() (map[string]map[string]bool, error) {
+	used := map[string]map[string]bool{}
+	var walk func(dir, commit, prefix string) error
+	walk = func(dir, commit, prefix string) error {
+		links, err := gitlinks(dir, commit)
+		if err != nil {
+			return err
+		}
+		for _, l := range links {
+			if used[prefix+l.path] == nil {
+				used[prefix+l.path] = map[string]bool{}
+			}
+			used[prefix+l.path][l.commit] = true
+			if mirror := p.mirrorPath(prefix + l.path); dirExists(mirror) {
+				if err := walk(mirror, l.commit, prefix+l.path+"/"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	// The published tip and every landing in flight.
+	roots := p.liveCommits()
+	if tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef); err == nil {
+		roots = append(roots, tip)
+	}
+	for _, root := range roots {
+		if err := walk(p.repo, root, ""); err != nil {
+			return used, err
+		}
+	}
+	return used, nil
+}
+
+func dirExists(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// collectPins drops, in every mirror of the project, the pins the published
+// tip does not use that are older than the retention, then prunes what they
+// alone kept. It skips a project whose modules lock is busy (it runs inside a
+// sweep, which holds the maintenance lock: it must never wait for a lock
+// taken before maintenance).
+func (p *project) collectPins() (dropped int, err error) {
+	lock, err := lockFile(p.cfg, "project-"+p.name+".modules.lock", unix.LOCK_EX|unix.LOCK_NB, 0, "project "+p.name+" modules")
+	if err != nil {
+		return 0, nil
+	}
+	defer lock.Close()
+	used, err := p.usedModules()
+	if err != nil {
+		return 0, err
+	}
+	retention := time.Duration(p.cfg.ModulePinRetentionSeconds) * time.Second
+	err = filepath.WalkDir(p.modulesDir(), func(dir string, d os.DirEntry, werr error) error {
+		if werr != nil || !d.IsDir() || !strings.HasSuffix(dir, ".git") || strings.Contains(strings.TrimPrefix(dir, p.modulesDir()), ".git/") {
+			return werr
+		}
+		rel, _ := filepath.Rel(p.modulesDir(), dir)
+		modPath := filepath.ToSlash(strings.TrimSuffix(rel, ".git"))
+		pins := readPins(dir)
+		refs, err := gitIn(dir, "for-each-ref", "--format=%(objectname)", "refs/pipeline/")
+		if err != nil {
+			return err
+		}
+		changed := false
+		for _, oid := range strings.Fields(refs) {
+			if used[modPath][oid] || time.Since(time.Unix(pins[oid], 0)) < retention {
+				continue
+			}
+			if _, err := gitIn(dir, "update-ref", "-d", "refs/pipeline/"+oid); err != nil {
+				return err
+			}
+			delete(pins, oid)
+			dropped++
+			changed = true
+		}
+		if changed {
+			data, _ := json.Marshal(pins)
+			if err := writeAtomic(pinsPath(dir), data); err != nil {
+				return err
+			}
+			if _, err := gitIn(dir, "gc", "-q", "--prune=now"); err != nil {
+				return err
+			}
+		}
+		return filepath.SkipDir
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return dropped, err
+}

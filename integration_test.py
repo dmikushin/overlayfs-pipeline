@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import shutil
 import traceback
 import types
 
@@ -56,7 +57,7 @@ class Pipeline:
         (self.root / 'ccache.conf').touch()
         flags = ['-config', self.config, '-root', self.backend, '-socket', self.socket,
                  '-state', self.state, '-view', self.view, '-log-file', self.log,
-                 '-min-free-bytes', str(1 << 20), '-lock-timeout', '5']
+                 '-min-free-bytes', str(1 << 20), '-lock-timeout', '5', '-control', self.root / 'run-control' / 'control.sock']
         for key, value in settings.items():
             flags += ['-' + key.replace('_', '-'), str(value)]
         good(self.cli('init', *flags, config=False))
@@ -82,7 +83,7 @@ class Pipeline:
         server = [binary, 'serve', '-config', self.config]
         if via_daemon:
             self.control.parent.mkdir(exist_ok=True)
-            server = [binary, 'daemon', '-config', self.config, '-control', self.control]
+            server = [binary, 'daemon', '-config', self.config]
         with open(self.serve_err, 'a') as err:
             self.plugin = subprocess.Popen(server, stderr=err, env=dict(os.environ, **env))
         servers.append(self.plugin)
@@ -652,13 +653,12 @@ def build_isolation(tmp):
     good(p.build('true', '-commit', 'base'))
     checks = [f'test -z "$(ls -A {p.backend})"', f'test -z "$(ls -A {p.state})"', f'test ! -e {p.socket}',
               f'test ! -e {p.log}', f'! mkdir {p.backend}/snapshots 2>/dev/null', f'! touch {p.state}/head 2>/dev/null',
-              f'test -r {projects}/p.git/HEAD', f'! touch {projects}/p.git/HEAD 2>/dev/null',
-              f'! mkdir {projects}/new 2>/dev/null']
+              f'test -z "$(ls -A {projects})"', f'! mkdir {projects}/new 2>/dev/null']  # a build outside a project sees no project
     probe = ' && '.join(f"{{ {c} || {{ echo 'isolation check failed: {c}' >&2; false; }}; }}" for c in checks)
     good(p.build(probe, '-generation', 'base'))
     assert 'base' in p.names()
     p.consistent()
-    print('PASS: build sees empty backend/state, no plugin socket or audit log, projects read-only', flush=True)
+    print('PASS: build sees empty backend/state/projects, no plugin socket or audit log; none of them writable', flush=True)
     p.stop()
 
 
@@ -735,7 +735,7 @@ class Daemon:
         self.err = p.root / 'daemon.err'
         listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
         with open(self.err, 'a') as err:
-            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err,
+            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config], stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
@@ -827,14 +827,23 @@ fi
 '''
 
 
-def project_yml(name, path, limits=''):
+IO_ROOT = None  # set by ProjectFixture: <tmp>/io/<project> is each fixture project's test I/O cache volume
+
+
+def project_yml(name, path, limits='', network=True):
+    """The fixture's project file. A project build sees no host path but what its file declares, so every fixture
+    project declares a cache volume testio = <tmp>/io/<project> for its gates and records. network: true by default."""
+    net = '  network: true\n' if network and 'network:' not in limits else ''
+    if IO_ROOT is not None:
+        io = f'    testio: {IO_ROOT / name}\n'
+        limits = limits.replace('  caches:\n', '  caches:\n' + io, 1) if '  caches:\n' in limits else limits + '  caches:\n' + io
     return f'''version: 1
 project: {name}
 landing:
   path: {path}
   seed: tools/pipeline-seed.sh
   verify: tools/pipeline-verify.sh
-{limits}'''
+{net}{limits}'''
 
 
 class ProjectFixture:
@@ -842,6 +851,9 @@ class ProjectFixture:
 
     def __init__(self, tmp, daemon_env=None, **settings):
         self.tmp = Path(tmp)
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        global IO_ROOT
+        IO_ROOT = self.tmp / 'io'
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
         settings.setdefault('maintenance_every', 1)
@@ -873,8 +885,8 @@ class ProjectFixture:
         (src / 'BRIEF.md').write_text('brief\n')
         (src / '.gitignore').write_text('build/\n')
         for preset, ext in (('linux', 'o'), ('windows', 'obj')):
-            (src / 'tools' / f'ninja-{preset}.in').write_text(NINJA.format(ext=ext, tmp=self.tmp))
-        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.tmp))):
+            (src / 'tools' / f'ninja-{preset}.in').write_text(NINJA.format(ext=ext, tmp=self.io(name)))
+        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.io(name)))):
             (src / 'tools' / script).write_text(text)
             (src / 'tools' / script).chmod(0o755)
         for path, text in (files or {}).items():
@@ -923,8 +935,12 @@ class ProjectFixture:
         servers.append(proc)  # a failing scenario terminates landings still waiting on a gate
         return proc
 
+    def io(self, name=None):
+        """The project's test I/O directory (its testio cache volume): what its builds may write for the test to see."""
+        return self.tmp / 'io' / (name or self.name)
+
     def started(self, flag):
-        return (self.tmp / (flag + '.started')).exists()
+        return (self.io() / (flag + '.started')).exists()
 
     def wait_started(self, flag, proc):
         deadline = time.monotonic() + 20
@@ -936,7 +952,7 @@ class ProjectFixture:
             time.sleep(0.02)
 
     def open_gate(self, flag):
-        (self.tmp / flag).touch()
+        (self.io() / flag).touch()
 
     def depth(self):
         return self.p.status()['train_queue_depth'].get(self.name, 0)
@@ -997,6 +1013,7 @@ def compose_project_file(tmp):
             (project_yml('p', path) + 'worktree:\n  root: /dev/shm\n  name: w-{name}\n', 'has no worktree_layers directory'),
             (project_yml('P!', path), 'must match'),
             (project_yml('p', f.p.backend / 'x'), 'overlaps the pipeline'),
+            (project_yml('p', f.d.control.parent), 'overlaps the pipeline'),  # up would chmod the clients' socket directory
             ('version: 2\nproject: p\n', 'version must be 1')):
         bad.write_text(text)
         r = f.d.client('up', '-f', str(bad))
@@ -1071,14 +1088,14 @@ def compose_land(tmp):
     args = ['src/b.c', 'with space', '--weird', '-x=1', '']
     r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), *args)
     assert r.returncode != 0  # ninja does not know '--weird'
-    assert (f.tmp / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.tmp / 'verify.args').read_bytes()
+    assert (f.io() / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.io() / 'verify.args').read_bytes()
     print('PASS: verify receives the landing\'s arguments verbatim and its exit code decides', flush=True)
 
     tip = f.main()
     r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad'), 'src/b.c')
     assert r.returncode != 0 and f.main() == tip, r.stderr
     assert f.candidates() == {f.snap(base), f.snap(candidate)}, f.p.names()
-    calls = f.tmp / 'cover.calls'
+    calls = f.io() / 'cover.calls'
     calls.unlink(missing_ok=True)
     r = f.run_land(f.side('BRIEF.md', 'COVERFAIL\n', 'uncovered'), 'all')
     assert r.returncode == 1 and f.main() == tip and 'COVERFAIL' in r.stderr, r.stderr
@@ -1244,7 +1261,7 @@ def speculative_train(tmp):
     f.wait_started('failgate', front)
     behind = f.start(f.side('src/b.c', 'c1\n', 'cancel1'), 'g11')
     f.wait_started('g11', behind)
-    (f.tmp / 'g11.started').unlink()
+    (f.io() / 'g11.started').unlink()
     f.open_gate('failgate')
     code, err0 = finish(front)
     assert code == 1, err0
@@ -1357,7 +1374,7 @@ def daemon_project(tmp):
 
     out = tmp / 'out'
     r = d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-ec',
-                 f'echo hi; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; ls -A {p.backend} > "$OVERLAY_LAND_OUT/backend"; cp src/a.c "$OVERLAY_LAND_OUT/"')
+                 f'echo hi; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; (ls -A {p.backend} 2>/dev/null || true) > "$OVERLAY_LAND_OUT/backend"; cp src/a.c "$OVERLAY_LAND_OUT/"')
     good(r)
     assert (out / 'head').read_text().strip() == published and (out / 'backend').read_text() == '' and (out / 'a.c').read_text() == 'a2\n'
     assert 'hi' in r.stderr and r.stdout == '', (r.stdout, r.stderr)
@@ -1366,27 +1383,28 @@ def daemon_project(tmp):
     client = f.start(f.side('src/b.c', 'b2\n', 'slow'), 'gate')
     f.wait_started('gate', client)
     assert any(name.startswith('build-') for name in p.names())
-    assert processes_mentioning(f'{tmp}/gate'), 'no build process found waiting on the gate'
+    assert processes_mentioning(f'{f.io()}/gate'), 'no build process found waiting on the gate'
     assert request_supervisors(d.proc.pid), 'the request does not run under a supervisor'
     os.killpg(client.pid, 9)
     client.wait()
-    wait_for(lambda: not processes_mentioning(f'{tmp}/gate') and not any(n.startswith('build-') for n in p.names()),
-             f'build left: {processes_mentioning(f"{tmp}/gate")} {p.names()}', 15)
+    wait_for(lambda: not processes_mentioning(f'{f.io()}/gate') and not any(n.startswith('build-') for n in p.names()),
+             f'build left: {processes_mentioning(f"{f.io()}/gate")} {p.names()}', 15)
     assert f.main() == published
     assert 'client hung up; terminating its command' in d.err.read_text()
     p.consistent_with(d.err)
     print('PASS: SIGKILL of the client: the daemon terminates the build, its active snapshot is removed, the line unchanged', flush=True)
 
-    client = f.add_project('slow', seed_extra=f'touch {tmp}/seedgate.started; while [ ! -e {tmp}/seedgate ]; do sleep 0.05; done',
+    sio = f.io('slow')
+    client = f.add_project('slow', seed_extra=f'touch {sio}/seedgate.started; while [ ! -e {sio}/seedgate ]; do sleep 0.05; done',
                            background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_for(lambda: (tmp / 'seedgate.started').exists() or client.poll() is not None, 'slow seed did not start', 30)
+    wait_for(lambda: (sio / 'seedgate.started').exists() or client.poll() is not None, 'slow seed did not start', 30)
     assert client.poll() is None
     client.kill()
     client.wait()
     try:
-        wait_for(lambda: not processes_mentioning(f'{tmp}/seedgate'), 'the seed outlived its client', 15)
+        wait_for(lambda: not processes_mentioning(f'{sio}/seedgate'), 'the seed outlived its client', 15)
     finally:
-        (tmp / 'seedgate').touch()
+        (sio / 'seedgate').touch()
     print('PASS: SIGKILL of a client bringing a project up stops its seed', flush=True)
     d.stop()
 
@@ -1424,7 +1442,7 @@ def review_r1_adapter_mode(tmp):
     for args in (['--exec', '-o', str(planted), '--', 'true'], ['--mirror', str(f.tmp), 'refs/heads/published'], ['--sweep', '-apply', '-everything']):
         r = f.run_land(change, *args)
         assert r.returncode != 0 and not planted.exists() and f.main() == tip, (args, r.returncode, r.stderr[-300:])
-    assert (f.tmp / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
+    assert (f.io() / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
     for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
@@ -1476,27 +1494,27 @@ def review_r3_client_cannot_write(tmp):
 def review_r4_seed_sandbox(tmp):
     """R4: the seed builds inside the build sandbox, and concurrent ups of one new project seed it once."""
     f = project_fixture(tmp)
-    f.add_project('leak', seed_extra=f'mkdir -p build; ls -A {f.p.state} > build/leak.txt')
+    f.add_project('leak', seed_extra=f'mkdir -p build; (ls -A {f.p.state} 2>/dev/null || true) > build/leak.txt')
     out = f.tmp / 'leakout'
     good(f.d.client('exec', '-project', 'leak', '-o', str(out), '--', 'sh', '-c', 'cp build/leak.txt "$OVERLAY_LAND_OUT/"'))
     assert (out / 'leak.txt').read_text() == '', ('seed saw the state directory', (out / 'leak.txt').read_text())
-    gate = f.tmp / 'cfggate'
-    src = f.source('slow', seed_extra=f'mktemp {f.tmp}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
+    gate = f.io('slow') / 'cfggate'
+    src = f.source('slow', seed_extra=f'mktemp {f.io("slow")}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
     file, path = f.yml('slow')
     ups = [f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
            for _ in range(2)]
     try:
-        wait_for(lambda: list(f.tmp.glob('cfg.*')) or any(u.poll() is not None for u in ups), 'no up started its seed', 30)
+        wait_for(lambda: list(f.io('slow').glob('cfg.*')) or any(u.poll() is not None for u in ups), 'no up started its seed', 30)
         ended = [u.stderr.read() for u in ups if u.poll() is not None]
         assert not ended, ('an up ended before seeding', ended)
         time.sleep(1)
-        started = len(list(f.tmp.glob('cfg.*')))
+        started = len(list(f.io('slow').glob('cfg.*')))
         assert started == 1, f'{started} seeds of one project ran at the same time'
     finally:
         gate.touch()
     for u in ups:
         assert u.wait(60) == 0, u.stderr.read()
-    assert len(list(f.tmp.glob('cfg.*'))) == 1
+    assert len(list(f.io('slow').glob('cfg.*'))) == 1
     print('PASS: R4 the seed runs in the sandbox (state invisible); two concurrent ups of one project seed it once', flush=True)
 
 @scenario
@@ -1516,12 +1534,12 @@ def review_r5_reaping(tmp):
     """R5: after the client dies, no process of its request survives, not even one that left the session and ignores SIGTERM."""
     f = project_fixture(tmp, cleanup_timeout=2)
     marker = f'r5marker-{os.getpid()}'
-    gate = f.tmp / 'r5gate'
+    gate = f.io('stray') / 'r5gate'
     client = f.add_project('stray', seed_extra=f'trap "" TERM; setsid sh -c \'trap "" TERM; while :; do sleep 0.2; done # {marker}\' & '
-                                               f'touch {f.tmp}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done',
+                                               f'touch {f.io("stray")}/r5.started; while [ ! -e {gate} ]; do sleep 0.05; done',
                            background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        wait_for(lambda: (f.tmp / 'r5.started').exists(), 'stray configure did not start', 30)
+        wait_for(lambda: (f.io('stray') / 'r5.started').exists(), 'stray configure did not start', 30)
         wait_for(lambda: processes_mentioning(marker), 'stray process did not appear')
         client.kill()
         client.wait()
@@ -1599,7 +1617,7 @@ def review_r6_daemon_lifetime(tmp):
     f.d.control.unlink(missing_ok=True)
     err = f.tmp / 'daemon-emfile.err'
     with open(err, 'w') as out:
-        daemon = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config, '-control', f.d.control], stderr=out,
+        daemon = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config], stderr=out,
                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
     servers.append(daemon)
     wait_for(lambda: 'daemon listening' in err.read_text(), 'daemon did not listen')
@@ -1688,10 +1706,11 @@ def review_r10_pack_cleanup(tmp):
         sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [r])
     os.close(r)
     packdir = f.canonical / 'objects'
-    wait_for(lambda: list(packdir.rglob('tmp_pack_*')) or list(packdir.glob('incoming*')), 'index-pack did not start')
+    time.sleep(1)  # the service is reading the stream (spooled before anything is indexed)
     sock.close()
     os.close(w)
-    wait_for(lambda: not list(packdir.rglob('tmp_pack_*')) and not list(packdir.glob('incoming*')),
+    wait_for(lambda: not list(packdir.rglob('tmp_pack_*')) and not list(packdir.glob('incoming*'))
+             and not list((f.projects / '.incoming').glob('*')),
              f'temporary pack files left: {list(packdir.rglob("tmp_*")) + list(packdir.glob("incoming*"))}')
     print('PASS: R10 no temporary pack or quarantine directory survives a client that died during index-pack', flush=True)
 
@@ -1851,12 +1870,12 @@ def review_t4_truncated_descriptors(tmp):
     f = project_fixture(tmp)
     file, path = f.yml('p')
     with open(os.devnull, 'r+b') as null, open(file, 'rb') as project_file:
-        # up takes at most 5 descriptors; the kernel would drop the sixth and leave an acceptable request.
-        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno(), null.fileno(), null.fileno()])
+        # up takes at most 6 descriptors; the kernel would drop the seventh and leave an acceptable request.
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno()] + [null.fileno()] * 3)
         reply = json.loads(sock.makefile().readline())
         sock.close()
-    assert reply['exit'] == 2, ('an up request carrying 6 descriptors in one message was accepted', reply)
-    print('PASS: T4 six descriptors in one message are refused', flush=True)
+    assert reply['exit'] == 2, ('an up request carrying 7 descriptors in one message was accepted', reply)
+    print('PASS: T4 seven descriptors in one message are refused', flush=True)
 
 def request_supervisors(daemon_pid):
     found = []
@@ -1938,12 +1957,12 @@ def review_u1_truncated_fds_closed(tmp):
             with socket.socket(socket.AF_UNIX) as peer:
                 peer.settimeout(5)
                 peer.connect(str(f.d.control))
-                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 6)
+                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 7)
                 assert json.loads(peer.makefile().readline())['exit'] == 2
                 assert peer.recv(1) == b''
     time.sleep(0.2)
     kept = devnulls() - before
-    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 6-descriptor requests'
+    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 7-descriptor requests'
     print('PASS: U1 the descriptors of refused truncated requests are closed', flush=True)
 
 
@@ -2027,7 +2046,7 @@ def release(tmp, name):
 def review_w1a_epoch_switch(tmp):
     """W1a: landings that publish while a new epoch seeds, or after it is active, never leave an older generation live."""
     f = project_fixture(tmp, maintenance_every=1000)
-    gate, ready = f.tmp / 'seedgate', f.tmp / 'seedready'
+    gate, ready = f.io() / 'seedgate', f.io() / 'seedready'
     script = SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done')
     good(f.run_land(f.side('tools/pipeline-seed.sh', script, 'gated seed'), 'all'))
     gate.touch()  # the published tip's seed itself is not gated
@@ -2108,7 +2127,7 @@ def review_w1c_seed_kept_until_active(tmp):
 def review_w1d_down_during_up(tmp):
     """W1d: a down that arrives while up seeds a new epoch does not write the old epoch back."""
     f = project_fixture(tmp, maintenance_every=1000)
-    gate, ready = f.tmp / 'seedgate', f.tmp / 'seedready'
+    gate, ready = f.io() / 'seedgate', f.io() / 'seedready'
     good(f.run_land(f.side('tools/pipeline-seed.sh', SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done'),
                            'gated seed'), 'all'))
     file = f.tmp / 'changed.yml'
@@ -2136,7 +2155,7 @@ def review_w1d_down_during_up(tmp):
 def review_w2_down_stops_exec(tmp):
     """W2: down cancels a running exec and refuses new ones with exit 75."""
     f = project_fixture(tmp, maintenance_every=1000, publication_wait=30)
-    ready, gate = f.tmp / 'exec-ready', f.tmp / 'exec-gate'
+    ready, gate = f.io() / 'exec-ready', f.io() / 'exec-gate'
     proc = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', f'touch {ready}; while ! test -e {gate}; do sleep .02; done',
                       background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -2246,7 +2265,7 @@ def review_x1_lock_order(tmp):
             except subprocess.TimeoutExpired:
                 raise AssertionError(f'round {i}: a landing or sweep did not finish (deadlock?): {proc.args}')
         codes = [p.returncode for p in procs]
-        assert codes[1] != 0 and all(c in (0, 75) for c in (codes[0], codes[2])), (i, codes)
+        assert codes[1] != 0 and all(c in (0, 75) for c in (codes[0], codes[2])), (i, codes, [p.stderr.read()[-600:] for p in procs if p.returncode not in (0, 1, 75)])
         assert all(s.returncode == 0 for s in sweeps), (i, [s.stderr.read()[-300:] for s in sweeps])
     tip = f.main()
     assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), (tip, f.p.names())
@@ -2256,7 +2275,7 @@ def review_x1_lock_order(tmp):
     stray = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', 'unpublished candidate')
     good(f.p.cli('run', '-commit', f.snap(stray), '--', 'true'))
     adapter_env = dict(f.p.env, BUILD_SNAPSHOTTER=str(f.bs), BUILD_SNAPSHOTTER_CONFIG=str(f.p.config), OVERLAY_LAND_PROJECT='p',
-                       OVERLAY_LAND_REPO=str(f.canonical), OVERLAY_LAND_REF='refs/heads/published', OVERLAY_LAND_PATH=str(f.warm),
+                       OVERLAY_LAND_REPO=str(f.canonical), OVERLAY_LAND_MODULES=str(f.projects / 'p.modules'), OVERLAY_LAND_REF='refs/heads/published', OVERLAY_LAND_PATH=str(f.warm),
                        OVERLAY_LAND_SEED='tools/pipeline-seed.sh', OVERLAY_LAND_VERIFY='tools/pipeline-verify.sh',
                        OVERLAY_LAND_LOCK=str(f.p.state / 'locks' / 'project-p.lock'),
                        OVERLAY_LAND_MAINT_LOCK=str(f.p.state / 'locks' / 'maintenance.lock'), OVERLAY_LAND_LOCK_TIMEOUT='60',
@@ -3017,6 +3036,620 @@ def review_r12_5_transient_publish_failure(tmp):
     assert r.returncode == 0 and f.main() != tip and mark.exists(), (r.returncode, r.stderr[-400:])
     assert len(re.findall(r'msg=attempt ', r.stderr)) == 1, 'the candidate was rebuilt instead of its publication retried'
     print('PASS: R5 a transient update failure is retried with the same candidate and publishes', flush=True)
+    f.d.stop()
+
+
+def submodule_source(f, name):
+    """A project repository with submodule lib (and lib's own submodule deep) whose recorded URLs are unreachable ssh:
+    only the client's .git/modules has their objects, as for a developer whose clone came from gitea."""
+    genv = dict(f.genv, GIT_ALLOW_PROTOCOL='file:ssh')
+    def git(where, *args):
+        r = subprocess.run(['git', '-c', 'protocol.file.allow=always', '-C', where, *args], env=genv, text=True, capture_output=True)
+        assert r.returncode == 0, (args, r.stderr)
+        return r.stdout.strip()
+    deep = f.tmp / f'{name}-deep-origin'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', deep], env=genv, check=True)
+    (deep / 'deep.txt').write_text('deep1\n')
+    git(deep, 'add', '-A')
+    git(deep, 'commit', '-qm', 'deep')
+    lib = f.tmp / f'{name}-lib-origin'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', lib], env=genv, check=True)
+    (lib / 'lib.txt').write_text('lib1\n')
+    git(lib, 'add', '-A')
+    git(lib, 'commit', '-qm', 'lib')
+    git(lib, 'submodule', 'add', '-q', f'file://{deep}', 'deep')
+    git(lib, 'config', '-f', '.gitmodules', 'submodule.deep.url', 'ssh://git@unreachable.invalid/deep.git')
+    git(lib, 'commit', '-qam', 'deep submodule')
+    src = f.source(name)
+    git(src, 'submodule', 'add', '-q', f'file://{lib}', 'lib')
+    git(src, '-c', f'url.file://{deep}.insteadOf=ssh://git@unreachable.invalid/deep.git', 'submodule', 'update', '-q', '--init', '--recursive')
+    git(src, 'config', '-f', '.gitmodules', 'submodule.lib.url', 'ssh://git@unreachable.invalid/lib.git')
+    git(src, 'commit', '-qam', 'lib submodule')
+    # The origins go away: the client's .git/modules is the only copy, as on a developer's machine.
+    shutil.rmtree(lib)
+    shutil.rmtree(deep)
+    return src, git
+
+
+@scenario
+def review_p1_submodules(tmp):
+    """P1: submodule commits travel from the client; the service checks submodules out from its own mirrors, no network or credentials."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    r = f.d.client('up', '-f', str(file), '--source', str(src))
+    assert r.returncode == 0, ('up of a project with submodules failed', r.stderr[-700:])
+    f.name, f.canonical = 'sm', f.projects / 'sm.git'
+    out = f.exec_out('cat lib/lib.txt lib/deep/deep.txt > "$OVERLAY_LAND_OUT/seen"')
+    assert (out / 'seen').read_text() == 'lib1\ndeep1\n', (out / 'seen').read_text()
+    # A landing that moves the gitlink: a new lib commit made in the developer's checkout.
+    (src / 'lib' / 'lib.txt').write_text('lib2\n')
+    git(src / 'lib', 'commit', '-qam', 'lib2')
+    git(src, 'commit', '-qam', 'bump lib')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode == 0, ('landing a gitlink change failed', r.stderr[-700:])
+    out = f.exec_out('cat lib/lib.txt > "$OVERLAY_LAND_OUT/seen"')
+    assert (out / 'seen').read_text() == 'lib2\n', (out / 'seen').read_text()
+    mirrors = f.projects / 'sm.modules'
+    assert (mirrors / 'lib.git').is_dir() and (mirrors / 'lib' / 'deep.git').is_dir(), sorted(p.name for p in mirrors.rglob('*.git'))
+    print('PASS: P1 up and a gitlink landing deliver submodule commits from the client; seed and verify check out from the service mirrors', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p1_missing_submodule_commit(tmp):
+    """P1: a landing whose gitlink names a commit the client cannot supply is refused with the path and commit, before any build."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    bogus = 'f' * 40
+    git(src, 'update-index', '--cacheinfo', f'160000,{bogus},lib')
+    git(src, 'commit', '-qm', 'gitlink to a commit nobody has')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode != 0 and 'submodule lib at ' + bogus in r.stderr and 'not available to the pipeline' in r.stderr, (r.returncode, r.stderr[-500:])
+    assert 'verifying candidate' not in r.stderr, 'the landing was built before its missing submodule commit was noticed'
+    print('PASS: P1 a gitlink to a commit the client does not have is refused, naming the submodule and commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p2_caches(tmp):
+    """P2: a project's cache volumes outlive snapshots, are writable only in that project's builds, and go only with down -purge."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'p-ccache'
+    file = f.tmp / 'p-cached.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    assert cache.is_dir() and cache.stat().st_mode & 0o777 == 0o700, cache
+    f.exec_out(f'echo one >> {cache}/hits')
+    good(f.run_land(f.side('src/a.c', 'cached\n', 'cached'), 'src/a.c'))
+    out = f.exec_out(f'echo two >> {cache}/hits; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
+    assert (out / 'hits').read_text() == 'one\ntwo\n', (out / 'hits').read_text()
+    f.add_project('q')
+    out = f.tmp / 'q-view'
+    good(f.d.client('exec', '-project', 'q', '-o', str(out), '--', 'sh', '-c',
+                    f'ls -A {cache} > "$OVERLAY_LAND_OUT/ls" 2>/dev/null; echo x > {cache}/q 2>/dev/null && echo wrote > "$OVERLAY_LAND_OUT/w" || echo denied > "$OVERLAY_LAND_OUT/w"'))
+    assert (out / 'ls').read_text() == '' and (out / 'w').read_text().strip() == 'denied', ((out / 'ls').read_text(), (out / 'w').read_text())
+    bad = f.tmp / 'bad-cache.yml'
+    for caches, message in ((f'    x: {f.p.state}/c\n', 'overlaps the pipeline'), ('    x: relative\n', 'absolute'), (f'    "bad name": {f.tmp}/c2\n', 'cache name')):
+        bad.write_text(project_yml('p', f.warm, '  caches:\n' + caches))
+        r = f.d.client('up', '-f', str(bad))
+        assert r.returncode == 2 and message in r.stderr, (caches, r.returncode, r.stderr[-300:])
+    good(f.d.client('down', 'p'))
+    assert (cache / 'hits').exists(), 'down without -purge removed the cache'
+    good(f.p.cli('down', '-project', 'p', '-purge'))
+    assert not cache.exists(), 'down -purge left the cache'
+    print('PASS: P2 cache volumes persist across snapshots and landings, are invisible to other projects, validated, removed only by down -purge', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p3_network(tmp):
+    """P3: a project's builds have only loopback unless its file says network: true."""
+    import socket as socketlib
+    import threading
+    f = project_fixture(tmp, maintenance_every=1000)
+    server = socketlib.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(8)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        server.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+                conn.sendall(b'host\n')
+                conn.close()
+            except OSError:
+                pass
+    thread = threading.Thread(target=serve)
+    thread.start()
+    probe = (f'python3 -c "import socket; s = socket.create_connection((\'127.0.0.1\', {port}), timeout=2); print(s.recv(5).decode().strip())" '
+             f'> "$OVERLAY_LAND_OUT/host" 2>/dev/null || echo unreachable > "$OVERLAY_LAND_OUT/host"; '
+             'python3 -c "import socket; a = socket.socket(); a.bind((\'127.0.0.1\', 0)); a.listen(1); '
+             'b = socket.create_connection(a.getsockname()); print(\'loopback\')" > "$OVERLAY_LAND_OUT/lo" 2>&1')
+    try:
+        isolated = f.tmp / 'p-isolated.yml'
+        isolated.write_text(project_yml('p', f.warm, network=False))  # no network key: the default
+        good(f.d.client('up', '-f', str(isolated)))
+        out = f.exec_out(probe)
+        assert (out / 'host').read_text().strip() == 'unreachable' and (out / 'lo').read_text().strip() == 'loopback', \
+            ((out / 'host').read_text(), (out / 'lo').read_text())
+        file = f.tmp / 'p-net.yml'
+        file.write_text(project_yml('p', f.warm, '  network: true\n'))
+        good(f.d.client('up', '-f', str(file)))
+        out = f.exec_out(probe)
+        assert (out / 'host').read_text().strip() == 'host', (out / 'host').read_text()
+    finally:
+        stop.set()
+        thread.join()
+        server.close()
+    print('PASS: P3 without network: true a build reaches only its own loopback; with it, the host network', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_p4_daemon_signals(tmp):
+    """P4: a daemon detached from any terminal survives SIGHUP and says why it stops on SIGTERM; every exit is logged."""
+    import signal
+    p = Pipeline(tmp, maintenance_every=1000)
+    (p.root / 'run-control').mkdir(exist_ok=True)
+    out = p.root / 'daemon.out'
+    with open(out, 'w') as o, open(os.devnull) as null:
+        d = subprocess.Popen([binary, 'daemon', '-config', p.config], stdin=null, stdout=o, stderr=o, start_new_session=True)
+    servers.append(d)
+    wait_for(lambda: 'daemon listening' in out.read_text(), 'daemon did not listen', 10)
+    d.send_signal(signal.SIGHUP)
+    time.sleep(1)
+    assert d.poll() is None, ('SIGHUP stopped the daemon', d.returncode, out.read_text()[-300:])
+    assert 'SIGHUP' in p.log.read_text(), 'SIGHUP was not logged'
+    d.send_signal(signal.SIGTERM)
+    d.wait(30)
+    log = p.log.read_text()
+    assert d.returncode == 0 and 'daemon stopping' in log and 'terminated' in log and 'daemon stopped' in log, (d.returncode, log[-600:])
+    print('PASS: P4 a detached daemon ignores SIGHUP (logged) and logs why and when it stops', flush=True)
+
+
+@scenario
+def review_p5_sandbox_chown(tmp):
+    """P5 (documented behaviour): inside a build, chown to another id fails; chown to the build's own ids works."""
+    p = Pipeline(tmp, maintenance_every=1000).start()
+    good(p.build('true', '-commit', 'base'))
+    r = p.build('touch f; chown 0:0 f && echo own-ok >&2; if chown 1234:1234 f 2>/dev/null; then echo other-ok >&2; else echo other-failed >&2; fi', '-generation', 'base')
+    assert r.returncode == 0 and 'own-ok' in r.stderr and 'other-failed' in r.stderr, r.stderr[-300:]
+    print('PASS: P5 chown to the build\'s own (mapped) ids works, to any other id fails', flush=True)
+    p.stop()
+
+
+@scenario
+def review_s1_path_claims(tmp):
+    """S1 (round 14): no project may claim a build path or cache that equals, contains or lies inside another project's."""
+    release(tmp, 'claim-checked')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'claim-checked'))
+    cache_a = f.tmp / 'caches' / 'a'
+    file = f.tmp / 'p-cache.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache_a}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    src = f.source('other')
+    cases = {
+        'same cache': (f.tmp / 'warm-o1', f'  caches:\n    cc: {cache_a}\n'),
+        'cache = their build path': (f.tmp / 'warm-o2', f'  caches:\n    cc: {f.warm}\n'),
+        'build path = their cache': (cache_a, ''),
+        'cache inside their cache': (f.tmp / 'warm-o4', f'  caches:\n    cc: {cache_a}/sub\n'),
+        'cache around their cache': (f.tmp / 'warm-o5', f'  caches:\n    cc: {f.tmp}/caches\n'),
+        'build path inside their build path': (f.warm / 'inner', ''),
+    }
+    for i, (what, (path, extra)) in enumerate(cases.items()):
+        yml = f.tmp / f'o{i}.yml'
+        yml.write_text(project_yml(f'o{i}', path, extra))
+        r = f.d.client('up', '-f', str(yml), '--source', str(src))
+        assert r.returncode == 2 and 'project p' in r.stderr, (what, r.returncode, r.stderr[-300:])
+    f.exec_out(f'echo kept > {cache_a}/mine')
+    assert (cache_a / 'mine').read_text() == 'kept\n'
+    # Two concurrent ups of new projects claiming the same cache, both held after checking: exactly one wins.
+    (f.tmp / 'claim-checked.release').unlink()
+    (f.tmp / 'claim-checked.reached').unlink(missing_ok=True)
+    racers = []
+    for name in ('r1', 'r2'):
+        yml = f.tmp / f'{name}.yml'
+        yml.write_text(project_yml(name, f.tmp / f'warm-{name}', f'  caches:\n    cc: {f.tmp}/contested\n'))
+        racers.append(f.d.client('up', '-f', str(yml), '--source', str(src), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    wait_for(lambda: reached(tmp, 'claim-checked'), 'no up reached its claim', 30)
+    time.sleep(1)  # the second up checks too, unless it waits for the claims lock
+    release(tmp, 'claim-checked')
+    codes = sorted(r.wait(60) for r in racers)
+    assert codes == [0, 2], codes
+    print('PASS: S1 equal, nested and enclosing claims on another project\'s paths are refused; of two racing ups one wins', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s2_projects_hidden(tmp):
+    """S2 (round 14): a build sees its own project's canonical repository and mirrors only, read-only; no other project's files."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    f.add_project('q')
+    out = f.exec_out(f'ls -A {f.projects} > "$OVERLAY_LAND_OUT/ls"; git -C {f.projects}/p.git rev-parse refs/heads/published > "$OVERLAY_LAND_OUT/own" 2>&1; '
+                     f'touch {f.projects}/p.git/x 2>/dev/null && echo writable > "$OVERLAY_LAND_OUT/w" || echo ro > "$OVERLAY_LAND_OUT/w"')
+    listed = (out / 'ls').read_text().split()
+    assert 'q.git' not in listed and 'q.json' not in listed and 'p.json' not in listed, listed
+    assert (out / 'own').read_text().strip() == f.main() and (out / 'w').read_text().strip() == 'ro', ((out / 'own').read_text(), (out / 'w').read_text())
+    print('PASS: S2 a build sees only its own project\'s repository, read-only', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s3_no_host_sockets(tmp):
+    """S3 (round 14): with network: false a build reaches no host Unix socket by path (in /run, /tmp or under project_paths)."""
+    import socket as socketlib
+    f = project_fixture(tmp, maintenance_every=1000)
+    socks = []
+    for where in (f.tmp / 'host.sock', Path('/tmp') / f'bs-s3-{os.getpid()}.sock'):
+        s = socketlib.socket(socketlib.AF_UNIX)
+        s.bind(str(where))
+        s.listen(1)
+        socks.append((s, where))
+    run_sock = [p for p in (Path(f'/run/user/{os.getuid()}/bus'), Path('/run/systemd/private')) if p.exists()]
+    Path('/tmp/s3-mark').unlink(missing_ok=True)
+    isolated = f.tmp / 'p-isolated.yml'
+    isolated.write_text(project_yml('p', f.warm, network=False))
+    good(f.d.client('up', '-f', str(isolated)))
+    try:
+        probes = [str(w) for _, w in socks] + [str(p) for p in run_sock]
+        script = ' ; '.join(f'python3 -c "import socket; socket.socket(socket.AF_UNIX).connect(\'{p}\')" 2>/dev/null && echo "reached {p}" >> "$OVERLAY_LAND_OUT/r"' for p in probes)
+        out = f.exec_out(f'touch "$OVERLAY_LAND_OUT/r"; {script}; echo private > /tmp/s3-mark; true')
+        assert (out / 'r').read_text() == '', (out / 'r').read_text()
+        assert not Path('/tmp/s3-mark').exists(), 'the build wrote the host /tmp'
+    finally:
+        for s, where in socks:
+            s.close()
+            where.unlink(missing_ok=True)
+    print(f'PASS: S3 no host Unix socket by path ({len(probes)} probed) and a private /tmp in a network: false build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s4_slow_modules_stream(tmp):
+    """S4 (round 14): a client that stalls its submodule stream holds no project lock; it is cut off after the idle deadline."""
+    f = project_fixture(tmp, maintenance_every=1000, request_timeout=6)
+    file = f.tmp / 'p-current.yml'
+    file.write_text(project_yml('p', f.warm))
+    r, w = os.pipe()
+    with open(file, 'rb') as project_file, open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['up', '-file-fd', '3', '-objects-fd', '4', '-modules-fd', '5', '-tip', f.main()],
+                           [null.fileno()] * 3 + [project_file.fileno(), null.fileno(), r])
+    os.close(r)
+    os.write(w, b'x' * 100)  # then silence
+    try:
+        time.sleep(1)
+        started = time.monotonic()
+        down = f.d.client('down', 'p', timeout=30)
+        took = time.monotonic() - started
+        assert down.returncode == 0 and took < 2, ('a stalled submodule stream held the project lock', down.returncode, took)
+        reply = json.loads(sock.makefile().readline())
+        assert reply['exit'] != 0, reply
+    finally:
+        os.close(w)
+        sock.close()
+    print('PASS: S4 a stalled submodule stream holds no lock and is cut off', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s5_concurrent_mirror_fill(tmp):
+    """S5 (round 14): concurrent landings that fill the same (absent) submodule mirror all succeed."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    (src / 'lib' / 'lib.txt').write_text('lib-s5\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-s5')
+    base = git(src, 'rev-parse', 'HEAD')
+    commits = []
+    for i in range(16):  # each moves lib to the same new commit and changes its own file
+        git(src, 'checkout', '-q', '--detach', base)
+        (src / f'own{i}.txt').write_text(f'{i}\n')
+        git(src, 'add', f'own{i}.txt', 'lib')
+        git(src, 'commit', '-qm', f'own {i}')
+        commits.append(git(src, 'rev-parse', 'HEAD'))
+    for attempt in range(5):
+        shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
+        procs = [f.d.client('land', '-project', 'sm', c, cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                 for c in commits]
+        errs = [(p.wait(120), p.stderr.read()) for p in procs]
+        bad = [e[-300:] for code, e in errs if code not in (0, 1)]
+        bad += [e[-300:] for code, e in errs if code == 1 and 'already contained' not in e and 'mirror' in e.lower()]
+        assert not bad, ('a landing failed while others filled the same mirror', bad[:2])
+    print('PASS: S5 sixteen concurrent landings filling the same submodule mirror, five times: no failure from the mirror', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s6_pins_collected(tmp):
+    """S6 (round 14): submodule pins not used by the published tip are collected after their retention."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    for i in range(3):
+        (src / 'lib' / 'lib.txt').write_text(f'lib{i + 2}\n')
+        git(src / 'lib', 'commit', '-qam', f'lib{i + 2}')
+        git(src, 'commit', '-qam', f'bump lib {i}')
+        good(f.d.client('land', '-project', 'sm', 'HEAD', cwd=src))
+    mirror = f.projects / 'sm.modules' / 'lib.git'
+    before = f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split()
+    time.sleep(2)
+    good(f.p.cli('sweep', '-apply'))
+    after = f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split()
+    tip_lib = f.git(f.projects / 'sm.git', 'rev-parse', 'refs/heads/published:lib')
+    assert len(before) >= 4 and after == [tip_lib], (len(before), after, tip_lib)
+    print(f'PASS: S6 {len(before)} pins collected down to the published tip\'s submodule commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s7_mirror_lacks_old(tmp):
+    """S7 (round 14): a landing still works when the service's mirror lacks the submodule's old commit."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    shutil.rmtree(f.projects / 'sm.modules' / 'lib.git')  # an operator removed it, or it was never complete
+    (src / 'lib' / 'lib.txt').write_text('lib-s7\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-s7')
+    git(src, 'commit', '-qam', 'bump lib s7')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode == 0, ('the landing failed when the mirror lacked the old commit', r.stderr[-500:])
+    print('PASS: S7 a landing sends what the mirror needs even without the old commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s8_cancel_during_writes(tmp):
+    """S8 (round 14): a build cancelled while its processes keep writing leaves no backend directory and no removal failure."""
+    import signal
+    p = Pipeline(tmp, maintenance_every=1000).start()
+    good(p.build('true', '-commit', 'base'))
+    writer = 'for i in 1 2 3 4 5 6 7 8; do (while :; do mkdir -p .git/d$i; echo x > .git/d$i/f$RANDOM; done) & done; touch started; wait'
+    for attempt in range(6):
+        run = subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'base', '--', 'sh', '-c', writer],
+                               env=p.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        servers.append(run)
+        time.sleep(0.8)
+        run.send_signal(signal.SIGTERM)
+        run.wait(30)
+    time.sleep(0.5)
+    text = p.serve_err.read_text()
+    assert 'failed to remove directory' not in text, [l[:200] for l in text.splitlines() if 'failed to remove' in l][:2]
+    s = p.status()
+    assert s['backend_dirs'] == s['records'] and not [n for n in p.names() if n.startswith('build-')], (s, p.names())
+    print('PASS: S8 six builds cancelled mid-write: no removal failure, backend directories equal records', flush=True)
+    p.stop()
+
+
+@scenario
+def review_t1_minimal_root(tmp):
+    """T1 (round 15): a project build sees a minimal root: system directories read-only, its own view, path, caches, repository,
+    mirrors and declared mounts; no other host path, with or without network."""
+    import socket as socketlib
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount=OPERATOR_PREFIX)
+    tag = f'bs-t1-{os.getpid()}'
+    socks = []
+    for where in (Path('/dev/shm') / f'{tag}.sock', Path('/var/tmp') / f'{tag}.sock'):
+        s = socketlib.socket(socketlib.AF_UNIX)
+        s.bind(str(where))
+        os.chmod(where, 0o777)
+        s.listen(1)
+        socks.append((s, where))
+    shared = OPERATOR_MOUNT  # root-owned and not writable by anyone else, as allowed_mounts requires
+    try:
+        for network in (False, True):
+            file = f.tmp / f'p-t1-{network}.yml'
+            file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {shared}\n', network=network))
+            good(f.d.client('up', '-f', str(file)))
+            probe = ' ; '.join([
+                f'python3 -c "import socket; socket.socket(socket.AF_UNIX).connect(\'{w}\')" 2>/dev/null && echo "reached {w}" >> "$OVERLAY_LAND_OUT/r"'
+                for _, w in socks] + [
+                f'touch /dev/shm/{tag}.made 2>/dev/null; true',
+                f'ls -A /home > "$OVERLAY_LAND_OUT/home" 2>/dev/null || true',
+                f'ls -A /var/tmp > "$OVERLAY_LAND_OUT/vartmp" 2>/dev/null || true',
+                f'ls {shared} | head -1 > "$OVERLAY_LAND_OUT/mount" 2>/dev/null; touch {shared}/w 2>/dev/null && echo writable >> "$OVERLAY_LAND_OUT/r"',
+                f'cat /etc/os-release > /dev/null && echo etc > "$OVERLAY_LAND_OUT/etc"',
+                f'touch /usr/{tag} 2>/dev/null && echo usr-writable >> "$OVERLAY_LAND_OUT/r"',
+                'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"',
+                'echo x > /tmp/t1 && cat /tmp/t1 > "$OVERLAY_LAND_OUT/tmp"',
+                'head -c 4 /dev/urandom | wc -c > "$OVERLAY_LAND_OUT/dev"',
+            ])
+            out = f.exec_out(f'touch "$OVERLAY_LAND_OUT/r"; {probe}')
+            assert (out / 'r').read_text() == '', (network, (out / 'r').read_text())
+            assert not (Path('/dev/shm') / f'{tag}.made').exists(), (network, 'the build created a file in host /dev/shm')
+            assert (out / 'home').read_text() == '' and tag not in (out / 'vartmp').read_text(), (network, (out / 'home').read_text()[:200])
+            assert (out / 'mount').read_text().strip() == sorted(os.listdir(shared))[0] and (out / 'etc').read_text().strip() == 'etc', network
+            assert (out / 'head').read_text().strip() == f.main() and (out / 'tmp').read_text() == 'x\n' and (out / 'dev').read_text().strip() == '4', network
+        bad = f.tmp / 'bad-mount.yml'
+        for mounts, message in ((f'    - {f.p.state}\n', 'allowed_mounts'), ('    - relative\n', 'absolute')):  # state: not under the allowed prefix
+            bad.write_text(project_yml('p', f.warm, '  mounts:\n' + mounts))
+            r = f.d.client('up', '-f', str(bad))
+            assert r.returncode == 2 and message in r.stderr, (mounts, r.returncode, r.stderr[-300:])
+    finally:
+        for s, where in socks:
+            s.close()
+            where.unlink(missing_ok=True)
+        (Path('/dev/shm') / f'{tag}.made').unlink(missing_ok=True)
+    print('PASS: T1 project builds (network false and true) see only system directories, their own paths and declared mounts', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_t2_live_pins(tmp):
+    """T2 (round 15): a landing held longer than the pin retention keeps its submodule commits through a sweep."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1, daemon_env=pause_env(tmp, 'train-before-verify'))
+    release(tmp, 'train-before-verify')  # nothing to hold until the landing
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    (Path(tmp) / 'train-before-verify.release').unlink()
+    (Path(tmp) / 'train-before-verify.reached').unlink(missing_ok=True)
+    (src / 'lib' / 'lib.txt').write_text('lib-held\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-held')
+    git(src, 'commit', '-qam', 'bump lib, held')
+    land = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-verify') or land.poll() is not None, 'the landing did not pause before verify', 30)
+        time.sleep(2)  # older than the retention
+        good(f.p.cli('sweep', '-apply'))
+    finally:
+        release(tmp, 'train-before-verify')
+    out, err = land.communicate(timeout=120)
+    assert land.returncode == 0, ('a landing in flight lost its submodule commits to a sweep', err[-500:])
+    print('PASS: T2 the pins of a landing in flight survive a sweep past their retention', flush=True)
+    f.d.stop()
+
+
+OPERATOR_PREFIX = Path('/var/lib/pacman')  # an existing root-owned directory no one else can write: stands for /opt/toolchains
+OPERATOR_MOUNT = OPERATOR_PREFIX / 'local'
+
+
+@scenario
+def review_u1_mount_sources(tmp):
+    """U1 (round 16): landing.mounts are allowed only under the operator's allowed_mounts, never through a symlink, never
+    anything but root-owned material. (Since round 18 the daemon checks ownership and symlinks before up runs.)"""
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/usr')  # an operator allowing too much still gets these refused
+    for mount, message in (('/usr/sbin', 'symlink'), ('/run', 'allowed_mounts'), (f.p.state, 'allowed_mounts')):
+        file = f.tmp / 'm.yml'
+        file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 2 and message in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
+    f.d.stop()
+    g = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount=OPERATOR_PREFIX)
+    file = g.tmp / 'm.yml'
+    file.write_text(project_yml('p', g.warm, f'  mounts:\n    - {g.tmp}\n'))
+    r = g.d.client('up', '-f', str(file))
+    assert r.returncode == 2 and 'allowed_mounts' in r.stderr, (r.returncode, r.stderr[-300:])
+    print('PASS: U1 mounts through symlinks, over /run or the pipeline, or outside allowed_mounts are refused at up', flush=True)
+    g.d.stop()
+
+
+@scenario
+def review_v1_writable_mounts(tmp):
+    """V1 (round 17): only operator-placed material can be mounted: the daemon refuses to start with an allowed_mounts prefix
+    that anyone but root can write (or whose ancestors are), and up refuses a mount whose directory or ancestors are."""
+    Path(tmp).mkdir(exist_ok=True)
+    allowed = Path(tmp) / 'allowed'
+    allowed.mkdir()
+    p = Pipeline(Path(tmp) / 'pipe', projects=Path(tmp) / 'pipe' / 'projects', project_path=tmp, allowed_mount=allowed)
+    (p.root / 'run-control').mkdir(exist_ok=True)
+    r = subprocess.run([binary, 'daemon', '-config', p.config], env=p.env, text=True, capture_output=True, timeout=20)
+    assert r.returncode == 2 and 'allowed_mounts' in r.stderr and str(allowed) in r.stderr, (r.returncode, r.stderr[-400:])
+    f = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount='/dev')  # root-owned, but /dev/shm in it is not
+    mine = f.tmp / 'mine'
+    mine.mkdir()
+    file = f.tmp / 'm.yml'
+    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mine}\n'))
+    r = f.d.client('up', '-f', str(file))
+    assert r.returncode == 2 and 'only root' in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: V1 a daemon with a user-writable allowed_mounts prefix refuses to start; up refuses a user-writable mount', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u1_mount_identity(tmp):
+    """U1 (round 16): a root-owned mount that is, lies inside or contains /run (where the service's sockets live) is refused by identity.
+    (Since round 18 the daemon refuses non-root-owned mounts first, so the pipeline's own directories never get this far.)"""
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/run')  # an operator allowing too much
+    for mount in ('/run', '/run/systemd'):
+        file = f.tmp / 'm.yml'
+        file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 2 and 'which no build may see' in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
+    print('PASS: U1 mounts equal to or inside /run are refused by identity', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_w1_foreign_owner(tmp):
+    """W1 (round 18): a mount directory owned by a non-root user other than the service, inside a root-only prefix, is refused at up.
+    Needs sudo for a disposable /opt/overlayfs-pipeline-selftest-* prefix."""
+    prefix = Path(f'/opt/overlayfs-pipeline-selftest-w1-{os.getpid()}')
+    sudo = ['/usr/bin/sudo', '-n', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin']
+    subprocess.run(sudo + ['install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', prefix, prefix / 'root-tool'], check=True)
+    subprocess.run(sudo + ['install', '-d', '-m', '0755', '-o', '4242', '-g', '4242', prefix / 'foreign'], check=True)
+    try:
+        f = project_fixture(tmp, maintenance_every=1000, allowed_mount=prefix)
+        for mount, ok in ((prefix / 'foreign', False), (prefix / 'root-tool', True)):
+            file = f.tmp / 'm.yml'
+            file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
+            r = f.d.client('up', '-f', str(file))
+            if ok:
+                good(r)
+            else:
+                assert r.returncode == 2 and 'uid 4242' in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
+        f.d.stop()
+    finally:
+        subprocess.run(sudo + ['rm', '-rf', prefix], check=True)
+    print('PASS: W1 a mount owned by uid 4242 under a root-only prefix is refused; a root-owned one is accepted', flush=True)
+
+
+@scenario
+def review_u2_live_marker_race(tmp):
+    """U2 (round 16): a sweep between a landing's creating its live marker and locking it does not remove the marker."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1,
+                        daemon_env=dict(pause_env(tmp, 'live-marker-written')))
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    (src / 'lib' / 'lib.txt').write_text('lib-u2\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-u2')
+    git(src, 'commit', '-qam', 'bump lib u2')
+    land = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'live-marker-written') or land.poll() is not None, 'the landing did not pause at its marker', 30)
+        time.sleep(1.5)  # older than the retention
+        good(f.p.cli('sweep', '-apply'))
+        markers = list((f.projects / 'sm.live').glob('landing-*'))
+    finally:
+        release(tmp, 'live-marker-written')
+    out, err = land.communicate(timeout=120)
+    assert markers, 'the sweep removed the live marker of a landing that was creating it'
+    assert land.returncode == 0, err[-400:]
+    print('PASS: U2 a landing\'s live marker survives a sweep that runs while it is being created', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u3_operator_run(tmp):
+    """U3 (round 16): an operator run outside any project gets the minimal root as well and still runs its command."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'u3-cache'
+    file = f.tmp / 'p-u3.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    (cache / 'secret').write_text('project data\n')
+    r = subprocess.run([binary, 'run', '-config', f.p.config, '-generation', f.snap(f.main()), '--', 'sh', '-c',
+                        f'echo ran; ls -A {cache} 2>&1; ls -A {f.d.control.parent} 2>&1; ls -A /home 2>&1'],
+                       env=f.p.env, text=True, capture_output=True)
+    assert r.returncode == 0 and r.stdout.startswith('ran\n'), (r.returncode, r.stdout, r.stderr[-400:])
+    assert 'secret' not in r.stdout and 'control.sock' not in r.stdout, r.stdout
+    print('PASS: U3 an operator run outside a project runs its command and sees no project cache or control socket', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u4_hook_environment(tmp):
+    """U4 (round 16): hooks get PIPELINE_PATH and PIPELINE_CACHE_<NAME> for every cache volume."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'u4-cache'
+    file = f.tmp / 'p-u4.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n    my-downloads: {f.tmp}/u4-dl\n'))
+    good(f.d.client('up', '-f', str(file)))
+    current = f.git(f.canonical, 'show', 'refs/heads/published:tools/pipeline-verify.sh') + '\n'
+    change = f.side('tools/pipeline-verify.sh', current + 'printf "%s|%s|%s\\n" "$PIPELINE_PATH" "$PIPELINE_CACHE_CCACHE" "$PIPELINE_CACHE_MY_DOWNLOADS" > "$PIPELINE_CACHE_TESTIO/hookenv"\n',
+                    'verify reports its environment')
+    good(f.run_land(change, 'all'))
+    assert (f.io() / 'hookenv').read_text().strip() == f'{f.warm}|{cache}|{f.tmp}/u4-dl', (f.io() / 'hookenv').read_text()
+    print('PASS: U4 hooks get PIPELINE_PATH and PIPELINE_CACHE_<NAME>', flush=True)
     f.d.stop()
 
 
@@ -4760,6 +5393,12 @@ for fn in selected:
         except Exception:
             traceback.print_exc()
             failed.append(fn.__name__)
+            # INTEGRATION_KEEP=DIR keeps a failed scenario's audit log and server output for diagnosis.
+            if os.environ.get('INTEGRATION_KEEP'):
+                keep = Path(os.environ['INTEGRATION_KEEP']) / f'{fn.__name__}-{os.getpid()}'
+                keep.mkdir(parents=True, exist_ok=True)
+                for found in list(Path(tmp).glob('log/audit.jsonl*')) + list(Path(tmp).glob('*.err')):
+                    shutil.copy(found, keep / found.name)
         finally:
             for server in servers:
                 if server.poll() is None:

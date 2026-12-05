@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
 	"runtime"
 	"slices"
@@ -35,7 +37,7 @@ const (
 	controlEnv     = "BUILD_SNAPSHOTTER_CONTROL"
 	defaultControl = "/run/overlayfs-pipeline/control.sock"
 	maxRequest     = 64 << 10
-	maxDescriptors = 5 // stdin, stdout, stderr, and up's project file and pack
+	maxDescriptors = 6 // stdin, stdout, stderr, and up's project file, pack and submodule packs
 )
 
 // clientCommands are the commands a client may ask the daemon to run; each
@@ -79,8 +81,8 @@ var requestSchemas = map[string]requestSchema{
 	// land: a full commit id, then the landing's own arguments, passed to
 	// the project's verify script verbatim (opaque to the pipeline; the
 	// adapter's mode is fixed by the daemon, so no argument can select one).
-	"land": {values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern},
-		needs: []string{"project", "objects-fd"}, extra: []int{1},
+	"land": {values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern, "modules-fd": regexp.MustCompile(`^4$`)},
+		needs: []string{"project", "objects-fd"}, extra: []int{1, 2},
 		positional: func(args []string) error {
 			if len(args) < 1 || !oidPattern.MatchString(args[0]) {
 				return errors.New("expects a full commit id (40 or 64 hex digits), then the landing's arguments")
@@ -91,8 +93,8 @@ var requestSchemas = map[string]requestSchema{
 	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	// up: the project file on descriptor 3; a new project's first commit as
 	// a pack on descriptor 4 with its id.
-	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "tip": oidPattern},
-		needs: []string{"file-fd"}, extra: []int{1, 2}},
+	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "modules-fd": regexp.MustCompile(`^5$`), "tip": oidPattern},
+		needs: []string{"file-fd"}, extra: []int{1, 2, 3}},
 	// down: any client (reversible by up); --purge is the operator's.
 	"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	"ps":     {},
@@ -201,7 +203,35 @@ func flagBefore(args []string, name string) bool {
 	return false
 }
 
-func daemon(ctx context.Context, cfg *Config, control string) error {
+func daemon(ctx context.Context, cfg *Config, control string) (err error) {
+	// Every way out says why: a stop by signal, a failure, or a plain return.
+	defer func() {
+		if err != nil {
+			logger.Error("daemon stopped by an error", "error", err)
+		} else {
+			logger.Info("daemon stopped")
+		}
+	}()
+	// SIGHUP (a terminal or session that went away) does not stop the
+	// service; SIGTERM and SIGINT stop it, logged with their name.
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(signals)
+	go func() {
+		for sig := range signals {
+			if sig == syscall.SIGHUP {
+				logger.Warn("SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)")
+				continue
+			}
+			logger.Info("daemon stopping", "signal", sig.String())
+		}
+	}()
+	// Only operator-placed material may ever be mounted into builds.
+	for _, prefix := range cfg.AllowedMounts {
+		if err := rootOnly(prefix); err != nil {
+			return usageError{fmt.Errorf("daemon: allowed_mounts entry %s: %v", prefix, err)}
+		}
+	}
 	if !absolute(control) {
 		return usageError{fmt.Errorf("daemon requires an absolute -control socket path, got %q", control)}
 	}
@@ -224,12 +254,6 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 	// Clients are the members of the service's group.
 	if err := os.Chmod(control, 0660); err != nil {
 		return fmt.Errorf("daemon: chmod control socket: %w", err)
-	}
-	// Every command the daemon runs inherits this, so the mount worker hides
-	// the control socket's directory from builds (project code running as
-	// the socket's owner could otherwise send requests).
-	if err := os.Setenv(controlEnv, control); err != nil {
-		return err
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -431,6 +455,16 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	// An up request's declared mounts are checked here, outside any request
+	// namespace, where root's ownership is visible as uid 0 (inside, every
+	// unmapped owner looks the same): the child then reads the same bytes.
+	if req.Argv[0] == "up" && len(files) > 3 {
+		if err := strictMountOwners(cfg, files); err != nil {
+			log.Warn("client request refused", "argv", req.Argv, "error", err)
+			reply(controlReply{Exit: exitUsage, Error: err.Error()})
+			return
+		}
+	}
 	// The request runs under its own supervisor (a child subreaper), which
 	// accounts for every descendant and leaves none behind; it gets
 	// SIGTERM when this daemon thread dies.
@@ -563,4 +597,40 @@ func statusError(code int) error {
 		return nil
 	}
 	return exitStatus(code)
+}
+
+// strictMountOwners reads the project file an up request carries (its first
+// extra descriptor), refuses it when a declared mount or any of its ancestors
+// is not owned by root, and replaces the descriptor with a memory file
+// holding the same bytes for the command.
+func strictMountOwners(cfg *Config, files []*os.File) error {
+	data, err := io.ReadAll(io.LimitReader(files[3], maxRequest+1))
+	if err != nil {
+		return fmt.Errorf("up: read the project file: %w", err)
+	}
+	fd, err := unix.MemfdCreate("project-file", unix.MFD_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	copied := os.NewFile(uintptr(fd), "project-file")
+	if _, err := copied.Write(data); err != nil {
+		copied.Close()
+		return err
+	}
+	if _, err := copied.Seek(0, io.SeekStart); err != nil {
+		copied.Close()
+		return err
+	}
+	files[3].Close()
+	files[3] = copied
+	spec, err := parseProjectFile(cfg, data)
+	if err != nil || spec.Landing == nil {
+		return nil // the command reports what is wrong with the file
+	}
+	for _, dir := range spec.Landing.Mounts {
+		if err := rootOnly(dir); err != nil {
+			return fmt.Errorf("up: landing.mounts %s: %v", dir, err)
+		}
+	}
+	return nil
 }

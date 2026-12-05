@@ -199,6 +199,7 @@ func (l *lander) settle(base string) (bool, error) {
 // cleanup_timeout_seconds) as soon as the landing in front stops advertising
 // base. invalidated reports that cancellation.
 func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
+	testPause("train-before-verify")
 	cmd := l.phaseCmd("verify", base, candidate, os.Stdout)
 	// The verification dies with the train process, so a killed train does
 	// not leave a build running for a ticket nobody holds.
