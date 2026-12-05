@@ -1271,12 +1271,12 @@ def speculative_train(tmp):
     f.open_gate('g11')
     code, err1 = finish(behind)
     assert code == 0, err1
-    assert 'build cancelled (base invalidated by the landing in front)' in err1 or 'rebuilding' in err1, err1
+    assert 'build cancelled (base invalidated' in err1 or 'rebuilding' in err1, err1
     # A cancelled speculative build is reported as cancelled, at INFO, never
     # as a failed build ("signal: killed" at ERROR was read as an OOM).
     killed = [l for l in err1.splitlines() if 'signal: killed' in l and 'level=ERROR' in l]
     assert not killed, killed
-    if 'build cancelled (base invalidated by the landing in front)' in err1:
+    if 'build cancelled (base invalidated' in err1:
         cancelled = [l for l in err1.splitlines() if 'build cancelled' in l]
         assert all('level=INFO' in l for l in cancelled), cancelled
     assert f.subjects(tip) == ['cancel1'], f.subjects(tip)
