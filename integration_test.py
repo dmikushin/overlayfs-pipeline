@@ -3402,7 +3402,7 @@ def review_s5_concurrent_mirror_fill(tmp):
     shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
     first = f.d.client('land', '-project', 'sm', commits[0], cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     wait_for(lambda: (barrier / 'modules-locked.reached').exists(), 'the first landing did not reach the mirrors', 60)
-    (barrier / 'modules-locked.reached').unlink()
+    # .reached stays: the pause holds only the first request; the second runs on.
     second = f.d.client('land', '-project', 'sm', commits[1], cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     lib_commit = git(src / 'lib', 'rev-parse', 'HEAD')
     deadline = time.monotonic() + 10
