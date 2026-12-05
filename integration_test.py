@@ -6032,6 +6032,57 @@ def snapshot_git_borrows_and_never_gcs(tmp):
     f.d.stop()
 
 
+
+@scenario
+def build_releases_host_unmounts(tmp):
+    """E1: while a build runs, a host FUSE mount that existed when it started is released at once when the host unmounts it (a worktree's daemon exits; with the old tree alive in the build's namespaces it lived until the build ended)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    d = f.tmp / 'wtmount'
+    for x in ('low', 'up', 'work', 'm'):
+        (d / x).mkdir(parents=True)
+    (d / 'low/f').write_text('f\n')
+    subprocess.run([WT_FUSE, '-o', f'lowerdir={d}/low,upperdir={d}/up,workdir={d}/work,threads=4', d / 'm'], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    daemon = fuse_pid(d / 'm')
+    busy = f.d.client('exec', '-project', 'p', '--', 'sleep', '60', background=True,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def ours(name):
+        kids = {}
+        for q in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                kids.setdefault(int(open(f'/proc/{q}/stat').read().rsplit(')', 1)[1].split()[1]), []).append(int(q))
+            except (OSError, ValueError, IndexError):
+                continue
+        todo = [f.d.proc.pid]
+        while todo:
+            for c in kids.get(todo.pop(), []):
+                todo.append(c)
+                try:
+                    if open(f'/proc/{c}/cmdline', 'rb').read() == name:
+                        return c
+                except OSError:
+                    pass
+        return None
+    try:
+        wait_for(lambda: ours(b'sleep\x0060\x00'), 'the build did not start', 60)
+        subprocess.run(['fusermount3', '-u', '-z', d / 'm'], check=True)
+        try:
+            wait_for(lambda: not os.path.exists(f'/proc/{daemon}'), 'x', 10)
+        except AssertionError:
+            raise AssertionError(f'the fuse daemon {daemon} lives on while a build runs (the build keeps the host tree)')
+        assert ours(b'sleep\x0060\x00'), 'the build ended: the check would show nothing'
+        print('PASS: a host FUSE mount unmounted while a build runs releases its daemon at once', flush=True)
+    finally:
+        busy.kill()
+        busy.wait()
+        subprocess.run(['fusermount3', '-u', '-z', d / 'm'], capture_output=True)
+        if os.path.exists(f'/proc/{daemon}'):
+            os.kill(daemon, 9)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

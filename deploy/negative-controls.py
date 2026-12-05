@@ -302,6 +302,7 @@ MUTANTS = {
     'xs_private_walk_strict': ('modules.go', '\t\t\t\tif private {\n\t\t\t\t\tif _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t}\n', '', ['exec_commit_submodules']),
     'xs_no_submodule_remote_reset': ('overlay-land.sh', '                [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "${OVERLAY_LAND_EXEC_MODULES:-$OVERLAY_LAND_MODULES}/$prefix$path.git"\n', '', ['exec_commit_submodules_private']),
     'xs_fetch_recurses': ('overlay-land.sh', '            git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"\n', '            git fetch -q --no-tags "$repo" "$tip"\n', ['exec_commit_submodules_private']),
+    'e1_worker_stays_in_host_tree': ('main.go', '\treturn leaveOldNamespace(cmd.Process.Pid)', '\treturn cmd.Wait()', ['build_releases_host_unmounts']),
 }
 
 

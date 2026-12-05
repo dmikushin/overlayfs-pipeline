@@ -135,6 +135,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return worktreeClient(args)
 	case "mount-worker":
 		return mounted(ctx, args)
+	case "mount-worker-wait":
+		return mountWorkerWait(args)
 	case "request-supervisor":
 		return superviseRequest(args)
 	case "init":
@@ -663,5 +665,82 @@ func mounted(ctx context.Context, args []string) error {
 	}
 	cmd.Dir = path
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd.Run()
+	if isolate == nil || !isolate.MinimalRoot {
+		return cmd.Run()
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return leaveOldNamespace(cmd.Process.Pid)
+}
+
+// leaveOldNamespace makes the worker (the PID namespace's init) leave the
+// mount namespace that still holds the host tree: pivot_root detached that
+// tree, but mounts inherited into a less privileged user namespace are
+// locked, and a detached tree with locked mounts stays alive until its
+// namespace ends. While it lived, every host mount that existed when the
+// build started (a worktree's FUSE mount) stayed alive with it: its daemon
+// could not exit after an unmount until the build ended (measured on
+// OpenHRS, worktree imports and removals waited for whole landings). The
+// worker execs nsenter into the build's own mount namespace (a copy of the
+// minimal root only), which then re-executes this binary (bound into the
+// minimal root) as `mount-worker-wait`: no process remains in the old
+// namespace and no process runs or holds a file of the host tree, so it
+// goes at once. A Go process cannot setns(CLONE_NEWNS) itself (its threads
+// share fs state); exec ends every other thread and closes every
+// descriptor marked close-on-exec (all of them above stderr, set above).
+func leaveOldNamespace(child int) error {
+	// Every descriptor the worker holds into the host tree (the lease: `run`
+	// holds the same lock for the build's life; the worker dies with `run`
+	// by its parent-death signal) is closed by the exec.
+	argv := []string{"nsenter", fmt.Sprintf("--mount=/proc/%d/ns/mnt", child), "--",
+		workerBinary, "mount-worker-wait", strconv.Itoa(child)}
+	err := unix.Exec("/usr/bin/nsenter", argv, os.Environ())
+	return fmt.Errorf("mount worker: exec nsenter into the build's mount namespace: %w", err)
+}
+
+// mountWorkerWait is the rest of the mount worker's life, in the build's
+// mount namespace: the PID namespace's init, it reaps every process of the
+// build, passes termination signals on to the build as the worker did
+// (SIGKILL: the build's own namespace then goes with it), and exits with the
+// build command's status.
+func mountWorkerWait(args []string) error {
+	if len(args) != 1 {
+		return usageError{errors.New("mount-worker-wait CHILD")}
+	}
+	child, err := strconv.Atoi(args[0])
+	if err != nil {
+		return usageError{err}
+	}
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	go func() {
+		for range signals {
+			_ = unix.Kill(child, unix.SIGKILL)
+		}
+	}()
+	status := -1
+	for {
+		var ws unix.WaitStatus
+		pid, err := unix.Wait4(-1, &ws, 0, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			break // ECHILD: nothing left
+		}
+		if pid == child {
+			switch {
+			case ws.Exited():
+				status = ws.ExitStatus()
+			case ws.Signaled():
+				status = 128 + int(ws.Signal())
+			}
+		}
+	}
+	if status < 0 {
+		status = 1
+	}
+	os.Exit(status)
+	return nil
 }

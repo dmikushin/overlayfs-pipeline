@@ -181,6 +181,9 @@ func coverSubmounts(dir string) error {
 	return nil
 }
 
+// workerBinary is where a minimal root holds the mount worker's binary.
+const workerBinary = "/.overlayfs-pipeline/build-snapshotter"
+
 func under(dir, parent string) bool { return strings.HasPrefix(dir, parent+"/") }
 
 // lockedFlags are the per-mount flags a user namespace may not clear on a
@@ -468,6 +471,23 @@ func (iso *isolation) pivot() error {
 	}
 	if err := unix.Mount("proc", at("/proc"), "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
 		return fmt.Errorf("mount worker: mount the build's /proc: %w", err)
+	}
+	// The worker's own binary, bound read-only into the new root: after the
+	// build starts, the worker re-executes it from there (mount-worker-wait)
+	// so that nothing it runs is a file of the detached host tree, which a
+	// running executable or an open file would keep alive with every host
+	// mount below it (leaveOldNamespace).
+	if err := os.MkdirAll(at(filepath.Dir(workerBinary)), 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(at(workerBinary), nil, 0555); err != nil {
+		return err
+	}
+	if err := unix.Mount("/proc/self/exe", at(workerBinary), "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("mount worker: bind its binary into the build's root: %w", err)
+	}
+	if err := unix.Mount("", at(workerBinary), "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
+		return fmt.Errorf("mount worker: remount its binary read-only: %w", err)
 	}
 	// Into the new root; the old one is detached.
 	if err := os.MkdirAll(at("/.oldroot"), 0700); err != nil {
