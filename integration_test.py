@@ -854,6 +854,7 @@ class ProjectFixture:
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
         settings.setdefault('maintenance_every', 1)
+        settings.setdefault('allowed_mount', self.tmp / 'allowed')
         self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
         self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                          GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
@@ -3441,8 +3442,8 @@ def review_t1_minimal_root(tmp):
         os.chmod(where, 0o777)
         s.listen(1)
         socks.append((s, where))
-    shared = f.tmp / 'host-ro'
-    shared.mkdir()
+    shared = f.tmp / 'allowed' / 'host-ro'
+    shared.mkdir(parents=True)
     (shared / 'tool.txt').write_text('tool\n')
     try:
         for network in (False, True):
@@ -3505,6 +3506,97 @@ def review_t2_live_pins(tmp):
     out, err = land.communicate(timeout=120)
     assert land.returncode == 0, ('a landing in flight lost its submodule commits to a sweep', err[-500:])
     print('PASS: T2 the pins of a landing in flight survive a sweep past their retention', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u1_mount_sources(tmp):
+    """U1 (round 16): landing.mounts are allowed only under the operator's allowed_mounts, never through a symlink, never
+    over or around the pipeline's directories, sockets or /run /dev /proc /sys, checked by identity at up and again at build."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    allowed = f.tmp / 'allowed'
+    (allowed / 'tool').mkdir(parents=True)
+    (allowed / 'tool' / 'x.txt').write_text('tool\n')
+    (allowed / 'sneak').symlink_to(f.p.root)  # a symlink under the allowed prefix to the pipeline's own directory
+    (f.tmp / 'elsewhere').mkdir()
+    for mount, message in ((allowed / 'sneak' / 'run', 'symlink'), ('/run', 'allowed_mounts'), (f.tmp / 'elsewhere', 'allowed_mounts'),
+                           (f.p.state, 'allowed_mounts')):
+        file = f.tmp / 'm.yml'
+        file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 2 and message in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
+    # Allowed and real at up, swapped for a symlink to the state directory before the build: the build refuses it.
+    file = f.tmp / 'm.yml'
+    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {allowed}/tool\n'))
+    good(f.d.client('up', '-f', str(file)))
+    out = f.exec_out(f'cat {allowed}/tool/x.txt > "$OVERLAY_LAND_OUT/x"')
+    assert (out / 'x').read_text() == 'tool\n'
+    (allowed / 'tool').rename(allowed / 'tool-real')
+    (allowed / 'tool').symlink_to(f.p.state)
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', f'ls -A {allowed}/tool')
+    assert r.returncode != 0 and 'symlink' in r.stderr and 'leases' not in r.stdout, (r.returncode, r.stdout[-200:], r.stderr[-300:])
+    print('PASS: U1 mounts through symlinks, outside allowed_mounts, over /run or the pipeline are refused at up; a swapped mount is refused at build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u2_live_marker_race(tmp):
+    """U2 (round 16): a sweep between a landing's creating its live marker and locking it does not remove the marker."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1,
+                        daemon_env=dict(pause_env(tmp, 'live-marker-written')))
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    (src / 'lib' / 'lib.txt').write_text('lib-u2\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-u2')
+    git(src, 'commit', '-qam', 'bump lib u2')
+    land = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'live-marker-written') or land.poll() is not None, 'the landing did not pause at its marker', 30)
+        time.sleep(1.5)  # older than the retention
+        good(f.p.cli('sweep', '-apply'))
+        markers = list((f.projects / 'sm.live').glob('landing-*'))
+    finally:
+        release(tmp, 'live-marker-written')
+    out, err = land.communicate(timeout=120)
+    assert markers, 'the sweep removed the live marker of a landing that was creating it'
+    assert land.returncode == 0, err[-400:]
+    print('PASS: U2 a landing\'s live marker survives a sweep that runs while it is being created', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u3_operator_run(tmp):
+    """U3 (round 16): an operator run outside any project gets the minimal root as well and still runs its command."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'u3-cache'
+    file = f.tmp / 'p-u3.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    (cache / 'secret').write_text('project data\n')
+    r = subprocess.run([binary, 'run', '-config', f.p.config, '-generation', f.snap(f.main()), '--', 'sh', '-c',
+                        f'echo ran; ls -A {cache} 2>&1; ls -A {f.d.control.parent} 2>&1; ls -A /home 2>&1'],
+                       env=f.p.env, text=True, capture_output=True)
+    assert r.returncode == 0 and r.stdout.startswith('ran\n'), (r.returncode, r.stdout, r.stderr[-400:])
+    assert 'secret' not in r.stdout and 'control.sock' not in r.stdout, r.stdout
+    print('PASS: U3 an operator run outside a project runs its command and sees no project cache or control socket', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_u4_hook_environment(tmp):
+    """U4 (round 16): hooks get PIPELINE_PATH and PIPELINE_CACHE_<NAME> for every cache volume."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'u4-cache'
+    file = f.tmp / 'p-u4.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n    my-downloads: {f.tmp}/u4-dl\n'))
+    good(f.d.client('up', '-f', str(file)))
+    change = f.side('tools/pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=f.io()).replace(
+        'set -euo pipefail\n', 'set -euo pipefail\nprintf "%s|%s|%s\\n" "$PIPELINE_PATH" "$PIPELINE_CACHE_CCACHE" "$PIPELINE_CACHE_MY_DOWNLOADS" > "$PIPELINE_CACHE_TESTIO/hookenv"\n', 1),
+        'verify reports its environment')
+    good(f.run_land(change, 'all'))
+    assert (f.io() / 'hookenv').read_text().strip() == f'{f.warm}|{cache}|{f.tmp}/u4-dl', (f.io() / 'hookenv').read_text()
+    print('PASS: U4 hooks get PIPELINE_PATH and PIPELINE_CACHE_<NAME>', flush=True)
     f.d.stop()
 
 
