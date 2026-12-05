@@ -48,7 +48,7 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
-  daemon    run the plugin and serve clients on a control socket: daemon [-control PATH]
+  daemon    run the plugin and serve clients on the config's control socket
 
 Projects (declared by overlayfs-pipeline.yml in the project's repository):
   up        converge a project to its file: up [-f FILE] [--source REPO] (--source: first published commit of a new project)
@@ -142,11 +142,10 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
 	var speculation, queueMax int
-	var control, projectFlag, tip string
+	var projectFlag, tip string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
-		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
 	case "land", "exec", "project", "generation", "down", "config", "logs":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
@@ -223,7 +222,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "serve":
 		return serve(ctx, cfg)
 	case "daemon":
-		return daemon(ctx, cfg, control)
+		return daemon(ctx, cfg, cfg.Control)
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "land", "exec", "project":

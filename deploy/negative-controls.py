@@ -25,7 +25,7 @@ MUTANTS = {
                          ['review_r2_locked_covers']),
     'no_build_proc': ('isolation.go', '\tif err := unix.Mount("proc", at("/proc"), "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {', '\tif err := error(nil); err != nil {', ['review_proc_isolation']),
     # R8
-    'control_dir_unprotected': ('daemon.go', '\tif err := os.Setenv(controlEnv, control); err != nil {', '\tif false {', ['compose_project_file']),
+    'control_dir_unprotected': ('project.go', ', filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)} {', ', filepath.Dir(cfg.LogFile)} {', ['compose_project_file']),
     # R1, R3: typed requests.
     'no_allow_list': ('daemon.go', '\tschema, ok := requestSchemas[argv[0]]\n\tif !ok {', '\tschema, ok := requestSchemas[argv[0]]\n\tif !ok && false {',
                       ['daemon_project']),
@@ -120,6 +120,14 @@ MUTANTS = {
     'mounts_unchecked': ('project.go', '\t\t\tfor _, own := range pipelineDirs(cfg) {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts', '\t\t\tfor _, own := range []string{} {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts',
                          ['review_t1_minimal_root']),
     'live_pins_ignored': ('modules.go', '\troots := p.liveCommits()\n', '\tvar roots []string\n', ['review_t2_live_pins']),
+    # Round 16.
+    'mount_symlinks_followed': ('isolation.go', 'Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})', 'Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: 0})', ['review_u1_mount_sources']),
+    'allowed_mounts_ignored': ('project.go', 'if !slices.ContainsFunc(cfg.AllowedMounts, func(prefix string) bool { return dir == prefix || strings.HasPrefix(dir, prefix+"/") }) {', 'if false {', ['review_u1_mount_sources']),
+    'live_marker_unlocked': ('modules.go', '\tlock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer lock.Close()\n\tif err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {',
+                             '\tif err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {', ['review_u2_live_marker_race']),
+    'operator_sees_claims': ('isolation.go', '\t\t\t\tif current == "" {\n\t\t\t\t\tro = append(ro, dirs...)', '\t\t\t\tif false {\n\t\t\t\t\tro = append(ro, dirs...)', ['review_u3_operator_run']),
+    'operator_sees_control': ('isolation.go', '\tif absolute(c.Control) {\n\t\tro = append(ro, filepath.Dir(c.Control))', '\tif false {\n\t\tro = append(ro, filepath.Dir(c.Control))', ['review_u3_operator_run']),
+    'hook_caches_unnamed': ('project.go', '\t\tenv = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+dir)', '\t\t_, _ = name, dir', ['review_u4_hook_environment']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

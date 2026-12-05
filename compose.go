@@ -666,6 +666,26 @@ func claim(cfg *Config, spec *projectFile) error {
 			}
 		}
 	}
+	// Declared mounts are checked by what they are, not by their path: no
+	// symlink on the way, and not the pipeline's directories, the kernel and
+	// runtime trees or another project's claim (equal, inside or around).
+	forbidden := append(pipelineDirs(cfg), "/run", "/proc", "/sys")
+	for other, theirs := range claimed {
+		if other != spec.Project {
+			forbidden = append(forbidden, theirs...)
+		}
+	}
+	for _, dir := range mounts {
+		fd, err := openNoSymlinks(dir)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("landing.mounts: %v", err))
+			continue
+		}
+		if err := checkMountIdentity(fd, dir, forbidden); err != nil {
+			problems = append(problems, err.Error())
+		}
+		unix.Close(fd)
+	}
 	testPause("claim-checked")
 	if len(problems) != 0 {
 		return usageError{fmt.Errorf("up: %s", strings.Join(problems, "; "))}

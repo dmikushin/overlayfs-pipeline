@@ -79,7 +79,7 @@ if ! "${S[@]}" test -e "$config"; then
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
-        -projects "$home/projects" -user-quota required "${paths[@]}" >/dev/null
+        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required "${paths[@]}" >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"

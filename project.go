@@ -154,6 +154,10 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 				problems = append(problems, fmt.Sprintf("landing.mounts entry %q must be an absolute canonical path", dir))
 				continue
 			}
+			if !slices.ContainsFunc(cfg.AllowedMounts, func(prefix string) bool { return dir == prefix || strings.HasPrefix(dir, prefix+"/") }) {
+				problems = append(problems, fmt.Sprintf("landing.mounts entry %q is not under an operator-allowed prefix (config allowed_mounts: %s)", dir, strings.Join(cfg.AllowedMounts, " ")))
+				continue
+			}
 			for _, own := range pipelineDirs(cfg) {
 				if overlapsDir(dir, own) {
 					problems = append(problems, fmt.Sprintf("landing.mounts entry %q overlaps the pipeline's directory %s", dir, own))
@@ -275,6 +279,11 @@ func (p *project) environ(epoch int) ([]string, error) {
 		caches = append(caches, dir)
 	}
 	slices.Sort(caches)
+	// The hooks' view of the project: its build path and cache volumes.
+	env = append(env, "PIPELINE_PATH="+l.Path)
+	for name, dir := range l.Caches {
+		env = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+dir)
+	}
 	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
 		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
 		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
@@ -908,13 +917,10 @@ func (p *project) exec(ctx context.Context, args []string) error {
 // name, overlap or mount.
 func pipelineDirs(cfg *Config) []string {
 	var dirs []string
-	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
+	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)} {
 		if own != "" && own != "." {
 			dirs = append(dirs, own)
 		}
-	}
-	if control := os.Getenv(controlEnv); absolute(control) {
-		dirs = append(dirs, filepath.Dir(control))
 	}
 	return dirs
 }

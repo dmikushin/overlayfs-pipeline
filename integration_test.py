@@ -55,7 +55,7 @@ class Pipeline:
         (self.root / 'ccache.conf').touch()
         flags = ['-config', self.config, '-root', self.backend, '-socket', self.socket,
                  '-state', self.state, '-view', self.view, '-log-file', self.log,
-                 '-min-free-bytes', str(1 << 20), '-lock-timeout', '5']
+                 '-min-free-bytes', str(1 << 20), '-lock-timeout', '5', '-control', self.root / 'run-control' / 'control.sock']
         for key, value in settings.items():
             flags += ['-' + key.replace('_', '-'), str(value)]
         good(self.cli('init', *flags, config=False))
@@ -81,7 +81,7 @@ class Pipeline:
         server = [binary, 'serve', '-config', self.config]
         if via_daemon:
             self.control.parent.mkdir(exist_ok=True)
-            server = [binary, 'daemon', '-config', self.config, '-control', self.control]
+            server = [binary, 'daemon', '-config', self.config]
         with open(self.serve_err, 'a') as err:
             self.plugin = subprocess.Popen(server, stderr=err, env=dict(os.environ, **env))
         servers.append(self.plugin)
@@ -733,7 +733,7 @@ class Daemon:
         self.err = p.root / 'daemon.err'
         listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
         with open(self.err, 'a') as err:
-            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config, '-control', self.control], stderr=err,
+            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config], stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
@@ -1615,7 +1615,7 @@ def review_r6_daemon_lifetime(tmp):
     f.d.control.unlink(missing_ok=True)
     err = f.tmp / 'daemon-emfile.err'
     with open(err, 'w') as out:
-        daemon = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config, '-control', f.d.control], stderr=out,
+        daemon = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config], stderr=out,
                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
     servers.append(daemon)
     wait_for(lambda: 'daemon listening' in err.read_text(), 'daemon did not listen')
@@ -3194,11 +3194,10 @@ def review_p4_daemon_signals(tmp):
     """P4: a daemon detached from any terminal survives SIGHUP and says why it stops on SIGTERM; every exit is logged."""
     import signal
     p = Pipeline(tmp, maintenance_every=1000)
-    control = p.root / 'ctl' / 'c.sock'
-    control.parent.mkdir()
+    (p.root / 'run-control').mkdir(exist_ok=True)
     out = p.root / 'daemon.out'
     with open(out, 'w') as o, open(os.devnull) as null:
-        d = subprocess.Popen([binary, 'daemon', '-config', p.config, '-control', control], stdin=null, stdout=o, stderr=o, start_new_session=True)
+        d = subprocess.Popen([binary, 'daemon', '-config', p.config], stdin=null, stdout=o, stderr=o, start_new_session=True)
     servers.append(d)
     wait_for(lambda: 'daemon listening' in out.read_text(), 'daemon did not listen', 10)
     d.send_signal(signal.SIGHUP)
@@ -3470,7 +3469,7 @@ def review_t1_minimal_root(tmp):
             assert (out / 'mount').read_text() == 'tool\n' and (out / 'etc').read_text().strip() == 'etc', network
             assert (out / 'head').read_text().strip() == f.main() and (out / 'tmp').read_text() == 'x\n' and (out / 'dev').read_text().strip() == '4', network
         bad = f.tmp / 'bad-mount.yml'
-        for mounts, message in ((f'    - {f.p.state}\n', 'overlaps the pipeline'), ('    - relative\n', 'absolute')):
+        for mounts, message in ((f'    - {f.p.state}\n', 'allowed_mounts'), ('    - relative\n', 'absolute')):
             bad.write_text(project_yml('p', f.warm, '  mounts:\n' + mounts))
             r = f.d.client('up', '-f', str(bad))
             assert r.returncode == 2 and message in r.stderr, (mounts, r.returncode, r.stderr[-300:])
@@ -3591,9 +3590,9 @@ def review_u4_hook_environment(tmp):
     file = f.tmp / 'p-u4.yml'
     file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n    my-downloads: {f.tmp}/u4-dl\n'))
     good(f.d.client('up', '-f', str(file)))
-    change = f.side('tools/pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=f.io()).replace(
-        'set -euo pipefail\n', 'set -euo pipefail\nprintf "%s|%s|%s\\n" "$PIPELINE_PATH" "$PIPELINE_CACHE_CCACHE" "$PIPELINE_CACHE_MY_DOWNLOADS" > "$PIPELINE_CACHE_TESTIO/hookenv"\n', 1),
-        'verify reports its environment')
+    current = f.git(f.canonical, 'show', 'refs/heads/published:tools/pipeline-verify.sh') + '\n'
+    change = f.side('tools/pipeline-verify.sh', current + 'printf "%s|%s|%s\\n" "$PIPELINE_PATH" "$PIPELINE_CACHE_CCACHE" "$PIPELINE_CACHE_MY_DOWNLOADS" > "$PIPELINE_CACHE_TESTIO/hookenv"\n',
+                    'verify reports its environment')
     good(f.run_land(change, 'all'))
     assert (f.io() / 'hookenv').read_text().strip() == f'{f.warm}|{cache}|{f.tmp}/u4-dl', (f.io() / 'hookenv').read_text()
     print('PASS: U4 hooks get PIPELINE_PATH and PIPELINE_CACHE_<NAME>', flush=True)

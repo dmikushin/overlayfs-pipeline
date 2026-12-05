@@ -303,6 +303,13 @@ func (p *project) liveModulesDir() string { return filepath.Join(p.cfg.Projects,
 // holdModules marks a landing's commit as live; the returned file is the
 // lease (closed when the landing process ends, however it ends).
 func (p *project) holdModules(commit string) (*os.File, error) {
+	// Created, written and locked under the modules lock: pin collection
+	// (which takes it too) never sees an unlocked marker of a live landing.
+	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	if err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {
 		return nil, err
 	}
@@ -314,6 +321,7 @@ func (p *project) holdModules(commit string) (*os.File, error) {
 		lease.Close()
 		return nil, err
 	}
+	testPause("live-marker-written")
 	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
 		lease.Close()
 		return nil, err

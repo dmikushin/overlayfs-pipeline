@@ -244,12 +244,6 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := os.Chmod(control, 0660); err != nil {
 		return fmt.Errorf("daemon: chmod control socket: %w", err)
 	}
-	// Every command the daemon runs inherits this, so a project file can be
-	// refused when it names the control socket's directory (pipelineDirs);
-	// builds do not see it (their minimal root has no /run of the host).
-	if err := os.Setenv(controlEnv, control); err != nil {
-		return err
-	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

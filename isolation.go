@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,6 +28,9 @@ type isolation struct {
 	// Network keeps the host's network; without it the build gets a network
 	// namespace of its own with only loopback.
 	Network bool `json:"network"`
+	// Forbidden are the directories a declared mount may not be, lie inside
+	// or contain, compared by identity (device and inode), not by path.
+	Forbidden []string `json:"forbidden"`
 	// MinimalRoot (project builds) replaces the whole tree with a new root:
 	// the system directories read-only, a minimal /dev, its own /proc, private
 	// /tmp and /run, and the Exposes; Covers are then not used.
@@ -43,6 +47,9 @@ var devices = []string{"null", "zero", "full", "random", "urandom", "tty"}
 type cover struct {
 	Dir      string `json:"dir"`
 	Writable bool   `json:"writable"`
+	// Mount marks a landing.mounts entry: checked by identity against
+	// Forbidden when it is opened for the build.
+	Mount bool `json:"mount"`
 }
 
 // isolation covers the backend, the state, the plugin socket's, the audit
@@ -61,11 +68,33 @@ func (c *Config) isolation() *isolation {
 	if c.Projects != "" {
 		ro = append(ro, c.Projects)
 	}
+	if absolute(c.Control) {
+		ro = append(ro, filepath.Dir(c.Control))
+	}
 	iso := &isolation{Network: true}
 	// The build's own project is named by the adapter's environment (set by
 	// the service from the accepted file: during a first seed there is no
 	// record yet).
 	current := os.Getenv("OVERLAY_LAND_PROJECT")
+	// What no declared mount may be, lie inside or contain: the pipeline's
+	// own directories, the kernel and runtime trees, and every other
+	// project's claimed directories. A build outside a project (an operator
+	// run) does not see any project's claimed directories either.
+	iso.Forbidden = append(pipelineDirs(c), "/run", "/proc", "/sys")
+	if files, err := filepath.Glob(filepath.Join(c.Projects, "*.claim")); c.Projects != "" && err == nil {
+		for _, file := range files {
+			name := strings.TrimSuffix(filepath.Base(file), ".claim")
+			var dirs []string
+			if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &dirs) == nil {
+				if name != current {
+					iso.Forbidden = append(iso.Forbidden, dirs...)
+				}
+				if current == "" {
+					ro = append(ro, dirs...)
+				}
+			}
+		}
+	}
 	var covers []cover
 	for _, dir := range ro {
 		covers = append(covers, cover{Dir: dir})
@@ -82,7 +111,7 @@ func (c *Config) isolation() *isolation {
 			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})
 		}
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir})
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})
 		}
 	}
 	iso.Exposes = slices.DeleteFunc(iso.Exposes, func(e cover) bool { return !absolute(e.Dir) })
@@ -253,9 +282,20 @@ func (iso *isolation) pivot() error {
 		}
 	}
 	for _, ex := range iso.Exposes {
-		if err := add(ex, false); err != nil {
-			return err
+		fd, err := openNoSymlinks(ex.Dir)
+		if errors.Is(err, unix.ENOENT) {
+			continue
 		}
+		if err != nil {
+			return fmt.Errorf("mount worker: %s for the build: %w", ex.Dir, err)
+		}
+		if ex.Mount {
+			if err := checkMountIdentity(fd, ex.Dir, iso.Forbidden); err != nil {
+				unix.Close(fd)
+				return fmt.Errorf("mount worker: %w", err)
+			}
+		}
+		sources = append(sources, source{cover: ex, fd: fd})
 	}
 	for _, dev := range devices {
 		if err := add(cover{Dir: "/dev/" + dev, Writable: true}, true); err != nil {
@@ -352,6 +392,78 @@ func (iso *isolation) pivot() error {
 	// host paths.
 	if err := unix.Mount("", "/", "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
 		return fmt.Errorf("mount worker: make the build's root read-only: %w", err)
+	}
+	return nil
+}
+
+// openNoSymlinks opens a directory (O_PATH) refusing a symbolic link in any
+// component of its path.
+func openNoSymlinks(dir string) (int, error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if errors.Is(err, unix.ELOOP) {
+		return -1, fmt.Errorf("%s runs through a symlink; symlinks are refused in declared paths: %w", dir, err)
+	}
+	return fd, err
+}
+
+type fileID struct{ dev, ino uint64 }
+
+// chain returns the identities of the directory open as fd and of all its
+// ancestors up to the root.
+func chain(fd int) ([]fileID, error) {
+	var ids []fileID
+	cur, err := unix.Dup(fd)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		var st unix.Stat_t
+		if err := unix.Fstat(cur, &st); err != nil {
+			unix.Close(cur)
+			return nil, err
+		}
+		id := fileID{st.Dev, st.Ino}
+		if len(ids) > 0 && ids[len(ids)-1] == id {
+			unix.Close(cur)
+			return ids, nil
+		}
+		ids = append(ids, id)
+		parent, err := unix.Openat(cur, "..", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		unix.Close(cur)
+		if err != nil {
+			return nil, err
+		}
+		cur = parent
+	}
+}
+
+// checkMountIdentity refuses a declared mount (open as fd) that is, lies
+// inside or contains any forbidden directory, comparing device and inode
+// numbers along both ancestor chains: a bind mount or a renamed path cannot
+// disguise it.
+func checkMountIdentity(fd int, dir string, forbidden []string) error {
+	mine, err := chain(fd)
+	if err != nil {
+		return fmt.Errorf("landing.mounts %s: %w", dir, err)
+	}
+	// /dev may not be mounted or contained (device nodes); directories under
+	// it (/dev/shm) are as allowed as allowed_mounts says.
+	for _, f := range append(slices.Clone(forbidden), "/dev") {
+		ffd, err := unix.Open(f, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue // absent: nothing to protect
+		}
+		theirs, err := chain(ffd)
+		unix.Close(ffd)
+		if err != nil {
+			return fmt.Errorf("landing.mounts %s: %w", dir, err)
+		}
+		if f == "/dev" && mine[0] == theirs[0] || f != "/dev" && slices.Contains(mine, theirs[0]) {
+			return fmt.Errorf("landing.mounts %s is or lies inside %s, which no build may see", dir, f)
+		}
+		if slices.Contains(theirs, mine[0]) {
+			return fmt.Errorf("landing.mounts %s contains %s, which no build may see", dir, f)
+		}
 	}
 	return nil
 }

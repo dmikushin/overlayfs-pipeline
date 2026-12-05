@@ -65,6 +65,12 @@ type Config struct {
 	// settings file <project>.env per project served by `daemon`; empty
 	// disables the project commands (land, exec, seed, project).
 	Projects string `json:"projects,omitempty"`
+	// Control is the daemon's control socket for clients; builds never see its
+	// directory, and no project may name or mount it.
+	Control string `json:"control"`
+	// AllowedMounts are the directories under which a project file may
+	// declare landing.mounts (host directories its builds read).
+	AllowedMounts []string `json:"allowed_mounts,omitempty"`
 	// ProjectPaths are the directories under which a project file may put
 	// its build path (landing.path).
 	ProjectPaths []string `json:"project_paths,omitempty"`
@@ -147,6 +153,14 @@ func (c *Config) validate() error {
 			problems = append(problems, fmt.Sprintf("%s must be an absolute canonical path other than /, got %q", key, paths[key]))
 		}
 	}
+	if !absolute(c.Control) {
+		problems = append(problems, fmt.Sprintf("control must be an absolute canonical path other than /, got %q", c.Control))
+	}
+	for _, prefix := range c.AllowedMounts {
+		if !absolute(prefix) {
+			problems = append(problems, fmt.Sprintf("allowed_mounts entry %q must be an absolute canonical path other than /", prefix))
+		}
+	}
 	for _, prefix := range c.ProjectPaths {
 		if !absolute(prefix) {
 			problems = append(problems, fmt.Sprintf("project_paths entry %q must be an absolute canonical path other than /", prefix))
@@ -164,7 +178,8 @@ func (c *Config) validate() error {
 	dirs := []string{"root", "state", "view", "projects"}
 	paths["log_file"] = c.LogFile
 	paths["projects"] = c.Projects
-	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects"} {
+	paths["control"] = c.Control
+	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects", "control"} {
 		for _, outer := range dirs {
 			a, b := paths[inner], paths[outer]
 			if inner == outer || a == "" || b == "" {
@@ -270,14 +285,17 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
-	var protect, projectPaths stringList
+	var protect, projectPaths, allowedMounts stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
 	flags.Var(&projectPaths, "project-path", "directory under which project build paths may lie (repeatable)")
+	flags.Var(&allowedMounts, "allowed-mount", "directory under which project files may declare landing.mounts (repeatable)")
+	flags.StringVar(&cfg.Control, "control", defaultControl, "the daemon's control socket for clients")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
 	cfg.Protect = protect
 	cfg.ProjectPaths = projectPaths
+	cfg.AllowedMounts = allowedMounts
 	if flags.NArg() != 0 || !absolute(*out) {
 		return usageError{errors.New("init requires an absolute -config path and no positional arguments")}
 	}
