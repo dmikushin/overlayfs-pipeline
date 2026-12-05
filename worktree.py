@@ -149,9 +149,6 @@ def beneath(root_fd, rel):
     lead out of the layer (RESOLVE_BENEATH, component by component)."""
     fd = os.dup(root_fd)
     for c in [x for x in rel.split('/') if x]:
-        if c in ('.', '..'):
-            os.close(fd)
-            raise WtError(f'path {rel!r} leaves the layer')
         try:
             os.mkdir(c, 0o755, dir_fd=fd)
         except FileExistsError:
@@ -1809,10 +1806,6 @@ class Client:
                 self.detach_and_wait(mp)
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
-        legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
-        imported_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
-        if os.path.exists(imported_meta) and not os.path.exists(legacy_meta):
-            os.rename(imported_meta, legacy_meta)
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
         self.svc('unregister', name=name)
         j['error'] = str(reason)
@@ -1940,8 +1933,6 @@ class Client:
             diff = self.compare_views(ref, self.manifest(wt), self.upper_served(os.path.join(upper_dir, 'upper')))
             if diff:
                 raise WtError(f'{wt}: view after the swap differs from the frozen one: {diff[:3]}')
-            if not self.registration(wt)[1]:
-                self.lock_worktree(wt)
             self.phase(j, 'mounted')
             self.commit(j)
         except Exception as e:

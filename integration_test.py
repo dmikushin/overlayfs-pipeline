@@ -3663,7 +3663,13 @@ def review2_tree_path_escape(tmp):
         assert r.returncode != 0 and 'not allowed in a layer' in r.stderr, (r.returncode, r.stderr[-400:])
         escaped = [str(p) for p in f.tmp.rglob('ESCAPED_BY_REVIEW.txt')]
         assert not escaped, escaped
-        print('PASS: ensure refuses the tree; nothing is written outside the layer', flush=True)
+        # A ".wh." name would hide a file of the layer below: refused too.
+        wh = literal_tree(evil, [('100644', '.wh.top.txt', blob), ('100644', 'ok.txt', blob)], f.genv)
+        whc = f.git(evil, 'commit-tree', wh, '-m', 'whiteout name')
+        f.git(f.canonical, '-c', 'fetch.fsckObjects=false', 'fetch', '-q', str(evil), f'+{whc}:refs/heads/wh')
+        r = f.p.cli('wtchain', '-project', 'wp', '-op', 'ensure', '-base', whc)
+        assert r.returncode != 0 and 'not allowed in a layer' in r.stderr, (r.returncode, r.stderr[-400:])
+        print('PASS: ensure refuses trees with ".." or ".wh." names; nothing is written outside the layer', flush=True)
     finally:
         f.finish()
 
