@@ -5612,6 +5612,34 @@ def release1_layers_setgid(tmp):
         f.finish()
 
 
+
+@scenario
+def release2_network_dns(tmp):
+    """Owner decision A: a network: true build resolves names as the host does (its /etc/resolv.conf and nss `resolve` reach the host's /run/systemd/resolve, read-only); a network: false build sees nothing under /run/systemd."""
+    host = subprocess.run(['getent', 'hosts', '_localdnsstub'], capture_output=True, text=True)
+    assert host.returncode == 0, ('the host does not resolve _localdnsstub (systemd-resolved): this check needs it', host.stderr)
+    f = project_fixture(tmp, maintenance_every=1000)
+    probe = ('{ getent hosts localhost && echo ok || echo failed; } > "$OVERLAY_LAND_OUT/localhost" 2>&1; '
+             '{ getent hosts _localdnsstub && echo ok || echo failed; } > "$OVERLAY_LAND_OUT/resolved" 2>&1; '
+             '{ cat /etc/resolv.conf > /dev/null && echo readable || echo unreadable; } > "$OVERLAY_LAND_OUT/resolv" 2>&1; '
+             '{ touch /run/systemd/resolve/x 2>/dev/null && echo writable || echo read-only; } > "$OVERLAY_LAND_OUT/rw" 2>&1; '
+             '{ ls -A /run/systemd 2>/dev/null || echo absent; } > "$OVERLAY_LAND_OUT/run"')
+    file = f.tmp / 'p-net.yml'
+    file.write_text(project_yml('p', f.warm, '  network: true\n'))
+    good(f.d.client('up', '-f', str(file)))
+    out = f.exec_out(probe)
+    got = {n: (out / n).read_text().strip().splitlines()[-1] for n in ('localhost', 'resolved', 'resolv', 'rw')}
+    assert got == {'localhost': 'ok', 'resolved': 'ok', 'resolv': 'readable', 'rw': 'read-only'}, got
+    print('PASS: with network: true a build resolves localhost and a name only systemd-resolved knows; /run/systemd/resolve is read-only', flush=True)
+    isolated = f.tmp / 'p-isolated.yml'
+    isolated.write_text(project_yml('p', f.warm, network=False))
+    good(f.d.client('up', '-f', str(isolated)))
+    out = f.exec_out(probe)
+    assert (out / 'run').read_text().strip() == 'absent', (out / 'run').read_text()
+    print('PASS: with network: false nothing under /run/systemd exists in the build', flush=True)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

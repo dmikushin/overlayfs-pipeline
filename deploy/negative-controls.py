@@ -272,6 +272,8 @@ MUTANTS = {
     'rel1_layers_setgid_unchecked': ('worktree.py', "            if not os.stat(parent).st_mode & stat.S_ISGID:", "            if False:", ['release1_layers_setgid']),
     # Release review round 2.
     'rel2_worktree_roots_same_root_only': ('compose.go', '\t\t\t\t\tcase worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):', '\t\t\t\t\tcase false:', ['release1_worktree_claims']),
+    # Owner decision A: name resolution in network: true builds.
+    'rel2_no_resolve_bind': ('isolation.go', '\tif iso.Network {\n\t\tdirs := []string{"/run/systemd/resolve"}', '\tif false {\n\t\tdirs := []string{"/run/systemd/resolve"}', ['release2_network_dns']),
 }
 
 

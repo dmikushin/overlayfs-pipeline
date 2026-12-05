@@ -314,6 +314,35 @@ func (iso *isolation) pivot() error {
 			return err
 		}
 	}
+	// Name resolution with the host network: the host's /etc/resolv.conf is
+	// commonly a symlink into /run/systemd/resolve, and nss `resolve` talks
+	// to systemd-resolved through its socket there; the build's /run is
+	// private, so that directory (and the directory of resolv.conf's target,
+	// if it lies under /run/systemd) is bound read-only. The target is
+	// resolved here, never followed: a target outside /etc and /run/systemd
+	// is not exposed. Without the network, nothing of the host's /run.
+	if iso.Network {
+		dirs := []string{"/run/systemd/resolve"}
+		if target, err := os.Readlink("/etc/resolv.conf"); err == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join("/etc", target)
+			}
+			target = filepath.Clean(target)
+			if dir := filepath.Dir(target); strings.HasPrefix(dir+"/", "/run/systemd/") && !slices.Contains(dirs, dir) {
+				dirs = append(dirs, dir)
+			}
+		}
+		for _, dir := range dirs {
+			fd, err := openNoSymlinks(dir)
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("mount worker: %s for name resolution: %w", dir, err)
+			}
+			sources = append(sources, source{cover: cover{Dir: dir}, fd: fd})
+		}
+	}
 	defer func() {
 		for _, src := range sources {
 			if src.link == "" {
