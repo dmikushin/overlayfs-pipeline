@@ -7,6 +7,9 @@ import os, sys
 sys.path.insert(0, os.environ['WT_DIR'])
 import worktree as w
 mode = os.environ['PROBE_MODE']
+# The import's own private mountpoints (adapted for round 3: the new stack is
+# verified on .final before the worktree path is exposed).
+PRIVATE = ('.verify', '.final', '.frozen')
 if mode == 'unimport_race':
     orig = w.Client.holders_any_ns
     def holders(path):
@@ -18,7 +21,7 @@ elif mode == 'kill_after_mount':
     orig = w.Client.mount
     def mount(self, mp, lowers, upper):
         r = orig(self, mp, lowers, upper)
-        if not mp.endswith('.verify'):
+        if not mp.endswith(PRIVATE):
             with open(os.path.join(mp, 'agent_after_swap.txt'), 'w') as f:
                 f.write('agent work on the new stack\n')
             os.kill(os.getpid(), 9)
@@ -29,7 +32,7 @@ elif mode == 'write_after_mount':
     orig = w.Client.mount
     def mount(self, mp, lowers, upper):
         r = orig(self, mp, lowers, upper)
-        if not mp.endswith('.verify'):
+        if not mp.endswith(PRIVATE):
             with open(os.path.join(mp, 'agent_after_swap.txt'), 'w') as f:
                 f.write('agent work on the new stack\n')
         return r
@@ -42,4 +45,15 @@ elif mode == 'write_while_unmounted':
             f.write('agent work while unmounted\n')
         return orig(self, j, at)
     w.Client.mount_frozen = mount_frozen
+elif mode == 'prune_after_add':
+    # Another client's `git worktree prune` right after `git worktree add`
+    # (review2_concurrency under load).
+    import subprocess
+    orig = w.Client.git
+    def git(self, *a, **kw):
+        out = orig(self, *a, **kw)
+        if a[:2] == ('worktree', 'add'):
+            subprocess.run(['git', '-C', self.repo, 'worktree', 'prune'], check=True)
+        return out
+    w.Client.git = git
 sys.exit(w.client_main(sys.argv[1:]))

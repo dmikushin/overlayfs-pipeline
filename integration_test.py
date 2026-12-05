@@ -4314,6 +4314,219 @@ def review2_concurrency(tmp):
         f.finish()
 
 
+# ------------------------------------------------- worktree review round 3
+def wt_wrapped(f, mode, *args, env=None):
+    """worktree.py client with one of the reviewer's timing points (tests/wt_probe_wrap.py)."""
+    e = dict(f.wenv, WT_DIR=str(f.bs.parent), BUILD_SNAPSHOTTER=str(f.bs), PROBE_MODE=mode, **(env or {}))
+    return subprocess.run([sys.executable, str(Path(__file__).resolve().parent / 'tests' / 'wt_probe_wrap.py'), *args],
+                          env=e, cwd=f.user, text=True, capture_output=True)
+
+
+def journal_phase(f, name):
+    return json.loads((f.uppers / f'{name}.import/journal.json').read_text())['phase']
+
+
+@scenario
+def review3_unimport_keeps_new_work(tmp):
+    """G1, G2: unimport decides on the frozen new upper: a write just before the detach, or made before the new mount died, refuses it."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        r = wt_wrapped(f, 'unimport_race', 'unimport', 'm1')
+        assert r.returncode == 1 and 'changed since the import' in r.stdout, (r.returncode, r.stdout[-400:], r.stderr[-300:])
+        assert (m1 / 'race_write.txt').read_text() == 'agent work after the check\n', 'the write was lost'
+        assert journal_phase(f, 'm1') == 'committed' and f.status('m1')['health'] == 'ok'
+        print('PASS: G1: a write between the change check and the detach refuses unimport and stays visible', flush=True)
+        (m1 / 'agent_new.txt').write_text('agent work after import\n')
+        subprocess.run(['fusermount3', '-u', '-z', str(m1)], check=True)
+        wait_for(lambda: Client_mount_state(m1) == 'absent', 'the new mount did not go', 10)
+        r = f.wt('unimport', 'm1', check=False)
+        assert r.returncode == 1 and 'changed since the import' in r.stdout, (r.returncode, r.stdout[-400:])
+        assert (m1 / 'agent_new.txt').read_text() == 'agent work after import\n'
+        print('PASS: G2: with the new mount gone, unimport compares the upper on disk, refuses and mounts it again', flush=True)
+        r = f.wt('unimport', 'm1', '--discard-new')
+        kept = json.loads((f.uppers / 'm1.import/journal.json').read_text())['new_upper_kept']
+        assert (Path(kept) / 'upper/agent_new.txt').exists(), 'the discarded new upper was deleted, not kept'
+        print('PASS: --discard-new keeps the new upper beside the uppers', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review3_writes_after_exposure(tmp):
+    """G3: a write right after the new stack is exposed survives a later failure and a SIGKILL + recover."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        r = wt_wrapped(f, 'write_after_mount', 'import', str(m1), '--wt-config', str(cfg))
+        assert r.returncode == 0, (r.stdout[-500:], r.stderr[-300:])
+        assert (m1 / 'agent_after_swap.txt').exists() and journal_phase(f, 'm1') == 'committed'
+        print('PASS: a write after exposure does not fail the import (it was verified on a private mount first)', flush=True)
+        m2 = legacy_m(f, legacy, 'm2')
+        r = wt_wrapped(f, 'kill_after_mount', 'import', str(m2), '--wt-config', str(cfg))
+        assert r.returncode < 0, (r.returncode, r.stdout[-300:])
+        assert journal_phase(f, 'm2') == 'mounted', journal_phase(f, 'm2')
+        r = f.wt('recover', 'm2')
+        assert 'committed' in r.stdout, r.stdout
+        assert (m2 / 'agent_after_swap.txt').exists(), 'recover deleted the agent write'
+        assert journal_phase(f, 'm2') == 'committed' and f.status('m2')['health'] == 'ok'
+        print('PASS: SIGKILL after exposure: recover rolls forward and keeps the agent write', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review3_write_while_unmounted(tmp):
+    """G7: a write by absolute path while nothing is mounted is moved into the worktree, not hidden."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        r = wt_wrapped(f, 'write_while_unmounted', 'import', str(m1), '--wt-config', str(cfg))
+        assert r.returncode == 0, (r.stdout[-500:], r.stderr[-300:])
+        assert (m1 / 'agent_while_frozen.txt').read_text() == 'agent work while unmounted\n', 'hidden under the mount'
+        rec = import_recs(r)['w-m1-src']
+        assert rec['stray'] and 'agent_while_frozen.txt' in rec['stray'][0], rec.get('stray')
+        print('PASS: an entry written under the bare mountpoint is moved into the new upper and reported', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review3_legacy_gc_and_unimport(tmp):
+    """G4, G5: the old tool's gc after an import does not break unimport; SIGKILL at each unimport step is recovered."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        before = view_and_git(m1)
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        g = legacy('gc', '--apply')
+        assert 'removed' in g.stdout, g.stdout  # the original old lower is gone
+        r = f.wt('unimport', 'm1')
+        assert 'legacy stack back' in r.stdout, r.stdout
+        assert view_and_git(m1) == before
+        assert legacy('status', 'm1').returncode == 0 and 'm1' in legacy('list').stdout
+        print('PASS: G4: after the old tool\'s gc deleted the lower, unimport restores it from the kept hard links', flush=True)
+        for phase, want in (('unimporting', 'committed'), ('unimport-frozen', 'unimported'),
+                            ('unimport-mounting', 'unimported')):
+            n = 'u-' + phase.replace('unimport-', '').replace('unimporting', 'start')
+            m = legacy_m(f, legacy, n)
+            before = view_and_git(m)
+            f.wt('import', str(m), '--wt-config', str(cfg))
+            r = f.wt('unimport', n, env={'WT_TEST_KILL_AT': phase}, check=False)
+            assert r.returncode < 0, (phase, r.returncode, r.stdout[-300:])
+            r = f.wt('recover', n, check=False)
+            assert r.returncode == 0, (phase, r.stdout, r.stderr[-400:])
+            assert journal_phase(f, n) == want, (phase, journal_phase(f, n))
+            assert Client_mount_state(m) == 'mounted' and view_and_git(m) == before, phase
+            if want == 'unimported':
+                assert (f.tmp / f'oldupper/{n}/meta.json').exists() and n not in {e['name'] for e in f.chain('list')}
+            else:
+                assert f.status(n)['health'] == 'ok' and n in {e['name'] for e in f.chain('list')}
+            print(f'PASS: G5: SIGKILL at {phase}: recover gives {want}, the same view, one owner', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review3_mtime_make(tmp):
+    """G6: no file gets older by an import, so make rebuilds what an edit after the build made stale."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        (m1 / 'Makefile').write_text('out.o: a/b/f1.cpp\n\tcp a/b/f1.cpp out.o\n')
+        subprocess.run(['make', '-C', str(m1)], check=True, capture_output=True)
+        t = time.time()
+        os.utime(m1 / 'out.o', (t - 100, t - 100))
+        (m1 / 'a/b/f1.cpp').write_text('int f1() { return 1001; }\n')  # edited after the build
+        assert subprocess.run(['make', '-q', '-C', str(m1)], capture_output=True).returncode == 1
+        f.git(m1, 'add', 'a/b/f1.cpp')
+        f.git(m1, 'commit', '-qm', 'edit f1')
+        f.git(m1, 'push', '-q', str(f.canonical), 'HEAD:refs/heads/published')
+        f.chain('extend')
+        before = {p: os.lstat(m1 / p).st_mtime_ns for p in ('a/b/f1.cpp', 'a/b/f2.cpp', 'top.txt')}
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        after = {p: os.lstat(m1 / p).st_mtime_ns for p in before}
+        assert all(after[p] >= before[p] for p in before), (before, after)
+        assert subprocess.run(['make', '-q', '-C', str(m1)], capture_output=True).returncode == 1, 'make takes out.o as up to date'
+        print('PASS: after the import no file is older; make still rebuilds the stale out.o', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review3_prune_race(tmp):
+    """G8: `git worktree prune` by another client between `worktree add` and the mount must not drop the new worktree."""
+    f = WorktreeFixture(tmp)
+    try:
+        r = wt_wrapped(f, 'prune_after_add', 'create', 'pr1')
+        assert r.returncode == 0, (r.stdout[-300:], r.stderr[-400:])
+        assert f.status('pr1')['health'] == 'ok'
+        print('PASS: a prune right after `worktree add` leaves the registration (added locked)', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review3_maintenance_retry(tmp):
+    """G9: a post-landing maintenance refused for space is retried by the daemon without another landing."""
+    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers', reap_interval=1)
+    root = f.tmp / 'wtroot'
+    root.mkdir()
+    file, path = f.yml('p')
+    file.write_text(file.read_text() + f'worktree:\n  root: {root}\n  name: w-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(file)))
+    good(f.d.client('wtchain', '-project', 'p', '-op', 'ensure'))
+    config = Path(f.p.config)
+    saved = config.read_text()
+    c = json.loads(saved)
+    c['min_free_bytes'] = 1 << 62
+    config.write_text(json.dumps(c))
+    try:
+        # Builds would be refused too: publish as the train would, then let
+        # the daemon's maintenance try.
+        change = f.side('src/a.c', 'a2\n', 'good')
+        f.git(f.canonical, 'fetch', '-q', str(f.user), change)
+        f.git(f.canonical, 'update-ref', 'refs/heads/published', change)
+        chains = f.tmp / 'layers' / 'p' / 'chains'
+        time.sleep(2.5)
+        assert not any(json.load(open(chains / n))['oid'] == change for n in os.listdir(chains)), 'built despite no space'
+    finally:
+        config.write_text(saved)
+    wait_for(lambda: any(json.load(open(chains / n))['oid'] == change for n in os.listdir(chains)),
+             'the chain did not catch up without a landing', 20)
+    print('PASS: refused for space, the chain catches up on the daemon\'s next maintenance round', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review3_confirm_all(tmp):
+    """G10: `import --all --confirm` verifies each import again, reports the ones not committed or failing, exits non-zero."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1, m2, m3 = (legacy_m(f, legacy, n) for n in ('m1', 'm2', 'm3'))
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        f.wt('import', str(m2), '--wt-config', str(cfg))
+        f.wt('import', str(m3), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': 'frozen'}, check=False)
+        os.kill(fuse_pid(m2), 9)  # m2's new mount dies
+        time.sleep(0.3)
+        r = f.wt('import', '--all', '--wt-config', str(cfg), '--confirm', check=False)
+        out = {x['name']: x for x in (json.loads(l) for l in r.stdout.splitlines() if l.startswith('{"name"'))}
+        assert r.returncode == 1, r.stdout
+        assert 'result' in out['m1'] and 'error' in out['m2'] and out['m3']['phase'] == 'frozen', out
+        assert json.loads((f.uppers / 'm1.import/journal.json').read_text()).get('confirmed')
+        assert not json.loads((f.uppers / 'm2.import/journal.json').read_text()).get('confirmed')
+        print('PASS: confirm --all confirms only verified imports, names the others and exits 1', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
