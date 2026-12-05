@@ -130,6 +130,9 @@ MUTANTS = {
     # Round 17.
     'allowed_prefix_unchecked': ('daemon.go', '\t\tif err := rootOnly(prefix); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts']),
     'mount_chain_unchecked': ('daemon.go', '\t\tif err := rootOnly(dir); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts', 'review_w1_foreign_owner']),
+    # Round 19.
+    'project_file_no_deadline': ('daemon.go', '\t\t_ = src.SetReadDeadline(time.Now().Add(idle))\n', '', ['review_x19_stalled_project_file']),
+    'project_file_uncapped': ('daemon.go', '\t\tif len(data) > maxRequest {\n\t\t\treturn nil, usageError{fmt.Errorf("up: project file larger than', '\t\tif false {\n\t\t\treturn nil, usageError{fmt.Errorf("up: project file larger than', ['review_x19_stalled_project_file']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

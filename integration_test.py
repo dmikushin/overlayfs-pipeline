@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import shutil
+import socket
 import traceback
 import types
 
@@ -3590,6 +3591,62 @@ def review_w1_foreign_owner(tmp):
     finally:
         subprocess.run(sudo + ['rm', '-rf', prefix], check=True)
     print('PASS: W1 a mount owned by uid 4242 under a root-only prefix is refused; a root-owned one is accepted', flush=True)
+
+
+@scenario
+def review_x19_stalled_project_file(tmp):
+    """Round 19: an up request whose project file is a pipe that never ends is answered within the idle deadline (exit 75),
+    and an oversize project file is refused with the command's own message."""
+    f = project_fixture(tmp, maintenance_every=1000, request_timeout=2)
+    r, w = os.pipe()
+    os.write(w, b'version: 1\n')  # then silence, the writer stays open
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [r])
+    os.close(r)
+    sock.settimeout(8)
+    started = time.monotonic()
+    try:
+        reply = json.loads(sock.makefile().readline())
+    except (socket.timeout, TimeoutError):
+        reply = None
+    finally:
+        sock.close()
+        os.close(w)
+    took = time.monotonic() - started
+    assert reply is not None and reply['exit'] == 75 and took < 6, ('a stalled project file held the request', reply, took)
+    # A project file that never ends but keeps coming: refused at the size cap, not held.
+    import threading
+    r, w = os.pipe()
+    stop = threading.Event()
+
+    def flood():
+        try:
+            while not stop.is_set():
+                os.write(w, b'#' * 4096)
+        except OSError:
+            pass
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [r])
+    os.close(r)
+    thread = threading.Thread(target=flood)
+    thread.start()
+    sock.settimeout(8)
+    try:
+        reply = json.loads(sock.makefile().readline())
+    except (socket.timeout, TimeoutError):
+        reply = None
+    finally:
+        stop.set()
+        sock.close()
+        os.close(w)
+        thread.join()
+    assert reply is not None and reply['exit'] == 2 and 'larger than' in reply.get('error', ''), ('an endless project file held the request', reply)
+    big = f.tmp / 'big.yml'
+    big.write_text('# ' + 'x' * (70 << 10) + '\n' + project_yml('p', f.warm))
+    r2 = f.d.client('up', '-f', str(big))
+    assert r2.returncode == 2 and 'project file larger than' in r2.stderr, (r2.returncode, r2.stderr[-300:])
+    print(f'PASS: round 19 a stalled project file is cut off after {took:.1f}s with exit 75; an oversize one is refused', flush=True)
+    f.d.stop()
 
 
 @scenario
