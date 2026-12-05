@@ -3397,19 +3397,23 @@ def review_s5_concurrent_mirror_fill(tmp):
     # Barrier: the first landing is held inside the mirrors' critical
     # section (modules-locked); a second one must not fill the mirror while
     # it is there (it waits for the modules lock).
-    (barrier / 'modules-locked.reached').unlink(missing_ok=True)
+    for old in barrier.glob('*.reached'):  # markers of the setup above (up also fills mirrors)
+        old.unlink()
     (barrier / 'modules-locked.release').unlink()
     shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
     first = f.d.client('land', '-project', 'sm', commits[0], cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     wait_for(lambda: (barrier / 'modules-locked.reached').exists(), 'the first landing did not reach the mirrors', 60)
     # .reached stays: the pause holds only the first request; the second runs on.
     second = f.d.client('land', '-project', 'sm', commits[1], cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    lib_commit = git(src / 'lib', 'rev-parse', 'HEAD')
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and second.poll() is None:
-        mirrors = list((f.projects / 'sm.modules').rglob('refs/pipeline')) if (f.projects / 'sm.modules').exists() else []
-        assert not any((m / lib_commit).exists() for m in mirrors), 'a second landing filled the mirror while the first held the modules lock'
-        time.sleep(0.05)
+    # The second request either waits for the modules lock (it marks
+    # contended-...) or, without the lock, reaches the mirror mutation (it
+    # marks modules-mutating); the first is still held, so it marked nothing.
+    def marks(prefix):
+        return [p.name for p in barrier.glob(prefix + '*.reached')]
+    wait_for(lambda: marks('contended-project sm modules.') or marks('modules-mutating.'),
+             'the second landing neither waited for the modules lock nor reached the mirrors', 120)
+    assert not marks('modules-mutating.'), \
+        ('a second landing reached the mirror mutation while the first held the modules lock', marks('modules-mutating.'))
     (barrier / 'modules-locked.release').touch()
     assert first.wait(120) in (0, 1) and second.wait(120) in (0, 1)
     print('PASS: S5 a landing inside the mirrors\' critical section keeps the next one out', flush=True)

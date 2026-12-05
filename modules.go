@@ -183,6 +183,7 @@ func (p *project) receiveModules(stream *os.File) error {
 			return usageError{fmt.Errorf("receive submodules: bad entry %q (commit %q)", header.Name, commit)}
 		}
 		mirror := p.mirrorPath(modPath)
+		testMark("modules-mutating") // test marker: this request is about to change a mirror
 		if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
 			if err := os.MkdirAll(filepath.Dir(mirror), 0750); err != nil {
 				return err

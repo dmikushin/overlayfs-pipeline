@@ -122,6 +122,7 @@ func flockWithin(file *os.File, how int, timeout time.Duration, what string) err
 			// Test barrier: a test learns that this process waits for the
 			// lock (BUILD_SNAPSHOTTER_TEST_PAUSE=contended-<what>:DIR).
 			contended = true
+			testMark("contended-" + what)
 			testPause("contended-" + what)
 		}
 		if time.Now().After(deadline) {
