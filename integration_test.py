@@ -651,13 +651,12 @@ def build_isolation(tmp):
     good(p.build('true', '-commit', 'base'))
     checks = [f'test -z "$(ls -A {p.backend})"', f'test -z "$(ls -A {p.state})"', f'test ! -e {p.socket}',
               f'test ! -e {p.log}', f'! mkdir {p.backend}/snapshots 2>/dev/null', f'! touch {p.state}/head 2>/dev/null',
-              f'test -r {projects}/p.git/HEAD', f'! touch {projects}/p.git/HEAD 2>/dev/null',
-              f'! mkdir {projects}/new 2>/dev/null']
+              f'test -z "$(ls -A {projects})"', f'! mkdir {projects}/new 2>/dev/null']  # a build outside a project sees no project
     probe = ' && '.join(f"{{ {c} || {{ echo 'isolation check failed: {c}' >&2; false; }}; }}" for c in checks)
     good(p.build(probe, '-generation', 'base'))
     assert 'base' in p.names()
     p.consistent()
-    print('PASS: build sees empty backend/state, no plugin socket or audit log, projects read-only', flush=True)
+    print('PASS: build sees empty backend/state/projects, no plugin socket or audit log; none of them writable', flush=True)
     p.stop()
 
 
@@ -826,14 +825,17 @@ fi
 '''
 
 
-def project_yml(name, path, limits=''):
+def project_yml(name, path, limits='', network=True):
+    """The fixture's project file. network: true by default: the fixture's seed and verify scripts and gates
+    read and write the test's own directory, which a build without network does not see."""
+    net = '  network: true\n' if network and 'network:' not in limits else ''
     return f'''version: 1
 project: {name}
 landing:
   path: {path}
   seed: tools/pipeline-seed.sh
   verify: tools/pipeline-verify.sh
-{limits}'''
+{net}{limits}'''
 
 
 class ProjectFixture:
@@ -1356,7 +1358,7 @@ def daemon_project(tmp):
 
     out = tmp / 'out'
     r = d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-ec',
-                 f'echo hi; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; ls -A {p.backend} > "$OVERLAY_LAND_OUT/backend"; cp src/a.c "$OVERLAY_LAND_OUT/"')
+                 f'echo hi; git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; (ls -A {p.backend} 2>/dev/null || true) > "$OVERLAY_LAND_OUT/backend"; cp src/a.c "$OVERLAY_LAND_OUT/"')
     good(r)
     assert (out / 'head').read_text().strip() == published and (out / 'backend').read_text() == '' and (out / 'a.c').read_text() == 'a2\n'
     assert 'hi' in r.stderr and r.stdout == '', (r.stdout, r.stderr)
@@ -3109,7 +3111,7 @@ def review_p2_caches(tmp):
     f.add_project('q')
     out = f.tmp / 'q-view'
     good(f.d.client('exec', '-project', 'q', '-o', str(out), '--', 'sh', '-c',
-                    f'ls -A {cache} > "$OVERLAY_LAND_OUT/ls" 2>&1; echo x > {cache}/q 2>/dev/null && echo wrote > "$OVERLAY_LAND_OUT/w" || echo denied > "$OVERLAY_LAND_OUT/w"'))
+                    f'ls -A {cache} > "$OVERLAY_LAND_OUT/ls" 2>/dev/null; echo x > {cache}/q 2>/dev/null && echo wrote > "$OVERLAY_LAND_OUT/w" || echo denied > "$OVERLAY_LAND_OUT/w"'))
     assert (out / 'ls').read_text() == '' and (out / 'w').read_text().strip() == 'denied', ((out / 'ls').read_text(), (out / 'w').read_text())
     bad = f.tmp / 'bad-cache.yml'
     for caches, message in ((f'    x: {f.p.state}/c\n', 'overlaps the pipeline'), ('    x: relative\n', 'absolute'), (f'    "bad name": {f.tmp}/c2\n', 'cache name')):
@@ -3152,6 +3154,9 @@ def review_p3_network(tmp):
              'python3 -c "import socket; a = socket.socket(); a.bind((\'127.0.0.1\', 0)); a.listen(1); '
              'b = socket.create_connection(a.getsockname()); print(\'loopback\')" > "$OVERLAY_LAND_OUT/lo" 2>&1')
     try:
+        isolated = f.tmp / 'p-isolated.yml'
+        isolated.write_text(project_yml('p', f.warm, network=False))  # no network key: the default
+        good(f.d.client('up', '-f', str(isolated)))
         out = f.exec_out(probe)
         assert (out / 'host').read_text().strip() == 'unreachable' and (out / 'lo').read_text().strip() == 'loopback', \
             ((out / 'host').read_text(), (out / 'lo').read_text())
@@ -3264,6 +3269,10 @@ def review_s3_no_host_sockets(tmp):
         s.listen(1)
         socks.append((s, where))
     run_sock = [p for p in (Path(f'/run/user/{os.getuid()}/bus'), Path('/run/systemd/private')) if p.exists()]
+    Path('/tmp/s3-mark').unlink(missing_ok=True)
+    isolated = f.tmp / 'p-isolated.yml'
+    isolated.write_text(project_yml('p', f.warm, network=False))
+    good(f.d.client('up', '-f', str(isolated)))
     try:
         probes = [str(w) for _, w in socks] + [str(p) for p in run_sock]
         script = ' ; '.join(f'python3 -c "import socket; socket.socket(socket.AF_UNIX).connect(\'{p}\')" 2>/dev/null && echo "reached {p}" >> "$OVERLAY_LAND_OUT/r"' for p in probes)

@@ -104,6 +104,13 @@ MUTANTS = {
                             ['review_s8_cancel_during_writes']),
     'request_proc_host': ('supervisor.go', '\tif err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {\n\t\treturn fmt.Errorf("request-supervisor: mount the request\'s /proc: %w", err)',
                           '\tif err := error(nil); err != nil {\n\t\treturn fmt.Errorf("request-supervisor: mount the request\'s /proc: %w", err)', ['daemon_project']),
+    'projects_visible': ('isolation.go', '\tif c.Projects != "" {\n\t\tro = append(ro, c.Projects)\n\t}', '\t_ = c.Projects', ['review_s2_projects_hidden']),
+    'own_repo_hidden': ('isolation.go', 'iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")})',
+                        'iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")})', ['review_s2_projects_hidden']),
+    'host_tmp_shared': ('isolation.go', 'covers = append(covers, cover{Dir: "/run"}, cover{Dir: "/tmp", Writable: true})', 'covers = append(covers, cover{Dir: "/run"})', ['review_s3_no_host_sockets']),
+    'project_paths_visible': ('isolation.go', '\t\t\tfor _, prefix := range c.ProjectPaths {\n\t\t\t\tcovers = append(covers, cover{Dir: prefix, Writable: true})', '\t\t\tfor _, prefix := range []string{} {\n\t\t\t\tcovers = append(covers, cover{Dir: prefix, Writable: true})',
+                              ['review_s3_no_host_sockets']),
+    'host_run_visible': ('isolation.go', 'covers = append(covers, cover{Dir: "/run"}, cover{Dir: "/tmp", Writable: true})', 'covers = append(covers, cover{Dir: "/tmp", Writable: true})', ['review_s3_no_host_sockets']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

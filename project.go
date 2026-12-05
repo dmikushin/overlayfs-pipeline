@@ -256,6 +256,13 @@ func (p *project) environ(epoch int) ([]string, error) {
 		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_MAINT_LOCK="+p.cfg.maintLock(),
 		"OVERLAY_LAND_LOCK_TIMEOUT="+strconv.Itoa(p.cfg.LockTimeoutSeconds), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
 		"OVERLAY_LAND_TRAIN="+p.name)
+	var caches []string
+	for _, dir := range l.Caches {
+		caches = append(caches, dir)
+	}
+	slices.Sort(caches)
+	env = append(env, "OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
+		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
 	var train []string
 	if lim := l.Limits; lim != nil {
 		if lim.SpeculationDepth > 0 {
