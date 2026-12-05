@@ -50,6 +50,10 @@ type cover struct {
 	// Mount marks a landing.mounts entry: checked by identity against
 	// Forbidden when it is opened for the build.
 	Mount bool `json:"mount"`
+	// Single binds the directory alone (no MS_REC): a mount placed inside it
+	// (a worktree's FUSE mount under a cache or the build path) is not
+	// carried into the build.
+	Single bool `json:"single,omitempty"`
 }
 
 // isolation covers the backend, the state, the plugin socket's, the audit
@@ -118,9 +122,14 @@ func (c *Config) isolation() *isolation {
 		iso.MinimalRoot = true
 		iso.Network = os.Getenv("OVERLAY_LAND_NETWORK") == "true"
 		iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")},
-			cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true})
+			cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true, Single: true})
+		// An exec -commit request's own private directory (its candidate's
+		// repository and mirrors), read-only, to its own build only.
+		if dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})
+		}
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})
 		}
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {
 			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})
@@ -142,6 +151,34 @@ func (c *Config) isolation() *isolation {
 		iso.Covers = append(iso.Covers, cv)
 	}
 	return iso
+}
+
+// coverSubmounts mounts an empty read-only tmpfs over every mount below dir
+// (deepest first is not needed: a cover hides everything beneath it).
+func coverSubmounts(dir string) error {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	var below []string
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 4 && under(fields[4], dir) {
+			below = append(below, fields[4])
+		}
+	}
+	slices.Sort(below)
+	var covered []string
+	for _, mp := range below {
+		if slices.ContainsFunc(covered, func(c string) bool { return mp == c || under(mp, c) }) {
+			continue
+		}
+		if err := unix.Mount("build-snapshotter-cover", mp, "tmpfs", unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, "mode=0555"); err != nil {
+			return fmt.Errorf("cover %s: %w", mp, err)
+		}
+		covered = append(covered, mp)
+	}
+	return nil
 }
 
 func under(dir, parent string) bool { return strings.HasPrefix(dir, parent+"/") }
@@ -390,10 +427,20 @@ func (iso *isolation) pivot() error {
 		// A declared mount is bound alone (no MS_REC): a mount placed inside
 		// it later is not carried into the build.
 		flags := uintptr(unix.MS_BIND | unix.MS_REC)
-		if src.Mount {
+		if src.Mount || src.Single {
 			flags = unix.MS_BIND
 		}
-		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", flags, ""); err != nil {
+		err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", flags, "")
+		if errors.Is(err, unix.EINVAL) && src.Single {
+			// Mounts under it are locked (they came from the host): the
+			// kernel refuses to bind it alone. Bind it with them and cover
+			// each with an empty read-only tmpfs, which the build cannot
+			// remove (it is locked in the build's own namespace).
+			if err = unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", unix.MS_BIND|unix.MS_REC, ""); err == nil {
+				err = coverSubmounts(target)
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("mount worker: bind %s into the build's root: %w", src.Dir, err)
 		}
 		if !src.Writable {

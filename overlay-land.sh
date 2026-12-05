@@ -46,6 +46,13 @@ for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERL
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
 done
 export BUILD_SNAPSHOTTER_CONFIG
+# No git command in a snapshot (the pipeline's own fetch and checkout, and
+# whatever the project's seed and verify run) collects garbage or runs
+# maintenance on its own: a repack inside a verify build rewrote the whole
+# object store into the landing's layer (~0.5 GB per layer on OpenHRS) and
+# made the build's other git commands fail on vanished packs. A project
+# script that names its own GIT_CONFIG_* replaces these.
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false
 bs=$BUILD_SNAPSHOTTER
 repo=$OVERLAY_LAND_REPO
 ref=$OVERLAY_LAND_REF
@@ -76,6 +83,9 @@ if [[ ${1:-} == --seed ]]; then
                 name=${key#submodule.}
                 name=${name%.path}
                 git -C "$dir" config "submodule.$name.url" "$OVERLAY_LAND_MODULES/$prefix$path.git"
+                # The remote of the checkout too: a submodule cloned at seed from
+                # another mirror root fetches from the URL just set.
+                [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "$OVERLAY_LAND_MODULES/$prefix$path.git"
                 git -C "$dir" -c protocol.file.allow=always submodule update -q --init -- "$path"
                 modules "$dir/$path" "$prefix$path/"
             done
@@ -83,7 +93,11 @@ if [[ ${1:-} == --seed ]]; then
         mount --bind "$PWD" "$path"
         cd "$path"
         git init -q .
-        git fetch -q --no-tags "$repo" "$tip"
+        # The snapshot borrows the canonical repository'"'"'s objects (read-only in
+        # the build): a fetch adds only what the commit adds.
+        alt=.git/objects/info/alternates
+        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"
+        git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"
         git checkout -q --detach "$tip"
         modules . ""
         PIPELINE_TIP=$tip "./$seed"
@@ -141,7 +155,10 @@ if [[ ${1:-} == --exec ]]; then
             git -C "$dir" config -f .gitmodules --get-regexp "^submodule\..*\.path$" | while read -r key path; do
                 name=${key#submodule.}
                 name=${name%.path}
-                git -C "$dir" config "submodule.$name.url" "$OVERLAY_LAND_MODULES/$prefix$path.git"
+                git -C "$dir" config "submodule.$name.url" "${OVERLAY_LAND_EXEC_MODULES:-$OVERLAY_LAND_MODULES}/$prefix$path.git"
+                # The remote of the checkout too: a submodule cloned at seed from
+                # another mirror root fetches from the URL just set.
+                [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "${OVERLAY_LAND_EXEC_MODULES:-$OVERLAY_LAND_MODULES}/$prefix$path.git"
                 git -C "$dir" -c protocol.file.allow=always submodule update -q --init -- "$path"
                 modules "$dir/$path" "$prefix$path/"
             done
@@ -149,8 +166,12 @@ if [[ ${1:-} == --exec ]]; then
         view=$PWD
         mount --bind "$view" "$path"
         cd "$path"
+        # The snapshot borrows the canonical repository'"'"'s objects (read-only in
+        # the build): a fetch adds only what the commit adds.
+        alt=.git/objects/info/alternates
+        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"
         if [[ $(git rev-parse HEAD) != "$tip" ]]; then
-            git fetch -q --no-tags "$repo" "$tip"
+            git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"
             git checkout -q --detach "$tip"
             modules . ""
         fi
@@ -232,6 +253,9 @@ if [[ ${1:-} == --phase ]]; then
                     name=${key#submodule.}
                     name=${name%.path}
                     git -C "$dir" config "submodule.$name.url" "$OVERLAY_LAND_MODULES/$prefix$path.git"
+                    # The remote of the checkout too: a submodule cloned at seed from
+                    # another mirror root fetches from the URL just set.
+                    [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "$OVERLAY_LAND_MODULES/$prefix$path.git"
                     git -C "$dir" -c protocol.file.allow=always submodule update -q --init -- "$path"
                     modules "$dir/$path" "$prefix$path/"
                 done
@@ -239,8 +263,12 @@ if [[ ${1:-} == --phase ]]; then
             exec >&2
             mount --bind "$PWD" "$path"
             cd "$path"
+            # The snapshot borrows the canonical repository'"'"'s objects (read-only in
+            # the build): a fetch adds only what the commit adds.
+            alt=.git/objects/info/alternates
+            grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"
             test "$(git rev-parse HEAD)" = "$gen" || { printf "overlay-land: snapshot HEAD does not match its name %s\n" "$gen" >&2; exit 1; }
-            git fetch -q --no-tags "$repo" "$candidate"
+            git fetch -q --no-tags --no-recurse-submodules "$repo" "$candidate"
             git checkout -q --detach "$candidate"
             modules . ""
             test -z "$(git status --porcelain --ignore-submodules=none)"

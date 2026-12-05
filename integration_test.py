@@ -5719,7 +5719,8 @@ def snapshot_names(f):
 
 
 def exec_repos(f):
-    d = f.canonical / 'pipeline-exec'
+    """The private directories (and leases) of exec -commit requests of the fixture's project."""
+    d = f.p.state / 'exec' / f.name
     return sorted(p.name for p in d.iterdir()) if d.exists() else []
 
 
@@ -5760,12 +5761,13 @@ def exec_commit_candidate(tmp):
     plain = f.exec_out(probe)
     cand = f.tmp / 'exec-boundary'
     good(f.d.client('exec', '-project', 'p', '-commit', change, '-o', str(cand), '--', 'sh', '-c', probe, cwd=f.user))
-    assert (cand / 'boundary').read_text() == (plain / 'boundary').read_text(), \
-        sorted(set((cand / 'boundary').read_text().splitlines()) ^ set((plain / 'boundary').read_text().splitlines()))[:10]
-    print('PASS: exec -commit builds inside the same boundary as a published-tip exec (mounts, uid, network, root)', flush=True)
+    own = str(f.p.state / 'exec' / 'p') + '/'
+    diff = set((cand / 'boundary').read_text().splitlines()) ^ set((plain / 'boundary').read_text().splitlines())
+    assert all(l.startswith(own) and ' ro,' in l for l in diff) and len(diff) == 1, sorted(diff)[:10]
+    print('PASS: exec -commit builds inside the same boundary as a published-tip exec (mounts, uid, network, root), plus only its own private directory, read-only', flush=True)
     client = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sleep', '60', cwd=f.user, background=True,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_for(lambda: any(n.endswith('.git') for n in exec_repos(f)), 'exec -commit made no private repository', 60)
+    wait_for(lambda: any(n.endswith('.lease') for n in exec_repos(f)), 'exec -commit made no private directory', 60)
     client.kill()
     client.wait()
     wait_for(lambda: exec_repos(f) == [], 'the private repository outlived the killed client', 60)
@@ -5773,8 +5775,8 @@ def exec_commit_candidate(tmp):
     assert exec_state(f) == before
     print('PASS: when the client is killed, the request ends; its snapshot and private repository are removed', flush=True)
     # One left by a request killed outright (no cleanup ran) is swept by the next.
-    stale = f.canonical / 'pipeline-exec'
-    (stale / 'exec-stale.git').mkdir(parents=True)
+    stale = f.p.state / 'exec' / 'p'
+    (stale / 'exec-stale' / 'repo.git').mkdir(parents=True)
     (stale / 'exec-stale.lease').write_text('')
     good(f.d.client('exec', '-project', 'p', '-commit', change, '--', 'true', cwd=f.user))
     assert exec_repos(f) == [], exec_repos(f)
@@ -5790,7 +5792,7 @@ def exec_commit_down_cancels(tmp):
     change = f.side('src/a.c', 'candidate\n', 'candidate')
     client = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sleep', '120', cwd=f.user, background=True,
                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    wait_for(lambda: any(n.endswith('.git') for n in exec_repos(f)), 'exec -commit made no private repository', 60)
+    wait_for(lambda: any(n.endswith('.lease') for n in exec_repos(f)), 'exec -commit made no private directory', 60)
     time.sleep(1)
     good(f.d.client('down', 'p'))
     code, err = finish(client)
@@ -5847,9 +5849,9 @@ def exec_commit_submodules(tmp):
     lib2 = git(src / 'lib', 'rev-parse', 'HEAD')
     client = f.d.client('exec', '-project', 'sm', '-commit', 'HEAD', '--', 'sleep', '30', cwd=src, background=True,
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    pins = f.projects / 'sm.modules' / 'lib.git' / 'pipeline-pins.json'
-    wait_for(lambda: list((f.projects / 'sm.live').glob('landing-*')) and pins.exists() and lib2 in pins.read_text(),
-             'the candidate\'s submodule commit was not imported', 60)
+    wait_for(lambda: list((f.projects / 'sm.live').glob('landing-*')) and
+             list((f.p.state / 'exec' / 'sm').glob('exec-*/modules/lib.git')),
+             'the candidate\'s submodule commit was not imported into its private mirror', 60)
     mark = f.p.log.read_text().count('collecting submodule pins failed')
     good(f.p.cli('sweep', '-apply'))
     assert f.p.log.read_text().count('collecting submodule pins failed') == mark, 'pin collection failed while a candidate built'
@@ -5909,6 +5911,124 @@ def request_releases_host_unmounts(tmp):
         subprocess.run(['fusermount3', '-u', '-z', d / 'm'], capture_output=True)
         if os.path.exists(f'/proc/{daemon}'):
             os.kill(daemon, 9)
+    f.d.stop()
+
+
+
+@scenario
+def exec_commit_private(tmp):
+    """E3: a candidate's contents are invisible to other builds of the project (a concurrent published-tip exec) and to other users on the host; E2: a leftover private directory is swept at the daemon's start."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    change = f.side('src/a.c', 'candidate-secret\n', 'secret candidate')
+    client = f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sleep', '60', cwd=f.user, background=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: any(n.endswith('.lease') for n in exec_repos(f)), 'exec -commit made no private directory', 60)
+        # Every git repository the build can see (the canonical one, and
+        # anything below what is bound in), asked for the candidate commit.
+        probe = ('{ grep -rl candidate-secret ' + str(f.tmp) + ' /tmp /run 2>/dev/null; '
+                 'find ' + str(f.tmp) + ' -name "*.git" -type d 2>/dev/null | while read -r r; do '
+                 'git -C "$r" cat-file -e ' + change + ' 2>/dev/null && echo "canonical-has-it in $r"; done; '
+                 'ls -A ' + str(f.p.state / 'exec') + ' 2>&1; } > "$OVERLAY_LAND_OUT/seen"; true')
+        out = f.exec_out(probe)
+        seen = (out / 'seen').read_text()
+        assert 'candidate-secret' not in seen and 'canonical-has-it' not in seen and 'exec-' not in seen, seen
+        mode = stat.S_IMODE((f.p.state / 'exec').stat().st_mode), stat.S_IMODE((f.p.state / 'exec' / 'p').stat().st_mode)
+        assert mode == (0o700, 0o700), [oct(m) for m in mode]
+        print('PASS: while a candidate builds, a published-tip exec of the project sees neither its files nor its objects; the private directories are 0700', flush=True)
+    finally:
+        client.kill()
+        client.wait()
+    wait_for(lambda: exec_repos(f) == [], 'the private directory outlived the killed client', 60)
+    # E2: a leftover (its request killed outright) is swept at the daemon's start.
+    stale = f.p.state / 'exec' / 'p'
+    (stale / 'exec-stale' / 'repo.git').mkdir(parents=True)
+    (stale / 'exec-stale.lease').write_text('')
+    f.d.stop()
+    f.d = Daemon(f.p, f.bs)
+    assert exec_repos(f) == [], exec_repos(f)
+    print('PASS: a leftover private directory is swept at the daemon\'s start', flush=True)
+    f.d.stop()
+
+
+@scenario
+def exec_commit_submodules_private(tmp):
+    """E4: the submodule commits an exec -commit sends stay in its private mirrors: the shared mirrors gain no object, ref or pin."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    f.name, f.canonical = 'sm', f.projects / 'sm.git'
+    mirrors = f.projects / 'sm.modules'
+    before = dir_digest(mirrors)
+    (src / 'lib' / 'lib.txt').write_text('lib-private\n')
+    git(src / 'lib', 'commit', '-qam', 'lib private')
+    git(src, 'commit', '-qam', 'bump lib (exec only)')
+    lib = git(src / 'lib', 'rev-parse', 'HEAD')
+    out = f.tmp / 'exec-sm'
+    good(f.d.client('exec', '-project', 'sm', '-commit', 'HEAD', '-o', str(out), '--', 'sh', '-c', 'cat lib/lib.txt > "$OVERLAY_LAND_OUT/seen"', cwd=src))
+    assert (out / 'seen').read_text() == 'lib-private\n'
+    assert dir_digest(mirrors) == before, 'the shared mirrors changed'
+    assert subprocess.run(['git', '-C', mirrors / 'lib.git', 'cat-file', '-e', lib]).returncode != 0, 'the candidate\'s submodule commit entered the shared mirror'
+    assert exec_repos(f) == []
+    print('PASS: an exec -commit\'s submodule commits never reach the shared mirrors (no object, ref or pin)', flush=True)
+    f.d.stop()
+
+
+@scenario
+def exec_commit_cache_mounts(tmp):
+    """E5: a FUSE mount placed under a project's cache directory is not carried into its builds."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'cache-c'
+    cache.mkdir()
+    file, path = f.yml('p')
+    file.write_text(project_yml('p', path, '  caches:\n    ccache: ' + str(cache) + '\n'))
+    good(f.d.client('up', '-f', str(file)))
+    d = f.tmp / 'fm'
+    for x in ('low', 'up', 'work'):
+        (d / x).mkdir(parents=True)
+    (d / 'low/fuse-only').write_text('x\n')
+    (cache / 'mnt').mkdir()
+    subprocess.run([WT_FUSE, '-o', f'lowerdir={d}/low,upperdir={d}/up,workdir={d}/work,threads=4', cache / 'mnt'], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        out = f.exec_out('{ echo listing; ls -A ' + str(cache / 'mnt') + '; cat ' + str(cache / 'mnt/fuse-only') + '; } > "$OVERLAY_LAND_OUT/seen" 2>&1; true')
+        seen = (out / 'seen').read_text()
+        assert 'listing' in seen and 'fuse-only\n' not in seen.split('listing\n', 1)[1].split('cat:')[0] and 'x\n' not in seen, seen
+        print('PASS: a FUSE mount under a cache directory is not visible in the build (bound alone, or covered when locked)', flush=True)
+    finally:
+        subprocess.run(['fusermount3', '-u', '-z', cache / 'mnt'], capture_output=True)
+    f.d.stop()
+
+
+
+@scenario
+def snapshot_git_borrows_and_never_gcs(tmp):
+    """L1: a snapshot's .git borrows the canonical repository's objects and no git in a build collects garbage, so a layer's .git holds only what its commit adds (no repack, no whiteouts of packs)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    out = f.exec_out('{ git config --get gc.auto; git config --get maintenance.auto; cat .git/objects/info/alternates; } > "$OVERLAY_LAND_OUT/cfg"')
+    cfg = (out / 'cfg').read_text().split()
+    assert cfg == ['0', 'false', str(f.canonical / 'objects')], cfg
+    # A landing that adds 4 MB: without borrowing, its fetch stores them in
+    # the layer's .git (and a repack would rewrite every pack there).
+    good(f.run_land(f.side('big.txt', os.urandom(2 << 20).hex(), 'big'), 'src/a.c'))
+    for i in range(2):
+        good(f.run_land(f.side('src/a.c', f'a{i + 2}\n', f'small {i}'), 'src/a.c'))
+
+    def git_bytes(layer):
+        objects = layer / '.git' / 'objects'
+        return sum(p.stat().st_size for p in objects.rglob('*') if p.is_file()) if objects.exists() else 0
+
+    layers = [p for p in (f.p.backend).rglob('fs') if (p / '.git').exists()]
+    assert layers, 'no layer with a .git found'
+    sizes = sorted(git_bytes(l) for l in layers)
+    whiteouts = [str(p) for l in layers for p in (l / '.git' / 'objects').rglob('*')
+                 if p.is_char_device() or p.name.startswith('.wh.')] if layers else []
+    assert sizes[-1] < (1 << 20), ('a layer\'s .git holds the repository\'s objects', sizes)
+    assert not whiteouts, whiteouts[:5]
+    print(f'PASS: snapshot git: gc.auto=0, maintenance.auto=false, objects borrowed; {len(layers)} layers, largest .git/objects {sizes[-1]} bytes, no pack whiteouts', flush=True)
     f.d.stop()
 
 

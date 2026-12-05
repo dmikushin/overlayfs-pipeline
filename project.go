@@ -235,6 +235,9 @@ type project struct {
 	file       *projectFile
 	state      projectState
 	cfg        *Config
+	// modulesOverride: the root of a request's private mirrors (exec
+	// -commit); "" for the project's shared mirrors.
+	modulesOverride string
 }
 
 func projectsDir(cfg *Config) (string, error) {
@@ -997,17 +1000,24 @@ func upLock(cfg *Config, name string) (*os.File, error) {
 	return lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, cfg.publicationWait(), "project "+name)
 }
 
-// execRepoDir holds the private repositories of `exec -commit` requests,
-// inside the canonical repository (so a build sees them where it sees the
-// canonical repository: read-only, nothing else exposed).
-func (p *project) execRepoDir() string { return filepath.Join(p.repo, "pipeline-exec") }
+// execDir holds the private directories of `exec -commit` requests of
+// every project, in the service's state (0700, never bound into builds):
+// <state>/exec/<project>/exec-*/{repo.git,modules/} with a lease
+// exec-*.lease each. Only the request's own directory is bound into its
+// build, read-only (OVERLAY_LAND_EXEC_DIR); other builds of the project and
+// other users never see a candidate's contents.
+func execDir(cfg *Config) string { return filepath.Join(cfg.State, "exec") }
+
+func (p *project) execRepoDir() string { return filepath.Join(execDir(p.cfg), p.name) }
 
 // execCandidate builds an unpublished commit: its objects go into a private
 // repository of this request (its own object store, the canonical one as an
-// alternate, the commit referenced only there), never into the canonical
-// repository; no ref, record or train changes. The private repository is
-// removed when the request ends; one left by a request killed outright is
-// removed by the next exec -commit (its lease is free).
+// alternate, the commit referenced only there), its submodule commits into
+// private mirrors (each borrowing the shared mirror's objects), never into
+// the canonical repository or the shared mirrors; no ref, record or train
+// changes. The private directory is removed when the request ends; one left
+// by a request killed outright is removed at the daemon's start, every
+// reap interval, or by the next exec -commit (its lease is free).
 func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string, objectsFD, modulesFD int, args, command []string) error {
 	if !oidPattern.MatchString(commit) {
 		return usageError{fmt.Errorf("exec -commit %q: a full commit id is required", commit)}
@@ -1029,12 +1039,12 @@ func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string,
 			return err
 		}
 	}
-	if err := os.MkdirAll(p.execRepoDir(), 0750); err != nil {
+	if err := os.MkdirAll(p.execRepoDir(), 0700); err != nil {
 		return err
 	}
-	p.sweepExecRepos()
-	// The lease first (created and locked), then the repository it names:
-	// a sweep never sees a repository without its locked lease.
+	sweepExecDirs(cfg)
+	// The lease first (created and locked), then the directory it names:
+	// a sweep never sees a directory without its locked lease.
 	lease, err := os.CreateTemp(p.execRepoDir(), "exec-*.lease")
 	if err != nil {
 		return err
@@ -1044,18 +1054,18 @@ func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string,
 		os.Remove(lease.Name())
 		return err
 	}
-	repo := strings.TrimSuffix(lease.Name(), ".lease") + ".git"
+	dir := strings.TrimSuffix(lease.Name(), ".lease")
 	defer func() {
-		os.RemoveAll(repo)
+		os.RemoveAll(dir)
 		os.Remove(lease.Name())
 		lease.Close()
 	}()
-	testPause("exec-repo-created")
-	if out, err := exec.Command("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
-		return fmt.Errorf("exec -commit: init %s: %w: %s", repo, err, out)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
 	}
-	alternates := filepath.Join(repo, "objects", "info", "alternates")
-	if err := os.WriteFile(alternates, []byte(filepath.Join(p.repo, "objects")+"\n"), 0640); err != nil {
+	repo := filepath.Join(dir, "repo.git")
+	testPause("exec-repo-created")
+	if err := initBorrowing(repo, filepath.Join(p.repo, "objects")); err != nil {
 		return err
 	}
 	if err := receiveObjects(repo, objects); err != nil {
@@ -1064,30 +1074,104 @@ func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string,
 	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/pipeline/exec", commit).CombinedOutput(); err != nil {
 		return usageError{fmt.Errorf("exec -commit: %s is not a commit the client sent: %v: %s", commit, err, strings.TrimSpace(string(out)))}
 	}
-	// The candidate's submodule commits stay pinned while it builds.
+	// The shared mirrors' objects the candidate borrows stay pinned while it
+	// builds (the marker names the private repository); its own submodule
+	// commits go into private mirrors only.
 	live, err := p.holdModulesIn(commit, repo)
 	if err != nil {
 		return err
 	}
 	defer live.Close()
-	if err := p.importModulesIn(modules, commit, repo); err != nil {
+	private := *p
+	private.modulesOverride = filepath.Join(dir, "modules")
+	if err := private.privateMirrors(repo, commit, ""); err != nil {
 		return err
 	}
+	if modules != nil {
+		if err := private.receiveModules(modules); err != nil {
+			return err
+		}
+		// Nested submodules of the received commits.
+		if err := private.privateMirrors(repo, commit, ""); err != nil {
+			return err
+		}
+	}
+	if err := private.checkModules(repo, commit, ""); err != nil {
+		return err
+	}
+	os.Setenv("OVERLAY_LAND_EXEC_DIR", dir)
 	os.Setenv("OVERLAY_LAND_EXEC_REPO", repo)
+	os.Setenv("OVERLAY_LAND_EXEC_MODULES", private.modulesOverride)
 	return p.exec(ctx, append(append(args, "--commit", commit, "--"), command...))
 }
 
-// sweepExecRepos removes private repositories of exec -commit requests that
-// ended without removing them (killed outright): their lease is free.
-func (p *project) sweepExecRepos() {
-	leases, _ := filepath.Glob(filepath.Join(p.execRepoDir(), "exec-*.lease"))
+// initBorrowing creates a bare repository whose object store borrows from
+// objects (an alternate): it holds only what is added to it.
+func initBorrowing(repo, objects string) error {
+	if out, err := exec.Command("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
+		return fmt.Errorf("init %s: %w: %s", repo, err, out)
+	}
+	if out, err := exec.Command("git", "-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true").CombinedOutput(); err != nil {
+		return fmt.Errorf("configure %s: %w: %s", repo, err, out)
+	}
+	if objects == "" {
+		return nil
+	}
+	return os.WriteFile(filepath.Join(repo, "objects", "info", "alternates"), []byte(objects+"\n"), 0600)
+}
+
+// privateMirrors creates, for every submodule the commit names
+// (recursively, as far as the commits are known), a private mirror that
+// borrows the shared mirror's objects, so the build finds every submodule
+// under one private root.
+func (p *project) privateMirrors(dir, commit, prefix string) error {
+	links, err := gitlinks(dir, commit)
+	if err != nil {
+		return err
+	}
+	shared := project{cfg: p.cfg, name: p.name}
+	for _, l := range links {
+		mirror := p.mirrorPath(prefix + l.path)
+		if err := p.privateMirror(shared, prefix+l.path); err != nil {
+			return err
+		}
+		if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err == nil {
+			if err := p.privateMirrors(mirror, l.commit, prefix+l.path+"/"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// privateMirror creates the private mirror of modPath (if missing), borrowing
+// the shared mirror's objects when there is one.
+func (p *project) privateMirror(shared project, modPath string) error {
+	mirror := p.mirrorPath(modPath)
+	if dirExists(mirror) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(mirror), 0700); err != nil {
+		return err
+	}
+	borrow := ""
+	if sharedMirror := shared.mirrorPath(modPath); dirExists(sharedMirror) {
+		borrow = filepath.Join(sharedMirror, "objects")
+	}
+	return initBorrowing(mirror, borrow)
+}
+
+// sweepExecDirs removes the private directories of exec -commit requests
+// that ended without removing them (killed outright): their lease is free.
+func sweepExecDirs(cfg *Config) {
+	leases, _ := filepath.Glob(filepath.Join(execDir(cfg), "*", "exec-*.lease"))
 	for _, name := range leases {
 		f, err := os.OpenFile(name, os.O_RDWR, 0)
 		if err != nil {
 			continue
 		}
 		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
-			os.RemoveAll(strings.TrimSuffix(name, ".lease") + ".git")
+			os.RemoveAll(strings.TrimSuffix(name, ".lease"))
 			os.Remove(name)
 		}
 		f.Close()

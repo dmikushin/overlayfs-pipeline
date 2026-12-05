@@ -300,6 +300,21 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	// Private directories of exec -commit requests killed outright: swept at
+	// start and every reap interval (and by the next exec -commit).
+	sweepExecDirs(cfg)
+	go func() {
+		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sweepExecDirs(cfg)
+			}
+		}
+	}()
 	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
 	// Shutdown closes the listener and every connection, idle or not, so no
 	// peer keeps a stopped daemon alive.

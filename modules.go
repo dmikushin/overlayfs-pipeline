@@ -159,6 +159,9 @@ func modulePacks(repoDir, commit, old string) (*os.File, func() error, error) {
 // mirrorPath is the service's mirror of the submodule at path (relative to
 // the project's top, nested paths joined with /).
 func (p *project) mirrorPath(modPath string) string {
+	if p.modulesOverride != "" {
+		return filepath.Join(p.modulesOverride, filepath.FromSlash(modPath)+".git")
+	}
 	return filepath.Join(p.modulesDir(), filepath.FromSlash(modPath)+".git")
 }
 
@@ -187,6 +190,12 @@ func (p *project) receiveModules(stream *os.File) error {
 		}
 		mirror := p.mirrorPath(modPath)
 		testMark("modules-mutating") // test marker: this request is about to change a mirror
+		if p.modulesOverride != "" {
+			// A request's private mirror borrows the shared one's objects.
+			if err := p.privateMirror(project{cfg: p.cfg, name: p.name}, modPath); err != nil {
+				return err
+			}
+		}
 		if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
 			if err := os.MkdirAll(filepath.Dir(mirror), 0750); err != nil {
 				return err
@@ -451,8 +460,11 @@ func touchPin(mirror, commit string) error {
 // the published tip and the landings in flight use, recursively.
 func (p *project) usedModules() (map[string]map[string]bool, error) {
 	used := map[string]map[string]bool{}
-	var walk func(dir, commit, prefix string) error
-	walk = func(dir, commit, prefix string) error {
+	// private: the root is an exec -commit candidate, whose own submodule
+	// commits live in its private mirrors, not the shared ones walked here:
+	// a commit the shared mirror lacks is the candidate's own, not an error.
+	var walk func(dir, commit, prefix string, private bool) error
+	walk = func(dir, commit, prefix string, private bool) error {
 		links, err := gitlinks(dir, commit)
 		if err != nil {
 			return err
@@ -463,7 +475,12 @@ func (p *project) usedModules() (map[string]map[string]bool, error) {
 			}
 			used[prefix+l.path][l.commit] = true
 			if mirror := p.mirrorPath(prefix + l.path); dirExists(mirror) {
-				if err := walk(mirror, l.commit, prefix+l.path+"/"); err != nil {
+				if private {
+					if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
+						continue
+					}
+				}
+				if err := walk(mirror, l.commit, prefix+l.path+"/", private); err != nil {
 					return err
 				}
 			}
@@ -476,7 +493,7 @@ func (p *project) usedModules() (map[string]map[string]bool, error) {
 		roots = append(roots, liveCommit{tip, p.repo})
 	}
 	for _, root := range roots {
-		if err := walk(root.repo, root.commit, ""); err != nil {
+		if err := walk(root.repo, root.commit, "", root.repo != p.repo); err != nil {
 			return used, err
 		}
 	}

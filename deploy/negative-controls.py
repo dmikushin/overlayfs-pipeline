@@ -290,6 +290,18 @@ MUTANTS = {
     'xc_exit_status_flattened': ('project.go', '\tif code == 0 && terr != nil {\n\t\treturn fmt.Errorf("client: extract results into %s: %w", out, terr)\n\t}\n\treturn statusError(code)', '\tif code == 0 && terr != nil {\n\t\treturn fmt.Errorf("client: extract results into %s: %w", out, terr)\n\t}\n\treturn statusError(min(code, 1))', ['exec_commit_candidate']),
     'xc_private_repo_exposed': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {', '\t\tif d := os.Getenv("OVERLAY_LAND_EXEC_REPO"); d != "" {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: d, Writable: true})\n\t\t}\n\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {', ['exec_commit_candidate']),
     'request_ns_private': ('supervisor.go', 'unix.MS_REC|unix.MS_SLAVE, ""); err != nil {', 'unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {', ['request_releases_host_unmounts']),
+    # exec -commit review round 1 (E2-E5, L1).
+    'e3_exec_dir_shared': ('project.go', 'func execDir(cfg *Config) string { return filepath.Join(cfg.State, "exec") }', 'func execDir(cfg *Config) string { return filepath.Join(cfg.Projects, "exec") }', ['exec_commit_private']),
+    'e3_exec_dir_exposed_to_all': ('isolation.go', '\t\tif dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})\n\t\t}', '\t\tiso.Exposes = append(iso.Exposes, cover{Dir: filepath.Join(c.State, "exec")})', ['exec_commit_private']),
+    'e2_no_start_sweep': ('daemon.go', '\tsweepExecDirs(cfg)\n\tgo func() {', '\tgo func() {', ['exec_commit_private']),
+    'e4_shared_mirrors': ('project.go', '\tprivate.modulesOverride = filepath.Join(dir, "modules")\n', '', ['exec_commit_submodules_private']),
+    'e5_cache_recursive': ('isolation.go', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})', ['exec_commit_cache_mounts']),
+    'e5_no_cover': ('isolation.go', '\t\t\t\terr = coverSubmounts(target)\n', '', ['exec_commit_cache_mounts']),
+    'l1_gc_allowed': ('overlay-land.sh', 'export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false\n', '', ['snapshot_git_borrows_and_never_gcs']),
+    'l1_seed_not_borrowing': ('overlay-land.sh', '        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"\n', '', ['snapshot_git_borrows_and_never_gcs']),
+    'xs_private_walk_strict': ('modules.go', '\t\t\t\tif private {\n\t\t\t\t\tif _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t}\n', '', ['exec_commit_submodules']),
+    'xs_no_submodule_remote_reset': ('overlay-land.sh', '                [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "${OVERLAY_LAND_EXEC_MODULES:-$OVERLAY_LAND_MODULES}/$prefix$path.git"\n', '', ['exec_commit_submodules_private']),
+    'xs_fetch_recurses': ('overlay-land.sh', '            git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"\n', '            git fetch -q --no-tags "$repo" "$tip"\n', ['exec_commit_submodules_private']),
 }
 
 
