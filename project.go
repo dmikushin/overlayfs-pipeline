@@ -274,6 +274,10 @@ func (p *project) adapter(ctx context.Context, args ...string) error {
 		return err
 	}
 	cmd.Stdout, cmd.Stderr = clientStdout, buildOutput
+	// Once the adapter has exited, wait for its output only briefly: on a
+	// hang-up its train and build may still hold the pipes; they end with the
+	// request's PID namespace when this process exits.
+	cmd.WaitDelay = time.Second
 	logger.Info("running landing adapter", "project", p.name, "args", args)
 	if err := cmd.Start(); err != nil {
 		return err

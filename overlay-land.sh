@@ -35,13 +35,10 @@
 # Exit status 75 means "refused for now, retry".
 set -euo pipefail
 
-# Messages to the client never change an outcome: a client whose stderr cannot
-# take them (non-blocking and full, or closed) must not turn a publication
-# that succeeded into a failure under set -e.
-# The write runs in a subshell, so a SIGPIPE (the client closed its stderr)
-# ends only that subshell, never this script; the message goes to the
-# original stderr (fd 3), bash's own complaint about a failed write nowhere.
-say() { (printf 'overlay-land: %s\n' "$*" >&3) 3>&2 2>/dev/null || true; }
+# The daemon runs this script with stdout and stderr on pipes of its own
+# (project.go adapter), never on the client's descriptors, so these writes
+# neither block nor fail whatever the client does.
+say() { printf 'overlay-land: %s\n' "$*" >&2; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
            OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_MAINT_LOCK OVERLAY_LAND_LOCK_TIMEOUT OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
@@ -194,15 +191,7 @@ if [[ ${1:-} == --phase ]]; then
         # it (a sweep holds it exclusive from reading the published lines to
         # its last removal): a sweep either runs first, while the train still
         # pins the candidate, or reads the new tip.
-        # Nothing in the locked section writes to the client: its messages and
-        # git's are captured and replayed after both locks are released, so a
-        # client that does not read cannot keep the locks.
-        # Not `messages=$(...) || status=$?`: in an || list bash ignores errexit
-        # inside the subshell, so a failed record read would read as "down".
-        set +e
-        messages=$(
         (
-            set -e  # a command substitution does not inherit errexit
             flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {
                 say "the maintenance lock stayed busy for $OVERLAY_LAND_LOCK_TIMEOUT s (lock_timeout_seconds); publication retried"
                 exit 75
@@ -231,12 +220,7 @@ if [[ ${1:-} == --phase ]]; then
                 say "publication failed: git update-ref of $ref to $candidate failed although the line is still at $base (see git's message above)"
                 exit 1
             }
-        ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK" 2>&1
-        )
-        status=$?
-        set -e
-        [[ -z $messages ]] || (printf '%s\n' "$messages" >&3) 3>&2 2>/dev/null || true
-        (( status == 0 )) || exit "$status"
+        ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate (snapshot ${snap}$candidate)"
         ;;
     discard)
@@ -300,7 +284,4 @@ if (( status == 77 )); then
     exit 75
 fi
 (( status == 0 )) || exit "$status"
-# The outcome is established; printing it cannot change it (a client that
-# closed its stdout must not turn a publication into a failure).
-published=$(git -C "$repo" rev-parse --verify "$ref")
-(printf '%s\n' "$published") 2>/dev/null || true
+git -C "$repo" rev-parse --verify "$ref"

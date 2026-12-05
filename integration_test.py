@@ -2718,6 +2718,13 @@ def review_q1_client_descriptors(tmp):
     current, _ = f.yml('p')
     current.rename(f.tmp / 'p-current.yml')
     fails = []
+    paths = iter(range(1000))
+
+    def reseed_file():
+        n = next(paths)
+        file = f.tmp / f'reseed-{n}.yml'
+        file.write_text(project_yml('p', f.tmp / f'reseed-path-{n}'))
+        return file
 
     def spawn(argv, mode, cwd=None):
         """Start a client command with its stdout/stderr in the given mode; return (proc, readers to drain later)."""
@@ -2761,6 +2768,7 @@ def review_q1_client_descriptors(tmp):
         'land': lambda: (['land', '-project', 'p', f.side('src/a.c', f'q1 {time.monotonic_ns()}\n', 'q1'), 'src/a.c'], 0),
         'exec': lambda: (['exec', '-project', 'p', '--', 'true'], 0),  # a command's own writes are its own outcome
         'up': lambda: (['up', '-f', str(f.tmp / 'p-current.yml')], 0),
+        'reseed': lambda: (['up', '-f', str(reseed_file())], 0),  # a changed build path: a new epoch is seeded under the up lock
         'ps': lambda: (['ps'], 0),
         'config': lambda: (['config', 'p'], 0),
         'logs': lambda: (['logs', 'p'], 0),
@@ -2773,6 +2781,7 @@ def review_q1_client_descriptors(tmp):
         for name, make in commands.items():
             argv, expected = make()
             before = f.main()
+            epoch_before = f.epoch()
             proc, readers = spawn(argv, mode)
             if mode == 'full':
                 # The outcome and the locks must not wait for the reader.
@@ -2784,13 +2793,19 @@ def review_q1_client_descriptors(tmp):
                 time.sleep(1)
                 if not maint_free(f):
                     fails.append(f'{mode} {name}: the maintenance lock stayed held while its output was unread')
-                if name != 'down' and not up_lock_free(f):
+                if name == 'reseed':
+                    wait_for(lambda: f.epoch() > epoch_before or proc.poll() is not None, f'{mode} {name}: no new epoch while unread', 60)
+                if name not in ('down', 'reseed') and not up_lock_free(f):
                     fails.append(f'{mode} {name}: the project lock stayed held while its output was unread')
             code = drain(readers, proc)
             if code != expected:
                 fails.append(f'{mode} {name}: exit {code}, expected {expected}')
             if name == 'land' and f.main() == before:
                 fails.append(f'{mode} {name}: nothing published')
+            if name == 'reseed':
+                if f.epoch() <= epoch_before:
+                    fails.append(f'{mode} {name}: no new epoch')
+                (f.tmp / 'p-current.yml').write_text(Path(argv[-1]).read_text())
             if name == 'down':
                 if not json.loads((f.projects / 'p.json').read_text())['down']:
                     fails.append(f'{mode} {name}: the project is not down')

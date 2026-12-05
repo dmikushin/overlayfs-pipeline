@@ -141,7 +141,7 @@ func (l *lander) advertise(base, candidate string) error {
 func (l *lander) phaseCmd(phase, base, candidate string, stdout io.Writer) *exec.Cmd {
 	cmd := exec.Command(l.command[0], l.command[1:]...)
 	cmd.Env = append(os.Environ(), phaseEnv+"="+phase, baseEnv+"="+base, candidateEnv+"="+candidate)
-	cmd.Stdout, cmd.Stderr = stdout, buildOutput
+	cmd.Stdout, cmd.Stderr = stdout, os.Stderr
 	return cmd
 }
 
@@ -199,7 +199,7 @@ func (l *lander) settle(base string) (bool, error) {
 // cleanup_timeout_seconds) as soon as the landing in front stops advertising
 // base. invalidated reports that cancellation.
 func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
-	cmd := l.phaseCmd("verify", base, candidate, buildOutput)
+	cmd := l.phaseCmd("verify", base, candidate, os.Stdout)
 	// The verification dies with the train process, so a killed train does
 	// not leave a build running for a ticket nobody holds.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -387,7 +387,7 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return nil
 		}
 		testPause("train-before-publish")
-		if err := l.phaseCmd("publish", base, candidate, buildOutput).Run(); err != nil {
+		if err := l.phaseCmd("publish", base, candidate, os.Stdout).Run(); err != nil {
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == exitTempfail {
 				// The ref moved out of band between settle and the CAS; the

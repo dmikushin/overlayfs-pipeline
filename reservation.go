@@ -237,7 +237,6 @@ func reserve(ctx context.Context, cfg *Config) (*heldTicket, error) {
 				for _, other := range live {
 					if other.seq < t.seq {
 						holders = q.holders(other.seq)
-						changed = holders == "none-visible" || holders == "unknown" // released between the scan and this look
 						return nil
 					}
 				}
