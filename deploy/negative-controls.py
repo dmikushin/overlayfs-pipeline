@@ -107,10 +107,10 @@ MUTANTS = {
                             ['review_s1_prepare_cancelled_early']),
     # Part V: project files.
     'project_file_unknown_keys': ('project.go', '\tdecoder.KnownFields(true)\n', '', ['compose_project_file']),
-    'path_prefix_unchecked': ('project.go', 'return strings.HasPrefix(l.Path, prefix+"/") }) {', 'return true }) {', ['compose_project_file']),
+    'path_prefix_unchecked': ('project.go', 'return strings.HasPrefix(dir, prefix+"/") }) {', 'return true }) {', ['compose_project_file']),
     'hook_dotdot_allowed': ('project.go', ' || slices.Contains(strings.Split(hook.value, "/"), "..")', '', ['compose_project_file']),
     'worktree_accepted': ('project.go', '\tif file.Worktree != nil {', '\tif false {', ['compose_project_file']),
-    'path_overlap_allowed': ('project.go', '\t\t\t\tif own != "" && own != "." && (', '\t\t\t\tif false && (', ['compose_project_file']),
+    'path_overlap_allowed': ('project.go', '\t\tif own != "" && own != "." && (', '\t\tif false && (', ['compose_project_file']),
     'up_unlocked': ('compose.go', '\tlock, err := upLock(cfg, spec.Project)', '\tlock, err := os.Open(os.DevNull)', ['review_r4_seed_sandbox']),
     'no_reseed_on_change': ('compose.go', '\t\t\tepoch, fresh = epoch+1, true', '\t\t\tepoch, fresh = epoch, fresh', ['compose_project_file']),
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),

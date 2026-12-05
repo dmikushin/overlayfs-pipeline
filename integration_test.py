@@ -1850,12 +1850,12 @@ def review_t4_truncated_descriptors(tmp):
     f = project_fixture(tmp)
     file, path = f.yml('p')
     with open(os.devnull, 'r+b') as null, open(file, 'rb') as project_file:
-        # up takes at most 5 descriptors; the kernel would drop the sixth and leave an acceptable request.
-        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno(), null.fileno(), null.fileno()])
+        # up takes at most 6 descriptors; the kernel would drop the seventh and leave an acceptable request.
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno()] + [null.fileno()] * 3)
         reply = json.loads(sock.makefile().readline())
         sock.close()
-    assert reply['exit'] == 2, ('an up request carrying 6 descriptors in one message was accepted', reply)
-    print('PASS: T4 six descriptors in one message are refused', flush=True)
+    assert reply['exit'] == 2, ('an up request carrying 7 descriptors in one message was accepted', reply)
+    print('PASS: T4 seven descriptors in one message are refused', flush=True)
 
 def request_supervisors(daemon_pid):
     found = []
@@ -1937,12 +1937,12 @@ def review_u1_truncated_fds_closed(tmp):
             with socket.socket(socket.AF_UNIX) as peer:
                 peer.settimeout(5)
                 peer.connect(str(f.d.control))
-                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 6)
+                socket.send_fds(peer, [b'{"argv":["status"]}\n'], [null.fileno()] * 7)
                 assert json.loads(peer.makefile().readline())['exit'] == 2
                 assert peer.recv(1) == b''
     time.sleep(0.2)
     kept = devnulls() - before
-    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 6-descriptor requests'
+    assert kept <= 0, f'the daemon kept {kept} descriptors of two refused 7-descriptor requests'
     print('PASS: U1 the descriptors of refused truncated requests are closed', flush=True)
 
 
@@ -2255,7 +2255,7 @@ def review_x1_lock_order(tmp):
     stray = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', 'unpublished candidate')
     good(f.p.cli('run', '-commit', f.snap(stray), '--', 'true'))
     adapter_env = dict(f.p.env, BUILD_SNAPSHOTTER=str(f.bs), BUILD_SNAPSHOTTER_CONFIG=str(f.p.config), OVERLAY_LAND_PROJECT='p',
-                       OVERLAY_LAND_REPO=str(f.canonical), OVERLAY_LAND_REF='refs/heads/published', OVERLAY_LAND_PATH=str(f.warm),
+                       OVERLAY_LAND_REPO=str(f.canonical), OVERLAY_LAND_MODULES=str(f.projects / 'p.modules'), OVERLAY_LAND_REF='refs/heads/published', OVERLAY_LAND_PATH=str(f.warm),
                        OVERLAY_LAND_SEED='tools/pipeline-seed.sh', OVERLAY_LAND_VERIFY='tools/pipeline-verify.sh',
                        OVERLAY_LAND_LOCK=str(f.p.state / 'locks' / 'project-p.lock'),
                        OVERLAY_LAND_MAINT_LOCK=str(f.p.state / 'locks' / 'maintenance.lock'), OVERLAY_LAND_LOCK_TIMEOUT='60',
