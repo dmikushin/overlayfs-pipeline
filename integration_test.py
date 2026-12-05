@@ -5509,6 +5509,16 @@ def review5_maintenance_tree_killed(tmp):
         # deadline 3 s + cleanup 1 s: the hung descendant must be gone.
         wait_for(lambda: not (set(marked_procs(marker)) & first), f'hung descendants {first} survived the step deadline', 15)
         print('PASS: at the step deadline the hung descendant is killed with its step', flush=True)
+        # Second part: a daemon whose step deadline is far away, so only its
+        # death can end the step (with the short deadline above, a step the
+        # daemon had just sent SIGTERM at its deadline could pass under load
+        # without the parent-death signal: seen once in a full mutant run).
+        f.d.stop()
+        wait_for(lambda: not marked_procs(marker), 'the first daemon left a step', 15)
+        c = json.loads(Path(f.p.config).read_text())
+        c['publication_wait_seconds'] = 600
+        Path(f.p.config).write_text(json.dumps(c))
+        f.d = Daemon(f.p, f.bs, env={'WTP_TEST_HANG': marker})
         wait_for(lambda: marked_procs(marker), 'the next round did not start', 15)
         f.d.proc.kill()  # SIGKILL: no graceful cancellation, only the parent-death signal
         f.d.proc.wait()
