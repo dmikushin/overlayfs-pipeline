@@ -4449,12 +4449,27 @@ def review3_mtime_make(tmp):
         f.git(m1, 'commit', '-qm', 'edit f1')
         f.git(m1, 'push', '-q', str(f.canonical), 'HEAD:refs/heads/published')
         f.chain('extend')
+        # A file rewritten with the same content after its commit (as git
+        # checkout does): the chain's stamp is older, so it stays in the upper.
+        time.sleep(1.1)
+        (m1 / 'a/b/f2.cpp').write_text((m1 / 'a/b/f2.cpp').read_text())
         before = {p: os.lstat(m1 / p).st_mtime_ns for p in ('a/b/f1.cpp', 'a/b/f2.cpp', 'top.txt')}
         f.wt('import', str(m1), '--wt-config', str(cfg))
         after = {p: os.lstat(m1 / p).st_mtime_ns for p in before}
         assert all(after[p] >= before[p] for p in before), (before, after)
         assert subprocess.run(['make', '-q', '-C', str(m1)], capture_output=True).returncode == 1, 'make takes out.o as up to date'
+        assert os.lstat(m1 / 'a/b/f2.cpp').st_mtime_ns == before['a/b/f2.cpp']
         print('PASS: after the import no file is older; make still rebuilds the stale out.o', flush=True)
+        # An older commit's chain grows from the newer one by a reverse delta,
+        # whose layers carry newer commit times than a flat export of it would.
+        f.git(f.user, 'fetch', '-q', str(f.canonical), 'refs/heads/published')
+        f.git(f.user, 'reset', '-q', '--hard', 'FETCH_HEAD')
+        x1 = f.publish_noextend(lambda u: (u / 'x.txt').write_text('1\n'), 'x1')
+        x2 = f.publish_noextend(lambda u: (u / 'x.txt').write_text('2\n'), 'x2')
+        f.chain('ensure', '-base', x2)
+        chain = f.chain('ensure', '-base', x1)[0]
+        assert chain['layers'][-1] == f'delta-{x2}-{x1}', chain['layers']
+        print('PASS: a chain for an older published commit is a reverse delta from a newer chain', flush=True)
     finally:
         f.finish()
 

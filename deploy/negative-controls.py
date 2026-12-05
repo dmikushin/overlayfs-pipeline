@@ -146,7 +146,7 @@ MUTANTS = {
     # Round one.
     'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {', ['daemon_project']),
     # Worktree mode (worktree.py), each rule against its scenario.
-    'wt_no_worktree_lock': ('worktree.py', "        self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)\n", "        pass\n", ['worktree_lifecycle']),
+    'wt_no_worktree_lock': ('worktree.py', "'--detach', '--lock', '--reason', LOCK_REASON, wt, base)", "'--detach', wt, base)", ['worktree_lifecycle', 'review3_prune_race']),
     'wt_remove_ignores_dirty': ('worktree.py', "            if dirty:\n                raise WtError(f'{wt} has uncommitted changes", "            if False:\n                raise WtError(f'{wt} has uncommitted changes", ['worktree_lifecycle']),
     'wt_remove_ignores_unlanded': ('worktree.py', "            if not reach.strip() and not tags.strip():", "            if False:", ['worktree_lifecycle']),
     'wt_remove_ignores_holders': ('worktree.py', "            held = self.holders(wt)\n            if held:", "            held = self.holders(wt)\n            if False:", ['worktree_lifecycle']),
@@ -164,7 +164,7 @@ MUTANTS = {
     'wt_verifier_merges_through_files': ('worktree.py', "                    else:\n                        seen[n][3] = True  # a non-directory below ends the merge", "                    else:\n                        pass", ['worktree_chain_depth']),
     'wt_import_no_manifest_check': ('worktree.py', "        if diff:\n            raise WtError(f'new view differs from", "        if False:\n            raise WtError(f'new view differs from", ['worktree_import']),
     'wt_import_ignores_holders': ('worktree.py', '            held = self.holders_any_ns(wt)\n            if held:\n                raise Refusal(f\'{wt} is in use by {", ".join(held)}; stop it first\')\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, \'detaching\')', "            held = self.holders_any_ns(wt)\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", ['worktree_import']),
-    'wt_import_no_restore': ('worktree.py', "            if self.mount_state(wt) == 'absent':\n                os.makedirs(wt, exist_ok=True)\n                self.mount_legacy(j, wt)", '            pass', ['worktree_import']),
+    'wt_import_no_restore': ('worktree.py', "            if self.mount_state(wt) == 'absent':\n                self.clear_mountpoint(j, wt)\n                self.mount_legacy(j, wt)", '            pass', ['worktree_import']),
     'wt_import_no_lock_before_swap': ('worktree.py', "            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", "            self.phase(j, 'detaching')", ['worktree_import']),
     'wt_import_no_wait_old_daemon': ('worktree.py', '            self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)', "            subprocess.run(['fusermount3', '-u', '-z', wt])", ['worktree_import']),
     'wt_section_unchecked': ('project.go', "\t\tif strings.Count(w.Name, \"{name}\") != 1 ||", "\t\tif false && strings.Count(w.Name, \"{name}\") != 1 ||", ['worktree_project_file']),
@@ -174,15 +174,12 @@ MUTANTS = {
     'r2_no_freeze_compare': ('worktree.py', "restaged = self.fingerprint(old_upper) != fp0 or ref != view0", "restaged = False", ['review2_write_after_verify']),
     'r2_rollback_ignores_live_daemon': ('worktree.py', "            if alive and self.mount_state(wt) != 'mounted':", "            if False:", ['review2_detach_timeout']),
     'r2_no_journal_recovery': ('worktree.py', "        done = self.recover_import(name)\n", "        done = None\n", ['review2_sigkill_phases']),
-    'r2_recover_no_roll_forward': ('worktree.py', "            if j['phase'] == 'mounted':\n                self.commit(j)", "            if False:\n                self.commit(j)", ['review2_sigkill_phases']),
+    'r2_recover_no_roll_forward': ('worktree.py', "            if was == 'mounted':\n                self.expose(j)", '            if False:\n                self.expose(j)', ['review2_sigkill_phases']),
     'r2_no_name_lock': ('worktree.py', "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n        except BlockingIOError:", "            pass\n        except BlockingIOError:", ['review2_concurrent_imports']),
     'r2_no_xattr_pin': ('worktree.py', "                pinned = bool(self.xattrs_of(full))", "                pinned = False", ['review2_fifo_xattr_mtime_links']),
     'r2_no_mtime_apply': ('worktree.py', "                os.utime(os.path.join(dest, m.name), ns=(int(ns), int(ns)), follow_symlinks=False)", "                pass", ['review2_fifo_xattr_mtime_links']),
     'r2_no_hardlink_pin': ('worktree.py', "            if len(names) > 1:\n                for p in names:\n                    view[p][4] = True", "            pass", ['review2_fifo_xattr_mtime_links']),
-    'r2_no_old_mtime_pin': ('worktree.py', "                pinned = pinned or st.st_mtime_ns < LAYER_MTIME_NS", "                pass", ['review2_fifo_xattr_mtime_links']),
-    'r2_layer_mtime_now': ('worktree.py', "                    os.utime(name, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), dir_fd=d, follow_symlinks=False)\n                finally:", "                    pass\n                finally:", ['review2_fifo_xattr_mtime_links']),
-    'r2_fifo_hashed': ('worktree.py', "                if stat.S_ISFIFO(st.st_mode):\n                    view[p] = ['p', st.st_mode & 0o7777, None, 0, True]\n                    continue\n", "", ['review2_fifo_xattr_mtime_links']),
-    'r2_unimport_ignores_changes': ('worktree.py', "            if self.mount_state(wt) == 'mounted' and not discard_new:", "            if False:", ['review2_unimport']),
+    'r2_fifo_hashed': ('worktree.py', "                if stat.S_ISFIFO(st.st_mode):\n                    view[p] = ['p', st.st_mode & 0o7777, None, 0, True, None]\n                    continue\n", '', ['review2_fifo_xattr_mtime_links']),
     'r2_unimport_after_confirm': ('worktree.py', "            if j.get('confirmed'):", "            if False:", ['review2_unimport']),
     'r2_planner_off_line': ('worktree.py', "                fork = self.line_ancestor(line, pos, head, env)", "                fork = self.git('merge-base', head, tip, env=env).strip()\n                pos.setdefault(fork, len(line)); line.append(fork)", ['review2_base_on_line_and_capacity']),
     'r2_no_capacity_check': ('worktree.py', "        if capacity['shortfall_bytes'] > 0:", "        if False:", ['review2_base_on_line_and_capacity']),
@@ -197,6 +194,17 @@ MUTANTS = {
     'r2_no_quota_on_handout': ('worktree.py', "            self.check_quota()\n            return found", "            return found", ['review2_quota_on_handout']),
     'r2_ensure_register_split': ('worktree.py', "            if args.name:\n                self.register(args.name, oid, cid)\n        finally:\n            os.close(fd)\n", "        finally:\n            os.close(fd)\n        if args.name:\n            import time as _t; _t.sleep(0.3)\n            fd = self.lock()\n            self.register(args.name, oid, cid)\n            os.close(fd)\n", ['review2_concurrency']),
     'r2_create_via_fetch_head': ('worktree.py', "        tip = self.svc('info')[0]['published']\n", "        tip = 'FETCH_HEAD'\n", ['review2_concurrency']),
+    # Worktree review round 3.
+    'r3_mounted_not_journaled_first': ('worktree.py', "            # (5) From here the import only goes forward.\n            self.phase(j, 'mounted')\n", "", ['review3_writes_after_exposure']),
+    'r3_unimport_no_frozen_compare': ('worktree.py', "        changed = self.new_upper_changed(j)\n", "        changed = []\n", ['review3_unimport_keeps_new_work']),
+    'r3_unimport_recovered_as_import': ('worktree.py', "            if was.startswith('unimport'):\n                return self.recover_unimport(j)\n", "", ['review3_legacy_gc_and_unimport']),
+    'r3_no_kept_lower': ('worktree.py', "        j['old_lower_kept'] = self.keep_old_lower(j)\n", "        j['old_lower_kept'] = None\n", ['review3_legacy_gc_and_unimport']),
+    'r3_no_stray_move': ('worktree.py', "        stray = os.listdir(wt)\n        if not stray:", "        stray = []\n        if not stray:", ['review3_write_while_unmounted']),
+    'r3_no_mtime_pin': ('worktree.py', "                if same and not v[4] and mtimes[p] < v[5]:", "                if False:", ['review3_mtime_make']),
+    'r3_layer_stamp_fixed': ('worktree.py', "        stamp = int(self.git('show', '-s', '--format=%ct', dst).strip()) * 10**9\n", "        stamp = 946684800 * 10**9\n", ['review3_mtime_make']),
+    'r3_no_reverse_delta': ('worktree.py', "            cands += sorted((pos[oid] - pos[d], d) for d in chained if d in pos and pos[d] < pos[oid])\n", "", ['review3_mtime_make']),
+    'r3_confirm_unverified': ('worktree.py', "            problems = self.verify_import(j)\n", "            problems = []\n", ['review3_confirm_all']),
+    'r3_no_periodic_maintenance': ('daemon.go', "\tstartWorktreeMaintenance(ctx, cfg, self)\n", "", ['review3_maintenance_retry']),
 }
 
 

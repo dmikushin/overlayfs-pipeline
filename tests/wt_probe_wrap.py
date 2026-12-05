@@ -46,14 +46,14 @@ elif mode == 'write_while_unmounted':
         return orig(self, j, at)
     w.Client.mount_frozen = mount_frozen
 elif mode == 'prune_after_add':
-    # Another client's `git worktree prune` right after `git worktree add`
-    # (review2_concurrency under load).
+    # Another client's `git worktree prune` after `git worktree add`, while
+    # the worktree's .git is already moved into the upper and the overlay is
+    # not mounted yet (review2_concurrency under load).
     import subprocess
-    orig = w.Client.git
-    def git(self, *a, **kw):
-        out = orig(self, *a, **kw)
-        if a[:2] == ('worktree', 'add'):
+    orig = w.Client.mount
+    def mount(self, mp, lowers, upper):
+        if not mp.endswith(PRIVATE):
             subprocess.run(['git', '-C', self.repo, 'worktree', 'prune'], check=True)
-        return out
-    w.Client.git = git
+        return orig(self, mp, lowers, upper)
+    w.Client.mount = mount
 sys.exit(w.client_main(sys.argv[1:]))
