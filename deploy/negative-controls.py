@@ -274,6 +274,7 @@ MUTANTS = {
     'rel2_worktree_roots_same_root_only': ('compose.go', '\t\t\t\t\tcase worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):', '\t\t\t\t\tcase false:', ['release1_worktree_claims']),
     # Owner decision A: name resolution in network: true builds.
     'rel2_no_resolve_bind': ('isolation.go', '\tif iso.Network {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', '\tif false {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', ['release2_network_dns']),
+    'rel2_client_streams_unprepared': ('project.go', '\tmodules, err := prepared(stream, waitModules, "modules")\n\tif err != nil {\n\t\tobjects.Close()\n\t\treturn nil, nil, err\n\t}\n\treturn objects, modules, nil', '\t_ = waitModules\n\treturn objects, stream, nil', ['release2_slow_client_preparation']),
 }
 
 

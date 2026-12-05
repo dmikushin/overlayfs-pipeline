@@ -747,11 +747,12 @@ class Daemon:
         self.env = {k: v for k, v in p.env.items() if k != 'BUILD_SNAPSHOTTER_CONFIG'}
         self.env['BUILD_SNAPSHOTTER_CONTROL'] = str(self.control)
 
-    def client(self, *args, background=False, cwd=None, **kwargs):
+    def client(self, *args, background=False, cwd=None, env=None, **kwargs):
         cmd = [self.bs, *args]
+        env = dict(self.env, **(env or {}))
         if background:
-            return subprocess.Popen(cmd, env=self.env, cwd=cwd, **kwargs)
-        return subprocess.run(cmd, env=self.env, cwd=cwd, text=True, capture_output=True, **kwargs)
+            return subprocess.Popen(cmd, env=env, cwd=cwd, **kwargs)
+        return subprocess.run(cmd, env=env, cwd=cwd, text=True, capture_output=True, **kwargs)
 
     def raw(self, argv, extra=0):
         """Send a request as any client could, bypassing the CLI's own routing."""
@@ -5653,6 +5654,24 @@ def release2_network_dns(tmp):
     out = f.exec_out(probe)
     assert (out / 'run').read_text().strip() == 'absent', (out / 'run').read_text()
     print('PASS: with network: false nothing under /run/systemd exists in the build', flush=True)
+    f.d.stop()
+
+
+
+@scenario
+def release2_slow_client_preparation(tmp):
+    """OpenHRS round 4: a client whose stream preparation takes longer than request_timeout_seconds still lands and ups: every stream is prepared before it connects."""
+    f = project_fixture(tmp, request_timeout=2, maintenance_every=1000)
+    slow = {'BUILD_SNAPSHOTTER_TEST_PACK_DELAY': '4s'}
+    src = f.source('q')
+    yml = f.tmp / 'q.yml'
+    yml.write_text(project_yml('q', f.tmp / 'qpath'))
+    r = f.d.client('up', '-f', str(yml), '--source', str(src), env=slow)
+    assert r.returncode == 0, ('up with a 4 s preparation against a 2 s idle deadline', r.returncode, r.stderr[-400:])
+    change = f.side('src/a.c', 'a2\n', 'good')
+    r = f.d.client('land', '-project', 'p', change, 'src/a.c', cwd=f.user, env=slow)
+    assert r.returncode == 0, ('land with a 4 s preparation against a 2 s idle deadline', r.returncode, r.stderr[-400:])
+    print('PASS: up and land prepare their streams before connecting; a 4 s preparation passes a 2 s idle deadline', flush=True)
     f.d.stop()
 
 

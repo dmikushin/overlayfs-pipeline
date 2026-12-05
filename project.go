@@ -586,6 +586,60 @@ func gitOutput(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// prepareStreams prepares the object pack of revs (in dir) and the
+// submodule packs of commit (in repoDir; old: its parent, or "") as files,
+// before any connection to the daemon.
+func prepareStreams(dir, repoDir string, revs []string, commit, old string) (*os.File, *os.File, error) {
+	pack, wait, err := packObjects(dir, revs...)
+	if err != nil {
+		return nil, nil, err
+	}
+	objects, err := prepared(pack, wait, "objects")
+	if err != nil {
+		return nil, nil, err
+	}
+	stream, waitModules, err := modulePacks(repoDir, commit, old)
+	if err != nil {
+		objects.Close()
+		return nil, nil, err
+	}
+	modules, err := prepared(stream, waitModules, "modules")
+	if err != nil {
+		objects.Close()
+		return nil, nil, err
+	}
+	return objects, modules, nil
+}
+
+// prepared reads a stream the client will send (a pack, the submodules'
+// tar) completely into an unlinked temporary file before the client
+// connects, and returns that file at offset 0: the daemon's idle deadline
+// (request_timeout_seconds) then measures only the transfer, not the
+// client's preparation (measured on OpenHRS: preparing submodule packs at
+// host load 469 sent nothing for 10 s and the request was cut off).
+func prepared(stream *os.File, wait func() error, what string) (*os.File, error) {
+	defer stream.Close()
+	file, err := os.CreateTemp("", "build-snapshotter-"+what+"-")
+	if err != nil {
+		return nil, fmt.Errorf("client: spool %s: %w", what, err)
+	}
+	os.Remove(file.Name()) // gone with the descriptor
+	_, copyErr := io.Copy(file, stream)
+	if err := wait(); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("client: prepare %s: %w", what, err)
+	}
+	if copyErr != nil {
+		file.Close()
+		return nil, fmt.Errorf("client: spool %s: %w", what, copyErr)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 // packObjects streams `git pack-objects` of revs from dir into a pipe whose
 // read end is returned; wait reports the packer's outcome.
 func packObjects(dir string, revs ...string) (*os.File, func() error, error) {
@@ -661,15 +715,11 @@ func clientLand(ctx context.Context, args []string) error {
 	if exclude != "" {
 		revs = append(revs, exclude)
 	}
-	objects, wait, err := packObjects("", revs...)
-	if err != nil {
-		return err
-	}
 	parent, err := gitOutput("", "rev-parse", "--verify", commit+"^")
 	if err != nil {
 		return err
 	}
-	modules, waitModules, err := modulePacks(".", commit, parent)
+	objects, modules, err := prepareStreams("", ".", revs, commit, parent)
 	if err != nil {
 		return err
 	}
@@ -677,12 +727,6 @@ func clientLand(ctx context.Context, args []string) error {
 		os.Stdin, os.Stdout, os.Stderr, objects, modules)
 	objects.Close()
 	modules.Close()
-	if merr := waitModules(); merr != nil && err == nil && code == 0 {
-		return merr
-	}
-	if perr := wait(); perr != nil && err == nil && code == 0 {
-		return fmt.Errorf("client: git pack-objects: %w", perr)
-	}
 	if err != nil {
 		return err
 	}
@@ -710,23 +754,13 @@ func clientUp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	objects, wait, err := packObjects(*source, tip)
-	if err != nil {
-		return err
-	}
-	modules, waitModules, err := modulePacks(*source, tip, "")
+	objects, modules, err := prepareStreams(*source, *source, []string{tip}, tip, "")
 	if err != nil {
 		return err
 	}
 	code, err := call(ctx, []string{"up", "-file-fd", "3", "-objects-fd", "4", "-modules-fd", "5", "-tip", tip}, os.Stdin, os.Stdout, os.Stderr, data, objects, modules)
 	objects.Close()
 	modules.Close()
-	if merr := waitModules(); merr != nil && err == nil && code == 0 {
-		return merr
-	}
-	if perr := wait(); perr != nil && err == nil && code == 0 {
-		return fmt.Errorf("client: git pack-objects: %w", perr)
-	}
 	if err != nil {
 		return err
 	}
