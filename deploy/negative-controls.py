@@ -270,6 +270,8 @@ MUTANTS = {
     'rel1_layers_not_pipeline_dir': ('project.go', 'cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', 'cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', ['release1_landing_in_layers']),
     'rel1_worktree_not_claimed': ('compose.go', '\tif myWorktree != "" {\n\t\tmine = append(mine, myWorktree)\n\t}\n', '', ['release1_worktree_claims']),
     'rel1_layers_setgid_unchecked': ('worktree.py', "            if not os.stat(parent).st_mode & stat.S_ISGID:", "            if False:", ['release1_layers_setgid']),
+    # Release review round 2.
+    'rel2_worktree_roots_same_root_only': ('compose.go', '\t\t\t\t\tcase worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):', '\t\t\t\t\tcase false:', ['release1_worktree_claims']),
 }
 
 
