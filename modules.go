@@ -239,11 +239,7 @@ const (
 // directory before any project lock is taken: a client that stalls is cut
 // off after idle (no byte for that long) and holds nothing meanwhile.
 func spool(cfg *Config, fd int, what string) (*os.File, error) {
-	if err := unix.SetNonblock(fd, true); err != nil {
-		return nil, fmt.Errorf("receive %s: %w", what, err)
-	}
-	src := os.NewFile(uintptr(fd), what)
-	defer src.Close()
+	defer unix.Close(fd)
 	dir := filepath.Join(cfg.Projects, ".incoming")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
@@ -254,38 +250,67 @@ func spool(cfg *Config, fd int, what string) (*os.File, error) {
 	}
 	_ = os.Remove(dst.Name()) // anonymous: gone with the descriptor
 	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
-	buf := make([]byte, 1<<20)
-	var total int64
-	for {
-		_ = src.SetReadDeadline(time.Now().Add(idle))
-		n, rerr := src.Read(buf)
-		if n > 0 {
-			if total += int64(n); total > maxSpoolBytes {
-				dst.Close()
-				return nil, usageError{fmt.Errorf("receive %s: more than %d bytes", what, int64(maxSpoolBytes))}
-			}
-			if _, err := dst.Write(buf[:n]); err != nil {
-				dst.Close()
-				return nil, fmt.Errorf("receive %s: %w", what, err)
-			}
+	if err := readIdle(fd, idle, maxSpoolBytes, dst); err != nil {
+		dst.Close()
+		var over errTooLarge
+		if errors.As(err, &over) {
+			return nil, usageError{fmt.Errorf("receive %s: more than %d bytes", what, int64(maxSpoolBytes))}
 		}
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if errors.Is(rerr, os.ErrDeadlineExceeded) {
-			dst.Close()
+		if errors.Is(err, errIdle) {
 			return nil, refusal{fmt.Errorf("receive %s: the client sent nothing for %s (request_timeout_seconds); cut off", what, idle)}
 		}
-		if rerr != nil {
-			dst.Close()
-			return nil, fmt.Errorf("receive %s: %w", what, rerr)
-		}
+		return nil, fmt.Errorf("receive %s: %w", what, err)
 	}
 	if _, err := dst.Seek(0, io.SeekStart); err != nil {
 		dst.Close()
 		return nil, err
 	}
 	return dst, nil
+}
+
+var errIdle = errors.New("idle deadline")
+
+type errTooLarge struct{}
+
+func (errTooLarge) Error() string { return "too large" }
+
+// readIdle copies fd (a client's descriptor, left exactly as it is: its
+// blocking mode belongs to the client's open file description) to w until
+// EOF. poll(2) waits for data at most idle each time; a read after POLLIN
+// returns what is there or EOF without blocking. More than limit bytes is
+// errTooLarge, no data for idle is errIdle.
+func readIdle(fd int, idle time.Duration, limit int64, w io.Writer) error {
+	buf := make([]byte, 1<<20)
+	var total int64
+	for {
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, int(idle/time.Millisecond))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errIdle
+		}
+		got, err := unix.Read(fd, buf)
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if got == 0 {
+			return nil
+		}
+		if total += int64(got); total > limit {
+			return errTooLarge{}
+		}
+		if _, err := w.Write(buf[:got]); err != nil {
+			return err
+		}
+	}
 }
 
 // modulesLock serializes changes to a project's submodule mirrors (import,
