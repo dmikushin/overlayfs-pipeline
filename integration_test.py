@@ -2427,6 +2427,102 @@ def review_y3_sweep_bound(tmp):
     p.stop()
 
 
+def locked_workdirs(backend):
+    """work/work directories in the backend without owner access (left by an OverlayFS mount)."""
+    found = []
+    for work in (backend / 'snapshots').glob('*/work/work'):
+        if work.stat().st_mode & 0o700 != 0o700:
+            found.append(str(work))
+    return found
+
+
+@scenario
+def review_z1_commit_paths_workdirs(tmp):
+    """Z1: no commit path (build, checkpoint, restore) leaves a mode-000 work/work behind; their snapshots remove cleanly."""
+    p = Pipeline(tmp, checkpoint_depth=2, maintenance_every=1000).start()
+    good(p.build('echo 0 > f', '-commit', 'c0'))
+    for i in range(1, 5):  # depth reaches checkpoint_depth: a later build flattens its parent chain
+        good(p.build(f'echo {i} > f', '-generation', f'c{i - 1}', '-commit', f'c{i}'))
+    flats = [n for n in p.names() if n.startswith('flat-')]
+    assert flats, ('no checkpoint was made', p.names())
+    archive = Path(tmp) / 'c4.tar'
+    good(p.cli('archive', '-o', archive, 'c4'))
+    good(p.cli('restore', '-i', archive, 'restored'))
+    locked = locked_workdirs(p.backend)
+    assert not locked, ('a commit path left work/work without owner access', locked)
+    good(p.cli('remove', '-apply', 'restored'))
+    good(p.cli('sweep', '-apply', '-everything'))
+    p.consistent()  # no 'failed to remove directory' from the removals above
+    print(f'PASS: Z1 after builds, {len(flats)} checkpoint(s) and a restore no work/work is locked; removals succeed', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z2_sweep_unread_output(tmp):
+    """Z2: a sweep whose standard output is never read still finishes within its bound."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=5).start()
+    good(p.build('true', '-commit', 'keep'))
+    names = [f'n{i:03d}-' + 'x' * 190 for i in range(400)]
+    for start in range(0, 400, 64):
+        procs = [subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'keep', '-commit', n, '--', 'true'], env=p.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names[start:start + 64]]
+        for proc in procs:
+            assert proc.wait() == 0
+    r, w = os.pipe()  # a pipe nobody reads: about 78 KiB of names exceed its 64 KiB buffer
+    sweep = subprocess.Popen([binary, 'sweep', '-config', p.config, '-apply', 'keep'], env=p.env, stdout=w, stderr=subprocess.PIPE, text=True)
+    os.close(w)
+    servers.append(sweep)
+    try:
+        code = sweep.wait(20)
+    except subprocess.TimeoutExpired:
+        sweep.kill()  # blocked in a write: SIGTERM would not end it
+        sweep.wait()
+        raise AssertionError('a sweep with unread standard output did not finish within 20 s (bound 5 s)')
+    finally:
+        os.close(r)
+    print(f'PASS: Z2 a sweep with unread output finished (exit {code})', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z3_bounded_sweep_stamp(tmp):
+    """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    good(p.build('true', '-commit', 'keep'))
+    for i in range(6):
+        good(p.build('true', '-generation', 'keep', '-commit', f'old{i}'))
+    stamp = p.state / 'maintenance.stamp'
+    before = stamp.stat().st_mtime if stamp.exists() else 0
+    time.sleep(0.05)
+    r = p.cli('sweep', '-apply', 'keep')
+    assert r.returncode == 75, (r.returncode, r.stderr[-300:])
+    assert stamp.exists() and stamp.stat().st_mtime > before, 'a bounded sweep left the maintenance stamp unchanged'
+    print('PASS: Z3 a bounded sweep records the maintenance stamp', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z4_bounded_sweep_cleanup(tmp):
+    """Z4: a sweep stopped at its bound leaves no record-less backend directory behind."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    good(p.build('true', '-commit', 'keep'))
+    for i in range(6):
+        good(p.build('true', '-generation', 'keep', '-commit', f'old{i}'))
+    r = p.cli('sweep', '-apply', 'keep')
+    assert r.returncode == 75, (r.returncode, r.stderr[-300:])
+    p.stop()
+    p.start()  # without the fault
+    s = p.status()
+    assert s['backend_dirs'] == s['records'], ('record-less backend directories after a bounded sweep', s)
+    good(p.cli('sweep', '-apply', 'keep'))
+    assert not [n for n in p.names() if n.startswith('old')], p.names()
+    p.consistent()
+    print('PASS: Z4 a bounded sweep leaves records and directories consistent; the next sweep finishes the work', flush=True)
+    p.stop()
+
+
 @scenario
 def review_proc_isolation(tmp):
     """A build cannot open /proc/PID/root, /fd or /cwd of the daemon or any other process of the service user."""
