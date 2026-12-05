@@ -312,6 +312,8 @@ MUTANTS = {
     'vl_world_readable': ('train.go', '\tif err := os.WriteFile(name+".tmp", body, 0640); err != nil {', '\tif err := os.WriteFile(name+".tmp", body, 0644); err != nil {', ['verify_log_kept_for_rejection']),
     'e1_leftovers_survive_build': ('main.go', '\t\t\t_ = unix.Kill(-1, unix.SIGKILL)\n', '', ['build_ends_with_its_command']),
     'e1_nsenter_unchecked': ('main.go', '\tif _, err := os.Stat(nsenterPath()); err != nil {', '\tif _, err := os.Stat(nsenterPath()); false && err != nil {', ['build_needs_nsenter']),
+    'vl_trim_every_write': ('train.go', '\tif over := int64(len(b.data)) - b.max; over >= b.max {', '\tif over := int64(len(b.data)) - b.max; over > 0 {', ['go:TestTailBuffer']),
+    'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
 }
 
 
@@ -338,8 +340,13 @@ def run(name, work, src, binary_dir):
             return name, 'ERROR', f'build failed, see {log}'
         failed = []
         for scenario in scenarios:
-            r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
-                               stdout=out, stderr=subprocess.STDOUT)
+            if scenario.startswith('go:'):
+                # A Go unit test of the mutated tree (go:TestName).
+                r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', '.'], cwd=tree,
+                                   stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
+            else:
+                r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
+                                   stdout=out, stderr=subprocess.STDOUT)
             if r.returncode:
                 failed.append(scenario)
     if failed:

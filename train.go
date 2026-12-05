@@ -486,12 +486,30 @@ func newTailBuffer(max int64) *tailBuffer { return &tailBuffer{max: max} }
 func (b *tailBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if int64(len(p)) >= b.max {
+		// Only the last max bytes of this write can be kept.
+		b.dropped += int64(len(b.data)) + int64(len(p)) - b.max
+		b.data = append(b.data[:0], p[int64(len(p))-b.max:]...)
+		return len(p), nil
+	}
 	b.data = append(b.data, p...)
-	if over := int64(len(b.data)) - b.max; over > 0 {
+	// Trimmed only once twice the cap is reached, so the copy is amortized
+	// over at least max bytes written: O(1) per byte (a trim on every write
+	// once full cost 15 s of CPU for 64 MiB in 4 KiB writes, inside the
+	// verify's own stdout).
+	if over := int64(len(b.data)) - b.max; over >= b.max {
 		b.dropped += over
-		b.data = append(b.data[:0:0], b.data[over:]...)
+		b.data = append(b.data[:0], b.data[over:]...)
 	}
 	return len(p), nil
+}
+
+// tail is the kept output: the last max bytes and how many came before.
+func (b *tailBuffer) tail() ([]byte, int64) {
+	if over := int64(len(b.data)) - b.max; over > 0 {
+		return b.data[over:], b.dropped + over
+	}
+	return b.data, b.dropped
 }
 
 // keepRejection writes the rejected candidate's verification output (its
@@ -518,9 +536,10 @@ func (l *lander) keepRejection(base, candidate string, verdict error) (string, e
 	}
 	name := filepath.Join(dir, fmt.Sprintf("%s-%s-%d.log", time.Now().UTC().Format("20060102T150405.000000000Z"), short, os.Getpid()))
 	l.verifyOutput.mu.Lock()
+	kept, dropped := l.verifyOutput.tail()
 	header := fmt.Sprintf("project: %s\ncandidate: %s\nbase: %s\nverify: %s\ntime: %s\ninvocation: %s\noutput: last %d bytes (%d earlier bytes dropped)\n\n",
-		l.name, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(l.verifyOutput.data), l.verifyOutput.dropped)
-	body := append([]byte(header), l.verifyOutput.data...)
+		l.name, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(kept), dropped)
+	body := append([]byte(header), kept...)
 	l.verifyOutput.mu.Unlock()
 	if err := os.WriteFile(name+".tmp", body, 0640); err != nil {
 		return "", err
