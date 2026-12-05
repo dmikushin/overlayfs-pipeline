@@ -3211,7 +3211,8 @@ def review_p5_sandbox_chown(tmp):
 @scenario
 def review_s1_path_claims(tmp):
     """S1 (round 14): no project may claim a build path or cache that equals, contains or lies inside another project's."""
-    f = project_fixture(tmp, maintenance_every=1000)
+    release(tmp, 'claim-checked')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'claim-checked'))
     cache_a = f.tmp / 'caches' / 'a'
     file = f.tmp / 'p-cache.yml'
     file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache_a}\n'))
@@ -3232,12 +3233,17 @@ def review_s1_path_claims(tmp):
         assert r.returncode == 2 and 'project p' in r.stderr, (what, r.returncode, r.stderr[-300:])
     f.exec_out(f'echo kept > {cache_a}/mine')
     assert (cache_a / 'mine').read_text() == 'kept\n'
-    # Two concurrent ups of new projects claiming the same cache: exactly one wins.
+    # Two concurrent ups of new projects claiming the same cache, both held after checking: exactly one wins.
+    (f.tmp / 'claim-checked.release').unlink()
+    (f.tmp / 'claim-checked.reached').unlink(missing_ok=True)
     racers = []
     for name in ('r1', 'r2'):
         yml = f.tmp / f'{name}.yml'
         yml.write_text(project_yml(name, f.tmp / f'warm-{name}', f'  caches:\n    cc: {f.tmp}/contested\n'))
         racers.append(f.d.client('up', '-f', str(yml), '--source', str(src), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    wait_for(lambda: reached(tmp, 'claim-checked'), 'no up reached its claim', 30)
+    time.sleep(1)  # the second up checks too, unless it waits for the claims lock
+    release(tmp, 'claim-checked')
     codes = sorted(r.wait(60) for r in racers)
     assert codes == [0, 2], codes
     print('PASS: S1 equal, nested and enclosing claims on another project\'s paths are refused; of two racing ups one wins', flush=True)

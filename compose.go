@@ -662,6 +662,7 @@ func claim(cfg *Config, spec *projectFile) error {
 			}
 		}
 	}
+	testPause("claim-checked")
 	if len(problems) != 0 {
 		return usageError{fmt.Errorf("up: %s", strings.Join(problems, "; "))}
 	}
