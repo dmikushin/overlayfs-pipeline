@@ -3087,7 +3087,8 @@ def review_p1_missing_submodule_commit(tmp):
     git(src, 'update-index', '--cacheinfo', f'160000,{bogus},lib')
     git(src, 'commit', '-qm', 'gitlink to a commit nobody has')
     r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
-    assert r.returncode != 0 and 'lib' in r.stderr and bogus[:12] in r.stderr, (r.returncode, r.stderr[-500:])
+    assert r.returncode != 0 and 'submodule lib at ' + bogus in r.stderr and 'not available to the pipeline' in r.stderr, (r.returncode, r.stderr[-500:])
+    assert 'verifying candidate' not in r.stderr, 'the landing was built before its missing submodule commit was noticed'
     print('PASS: P1 a gitlink to a commit the client does not have is refused, naming the submodule and commit', flush=True)
     f.d.stop()
 

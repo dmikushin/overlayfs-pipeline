@@ -94,7 +94,7 @@ MUTANTS = {
     'cache_path_unchecked': ('project.go', '\t\t\t\tproblems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)\n', '', ['review_p2_caches']),
     'build_shares_host_network': ('main.go', '\tif isolate != nil && !isolate.Network {', '\tif false {', ['review_p3_network']),
     'loopback_left_down': ('isolation.go', '\tif err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {', '\tif err := error(nil); err != nil {', ['review_p3_network']),
-    'modules_not_sent': ('modules.go', '\t\terr := collectModulePacks(tw, gitDir, commit, old, "")', '\t\terr := error(nil)', ['review_p1_submodules']),
+    'modules_not_sent': ('modules.go', '\t\terr := collectModulePacks(tw, gitDir, commit, old, "")', '\t\terr := collectModulePacks(tw, gitDir, commit, commit, "")', ['review_p1_submodules']),
     'modules_not_checked': ('project.go', '\tif err := p.checkModules(p.repo, positional[0], ""); err != nil {', '\tif err := error(nil); err != nil {', ['review_p1_missing_submodule_commit']),
     'submodules_from_remote': ('overlay-land.sh', '        git checkout -q --detach "$tip"\n        modules . ""\n        PIPELINE_TIP', '        git checkout -q --detach "$tip"\n        git submodule update -q --init --recursive\n        PIPELINE_TIP',
                                ['review_p1_submodules']),
