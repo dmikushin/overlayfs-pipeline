@@ -4584,6 +4584,10 @@ def review4_maintenance_bounded(tmp):
         procs = wtchain_procs(f.p.config, 'p')
         assert len(procs) <= 1, f'{len(procs)} maintenance runs of p pile up: {procs}'
         print('PASS: three landings on a stuck project leave at most one maintenance run of it', flush=True)
+        t0 = time.monotonic()
+        r = f.d.client('wtchain', '-project', 'p', '-op', 'ensure', timeout=60)
+        assert r.returncode == 75 and 'chain lock' in r.stderr and time.monotonic() - t0 < 30, (r.returncode, r.stderr[-300:])
+        print(f'PASS: a client waiting for the stuck chain lock is refused with 75 after {time.monotonic() - t0:.1f} s', flush=True)
         (qsrc / 'n.txt').write_text('n\n')
         f.git(qsrc, 'add', '-A')
         f.git(qsrc, 'commit', '-qm', 'q moves')

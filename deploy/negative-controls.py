@@ -169,7 +169,7 @@ MUTANTS = {
     'wt_import_no_wait_old_daemon': ('worktree.py', '            self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)', "            subprocess.run(['fusermount3', '-u', '-z', wt])", ['worktree_import']),
     'wt_section_unchecked': ('project.go', "\t\tif strings.Count(w.Name, \"{name}\") != 1 ||", "\t\tif false && strings.Count(w.Name, \"{name}\") != 1 ||", ['worktree_project_file']),
     'wt_client_gc_apply': ('daemon.go', '"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps,', '"wtchain": {bools: []string{"apply"}, values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainOps,', ['worktree_project_file']),
-    'wt_no_extend_after_land': ('daemon.go', '\t\tgo extendWorktreeChain(cfg, self, flagValue(req.Argv[1:], "project"))\n', '', ['worktree_extend_after_land']),
+    'wt_no_extend_after_land': ('daemon.go', '\t\tgo extendWorktreeChain(ctx, cfg, self, flagValue(req.Argv[1:], "project"))\n', '', ['worktree_extend_after_land']),
     # Worktree review round 2.
     'r2_no_freeze_compare': ('worktree.py', "restaged = self.fingerprint(old_upper) != fp0 or strip_content(ref) != view0", "restaged = False", ['review2_write_after_verify']),
     'r2_rollback_ignores_live_daemon': ('worktree.py', "            if alive and self.mount_state(wt) != 'mounted':", "            if False:", ['review2_detach_timeout']),
