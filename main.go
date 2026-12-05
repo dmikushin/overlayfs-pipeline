@@ -75,9 +75,14 @@ space, lock timeout); a failing build command keeps its own status.
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// A write to a stdout or stderr whose reader is gone returns EPIPE
+	// instead of killing the process: what a client does with its
+	// descriptors must not change an outcome or an exit status. Commands
+	// started from here get the default disposition back at exec.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	err := dispatch(ctx, os.Args[1:])
 	if err == nil {
-		clientStderr.flush()
+		flushClient()
 		return
 	}
 	code := exitCode(err)
@@ -85,7 +90,7 @@ func main() {
 	if !finalLogged && !errors.As(err, &status) {
 		logger.Error(err.Error(), "exit", code)
 	}
-	clientStderr.flush()
+	flushClient()
 	os.Exit(code)
 }
 
@@ -252,7 +257,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "head":
 		head, err := readHead(cfg.State)
 		if err == nil {
-			fmt.Println(head)
+			fmt.Fprintln(clientStdout, head)
 		}
 		return err
 	case "pause":
@@ -325,9 +330,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		var names []string
 		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { names = append(names, name) })
 		for _, name := range names {
-			fmt.Println(name)
+			fmt.Fprintln(clientStdout, name)
 		}
-		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.Left, result.LeasesRemoved, apply)
+		fmt.Fprintf(clientStdout, "kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.Left, result.LeasesRemoved, apply)
 		return err
 	case "remove":
 		if len(positional) != 1 {

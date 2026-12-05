@@ -303,7 +303,14 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 	}
 	defer drop()
 
+	moved := 0
 	for attempt := 1; ; attempt++ {
+		// Every rebuild (the line moved out of band, or a landing in front was
+		// rejected) is bounded: a landing that cannot settle gives its ticket
+		// up instead of holding it forever.
+		if attempt > cfg.MaxAttempts {
+			return refusal{fmt.Errorf("%s: gave up after %d attempts (max_attempts=%d); land again", l.q.what, attempt-1, cfg.MaxAttempts)}
+		}
 		p, err := l.waitUntil("a speculation slot", func(p position) (bool, error) {
 			return p.ahead < cfg.SpeculationDepth && (p.head() || p.pred != ""), nil
 		})
@@ -380,11 +387,19 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return nil
 		}
 		testPause("train-before-publish")
-		if err := l.phaseCmd("publish", base, candidate, os.Stdout).Run(); err != nil {
+		testStep("train-publish")
+		err = l.publish(base, candidate)
+		if err != nil {
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == exitTempfail {
-				// The ref moved out of band between settle and the CAS.
-				l.log.Info("publication refused: the ref moved; rebuilding", "base", base)
+				// The ref moved out of band between settle and the CAS; the
+				// rebuild waits longer each time it happens.
+				moved++
+				backoff := min(100*time.Millisecond<<min(moved, 6), 5*time.Second)
+				l.log.Info("publication refused: the ref moved; rebuilding", "base", base, "backoff", backoff)
+				if err := l.pause(backoff); err != nil {
+					return err
+				}
 				if err := l.advertise("", ""); err != nil {
 					return err
 				}
@@ -397,4 +412,44 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		l.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt)
 		return nil
 	}
+}
+
+// publishRetries bounds the retries of an update that failed with the line
+// unmoved (adapter exit 78): the same verified candidate is offered again.
+const publishRetries = 3
+
+// publish runs the publish phase, retrying a failed update whose line did not
+// move (a transient refusal: lock contention, a disk that frees up) with the
+// same candidate. A persistent failure then is final, with its cause.
+func (l *lander) publish(base, candidate string) error {
+	for try := 1; ; try++ {
+		err := l.phaseCmd("publish", base, candidate, os.Stdout).Run()
+		var exit *exec.ExitError
+		if err == nil || !errors.As(err, &exit) || exit.ExitCode() != 78 {
+			return err
+		}
+		if try >= publishRetries {
+			return fmt.Errorf("train phase publish (base %s candidate %s): the update failed %d times with the line unmoved; giving up", base, candidate, try)
+		}
+		l.log.Warn("publication update failed with the line unmoved; retrying the same candidate", "try", try, "candidate", candidate)
+		if err := l.pause(time.Duration(try) * 200 * time.Millisecond); err != nil {
+			return err
+		}
+	}
+}
+
+// pause waits d, but returns at once (exit 75) when the train is closed or
+// the landing is cancelled: no backoff keeps a ticket from down.
+func (l *lander) pause(d time.Duration) error {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(l.closed); err == nil {
+			return trainClosed(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(l.closed), trainPrefix), ".closed"))
+		}
+		if l.ctx.Err() != nil {
+			return l.ctx.Err()
+		}
+		time.Sleep(min(50*time.Millisecond, time.Until(deadline)))
+	}
+	return nil
 }

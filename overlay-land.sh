@@ -35,6 +35,9 @@
 # Exit status 75 means "refused for now, retry".
 set -euo pipefail
 
+# The daemon runs this script with stdout and stderr on pipes of its own
+# (project.go adapter), never on the client's descriptors, so these writes
+# neither block nor fail whatever the client does.
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
            OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_MAINT_LOCK OVERLAY_LAND_LOCK_TIMEOUT OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
@@ -194,6 +197,7 @@ if [[ ${1:-} == --phase ]]; then
                 exit 75
             }
             flock 9
+            [[ -z ${OVERLAY_LAND_TEST_SAY_IN_PUBLISH:-} ]] || say "$OVERLAY_LAND_TEST_SAY_IN_PUBLISH"  # test hook
             # Under set -e a record that cannot be read ends this subshell
             # with `project`'s own error and exit status 1, never as "down".
             record=$("$bs" project -project "$OVERLAY_LAND_PROJECT")
@@ -206,9 +210,22 @@ if [[ ${1:-} == --phase ]]; then
                 say "project $OVERLAY_LAND_PROJECT is now in epoch ${active:-unknown}, this landing verified in epoch $OVERLAY_LAND_EPOCH; not published"
                 exit 76
             }
+            # Only a line that moved is "retry" (75); any other failure of the
+            # update (a refusing hook, a full disk) is final, with its cause.
             git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
-                say "the published line is no longer $base; publication refused"
-                exit 75
+                now=$(git -C "$repo" rev-parse --verify "$ref") || {
+                    say "publication failed: $ref cannot be read after its update failed (see git's messages above)"
+                    exit 1
+                }
+                if [[ $now != "$base" ]]; then
+                    say "the published line is no longer $base; publication refused"
+                    exit 75
+                fi
+                # The line is unmoved: the update itself failed (a refusing
+                # hook, lock contention, a full disk). The train retries it a
+                # few times with the same verified candidate (78), then gives up.
+                say "publication failed: git update-ref of $ref to $candidate failed although the line is still at $base (see git's message above)"
+                exit 78
             }
         ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate (snapshot ${snap}$candidate)"

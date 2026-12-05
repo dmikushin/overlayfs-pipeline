@@ -273,8 +273,9 @@ def build_cache_publication_gc(tmp):
         client.wait()
         assert select.select([client.stdout], [], [], 5)[0], 'namespace survived client SIGKILL'
         assert client.stdout.read() == ''
-        refused(cli('remove', '-apply', active), 'refuses non-committed', code=1)
-        assert p.names() == before | {active}
+        if not via_daemon:  # through the daemon its reaper may already have removed the abandoned snapshot
+            refused(cli('remove', '-apply', active), 'refuses non-committed', code=1)
+            assert p.names() == before | {active}
         good(cli('sweep', '-apply', parent))
         assert p.names() == before
         assert not list((p.state / 'leases').glob('build-*.lease')), 'abandoned lease file survived sweep'
@@ -2541,6 +2542,482 @@ def review_z5_sweep_unread_stderr(tmp):
     assert removed >= 400, ('the audit log lost records', removed)
     print('PASS: Z5 a sweep with unread stderr releases the maintenance lock; all its records are in the audit log', flush=True)
     p.stop()
+
+
+def fill_pipe(w):
+    """Fill the pipe whose write end is w to the last byte, through a separate open file description, so the
+    descriptor the processes under test share stays blocking (O_NONBLOCK is a file description flag)."""
+    filler = os.open(f'/proc/self/fd/{w}', os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(filler, b'x' * size)
+            except BlockingIOError:
+                pass
+    finally:
+        os.close(filler)
+
+
+@scenario
+def review_z5b_publish_section_quiet(tmp):
+    """Z5b: the locked publish section writes nothing to the client: a message it emits there reaches the client after the locks."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60,
+                        daemon_env=dict(pause_env(tmp, 'train-before-publish'), OVERLAY_LAND_TEST_SAY_IN_PUBLISH='forced line inside the locked section'))
+    r, w = os.pipe()
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', f.side('src/a.c', 'z5b\n', 'z5b'), 'src/a.c'], env=f.d.env, cwd=f.user,
+                            stdout=subprocess.PIPE, stderr=w, text=True)
+    servers.append(land)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        fill_pipe(w)  # nobody reads the client's stderr: its next line blocks the writer
+        root = f.snap(f.main())
+        release(tmp, 'train-before-publish')
+        time.sleep(2)
+        try:
+            sweep = subprocess.run([binary, 'sweep', '-config', f.p.config, root], env=f.p.env, text=True, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError('the publish section kept the maintenance lock while writing to an unread stderr')
+        assert sweep.returncode == 0, sweep.stderr[-300:]
+        published = f.main() != root.rsplit('-', 1)[1]
+        os.set_blocking(r, False)
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(r, 1 << 20)
+            except BlockingIOError:
+                if land.poll() is not None:
+                    break
+                time.sleep(0.05)
+        land.wait(30)
+    finally:
+        release(tmp, 'train-before-publish')
+        if land.poll() is None:
+            land.kill()
+            land.wait()
+        os.close(r)
+        os.close(w)
+    assert land.returncode == 0 and published, (land.returncode, got.replace(b'x', b'')[-600:])
+    assert b'forced line inside the locked section' in got, 'the message from the locked section was lost'
+    print('PASS: Z5b the locked publish section held no lock while its message waited for the reader; the message arrived after', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_z5b_published_despite_stderr(tmp):
+    """Z5b: a publication whose client stderr cannot take more output (non-blocking and full) still reports success."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    r, w = os.pipe()
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', f.side('src/a.c', 'nb\n', 'nonblocking'), 'src/a.c'], env=f.d.env, cwd=f.user,
+                            stdout=subprocess.PIPE, stderr=w, text=True)
+    servers.append(land)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        os.set_blocking(w, False)  # the client made its stderr non-blocking (shared by every process writing it) ...
+        for size in (4096, 1):  # ... and nobody reads it
+            try:
+                while True:
+                    os.write(w, b'x' * size)
+            except BlockingIOError:
+                pass
+        release(tmp, 'train-before-publish')
+        wait_for(lambda: f.main() != tip, 'not published', 30)
+        time.sleep(2)
+        os.set_blocking(r, False)
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(r, 1 << 20)
+            except BlockingIOError:
+                if land.poll() is not None:
+                    break
+                time.sleep(0.05)
+        out, _ = land.communicate(timeout=30)
+    finally:
+        release(tmp, 'train-before-publish')
+        if land.poll() is None:
+            land.kill()
+            land.wait()
+        os.close(r)
+        os.close(w)
+    assert land.returncode == 0 and out.strip() == f.main(), ('published, but the landing reported failure', land.returncode,
+                                                               got.replace(b'x', b'')[-500:])
+    assert f.snap(f.main()) in f.p.names()
+    print('PASS: Z5b a publication with an unwritable client stderr reports success and prints the published OID', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_z5b_refused_despite_stderr(tmp):
+    """Z5b: a refusal under the locks keeps its exit status (75 'project is down') when the client's stderr cannot take more."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    r, w = os.pipe()
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', f.side('src/a.c', 'nb2\n', 'refused nonblocking'), 'src/a.c'], env=f.d.env,
+                            cwd=f.user, stdout=subprocess.PIPE, stderr=w, text=True)
+    servers.append(land)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        os.set_blocking(w, False)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(w, b'x' * size)
+            except BlockingIOError:
+                pass
+        data = json.loads((f.projects / 'p.json').read_text())
+        (f.projects / 'p.json').write_text(json.dumps(dict(data, down=True)))
+        release(tmp, 'train-before-publish')
+        time.sleep(3)
+        os.set_blocking(r, False)
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(r, 1 << 20)
+            except BlockingIOError:
+                if land.poll() is not None:
+                    break
+                time.sleep(0.05)
+        land.communicate(timeout=30)
+    finally:
+        release(tmp, 'train-before-publish')
+        if land.poll() is None:
+            land.kill()
+            land.wait()
+        os.close(r)
+        os.close(w)
+    assert f.main() == tip
+    assert land.returncode == 75, ('the refusal lost its exit status to a failed write', land.returncode, got.replace(b'x', b'')[-400:])
+    print('PASS: Z5b a refusal keeps exit 75 when the client cannot take its message', flush=True)
+    f.d.stop()
+
+
+def maint_free(f, seconds=10):
+    """True when a sweep plan (maintenance lock exclusive) gets the lock within seconds."""
+    try:
+        r = subprocess.run([binary, 'sweep', '-config', f.p.config, f.snap(f.main())], env=f.p.env, capture_output=True, text=True,
+                           timeout=seconds + 5)
+    except subprocess.TimeoutExpired:
+        return False
+    return 'not acquired' not in r.stderr  # a refusal for another reason (no such root) still got the lock
+
+
+def up_lock_free(f, seconds=10):
+    """True when a no-op up (it takes the project's up lock) finishes within seconds."""
+    try:
+        r = f.d.client('up', '-f', str(f.tmp / 'p-current.yml'), timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
+
+
+@scenario
+def review_q1_client_descriptors(tmp):
+    """Q1: every client-facing command reaches the same outcome and exit status whether its client reads stdout and stderr,
+    closed them, or lets them fill up unread; and nothing it holds outlives it."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60)
+    current, _ = f.yml('p')
+    current.rename(f.tmp / 'p-current.yml')
+    fails = []
+    paths = iter(range(1000))
+
+    def reseed_file():
+        n = next(paths)
+        file = f.tmp / f'reseed-{n}.yml'
+        file.write_text(project_yml('p', f.tmp / f'reseed-path-{n}'))
+        return file
+
+    def spawn(argv, mode, cwd=None):
+        """Start a client command with its stdout/stderr in the given mode; return (proc, readers to drain later)."""
+        fds, readers, to_close = {}, [], []
+        for name in ('stdout', 'stderr'):
+            r, w = os.pipe()
+            if mode == 'closed' or (mode == f'{name}-closed'):
+                os.close(r)
+            else:
+                readers.append(r)
+                if mode == 'full':
+                    fill_pipe(w)
+            fds[name] = w
+            to_close.append(w)
+        proc = subprocess.Popen([f.bs, *argv], env=f.d.env, cwd=cwd or f.user, stdout=fds['stdout'], stderr=fds['stderr'])
+        for w in to_close:
+            os.close(w)
+        return proc, readers
+
+    def drain(readers, proc, seconds=60):
+        deadline = time.monotonic() + seconds
+        for r in readers:
+            os.set_blocking(r, False)
+        while proc.poll() is None and time.monotonic() < deadline:
+            for r in readers:
+                try:
+                    while os.read(r, 1 << 20):
+                        pass
+                except BlockingIOError:
+                    pass
+            time.sleep(0.05)
+        for r in readers:
+            os.close(r)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+            return None
+        return proc.returncode
+
+    commands = {
+        'land': lambda: (['land', '-project', 'p', f.side('src/a.c', f'q1 {time.monotonic_ns()}\n', 'q1'), 'src/a.c'], 0),
+        'exec': lambda: (['exec', '-project', 'p', '--', 'true'], 0),  # a command's own writes are its own outcome
+        'up': lambda: (['up', '-f', str(f.tmp / 'p-current.yml')], 0),
+        'reseed': lambda: (['up', '-f', str(reseed_file())], 0),  # a changed build path: a new epoch is seeded under the up lock
+        'ps': lambda: (['ps'], 0),
+        'config': lambda: (['config', 'p'], 0),
+        'logs': lambda: (['logs', 'p'], 0),
+        'sweep': lambda: (['sweep'], 0),
+        'status': lambda: (['status'], 0),
+        'list': lambda: (['list'], 0),
+        'down': lambda: (['down', 'p'], 0),
+    }
+    for mode in ('stdout-closed', 'stderr-closed', 'full'):
+        for name, make in commands.items():
+            argv, expected = make()
+            before = f.main()
+            epoch_before = f.epoch()
+            proc, readers = spawn(argv, mode)
+            if mode == 'full':
+                # The outcome and the locks must not wait for the reader.
+                if name == 'land':
+                    wait_for(lambda: f.main() != before or proc.poll() is not None, f'{mode} {name}: not published while unread', 60)
+                if name == 'down':
+                    wait_for(lambda: json.loads((f.projects / 'p.json').read_text())['down'] or proc.poll() is not None,
+                             f'{mode} {name}: not marked down while unread', 60)
+                time.sleep(1)
+                if not maint_free(f):
+                    fails.append(f'{mode} {name}: the maintenance lock stayed held while its output was unread')
+                if name == 'reseed':
+                    wait_for(lambda: f.epoch() > epoch_before or proc.poll() is not None, f'{mode} {name}: no new epoch while unread', 60)
+                if name not in ('down', 'reseed') and not up_lock_free(f):
+                    fails.append(f'{mode} {name}: the project lock stayed held while its output was unread')
+            code = drain(readers, proc)
+            if code != expected:
+                fails.append(f'{mode} {name}: exit {code}, expected {expected}')
+            if name == 'land' and f.main() == before:
+                fails.append(f'{mode} {name}: nothing published')
+            if name == 'reseed':
+                if f.epoch() <= epoch_before:
+                    fails.append(f'{mode} {name}: no new epoch')
+                (f.tmp / 'p-current.yml').write_text(Path(argv[-1]).read_text())
+            if name == 'down':
+                if not json.loads((f.projects / 'p.json').read_text())['down']:
+                    fails.append(f'{mode} {name}: the project is not down')
+                good(f.d.client('up', '-f', str(f.tmp / 'p-current.yml')))  # up again for the next command
+    assert not fails, fails
+    print('PASS: Q1 every client-facing command keeps its outcome and exit status with closed or full unread stdout/stderr; no lock outlives it', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_q3_publish_failure_final(tmp):
+    """Q3: a publication that fails for a reason other than a moved line ends the landing with that cause; down then drains."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60)
+    tip = f.main()
+    hook = f.canonical / 'hooks' / 'reference-transaction'
+    hook.write_text('#!/bin/sh\n[ "$1" = prepared ] && { echo "refused by the test hook" >&2; exit 1; }\nexit 0\n')
+    hook.chmod(0o755)
+    started = time.monotonic()
+    try:
+        r = f.d.client('land', '-project', 'p', f.side('src/a.c', 'q3\n', 'q3'), 'src/a.c', cwd=f.user, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise AssertionError('a landing whose publication always fails did not end within 60 s')
+    took = time.monotonic() - started
+    hook.unlink()
+    assert r.returncode not in (0, 75) and f.main() == tip and 'publish' in r.stderr, (r.returncode, took, r.stderr[-400:])
+    attempts = len(re.findall(r'msg=attempt ', r.stderr))
+    assert attempts == 1, ('a publication failure was retried', attempts)
+    good(f.d.client('down', 'p'))
+    print(f'PASS: Q3 a failing publication ends the landing after {took:.1f}s with its cause (one attempt); down drains', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_q3_rebuild_cap(tmp):
+    """Q3: a landing whose line keeps moving under it stops after max_attempts with exit 75 naming the attempts."""
+    import threading
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=2)
+    stop = threading.Event()
+
+    def mover():  # an out-of-band writer that never lets the line stand still
+        n = 0
+        while not stop.is_set():
+            tip = f.main()
+            moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
+            f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip, check=False)
+            n += 1
+            time.sleep(0.05)
+    thread = threading.Thread(target=mover)
+    thread.start()
+    try:
+        r = f.d.client('land', '-project', 'p', f.side('src/b.c', 'cap\n', 'cap'), 'src/b.c', cwd=f.user, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise AssertionError('a landing whose line never stands still did not end within 120 s')
+    finally:
+        stop.set()
+        thread.join()
+    assert r.returncode == 75 and 'max_attempts=2' in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: Q3 a landing whose line moved under every attempt stops at max_attempts with exit 75', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_q4_reservation_diagnostic(tmp):
+    """Q4: a reservation refusal whose holder finished between the wait and the diagnostic says the queue changed."""
+    p = Pipeline(tmp, publication_wait=1, maintenance_every=1000).start()
+    good(p.build('true', '-publish'))
+    holder = p.build('printf "ready\\n"; read -r go', '-publish', background=True,
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        ready_line(holder)
+        waiter = subprocess.Popen([binary, 'run', '-config', p.config, '-publish', '--', 'true'], env=dict(p.env, **pause_env(tmp, 'reserve-timeout')),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        servers.append(waiter)
+        wait_for(lambda: reached(tmp, 'reserve-timeout') or waiter.poll() is not None, 'the waiter did not time out', 20)
+        holder.communicate('go\n', timeout=20)  # the holder publishes and releases its ticket now
+        release(tmp, 'reserve-timeout')
+        out, err = waiter.communicate(timeout=20)
+    finally:
+        release(tmp, 'reserve-timeout')
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+    assert waiter.returncode == 75 and 'none-visible' not in err and 'queue changed' in err, (waiter.returncode, err[-400:])
+    print('PASS: Q4 a holder that finished before the diagnostic is reported as a changed queue, not an invisible holder', flush=True)
+    p.stop()
+
+
+def canonical_hook(f, body):
+    hook = f.canonical / 'hooks' / 'reference-transaction'
+    hook.write_text('#!/bin/sh\n' + body)
+    hook.chmod(0o755)
+    return hook
+
+
+@scenario
+def review_r12_1_orphaned_pipe(tmp):
+    """R1 (round 12): a hook that leaves a background process holding the adapter's output does not turn a publication into a failure."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    hook = canonical_hook(f, '[ "$1" = committed ] && sleep 5 &\nexit 0\n')
+    tip = f.main()
+    r = f.run_land(f.side('src/a.c', 'orphan\n', 'orphan'), 'src/a.c')
+    hook.unlink()
+    assert f.main() != tip, 'not published'
+    assert r.returncode == 0 and r.stdout.strip() == f.main(), (r.returncode, r.stdout, r.stderr[-300:])
+    print('PASS: R1 a published landing whose hook left a process on its pipes exits 0 with the OID', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_2_outcome_lines(tmp):
+    """R2 (round 12): when the client cannot keep up, the line that explains the outcome and the count of dropped lines still arrive,
+    and the adapter's explanation is in the audit log."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env={'BUILD_SNAPSHOTTER_TEST_QUEUE': '1'})
+    tip = f.main()
+    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~0'))
+    good(f.run_land(f.side('src/a.c', 'first\n', 'first'), 'src/a.c'))
+    r, w = os.pipe()
+    fill_pipe(w)
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', conflict, 'src/a.c'], env=f.d.env, cwd=f.user, stdout=subprocess.DEVNULL, stderr=w)
+    os.close(w)
+    servers.append(land)
+    time.sleep(3)  # the landing fails while nobody reads; its queues overflow
+    got = b''
+    os.set_blocking(r, False)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            chunk = os.read(r, 1 << 20)
+            if not chunk:
+                break
+            got += chunk
+        except BlockingIOError:
+            if land.poll() is not None:
+                time.sleep(0.2)
+                try:
+                    got += os.read(r, 1 << 20)
+                except BlockingIOError:
+                    pass
+                break
+            time.sleep(0.05)
+    os.close(r)
+    land.wait(30)
+    text = got.replace(b'x', b'').decode(errors='replace')
+    assert land.returncode == 1, (land.returncode, text[-400:])
+    assert 'conflicts with the published line' in text, ('the explanation of the refusal was dropped', text[-600:])
+    assert 'not written to stderr' in text, ('no count of dropped lines', text[-400:])
+    log = f.p.log.read_text()
+    assert 'conflicts with the published line' in log, 'the adapter\'s explanation is not in the audit log'
+    print('PASS: R2 the explanation of a refusal and the count of dropped lines reach the client; the explanation is in the audit log', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_3_reread_failure(tmp):
+    """R3 (round 12): when the line cannot be read after a failed update, the landing fails with that cause instead of retrying."""
+    f = project_fixture(tmp, maintenance_every=1000, max_attempts=4)
+    hook = canonical_hook(f, f'[ "$1" = prepared ] || exit 0\nrm -f {f.canonical}/refs/heads/published\necho "refused, and the ref deleted" >&2\nexit 1\n')
+    try:
+        r = f.run_land(f.side('src/a.c', 'reread\n', 'reread'), 'src/a.c')
+    finally:
+        hook.unlink()
+    assert r.returncode == 1 and 'cannot be read' in r.stderr and 'max_attempts' not in r.stderr, (r.returncode, r.stderr[-500:])
+    print('PASS: R3 an unreadable line after a failed update is final with its own diagnostic', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_4_backoff_interruptible(tmp):
+    """R4 (round 12): a landing in a long rebuild backoff ends promptly when the project goes down; down drains."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000,
+                        daemon_env={'BUILD_SNAPSHOTTER_TEST_STEP': f'train-publish:{tmp}'})
+    land = f.start(f.side('src/b.c', 'backoff\n', 'backoff'), 'src/b.c')
+    try:
+        # Move the line just before each of seven publications: the rebuild backoff doubles to 5 s.
+        for n in range(1, 8):
+            wait_for(lambda: (f.tmp / f'train-publish.reached-{n}').exists() or land.poll() is not None, f'publication {n} not reached', 30)
+            tip = f.main()
+            moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
+            f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)
+            (f.tmp / f'train-publish.go-{n}').touch()
+        wait_for(lambda: any(json.loads(l).get('backoff') == 5_000_000_000 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l),
+                 'no 5 s backoff', 30)
+        started = time.monotonic()
+        down = f.d.client('down', 'p', timeout=60)
+        took = time.monotonic() - started
+        code, err = finish(land)
+    finally:
+        for n in range(1, 20):
+            (f.tmp / f'train-publish.go-{n}').touch()
+    assert down.returncode == 0 and took < 3, ('down waited for a landing in backoff', down.returncode, took, down.stderr[-300:])
+    assert code == 75 and 'down' in err, (code, err[-300:])
+    print(f'PASS: R4 down drained a landing in a 5 s backoff in {took:.1f}s; the landing exited 75', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_5_transient_publish_failure(tmp):
+    """R5 (round 12): an update that fails once with the line unmoved is retried and the verified candidate publishes."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    mark = f.tmp / 'refused-once'
+    hook = canonical_hook(f, f'[ "$1" = prepared ] || exit 0\n[ -e {mark} ] && exit 0\ntouch {mark}\necho "transient refusal" >&2\nexit 1\n')
+    tip = f.main()
+    try:
+        r = f.run_land(f.side('src/a.c', 'transient\n', 'transient'), 'src/a.c')
+    finally:
+        hook.unlink()
+    assert r.returncode == 0 and f.main() != tip and mark.exists(), (r.returncode, r.stderr[-400:])
+    assert len(re.findall(r'msg=attempt ', r.stderr)) == 1, 'the candidate was rebuilt instead of its publication retried'
+    print('PASS: R5 a transient update failure is retried with the same candidate and publishes', flush=True)
+    f.d.stop()
 
 
 @scenario

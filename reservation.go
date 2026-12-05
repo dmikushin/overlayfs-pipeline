@@ -225,8 +225,28 @@ func reserve(ctx context.Context, cfg *Config) (*heldTicket, error) {
 			announced = true
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			holders := q.holders(ahead[0])
+			testPause("reserve-timeout")
+			// Name the holder from a fresh scan under the queue lock: the
+			// ticket seen above may have been released since.
+			holders, changed := "unknown", false
+			_ = q.withLock(cfg, func() error {
+				live, err := q.scan()
+				if err != nil {
+					return err
+				}
+				for _, other := range live {
+					if other.seq < t.seq {
+						holders = q.holders(other.seq)
+						return nil
+					}
+				}
+				changed = true
+				return nil
+			})
 			t.release()
+			if changed {
+				return nil, refusal{fmt.Errorf("publication queue saturated: waited %s (publication_wait_seconds); the queue changed just now (the publisher ahead finished); retry", cfg.publicationWait())}
+			}
 			return nil, refusal{fmt.Errorf("publication queue saturated: waited %s (publication_wait_seconds) with %d publishers still ahead; the reservation is held by pids %s", cfg.publicationWait(), len(ahead), holders)}
 		}
 		time.Sleep(20 * time.Millisecond)

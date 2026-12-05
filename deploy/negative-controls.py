@@ -36,7 +36,7 @@ MUTANTS = {
     'no_descriptor_count': ('daemon.go', '!slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {', 'false {', ['daemon_project']),
     'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 1 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
                                ['review_r1_adapter_mode']),
-    'adapter_mode_from_arguments': ('project.go', 'return p.adapter(append([]string{"--land"}, positional...)...)', 'return p.adapter(positional...)', ['review_r1_adapter_mode']),
+    'adapter_mode_from_arguments': ('project.go', 'return p.adapter(ctx, append([]string{"--land"}, positional...)...)', 'return p.adapter(ctx, positional...)', ['review_r1_adapter_mode']),
     # R4 and project namespaces.
     'no_path_chmod': ('compose.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
     # R5: request supervisor.
@@ -68,6 +68,23 @@ MUTANTS = {
     'ctrunc_fds_not_taken': ('daemon.go', 'return req, files, fmt.Errorf("request carries more than %d descriptors in one message', 'return req, nil, fmt.Errorf("request carries more than %d descriptors in one message',
                              ['review_u1_truncated_fds_closed']),
     'sweep_ignores_projects': ('gc.go', '\troots = append(slices.Clone(roots), generations...)\n', '\t_ = generations\n', ['review_u3_stale_root']),
+    # Round 11.
+    'sigpipe_kills': ('main.go', '\tsignal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)\n', '', ['review_q1_client_descriptors']),
+    'stdout_unbuffered': ('ops.go', '\treturn b.buf.Write(p)\n}', '\treturn os.Stdout.Write(p)\n}', ['review_q1_client_descriptors']),
+    'adapter_stderr_direct': ('project.go', '\tcmd.Stdout, cmd.Stderr = clientStdout, buildOutput\n', '\tcmd.Stdout, cmd.Stderr = clientStdout, os.Stderr\n', ['review_q1_client_descriptors']),
+    'publish_failure_retried': ('train.go', 'const publishRetries = 3', 'const publishRetries = 1000000', ['review_q3_publish_failure_final']),
+    'rebuilds_unbounded': ('train.go', '\t\tif attempt > cfg.MaxAttempts {', '\t\tif false {', ['review_q3_rebuild_cap']),
+    'seed_output_direct': ('compose.go', '\t\t\t\tcmd.Stdout, cmd.Stderr = buildOutput, buildOutput', '\t\t\t\tcmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr', ['review_q1_client_descriptors']),
+    'reservation_no_rescan': ('reservation.go', '\t\t\t\tchanged = true\n\t\t\t\treturn nil\n\t\t\t})', '\t\t\t\tholders = q.holders(ahead[0])\n\t\t\t\treturn nil\n\t\t\t})', ['review_q4_reservation_diagnostic']),
+    'adapter_waits_for_pipes': ('project.go', '\tcmd.WaitDelay = time.Second\n', '', ['daemon_project']),
+    # Round 12.
+    'waitdelay_is_failure': ('project.go', '\tif errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {', '\tif false {', ['review_r12_1_orphaned_pipe']),
+    'decisive_not_resent': ('ops.go', '\t\t\tfor _, line := range w.decisive {\n\t\t\t\t_, _ = w.out.Write(line)\n\t\t\t}', '\t\t\t_ = w.decisive', ['review_r12_2_outcome_lines']),
+    'adapter_lines_not_audited': ('ops.go', '\t\t\t\tauditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))\n', '', ['review_r12_2_outcome_lines']),
+    'reread_failure_ignored': ('overlay-land.sh', '                now=$(git -C "$repo" rev-parse --verify "$ref") || {', '                now=$(git -C "$repo" rev-parse --verify "$ref") || true; [[ -n x ]] || {',
+                               ['review_r12_3_reread_failure']),
+    'backoff_not_interruptible': ('train.go', '\t\t\t\tif err := l.pause(backoff); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}', '\t\t\t\ttime.Sleep(backoff)', ['review_r12_4_backoff_interruptible']),
+    'transient_update_final': ('overlay-land.sh', '                exit 78\n', '                exit 1\n', ['review_r12_5_transient_publish_failure']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
@@ -110,7 +127,7 @@ MUTANTS = {
                             ['review_y1_up_behind_maintenance']),
     'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
-    'sweep_unbounded': ('gc.go', '\t\tif ctx.Err() != nil {\n\t\t\tresult.Left', '\t\tif false {\n\t\t\tresult.Left', ['review_y3_sweep_bound']),
+    'sweep_unbounded': ('gc.go', '\tbound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second\n', '\tbound := time.Hour\n', ['review_y3_sweep_bound']),
     'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
     # Round 9.
     'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),

@@ -95,7 +95,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 		}
 		if spec.Landing == nil || generation != "" {
 			published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-			fmt.Printf("project %s is up to date (epoch %d, published %s)\n", p.name, epoch, published)
+			fmt.Fprintf(clientStdout, "project %s is up to date (epoch %d, published %s)\n", p.name, epoch, published)
 			logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", false, "unchanged", true)
 			return nil
 		}
@@ -137,7 +137,9 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 					lease.Close()
 					return err
 				}
-				cmd.Stdout = os.Stderr
+				// The seed runs under the project's up lock: its output must not
+				// wait for the client.
+				cmd.Stdout, cmd.Stderr = buildOutput, buildOutput
 				logger.Info("seeding project", "project", p.name, "epoch", epoch, "tip", current)
 				if err := cmd.Run(); err != nil {
 					lease.Close()
@@ -197,9 +199,9 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			return err
 		}
 		if unchanged {
-			fmt.Printf("project %s is up to date (epoch %d, published %s)\n", p.name, epoch, now)
+			fmt.Fprintf(clientStdout, "project %s is up to date (epoch %d, published %s)\n", p.name, epoch, now)
 		} else {
-			fmt.Printf("project %s is up (epoch %d, published %s, seeded %t)\n", p.name, epoch, now, seeded)
+			fmt.Fprintf(clientStdout, "project %s is up (epoch %d, published %s, seeded %t)\n", p.name, epoch, now, seeded)
 		}
 		logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", seeded, "unchanged", unchanged)
 		return nil
@@ -248,6 +250,26 @@ func preparePath(path string) error {
 	}
 	return unix.Fchmod(fd, 0700)
 }
+
+// testStep, under BUILD_SNAPSHOTTER_TEST_STEP=NAME:DIR (tests only), stops
+// at the n-th pass of this process through NAME: it creates
+// DIR/NAME.reached-n and waits for DIR/NAME.go-n.
+func testStep(name string) {
+	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_STEP"), ":")
+	if !ok || at != name {
+		return
+	}
+	stepCount++
+	_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s.reached-%d", name, stepCount)), nil, 0600)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%s.go-%d", name, stepCount))); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+var stepCount int
 
 // testPause, under BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR (tests only),
 // creates DIR/NAME.reached and waits for DIR/NAME.release, so a test can
@@ -364,7 +386,7 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			}
 		}
 	}
-	fmt.Printf("project %s is down: train closed, %d snapshots released%s\n", name, removed, map[bool]string{true: ", canonical repository purged"}[purge])
+	fmt.Fprintf(clientStdout, "project %s is down: train closed, %d snapshots released%s\n", name, removed, map[bool]string{true: ", canonical repository purged"}[purge])
 	logger.Info("project down", "project", name, "released", removed, "purge", purge)
 	return nil
 }
@@ -432,11 +454,11 @@ func ps(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\tQUEUED")
+	fmt.Fprintln(clientStdout, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\tQUEUED")
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
 		if err != nil {
-			fmt.Printf("%s\tbroken: %v\n", name, err)
+			fmt.Fprintf(clientStdout, "%s\tbroken: %v\n", name, err)
 			continue
 		}
 		state := "up"
@@ -446,7 +468,7 @@ func ps(ctx context.Context, cfg *Config) error {
 		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		generation, _ := generationOf(ctx, p, records)
 		depth, _ := trainQueue(cfg, name).depth(cfg)
-		fmt.Printf("%s\t%s\t%d\t%s\t%s\t%d\n", name, state, p.state.Epoch, published, generation, depth)
+		fmt.Fprintf(clientStdout, "%s\t%s\t%d\t%s\t%s\t%d\n", name, state, p.state.Epoch, published, generation, depth)
 	}
 	return nil
 }
@@ -466,9 +488,9 @@ func showConfig(cfg *Config, name string) error {
 			return err
 		}
 		if len(names) > 1 {
-			fmt.Printf("# %s\n", n)
+			fmt.Fprintf(clientStdout, "# %s\n", n)
 		}
-		os.Stdout.Write(p.fileBytes())
+		clientStdout.Write(p.fileBytes())
 	}
 	return nil
 }
@@ -497,7 +519,7 @@ func logs(cfg *Config, name string) error {
 		lines = lines[len(lines)-200:]
 	}
 	for _, line := range lines {
-		fmt.Println(line)
+		fmt.Fprintln(clientStdout, line)
 	}
 	return scanner.Err()
 }
