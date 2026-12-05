@@ -3286,7 +3286,8 @@ def review_s4_slow_modules_stream(tmp):
     file.write_text(project_yml('p', f.warm))
     r, w = os.pipe()
     with open(file, 'rb') as project_file, open(os.devnull, 'r+b') as null:
-        sock = f.d.raw_fds(['up', '-file-fd', '3', '-modules-fd', '4'], [null.fileno()] * 3 + [project_file.fileno(), r])
+        sock = f.d.raw_fds(['up', '-file-fd', '3', '-objects-fd', '4', '-modules-fd', '5', '-tip', f.main()],
+                           [null.fileno()] * 3 + [project_file.fileno(), null.fileno(), r])
     os.close(r)
     os.write(w, b'x' * 100)  # then silence
     try:
