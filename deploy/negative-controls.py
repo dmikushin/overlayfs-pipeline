@@ -289,6 +289,7 @@ MUTANTS = {
     'xc_live_marker_without_repo': ('project.go', '\tlive, err := p.holdModulesIn(commit, repo)', '\tlive, err := p.holdModulesIn(commit, "")', ['exec_commit_submodules']),
     'xc_exit_status_flattened': ('project.go', '\tif code == 0 && terr != nil {\n\t\treturn fmt.Errorf("client: extract results into %s: %w", out, terr)\n\t}\n\treturn statusError(code)', '\tif code == 0 && terr != nil {\n\t\treturn fmt.Errorf("client: extract results into %s: %w", out, terr)\n\t}\n\treturn statusError(min(code, 1))', ['exec_commit_candidate']),
     'xc_private_repo_exposed': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {', '\t\tif d := os.Getenv("OVERLAY_LAND_EXEC_REPO"); d != "" {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: d, Writable: true})\n\t\t}\n\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {', ['exec_commit_candidate']),
+    'request_ns_private': ('supervisor.go', 'unix.MS_REC|unix.MS_SLAVE, ""); err != nil {', 'unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {', ['request_releases_host_unmounts']),
 }
 
 

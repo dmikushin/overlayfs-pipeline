@@ -5860,6 +5860,58 @@ def exec_commit_submodules(tmp):
     f.d.stop()
 
 
+
+@scenario
+def request_releases_host_unmounts(tmp):
+    """A request without a build (a landing held before its verification) does not keep a host FUSE mount that existed when it started: the host's unmount reaches the request's namespace. (Whether the FUSE daemon then exits also depends on every other namespace on the host, e.g. a live service's builds, so the check is on this test's own request namespaces.)"""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'train-before-verify'))
+    seeded(f)
+    d = f.tmp / 'fusemount'
+    for x in ('low', 'up', 'work', 'm'):
+        (d / x).mkdir(parents=True)
+    (d / 'low/f').write_text('f\n')
+    subprocess.run([WT_FUSE, '-o', f'lowerdir={d}/low,upperdir={d}/up,workdir={d}/work,threads=4', d / 'm'], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    daemon = fuse_pid(d / 'm')
+    landing = f.start(f.side('src/a.c', 'held\n', 'held'), 'src/a.c')
+
+    def own_holders():
+        """This test daemon's descendants in another mount namespace that list the mount."""
+        kids = {}
+        for q in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                kids.setdefault(int(open(f'/proc/{q}/stat').read().rsplit(')', 1)[1].split()[1]), []).append(int(q))
+            except (OSError, ValueError, IndexError):
+                continue
+        own, out, todo = os.readlink('/proc/self/ns/mnt'), [], [f.d.proc.pid]
+        while todo:
+            for c in kids.get(todo.pop(), []):
+                todo.append(c)
+                try:
+                    if os.readlink(f'/proc/{c}/ns/mnt') != own and str(d / 'm') in open(f'/proc/{c}/mountinfo').read():
+                        out.append(c)
+                except OSError:
+                    pass
+        return out
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-verify'), 'the landing did not reach its verification', 60)
+        held = own_holders()
+        assert held, 'control: the request\'s namespace has no copy of the mount (the test would show nothing)'
+        subprocess.run(['fusermount3', '-u', '-z', d / 'm'], check=True)
+        try:
+            wait_for(lambda: not own_holders(), 'x', 10)
+        except AssertionError:
+            raise AssertionError(f'the host\'s unmount did not reach the request namespaces of pids {own_holders()}')
+        print('PASS: a request holding a copy of a host FUSE mount loses it when the host unmounts it', flush=True)
+    finally:
+        release(tmp, 'train-before-verify')
+        landing.wait(120)
+        subprocess.run(['fusermount3', '-u', '-z', d / 'm'], capture_output=True)
+        if os.path.exists(f'/proc/{daemon}'):
+            os.kill(daemon, 9)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
