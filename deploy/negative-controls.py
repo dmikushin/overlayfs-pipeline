@@ -120,7 +120,7 @@ MUTANTS = {
     'mounts_unchecked': ('compose.go', '\t\tif err := checkMountIdentity(fd, dir, forbidden); err != nil {\n\t\t\tproblems = append(problems, err.Error())', '\t\tif err := error(nil); err != nil {\n\t\t\tproblems = append(problems, err.Error())', ['review_u1_mount_identity']),
     'live_pins_ignored': ('modules.go', '\troots := p.liveCommits()\n', '\tvar roots []string\n', ['review_t2_live_pins']),
     # Round 16.
-    'mount_symlinks_followed': ('isolation.go', 'Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})', 'Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: 0})', ['review_u1_mount_sources']),
+    'mount_symlinks_followed': ('isolation.go', '\t\tcase st.Mode&unix.S_IFMT != unix.S_IFDIR:', '\t\tcase false:', ['review_u1_mount_sources']),
     'allowed_mounts_ignored': ('project.go', 'if !slices.ContainsFunc(cfg.AllowedMounts, func(prefix string) bool { return dir == prefix || strings.HasPrefix(dir, prefix+"/") }) {', 'if false {', ['review_u1_mount_sources']),
     'live_marker_unlocked': ('modules.go', '\tlock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tdefer lock.Close()\n\tif err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {',
                              '\tif err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {', ['review_u2_live_marker_race']),
