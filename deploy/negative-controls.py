@@ -92,7 +92,7 @@ MUTANTS = {
     'build_shares_host_network': ('main.go', '\tif isolate != nil && !isolate.Network {', '\tif false {', ['review_p3_network']),
     'loopback_left_down': ('isolation.go', '\tif err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {', '\tif err := error(nil); err != nil {', ['review_p3_network']),
     'modules_not_sent': ('modules.go', '\t\terr := collectModulePacks(tw, gitDir, commit, old, "")', '\t\terr := collectModulePacks(tw, gitDir, commit, commit, "")', ['review_p1_submodules']),
-    'modules_not_checked': ('modules.go', '\treturn p.checkModules(p.repo, commit, "")', '\treturn nil', ['review_p1_missing_submodule_commit']),
+    'modules_not_checked': ('modules.go', '\treturn p.checkModules(repo, commit, "")', '\treturn nil', ['review_p1_missing_submodule_commit']),
     'submodules_from_remote': ('overlay-land.sh', '        git checkout -q --detach "$tip"\n        modules . ""\n        PIPELINE_TIP', '        git checkout -q --detach "$tip"\n        git submodule update -q --init --recursive\n        PIPELINE_TIP',
                                ['review_p1_submodules']),
     'verify_keeps_old_submodules': ('overlay-land.sh', '            git checkout -q --detach "$candidate"\n            modules . ""\n', '            git checkout -q --detach "$candidate"\n', ['review_p1_submodules']),
@@ -118,7 +118,7 @@ MUTANTS = {
     'no_minimal_root': ('isolation.go', '\t\tiso.MinimalRoot = true\n', '', ['review_t1_minimal_root']),
     'mounts_not_bound': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\t_ = dir', ['review_t1_minimal_root']),
     'mounts_unchecked': ('compose.go', '\t\tif err := checkMountIdentity(fd, dir, forbidden); err != nil {\n\t\t\tproblems = append(problems, err.Error())', '\t\tif err := error(nil); err != nil {\n\t\t\tproblems = append(problems, err.Error())', ['review_u1_mount_identity']),
-    'live_pins_ignored': ('modules.go', '\troots := p.liveCommits()\n', '\tvar roots []string\n', ['review_t2_live_pins']),
+    'live_pins_ignored': ('modules.go', '\troots := p.liveCommits()\n', '\tvar roots []liveCommit\n', ['review_t2_live_pins']),
     # Round 16.
     'mount_symlinks_followed': ('isolation.go', '\t\tcase st.Mode&unix.S_IFMT != unix.S_IFDIR:', '\t\tcase false:', ['review_u1_mount_sources']),
     'allowed_mounts_ignored': ('project.go', 'if !slices.ContainsFunc(cfg.AllowedMounts, func(prefix string) bool { return dir == prefix || strings.HasPrefix(dir, prefix+"/") }) {', 'if false {', ['review_u1_mount_sources']),
