@@ -3212,7 +3212,7 @@ def review_p5_sandbox_chown(tmp):
 def review_s1_path_claims(tmp):
     """S1 (round 14): no project may claim a build path or cache that equals, contains or lies inside another project's."""
     f = project_fixture(tmp, maintenance_every=1000)
-    cache_a = f.tmp / 'cache-a'
+    cache_a = f.tmp / 'caches' / 'a'
     file = f.tmp / 'p-cache.yml'
     file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache_a}\n'))
     good(f.d.client('up', '-f', str(file)))
@@ -3222,7 +3222,7 @@ def review_s1_path_claims(tmp):
         'cache = their build path': (f.tmp / 'warm-o2', f'  caches:\n    cc: {f.warm}\n'),
         'build path = their cache': (cache_a, ''),
         'cache inside their cache': (f.tmp / 'warm-o4', f'  caches:\n    cc: {cache_a}/sub\n'),
-        'cache around their paths': (f.tmp / 'warm-o5', f'  caches:\n    cc: {f.tmp}/around\n'),
+        'cache around their cache': (f.tmp / 'warm-o5', f'  caches:\n    cc: {f.tmp}/caches\n'),
         'build path inside their build path': (f.warm / 'inner', ''),
     }
     for i, (what, (path, extra)) in enumerate(cases.items()):

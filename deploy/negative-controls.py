@@ -118,6 +118,8 @@ MUTANTS = {
     'streams_read_under_lock': ('compose.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
                                 '\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
                                 ['review_s4_slow_modules_stream']),
+    'claims_unchecked': ('compose.go', '\t\t\t\tif overlaps(dir, their) {', '\t\t\t\tif false && overlaps(dir, their) {', ['review_s1_path_claims']),
+    'claims_unlocked': ('compose.go', '\tlock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")', '\tlock, err := os.Open(os.DevNull)', ['review_s1_path_claims']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

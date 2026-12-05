@@ -27,7 +27,7 @@ import (
 // activated only if the published line still is the tip it seeded; when a
 // landing published meanwhile, the new tip is seeded too. The seeded
 // snapshot stays leased until its epoch is recorded.
-func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip string) error {
+func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip string) (err error) {
 	if _, err := projectsDir(cfg); err != nil {
 		return err
 	}
@@ -44,6 +44,16 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	if err != nil {
 		return err
 	}
+	// Its directories are claimed before anything is created; a new project
+	// that does not come up gives its claim back.
+	if err := claim(cfg, spec); err != nil {
+		return err
+	}
+	defer func() {
+		if _, rerr := os.Stat(filepath.Join(cfg.Projects, spec.Project+".json")); err != nil && errors.Is(rerr, os.ErrNotExist) {
+			_ = os.Remove(claimPath(cfg, spec.Project))
+		}
+	}()
 	// The client's streams are read completely before any lock is taken.
 	var objects, modules *os.File
 	if objectsFD >= 0 {
@@ -414,7 +424,7 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			return err
 		}
 		defer mods.Close()
-		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir()}
+		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), claimPath(cfg, name)}
 		if p.file.Landing != nil {
 			for _, dir := range p.file.Landing.Caches {
 				paths = append(paths, dir)
@@ -582,4 +592,82 @@ func mentionsProject(line, name string) bool {
 		value, _ := record[key].(string)
 		return strings.HasPrefix(value, name+".") || strings.HasPrefix(value, "flat-"+name+".")
 	})
+}
+
+// claims returns the directories a project file claims (build path, caches).
+func claims(spec *projectFile) []string {
+	if spec.Landing == nil {
+		return nil
+	}
+	dirs := []string{filepath.Clean(spec.Landing.Path)}
+	for _, dir := range spec.Landing.Caches {
+		dirs = append(dirs, filepath.Clean(dir))
+	}
+	return dirs
+}
+
+func claimPath(cfg *Config, name string) string { return filepath.Join(cfg.Projects, name+".claim") }
+
+func overlaps(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+// claim records the directories a project file claims, refusing any that
+// equals, contains or lies inside another project's build path or cache. It
+// runs under the global projects lock, so two ups cannot both claim one
+// directory; a claim stays until down -purge.
+func claim(cfg *Config, spec *projectFile) error {
+	lock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	files, err := filepath.Glob(filepath.Join(cfg.Projects, "*.claim"))
+	if err != nil {
+		return err
+	}
+	claimed := map[string][]string{}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		var dirs []string
+		if err := json.Unmarshal(data, &dirs); err != nil {
+			return fmt.Errorf("up: read the claim %s: %w", file, err)
+		}
+		claimed[strings.TrimSuffix(filepath.Base(file), ".claim")] = dirs
+	}
+	// Projects recorded before claims existed claim what their file names.
+	if names, err := projectNames(cfg); err == nil {
+		for _, name := range names {
+			if _, ok := claimed[name]; !ok {
+				if p, err := loadProject(cfg, name); err == nil {
+					claimed[name] = claims(p.file)
+				}
+			}
+		}
+	}
+	mine := claims(spec)
+	var problems []string
+	for other, theirs := range claimed {
+		if other == spec.Project {
+			continue
+		}
+		for _, dir := range mine {
+			for _, their := range theirs {
+				if overlaps(dir, their) {
+					problems = append(problems, fmt.Sprintf("%s overlaps %s, claimed by project %s", dir, their, other))
+				}
+			}
+		}
+	}
+	if len(problems) != 0 {
+		return usageError{fmt.Errorf("up: %s", strings.Join(problems, "; "))}
+	}
+	data, err := json.Marshal(mine)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(claimPath(cfg, spec.Project), data)
 }
