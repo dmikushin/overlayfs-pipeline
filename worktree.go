@@ -221,7 +221,10 @@ func startWorktreeMaintenance(ctx context.Context, cfg *Config, self string) {
 				if err != nil || p.file.Worktree == nil {
 					continue
 				}
-				extendWorktreeChain(ctx, cfg, self, name)
+				// Each project on its own (coalesced per project): a stuck
+				// project, or its pending repeat, never delays another
+				// (review4_maintenance_bounded under load).
+				go extendWorktreeChain(ctx, cfg, self, name)
 			}
 		}
 	}()

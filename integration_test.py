@@ -4577,6 +4577,7 @@ def review4_maintenance_bounded(tmp):
     lock = os.open(f.tmp / 'layers/p/.lock', os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)  # p's chain is stuck
     try:
+        time.sleep(1.5)  # the periodic round is now inside p's maintenance; landings then queue a repeat
         for i in range(3):
             good(f.run_land(f.side('src/a.c', f'a{i + 2}\n', f'land {i}'), 'src/a.c'))
         time.sleep(3)
@@ -4591,8 +4592,12 @@ def review4_maintenance_bounded(tmp):
         f.git(qcanon, 'fetch', '-q', str(qsrc), qtip)
         f.git(qcanon, 'update-ref', 'refs/heads/published', qtip)
         chains = f.tmp / 'layers/q/chains'
-        wait_for(lambda: any(json.load(open(chains / n))['oid'] == qtip for n in os.listdir(chains)),
-                 'project q never caught up while p was stuck', 30)
+        try:
+            wait_for(lambda: any(json.load(open(chains / n))['oid'] == qtip for n in os.listdir(chains)),
+                     'project q never caught up while p was stuck', 12)
+        except AssertionError:
+            log = [l for l in f.d.err.read_text().splitlines() if 'worktree' in l or 'wtchain' in l]
+            raise AssertionError('project q never caught up while p was stuck; daemon log:\n' + '\n'.join(log[-40:]))
         print('PASS: project q\'s chain catches up while p\'s chain lock is held', flush=True)
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
