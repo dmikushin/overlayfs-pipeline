@@ -163,6 +163,11 @@ def beneath(root_fd, rel):
     return fd
 
 
+def strip_content(manifest):
+    """A manifest without the content hashes (as manifest(content=False))."""
+    return {p: v[:4] + ('',) + v[5:] for p, v in manifest.items()}
+
+
 def link_tree(src, dst):
     """DST as a copy of SRC made of hard links (directories new, with SRC's
     modes; files and symlinks linked, so no data is copied)."""
@@ -2046,8 +2051,12 @@ class Client:
             mtimes = self.layer_mtimes(base, env, chain)
             lap('ensure')
             # (1) Stage from the live view and verify it on its own mount.
+            # Content is hashed only for the decisive comparison (the frozen
+            # old stack against the new stack on its private mount); the early
+            # checks compare everything else (measured: each full hash of an
+            # OpenHRS view costs about 10 s).
             fp0 = self.fingerprint(old_upper)
-            view0 = self.manifest(wt)
+            view0 = self.manifest(wt, content=False)
             lap('manifest_live')
             ops, pinned = self.stage_and_verify(j, wt, old_upper, old_index, new_index, view0, mtimes)
             rec.update(upper_entries=len(ops), old_base=old['base'], whiteouts=sum(1 for o in ops if o[0] == 'wh'),
@@ -2075,10 +2084,11 @@ class Client:
             try:
                 ref = self.manifest(frozen)
                 ref_git = self.snapshot(frozen, self.git)
-                restaged = self.fingerprint(old_upper) != fp0 or ref != view0
+                restaged = self.fingerprint(old_upper) != fp0 or strip_content(ref) != view0
                 if restaged:
                     shutil.rmtree(upper_dir)
-                    ops, pinned = self.stage_and_verify(j, frozen, old_upper, old_index, new_index, ref, mtimes)
+                    ops, pinned = self.stage_and_verify(j, frozen, old_upper, old_index, new_index,
+                                                        strip_content(ref), mtimes)
             finally:
                 self.detach_and_wait(frozen)
                 os.rmdir(frozen)
@@ -2143,7 +2153,7 @@ class Client:
         os.makedirs(tmp, exist_ok=True)
         self.mount(tmp, j['lowers'], upper_dir)
         try:
-            diff = self.compare_views(view_manifest, self.manifest(tmp), self.upper_served(upper))
+            diff = self.compare_views(view_manifest, self.manifest(tmp, content=False), self.upper_served(upper))
         finally:
             self.detach_and_wait(tmp)
             os.rmdir(tmp)
