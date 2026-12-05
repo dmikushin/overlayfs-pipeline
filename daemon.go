@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
 	"runtime"
 	"slices"
@@ -197,7 +198,29 @@ func flagBefore(args []string, name string) bool {
 	return false
 }
 
-func daemon(ctx context.Context, cfg *Config, control string) error {
+func daemon(ctx context.Context, cfg *Config, control string) (err error) {
+	// Every way out says why: a stop by signal, a failure, or a plain return.
+	defer func() {
+		if err != nil {
+			logger.Error("daemon stopped by an error", "error", err)
+		} else {
+			logger.Info("daemon stopped")
+		}
+	}()
+	// SIGHUP (a terminal or session that went away) does not stop the
+	// service; SIGTERM and SIGINT stop it, logged with their name.
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(signals)
+	go func() {
+		for sig := range signals {
+			if sig == syscall.SIGHUP {
+				logger.Warn("SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)")
+				continue
+			}
+			logger.Info("daemon stopping", "signal", sig.String())
+		}
+	}()
 	if !absolute(control) {
 		return usageError{fmt.Errorf("daemon requires an absolute -control socket path, got %q", control)}
 	}
