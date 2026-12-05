@@ -100,6 +100,14 @@ if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
 fi
 if [[ -n $start ]]; then
     "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2; exit 1; }
+    # systemctl returns when the process has started (Type=simple), not when
+    # it listens: wait for the control socket (measured: a client 8 ms early
+    # found no socket).
+    for _ in $(seq 1 300); do
+        "${S[@]}" test -S "/run/$name/control.sock" && break
+        sleep 0.1
+    done
+    "${S[@]}" test -S "/run/$name/control.sock" || { "${S[@]}" journalctl -u "$name.service" --no-pager -n 20 >&2; say "the daemon did not listen within 30 s"; exit 1; }
     say "unit $name.service enabled and started"
 fi
 say "provisioned $name: control socket /run/$name/control.sock"
