@@ -13,6 +13,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Submodules travel like the main line: the client has every submodule
@@ -161,7 +164,10 @@ func (p *project) mirrorPath(modPath string) string {
 func (p *project) receiveModules(stream *os.File) error {
 	defer stream.Close()
 	tr := tar.NewReader(bufio.NewReader(stream))
-	for {
+	for entries := 0; ; entries++ {
+		if entries > maxModuleEntries {
+			return usageError{fmt.Errorf("receive submodules: more than %d entries", maxModuleEntries)}
+		}
 		header, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -217,4 +223,90 @@ func (p *project) checkModules(dir, commit, prefix string) error {
 		}
 	}
 	return nil
+}
+
+// maxSpoolBytes and maxModuleEntries bound what a client may send.
+const (
+	maxSpoolBytes    = 16 << 30
+	maxModuleEntries = 4096
+)
+
+// spool reads a client's stream into a temporary file under the projects
+// directory before any project lock is taken: a client that stalls is cut
+// off after idle (no byte for that long) and holds nothing meanwhile.
+func spool(cfg *Config, fd int, what string) (*os.File, error) {
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, fmt.Errorf("receive %s: %w", what, err)
+	}
+	src := os.NewFile(uintptr(fd), what)
+	defer src.Close()
+	dir := filepath.Join(cfg.Projects, ".incoming")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	dst, err := os.CreateTemp(dir, what+"-*")
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(dst.Name()) // anonymous: gone with the descriptor
+	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	buf := make([]byte, 1<<20)
+	var total int64
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(idle))
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if total += int64(n); total > maxSpoolBytes {
+				dst.Close()
+				return nil, usageError{fmt.Errorf("receive %s: more than %d bytes", what, int64(maxSpoolBytes))}
+			}
+			if _, err := dst.Write(buf[:n]); err != nil {
+				dst.Close()
+				return nil, fmt.Errorf("receive %s: %w", what, err)
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if errors.Is(rerr, os.ErrDeadlineExceeded) {
+			dst.Close()
+			return nil, refusal{fmt.Errorf("receive %s: the client sent nothing for %s (request_timeout_seconds); cut off", what, idle)}
+		}
+		if rerr != nil {
+			dst.Close()
+			return nil, fmt.Errorf("receive %s: %w", what, rerr)
+		}
+	}
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		dst.Close()
+		return nil, err
+	}
+	return dst, nil
+}
+
+// modulesLock serializes changes to a project's submodule mirrors (import,
+// collection, purge). Order: a project's up lock, if held, before it; it is
+// released before the maintenance, state and train locks are taken.
+func modulesLock(cfg *Config, name string, how int) (*os.File, error) {
+	return lockFile(cfg, "project-"+name+".modules.lock", how, cfg.publicationWait(), "project "+name+" modules")
+}
+
+// importModules stores a spooled submodule stream (if any) in the mirrors and
+// checks that commit's submodule commits are all there, under the modules
+// lock.
+func (p *project) importModules(modules *os.File, commit string) error {
+	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
+	if err != nil {
+		if modules != nil {
+			modules.Close()
+		}
+		return err
+	}
+	defer lock.Close()
+	if modules != nil {
+		if err := p.receiveModules(modules); err != nil {
+			return err
+		}
+	}
+	return p.checkModules(p.repo, commit, "")
 }

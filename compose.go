@@ -44,6 +44,19 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	if err != nil {
 		return err
 	}
+	// The client's streams are read completely before any lock is taken.
+	var objects, modules *os.File
+	if objectsFD >= 0 {
+		if objects, err = spool(cfg, objectsFD, "objects"); err != nil {
+			return err
+		}
+		defer objects.Close()
+	}
+	if modulesFD >= 0 {
+		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
+			return err
+		}
+	}
 	lock, err := upLock(cfg, spec.Project)
 	if err != nil {
 		return err
@@ -62,30 +75,26 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	}
 	old, oldErr := loadProject(cfg, spec.Project)
 	if _, err := os.Stat(p.repo); errors.Is(err, os.ErrNotExist) {
-		if objectsFD < 0 {
+		if objects == nil {
 			return usageError{fmt.Errorf("up: project %s is new; give its first published commit with --source REPO", spec.Project)}
 		}
-		if err := createCanonical(p.repo, os.NewFile(uintptr(objectsFD), "objects"), tip); err != nil {
+		if err := createCanonical(p.repo, objects, tip); err != nil {
 			return err
 		}
 		logger.Info("project created", "project", p.name, "tip", tip)
-	} else if objectsFD >= 0 {
-		os.NewFile(uintptr(objectsFD), "objects").Close()
+	} else if objects != nil {
 		fmt.Fprintf(os.Stderr, "up: project %s exists; --source ignored\n", p.name)
-	}
-	if modulesFD >= 0 {
-		if err := p.receiveModules(os.NewFile(uintptr(modulesFD), "modules")); err != nil {
-			return err
-		}
 	}
 	if spec.Landing != nil {
 		published, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		if err != nil {
 			return fmt.Errorf("up: read the published line of %s: %w", p.name, err)
 		}
-		if err := p.checkModules(p.repo, published, ""); err != nil {
+		if err := p.importModules(modules, published); err != nil {
 			return refusal{fmt.Errorf("up: %w (up --source from a checkout that has it)", err)}
 		}
+	} else if modules != nil {
+		modules.Close()
 	}
 	epoch, fresh := 1, true
 	if oldErr == nil {
@@ -400,6 +409,11 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		return err
 	}
 	if purge {
+		mods, err := modulesLock(cfg, name, unix.LOCK_EX)
+		if err != nil {
+			return err
+		}
+		defer mods.Close()
 		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir()}
 		if p.file.Landing != nil {
 			for _, dir := range p.file.Landing.Caches {

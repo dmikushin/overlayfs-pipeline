@@ -403,19 +403,26 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	if err := p.checkQuota(ctx); err != nil {
 		return err
 	}
+	// The client's streams are read completely first, holding no lock.
+	var objects, modules *os.File
 	if objectsFD >= 0 {
-		if err := receiveObjects(p.repo, os.NewFile(uintptr(objectsFD), "objects")); err != nil {
+		if objects, err = spool(cfg, objectsFD, "objects"); err != nil {
 			return err
 		}
 	}
 	if modulesFD >= 0 {
-		if err := p.receiveModules(os.NewFile(uintptr(modulesFD), "modules")); err != nil {
+		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
+			return err
+		}
+	}
+	if objects != nil {
+		if err := receiveObjects(p.repo, objects); err != nil {
 			return err
 		}
 	}
 	// Every submodule commit the change names must be in the mirrors before
 	// anything is built: the build has no other source for it.
-	if err := p.checkModules(p.repo, positional[0], ""); err != nil {
+	if err := p.importModules(modules, positional[0]); err != nil {
 		return err
 	}
 	return p.adapter(ctx, append([]string{"--land"}, positional...)...)

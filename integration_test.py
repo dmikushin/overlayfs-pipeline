@@ -1689,10 +1689,11 @@ def review_r10_pack_cleanup(tmp):
         sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [r])
     os.close(r)
     packdir = f.canonical / 'objects'
-    wait_for(lambda: list(packdir.rglob('tmp_pack_*')) or list(packdir.glob('incoming*')), 'index-pack did not start')
+    time.sleep(1)  # the service is reading the stream (spooled before anything is indexed)
     sock.close()
     os.close(w)
-    wait_for(lambda: not list(packdir.rglob('tmp_pack_*')) and not list(packdir.glob('incoming*')),
+    wait_for(lambda: not list(packdir.rglob('tmp_pack_*')) and not list(packdir.glob('incoming*'))
+             and not list((f.projects / '.incoming').glob('*')),
              f'temporary pack files left: {list(packdir.rglob("tmp_*")) + list(packdir.glob("incoming*"))}')
     print('PASS: R10 no temporary pack or quarantine directory survives a client that died during index-pack', flush=True)
 
@@ -3311,6 +3312,35 @@ def review_s4_slow_modules_stream(tmp):
         os.close(w)
         sock.close()
     print('PASS: S4 a stalled submodule stream holds no lock and is cut off', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s5_concurrent_mirror_fill(tmp):
+    """S5 (round 14): concurrent landings that fill the same (absent) submodule mirror all succeed."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    (src / 'lib' / 'lib.txt').write_text('lib-s5\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-s5')
+    base = git(src, 'rev-parse', 'HEAD')
+    commits = []
+    for i in range(8):  # each moves lib to the same new commit and changes its own file
+        git(src, 'checkout', '-q', '--detach', base)
+        (src / f'own{i}.txt').write_text(f'{i}\n')
+        git(src, 'add', f'own{i}.txt', 'lib')
+        git(src, 'commit', '-qm', f'own {i}')
+        commits.append(git(src, 'rev-parse', 'HEAD'))
+    for attempt in range(3):
+        shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
+        procs = [f.d.client('land', '-project', 'sm', c, cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                 for c in commits]
+        errs = [(p.wait(120), p.stderr.read()) for p in procs]
+        bad = [e[-300:] for code, e in errs if code not in (0, 1)]
+        bad += [e[-300:] for code, e in errs if code == 1 and 'already contained' not in e and 'mirror' in e.lower()]
+        assert not bad, ('a landing failed while others filled the same mirror', bad[:2])
+    print('PASS: S5 eight concurrent landings filling the same submodule mirror, three times: no failure from the mirror', flush=True)
     f.d.stop()
 
 

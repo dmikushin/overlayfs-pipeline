@@ -113,6 +113,10 @@ MUTANTS = {
     'host_run_visible': ('isolation.go', 'covers = append(covers, cover{Dir: "/run"}, cover{Dir: "/tmp", Writable: true})', 'covers = append(covers, cover{Dir: "/tmp", Writable: true})', ['review_s3_no_host_sockets']),
     'modules_thin_against_old': ('modules.go', '\t\trevs := l.commit + "\\n"\n\t\tprevious := before[l.path]', '\t\trevs := l.commit + "\\n"\n\t\tprevious := before[l.path]\n\t\tif previous != "" {\n\t\t\trevs += "^" + previous + "\\n"\n\t\t}',
                                  ['review_s7_mirror_lacks_old']),
+    'modules_unlocked': ('modules.go', '\tlock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)\n\tif err != nil {\n\t\tif modules != nil {', '\tlock, err := os.Open(os.DevNull)\n\tif err != nil {\n\t\tif modules != nil {',
+                         ['review_s5_concurrent_mirror_fill']),
+    'streams_read_under_lock': ('compose.go', '\t// The client\'s streams are read completely before any lock is taken.\n\tvar objects, modules *os.File\n\tif objectsFD >= 0 {',
+                                '\tvar objects, modules *os.File\n\tif early, err := upLock(cfg, spec.Project); err == nil {\n\t\tdefer early.Close()\n\t}\n\tif objectsFD >= 0 {', ['review_s4_slow_modules_stream']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
