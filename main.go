@@ -306,7 +306,13 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "list":
 		return list(ctx, sn, usageFlag)
 	case "sweep":
-		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { fmt.Println(name) })
+		// Names are printed after the sweep has released the maintenance
+		// lock: a caller that does not read them cannot hold everyone up.
+		var names []string
+		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { names = append(names, name) })
+		for _, name := range names {
+			fmt.Println(name)
+		}
 		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.Left, result.LeasesRemoved, apply)
 		return err
 	case "remove":

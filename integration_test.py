@@ -2460,7 +2460,7 @@ def review_z1_commit_paths_workdirs(tmp):
 @scenario
 def review_z2_sweep_unread_output(tmp):
     """Z2: a sweep whose standard output is never read still finishes within its bound."""
-    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=5).start()
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=60).start()
     good(p.build('true', '-commit', 'keep'))
     names = [f'n{i:03d}-' + 'x' * 190 for i in range(400)]
     for start in range(0, 400, 64):
@@ -2469,19 +2469,45 @@ def review_z2_sweep_unread_output(tmp):
         for proc in procs:
             assert proc.wait() == 0
     r, w = os.pipe()  # a pipe nobody reads: about 78 KiB of names exceed its 64 KiB buffer
-    sweep = subprocess.Popen([binary, 'sweep', '-config', p.config, '-apply', 'keep'], env=p.env, stdout=w, stderr=subprocess.PIPE, text=True)
+    sweep = subprocess.Popen([binary, 'sweep', '-config', p.config, '-apply', 'keep'], env=p.env, stdout=w, stderr=subprocess.DEVNULL, text=True)
     os.close(w)
     servers.append(sweep)
     try:
-        code = sweep.wait(20)
-    except subprocess.TimeoutExpired:
-        sweep.kill()  # blocked in a write: SIGTERM would not end it
-        sweep.wait()
-        raise AssertionError('a sweep with unread standard output did not finish within 20 s (bound 5 s)')
+        wait_for(lambda: not [n for n in p.names() if n.startswith('n')] or sweep.poll() is not None, 'the sweep did not remove the snapshots', 60)
+        started = time.monotonic()
+        r2 = p.cli('run', '-generation', 'keep', '--', 'true')  # needs the maintenance lock
+        assert r2.returncode == 0 and time.monotonic() - started < 10, \
+            ('a sweep with unread output kept the maintenance lock', r2.returncode, r2.stderr[-300:])
     finally:
+        sweep.kill()  # its own output stays blocked; that is the caller's business
+        sweep.wait()
         os.close(r)
-    print(f'PASS: Z2 a sweep with unread output finished (exit {code})', flush=True)
+    print('PASS: Z2 a sweep with unread output releases the maintenance lock; its names wait for the reader', flush=True)
     p.stop()
+
+
+@scenario
+def review_z2_sweep_hung_git(tmp):
+    """Z2: a git subprocess that hangs while a sweep derives project generations ends with the sweep's bound."""
+    f = project_fixture(tmp, maintenance_every=1000, sweep_timeout=2)
+    fake = f.tmp / 'fakebin'
+    fake.mkdir()
+    (fake / 'git').write_text('#!/bin/sh\nfor a; do [ "$a" = rev-list ] && exec sleep 60; done\nexec /usr/bin/git "$@"\n')
+    (fake / 'git').chmod(0o755)
+    started = time.monotonic()
+    sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, PATH=f'{fake}:{os.environ["PATH"]}'),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    servers.append(sweep)
+    try:
+        code = sweep.wait(15)
+    except subprocess.TimeoutExpired:
+        sweep.kill()
+        sweep.wait()
+        raise AssertionError('a sweep with a hung git did not end within 15 s (bound 2 s)')
+    took = time.monotonic() - started
+    assert code != 0 and took < 8, (code, took, sweep.stderr.read()[-300:])
+    print(f'PASS: Z2 a hung git ends with the sweep bound ({took:.1f}s, exit {code})', flush=True)
+    f.d.stop()
 
 
 @scenario

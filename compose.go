@@ -89,7 +89,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			if err != nil {
 				return err
 			}
-			if generation, err = generationOf(old, records); err != nil {
+			if generation, err = generationOf(ctx, old, records); err != nil {
 				return err
 			}
 		}
@@ -119,7 +119,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			if err != nil {
 				return err
 			}
-			generation, err := generationOf(&probe, records)
+			generation, err := generationOf(ctx, &probe, records)
 			if err != nil {
 				return err
 			}
@@ -444,7 +444,7 @@ func ps(ctx context.Context, cfg *Config) error {
 			state = "down"
 		}
 		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-		generation, _ := generationOf(p, records)
+		generation, _ := generationOf(ctx, p, records)
 		depth, _ := trainQueue(cfg, name).depth(cfg)
 		fmt.Printf("%s\t%s\t%d\t%s\t%s\t%d\n", name, state, p.state.Epoch, published, generation, depth)
 	}

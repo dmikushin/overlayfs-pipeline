@@ -112,6 +112,12 @@ MUTANTS = {
                               ['review_y1_up_behind_maintenance']),
     'sweep_unbounded': ('gc.go', '\t\tif ctx.Err() != nil {\n\t\t\tresult.Left', '\t\tif false {\n\t\t\tresult.Left', ['review_y3_sweep_bound']),
     'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
+    # Round 9.
+    'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
+    'generation_git_unbounded': ('project.go', 'out, err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := exec.Command("git", "-C", p.repo, "rev-list"',
+                                 ['review_z2_sweep_hung_git']),
+    'bounded_sweep_no_stamp': ('gc.go', '\t\t\t_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))\n', '',
+                               ['review_z3_bounded_sweep_stamp']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10

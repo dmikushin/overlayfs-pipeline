@@ -72,7 +72,7 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 	// A project's published line protects the snapshot of its tip (or its
 	// nearest first-parent ancestor with one), derived here from the canonical
 	// repository, so no stale named root can expose it.
-	generations, err := projectGenerations(cfg, plan.records)
+	generations, err := projectGenerations(ctx, cfg, plan.records)
 	if err != nil {
 		return nil, err
 	}
@@ -204,9 +204,11 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 	}
 	defer lock.Close()
 	// Everything waits for the maintenance lock a sweep holds, so a sweep is
-	// bounded: past sweep_timeout_seconds it stops removing (RPCs included),
-	// releases the lock and reports what it left (exit 75); the next sweep
-	// continues.
+	// bounded: past sweep_timeout_seconds it stops removing (snapshot RPCs and
+	// git subprocesses included), releases the lock and reports what it left
+	// (exit 75); the next sweep continues. Not bounded: local filesystem
+	// calls (record, lock and lease files), which do not hang on a healthy
+	// filesystem.
 	bound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second
 	ctx, cancelBound := context.WithTimeout(ctx, bound)
 	defer cancelBound()
@@ -239,6 +241,8 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 		if ctx.Err() != nil {
 			result.Left = len(plan.order) - result.Removed - result.Failed
 			logger.Warn("sweep stopped at its bound", "sweep_timeout_seconds", cfg.SweepTimeoutSeconds, "removed", result.Removed, "left", result.Left)
+			// It did work: the stamp keeps admissions from sweeping on every build.
+			_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))
 			return result, refusal{fmt.Errorf("sweep stopped after sweep_timeout_seconds=%d: removed %d, left %d eligible snapshots for the next sweep",
 				cfg.SweepTimeoutSeconds, result.Removed, result.Left)}
 		}
@@ -354,7 +358,7 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 	if err != nil {
 		return err
 	}
-	generations, err := projectGenerations(cfg, records)
+	generations, err := projectGenerations(ctx, cfg, records)
 	if err != nil {
 		return err
 	}
