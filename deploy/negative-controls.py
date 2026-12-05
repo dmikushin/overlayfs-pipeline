@@ -110,7 +110,7 @@ MUTANTS = {
     'streams_read_under_lock': ('compose.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
                                 '\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
                                 ['review_s4_slow_modules_stream']),
-    'claims_unchecked': ('compose.go', '\t\t\t\tif overlaps(dir, their) {', '\t\t\t\tif false && overlaps(dir, their) {', ['review_s1_path_claims']),
+    'claims_unchecked': ('compose.go', '\t\t\t\t} else if overlaps(dir, their) {', '\t\t\t\t} else if false && overlaps(dir, their) {', ['review_s1_path_claims']),
     'claims_unlocked': ('compose.go', '\tlock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")', '\tlock, err := os.Open(os.DevNull)', ['review_s1_path_claims']),
     'pins_never_collected': ('gc.go', '\t\t\t\t\tif n, err := p.collectPins(); err != nil {', '\t\t\t\t\tif n, err := len(p.name)*0, error(nil); err != nil {', ['review_s6_pins_collected']),
     'pins_tip_dropped': ('modules.go', '\t\t\tif used[modPath][oid] || time.Since', '\t\t\tif _, _ = used, modPath; time.Since', ['review_s6_pins_collected']),
