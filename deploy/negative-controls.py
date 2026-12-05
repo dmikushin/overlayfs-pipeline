@@ -285,7 +285,7 @@ MUTANTS = {
     'xc_schema_unpaired': ('daemon.go', '\t\trequires: map[string][]string{"commit": {"objects-fd"}, "objects-fd": {"commit"}, "modules-fd": {"objects-fd"}},\n\t\tfdFlags:  []string{"objects-fd", "modules-fd"}},', '\t},', ['exec_commit_refusals']),
     'xc_schema_any_commit': ('daemon.go', '"project": projectName, "commit": oidPattern,', '"project": projectName, "commit": regexp.MustCompile(`.`),', ['exec_commit_refusals']),
     'xc_no_generation_falls_back': ('overlay-land.sh', '            say "no snapshot ${snap}<oid> for any of the 256 first-parent ancestors of $commit; rebase it onto the published line (or run up to seed the project)"\n            exit 1', '            gen=$(git -C "$repo" rev-parse --verify "$ref")', ['exec_commit_refusals']),
-    'xc_no_module_import': ('project.go', '\tif err := p.importModulesIn(modules, commit, repo); err != nil {', '\tif err := p.importModulesIn(nil, commit, p.repo); err != nil && false {', ['exec_commit_submodules']),
+    'xc_no_module_import': ('project.go', '\tif err := p.importModulesIn(modules, commit, repo); err != nil {', '\tif modules != nil {\n\t\tmodules.Close()\n\t}\n\tif err := p.importModulesIn(nil, commit, repo); err != nil {', ['exec_commit_submodules']),
     'xc_live_marker_without_repo': ('project.go', '\tlive, err := p.holdModulesIn(commit, repo)', '\tlive, err := p.holdModulesIn(commit, "")', ['exec_commit_submodules']),
 }
 
