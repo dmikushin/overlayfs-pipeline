@@ -344,7 +344,13 @@ func (iso *isolation) pivot() error {
 		} else if err := os.MkdirAll(target, 0755); err != nil {
 			return err
 		}
-		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		// A declared mount is bound alone (no MS_REC): a mount placed inside
+		// it later is not carried into the build.
+		flags := uintptr(unix.MS_BIND | unix.MS_REC)
+		if src.Mount {
+			flags = unix.MS_BIND
+		}
+		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", flags, ""); err != nil {
 			return fmt.Errorf("mount worker: bind %s into the build's root: %w", src.Dir, err)
 		}
 		if !src.Writable {
@@ -466,4 +472,41 @@ func checkMountIdentity(fd int, dir string, forbidden []string) error {
 		}
 	}
 	return nil
+}
+
+// rootOnly refuses a directory unless it and every ancestor is a real
+// directory (no symlink) owned by root and writable by no one else: then only
+// the operator can place, rename or replace anything there, and nothing the
+// pipeline must hide can be moved inside it later.
+//
+// strict demands uid 0. Without strict (inside a request's user namespace,
+// where root appears as the overflow uid) any owner but the service itself
+// passes; the daemon checks the allowed_mounts prefixes strictly at start.
+func rootOnly(dir string, strict bool) error {
+	if !absolute(dir) && dir != "/" {
+		return fmt.Errorf("%s is not an absolute canonical path", dir)
+	}
+	path := "/"
+	parts := strings.Split(strings.TrimPrefix(dir, "/"), "/")
+	if dir == "/" {
+		parts = nil
+	}
+	for i := 0; ; i++ {
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		switch {
+		case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+			return fmt.Errorf("%s is not a directory (a symlink?); only root may place material there", path)
+		case strict && st.Uid != 0 || !strict && int(st.Uid) == os.Geteuid():
+			return fmt.Errorf("%s belongs to uid %d; only root may place material there", path, st.Uid)
+		case st.Mode&0o022 != 0:
+			return fmt.Errorf("%s is writable by group or others (mode %o); only root may place material there", path, st.Mode&0o7777)
+		}
+		if i == len(parts) {
+			return nil
+		}
+		path = filepath.Join(path, parts[i])
+	}
 }

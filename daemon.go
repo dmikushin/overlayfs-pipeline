@@ -221,6 +221,12 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			logger.Info("daemon stopping", "signal", sig.String())
 		}
 	}()
+	// Only operator-placed material may ever be mounted into builds.
+	for _, prefix := range cfg.AllowedMounts {
+		if err := rootOnly(prefix, true); err != nil {
+			return usageError{fmt.Errorf("daemon: allowed_mounts entry %s: %v", prefix, err)}
+		}
+	}
 	if !absolute(control) {
 		return usageError{fmt.Errorf("daemon requires an absolute -control socket path, got %q", control)}
 	}

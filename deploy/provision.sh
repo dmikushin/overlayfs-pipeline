@@ -111,3 +111,5 @@ if [[ -n $start ]]; then
     say "unit $name.service enabled and started"
 fi
 say "provisioned $name: control socket /run/$name/control.sock"
+[[ $name == overlayfs-pipeline ]] ||
+    say "clients of this instance set BUILD_SNAPSHOTTER_CONTROL=/run/$name/control.sock (the CLI's default is /run/overlayfs-pipeline/control.sock)"

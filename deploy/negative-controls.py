@@ -127,6 +127,9 @@ MUTANTS = {
     'operator_sees_claims': ('isolation.go', '\t\t\t\tif current == "" {\n\t\t\t\t\tro = append(ro, dirs...)', '\t\t\t\tif false {\n\t\t\t\t\tro = append(ro, dirs...)', ['review_u3_operator_run']),
     'operator_sees_control': ('isolation.go', '\tif absolute(c.Control) {\n\t\tro = append(ro, filepath.Dir(c.Control))', '\tif false {\n\t\tro = append(ro, filepath.Dir(c.Control))', ['review_u3_operator_run']),
     'hook_caches_unnamed': ('project.go', '\t\tenv = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+dir)', '\t\t_, _ = name, dir', ['review_u4_hook_environment']),
+    # Round 17.
+    'allowed_prefix_unchecked': ('daemon.go', '\t\tif err := rootOnly(prefix, true); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts']),
+    'mount_chain_unchecked': ('compose.go', '\t\tif err := rootOnly(dir, false); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

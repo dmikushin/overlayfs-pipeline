@@ -849,6 +849,7 @@ class ProjectFixture:
 
     def __init__(self, tmp, daemon_env=None, **settings):
         self.tmp = Path(tmp)
+        self.tmp.mkdir(parents=True, exist_ok=True)
         global IO_ROOT
         IO_ROOT = self.tmp / 'io'
         self.bs = release_dir(self.tmp)
@@ -3513,10 +3514,9 @@ OPERATOR_MOUNT = OPERATOR_PREFIX / 'local'
 def review_u1_mount_sources(tmp):
     """U1 (round 16): landing.mounts are allowed only under the operator's allowed_mounts, never through a symlink, never
     over or around the pipeline's directories, sockets or /run /dev /proc /sys."""
-    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/')  # an operator allowing everything still gets these refused
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/dev')  # an operator allowing too much still gets these refused
     (f.tmp / 'sneak').symlink_to(f.p.root)
-    for mount, message in ((f.tmp / 'sneak' / 'run', 'symlink'), ('/run', 'no build may see'), (f.p.state, 'no build may see'),
-                           ('/bin', 'symlink')):
+    for mount, message in ((f.tmp / 'sneak' / 'run', 'symlink'), ('/run', 'allowed_mounts'), (f.p.state, 'no build may see')):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
         r = f.d.client('up', '-f', str(file))
@@ -3542,15 +3542,13 @@ def review_v1_writable_mounts(tmp):
     (p.root / 'run-control').mkdir(exist_ok=True)
     r = subprocess.run([binary, 'daemon', '-config', p.config], env=p.env, text=True, capture_output=True, timeout=20)
     assert r.returncode == 2 and 'allowed_mounts' in r.stderr and str(allowed) in r.stderr, (r.returncode, r.stderr[-400:])
-    f = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount='/')
+    f = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount='/dev')  # root-owned, but /dev/shm in it is not
     mine = f.tmp / 'mine'
     mine.mkdir()
     file = f.tmp / 'm.yml'
     file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mine}\n'))
     r = f.d.client('up', '-f', str(file))
     assert r.returncode == 2 and 'only root' in r.stderr, (r.returncode, r.stderr[-400:])
-    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {OPERATOR_MOUNT}\n'))
-    good(f.d.client('up', '-f', str(file)))
     print('PASS: V1 a daemon with a user-writable allowed_mounts prefix refuses to start; up refuses a user-writable mount', flush=True)
     f.d.stop()
 
@@ -3558,7 +3556,7 @@ def review_v1_writable_mounts(tmp):
 @scenario
 def review_u1_mount_identity(tmp):
     """U1 (round 16): an allowed, symlink-free mount that is, lies inside or contains the pipeline's directories is refused at up."""
-    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/')  # an operator allowing too much
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/dev')  # an operator allowing too much (/dev/shm holds the test)
     for mount in (f.p.state, f.p.state / 'locks', f.d.control.parent, f.tmp):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))

@@ -685,6 +685,9 @@ func claim(cfg *Config, spec *projectFile) error {
 			problems = append(problems, err.Error())
 		}
 		unix.Close(fd)
+		if err := rootOnly(dir, false); err != nil {
+			problems = append(problems, fmt.Sprintf("landing.mounts %s: %v", dir, err))
+		}
 	}
 	testPause("claim-checked")
 	if len(problems) != 0 {
