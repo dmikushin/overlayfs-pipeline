@@ -116,9 +116,8 @@ MUTANTS = {
     'pins_tip_dropped': ('modules.go', '\t\t\tif used[modPath][oid] || time.Since', '\t\t\tif _, _ = used, modPath; time.Since', ['review_s6_pins_collected']),
     # Round 15.
     'no_minimal_root': ('isolation.go', '\t\tiso.MinimalRoot = true\n', '', ['review_t1_minimal_root']),
-    'mounts_not_bound': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir})', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\t_ = dir', ['review_t1_minimal_root']),
-    'mounts_unchecked': ('project.go', '\t\t\tfor _, own := range pipelineDirs(cfg) {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts', '\t\t\tfor _, own := range []string{} {\n\t\t\t\tif overlapsDir(dir, own) {\n\t\t\t\t\tproblems = append(problems, fmt.Sprintf("landing.mounts',
-                         ['review_t1_minimal_root']),
+    'mounts_not_bound': ('isolation.go', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})', '\t\tfor _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {\n\t\t\t_ = dir', ['review_t1_minimal_root']),
+    'mounts_unchecked': ('compose.go', '\t\tif err := checkMountIdentity(fd, dir, forbidden); err != nil {\n\t\t\tproblems = append(problems, err.Error())', '\t\tif err := error(nil); err != nil {\n\t\t\tproblems = append(problems, err.Error())', ['review_u1_mount_identity']),
     'live_pins_ignored': ('modules.go', '\troots := p.liveCommits()\n', '\tvar roots []string\n', ['review_t2_live_pins']),
     # Round 16.
     'mount_symlinks_followed': ('isolation.go', 'Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})', 'Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: 0})', ['review_u1_mount_sources']),

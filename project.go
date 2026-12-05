@@ -158,11 +158,6 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 				problems = append(problems, fmt.Sprintf("landing.mounts entry %q is not under an operator-allowed prefix (config allowed_mounts: %s)", dir, strings.Join(cfg.AllowedMounts, " ")))
 				continue
 			}
-			for _, own := range pipelineDirs(cfg) {
-				if overlapsDir(dir, own) {
-					problems = append(problems, fmt.Sprintf("landing.mounts entry %q overlaps the pipeline's directory %s", dir, own))
-				}
-			}
 		}
 		for _, hook := range []struct{ key, value string }{{"seed", l.Seed}, {"verify", l.Verify}} {
 			if hook.value == "" || path.IsAbs(hook.value) || path.Clean(hook.value) != hook.value || slices.Contains(strings.Split(hook.value, "/"), "..") {

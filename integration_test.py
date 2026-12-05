@@ -3539,6 +3539,19 @@ def review_u1_mount_sources(tmp):
 
 
 @scenario
+def review_u1_mount_identity(tmp):
+    """U1 (round 16): an allowed, symlink-free mount that is, lies inside or contains the pipeline's directories is refused at up."""
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount=Path(tmp))  # an operator allowing too much
+    for mount in (f.p.state, f.p.state / 'locks', f.d.control.parent, f.tmp):
+        file = f.tmp / 'm.yml'
+        file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 2 and 'which no build may see' in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
+    print('PASS: U1 mounts equal to, inside or around the pipeline\'s directories are refused by identity', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_u2_live_marker_race(tmp):
     """U2 (round 16): a sweep between a landing's creating its live marker and locking it does not remove the marker."""
     f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1,
