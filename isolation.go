@@ -253,6 +253,17 @@ func isolateNetwork() error {
 	return nil
 }
 
+// resolverDirs are the host directories under /run a network build gets for
+// name resolution: exactly /run/systemd/resolve. The target of
+// /etc/resolv.conf (TARGET, possibly relative) is never followed and widens
+// nothing: a target elsewhere under /run/systemd (whose other entries are
+// io.systemd.Manager, notify and credentials sockets) or outside it is not
+// exposed; only a target inside /run/systemd/resolve resolves in the build.
+func resolverDirs(target string) []string {
+	_ = target
+	return []string{"/run/systemd/resolve"}
+}
+
 // pivot builds the minimal root of a project build and makes it the root of
 // this mount namespace; the old root is detached. Every source is opened
 // (O_PATH) before the new root's tmpfs exists, then bound from
@@ -317,21 +328,12 @@ func (iso *isolation) pivot() error {
 	// Name resolution with the host network: the host's /etc/resolv.conf is
 	// commonly a symlink into /run/systemd/resolve, and nss `resolve` talks
 	// to systemd-resolved through its socket there; the build's /run is
-	// private, so that directory (and the directory of resolv.conf's target,
-	// if it lies under /run/systemd) is bound read-only. The target is
-	// resolved here, never followed: a target outside /etc and /run/systemd
-	// is not exposed. Without the network, nothing of the host's /run.
+	// private, so exactly that directory is bound read-only, whatever
+	// resolv.conf points to (resolverDirs). Without the network, nothing of
+	// the host's /run.
 	if iso.Network {
-		dirs := []string{"/run/systemd/resolve"}
-		if target, err := os.Readlink("/etc/resolv.conf"); err == nil {
-			if !filepath.IsAbs(target) {
-				target = filepath.Join("/etc", target)
-			}
-			target = filepath.Clean(target)
-			if dir := filepath.Dir(target); strings.HasPrefix(dir+"/", "/run/systemd/") && !slices.Contains(dirs, dir) {
-				dirs = append(dirs, dir)
-			}
-		}
+		target, _ := os.Readlink("/etc/resolv.conf")
+		dirs := resolverDirs(target)
 		for _, dir := range dirs {
 			fd, err := openNoSymlinks(dir)
 			if errors.Is(err, unix.ENOENT) {

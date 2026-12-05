@@ -117,3 +117,15 @@ func TestAcquireLeaseBounded(t *testing.T) {
 		t.Fatalf("held lease file missing: %v", err)
 	}
 }
+
+// Only /run/systemd/resolve is ever exposed for name resolution, whatever
+// /etc/resolv.conf points to (release review: a target /run/systemd/x would
+// have bound all of /run/systemd).
+func TestResolverDirs(t *testing.T) {
+	for _, target := range []string{"/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolv.conf", "../run/systemd/resolv.conf",
+		"/run/systemd/x/resolv.conf", "/run/NetworkManager/resolv.conf", "/run/resolv.conf", "resolv.conf.local", ""} {
+		if got := resolverDirs(target); len(got) != 1 || got[0] != "/run/systemd/resolve" {
+			t.Errorf("resolverDirs(%q) = %v, want only /run/systemd/resolve", target, got)
+		}
+	}
+}
