@@ -194,9 +194,12 @@ if [[ ${1:-} == --phase ]]; then
         # Nothing in the locked section writes to the client: its messages and
         # git's are captured and replayed after both locks are released, so a
         # client that does not read cannot keep the locks.
-        status=0
+        # Not `messages=$(...) || status=$?`: in an || list bash ignores errexit
+        # inside the subshell, so a failed record read would read as "down".
+        set +e
         messages=$(
         (
+            set -e  # a command substitution does not inherit errexit
             flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {
                 say "the maintenance lock stayed busy for $OVERLAY_LAND_LOCK_TIMEOUT s (lock_timeout_seconds); publication retried"
                 exit 75
@@ -220,7 +223,9 @@ if [[ ${1:-} == --phase ]]; then
                 exit 75
             }
         ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK" 2>&1
-        ) || status=$?
+        )
+        status=$?
+        set -e
         [[ -z $messages ]] || printf '%s\n' "$messages" >&2 || true
         (( status == 0 )) || exit "$status"
         say "published $candidate (snapshot ${snap}$candidate)"

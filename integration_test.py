@@ -271,8 +271,9 @@ def build_cache_publication_gc(tmp):
         client.wait()
         assert select.select([client.stdout], [], [], 5)[0], 'namespace survived client SIGKILL'
         assert client.stdout.read() == ''
-        refused(cli('remove', '-apply', active), 'refuses non-committed', code=1)
-        assert p.names() == before | {active}
+        if not via_daemon:  # through the daemon its reaper may already have removed the abandoned snapshot
+            refused(cli('remove', '-apply', active), 'refuses non-committed', code=1)
+            assert p.names() == before | {active}
         good(cli('sweep', '-apply', parent))
         assert p.names() == before
         assert not list((p.state / 'leases').glob('build-*.lease')), 'abandoned lease file survived sweep'

@@ -74,6 +74,8 @@ MUTANTS = {
                   ['review_z5b_published_despite_stderr']),
     'replay_fatal': ('overlay-land.sh', '[[ -z $messages ]] || printf \'%s\\n\' "$messages" >&2 || true', '[[ -z $messages ]] || printf \'%s\\n\' "$messages" >&2',
                      ['review_z5b_refused_despite_stderr']),
+    'publish_section_errexit_off': ('overlay-land.sh', '            set -e  # a command substitution does not inherit errexit\n', '', ['review_y2_unreadable_record']),
+    'publish_capture_in_or_list': ('overlay-land.sh', '        )\n        status=$?\n        set -e\n', '        ) || status=$?\n        set -e\n', ['review_y2_unreadable_record']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
