@@ -1,0 +1,225 @@
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// Submodules travel like the main line: the client has every submodule
+// commit in its own .git/modules, so `up --source` and `land` send packs of
+// the submodule commits a commit names, as one tar stream on a descriptor
+// (an entry <path>.pack per submodule, nested paths joined with /). The
+// service keeps one bare mirror per submodule path, projects/<p>.modules/
+// <path>.git (service-owned, group-readable), and seed, verify and exec
+// check submodules out from those mirrors only: no network, no credentials.
+
+// gitlink is one submodule entry of a commit's tree.
+type gitlink struct{ path, name, commit string }
+
+var oidLine = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+
+func gitIn(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git -C %s %s: %w: %s", dir, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimRight(string(out), "\n"), nil
+}
+
+// gitlinks lists the submodules a commit of the repository at dir names,
+// with their names from that commit's .gitmodules.
+func gitlinks(dir, commit string) ([]gitlink, error) {
+	out, err := gitIn(dir, "ls-tree", "-r", "-z", commit)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]string{}
+	if config, err := gitIn(dir, "config", "--blob", commit+":.gitmodules", "--get-regexp", `^submodule\..*\.path$`); err == nil {
+		for _, line := range strings.Split(config, "\n") {
+			key, value, ok := strings.Cut(line, " ")
+			if ok {
+				names[value] = strings.TrimSuffix(strings.TrimPrefix(key, "submodule."), ".path")
+			}
+		}
+	}
+	var links []gitlink
+	for _, entry := range strings.Split(out, "\x00") {
+		meta, file, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 3 || fields[0] != "160000" {
+			continue
+		}
+		name := names[file]
+		if name == "" {
+			name = file
+		}
+		links = append(links, gitlink{path: file, name: name, commit: fields[2]})
+	}
+	return links, nil
+}
+
+// collectModulePacks writes, into tw, packs of the submodule commits that
+// commit (in the repository whose git dir is gitDir) names, recursively;
+// with old (the parent commit), only submodules whose commit changed, and
+// only what the old commit lacks.
+func collectModulePacks(tw *tar.Writer, gitDir, commit, old, prefix string) error {
+	links, err := gitlinks(gitDir, commit)
+	if err != nil {
+		return err
+	}
+	before := map[string]string{}
+	if old != "" {
+		if prev, err := gitlinks(gitDir, old); err == nil {
+			for _, l := range prev {
+				before[l.path] = l.commit
+			}
+		}
+	}
+	for _, l := range links {
+		if old != "" && before[l.path] == l.commit {
+			continue
+		}
+		moduleDir := filepath.Join(gitDir, "modules", l.name)
+		if _, err := os.Stat(moduleDir); err != nil {
+			continue // the service names what is missing
+		}
+		if _, err := gitIn(moduleDir, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
+			continue
+		}
+		revs := l.commit + "\n"
+		previous := before[l.path]
+		if previous != "" {
+			if _, err := gitIn(moduleDir, "cat-file", "-e", previous+"^{commit}"); err == nil {
+				revs += "^" + previous + "\n"
+			} else {
+				previous = ""
+			}
+		}
+		pack := exec.Command("git", "-C", moduleDir, "pack-objects", "--stdout", "--revs", "-q")
+		pack.Stdin = strings.NewReader(revs)
+		var data bytes.Buffer
+		pack.Stdout, pack.Stderr = &data, os.Stderr
+		if err := pack.Run(); err != nil {
+			return fmt.Errorf("client: pack submodule %s%s at %s: %w", prefix, l.path, l.commit, err)
+		}
+		header := &tar.Header{Name: prefix + l.path + ".pack", Mode: 0644, Size: int64(data.Len()), Typeflag: tar.TypeReg,
+			PAXRecords: map[string]string{"OVERLAY.commit": l.commit}}
+		if err := tw.WriteHeader(header); err != nil {
+			return err
+		}
+		if _, err := tw.Write(data.Bytes()); err != nil {
+			return err
+		}
+		if err := collectModulePacks(tw, moduleDir, l.commit, previous, prefix+l.path+"/"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// modulePacks returns a pipe carrying the tar stream of submodule packs for
+// commit (old: its parent for a landing, "" for a whole tree).
+func modulePacks(repoDir, commit, old string) (*os.File, func() error, error) {
+	gitDir, err := gitIn(repoDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return nil, nil, err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		tw := tar.NewWriter(w)
+		err := collectModulePacks(tw, gitDir, commit, old, "")
+		if cerr := tw.Close(); err == nil {
+			err = cerr
+		}
+		w.Close()
+		done <- err
+	}()
+	return r, func() error { return <-done }, nil
+}
+
+// mirrorPath is the service's mirror of the submodule at path (relative to
+// the project's top, nested paths joined with /).
+func (p *project) mirrorPath(modPath string) string {
+	return filepath.Join(p.modulesDir(), filepath.FromSlash(modPath)+".git")
+}
+
+// receiveModules stores the submodule packs of a tar stream in the
+// project's mirrors, each received like the main line (quarantine), and
+// keeps every received commit referenced so it is never pruned.
+func (p *project) receiveModules(stream *os.File) error {
+	defer stream.Close()
+	tr := tar.NewReader(bufio.NewReader(stream))
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("receive submodules: %w", err)
+		}
+		modPath, ok := strings.CutSuffix(header.Name, ".pack")
+		clean := path.Clean(modPath)
+		commit := header.PAXRecords["OVERLAY.commit"]
+		if !ok || clean != modPath || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || clean == "." || !oidLine.MatchString(commit) {
+			return usageError{fmt.Errorf("receive submodules: bad entry %q (commit %q)", header.Name, commit)}
+		}
+		mirror := p.mirrorPath(modPath)
+		if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(filepath.Dir(mirror), 0750); err != nil {
+				return err
+			}
+			for _, args := range [][]string{
+				{"init", "-q", "--bare", mirror},
+				{"-C", mirror, "config", "core.sharedRepository", "0640"},
+				{"-C", mirror, "config", "uploadpack.allowAnySHA1InWant", "true"},
+			} {
+				if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+					return fmt.Errorf("receive submodules: git %s: %w: %s", strings.Join(args, " "), err, out)
+				}
+			}
+		}
+		if err := receiveObjectsFrom(mirror, tr); err != nil {
+			return fmt.Errorf("receive submodule %s: %w", modPath, err)
+		}
+		if _, err := gitIn(mirror, "update-ref", "refs/pipeline/"+commit, commit); err != nil {
+			return fmt.Errorf("receive submodule %s: %w", modPath, err)
+		}
+	}
+}
+
+// checkModules refuses a commit whose submodule commits (recursively) are
+// not all in the project's mirrors, naming the first one missing.
+func (p *project) checkModules(dir, commit, prefix string) error {
+	links, err := gitlinks(dir, commit)
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		mirror := p.mirrorPath(prefix + l.path)
+		if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
+			return fmt.Errorf("submodule %s%s at %s is not available to the pipeline: the client did not send it (its checkout lacks that commit); fetch the submodule and land again",
+				prefix, l.path, l.commit)
+		}
+		if err := p.checkModules(mirror, l.commit, prefix+l.path+"/"); err != nil {
+			return err
+		}
+	}
+	return nil
+}

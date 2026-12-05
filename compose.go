@@ -27,7 +27,7 @@ import (
 // activated only if the published line still is the tip it seeded; when a
 // landing published meanwhile, the new tip is seeded too. The seeded
 // snapshot stays leased until its epoch is recorded.
-func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) error {
+func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip string) error {
 	if _, err := projectsDir(cfg); err != nil {
 		return err
 	}
@@ -72,6 +72,20 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 	} else if objectsFD >= 0 {
 		os.NewFile(uintptr(objectsFD), "objects").Close()
 		fmt.Fprintf(os.Stderr, "up: project %s exists; --source ignored\n", p.name)
+	}
+	if modulesFD >= 0 {
+		if err := p.receiveModules(os.NewFile(uintptr(modulesFD), "modules")); err != nil {
+			return err
+		}
+	}
+	if spec.Landing != nil {
+		published, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+		if err != nil {
+			return fmt.Errorf("up: read the published line of %s: %w", p.name, err)
+		}
+		if err := p.checkModules(p.repo, published, ""); err != nil {
+			return refusal{fmt.Errorf("up: %w (up --source from a checkout that has it)", err)}
+		}
 	}
 	epoch, fresh := 1, true
 	if oldErr == nil {

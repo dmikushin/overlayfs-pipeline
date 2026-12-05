@@ -143,7 +143,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var protect stringList
 	var speculation, queueMax int
 	var control, projectFlag, tip string
-	objectsFD, fileFD := -1, -1
+	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
 		flags.StringVar(&control, "control", defaultControl, "control socket for clients")
@@ -152,6 +152,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		switch command {
 		case "land":
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
+			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
 		case "exec":
 			flags.BoolVar(&tarOut, "tar-out", false, "write the files the command leaves in $OVERLAY_LAND_OUT as a tar stream to stdout")
 		case "down":
@@ -161,6 +162,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		flags.IntVar(&fileFD, "file-fd", -1, "descriptor carrying the project file (required)")
 		flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project")
 		flags.StringVar(&tip, "tip", "", "the first published commit of a new project")
+		flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip")
 	case "serve", "head", "resume", "pin", "ps":
 	case "train":
 		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
@@ -225,12 +227,12 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "land", "exec", "project":
-		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, positional)
+		return projectCommand(ctx, cfg, command, projectFlag, tarOut, objectsFD, modulesFD, positional)
 	case "up":
 		if fileFD < 0 {
 			return usageError{errors.New("up requires -file-fd (the client sends the project file)")}
 		}
-		return up(ctx, cfg, fileFD, objectsFD, tip)
+		return up(ctx, cfg, fileFD, objectsFD, modulesFD, tip)
 	case "down":
 		if projectFlag == "" {
 			return usageError{errors.New("down requires -project P")}

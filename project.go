@@ -251,7 +251,7 @@ func (p *project) environ(epoch int) ([]string, error) {
 		return nil, fmt.Errorf("project %s declares no landing section", p.name)
 	}
 	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+p.cfg.path,
-		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef,
+		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef, "OVERLAY_LAND_MODULES="+p.modulesDir(),
 		"OVERLAY_LAND_PATH="+l.Path, "OVERLAY_LAND_SEED="+l.Seed, "OVERLAY_LAND_VERIFY="+l.Verify,
 		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_MAINT_LOCK="+p.cfg.maintLock(),
 		"OVERLAY_LAND_LOCK_TIMEOUT="+strconv.Itoa(p.cfg.LockTimeoutSeconds), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
@@ -370,7 +370,7 @@ func (p *project) checkQuota(ctx context.Context) error {
 }
 
 // projectCommand runs the project commands as the service.
-func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, objectsFD int, positional []string) error {
+func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, objectsFD, modulesFD int, positional []string) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
@@ -400,6 +400,16 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		if err := receiveObjects(p.repo, os.NewFile(uintptr(objectsFD), "objects")); err != nil {
 			return err
 		}
+	}
+	if modulesFD >= 0 {
+		if err := p.receiveModules(os.NewFile(uintptr(modulesFD), "modules")); err != nil {
+			return err
+		}
+	}
+	// Every submodule commit the change names must be in the mirrors before
+	// anything is built: the build has no other source for it.
+	if err := p.checkModules(p.repo, positional[0], ""); err != nil {
+		return err
 	}
 	return p.adapter(ctx, append([]string{"--land"}, positional...)...)
 }
@@ -565,8 +575,21 @@ func clientLand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	code, err := call(ctx, append([]string{"land", "-project", *name, "-objects-fd", "3", commit}, positional[1:]...), os.Stdin, os.Stdout, os.Stderr, objects)
+	parent, err := gitOutput("", "rev-parse", "--verify", commit+"^")
+	if err != nil {
+		return err
+	}
+	modules, waitModules, err := modulePacks(".", commit, parent)
+	if err != nil {
+		return err
+	}
+	code, err := call(ctx, append([]string{"land", "-project", *name, "-objects-fd", "3", "-modules-fd", "4", commit}, positional[1:]...),
+		os.Stdin, os.Stdout, os.Stderr, objects, modules)
 	objects.Close()
+	modules.Close()
+	if merr := waitModules(); merr != nil && err == nil && code == 0 {
+		return merr
+	}
 	if perr := wait(); perr != nil && err == nil && code == 0 {
 		return fmt.Errorf("client: git pack-objects: %w", perr)
 	}
@@ -601,8 +624,16 @@ func clientUp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	code, err := call(ctx, []string{"up", "-file-fd", "3", "-objects-fd", "4", "-tip", tip}, os.Stdin, os.Stdout, os.Stderr, data, objects)
+	modules, waitModules, err := modulePacks(*source, tip, "")
+	if err != nil {
+		return err
+	}
+	code, err := call(ctx, []string{"up", "-file-fd", "3", "-objects-fd", "4", "-modules-fd", "5", "-tip", tip}, os.Stdin, os.Stdout, os.Stderr, data, objects, modules)
 	objects.Close()
+	modules.Close()
+	if merr := waitModules(); merr != nil && err == nil && code == 0 {
+		return merr
+	}
 	if perr := wait(); perr != nil && err == nil && code == 0 {
 		return fmt.Errorf("client: git pack-objects: %w", perr)
 	}
@@ -618,6 +649,11 @@ func clientUp(ctx context.Context, args []string) error {
 // up when it is killed, and a client that hangs up kills it.
 func receiveObjects(repo string, objects *os.File) error {
 	defer objects.Close()
+	return receiveObjectsFrom(repo, objects)
+}
+
+// receiveObjectsFrom is receiveObjects for any reader.
+func receiveObjectsFrom(repo string, objects io.Reader) error {
 	store := filepath.Join(repo, "objects")
 	quarantine, err := os.MkdirTemp(store, "incoming-")
 	if err != nil {

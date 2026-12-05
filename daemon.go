@@ -36,7 +36,7 @@ const (
 	controlEnv     = "BUILD_SNAPSHOTTER_CONTROL"
 	defaultControl = "/run/overlayfs-pipeline/control.sock"
 	maxRequest     = 64 << 10
-	maxDescriptors = 5 // stdin, stdout, stderr, and up's project file and pack
+	maxDescriptors = 6 // stdin, stdout, stderr, and up's project file, pack and submodule packs
 )
 
 // clientCommands are the commands a client may ask the daemon to run; each
@@ -80,8 +80,8 @@ var requestSchemas = map[string]requestSchema{
 	// land: a full commit id, then the landing's own arguments, passed to
 	// the project's verify script verbatim (opaque to the pipeline; the
 	// adapter's mode is fixed by the daemon, so no argument can select one).
-	"land": {values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern},
-		needs: []string{"project", "objects-fd"}, extra: []int{1},
+	"land": {values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern, "modules-fd": regexp.MustCompile(`^4$`)},
+		needs: []string{"project", "objects-fd"}, extra: []int{1, 2},
 		positional: func(args []string) error {
 			if len(args) < 1 || !oidPattern.MatchString(args[0]) {
 				return errors.New("expects a full commit id (40 or 64 hex digits), then the landing's arguments")
@@ -92,8 +92,8 @@ var requestSchemas = map[string]requestSchema{
 	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	// up: the project file on descriptor 3; a new project's first commit as
 	// a pack on descriptor 4 with its id.
-	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "tip": oidPattern},
-		needs: []string{"file-fd"}, extra: []int{1, 2}},
+	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "modules-fd": regexp.MustCompile(`^5$`), "tip": oidPattern},
+		needs: []string{"file-fd"}, extra: []int{1, 2, 3}},
 	// down: any client (reversible by up); --purge is the operator's.
 	"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	"ps":     {},

@@ -11,6 +11,8 @@
 #   BUILD_SNAPSHOTTER_CONFIG   pipeline config
 #   OVERLAY_LAND_PROJECT       project name
 #   OVERLAY_LAND_REPO          canonical bare repository
+#   OVERLAY_LAND_MODULES       the project's submodule mirrors: <path>.git per
+#                              submodule path, nested paths joined with /
 #   OVERLAY_LAND_REF           the published line (internal to the pipeline)
 #   OVERLAY_LAND_PATH          build path: where the tree appears in every build
 #   OVERLAY_LAND_SEED          seed script, relative to the tree
@@ -39,7 +41,7 @@ set -euo pipefail
 # (project.go adapter), never on the client's descriptors, so these writes
 # neither block nor fail whatever the client does.
 say() { printf 'overlay-land: %s\n' "$*" >&2; }
-for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
+for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_MODULES OVERLAY_LAND_REF \
            OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_MAINT_LOCK OVERLAY_LAND_LOCK_TIMEOUT OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
 done
@@ -64,12 +66,26 @@ if [[ ${1:-} == --seed ]]; then
     fi
     exec "$bs" run -commit "${snap}$tip" -- bash -euc '
         path=$1 repo=$2 tip=$3 seed=$4
+        # Check out the submodules of the tree in the current directory from
+        # the service mirrors only (no network, no credentials): each
+        # submodule URL is set to its mirror, recursively.
+        modules() {
+            local dir=$1 prefix=$2 name path
+            [ -f "$dir/.gitmodules" ] || return 0
+            git -C "$dir" config -f .gitmodules --get-regexp "^submodule\..*\.path$" | while read -r key path; do
+                name=${key#submodule.}
+                name=${name%.path}
+                git -C "$dir" config "submodule.$name.url" "$OVERLAY_LAND_MODULES/$prefix$path.git"
+                git -C "$dir" -c protocol.file.allow=always submodule update -q --init -- "$path"
+                modules "$dir/$path" "$prefix$path/"
+            done
+        }
         mount --bind "$PWD" "$path"
         cd "$path"
         git init -q .
         git fetch -q --no-tags "$repo" "$tip"
         git checkout -q --detach "$tip"
-        git submodule update -q --init --recursive
+        modules . ""
         PIPELINE_TIP=$tip "./$seed"
         dirty=$(git status --porcelain --ignore-submodules=none)
         test -z "$dirty" || { printf "overlay-land: the seed of %s left changes in the tree:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
@@ -93,12 +109,27 @@ if [[ ${1:-} == --exec ]]; then
     exec "$bs" pin "$generation" -- "$bs" run -generation "$generation" -- bash -euc '
         path=$1 repo=$2 tip=$3 tar_out=$4
         shift 4
+        # Check out the submodules of the tree in the current directory from
+        # the service mirrors only (no network, no credentials): each
+        # submodule URL is set to its mirror, recursively.
+        modules() {
+            local dir=$1 prefix=$2 name path
+            [ -f "$dir/.gitmodules" ] || return 0
+            git -C "$dir" config -f .gitmodules --get-regexp "^submodule\..*\.path$" | while read -r key path; do
+                name=${key#submodule.}
+                name=${name%.path}
+                git -C "$dir" config "submodule.$name.url" "$OVERLAY_LAND_MODULES/$prefix$path.git"
+                git -C "$dir" -c protocol.file.allow=always submodule update -q --init -- "$path"
+                modules "$dir/$path" "$prefix$path/"
+            done
+        }
         view=$PWD
         mount --bind "$view" "$path"
         cd "$path"
         if [[ $(git rev-parse HEAD) != "$tip" ]]; then
             git fetch -q --no-tags "$repo" "$tip"
             git checkout -q --detach "$tip"
+            modules . ""
         fi
         [[ -n $tar_out ]] || exec "$@"
         # The view path is free once the snapshot is bound at the build path.
@@ -168,12 +199,27 @@ if [[ ${1:-} == --phase ]]; then
         exec "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
             path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6
             shift 6
+            # Check out the submodules of the tree in the current directory from
+            # the service mirrors only (no network, no credentials): each
+            # submodule URL is set to its mirror, recursively.
+            modules() {
+                local dir=$1 prefix=$2 name path
+                [ -f "$dir/.gitmodules" ] || return 0
+                git -C "$dir" config -f .gitmodules --get-regexp "^submodule\..*\.path$" | while read -r key path; do
+                    name=${key#submodule.}
+                    name=${name%.path}
+                    git -C "$dir" config "submodule.$name.url" "$OVERLAY_LAND_MODULES/$prefix$path.git"
+                    git -C "$dir" -c protocol.file.allow=always submodule update -q --init -- "$path"
+                    modules "$dir/$path" "$prefix$path/"
+                done
+            }
             exec >&2
             mount --bind "$PWD" "$path"
             cd "$path"
             test "$(git rev-parse HEAD)" = "$gen" || { printf "overlay-land: snapshot HEAD does not match its name %s\n" "$gen" >&2; exit 1; }
             git fetch -q --no-tags "$repo" "$candidate"
             git checkout -q --detach "$candidate"
+            modules . ""
             test -z "$(git status --porcelain --ignore-submodules=none)"
             PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$verify" "$@"
             dirty=$(git status --porcelain --ignore-submodules=none)
@@ -273,10 +319,6 @@ if git -C "$repo" merge-base --is-ancestor "$commit" "$ref"; then
     exit 1
 fi
 [[ $(git -C "$repo" rev-list --parents -1 "$commit" | wc -w) == 2 ]] || { say "expected one non-merge commit"; exit 1; }
-if git -C "$repo" diff --raw "$commit^" "$commit" | awk '$1==":160000" || $2=="160000" { hit=1 } END {exit !hit}'; then
-    say "submodule changes require a separately prepared base"
-    exit 1
-fi
 # Exit 75: the train is full, closed (project down), or a wait exceeded
 # publication_wait_seconds. On success the published OID (which contains the
 # change) is the only output on stdout.
