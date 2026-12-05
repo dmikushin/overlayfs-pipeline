@@ -3246,7 +3246,7 @@ def review_p4_daemon_signals(tmp):
     d.send_signal(signal.SIGTERM)
     d.wait(30)
     log = p.log.read_text()
-    assert d.returncode == 0 and 'daemon stopping' in log and 'terminated' in log and 'daemon stopped' in log, (d.returncode, log[-600:])
+    assert d.returncode == 0 and 'daemon stopping' in log and 'terminated' in log and 'daemon stopped' in log, (d.returncode, log[-600:], out.read_text()[-1500:], sorted(os.listdir(p.log.parent)))
     print('PASS: P4 a detached daemon ignores SIGHUP (logged) and logs why and when it stops', flush=True)
 
 
