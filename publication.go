@@ -257,6 +257,13 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	// Before Commit: a committed snapshot has no mounts to find its workdir by.
 	restoreWorkdirs(mounts)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Killed because this build was cancelled (the train cancels a
+			// verification whose base the landing in front invalidated),
+			// not because the build failed: "signal: killed" is not an OOM.
+			log.Info("build cancelled", "build_exit", err.Error())
+			return buildCancelled{fmt.Errorf("build cancelled (its request was stopped): %w", err)}
+		}
 		log.Warn("build command failed", "error", err)
 		return fmt.Errorf("build command: %w", err)
 	}
@@ -524,3 +531,10 @@ func publishHead(state, expected, next string) error {
 	}
 	return nil
 }
+
+// buildCancelled is a build stopped on purpose (the train cancels a
+// verification whose base the landing in front invalidated; down; a client
+// that left): logged at INFO, never as a failed build.
+type buildCancelled struct{ error }
+
+func (b buildCancelled) Unwrap() error { return b.error }

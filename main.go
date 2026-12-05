@@ -87,7 +87,13 @@ func main() {
 	}
 	code := exitCode(err)
 	var status exitStatus
-	if !finalLogged && !errors.As(err, &status) {
+	switch {
+	case finalLogged || errors.As(err, &status):
+	case ctx.Err() != nil || errors.As(err, new(buildCancelled)):
+		// Stopped on purpose (SIGTERM/SIGINT): a speculative build the
+		// train cancels, an exec the client left, a down. Not a failure.
+		logger.Info("cancelled", "after", err.Error(), "exit", code)
+	default:
 		logger.Error(err.Error(), "exit", code)
 	}
 	flushClient()
@@ -224,7 +230,13 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		// (exit 75) and failures were otherwise visible only on the caller's
 		// stderr.
 		if err != nil {
-			logger.Error(err.Error(), "exit", exitCode(err))
+			if errors.As(err, new(buildCancelled)) || ctx.Err() != nil {
+				// Stopped on purpose (a cancelled speculative build, a
+				// client that left, down): not a failure.
+				logger.Info("cancelled", "after", err.Error(), "exit", exitCode(err))
+			} else {
+				logger.Error(err.Error(), "exit", exitCode(err))
+			}
 			finalLogged = true
 		}
 		audit.Close()

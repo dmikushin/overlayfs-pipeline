@@ -247,7 +247,7 @@ func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 				return false, err
 			}
 			if !p.head() && p.pred != base {
-				l.log.Info("base invalidated by the landing in front; cancelling verification", "base", base, "candidate", candidate, "front", p.pred)
+				l.log.Info("build cancelled (base invalidated by the landing in front)", "base", base, "candidate", candidate, "front", p.pred)
 				stop()
 				return true, nil
 			}
@@ -261,7 +261,7 @@ func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 					return false, err
 				}
 				if tip != base {
-					l.log.Info("base is not the tip after the landings in front left; cancelling verification", "base", base, "candidate", candidate, "tip", tip)
+					l.log.Info("build cancelled (base invalidated: it is not the tip after the landings in front left)", "base", base, "candidate", candidate, "tip", tip)
 					stop()
 					return true, nil
 				}
