@@ -1,0 +1,45 @@
+# Runs worktree.py client with one injected timing point (PROBE_MODE):
+#  unimport_race: an agent write lands in the worktree right after unimport's
+#                 change check (simulated at the holder scan that follows it).
+#  kill_after_mount: SIGKILL right after the import mounted the new stack at the
+#                 worktree path, after an agent wrote into it (phase 'mounting').
+import os, sys
+sys.path.insert(0, os.environ['WT_DIR'])
+import worktree as w
+mode = os.environ['PROBE_MODE']
+if mode == 'unimport_race':
+    orig = w.Client.holders_any_ns
+    def holders(path):
+        with open(os.path.join(path, 'race_write.txt'), 'w') as f:
+            f.write('agent work after the check\n')
+        return orig(path)
+    w.Client.holders_any_ns = staticmethod(holders)
+elif mode == 'kill_after_mount':
+    orig = w.Client.mount
+    def mount(self, mp, lowers, upper):
+        r = orig(self, mp, lowers, upper)
+        if not mp.endswith('.verify'):
+            with open(os.path.join(mp, 'agent_after_swap.txt'), 'w') as f:
+                f.write('agent work on the new stack\n')
+            os.kill(os.getpid(), 9)
+        return r
+    w.Client.mount = mount
+elif mode == 'write_after_mount':
+    # An agent write through the new stack while the import compares it.
+    orig = w.Client.mount
+    def mount(self, mp, lowers, upper):
+        r = orig(self, mp, lowers, upper)
+        if not mp.endswith('.verify'):
+            with open(os.path.join(mp, 'agent_after_swap.txt'), 'w') as f:
+                f.write('agent work on the new stack\n')
+        return r
+    w.Client.mount = mount
+elif mode == 'write_while_unmounted':
+    # An agent write by absolute path while nothing is mounted at the worktree.
+    orig = w.Client.mount_frozen
+    def mount_frozen(self, j, at):
+        with open(os.path.join(j['worktree'], 'agent_while_frozen.txt'), 'w') as f:
+            f.write('agent work while unmounted\n')
+        return orig(self, j, at)
+    w.Client.mount_frozen = mount_frozen
+sys.exit(w.client_main(sys.argv[1:]))
