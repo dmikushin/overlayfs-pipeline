@@ -115,8 +115,9 @@ MUTANTS = {
                                  ['review_s7_mirror_lacks_old']),
     'modules_unlocked': ('modules.go', '\tlock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)\n\tif err != nil {\n\t\tif modules != nil {', '\tlock, err := os.Open(os.DevNull)\n\tif err != nil {\n\t\tif modules != nil {',
                          ['review_s5_concurrent_mirror_fill']),
-    'streams_read_under_lock': ('compose.go', '\t// The client\'s streams are read completely before any lock is taken.\n\tvar objects, modules *os.File\n\tif objectsFD >= 0 {',
-                                '\tvar objects, modules *os.File\n\tif early, err := upLock(cfg, spec.Project); err == nil {\n\t\tdefer early.Close()\n\t}\n\tif objectsFD >= 0 {', ['review_s4_slow_modules_stream']),
+    'streams_read_under_lock': ('compose.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
+                                '\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
+                                ['review_s4_slow_modules_stream']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
