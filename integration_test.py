@@ -3648,6 +3648,33 @@ def review_x19_stalled_project_file(tmp):
 
 
 @scenario
+def review_x20_client_flags(tmp):
+    """Round 20: the daemon leaves the client's descriptors as it found them: O_NONBLOCK of the project file, objects and modules
+    pipes of an up request is the same before and after."""
+    import fcntl
+    f = project_fixture(tmp, maintenance_every=1000)
+    file, path = f.yml('p')
+    data = file.read_bytes()
+    pipes = [os.pipe() for _ in range(3)]
+    before = [fcntl.fcntl(r, fcntl.F_GETFL) for r, _ in pipes]
+    os.write(pipes[0][1], data)
+    for _, w in pipes:
+        os.close(w)
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['up', '-file-fd', '3', '-objects-fd', '4', '-modules-fd', '5', '-tip', f.main()],
+                           [null.fileno()] * 3 + [r for r, _ in pipes])
+        reply = json.loads(sock.makefile().readline())
+        sock.close()
+    after = [fcntl.fcntl(r, fcntl.F_GETFL) for r, _ in pipes]
+    for r, _ in pipes:
+        os.close(r)
+    assert reply['exit'] == 0, reply
+    assert before == after, ('the daemon changed the flags of the client\'s descriptors', [oct(b) for b in before], [oct(a) for a in after])
+    print('PASS: round 20 the client\'s descriptors keep their flags', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_u2_live_marker_race(tmp):
     """U2 (round 16): a sweep between a landing's creating its live marker and locking it does not remove the marker."""
     f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1,
