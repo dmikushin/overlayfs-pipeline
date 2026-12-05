@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	api "github.com/containerd/containerd/api/services/snapshots/v1"
 	"github.com/containerd/containerd/v2/contrib/snapshotservice"
@@ -76,6 +77,7 @@ func main() {
 	defer stop()
 	err := dispatch(ctx, os.Args[1:])
 	if err == nil {
+		clientStderr.flush()
 		return
 	}
 	code := exitCode(err)
@@ -83,6 +85,7 @@ func main() {
 	if !finalLogged && !errors.As(err, &status) {
 		logger.Error(err.Error(), "exit", code)
 	}
+	clientStderr.flush()
 	os.Exit(code)
 }
 
@@ -317,8 +320,14 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "list":
 		return list(ctx, sn, usageFlag)
 	case "sweep":
-		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { fmt.Println(name) })
-		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.LeasesRemoved, apply)
+		// Names are printed after the sweep has released the maintenance
+		// lock: a caller that does not read them cannot hold everyone up.
+		var names []string
+		result, err := sweep(ctx, cfg, sn, positional, apply, everything, func(name string) { names = append(names, name) })
+		for _, name := range names {
+			fmt.Println(name)
+		}
+		fmt.Printf("kept=%d eligible=%d removed=%d failed=%d left=%d leases_removed=%d apply=%t\n", result.Kept, result.Eligible, result.Removed, result.Failed, result.Left, result.LeasesRemoved, apply)
 		return err
 	case "remove":
 		if len(positional) != 1 {
@@ -402,8 +411,19 @@ func (b backend) repairWorkdirs() {
 	}
 }
 
+// Remove restores owner access to the removed snapshot's own workdir only
+// (an active snapshot's mounts name it; a build restores its own before
+// Commit, see runBuild). Repairing every snapshot's workdir before
+// each Remove made a sweep quadratic (measured: 1000 removals 13.5 s, 1.8 s
+// without).
 func (b backend) Remove(ctx context.Context, key string) error {
-	b.repairWorkdirs()
+	// Tests only: a slow (or hung) removal RPC.
+	if os.Getenv(testFaultEnv) == "slow-remove" {
+		time.Sleep(time.Second)
+	}
+	if mounts, err := b.Snapshotter.Mounts(ctx, key); err == nil {
+		restoreWorkdirs(mounts)
+	}
 	return b.Snapshotter.Remove(ctx, key)
 }
 
@@ -521,6 +541,26 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *is
 	cmd.ExtraFiles = leases
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+// restoreWorkdirs gives the owner access back to the work/work directory
+// OverlayFS left with mode 000 in the workdirs named by mounts.
+func restoreWorkdirs(mounts []mount.Mount) {
+	for _, m := range mounts {
+		for _, option := range m.Options {
+			workdir, ok := strings.CutPrefix(option, "workdir=")
+			if !ok {
+				continue
+			}
+			dir := filepath.Join(workdir, "work")
+			var st unix.Stat_t
+			if unix.Lstat(dir, &st) == nil && st.Mode&0700 != 0700 && int(st.Uid) == os.Geteuid() {
+				if err := unix.Chmod(dir, 0700); err != nil {
+					logger.Warn("cannot restore owner access to overlay workdir", "path", dir, "error", err)
+				}
+			}
+		}
+	}
 }
 
 func mounted(ctx context.Context, args []string) error {

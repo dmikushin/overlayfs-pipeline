@@ -80,6 +80,7 @@ func superviseRequest(args []string) error {
 			}
 			break
 		}
+		clientStderr.flush()
 		os.Exit(exitStatusOf(inner.ProcessState))
 	}
 	// Init of the request's PID namespace: every orphan of the request
@@ -131,6 +132,7 @@ func superviseRequest(args []string) error {
 	// Whatever is left of the request dies with this process (the
 	// namespace's init); kill it first so nothing outlives the reply.
 	_ = unix.Kill(-1, unix.SIGKILL)
+	clientStderr.flush()
 	os.Exit(code)
 	return nil
 }

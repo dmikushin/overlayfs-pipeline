@@ -128,7 +128,8 @@ class Pipeline:
     def consistent_with(self, server_err):
         s = self.status()
         assert s['backend_dirs'] == s['records'], s
-        assert 'failed to remove directory' not in server_err.read_text()
+        text = server_err.read_text()
+        assert 'failed to remove directory' not in text, [l for l in text.splitlines() if 'failed to remove' in l][:3]
 
 
 def good(result):
@@ -904,9 +905,9 @@ class ProjectFixture:
 
     def side(self, path, text, msg, base=None):
         """A commit changing PATH on top of the published tip (or BASE), made in the user's repository."""
-        self.git(self.user, '-c', f'safe.directory={self.canonical}', 'fetch', '-q', self.canonical, 'refs/heads/published')
+        self.git(self.user, '-c', f'safe.directory={self.canonical}', 'fetch', '-q', self.canonical, '+refs/heads/published:refs/remotes/canon/published')
         self.branch += 1
-        self.git(self.user, 'checkout', '-q', '-B', f'w{self.branch}', base or 'FETCH_HEAD')
+        self.git(self.user, 'checkout', '-q', '-B', f'w{self.branch}', base or 'refs/remotes/canon/published')
         (self.user / path).write_text(text)
         self.git(self.user, 'add', '--', path)
         self.git(self.user, 'commit', '-qm', msg, '--', path)
@@ -2189,6 +2190,396 @@ def review_w4_reserved_names(tmp):
         assert not (f.projects / f'{name}.git').exists(), name
     print('PASS: W4 names with a snapshot prefix are refused before any repository is created', flush=True)
     f.d.stop()
+
+
+@scenario
+def review_x1_sweep_roots_race(tmp):
+    """X1: a landing that publishes after a sweep derived its roots, but before it probes leases, keeps its snapshot."""
+    import fcntl
+    f = project_fixture(tmp, maintenance_every=1000)
+    old = f.main()
+    flag = 'sweep-roots-read'
+    land = sweep = None
+    try:
+        # Hold the landing at its publication until the sweep has read its roots.
+        with (f.p.state / 'locks' / 'project-p.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            land = f.start(f.side('src/a.c', 'race\n', 'gc race'), 'all')
+            wait_for(lambda: len(f.candidates()) >= 2, 'no committed candidate', 30)
+            assert f.main() == old
+            sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, **pause_env(tmp, flag)),
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            servers.append(sweep)
+            wait_for(lambda: reached(tmp, flag) or sweep.poll() is not None, 'the sweep did not pause after reading its roots', 30)
+        # The landing publishes now if it can (before the fix it does, while the sweep holds an old root).
+        time.sleep(2)
+        release(tmp, flag)
+        out, err = sweep.communicate(timeout=60)
+        code, lerr = finish(land)
+        assert code == 0, lerr[-500:]
+    finally:
+        release(tmp, flag)
+    tip = f.main()
+    assert tip != old
+    assert f.snap(tip) in f.p.names(), ('the sweep removed the snapshot of the tip published during it', tip, out, err[-300:])
+    print('PASS: X1 a publication racing a sweep\'s root derivation keeps the published tip\'s snapshot', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_x1_lock_order(tmp):
+    """X1: sweeps, publications and discards running concurrently never deadlock (one lock order: maintenance, then project state)."""
+    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=60)
+    deadline = time.monotonic() + 240
+    for i in range(6):
+        procs = [f.start(f.side('src/a.c', f'good {i}\n', f'good{i}'), 'src/a.c'),
+                 f.start(f.side('src/b.c', 'BROKEN\n', f'broken{i}'), 'src/b.c'),
+                 f.start(f.side('BRIEF.md', f'brief {i}\n', f'brief{i}'), 'all')]
+        sweeps = [subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=f.p.env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        for proc in procs + sweeps:
+            servers.append(proc)
+            left = deadline - time.monotonic()
+            try:
+                proc.wait(max(1, left))
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f'round {i}: a landing or sweep did not finish (deadlock?): {proc.args}')
+        codes = [p.returncode for p in procs]
+        assert codes[1] != 0 and all(c in (0, 75) for c in (codes[0], codes[2])), (i, codes)
+        assert all(s.returncode == 0 for s in sweeps), (i, [s.stderr.read()[-300:] for s in sweeps])
+    tip = f.main()
+    assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), (tip, f.p.names())
+    # Deterministically: while something holds the maintenance lock shared (as a publication does), the
+    # discard of an unpublished candidate, waiting for that lock in `remove`, must not hold the project's state lock.
+    import fcntl
+    stray = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', 'unpublished candidate')
+    good(f.p.cli('run', '-commit', f.snap(stray), '--', 'true'))
+    adapter_env = dict(f.p.env, BUILD_SNAPSHOTTER=str(f.bs), BUILD_SNAPSHOTTER_CONFIG=str(f.p.config), OVERLAY_LAND_PROJECT='p',
+                       OVERLAY_LAND_REPO=str(f.canonical), OVERLAY_LAND_REF='refs/heads/published', OVERLAY_LAND_PATH=str(f.warm),
+                       OVERLAY_LAND_SEED='tools/pipeline-seed.sh', OVERLAY_LAND_VERIFY='tools/pipeline-verify.sh',
+                       OVERLAY_LAND_LOCK=str(f.p.state / 'locks' / 'project-p.lock'),
+                       OVERLAY_LAND_MAINT_LOCK=str(f.p.state / 'locks' / 'maintenance.lock'), OVERLAY_LAND_LOCK_TIMEOUT='60',
+                       OVERLAY_LAND_PREFIX=f'p.{f.epoch()}.git-', OVERLAY_LAND_EPOCH=str(f.epoch()), OVERLAY_LAND_TRAIN='p',
+                       BUILD_SNAPSHOTTER_PHASE='discard', BUILD_SNAPSHOTTER_CANDIDATE=stray)
+    with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint, (f.p.state / 'locks' / 'project-p.lock').open('a') as state:
+        fcntl.flock(maint, fcntl.LOCK_SH)
+        discard = subprocess.Popen([f.bs.parent / 'overlay-land.sh', '--phase', stray], env=adapter_env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        servers.append(discard)
+
+        def removing():
+            for pid in processes_mentioning(str(f.bs)):
+                try:
+                    if b'\0remove\0-apply\0' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                        return True
+                except OSError:
+                    pass
+            return False
+        try:
+            wait_for(lambda: removing() or discard.poll() is not None, 'the discard did not reach remove', 60)
+            assert removing(), ('the discard ended without removing', discard.returncode, discard.stderr.read()[-400:])
+            time.sleep(0.5)
+            try:
+                fcntl.flock(state, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(state, fcntl.LOCK_UN)
+            except BlockingIOError:
+                raise AssertionError('the discard holds the project state lock while it waits for the maintenance lock')
+        finally:
+            fcntl.flock(maint, fcntl.LOCK_UN)
+        discard.wait(60)
+    assert f.snap(stray) not in f.p.names(), f.p.names()
+    f.p.consistent_with(f.d.err)
+    print('PASS: X1 six rounds of concurrent landings (one rejected, so discarded), publications and sweeps finish; the tip keeps its snapshot; '
+          'a discard never waits for the maintenance lock under the state lock', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_x2_sweep_vs_epoch_activation(tmp):
+    """X2: a sweep that read a project's epoch before up activated the next one does not remove the new epoch's seed."""
+    release(tmp, 'up-seeded')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'up-seeded'))
+    (Path(tmp) / 'up-seeded.release').unlink()
+    (Path(tmp) / 'up-seeded.reached').unlink(missing_ok=True)
+    file = f.tmp / 'changed.yml'
+    file.write_text(project_yml('p', f.tmp / 'new-path'))
+    up = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    sweep = None
+    try:
+        wait_for(lambda: reached(tmp, 'up-seeded') or up.poll() is not None, 'up did not pause after seeding', 30)
+        sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, **pause_env(tmp, 'sweep-roots-read')),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        servers.append(sweep)
+        wait_for(lambda: reached(tmp, 'sweep-roots-read') or sweep.poll() is not None, 'the sweep did not pause after reading its roots', 30)
+        release(tmp, 'up-seeded')  # up records epoch 2 now, if it can
+        time.sleep(2)
+    finally:
+        release(tmp, 'up-seeded')
+        release(tmp, 'sweep-roots-read')
+    out, err = up.communicate(timeout=60)
+    assert up.returncode == 0, err[-500:]
+    sweep.wait(60)
+    generation = f.p.cli('generation', '-project', 'p')
+    assert generation.returncode == 0 and generation.stdout.strip() == f.snap(f.main()), \
+        ('the new epoch\'s seed was removed by a sweep that read the old epoch', generation.stdout, generation.stderr[-300:], f.p.names())
+    good(f.run_land(f.side('src/a.c', 'after x2\n', 'after x2'), 'src/a.c'))
+    print('PASS: X2 a sweep racing epoch activation keeps the new epoch\'s seed; landings work', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_x4_publish_after_down(tmp):
+    """X4: a landing that reaches publication after down marked the project down does not publish."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    land = f.start(f.side('src/a.c', 'late\n', 'late'), 'src/a.c')
+    down = None
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: json.loads((f.projects / 'p.json').read_text())['down'], 'down did not mark the project', 20)
+    finally:
+        release(tmp, 'train-before-publish')
+    code, err = finish(land)
+    out, derr = down.communicate(timeout=90)
+    assert f.main() == tip, ('a landing published into a project marked down', code, err[-400:])
+    assert code == 75 and 'is down' in err, (code, err[-400:])
+    assert down.returncode == 0, derr[-400:]
+    print('PASS: X4 a landing reaching publication after down is refused with 75; the line is unchanged', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_y1_up_behind_maintenance(tmp):
+    """Y1: up waits behind a long maintenance hold after its seed instead of failing; a no-op up needs no maintenance lock."""
+    import fcntl
+    release(tmp, 'up-seeded')  # the fixture's own up passes
+    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=2, publication_wait=60, daemon_env=pause_env(tmp, 'up-seeded'))
+    (Path(tmp) / 'up-seeded.release').unlink()
+    (Path(tmp) / 'up-seeded.reached').unlink(missing_ok=True)
+    file, path = f.yml('p')
+    with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint:
+        fcntl.flock(maint, fcntl.LOCK_EX)  # a long sweep
+        started = time.monotonic()
+        try:
+            r = f.d.client('up', '-f', str(file), timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError('a no-op up did not finish within 15 s')
+        assert r.returncode == 0 and 'up to date' in r.stdout and time.monotonic() - started < 2, \
+            ('a no-op up waited for the maintenance lock', r.returncode, r.stderr[-300:])
+        fcntl.flock(maint, fcntl.LOCK_UN)
+    changed = f.tmp / 'changed.yml'
+    changed.write_text(project_yml('p', f.tmp / 'new-path'))
+    up = f.d.client('up', '-f', str(changed), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: reached(tmp, 'up-seeded') or up.poll() is not None, 'up did not seed', 30)
+        with (f.p.state / 'locks' / 'maintenance.lock').open('a') as maint:
+            fcntl.flock(maint, fcntl.LOCK_EX)  # a long sweep starts after the seed
+            release(tmp, 'up-seeded')
+            time.sleep(5)  # longer than lock_timeout_seconds
+            assert up.poll() is None, ('up gave up behind the maintenance lock after seeding', up.returncode, up.stderr.read()[-400:])
+            fcntl.flock(maint, fcntl.LOCK_UN)
+    finally:
+        release(tmp, 'up-seeded')
+    out, err = up.communicate(timeout=60)
+    assert up.returncode == 0 and f.epoch() == 2 and 'seeded true' in out, (up.returncode, out, err[-400:])
+    assert good(f.p.cli('generation', '-project', 'p')).strip() == f.snap(f.main())
+    print('PASS: Y1 a no-op up takes no maintenance lock; an up that seeded waits behind a long hold and activates its seed', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_y2_unreadable_record(tmp):
+    """Y2: a publication that cannot read the project's record fails with its own diagnostic, not as 'project is down'."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    record = f.projects / 'p.json'
+    saved = record.read_bytes()
+    land = f.start(f.side('src/a.c', 'y2\n', 'y2'), 'src/a.c')
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        record.write_text('{not json')
+    finally:
+        release(tmp, 'train-before-publish')
+    code, err = finish(land)
+    record.write_bytes(saved)
+    assert f.main() == tip
+    assert code == 1 and 'parse its record' in err and 'is down' not in err, (code, [l for l in err.splitlines() if 'overlay-land' in l or 'exit' in l][-8:])
+    print('PASS: Y2 an unreadable project record fails the publication with exit 1 naming the record error, not as down', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_y3_sweep_bound(tmp):
+    """Y3: a sweep stops removing at sweep_timeout_seconds, releases the maintenance lock and reports what it left."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    good(p.build('true', '-commit', 'keep'))
+    for i in range(6):
+        good(p.build('true', '-generation', 'keep', '-commit', f'old{i}'))
+    started = time.monotonic()
+    r = p.cli('sweep', '-apply', 'keep')
+    took = time.monotonic() - started
+    assert r.returncode == 75 and 'sweep_timeout_seconds' in r.stderr and took < 5, (r.returncode, took, r.stdout, r.stderr[-400:])
+    left = [n for n in p.names() if n.startswith('old')]
+    assert left and len(left) < 6, left
+    good(p.build('true', '-generation', 'keep'))  # the maintenance lock is free again
+    assert '"msg":"sweep stopped at its bound"' in p.log.read_text()
+    print(f'PASS: Y3 the sweep stopped after {took:.1f}s at sweep_timeout_seconds=2, left {len(left)} snapshots and released the lock', flush=True)
+    p.stop()
+
+
+def locked_workdirs(backend):
+    """work/work directories in the backend without owner access (left by an OverlayFS mount)."""
+    found = []
+    for work in (backend / 'snapshots').glob('*/work/work'):
+        if work.stat().st_mode & 0o700 != 0o700:
+            found.append(str(work))
+    return found
+
+
+@scenario
+def review_z1_commit_paths_workdirs(tmp):
+    """Z1: no commit path (build, checkpoint, restore) leaves a mode-000 work/work behind; their snapshots remove cleanly."""
+    p = Pipeline(tmp, checkpoint_depth=2, maintenance_every=1000).start()
+    good(p.build('echo 0 > f', '-commit', 'c0'))
+    for i in range(1, 5):  # depth reaches checkpoint_depth: a later build flattens its parent chain
+        good(p.build(f'echo {i} > f', '-generation', f'c{i - 1}', '-commit', f'c{i}'))
+    flats = [n for n in p.names() if n.startswith('flat-')]
+    assert flats, ('no checkpoint was made', p.names())
+    archive = Path(tmp) / 'c4.tar'
+    good(p.cli('archive', '-o', archive, 'c4'))
+    good(p.cli('restore', '-i', archive, 'restored'))
+    locked = locked_workdirs(p.backend)
+    assert not locked, ('a commit path left work/work without owner access', locked)
+    good(p.cli('remove', '-apply', 'restored'))
+    good(p.cli('sweep', '-apply', '-everything'))
+    p.consistent()  # no 'failed to remove directory' from the removals above
+    print(f'PASS: Z1 after builds, {len(flats)} checkpoint(s) and a restore no work/work is locked; removals succeed', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z2_sweep_unread_output(tmp):
+    """Z2: a sweep whose standard output is never read still finishes within its bound."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=60).start()
+    good(p.build('true', '-commit', 'keep'))
+    names = [f'n{i:03d}-' + 'x' * 190 for i in range(400)]
+    for start in range(0, 400, 64):
+        procs = [subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'keep', '-commit', n, '--', 'true'], env=p.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names[start:start + 64]]
+        for proc in procs:
+            assert proc.wait() == 0
+    r, w = os.pipe()  # a pipe nobody reads: about 78 KiB of names exceed its 64 KiB buffer
+    sweep = subprocess.Popen([binary, 'sweep', '-config', p.config, '-apply', 'keep'], env=p.env, stdout=w, stderr=subprocess.DEVNULL, text=True)
+    os.close(w)
+    servers.append(sweep)
+    try:
+        wait_for(lambda: not [n for n in p.names() if n.startswith('n')] or sweep.poll() is not None, 'the sweep did not remove the snapshots', 60)
+        started = time.monotonic()
+        r2 = p.cli('run', '-generation', 'keep', '--', 'true')  # needs the maintenance lock
+        assert r2.returncode == 0 and time.monotonic() - started < 10, \
+            ('a sweep with unread output kept the maintenance lock', r2.returncode, r2.stderr[-300:])
+    finally:
+        sweep.kill()  # its own output stays blocked; that is the caller's business
+        sweep.wait()
+        os.close(r)
+    print('PASS: Z2 a sweep with unread output releases the maintenance lock; its names wait for the reader', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z2_sweep_hung_git(tmp):
+    """Z2: a git subprocess that hangs while a sweep derives project generations ends with the sweep's bound."""
+    f = project_fixture(tmp, maintenance_every=1000, sweep_timeout=2)
+    fake = f.tmp / 'fakebin'
+    fake.mkdir()
+    (fake / 'git').write_text('#!/bin/sh\nfor a; do [ "$a" = rev-list ] && exec sleep 60; done\nexec /usr/bin/git "$@"\n')
+    (fake / 'git').chmod(0o755)
+    started = time.monotonic()
+    sweep = subprocess.Popen([binary, 'sweep', '-config', f.p.config, '-apply'], env=dict(f.p.env, PATH=f'{fake}:{os.environ["PATH"]}'),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    servers.append(sweep)
+    try:
+        code = sweep.wait(15)
+    except subprocess.TimeoutExpired:
+        sweep.kill()
+        sweep.wait()
+        raise AssertionError('a sweep with a hung git did not end within 15 s (bound 2 s)')
+    took = time.monotonic() - started
+    assert code != 0 and took < 8, (code, took, sweep.stderr.read()[-300:])
+    print(f'PASS: Z2 a hung git ends with the sweep bound ({took:.1f}s, exit {code})', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_z5_sweep_unread_stderr(tmp):
+    """Z5: a sweep whose stderr is never read still releases the maintenance lock; its log reaches the audit log."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=60).start()
+    good(p.build('true', '-commit', 'keep'))
+    names = [f'e{i:03d}-' + 'x' * 190 for i in range(400)]
+    for start in range(0, 400, 64):
+        procs = [subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'keep', '-commit', n, '--', 'true'], env=p.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names[start:start + 64]]
+        for proc in procs:
+            assert proc.wait() == 0
+    r, w = os.pipe()  # nobody reads: 400 'snapshot removed' lines of about 300 bytes exceed a 64 KiB pipe
+    sweep = subprocess.Popen([binary, 'sweep', '-config', p.config, '-apply', 'keep'], env=p.env, stdout=subprocess.DEVNULL, stderr=w)
+    os.close(w)
+    servers.append(sweep)
+    try:
+        wait_for(lambda: not [n for n in p.names() if n.startswith('e')] or sweep.poll() is not None, 'the sweep did not remove the snapshots', 60)
+        started = time.monotonic()
+        r2 = p.cli('run', '-generation', 'keep', '--', 'true')  # needs the maintenance lock
+        assert r2.returncode == 0 and time.monotonic() - started < 10, \
+            ('a sweep with unread stderr kept the maintenance lock', r2.returncode, r2.stderr[-300:])
+    finally:
+        sweep.kill()
+        sweep.wait()
+        os.close(r)
+    removed = p.log.read_text().count('"msg":"snapshot removed"')
+    assert removed >= 400, ('the audit log lost records', removed)
+    print('PASS: Z5 a sweep with unread stderr releases the maintenance lock; all its records are in the audit log', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z3_bounded_sweep_stamp(tmp):
+    """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    good(p.build('true', '-commit', 'keep'))
+    for i in range(6):
+        good(p.build('true', '-generation', 'keep', '-commit', f'old{i}'))
+    stamp = p.state / 'maintenance.stamp'
+    before = stamp.stat().st_mtime if stamp.exists() else 0
+    time.sleep(0.05)
+    r = p.cli('sweep', '-apply', 'keep')
+    assert r.returncode == 75, (r.returncode, r.stderr[-300:])
+    assert stamp.exists() and stamp.stat().st_mtime > before, 'a bounded sweep left the maintenance stamp unchanged'
+    print('PASS: Z3 a bounded sweep records the maintenance stamp', flush=True)
+    p.stop()
+
+
+@scenario
+def review_z4_bounded_sweep_cleanup(tmp):
+    """Z4: a sweep stopped at its bound leaves no record-less backend directory behind."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    good(p.build('true', '-commit', 'keep'))
+    for i in range(6):
+        good(p.build('true', '-generation', 'keep', '-commit', f'old{i}'))
+    r = p.cli('sweep', '-apply', 'keep')
+    assert r.returncode == 75, (r.returncode, r.stderr[-300:])
+    p.stop()
+    p.start()  # without the fault
+    s = p.status()
+    assert s['backend_dirs'] == s['records'], ('record-less backend directories after a bounded sweep', s)
+    good(p.cli('sweep', '-apply', 'keep'))
+    assert not [n for n in p.names() if n.startswith('old')], p.names()
+    p.consistent()
+    print('PASS: Z4 a bounded sweep leaves records and directories consistent; the next sweep finishes the work', flush=True)
+    p.stop()
 
 
 @scenario

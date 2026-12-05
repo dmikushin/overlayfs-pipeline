@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -71,11 +72,12 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 	// A project's published line protects the snapshot of its tip (or its
 	// nearest first-parent ancestor with one), derived here from the canonical
 	// repository, so no stale named root can expose it.
-	generations, err := projectGenerations(cfg, plan.records)
+	generations, err := projectGenerations(ctx, cfg, plan.records)
 	if err != nil {
 		return nil, err
 	}
 	roots = append(slices.Clone(roots), generations...)
+	testPause("sweep-roots-read")
 	if len(roots) == 0 && !everything {
 		return nil, errors.New("sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything")
 	}
@@ -186,6 +188,7 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 
 type sweepResult struct {
 	Kept, Eligible, Removed, Failed, LeasesRemoved int
+	Left                                           int // eligible but not reached before sweep_timeout_seconds
 }
 
 // sweep reclaims every snapshot not reachable from a root or a held lease.
@@ -200,6 +203,15 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 		return result, err
 	}
 	defer lock.Close()
+	// Everything waits for the maintenance lock a sweep holds, so a sweep is
+	// bounded: past sweep_timeout_seconds it stops removing (snapshot RPCs and
+	// git subprocesses included), releases the lock and reports what it left
+	// (exit 75); the next sweep continues. Not bounded: local filesystem
+	// calls (record, lock and lease files), which do not hang on a healthy
+	// filesystem. Its log lines never block it (ops.go asyncWriter).
+	bound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second
+	ctx, cancelBound := context.WithTimeout(ctx, bound)
+	defer cancelBound()
 	roots, err := rootNames(cfg, extraRoots)
 	if err != nil {
 		return result, err
@@ -225,6 +237,14 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 		if blocked[name] {
 			blocked[info.Parent] = true
 			continue
+		}
+		if ctx.Err() != nil {
+			result.Left = len(plan.order) - result.Removed - result.Failed
+			logger.Warn("sweep stopped at its bound", "sweep_timeout_seconds", cfg.SweepTimeoutSeconds, "removed", result.Removed, "left", result.Left)
+			// It did work: the stamp keeps admissions from sweeping on every build.
+			_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))
+			return result, refusal{fmt.Errorf("sweep stopped after sweep_timeout_seconds=%d: removed %d, left %d eligible snapshots for the next sweep",
+				cfg.SweepTimeoutSeconds, result.Removed, result.Left)}
 		}
 		if err := sn.Remove(ctx, name); err != nil && !errdefs.IsNotFound(err) {
 			logger.Error("sweep removal failed; ancestors skipped", "snapshot", name, "kind", info.Kind.String(), "error", err)
@@ -338,7 +358,7 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 	if err != nil {
 		return err
 	}
-	generations, err := projectGenerations(cfg, records)
+	generations, err := projectGenerations(ctx, cfg, records)
 	if err != nil {
 		return err
 	}

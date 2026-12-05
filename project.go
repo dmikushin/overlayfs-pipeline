@@ -259,7 +259,8 @@ func (p *project) environ(epoch int) ([]string, error) {
 	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+p.cfg.path,
 		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef,
 		"OVERLAY_LAND_PATH="+l.Path, "OVERLAY_LAND_SEED="+l.Seed, "OVERLAY_LAND_VERIFY="+l.Verify,
-		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
+		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_MAINT_LOCK="+p.cfg.maintLock(),
+		"OVERLAY_LAND_LOCK_TIMEOUT="+strconv.Itoa(p.cfg.LockTimeoutSeconds), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
 		"OVERLAY_LAND_TRAIN="+p.name)
 	var train []string
 	if lim := l.Limits; lim != nil {
@@ -311,6 +312,7 @@ func (p *project) adapter(args ...string) error {
 		return err
 	}
 	logger.Info("running landing adapter", "project", p.name, "args", args)
+	clientStderr.flush()
 	return syscall.Exec(cmd.Path, append([]string{cmd.Path}, args...), cmd.Env)
 }
 
@@ -354,7 +356,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	}
 	switch command {
 	case "project":
-		fmt.Printf("repo=%s\nref=%s\nepoch=%d\n", p.repo, publishedRef, p.state.Epoch)
+		fmt.Printf("repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
 		return nil
 	case "exec":
 		if len(positional) == 0 {
@@ -630,11 +632,15 @@ func receiveObjects(repo string, objects *os.File) error {
 // published line (its tip first) that has one in the project's current epoch,
 // named <project>.<epoch>.git-<oid> (or its flat- checkpoint); "" when none of
 // the 256 nearest has.
-func generationOf(p *project, records map[string]snapshots.Info) (string, error) {
-	if exec.Command("git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run() != nil {
+func generationOf(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
+	// Bounded by ctx (a sweep's sweep_timeout_seconds): a hung git ends with it.
+	if err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", nil // nothing published
 	}
-	out, err := exec.Command("git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef, "--").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef, "--").Output()
 	if err != nil {
 		return "", fmt.Errorf("project %s: list the history of %s: %w", p.name, publishedRef, err)
 	}
@@ -667,7 +673,7 @@ func projectNames(cfg *Config) ([]string, error) {
 // projectGenerations lists the generation of every project that is up: a
 // sweep protects them (derived from the canonical repositories, so nothing can
 // go stale).
-func projectGenerations(cfg *Config, records map[string]snapshots.Info) ([]string, error) {
+func projectGenerations(ctx context.Context, cfg *Config, records map[string]snapshots.Info) ([]string, error) {
 	names, err := projectNames(cfg)
 	if err != nil {
 		return nil, err
@@ -681,7 +687,7 @@ func projectGenerations(cfg *Config, records map[string]snapshots.Info) ([]strin
 		if p.state.Down {
 			continue
 		}
-		generation, err := generationOf(p, records)
+		generation, err := generationOf(ctx, p, records)
 		if err != nil {
 			return nil, err
 		}
@@ -713,7 +719,7 @@ func printGeneration(ctx context.Context, cfg *Config, name string) error {
 	if err != nil {
 		return err
 	}
-	generation, err := generationOf(p, records)
+	generation, err := generationOf(ctx, p, records)
 	if err != nil {
 		return err
 	}

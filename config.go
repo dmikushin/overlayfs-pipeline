@@ -83,6 +83,9 @@ type Config struct {
 	// transient snapshots whose lease is free (it also runs at start and after
 	// every request).
 	ReapIntervalSeconds int `json:"reap_interval_seconds"`
+	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
+	// releases the maintenance lock everything else waits for, and exits 75.
+	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
 	path                string
 }
 
@@ -209,6 +212,9 @@ func (c *Config) validate() error {
 	if c.MaxClients < 1 {
 		problems = append(problems, "max_clients must be at least 1")
 	}
+	if c.SweepTimeoutSeconds < 1 {
+		problems = append(problems, "sweep_timeout_seconds must be at least 1")
+	}
 	if c.ReapIntervalSeconds < 1 {
 		problems = append(problems, "reap_interval_seconds must be at least 1")
 	}
@@ -257,6 +263,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
+	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	var protect, projectPaths stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")

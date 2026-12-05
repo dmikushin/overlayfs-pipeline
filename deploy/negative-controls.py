@@ -98,6 +98,29 @@ MUTANTS = {
     'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif isDown() && false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
     'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
     'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
+    # Round 7: one lock order, maintenance -> project state.
+    'publish_without_maintenance': ('overlay-land.sh', '            flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {', '            true || {', ['review_x1_sweep_roots_race']),
+    'discard_remove_under_state_lock': ('overlay-land.sh', 'if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && echo no; fi',
+                                        'if git -C "$repo" merge-base --is-ancestor "$candidate" "$ref"; then echo yes; else [[ $? == 1 ]] && "$bs" remove -apply "${snap}$candidate" >&2 && echo removed; fi',
+                                        ['review_x1_lock_order']),
+    'activation_without_maintenance': ('compose.go', '\t\tmaint, err := lockFile(cfg, filepath.Base(cfg.maintLock()), unix.LOCK_SH, cfg.publicationWait(), "maintenance")\n', '\t\tmaint, err := os.Open(os.DevNull)\n', ['review_x2_sweep_vs_epoch_activation']),
+    'publish_ignores_down': ('overlay-land.sh', '[[ $(sed -n \'s/^down=//p\' <<<"$record") == false ]] || {', '[[ -n x ]] || {', ['review_x4_publish_after_down']),
+    # Round 8.
+    'noop_up_takes_locks': ('compose.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch {', '\tif false {',
+                            ['review_y1_up_behind_maintenance']),
+    'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
+                              ['review_y1_up_behind_maintenance']),
+    'sweep_unbounded': ('gc.go', '\t\tif ctx.Err() != nil {\n\t\t\tresult.Left', '\t\tif false {\n\t\t\tresult.Left', ['review_y3_sweep_bound']),
+    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
+    # Round 9.
+    'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
+    'generation_git_unbounded': ('project.go', 'out, err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := exec.Command("git", "-C", p.repo, "rev-list"',
+                                 ['review_z2_sweep_hung_git']),
+    'bounded_sweep_no_stamp': ('gc.go', '\t\t\t_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))\n', '',
+                               ['review_z3_bounded_sweep_stamp']),
+    # Round 10.
+    'stderr_synchronous': ('ops.go', '\tstderr := slog.NewTextHandler(clientStderr, nil)', '\tstderr := slog.NewTextHandler(os.Stderr, nil)', ['review_z5_sweep_unread_stderr']),
+    'stderr_queue_blocks': ('ops.go', '\tcase w.queue <- bytes.Clone(p):\n\tdefault:\n\t\tw.dropped.Add(1)\n\t}', '\tcase w.queue <- bytes.Clone(p):\n\t}', ['review_z5_sweep_unread_stderr']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10

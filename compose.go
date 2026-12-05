@@ -75,6 +75,31 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			epoch, fresh = epoch+1, true
 		}
 	}
+	// A no-op up (same file, same epoch, project up, generation present)
+	// changes nothing and takes no maintenance or state lock.
+	if oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch {
+		generation := ""
+		if spec.Landing != nil {
+			sn, closeConn, err := dial(cfg)
+			if err != nil {
+				return err
+			}
+			records, err := walkRecords(ctx, sn)
+			closeConn()
+			if err != nil {
+				return err
+			}
+			if generation, err = generationOf(ctx, old, records); err != nil {
+				return err
+			}
+		}
+		if spec.Landing == nil || generation != "" {
+			published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+			fmt.Printf("project %s is up to date (epoch %d, published %s)\n", p.name, epoch, published)
+			logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", false, "unchanged", true)
+			return nil
+		}
+	}
 	seeded := false
 	for attempt := 1; ; attempt++ {
 		current, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
@@ -94,7 +119,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			if err != nil {
 				return err
 			}
-			generation, err := generationOf(&probe, records)
+			generation, err := generationOf(ctx, &probe, records)
 			if err != nil {
 				return err
 			}
@@ -122,8 +147,22 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			}
 		}
 		testPause("up-seeded")
+		// One lock order: maintenance (shared), then the project's state. A
+		// sweep holds maintenance exclusive from reading the records to its
+		// last removal, so it either runs while the seed is still leased or
+		// reads the new epoch.
+		// After seeding, wait as long as a publication may (a sweep is bounded
+		// by sweep_timeout_seconds) instead of giving up with the seed done.
+		maint, err := lockFile(cfg, filepath.Base(cfg.maintLock()), unix.LOCK_SH, cfg.publicationWait(), "maintenance")
+		if err != nil {
+			if lease != nil {
+				lease.Close()
+			}
+			return err
+		}
 		state, err := stateLock(cfg, p.name, unix.LOCK_EX)
 		if err != nil {
+			maint.Close()
 			if lease != nil {
 				lease.Close()
 			}
@@ -132,6 +171,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 		now, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		if fresh && spec.Landing != nil && now != current {
 			state.Close()
+			maint.Close()
 			lease.Close()
 			if attempt >= 3 {
 				return refusal{fmt.Errorf("up: the published line of %s kept moving while its new epoch %d was seeded; run up again", p.name, epoch)}
@@ -149,6 +189,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 			}
 		}
 		state.Close()
+		maint.Close()
 		if lease != nil {
 			lease.Close()
 		}
@@ -403,7 +444,7 @@ func ps(ctx context.Context, cfg *Config) error {
 			state = "down"
 		}
 		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-		generation, _ := generationOf(p, records)
+		generation, _ := generationOf(ctx, p, records)
 		depth, _ := trainQueue(cfg, name).depth(cfg)
 		fmt.Printf("%s\t%s\t%d\t%s\t%s\t%d\n", name, state, p.state.Epoch, published, generation, depth)
 	}

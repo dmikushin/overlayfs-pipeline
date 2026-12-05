@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -50,7 +53,12 @@ func newID() string {
 // config names a log file, mirrors records there as JSON lines.
 func setupLogging(cfg *Config, op string) io.Closer {
 	invocation := newID()[:12]
-	stderr := slog.NewTextHandler(os.Stderr, nil)
+	// The client's copy of the log never blocks the logging caller, which may
+	// hold the maintenance lock or a project's state lock: lines are queued
+	// and written by one goroutine; when the queue is full (a client that
+	// does not read its stderr) lines are dropped and counted. The audit log
+	// below receives every record at once.
+	stderr := slog.NewTextHandler(clientStderr, nil)
 	handler := slog.Handler(stderr)
 	var closer io.Closer = io.NopCloser(nil)
 	if cfg != nil && cfg.LogFile != "" {
@@ -275,3 +283,47 @@ func writeAtomic(path string, data []byte) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+// asyncWriter queues writes for a goroutine that writes them to out, so a
+// writer never waits for out's reader. Overflow is dropped and counted.
+type asyncWriter struct {
+	out     io.Writer
+	queue   chan []byte
+	dropped atomic.Int64
+	done    chan struct{}
+	once    sync.Once
+}
+
+func newAsyncWriter(out io.Writer, depth int) *asyncWriter {
+	w := &asyncWriter{out: out, queue: make(chan []byte, depth), done: make(chan struct{})}
+	go func() {
+		for line := range w.queue {
+			_, _ = w.out.Write(line)
+		}
+		close(w.done)
+	}()
+	return w
+}
+
+func (w *asyncWriter) Write(p []byte) (int, error) {
+	select {
+	case w.queue <- bytes.Clone(p):
+	default:
+		w.dropped.Add(1)
+	}
+	return len(p), nil
+}
+
+// flush writes what is queued and the count of dropped lines; it waits for
+// the reader and is called only when the process ends, holding no lock.
+func (w *asyncWriter) flush() {
+	w.once.Do(func() {
+		close(w.queue)
+		<-w.done
+		if n := w.dropped.Load(); n > 0 {
+			fmt.Fprintf(w.out, "build-snapshotter: %d log lines were not written to stderr because it was not read in time; the audit log has them\n", n)
+		}
+	})
+}
+
+var clientStderr = newAsyncWriter(os.Stderr, 256)
