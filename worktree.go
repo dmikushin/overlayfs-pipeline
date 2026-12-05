@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -106,7 +107,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool) erro
 	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
-		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10))
+		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
 	return cmd.Run()
@@ -125,25 +126,71 @@ func flagValue(args []string, name string) string {
 	return ""
 }
 
+// worktreeMaintenance coalesces maintenance per project: while a run is in
+// progress for a project, further requests only mark it pending, and the
+// running one repeats once; so landings cannot pile up goroutines behind a
+// stuck project.
+var worktreeMaintenance = struct {
+	sync.Mutex
+	running, pending map[string]bool
+}{running: map[string]bool{}, pending: map[string]bool{}}
+
 // extendWorktreeChain appends the published line's new commits to the
 // project's worktree chain, compacts it and collects unused layers, as the
-// service, after a landing.
-// Its failures are logged; the next round (startWorktreeMaintenance) retries.
-func extendWorktreeChain(cfg *Config, self, name string) {
+// service, after a landing and every reap interval. Each step is bounded
+// (publication_wait_seconds; the chain lock itself waits at most
+// lock_timeout_seconds) and ends with the daemon; failures are logged and the
+// next round retries.
+func extendWorktreeChain(ctx context.Context, cfg *Config, self, name string) {
 	if name == "" {
 		return
 	}
+	m := &worktreeMaintenance
+	m.Lock()
+	if m.running[name] {
+		m.pending[name] = true
+		m.Unlock()
+		return
+	}
+	m.running[name] = true
+	m.Unlock()
+	for {
+		maintainWorktreeChain(ctx, cfg, self, name)
+		m.Lock()
+		if !m.pending[name] || ctx.Err() != nil {
+			delete(m.running, name)
+			delete(m.pending, name)
+			m.Unlock()
+			return
+		}
+		delete(m.pending, name)
+		m.Unlock()
+	}
+}
+
+func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) {
 	// gc -apply removes only chains and layers no registered worktree uses.
 	for _, op := range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}} {
-		cmd := exec.Command(self, append([]string{"wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)...)
+		if ctx.Err() != nil {
+			return
+		}
+		cctx, cancel := context.WithTimeout(ctx, cfg.publicationWait())
+		cmd := exec.CommandContext(cctx, self, append([]string{"wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)...)
 		cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = cfg.cleanupTimeout()
 		out, err := cmd.CombinedOutput()
+		timedOut := cctx.Err() == context.DeadlineExceeded
+		cancel()
 		if err != nil {
 			var exit *exec.ExitError
-			if errors.As(err, &exit) {
-				logger.Error("worktree chain maintenance after a landing failed", "project", name, "op", op[0], "exit", exit.ExitCode(), "output", string(out))
-			} else {
-				logger.Error("worktree chain maintenance after a landing failed", "project", name, "op", op[0], "error", err)
+			switch {
+			case timedOut:
+				logger.Error("worktree chain maintenance timed out", "project", name, "op", op[0], "bound", cfg.publicationWait().String())
+			case errors.As(err, &exit):
+				logger.Error("worktree chain maintenance failed", "project", name, "op", op[0], "exit", exit.ExitCode(), "output", string(out))
+			default:
+				logger.Error("worktree chain maintenance failed", "project", name, "op", op[0], "error", err)
 			}
 			// gc still runs: it frees space that a refused extend or
 			// compact may need on the next round.
@@ -174,7 +221,7 @@ func startWorktreeMaintenance(ctx context.Context, cfg *Config, self string) {
 				if err != nil || p.file.Worktree == nil {
 					continue
 				}
-				extendWorktreeChain(cfg, self, name)
+				extendWorktreeChain(ctx, cfg, self, name)
 			}
 		}
 	}()

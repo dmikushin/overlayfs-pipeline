@@ -99,6 +99,12 @@ def write_json(path, obj):
         f.flush()
         os.fsync(f.fileno())
     os.rename(tmp, path)
+    # The rename itself is durable only once the directory is synced.
+    d = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
 
 
 def tree_index(repo, oid, env=None):
@@ -137,6 +143,20 @@ def hash_link(target, repo):
 
 
 # ===================================================================== layers
+def lock_holders(path):
+    """pids holding a flock on PATH (from /proc/locks), best effort."""
+    try:
+        ino = os.stat(path).st_ino
+        out = []
+        for line in open('/proc/locks'):
+            f = line.split()
+            if 'FLOCK' in f and f[-3].endswith(f':{ino}'):
+                out.append(f[-4] if f[-4].isdigit() else f[4])
+        return out
+    except OSError:
+        return []
+
+
 def check_tree_path(p):
     """Refuse a tree path that could leave a layer or be read as overlay
     metadata: every component must be a plain name."""
@@ -253,6 +273,7 @@ class Chain:
         self.uid = int(env['WTP_PEER_UID'])
         self.fault = env.get('WTP_TEST_FAULT', '')
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
+        self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L), so this and every
         # directory below it stay in the clients' group.
@@ -265,9 +286,22 @@ class Chain:
         return os.path.join(self.root, 'layers', lname) if lname else os.path.join(self.root, 'layers')
 
     def lock(self):
-        fd = os.open(os.path.join(self.root, '.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
+        """The chain lock, waited for at most lock_timeout_seconds (exit 75
+        after that, naming the holders), so one stuck operation cannot stall
+        the daemon's maintenance or a client forever."""
+        path = os.path.join(self.root, '.lock')
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        deadline = time.monotonic() + self.lock_timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise Refusal(f'project {self.project}: the chain lock {path} is held by pids {lock_holders(path)} '
+                                  f'for more than {self.lock_timeout} s; refused for now')
+                time.sleep(0.1)
 
     def git(self, *args, **kw):
         return run_git(self.repo, *args, **kw)
@@ -789,6 +823,11 @@ class Legacy:
 
 class Client:
     def __init__(self, args):
+        if os.geteuid() == 0 and not getattr(args, 'allow_root', False):
+            # Uppers, locks and the registry entry belong to the calling uid:
+            # run as the worktrees' owner (marcusmae), never through sudo.
+            raise WtError('refusing to run as root: worktrees, their uppers and their registration belong to the '
+                          'calling user; run as that user (or pass --allow-root if root really owns them)')
         self.project = args.project or os.environ.get('OVERLAYFS_PIPELINE_PROJECT')
         self.bs = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
         self.fault = os.environ.get('WT_TEST_FAULT', '')
@@ -1339,7 +1378,7 @@ class Client:
             self._tree_bytes[oid] = total
         return self._tree_bytes[oid]
 
-    def plan(self, heads, tip, env, forced_base=None):
+    def plan(self, heads, tip, env, forced_base=None, legacy=None):
         """Choose a base per worktree on the published first-parent line (the
         only commits a chain grows along by deltas), minimising its committed
         difference (wt's cost) among the commit where it left the line and the
@@ -1362,6 +1401,11 @@ class Client:
                     cands.update(line[max(0, i - 8):i + 9])
             best = min(cands, key=lambda b: (self.upper_cost(head, b, env), pos[b]))
             out[d] = {'base': best, 'head': head, 'est_committed_bytes': self.upper_cost(head, best, env)}
+            # The new upper holds at most the committed difference plus what
+            # the old upper holds (uncommitted work, files git rewrote, which
+            # may stay for their mtime).
+            name = legacy.name_of(d) if legacy else None
+            out[d]['old_upper_bytes'] = dir_bytes(os.path.join(legacy.upper_dir(name), 'upper')) if name else 0
         # Lower layers, newest base first, as ensure builds them: the newest
         # needs a flat export unless chained; each older one a reverse delta
         # from the one after it (whose layers carry newer commit times), or a
@@ -1382,7 +1426,8 @@ class Client:
             t = self.tree_bytes(b, env)
             lower += t
             cur = (b, 1, t, 0)
-        uppers = 2 * sum(p['est_committed_bytes'] for p in out.values())  # layer file + unpacked upper
+        # Layer file + unpacked upper, each at most committed + old upper.
+        uppers = 2 * sum(p['est_committed_bytes'] + p['old_upper_bytes'] for p in out.values())
         free = self.free_bytes()
         need = lower + uppers
         return out, {'bases_in_order': bases, 'lower_bytes': lower, 'upper_bytes': uppers, 'need_bytes': need,
@@ -1823,16 +1868,38 @@ class Client:
                     out.append(int(pid))
         return out
 
+    @staticmethod
+    def tree_listing(root):
+        """(path, kind, size or link target) of every entry under ROOT."""
+        out = set()
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            for n in dirnames + filenames:
+                full = os.path.join(dirpath, n)
+                st = os.lstat(full)
+                p = n if rel == '.' else f'{rel}/{n}'
+                out.add((p, 'l', os.readlink(full)) if stat.S_ISLNK(st.st_mode) else
+                        (p, 'd', 0) if stat.S_ISDIR(st.st_mode) else (p, 'f', st.st_size))
+        return out
+
     def mount_legacy(self, j, at):
-        """The old stack: its lower, the old upper and work.  When the old
-        tool's gc deleted the lower meanwhile, the hard-linked copy the import
-        kept goes back to its place (with wt's completion marker), so wt finds
-        its worktree as it left it."""
+        """The old stack: its lower, the old upper and work.  The original
+        lower is used only when it is complete: wt's completion marker exists
+        and it holds exactly what the hard-linked copy kept at commit holds (an
+        interrupted `wt gc` deletes part of it first).  When the old tool's gc
+        deleted it, the copy goes back to its place (with the marker); when it
+        is incomplete, the copy is mounted directly."""
         lower, kept = j['old_lower'], j.get('old_lower_kept')
-        if not os.path.isdir(lower) and kept and os.path.isdir(kept):
+        have_kept = bool(kept) and os.path.isdir(kept)
+        if not os.path.isdir(lower) and have_kept:
             os.rename(kept, lower)
             if not os.path.exists(lower + '.complete'):
                 write_json(lower + '.complete', {'oid': os.path.basename(lower), 'restored_by': 'worktree unimport'})
+        elif have_kept and (not os.path.exists(lower + '.complete') or
+                            self.tree_listing(lower) != self.tree_listing(kept)):
+            print(f'worktree: the old lower {lower} is incomplete; mounting the copy kept at {kept}', file=sys.stderr)
+            self.audit('legacy-lower-incomplete', name=j['name'], lower=lower, kept=kept)
+            lower = kept
         if not os.path.isdir(lower):
             raise WtError(f'the old lower {lower} is gone (and no copy was kept); the legacy stack cannot be mounted')
         run_fuse(j['old_fuse'], [lower], j['old_upper'], j['old_work'], at,
@@ -2302,6 +2369,34 @@ class Client:
         finally:
             os.close(lock)
 
+    def reclaim(self, name):
+        """Delete what a CONFIRMED import keeps for unimport: the old upper and
+        the hard-linked copy of the old lower.  Refused for any import not
+        confirmed (unimport still needs them)."""
+        lock = self.name_lock(name)
+        try:
+            j = self.journal(name)
+            if j is None or j['phase'] != 'committed' or not j.get('confirmed'):
+                raise WtError(f'{name}: the import is not confirmed (phase {j and j["phase"]}); '
+                              '`worktree import PATH --confirm` first')
+            gone = []
+            for d in (os.path.dirname(j['old_upper']), j.get('old_lower_kept')):
+                if d and os.path.isdir(d):
+                    for dirpath, dirnames, _ in os.walk(d):  # overlay work dirs can be 000
+                        for n in dirnames:
+                            try:
+                                os.chmod(os.path.join(dirpath, n), 0o700)
+                            except OSError:
+                                pass
+                    shutil.rmtree(d)
+                    gone.append(d)
+            j['reclaimed'] = datetime.datetime.now().isoformat(timespec='seconds')
+            write_json(self.journal_path(name), j)
+            self.audit('reclaim', name=name, removed=gone)
+            return f'{name}: removed {gone}'
+        finally:
+            os.close(lock)
+
     def import_names(self):
         if not os.path.isdir(self.uppers):
             return []
@@ -2334,7 +2429,7 @@ class Client:
             except WtError as e:
                 results.append({'worktree': w, 'verify': 'failed', 'error': str(e)})
         base = self.git('rev-parse', '--verify', f'{forced_base}^{{commit}}', env=env).strip() if forced_base else None
-        plan, capacity = self.plan(heads, tip, env, base)
+        plan, capacity = self.plan(heads, tip, env, base, legacy)
         print(json.dumps({'worktrees': len(wts), 'published': tip, 'dry_run': dry_run, **capacity}), flush=True)
         if capacity['shortfall_bytes'] > 0:
             raise Refusal(f'the plan needs {capacity["need_bytes"]} bytes ({capacity["lower_bytes"]} of new lower '
@@ -2358,6 +2453,8 @@ class Client:
             print(json.dumps(rec, sort_keys=True), flush=True)
         bases = sorted({r['base'] for r in results if r.get('base')})
         print(json.dumps({'total': len(results), 'failed': sum(r['verify'] == 'failed' for r in results),
+                          'restaged': sum(1 for r in results if r.get('restaged')),
+                          'stray': sum(len(r.get('stray') or []) for r in results),
                           'bases': len(bases),
                           'est_layer_bytes_total': sum(r.get('est_layer_bytes', 0) for r in results),
                           'layer_file_bytes_total': sum(r.get('layer_file_bytes', 0) for r in results)}),
@@ -2420,7 +2517,9 @@ def client_main(argv):
     ap.add_argument('--repo')
     ap.add_argument('--uppers')
     ap.add_argument('--fuse')
+    ap.add_argument('--allow-root', action='store_true', help='run as uid 0 (refused otherwise)')
     sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('reclaim'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('create'); p.add_argument('name'); p.add_argument('--base')
     p = sub.add_parser('remove'); p.add_argument('name'); p.add_argument('--discard', action='store_true')
     sub.add_parser('ls')
@@ -2474,6 +2573,21 @@ def client_main(argv):
             for n in (c.names() if args.all else [args.name]):
                 try:
                     print(json.dumps({'name': n, 'result': c.remount(n)}), flush=True)
+                except WtError as e:
+                    failed += 1
+                    print(json.dumps({'name': n, 'error': str(e)}), flush=True)
+            return 1 if failed else 0
+        elif args.cmd == 'reclaim':
+            if bool(args.all) == bool(args.name):
+                raise WtError('reclaim takes either NAME or --all')
+            names = c.import_names() if args.all else [args.name]
+            failed = 0
+            for n in names:
+                j = c.journal(n) or {}
+                if args.all and (j.get('reclaimed') or j.get('phase') in ('rolled-back', 'unimported')):
+                    continue
+                try:
+                    print(json.dumps({'name': n, 'result': c.reclaim(n)}), flush=True)
                 except WtError as e:
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)

@@ -487,7 +487,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	if req.Argv[0] == "land" && code == 0 {
 		// A publication appends the published commit's delta layer to the
 		// project's worktree source chain (and compacts it), in the background.
-		go extendWorktreeChain(cfg, self, flagValue(req.Argv[1:], "project"))
+		go extendWorktreeChain(ctx, cfg, self, flagValue(req.Argv[1:], "project"))
 	}
 	// The request's processes are gone (its PID namespace ended): let the
 	// reaper remove what it left, without waiting here.

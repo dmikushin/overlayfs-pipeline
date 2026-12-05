@@ -4545,6 +4545,122 @@ def review3_confirm_all(tmp):
         f.finish()
 
 
+# ------------------------------------------------- worktree review round 4
+def wtchain_procs(config, project):
+    """pids of `wtchain` processes of CONFIG for PROJECT."""
+    out = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')
+        except OSError:
+            continue
+        if b'wtchain' in cmd and str(config).encode() in cmd and project.encode() in cmd:
+            out.append(int(pid))
+    return out
+
+
+@scenario
+def review4_maintenance_bounded(tmp):
+    """H1: a project whose chain lock is held stalls neither other projects' maintenance nor piles up runs."""
+    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers', reap_interval=1)
+    root = f.tmp / 'wtroot'
+    root.mkdir()
+    file, path = f.yml('p')
+    file.write_text(file.read_text() + f'worktree:\n  root: {root}\n  name: w-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(file)))
+    good(f.d.client('wtchain', '-project', 'p', '-op', 'ensure'))
+    qsrc = f.source('q')
+    qyml = f.tmp / 'q.yml'
+    qyml.write_text(f'version: 1\nproject: q\nworktree:\n  root: {root}\n  name: q-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(qyml), '--source', str(qsrc)))
+    good(f.d.client('wtchain', '-project', 'q', '-op', 'ensure'))
+    lock = os.open(f.tmp / 'layers/p/.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)  # p's chain is stuck
+    try:
+        for i in range(3):
+            good(f.run_land(f.side('src/a.c', f'a{i + 2}\n', f'land {i}'), 'src/a.c'))
+        time.sleep(3)
+        procs = wtchain_procs(f.p.config, 'p')
+        assert len(procs) <= 1, f'{len(procs)} maintenance runs of p pile up: {procs}'
+        print('PASS: three landings on a stuck project leave at most one maintenance run of it', flush=True)
+        (qsrc / 'n.txt').write_text('n\n')
+        f.git(qsrc, 'add', '-A')
+        f.git(qsrc, 'commit', '-qm', 'q moves')
+        qtip = f.git(qsrc, 'rev-parse', 'HEAD')
+        qcanon = f.projects / 'q.git'
+        f.git(qcanon, 'fetch', '-q', str(qsrc), qtip)
+        f.git(qcanon, 'update-ref', 'refs/heads/published', qtip)
+        chains = f.tmp / 'layers/q/chains'
+        wait_for(lambda: any(json.load(open(chains / n))['oid'] == qtip for n in os.listdir(chains)),
+                 'project q never caught up while p was stuck', 30)
+        print('PASS: project q\'s chain catches up while p\'s chain lock is held', flush=True)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.close(lock)
+    f.d.stop()
+
+
+@scenario
+def review4_partial_old_lower(tmp):
+    """H2: unimport after part of the original old lower was deleted mounts the kept copy."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        before = view_and_git(m1)
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        old_lower = json.loads((f.uppers / 'm1.import/journal.json').read_text())['old_lower']
+        shutil.rmtree(Path(old_lower) / 'examples')  # an interrupted `wt gc`: marker and directory still there
+        assert Path(old_lower + '.complete').exists()
+        r = f.wt('unimport', 'm1')
+        assert 'legacy stack back' in r.stdout and 'incomplete' in r.stderr, (r.stdout, r.stderr)
+        assert view_and_git(m1) == before, 'the legacy view lost files of the partly deleted lower'
+        print('PASS: an incomplete original lower is not used; the kept copy gives the old view', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review4_root_and_reclaim(tmp):
+    """H3: the client refuses uid 0; the old layers are reclaimed only after confirmation."""
+    f = WorktreeFixture(tmp)
+    try:
+        r = subprocess.run(['unshare', '-r', f.bs, 'worktree', 'ls'], env=f.wenv, cwd=f.user, text=True,
+                           capture_output=True)
+        assert r.returncode == 2 and 'refusing to run as root' in r.stderr, (r.returncode, r.stderr[-300:])
+        print('PASS: the client refuses to run as uid 0', flush=True)
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        kept = json.loads((f.uppers / 'm1.import/journal.json').read_text())['old_lower_kept']
+        r = f.wt('reclaim', 'm1', check=False)
+        assert r.returncode == 1 and 'not confirmed' in r.stdout, r.stdout
+        assert os.path.isdir(kept) and (f.tmp / 'oldupper/m1/upper').is_dir()
+        f.wt('import', str(m1), '--wt-config', str(cfg), '--confirm')
+        f.wt('reclaim', 'm1')
+        assert not os.path.exists(kept) and not (f.tmp / 'oldupper/m1').exists()
+        assert f.status('m1')['health'] == 'ok'
+        print('PASS: reclaim is refused before --confirm and removes the old upper and kept lower after it', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review4_plan_prices_uncommitted(tmp):
+    """H3 (6): the capacity plan counts uncommitted work in the uppers, not only committed differences."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        (m1 / 'work.bin').write_bytes(os.urandom(300_000))
+        r = f.wt('import', str(m1), '--wt-config', str(cfg), '--dry-run', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '400000'},
+                 check=False)
+        assert r.returncode == 75 and 'short by' in r.stderr, (r.returncode, r.stdout[:300], r.stderr[-300:])
+        print('PASS: 300 KB of uncommitted work does not fit 400 KB (layer file + upper): the plan says so', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
