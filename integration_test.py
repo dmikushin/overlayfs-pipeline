@@ -5904,7 +5904,45 @@ def release3_requests_release_worktree_mounts(tmp):
         try:
             wait_for(lambda: not os.path.exists(f'/proc/{daemon}'), 'x', 15)
         except AssertionError:
-            raise AssertionError(f'the fuse daemon {daemon} stays alive while a daemon request runs (its namespace keeps a copy of the mount)')
+            holders = []
+            for q in filter(str.isdigit, os.listdir('/proc')):
+                try:
+                    if str(d / 'm') in open(f'/proc/{q}/mountinfo').read():
+                        holders.append((q, os.stat(f'/proc/{q}').st_uid, open(f'/proc/{q}/cmdline', 'rb').read().replace(b'\0', b' ')[:60].decode()))
+                except OSError:
+                    pass
+            for q in descendants(f.d.proc.pid):
+                try:
+                    cmd = open(f'/proc/{q}/cmdline', 'rb').read().replace(b'\0', b' ')[:30].decode()
+                    fds = sorted(os.readlink(f'/proc/{q}/fd/{fd}') for fd in os.listdir(f'/proc/{q}/fd'))
+                    holders.append((q, cmd, [x for x in fds if not x.startswith(('pipe:', 'socket:', '/dev/null'))]))
+                except OSError as e:
+                    holders.append((q, repr(e)))
+            for q in []:
+                try:
+                    cmd = open(f'/proc/{q}/cmdline', 'rb').read().replace(b'\0', b' ')[:50].decode()
+                    if str(d / 'm') in open(f'/proc/{q}/mountinfo').read():
+                        holders.append((q, cmd, 'mountinfo'))
+                    for fd in os.listdir(f'/proc/{q}/fd'):
+                        t = os.readlink(f'/proc/{q}/fd/{fd}')
+                        if t.startswith('/') and not t.startswith(('/dev/null', '/proc')) and not os.path.isfile(t):
+                            holders.append((q, cmd, fd, t))
+                    holders.append((q, cmd, 'cwd', os.readlink(f'/proc/{q}/cwd'), 'root', os.readlink(f'/proc/{q}/root')))
+                except OSError:
+                    pass
+            chain = sorted(descendants(f.d.proc.pid), reverse=True)  # the deepest (newest) first
+            freed_by = None
+            for q in chain:
+                try:
+                    cmd = open(f'/proc/{q}/cmdline', 'rb').read().replace(b'\0', b' ')[:40].decode()
+                except OSError:
+                    continue
+                os.kill(q, 9)
+                time.sleep(2)
+                if not os.path.exists(f'/proc/{daemon}'):
+                    freed_by = (q, cmd)
+                    break
+            raise AssertionError(f'the fuse daemon {daemon} stays alive while a daemon request runs; it exited when this was killed: {freed_by}')
         print('PASS: a FUSE mount detached while a daemon request runs releases its daemon at once', flush=True)
     finally:
         busy.kill()

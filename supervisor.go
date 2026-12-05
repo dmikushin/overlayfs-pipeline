@@ -98,13 +98,8 @@ func superviseRequest(args []string) error {
 		return fmt.Errorf("request-supervisor: inner supervisor is pid %d, not the init of its own PID namespace; refusing to run", os.Getpid())
 	}
 	os.Unsetenv(supervisorInitEnv)
-	// Slave, not private: nothing mounted here reaches the host, but the
-	// host's unmounts reach this copy of its mount table. With private
-	// propagation a request held every host mount that existed when it
-	// started (a worktree's FUSE daemon stayed alive until the request
-	// ended, and worktree imports timed out waiting for it).
-	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_SLAVE, ""); err != nil {
-		return fmt.Errorf("request-supervisor: make mounts slaves of the host: %w", err)
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("request-supervisor: make mounts private: %w", err)
 	}
 	if err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
 		return fmt.Errorf("request-supervisor: mount the request's /proc: %w", err)
