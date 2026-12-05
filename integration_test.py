@@ -3291,7 +3291,7 @@ def review_s3_no_host_sockets(tmp):
 @scenario
 def review_s4_slow_modules_stream(tmp):
     """S4 (round 14): a client that stalls its submodule stream holds no project lock; it is cut off after the idle deadline."""
-    f = project_fixture(tmp, maintenance_every=1000, request_timeout=2)
+    f = project_fixture(tmp, maintenance_every=1000, request_timeout=6)
     file = f.tmp / 'p-current.yml'
     file.write_text(project_yml('p', f.warm))
     r, w = os.pipe()
@@ -3305,7 +3305,7 @@ def review_s4_slow_modules_stream(tmp):
         started = time.monotonic()
         down = f.d.client('down', 'p', timeout=30)
         took = time.monotonic() - started
-        assert down.returncode == 0 and took < 3, ('a stalled submodule stream held the project lock', down.returncode, took)
+        assert down.returncode == 0 and took < 2, ('a stalled submodule stream held the project lock', down.returncode, took)
         reply = json.loads(sock.makefile().readline())
         assert reply['exit'] != 0, reply
     finally:
