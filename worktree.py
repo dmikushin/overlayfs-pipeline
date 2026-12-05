@@ -1961,8 +1961,6 @@ class Client:
                               f'waits in {upper_dir}: `worktree recover {j["name"]}` once it is gone')
             self.clear_mountpoint(j, wt, into_upper=os.path.join(upper_dir, 'upper'))
             self.mount(wt, j['lowers'], upper_dir)
-        if not self.registration(wt)[1]:
-            self.lock_worktree(wt)
         self.commit(j)
 
     def import_one(self, legacy, wt, base, env, dry_run, detach_timeout=300):

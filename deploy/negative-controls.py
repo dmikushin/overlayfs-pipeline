@@ -171,7 +171,7 @@ MUTANTS = {
     'wt_client_gc_apply': ('daemon.go', '"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps,', '"wtchain": {bools: []string{"apply"}, values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainOps,', ['worktree_project_file']),
     'wt_no_extend_after_land': ('daemon.go', '\t\tgo extendWorktreeChain(cfg, self, flagValue(req.Argv[1:], "project"))\n', '', ['worktree_extend_after_land']),
     # Worktree review round 2.
-    'r2_no_freeze_compare': ('worktree.py', "restaged = self.fingerprint(old_upper) != fp0 or ref != view0", "restaged = False", ['review2_write_after_verify']),
+    'r2_no_freeze_compare': ('worktree.py', "restaged = self.fingerprint(old_upper) != fp0 or strip_content(ref) != view0", "restaged = False", ['review2_write_after_verify']),
     'r2_rollback_ignores_live_daemon': ('worktree.py', "            if alive and self.mount_state(wt) != 'mounted':", "            if False:", ['review2_detach_timeout']),
     'r2_no_journal_recovery': ('worktree.py', "        done = self.recover_import(name)\n", "        done = None\n", ['review2_sigkill_phases']),
     'r2_recover_no_roll_forward': ('worktree.py', "            if was == 'mounted':\n                self.expose(j)", '            if False:\n                self.expose(j)', ['review2_sigkill_phases']),
