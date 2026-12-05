@@ -854,7 +854,6 @@ class ProjectFixture:
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
         settings.setdefault('maintenance_every', 1)
-        settings.setdefault('allowed_mount', self.tmp / 'allowed')
         self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
         self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                          GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
@@ -3432,7 +3431,7 @@ def review_t1_minimal_root(tmp):
     """T1 (round 15): a project build sees a minimal root: system directories read-only, its own view, path, caches, repository,
     mirrors and declared mounts; no other host path, with or without network."""
     import socket as socketlib
-    f = project_fixture(tmp, maintenance_every=1000)
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount=OPERATOR_PREFIX)
     tag = f'bs-t1-{os.getpid()}'
     socks = []
     for where in (Path('/dev/shm') / f'{tag}.sock', Path('/var/tmp') / f'{tag}.sock'):
@@ -3441,9 +3440,7 @@ def review_t1_minimal_root(tmp):
         os.chmod(where, 0o777)
         s.listen(1)
         socks.append((s, where))
-    shared = f.tmp / 'allowed' / 'host-ro'
-    shared.mkdir(parents=True)
-    (shared / 'tool.txt').write_text('tool\n')
+    shared = OPERATOR_MOUNT  # root-owned and not writable by anyone else, as allowed_mounts requires
     try:
         for network in (False, True):
             file = f.tmp / f'p-t1-{network}.yml'
@@ -3455,7 +3452,7 @@ def review_t1_minimal_root(tmp):
                 f'touch /dev/shm/{tag}.made 2>/dev/null; true',
                 f'ls -A /home > "$OVERLAY_LAND_OUT/home" 2>/dev/null || true',
                 f'ls -A /var/tmp > "$OVERLAY_LAND_OUT/vartmp" 2>/dev/null || true',
-                f'cat {shared}/tool.txt > "$OVERLAY_LAND_OUT/mount" 2>/dev/null; touch {shared}/w 2>/dev/null && echo writable >> "$OVERLAY_LAND_OUT/r"',
+                f'ls {shared} | head -1 > "$OVERLAY_LAND_OUT/mount" 2>/dev/null; touch {shared}/w 2>/dev/null && echo writable >> "$OVERLAY_LAND_OUT/r"',
                 f'cat /etc/os-release > /dev/null && echo etc > "$OVERLAY_LAND_OUT/etc"',
                 f'touch /usr/{tag} 2>/dev/null && echo usr-writable >> "$OVERLAY_LAND_OUT/r"',
                 'git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"',
@@ -3466,10 +3463,10 @@ def review_t1_minimal_root(tmp):
             assert (out / 'r').read_text() == '', (network, (out / 'r').read_text())
             assert not (Path('/dev/shm') / f'{tag}.made').exists(), (network, 'the build created a file in host /dev/shm')
             assert (out / 'home').read_text() == '' and tag not in (out / 'vartmp').read_text(), (network, (out / 'home').read_text()[:200])
-            assert (out / 'mount').read_text() == 'tool\n' and (out / 'etc').read_text().strip() == 'etc', network
+            assert (out / 'mount').read_text().strip() == sorted(os.listdir(shared))[0] and (out / 'etc').read_text().strip() == 'etc', network
             assert (out / 'head').read_text().strip() == f.main() and (out / 'tmp').read_text() == 'x\n' and (out / 'dev').read_text().strip() == '4', network
         bad = f.tmp / 'bad-mount.yml'
-        for mounts, message in ((f'    - {f.p.state}\n', 'allowed_mounts'), ('    - relative\n', 'absolute')):
+        for mounts, message in ((f'    - {f.p.state}\n', 'allowed_mounts'), ('    - relative\n', 'absolute')):  # state: not under the allowed prefix
             bad.write_text(project_yml('p', f.warm, '  mounts:\n' + mounts))
             r = f.d.client('up', '-f', str(bad))
             assert r.returncode == 2 and message in r.stderr, (mounts, r.returncode, r.stderr[-300:])
@@ -3508,40 +3505,60 @@ def review_t2_live_pins(tmp):
     f.d.stop()
 
 
+OPERATOR_PREFIX = Path('/var/lib/pacman')  # an existing root-owned directory no one else can write: stands for /opt/toolchains
+OPERATOR_MOUNT = OPERATOR_PREFIX / 'local'
+
+
 @scenario
 def review_u1_mount_sources(tmp):
     """U1 (round 16): landing.mounts are allowed only under the operator's allowed_mounts, never through a symlink, never
-    over or around the pipeline's directories, sockets or /run /dev /proc /sys, checked by identity at up and again at build."""
-    f = project_fixture(tmp, maintenance_every=1000)
-    allowed = f.tmp / 'allowed'
-    (allowed / 'tool').mkdir(parents=True)
-    (allowed / 'tool' / 'x.txt').write_text('tool\n')
-    (allowed / 'sneak').symlink_to(f.p.root)  # a symlink under the allowed prefix to the pipeline's own directory
-    (f.tmp / 'elsewhere').mkdir()
-    for mount, message in ((allowed / 'sneak' / 'run', 'symlink'), ('/run', 'allowed_mounts'), (f.tmp / 'elsewhere', 'allowed_mounts'),
-                           (f.p.state, 'allowed_mounts')):
+    over or around the pipeline's directories, sockets or /run /dev /proc /sys."""
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/')  # an operator allowing everything still gets these refused
+    (f.tmp / 'sneak').symlink_to(f.p.root)
+    for mount, message in ((f.tmp / 'sneak' / 'run', 'symlink'), ('/run', 'no build may see'), (f.p.state, 'no build may see'),
+                           ('/bin', 'symlink')):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
         r = f.d.client('up', '-f', str(file))
         assert r.returncode == 2 and message in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
-    # Allowed and real at up, swapped for a symlink to the state directory before the build: the build refuses it.
+    f.d.stop()
+    g = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount=OPERATOR_PREFIX)
+    file = g.tmp / 'm.yml'
+    file.write_text(project_yml('p', g.warm, f'  mounts:\n    - {g.tmp}\n'))
+    r = g.d.client('up', '-f', str(file))
+    assert r.returncode == 2 and 'allowed_mounts' in r.stderr, (r.returncode, r.stderr[-300:])
+    print('PASS: U1 mounts through symlinks, over /run or the pipeline, or outside allowed_mounts are refused at up', flush=True)
+    g.d.stop()
+
+
+@scenario
+def review_v1_writable_mounts(tmp):
+    """V1 (round 17): only operator-placed material can be mounted: the daemon refuses to start with an allowed_mounts prefix
+    that anyone but root can write (or whose ancestors are), and up refuses a mount whose directory or ancestors are."""
+    Path(tmp).mkdir(exist_ok=True)
+    allowed = Path(tmp) / 'allowed'
+    allowed.mkdir()
+    p = Pipeline(Path(tmp) / 'pipe', projects=Path(tmp) / 'pipe' / 'projects', project_path=tmp, allowed_mount=allowed)
+    (p.root / 'run-control').mkdir(exist_ok=True)
+    r = subprocess.run([binary, 'daemon', '-config', p.config], env=p.env, text=True, capture_output=True, timeout=20)
+    assert r.returncode == 2 and 'allowed_mounts' in r.stderr and str(allowed) in r.stderr, (r.returncode, r.stderr[-400:])
+    f = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount='/')
+    mine = f.tmp / 'mine'
+    mine.mkdir()
     file = f.tmp / 'm.yml'
-    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {allowed}/tool\n'))
+    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mine}\n'))
+    r = f.d.client('up', '-f', str(file))
+    assert r.returncode == 2 and 'only root' in r.stderr, (r.returncode, r.stderr[-400:])
+    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {OPERATOR_MOUNT}\n'))
     good(f.d.client('up', '-f', str(file)))
-    out = f.exec_out(f'cat {allowed}/tool/x.txt > "$OVERLAY_LAND_OUT/x"')
-    assert (out / 'x').read_text() == 'tool\n'
-    (allowed / 'tool').rename(allowed / 'tool-real')
-    (allowed / 'tool').symlink_to(f.p.state)
-    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', f'ls -A {allowed}/tool')
-    assert r.returncode != 0 and 'symlink' in r.stderr and 'leases' not in r.stdout, (r.returncode, r.stdout[-200:], r.stderr[-300:])
-    print('PASS: U1 mounts through symlinks, outside allowed_mounts, over /run or the pipeline are refused at up; a swapped mount is refused at build', flush=True)
+    print('PASS: V1 a daemon with a user-writable allowed_mounts prefix refuses to start; up refuses a user-writable mount', flush=True)
     f.d.stop()
 
 
 @scenario
 def review_u1_mount_identity(tmp):
     """U1 (round 16): an allowed, symlink-free mount that is, lies inside or contains the pipeline's directories is refused at up."""
-    f = project_fixture(tmp, maintenance_every=1000, allowed_mount=Path(tmp))  # an operator allowing too much
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/')  # an operator allowing too much
     for mount in (f.p.state, f.p.state / 'locks', f.d.control.parent, f.tmp):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
