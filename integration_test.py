@@ -5280,17 +5280,7 @@ def review4_maintenance_bounded(tmp):
     lock = os.open(f.tmp / 'layers/p/.lock', os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)  # p's chain is stuck
     try:
-        time.sleep(1.5)  # the periodic round is now inside p's maintenance; landings then queue a repeat
-        for i in range(3):
-            good(f.run_land(f.side('src/a.c', f'a{i + 2}\n', f'land {i}'), 'src/a.c'))
-        time.sleep(3)
-        procs = wtchain_procs(f.p.config, 'p')
-        assert len(procs) <= 1, f'{len(procs)} maintenance runs of p pile up: {procs}'
-        print('PASS: three landings on a stuck project leave at most one maintenance run of it', flush=True)
-        t0 = time.monotonic()
-        r = f.d.client('wtchain', '-project', 'p', '-op', 'ensure', timeout=60)
-        assert r.returncode == 75 and 'chain lock' in r.stderr and time.monotonic() - t0 < 30, (r.returncode, r.stderr[-300:])
-        print(f'PASS: a client waiting for the stuck chain lock is refused with 75 after {time.monotonic() - t0:.1f} s', flush=True)
+        time.sleep(1.5)  # the periodic round is now inside p's maintenance (p sorts before q)
         (qsrc / 'n.txt').write_text('n\n')
         f.git(qsrc, 'add', '-A')
         f.git(qsrc, 'commit', '-qm', 'q moves')
@@ -5306,6 +5296,16 @@ def review4_maintenance_bounded(tmp):
             log = [l for l in f.d.err.read_text().splitlines() if 'worktree' in l or 'wtchain' in l]
             raise AssertionError('project q never caught up while p was stuck; daemon log:\n' + '\n'.join(log[-40:]))
         print('PASS: project q\'s chain catches up while p\'s chain lock is held', flush=True)
+        for i in range(3):
+            good(f.run_land(f.side('src/a.c', f'a{i + 2}\n', f'land {i}'), 'src/a.c'))
+        time.sleep(3)
+        procs = wtchain_procs(f.p.config, 'p')
+        assert len(procs) <= 1, f'{len(procs)} maintenance runs of p pile up: {procs}'
+        print('PASS: three landings on a stuck project leave at most one maintenance run of it', flush=True)
+        t0 = time.monotonic()
+        r = f.d.client('wtchain', '-project', 'p', '-op', 'ensure', timeout=60)
+        assert r.returncode == 75 and 'chain lock' in r.stderr and time.monotonic() - t0 < 30, (r.returncode, r.stderr[-300:])
+        print(f'PASS: a client waiting for the stuck chain lock is refused with 75 after {time.monotonic() - t0:.1f} s', flush=True)
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         os.close(lock)
