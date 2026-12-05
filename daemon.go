@@ -244,6 +244,9 @@ func daemon(ctx context.Context, cfg *Config, control string) error {
 		return err
 	}
 	reap := startReaper(ctx, cfg)
+	// Worktree chains catch up even when a post-landing run was refused (no
+	// space, a crash): the same maintenance, every reap interval.
+	startWorktreeMaintenance(ctx, cfg, self)
 	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
 	// Shutdown closes the listener and every connection, idle or not, so no
 	// peer keeps a stopped daemon alive.

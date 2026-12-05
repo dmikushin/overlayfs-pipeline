@@ -15,6 +15,7 @@ package main
 //	               service: `worktree.py service ...` with the project's
 //	               settings in the environment
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
@@ -126,7 +128,7 @@ func flagValue(args []string, name string) string {
 // extendWorktreeChain appends the published line's new commits to the
 // project's worktree chain, compacts it and collects unused layers, as the
 // service, after a landing.
-// Its failures are logged; the next landing or `ensure` retries.
+// Its failures are logged; the next round (startWorktreeMaintenance) retries.
 func extendWorktreeChain(cfg *Config, self, name string) {
 	if name == "" {
 		return
@@ -143,7 +145,37 @@ func extendWorktreeChain(cfg *Config, self, name string) {
 			} else {
 				logger.Error("worktree chain maintenance after a landing failed", "project", name, "op", op[0], "error", err)
 			}
-			return
+			// gc still runs: it frees space that a refused extend or
+			// compact may need on the next round.
 		}
 	}
+}
+
+// startWorktreeMaintenance runs extend, compact and gc for every project with
+// a worktree section every reap_interval_seconds, so a chain left behind by a
+// refused or failed post-landing run catches up without the next landing.
+func startWorktreeMaintenance(ctx context.Context, cfg *Config, self string) {
+	go func() {
+		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			names, err := projectNames(cfg)
+			if err != nil {
+				logger.Error("worktree maintenance: list projects", "error", err)
+				continue
+			}
+			for _, name := range names {
+				p, err := loadProject(cfg, name)
+				if err != nil || p.file.Worktree == nil {
+					continue
+				}
+				extendWorktreeChain(cfg, self, name)
+			}
+		}
+	}()
 }

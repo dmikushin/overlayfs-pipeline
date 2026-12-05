@@ -33,6 +33,7 @@ DIR (default <root>/.overlayfs-pipeline-wt-<uid>/<project>), --fuse BINARY
 (default: fuse-overlayfs from PATH; it must pass the rename/unlink self-test).
 """
 import argparse
+import collections
 import concurrent.futures
 import datetime
 import errno
@@ -48,6 +49,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 # `git worktree lock` makes `git worktree remove --force` (single force) and
@@ -62,10 +64,10 @@ LOCK_REASON = 'overlay worktree managed by overlayfs-pipeline: remove it with `b
 MAX_DEPTH = 32
 MAX_DELTA_FRACTION = 0.05
 OPAQUE = '.wh..wh..opq'
-# Every file of a layer carries this mtime (2000-01-01, after the 1980 floor
-# of zip): older than any build output, so a worktree's build never sees a
-# source from a layer as changed, and the same for every layer and host.
-LAYER_MTIME_NS = 946684800 * 10**9
+# Every file and directory of a layer carries the committer time of the
+# layer's own commit (as `git archive` does for an export): an import may then
+# serve a file from the chain only if that time is not older than the file's
+# mtime in the old view; otherwise the file stays in the upper with its mtime.
 # Extended attributes that are a layer implementation's own bookkeeping.
 XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'security.')
 # FUSE worker threads per worktree mount (fuse-overlayfs defaults to one per
@@ -159,6 +161,26 @@ def beneath(root_fd, rel):
             os.close(fd)
         fd = nfd
     return fd
+
+
+def link_tree(src, dst):
+    """DST as a copy of SRC made of hard links (directories new, with SRC's
+    modes; files and symlinks linked, so no data is copied)."""
+    os.makedirs(dst)
+    for dirpath, dirnames, filenames in os.walk(src):
+        rel = os.path.relpath(dirpath, src)
+        out = dst if rel == '.' else os.path.join(dst, rel)
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if os.path.islink(full):
+                os.link(full, os.path.join(out, d), follow_symlinks=False)
+            else:
+                os.mkdir(os.path.join(out, d))
+        for f in filenames:
+            os.link(os.path.join(dirpath, f), os.path.join(out, f), follow_symlinks=False)
+    for dirpath, dirnames, _ in os.walk(src):
+        rel = os.path.relpath(dirpath, src)
+        os.chmod(dst if rel == '.' else os.path.join(dst, rel), os.lstat(dirpath).st_mode & 0o7777)
 
 
 def merged_view(layers):
@@ -310,13 +332,14 @@ class Chain:
         b, bdirs = tree_index(self.repo, dst)
         for p in list(b) + list(a):
             check_tree_path(p)
+        stamp = int(self.git('show', '-s', '--format=%ct', dst).strip()) * 10**9
         root = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            return self.write_layer_tree(lname, tmp, root, a, adirs, b, bdirs)
+            return self.write_layer_tree(lname, tmp, root, a, adirs, b, bdirs, stamp)
         finally:
             os.close(root)
 
-    def write_layer_tree(self, lname, tmp, root, a, adirs, b, bdirs):
+    def write_layer_tree(self, lname, tmp, root, a, adirs, b, bdirs, stamp):
         def kind(entries, dirs, p):
             if p in dirs:
                 return 'd'
@@ -329,7 +352,7 @@ class Chain:
             try:
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=d)
                 os.close(fd)
-                os.utime(name, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), dir_fd=d, follow_symlinks=False)
+                os.utime(name, ns=(stamp, stamp), dir_fd=d, follow_symlinks=False)
             finally:
                 os.close(d)
         written, whiteouts, opaque = [], 0, set()
@@ -390,7 +413,7 @@ class Chain:
                         with os.fdopen(fd, 'wb') as f:
                             f.write(data)
                             os.fchmod(f.fileno(), 0o755 if m == '100755' else 0o644)
-                    os.utime(name, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), dir_fd=d, follow_symlinks=False)
+                    os.utime(name, ns=(stamp, stamp), dir_fd=d, follow_symlinks=False)
                 finally:
                     os.close(d)
                 written.append(p)
@@ -401,7 +424,7 @@ class Chain:
             # Directories inherit setgid from worktree_layers (the group came
             # with it); a view shows 0755 as the tree's directories are.
             os.chmod(dirpath, 0o755)
-            os.utime(dirpath, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), follow_symlinks=False)
+            os.utime(dirpath, ns=(stamp, stamp), follow_symlinks=False)
         gitlinks = {p: o for p, (m, o) in b.items() if m == '160000'}
         return tmp, {'written': len(written), 'whiteouts': whiteouts, 'opaque': len(opaque),
                      'gitlinks': gitlinks}, written
@@ -532,17 +555,28 @@ class Chain:
             return found
         self.check_quota()
         chained = {c['oid'] for c in self.chains().values()}
-        for anc in self.git('rev-list', '--first-parent', '--max-count=256', oid).split()[1:]:
-            if anc not in chained:
-                continue
-            got = self.chain_for(anc)
+        # Candidates: chained commits on OID's first-parent history
+        # (ancestors: a forward delta) and, on the published line, chained
+        # commits after it (descendants: a reverse delta). Descendants first:
+        # their layers are stamped with newer commit times, which an import
+        # may serve without making a file older than its view had it.
+        cands = []
+        line = self.git('rev-list', '--first-parent', '--max-count=4096', self.ref).split() if self.published() else []
+        pos = {o: i for i, o in enumerate(line)}
+        if oid in pos:
+            cands += sorted((pos[oid] - pos[d], d) for d in chained if d in pos and pos[d] < pos[oid])
+        cands += [(i, anc) for i, anc in
+                  enumerate(self.git('rev-list', '--first-parent', '--max-count=256', oid).split()[1:], 1)
+                  if anc in chained]
+        for _, near in cands:
+            got = self.chain_for(near)
             if got is None:
                 continue
             if self.needs_flat(got[1]['layers']):
                 break
             below = got[1]['layers']
-            lname = f'delta-{anc}-{oid}'
-            self.add_layer(below, lname, anc, oid)
+            lname = f'delta-{near}-{oid}'
+            self.add_layer(below, lname, near, oid)
             cid = self.save_chain(oid, below + [lname])
             return cid, self.chains()[cid]
         lname = f'base-{oid}'
@@ -1069,13 +1103,15 @@ class Client:
             # still-empty directory, keep its .git pointer in the upper layer,
             # then mount the overlay over it.  No checkout: the lowers already
             # hold BASE's tree, only the index is built.
-            self.git('worktree', 'add', '--no-checkout', '--detach', wt, base)
+            # Locked from the start: between the add and the mount the path has
+            # no .git, and a concurrent `git worktree prune` (any remove) would
+            # drop an unlocked registration (review2_concurrency under load).
+            self.git('worktree', 'add', '--no-checkout', '--detach', '--lock', '--reason', LOCK_REASON, wt, base)
             registered = True
             os.rename(os.path.join(wt, '.git'), os.path.join(upper, 'upper', '.git'))
             self.mount(wt, chain['lowers'], upper)
             mounted = True
             self.git('reset', '-q', cwd=wt)
-            self.lock_worktree(wt)
             dirty = self.git('status', '--porcelain', '--untracked-files=no', cwd=wt)
             if dirty:
                 raise WtError(f'fresh worktree is not clean: {dirty.splitlines()[:3]}')
@@ -1321,11 +1357,12 @@ class Client:
                     cands.update(line[max(0, i - 8):i + 9])
             best = min(cands, key=lambda b: (self.upper_cost(head, b, env), pos[b]))
             out[d] = {'base': best, 'head': head, 'est_committed_bytes': self.upper_cost(head, best, env)}
-        # Lower layers, oldest base first, as ensure builds them: a delta from
-        # the previous chained commit, or a flat export when there is none or
-        # the chain would pass 32 layers or 5% of its base in deltas.
+        # Lower layers, newest base first, as ensure builds them: the newest
+        # needs a flat export unless chained; each older one a reverse delta
+        # from the one after it (whose layers carry newer commit times), or a
+        # flat export when the chain would pass 32 layers or 5% of its base.
         chained = self.existing_chains()
-        bases = sorted({p['base'] for p in out.values()}, key=lambda b: -pos[b])
+        bases = sorted({p['base'] for p in out.values()}, key=lambda b: pos[b])
         lower, cur = 0, None  # cur: (oid, depth, base bytes, delta bytes)
         for b in bases:
             if b in chained:
@@ -1493,9 +1530,10 @@ class Client:
     @staticmethod
     def compare_views(ref, new, upper_served):
         """Differences between two manifests: everything must be equal, except
-        that an entry the chain serves (not in UPPER_SERVED) carries the layer
-        mtime, which may only be older than the reference's (a build compares
-        sources with its outputs by age, so an older source rebuilds nothing)."""
+        that an entry the chain serves (not in UPPER_SERVED) carries its
+        layer's mtime, which may only be newer than the reference's: a build
+        compares sources with its outputs by age, so a newer source at worst
+        rebuilds, an older one would leave stale outputs (nprobe_mtime_make)."""
         bad = []
         for p in sorted(set(ref) | set(new)):
             a, b = ref.get(p), new.get(p)
@@ -1504,7 +1542,7 @@ class Client:
                 continue
             if a[:6] != b[:6] or a[7] != b[7]:
                 bad.append((p, a[:6] + (a[7],), b[:6] + (b[7],)))
-            elif a[0] != 'd' and (b[6] != a[6] if p in upper_served else b[6] > a[6]):
+            elif a[0] != 'd' and (b[6] != a[6] if p in upper_served else b[6] < a[6]):
                 bad.append((p, 'mtime', a[6], b[6]))
         return bad
 
@@ -1559,7 +1597,7 @@ class Client:
                 touched.add(f'{rel}/{name}' if rel else name)
         return touched, opaque
 
-    def stage(self, wt, old_upper, old_index, new_index):
+    def stage(self, wt, old_upper, old_index, new_index, mtimes):
         """The upper layer that turns the new base's chain into the view of WT:
         ops ('dir'|'file'|'tree'|'wh', path) and their file bytes, without
         writing anything.  A path the old upper does not touch is the old base's
@@ -1591,16 +1629,15 @@ class Client:
                 # only in the upper: such an entry is copied whatever its content.
                 pinned = bool(self.xattrs_of(full))
                 if stat.S_ISDIR(st.st_mode):
-                    view[p] = ['d', st.st_mode & 0o7777, None, 0, pinned]
+                    view[p] = ['d', st.st_mode & 0o7777, None, 0, pinned, None]
                     continue
                 if stat.S_ISSOCK(st.st_mode) or stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
                     raise WtError(f'{wt}/{p} is a socket or device node, which a layer file cannot carry '
                                   'for an unprivileged user; remove it first')
                 if stat.S_ISFIFO(st.st_mode):
-                    view[p] = ['p', st.st_mode & 0o7777, None, 0, True]
+                    view[p] = ['p', st.st_mode & 0o7777, None, 0, True, None]
                     continue
                 kind = 'l' if stat.S_ISLNK(st.st_mode) else 'f'
-                pinned = pinned or st.st_mtime_ns < LAYER_MTIME_NS
                 if kind == 'f':
                     inodes.setdefault((st.st_dev, st.st_ino), []).append(p)
                 ident = None
@@ -1613,7 +1650,7 @@ class Client:
                         ident = hash_link(os.readlink(full), self.repo)
                     else:
                         to_hash.append(p)
-                view[p] = [kind, st.st_mode & 0o7777, ident, 0 if kind == 'l' else st.st_size, pinned]
+                view[p] = [kind, st.st_mode & 0o7777, ident, 0 if kind == 'l' else st.st_size, pinned, st.st_mtime_ns]
         for p, h in zip(to_hash, hash_paths([os.path.join(wt, p) for p in to_hash], self.repo)):
             view[p][2] = h
         for names in inodes.values():  # hard links exist only in an upper
@@ -1637,6 +1674,7 @@ class Client:
         for p in list(view) + list(new_entries) + list(new_dirs):
             children.setdefault(p.rsplit('/', 1)[0] if '/' in p else '', set()).add(p)
         ops, nbytes = [], 0
+        stats = {'pinned_mtime': 0, 'pinned_mtime_bytes': 0}
 
         def walk(d):
             nonlocal nbytes
@@ -1660,11 +1698,18 @@ class Client:
                         ops.append(('tree', p))
                         nbytes += sum(x[3] for q, x in view.items() if q.startswith(p + '/'))
                     continue
-                if v[4] or not (lk == v[0] and new_entries[p][1] == v[2] and (v[0] == 'l' or v[1] == lower_mode(p))):
+                same = lk == v[0] and new_entries[p][1] == v[2] and (v[0] == 'l' or v[1] == lower_mode(p))
+                if same and not v[4] and mtimes[p] < v[5]:
+                    # The chain would serve it older than the view has it: a
+                    # build would take its outputs as newer than this source.
+                    stats['pinned_mtime'] += 1
+                    stats['pinned_mtime_bytes'] += v[3]
+                    same = False
+                if v[4] or not same:
                     ops.append(('file', p))
                     nbytes += v[3]
         walk('')
-        return [o for o in ops if o[0] != 'skipped'], nbytes
+        return [o for o in ops if o[0] != 'skipped'], nbytes, stats
 
     def tar_add(self, tar, full, arcname):
         """One entry, with its xattrs and its exact mtime in PAX records
@@ -1774,7 +1819,18 @@ class Client:
         return out
 
     def mount_legacy(self, j, at):
-        run_fuse(j['old_fuse'], [j['old_lower']], j['old_upper'], j['old_work'], at,
+        """The old stack: its lower, the old upper and work.  When the old
+        tool's gc deleted the lower meanwhile, the hard-linked copy the import
+        kept goes back to its place (with wt's completion marker), so wt finds
+        its worktree as it left it."""
+        lower, kept = j['old_lower'], j.get('old_lower_kept')
+        if not os.path.isdir(lower) and kept and os.path.isdir(kept):
+            os.rename(kept, lower)
+            if not os.path.exists(lower + '.complete'):
+                write_json(lower + '.complete', {'oid': os.path.basename(lower), 'restored_by': 'worktree unimport'})
+        if not os.path.isdir(lower):
+            raise WtError(f'the old lower {lower} is gone (and no copy was kept); the legacy stack cannot be mounted')
+        run_fuse(j['old_fuse'], [lower], j['old_upper'], j['old_work'], at,
                  os.path.join(os.path.dirname(j['old_upper']), 'fuse.log'))
 
     def mount_frozen(self, j, at):
@@ -1790,29 +1846,61 @@ class Client:
         pid = self.daemon_of(wt) if state != 'absent' else None
         return f'{state}' + (f' (daemon {pid})' if pid else '')
 
+    def serving(self, wt, upper_dir):
+        """True when the daemon mounted at WT serves UPPER_DIR's upper."""
+        pid = self.daemon_of(wt) if self.mount_state(wt) != 'absent' else None
+        if not pid:
+            return False
+        try:
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read()
+        except OSError:
+            return False
+        return f'upperdir={upper_dir}/upper,'.encode() in cmd
+
+    def clear_mountpoint(self, j, wt, into_upper=None):
+        """Entries written under the bare mountpoint while nothing was mounted
+        (by absolute path) would be hidden by the next mount: move them into
+        INTO_UPPER where their name is free, else beside the uppers, and say so."""
+        os.makedirs(wt, exist_ok=True)
+        stray = os.listdir(wt)
+        if not stray:
+            return []
+        keep = os.path.join(self.uppers, f'{j["name"]}.stray-{datetime.datetime.now():%Y%m%d-%H%M%S}')
+        moved = []
+        for n in stray:
+            src = os.path.join(wt, n)
+            if into_upper and not os.path.lexists(os.path.join(into_upper, n)):
+                os.rename(src, os.path.join(into_upper, n))
+                moved.append(f'{n} -> the worktree')
+            else:
+                os.makedirs(keep, mode=0o700, exist_ok=True)
+                os.rename(src, os.path.join(keep, n))
+                moved.append(f'{n} -> {keep}')
+        print(f'worktree: {wt} held {len(stray)} entries written while it was unmounted: {moved}', file=sys.stderr)
+        self.audit('stray-entries', name=j['name'], moved=moved)
+        j.setdefault('stray', []).extend(moved)
+        return moved
+
     def rollback(self, j, reason):
-        """Put the old stack back at the worktree path, from any phase.
+        """Undo an import that has not reached 'mounted' (before that the new
+        upper was never exposed at the worktree path, so nobody wrote it):
+        the old stack back at the path, the new upper deleted, unregistered.
         Refuses (exit 75), changing nothing, while an old daemon still serves
         the old upper somewhere: a dying fuse daemon unmounts its path, so a
         mount made before it is gone would be torn down."""
         wt, name = j['worktree'], j['name']
-        if j['phase'] in ('preparing', 'staged'):
-            pass  # the old mount was never touched
-        else:
+        if j['phase'] in ('mounted', 'committed'):
+            raise WtError(f'{name}: the import reached {j["phase"]}; it is never rolled back from there')
+        if j['phase'] not in ('preparing', 'staged'):
             alive = self.legacy_daemons(j)
             if alive and self.mount_state(wt) != 'mounted':
                 raise Refusal(f'{wt} is NOT mounted ({self.state_of(wt)}); the old daemon {alive} still serves '
                               f'copies in the mount namespaces of pids {self.copies_elsewhere(wt)}; the old upper '
                               f'{j["old_upper"]} is intact; run `worktree recover {name}` once they are gone')
-            if self.mount_state(wt) != 'absent':
-                if alive and self.daemon_of(wt) in alive:
-                    pass  # still the old mount: the detach never happened
-                else:
-                    self.detach_and_wait(wt)
             if self.mount_state(wt) == 'absent':
-                os.makedirs(wt, exist_ok=True)
+                self.clear_mountpoint(j, wt)
                 self.mount_legacy(j, wt)
-        for d in ('.verify', '.frozen'):
+        for d in ('.verify', '.frozen', '.final'):
             mp = self.upper_dir(name) + d
             if self.mount_state(mp) != 'absent':
                 self.detach_and_wait(mp)
@@ -1823,9 +1911,31 @@ class Client:
         j['error'] = str(reason)
         self.phase(j, 'rolled-back')
 
+    def keep_old_lower(self, j):
+        """A hard-linked copy of the old lower beside the import (no data is
+        copied): the old tool's gc deletes a lower no meta.json names, and
+        unimport needs it until the import is confirmed."""
+        dst = os.path.join(self.upper_dir(j['name']) + '.import', 'old-lower')
+        if os.path.isdir(dst):
+            return dst
+        src = j['old_lower']
+        tmp = dst + '.tmp'
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            link_tree(src, tmp)
+        except OSError as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise WtError(f'cannot keep a hard-linked copy of the old lower {src} in {tmp} ({e}); '
+                          'the uppers must be on the old lowers\' filesystem') from None
+        os.rename(tmp, dst)
+        return dst
+
     def commit(self, j):
         """The import's last step, idempotent (recovery repeats it): the old
-        tool stops managing the worktree, the new meta takes over."""
+        lower is kept, the old tool stops managing the worktree, the new meta
+        takes over."""
+        j['old_lower_kept'] = self.keep_old_lower(j)
+        write_json(self.journal_path(j['name']), j)
         legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
         if os.path.exists(legacy_meta):
             os.rename(legacy_meta, os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json'))
@@ -1836,6 +1946,20 @@ class Client:
                                     'layer_file': j['layer_file']})
         self.phase(j, 'committed')
 
+    def expose(self, j):
+        """Mount the verified new stack at the worktree path (phase 'mounted'
+        is on disk before this), then commit."""
+        wt, upper_dir = j['worktree'], self.upper_dir(j['name'])
+        if not self.serving(wt, upper_dir):
+            if self.mount_state(wt) != 'absent':
+                raise WtError(f'{wt} is mounted by something else ({self.state_of(wt)}); the verified import '
+                              f'waits in {upper_dir}: `worktree recover {j["name"]}` once it is gone')
+            self.clear_mountpoint(j, wt, into_upper=os.path.join(upper_dir, 'upper'))
+            self.mount(wt, j['lowers'], upper_dir)
+        if not self.registration(wt)[1]:
+            self.lock_worktree(wt)
+        self.commit(j)
+
     def import_one(self, legacy, wt, base, env, dry_run, detach_timeout=300):
         """Take over the overlay-worktree worktree WT at the same path.
 
@@ -1844,12 +1968,14 @@ class Client:
         (2) detach the old mount and wait for its daemon's exit -- after that
         nothing can write the old upper; (3) compare the old upper with its
         fingerprint taken before staging, and restage from a read-only mount of
-        the frozen old stack if anything changed; (4) mount the new stack and
-        compare it with the frozen one (manifest with xattrs, mtimes and hard
-        links; git state).  Every phase is journaled first; `worktree recover
-        NAME` rolls back (or, once the new stack is verified, forward) after a
-        crash.  The old upper and lower are never written and stay until
-        `worktree import --confirm`."""
+        the frozen old stack if anything changed; (4) verify the new stack on a
+        private mountpoint against the frozen one (manifest with xattrs,
+        mtimes and hard links; git state); (5) journal 'mounted' and only then
+        expose it at the worktree path.  Every phase is journaled first;
+        `worktree recover NAME` rolls back before 'mounted' and forward from
+        it, so a new upper that may hold an agent's writes is never deleted.
+        The old upper is never written; it stays, with a hard-linked copy of the
+        old lower, until `worktree import --confirm`."""
         name = legacy.name_of(wt)
         rec = {'worktree': wt, 'name': name, 'base': base}
         if not name:
@@ -1861,10 +1987,10 @@ class Client:
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `wt recover {name}` first')
         if dry_run:
-            ops, nbytes = self.stage(wt, old_upper, tree_index(legacy.repo, old['base']),
-                                     tree_index(self.repo, base, env=env))
+            ops, nbytes, pinned = self.stage(wt, old_upper, tree_index(legacy.repo, old['base']),
+                                             tree_index(self.repo, base, env=env), self.layer_mtimes(base, env))
             rec.update(upper_entries=len(ops), est_layer_bytes=nbytes, old_base=old['base'],
-                       whiteouts=sum(1 for o in ops if o[0] == 'wh'))
+                       whiteouts=sum(1 for o in ops if o[0] == 'wh'), **pinned)
             return rec
         if self.wt_path(name) != wt:
             raise WtError(f'{wt}: the project names this worktree {self.wt_path(name)}; '
@@ -1878,6 +2004,18 @@ class Client:
             return self.import_txn(legacy, name, wt, old, old_upper, base, env, rec, detach_timeout)
         finally:
             os.close(lock)
+
+    def layer_mtimes(self, base, env, chain=None):
+        """path -> the mtime (ns) the chain serves it with: exact from the
+        chain's layers when it exists, else the base commit's committer time
+        (every layer of a chain of BASE is stamped with its own commit's time,
+        and the planner builds the flat base at the newest base, so none of
+        BASE's layers is older)."""
+        if chain is not None:
+            view = merged_view(chain['lowers'])
+            return {p: os.lstat(full).st_mtime_ns for p, (kind, full) in view.items() if kind != 'd'}
+        t = int(self.git('show', '-s', '--format=%ct', base, env=env).strip()) * 10**9
+        return collections.defaultdict(lambda: t)
 
     def import_txn(self, legacy, name, wt, old, old_upper, base, env, rec, detach_timeout):
         t0 = datetime.datetime.now()
@@ -1894,16 +2032,27 @@ class Client:
              'old_fuse': shutil.which(legacy.fuse_overlayfs) or legacy.fuse_overlayfs,
              'layer_file': layer_file}
         self.phase(j, 'preparing')
+        timing = {}
+
+        def lap(what, since=[time.monotonic()]):
+            now = time.monotonic()
+            timing[what] = round(now - since[0], 2)
+            since[0] = now
         try:
             chain = self.svc('ensure', base=base, name=name)[0]
             j.update(chain=chain['chain'], lowers=chain['lowers'])
             new_index = tree_index(self.repo, base, env=env)
             old_index = tree_index(legacy.repo, old['base'])
+            mtimes = self.layer_mtimes(base, env, chain)
+            lap('ensure')
             # (1) Stage from the live view and verify it on its own mount.
             fp0 = self.fingerprint(old_upper)
             view0 = self.manifest(wt)
-            ops = self.stage_and_verify(j, wt, old_upper, old_index, new_index, view0)
-            rec.update(upper_entries=len(ops), old_base=old['base'], whiteouts=sum(1 for o in ops if o[0] == 'wh'))
+            lap('manifest_live')
+            ops, pinned = self.stage_and_verify(j, wt, old_upper, old_index, new_index, view0, mtimes)
+            rec.update(upper_entries=len(ops), old_base=old['base'], whiteouts=sum(1 for o in ops if o[0] == 'wh'),
+                       **pinned)
+            lap('stage_verify')
             self.phase(j, 'staged')
             # (2) Freeze: no process may hold the worktree (liveness only: a
             # holder the scan cannot see changes nothing below); the
@@ -1916,6 +2065,7 @@ class Client:
             self.phase(j, 'detaching')
             self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)
             self.phase(j, 'frozen')
+            lap('detach')
             if self.fault == 'fail-after-detach':
                 raise WtError('injected fault after the old mount was detached')
             # (3) The frozen old stack is the reference; restage if the old
@@ -1928,25 +2078,34 @@ class Client:
                 restaged = self.fingerprint(old_upper) != fp0 or ref != view0
                 if restaged:
                     shutil.rmtree(upper_dir)
-                    ops = self.stage_and_verify(j, frozen, old_upper, old_index, new_index, ref)
+                    ops, pinned = self.stage_and_verify(j, frozen, old_upper, old_index, new_index, ref, mtimes)
             finally:
                 self.detach_and_wait(frozen)
                 os.rmdir(frozen)
             write_json(os.path.join(staging, 'manifest.json'), {p: list(v) for p, v in ref.items()})
             write_json(os.path.join(staging, 'git.json'), ref_git)
             rec['restaged'] = restaged
-            # (4) The new stack at the same path, compared with the frozen one.
-            self.phase(j, 'mounting')
-            self.mount(wt, chain['lowers'], upper_dir)
-            after = self.snapshot(wt, self.git)
-            bad = [k for k in ref_git if k != 'git_dir' and ref_git[k] != after[k]]
-            if bad:
-                raise WtError(f'git state changed by import: {bad}')
-            diff = self.compare_views(ref, self.manifest(wt), self.upper_served(os.path.join(upper_dir, 'upper')))
-            if diff:
-                raise WtError(f'{wt}: view after the swap differs from the frozen one: {diff[:3]}')
+            lap('frozen_reference')
+            # (4) The new stack on a private mountpoint, compared with the
+            # frozen one: nobody can write it there.
+            final = upper_dir + '.final'
+            os.makedirs(final, exist_ok=True)
+            self.mount(final, chain['lowers'], upper_dir)
+            try:
+                after = self.snapshot(final, self.git)
+                bad = [k for k in ref_git if k != 'git_dir' and ref_git[k] != after[k]]
+                if bad:
+                    raise WtError(f'git state differs on the new stack: {bad}')
+                diff = self.compare_views(ref, self.manifest(final),
+                                          self.upper_served(os.path.join(upper_dir, 'upper')))
+                if diff:
+                    raise WtError(f'the new stack differs from the frozen one: {diff[:3]}')
+            finally:
+                self.detach_and_wait(final)
+                os.rmdir(final)
+            lap('final_verify')
+            # (5) From here the import only goes forward.
             self.phase(j, 'mounted')
-            self.commit(j)
         except Exception as e:
             if os.environ.get('WT_TEST_KILL_AT'):
                 raise
@@ -1956,17 +2115,24 @@ class Client:
                 raise Refusal(f'import of {wt} failed ({e}); {stuck}') from None
             raise (Refusal if isinstance(e, Refusal) else WtError)(
                 f'import of {wt} rolled back, old mount in place ({self.state_of(wt)}): {e}') from None
+        try:
+            self.expose(j)
+        except Exception as e:
+            raise WtError(f'import of {wt} is verified but not exposed: {e}; the new upper is kept in '
+                          f'{upper_dir}; `worktree recover {name}` finishes it') from None
+        lap('expose_commit')
         rec.update(layer_file=layer_file, layer_file_bytes=os.path.getsize(layer_file),
                    upper_bytes=dir_bytes(os.path.join(upper_dir, 'upper')), chain=j['chain'], verify='ok',
+                   stray=j.get('stray', []), timing=timing,
                    seconds=round((datetime.datetime.now() - t0).total_seconds(), 1))
         self.audit('import', **rec)
         return rec
 
-    def stage_and_verify(self, j, view_root, old_upper, old_index, new_index, view_manifest):
+    def stage_and_verify(self, j, view_root, old_upper, old_index, new_index, view_manifest, mtimes):
         """Write the layer file from VIEW_ROOT, unpack it into a fresh upper and
         check the new stack on its own mountpoint against VIEW_MANIFEST."""
         upper_dir = self.upper_dir(j['name'])
-        ops, _ = self.stage(view_root, old_upper, old_index, new_index)
+        ops, _, pinned = self.stage(view_root, old_upper, old_index, new_index, mtimes)
         self.write_layer(view_root, ops, j['layer_file'])
         os.makedirs(os.path.join(upper_dir, 'work'))
         os.makedirs(os.path.join(upper_dir, 'upper'))
@@ -1983,28 +2149,52 @@ class Client:
             os.rmdir(tmp)
         if diff:
             raise WtError(f'new view differs from {view_root}: {diff[:3]}')
-        return ops
+        return ops, pinned
 
     def recover_import(self, name):
-        """Finish or undo an import a crash left in the middle, from its journal."""
+        """Finish or undo an import or unimport a crash left in the middle,
+        from its journal."""
         lock = self.name_lock(name)
         try:
             j = self.journal(name)
             if j is None or j['phase'] in ('committed', 'rolled-back', 'unimported'):
                 return None
-            if j['phase'] == 'mounted':
-                self.commit(j)  # the new stack was verified: roll forward
-                return 'import committed (was mounted)'
             was = j['phase']
+            if was == 'mounted':
+                self.expose(j)  # verified before it was exposed: forward
+                return f'import committed (was mounted); {j["worktree"]}: {self.state_of(j["worktree"])}'
+            if was.startswith('unimport'):
+                return self.recover_unimport(j)
             self.rollback(j, f'recovered from phase {was}')
             return f'import rolled back (was {was}); {j["worktree"]}: {self.state_of(j["worktree"])}'
         finally:
             os.close(lock)
 
-    def unimport(self, name, discard_new=False):
+    def new_upper_changed(self, j):
+        """How the new stack's view differs from the one the import verified,
+        read from the new upper on disk through a read-only mount (the new
+        mount must be gone, so the upper is frozen)."""
+        staging = self.upper_dir(j['name']) + '.import'
+        ref = {p: tuple(tuple(map(tuple, x)) if i == 5 else x for i, x in enumerate(v))
+               for p, v in json.load(open(os.path.join(staging, 'manifest.json'))).items()}
+        upper = os.path.join(self.upper_dir(j['name']), 'upper')
+        at = self.upper_dir(j['name']) + '.frozen'
+        os.makedirs(at, exist_ok=True)
+        run_fuse(self.fuse_selftest(), [upper] + j['lowers'], None, None, at, os.path.join(staging, 'frozen.log'),
+                 threads=FUSE_THREADS)
+        try:
+            return self.compare_views(ref, self.manifest(at), self.upper_served(upper))
+        finally:
+            self.detach_and_wait(at)
+            os.rmdir(at)
+
+    def unimport(self, name, discard_new=False, detach_timeout=300):
         """Put the legacy stack (old lower + untouched old upper) back at the
-        worktree path.  Refused while the new view changed since the import,
-        unless DISCARD_NEW (those changes are then lost)."""
+        worktree path.  Decided on the frozen new upper: the new mount is
+        detached and its daemon gone before the new upper is compared with its
+        state at the import; a change refuses (the new stack is mounted again)
+        unless DISCARD_NEW.  The new upper is kept beside the uppers, never
+        deleted.  Journaled; `worktree recover NAME` finishes or abandons it."""
         lock = self.name_lock(name)
         try:
             j = self.journal(name)
@@ -2013,49 +2203,94 @@ class Client:
             if j.get('confirmed'):
                 raise WtError(f'{name}: the import was confirmed; the old layers may be gone')
             wt = j['worktree']
-            staging = self.upper_dir(name) + '.import'
-            ref = {p: tuple(v) for p, v in json.load(open(os.path.join(staging, 'manifest.json'))).items()}
-            ref = {p: tuple(tuple(map(tuple, x)) if i == 5 else x for i, x in enumerate(v)) for p, v in ref.items()}
-            if self.mount_state(wt) == 'mounted' and not discard_new:
-                diff = self.compare_views(ref, self.manifest(wt), self.upper_served(
-                    os.path.join(self.upper_dir(name), 'upper')))
-                if diff:
-                    raise WtError(f'{wt} changed since the import ({len(diff)} paths, e.g. {diff[:2]}); '
-                                  'commit and push them, or pass --discard-new')
             held = self.holders_any_ns(wt)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
             if not self.registration(wt)[1]:
                 self.lock_worktree(wt)
+            j['unimport_discard_new'] = discard_new
             self.phase(j, 'unimporting')
             if self.mount_state(wt) != 'absent':
-                self.detach_and_wait(wt)
-            os.makedirs(wt, exist_ok=True)
-            self.mount_legacy(j, wt)
-            legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
-            imported = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
-            if os.path.exists(imported):
-                os.rename(imported, legacy_meta)
-            shutil.rmtree(self.upper_dir(name), ignore_errors=True)
-            self.svc('unregister', name=name)
-            self.phase(j, 'unimported')
-            self.audit('unimport', name=name, discard_new=discard_new)
-            return f'{wt}: legacy stack back ({self.state_of(wt)})'
+                self.detach_and_wait(wt, timeout=detach_timeout)
+            self.phase(j, 'unimport-frozen')
+            return self.unimport_finish(j)
         finally:
             os.close(lock)
 
+    def unimport_finish(self, j):
+        wt, name, upper_dir = j['worktree'], j['name'], self.upper_dir(j['name'])
+        changed = self.new_upper_changed(j)
+        if changed and not j.get('unimport_discard_new'):
+            # Keep the agent's work: the new stack goes back.
+            self.clear_mountpoint(j, wt, into_upper=os.path.join(upper_dir, 'upper'))
+            self.mount(wt, j['lowers'], upper_dir)
+            self.phase(j, 'committed')
+            raise WtError(f'{wt} changed since the import ({len(changed)} entries of its upper, e.g. {changed[:3]}); '
+                          'the new stack is mounted again; commit and push them, or pass --discard-new')
+        self.phase(j, 'unimport-mounting')
+        if not self.serving(wt, os.path.dirname(j['old_upper'])):
+            if self.mount_state(wt) != 'absent':
+                self.detach_and_wait(wt)
+            self.clear_mountpoint(j, wt)
+            self.mount_legacy(j, wt)
+        imported = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
+        if os.path.exists(imported):
+            os.rename(imported, os.path.join(os.path.dirname(j['old_upper']), 'meta.json'))
+        if os.path.isdir(upper_dir):
+            kept = f'{upper_dir}.unimported-{datetime.datetime.now():%Y%m%d-%H%M%S}'
+            os.rename(upper_dir, kept)
+            j['new_upper_kept'] = kept
+        self.svc('unregister', name=name)
+        self.phase(j, 'unimported')
+        self.audit('unimport', name=name, discard_new=j.get('unimport_discard_new'), changed=len(changed),
+                   new_upper_kept=j.get('new_upper_kept'))
+        return f'{wt}: legacy stack back ({self.state_of(wt)}); the new upper is kept in {j.get("new_upper_kept")}'
+
+    def recover_unimport(self, j):
+        """An unimport interrupted at any step: abandoned while the new stack
+        still serves the path, finished once it is frozen."""
+        wt, upper_dir = j['worktree'], self.upper_dir(j['name'])
+        phase = j['phase']
+        if phase == 'unimporting':
+            if self.serving(wt, upper_dir):
+                self.phase(j, 'committed')
+                return f'unimport abandoned (was unimporting); the new stack still serves {wt}'
+            alive = [p for p in self.legacy_daemons({'old_upper': os.path.join(upper_dir, 'upper')})]
+            if alive:
+                raise Refusal(f'{wt} is {self.state_of(wt)}; the new daemon {alive} still serves copies elsewhere; '
+                              'run recover again once it is gone')
+            self.phase(j, 'unimport-frozen')
+        return 'unimport finished: ' + self.unimport_finish(j)
+
+    def verify_import(self, j):
+        """Problems of a committed import as it is now (empty: confirmable)."""
+        name, wt = j['name'], j['worktree']
+        problems = []
+        if not self.serving(wt, self.upper_dir(name)):
+            problems.append(f'{wt} is not served by the new stack ({self.state_of(wt)})')
+        rec = self.status(name)
+        if rec['health'] != 'ok':
+            problems.append(f'health {rec["health"]}')
+        if name not in {e['name'] for e in self.svc('list') if e['uid'] == os.getuid()}:
+            problems.append('not registered with the service')
+        return problems
+
     def confirm(self, name):
-        """The operator accepts an import: unimport is no longer offered, and
-        the old upper may be deleted."""
+        """The operator accepts an import after it is verified again: unimport
+        is no longer offered, and the old upper may be deleted."""
         lock = self.name_lock(name)
         try:
             j = self.journal(name)
             if j is None or j['phase'] != 'committed':
-                raise WtError(f'{name}: no committed import to confirm')
+                raise WtError(f'{name}: no committed import to confirm (phase {j and j["phase"]})')
+            problems = self.verify_import(j)
+            if problems:
+                raise WtError(f'{name}: not confirmed: {"; ".join(problems)}')
             j['confirmed'] = datetime.datetime.now().isoformat(timespec='seconds')
             write_json(self.journal_path(name), j)
             self.audit('import-confirm', name=name)
-            return f'{name}: import confirmed; the old upper {os.path.dirname(j["old_upper"])} may be deleted'
+            return (f'{name}: import confirmed; the old upper {os.path.dirname(j["old_upper"])} and the kept old '
+                    f'lower {j.get("old_lower_kept")} may be deleted')
         finally:
             os.close(lock)
 
@@ -2098,8 +2333,8 @@ class Client:
                           f'layers, {capacity["upper_bytes"]} of uppers and layer files) but {capacity["free_bytes"]} '
                           f'are free: short by {capacity["shortfall_bytes"]} bytes')
         if not dry_run:
-            # Bases in published order, oldest first: each chain then grows from
-            # the one before it by a delta instead of a new flat export.
+            # Bases newest first: each older one then gets a reverse delta from
+            # the chain after it instead of a new flat export.
             for b in capacity['bases_in_order']:
                 self.svc('ensure', base=b)
 
@@ -2254,11 +2489,22 @@ def client_main(argv):
             if bool(args.all) == bool(args.path):
                 raise WtError('import takes either PATH or --all')
             if args.confirm:
-                names = [n for n in c.import_names() if (c.journal(n) or {}).get('phase') == 'committed'] \
-                    if args.all else [Legacy(args.wt_config).name_of(os.path.abspath(args.path))]
+                # Every name is verified again; any import not committed (or
+                # failing verification) is reported and makes the exit 1.
+                names = c.import_names() if args.all else [Legacy(args.wt_config).name_of(os.path.abspath(args.path))]
+                failed = 0
                 for n in names:
-                    print(c.confirm(n))
-                return 0
+                    j = c.journal(n) or {}
+                    if args.all and j.get('phase') in ('rolled-back', 'unimported') or j.get('confirmed'):
+                        print(json.dumps({'name': n, 'phase': j.get('phase'), 'confirmed': j.get('confirmed')}))
+                        continue
+                    try:
+                        print(json.dumps({'name': n, 'result': c.confirm(n)}), flush=True)
+                    except WtError as e:
+                        failed += 1
+                        print(json.dumps({'name': n, 'phase': j.get('phase'), 'error': str(e)}), flush=True)
+                print(json.dumps({'confirm_total': len(names), 'failed': failed}))
+                return 1 if failed else 0
             failed = c.import_(args.path, args.all, args.wt_config, args.base, args.dry_run, args.jobs,
                                args.published, args.detach_timeout)
             return 1 if failed else 0
