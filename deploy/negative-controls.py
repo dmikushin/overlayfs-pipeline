@@ -266,6 +266,10 @@ MUTANTS = {
     'r5_step_unsupervised': ('worktree.go', '[]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), "0",\n\t\tself, "wtchain",', '[]string{"wtchain",', ['review5_maintenance_tree_killed']),
     'r5_step_no_pdeathsig': ('worktree.go', "\tcmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}\n\truntime.LockOSThread()", "\truntime.LockOSThread()", ['review5_maintenance_tree_killed']),
     'r5_reclaim_all_unconfirmed': ('worktree.py', "                if args.all and (j.get('reclaimed') or j.get('phase') != 'committed' or not j.get('confirmed')):", "                if args.all and (j.get('reclaimed') or j.get('phase') in ('rolled-back', 'unimported')):", ['review5_reclaim_all_skips_unconfirmed']),
+    # Release review round 1.
+    'rel1_layers_not_pipeline_dir': ('project.go', 'cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', 'cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', ['release1_landing_in_layers']),
+    'rel1_worktree_not_claimed': ('compose.go', '\tif myWorktree != "" {\n\t\tmine = append(mine, myWorktree)\n\t}\n', '', ['release1_worktree_claims']),
+    'rel1_layers_setgid_unchecked': ('worktree.py', "            if not os.stat(parent).st_mode & stat.S_ISGID:", "            if False:", ['release1_layers_setgid']),
 }
 
 
