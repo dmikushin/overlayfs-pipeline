@@ -5361,7 +5361,10 @@ def wtchain_procs(config, project):
 @scenario
 def review4_maintenance_bounded(tmp):
     """H1: a project whose chain lock is held stalls neither other projects' maintenance nor piles up runs."""
-    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers', reap_interval=1)
+    # lock_timeout 20 s: a serial round spends 3 x 20 s in stuck p, far
+    # beyond q's 12 s window (with the default 5 s the margin was 1.5 s and
+    # the serial mutant passed once under full load).
+    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers', reap_interval=1, lock_timeout=20)
     root = f.tmp / 'wtroot'
     root.mkdir()
     file, path = f.yml('p')
