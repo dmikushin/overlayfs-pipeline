@@ -84,8 +84,20 @@ func (c *Config) isolation() *isolation {
 	if files, err := filepath.Glob(filepath.Join(c.Projects, "*.claim")); c.Projects != "" && err == nil {
 		for _, file := range files {
 			name := strings.TrimSuffix(filepath.Base(file), ".claim")
-			var dirs []string
-			if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &dirs) == nil {
+			var entries, dirs []string
+			if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &entries) == nil {
+				// A worktree claim is a root and a name pattern, not a
+				// directory to cover: no build mounts that root, and an
+				// operator's run keeps it (the worktrees are client mounts).
+				for _, entry := range entries {
+					if _, root, ok := parseWorktreeClaim(entry); ok {
+						if name != current {
+							iso.Forbidden = append(iso.Forbidden, root)
+						}
+					} else {
+						dirs = append(dirs, entry)
+					}
+				}
 				if name != current {
 					iso.Forbidden = append(iso.Forbidden, dirs...)
 				}

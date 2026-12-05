@@ -5479,6 +5479,71 @@ def review5_reclaim_all_skips_unconfirmed(tmp):
         f.finish()
 
 
+
+# ------------------------------------------------- release review round 1
+@scenario
+def release1_worktree_claims(tmp):
+    """M1: a project's worktree root is claimed: another project's build path or cache may not be it, contain it, or take a worktree name or the uppers directory in it; two worktree patterns may not collide in one root."""
+    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
+    agents = f.tmp / 'pp' / 'agents'
+    agents.mkdir(parents=True)
+    asrc = f.source('a')
+    ayml = f.tmp / 'a.yml'
+    ayml.write_text(f'version: 1\nproject: a\nworktree:\n  root: {agents}\n  name: w-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(ayml), '--source', str(asrc)))
+    file, path = f.yml('p')
+    for bad in (agents, agents / 'w-foo-src', agents / '.overlayfs-pipeline-wt-1000', agents.parent):
+        file.write_text(project_yml('p', bad))
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 2 and 'worktree root' in r.stderr, (bad, r.returncode, r.stderr[-300:])
+    print('PASS: a build path equal to or containing another project\'s worktree root, or a worktree name or the uppers directory inside it, is refused', flush=True)
+    csrc = f.source('c')
+    cyml = f.tmp / 'c.yml'
+    for root, pattern in ((path, 'w-{name}-src'), (path.parent, 'warm{name}'), (agents, 'w-{name}-src')):
+        cyml.write_text(f'version: 1\nproject: c\nworktree:\n  root: {root}\n  name: "{pattern}"\n')
+        r = f.d.client('up', '-f', str(cyml), '--source', str(csrc))
+        assert r.returncode == 2 and ('worktree root' in r.stderr or 'collides with pattern' in r.stderr), (root, pattern, r.returncode, r.stderr[-300:])
+    cyml.write_text(f'version: 1\nproject: c\nworktree:\n  root: {agents}\n  name: c-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(cyml), '--source', str(csrc)))
+    print('PASS: a worktree root at another project\'s build path, a pattern naming it, or a colliding pattern in a shared root is refused; a distinct pattern is accepted', flush=True)
+    f.d.stop()
+
+
+@scenario
+def release1_landing_in_layers(tmp):
+    """M2: no build path or cache may lie inside worktree_layers."""
+    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
+    file, path = f.yml('p')
+    for bad in (f.tmp / 'layers' / 'evil', f.tmp / 'layers'):
+        file.write_text(project_yml('p', bad))
+        r = f.d.client('up', '-f', str(file))
+        assert r.returncode == 2 and 'overlaps the pipeline' in r.stderr, (bad, r.returncode, r.stderr[-300:])
+    print('PASS: a build path inside or at worktree_layers is refused', flush=True)
+    f.d.stop()
+
+
+@scenario
+def release1_layers_setgid(tmp):
+    """M4: the chain service refuses to create a project's layers under a worktree_layers without setgid."""
+    f = WorktreeFixture(tmp)
+    try:
+        (f.tmp / 'layers').chmod(0o750)  # as recreated by hand after a reboot
+        src = f.tmp / 'src-w2'
+        f.git(f.tmp, 'init', '-q', '-b', 'main', str(src))
+        (src / 'x').write_text('x\n')
+        f.git(src, 'add', '-A')
+        f.git(src, 'commit', '-qm', 'x')
+        yml = f.tmp / 'w2.yml'
+        yml.write_text(wt_yml('w2', f.root).replace('w-{name}-src', 'v-{name}-src'))
+        good(f.d.client('up', '-f', str(yml), '--source', str(src)))
+        r = f.p.cli('wtchain', '-project', 'w2', '-op', 'ensure')
+        assert r.returncode != 0 and 'not setgid' in r.stderr, (r.returncode, r.stderr[-300:])
+        assert not (f.tmp / 'layers/w2').exists()
+        print('PASS: no project layers are created under a worktree_layers without setgid', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

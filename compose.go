@@ -606,6 +606,55 @@ func claims(spec *projectFile) []string {
 	return dirs
 }
 
+// worktreeClaim is what a project's worktree mode claims: its root and its
+// mountpoint name pattern. Recorded in the claim file as one entry
+// "worktree:<pattern>:<root>" (the pattern has no "/", the root is absolute).
+func worktreeClaim(spec *projectFile) string {
+	if spec.Worktree == nil {
+		return ""
+	}
+	return "worktree:" + spec.Worktree.Name + ":" + filepath.Clean(spec.Worktree.Root)
+}
+
+func parseWorktreeClaim(entry string) (pattern, root string, ok bool) {
+	rest, found := strings.CutPrefix(entry, "worktree:")
+	if !found {
+		return "", "", false
+	}
+	i := strings.Index(rest, ":/")
+	if i < 0 {
+		return "", "", false
+	}
+	return rest[:i], rest[i+1:], true
+}
+
+// worktreeConflicts says how a directory DIR claimed by one project collides
+// with another project's worktree root ROOT and pattern: equal to the root,
+// around it, or inside it at a name the worktrees own (a mountpoint of the
+// pattern, or the clients' uppers directory .overlayfs-pipeline-wt-<uid>).
+func worktreeConflicts(dir, pattern, root string) bool {
+	if dir == root || strings.HasPrefix(root, dir+"/") {
+		return true
+	}
+	rest, inside := strings.CutPrefix(dir, root+"/")
+	if !inside {
+		return false
+	}
+	first, _, _ := strings.Cut(rest, "/")
+	pre, post, _ := strings.Cut(pattern, "{name}")
+	return strings.HasPrefix(first, ".overlayfs-pipeline-wt-") ||
+		(len(first) >= len(pre)+len(post) && strings.HasPrefix(first, pre) && strings.HasSuffix(first, post))
+}
+
+// patternsCollide: two worktree patterns in one root can name the same
+// mountpoint (a name with both prefixes and both suffixes exists).
+func patternsCollide(a, b string) bool {
+	apre, apost, _ := strings.Cut(a, "{name}")
+	bpre, bpost, _ := strings.Cut(b, "{name}")
+	return (strings.HasPrefix(apre, bpre) || strings.HasPrefix(bpre, apre)) &&
+		(strings.HasSuffix(apost, bpost) || strings.HasSuffix(bpost, apost))
+}
+
 func claimPath(cfg *Config, name string) string { return filepath.Join(cfg.Projects, name+".claim") }
 
 func overlaps(a, b string) bool {
@@ -644,11 +693,15 @@ func claim(cfg *Config, spec *projectFile) error {
 			if _, ok := claimed[name]; !ok {
 				if p, err := loadProject(cfg, name); err == nil {
 					claimed[name] = claims(p.file)
+					if w := worktreeClaim(p.file); w != "" {
+						claimed[name] = append(claimed[name], w)
+					}
 				}
 			}
 		}
 	}
 	mine := claims(spec)
+	myWorktree := worktreeClaim(spec)
 	var mounts []string
 	if spec.Landing != nil {
 		mounts = spec.Landing.Mounts
@@ -660,8 +713,25 @@ func claim(cfg *Config, spec *projectFile) error {
 		}
 		for _, dir := range append(slices.Clone(mine), mounts...) {
 			for _, their := range theirs {
-				if overlaps(dir, their) {
+				if pattern, root, ok := parseWorktreeClaim(their); ok {
+					if worktreeConflicts(dir, pattern, root) {
+						problems = append(problems, fmt.Sprintf("%s collides with the worktree root %s (pattern %s) of project %s", dir, root, pattern, other))
+					}
+				} else if overlaps(dir, their) {
 					problems = append(problems, fmt.Sprintf("%s overlaps %s, claimed by project %s", dir, their, other))
+				}
+			}
+		}
+		// This project's worktree root against the other's directories and
+		// worktree root, both ways.
+		if pattern, root, ok := parseWorktreeClaim(myWorktree); ok {
+			for _, their := range theirs {
+				if tpattern, troot, ok := parseWorktreeClaim(their); ok {
+					if troot == root && patternsCollide(pattern, tpattern) {
+						problems = append(problems, fmt.Sprintf("worktree pattern %s in %s collides with pattern %s of project %s in the same root", pattern, root, tpattern, other))
+					}
+				} else if worktreeConflicts(their, pattern, root) {
+					problems = append(problems, fmt.Sprintf("the worktree root %s (pattern %s) collides with %s, claimed by project %s", root, pattern, their, other))
 				}
 			}
 		}
@@ -672,7 +742,13 @@ func claim(cfg *Config, spec *projectFile) error {
 	forbidden := append(pipelineDirs(cfg), "/run", "/proc", "/sys")
 	for other, theirs := range claimed {
 		if other != spec.Project {
-			forbidden = append(forbidden, theirs...)
+			for _, their := range theirs {
+				if _, root, ok := parseWorktreeClaim(their); ok {
+					forbidden = append(forbidden, root) // no build mounts another project's worktrees
+				} else {
+					forbidden = append(forbidden, their)
+				}
+			}
 		}
 	}
 	for _, dir := range mounts {
@@ -689,6 +765,9 @@ func claim(cfg *Config, spec *projectFile) error {
 	testPause("claim-checked")
 	if len(problems) != 0 {
 		return usageError{fmt.Errorf("up: %s", strings.Join(problems, "; "))}
+	}
+	if myWorktree != "" {
+		mine = append(mine, myWorktree)
 	}
 	data, err := json.Marshal(mine)
 	if err != nil {
