@@ -1605,6 +1605,17 @@ def review_r6_daemon_lifetime(tmp):
     peers = idle_peers(f.d.control, 120)
     try:
         good(f.d.client('status', '-json'))
+        # Barrier: every peer is accepted (the daemon holds a socket for
+        # each) before the SIGTERM, whatever the load.
+        def held():
+            n = 0
+            for fd in os.listdir(f'/proc/{f.d.proc.pid}/fd'):
+                try:
+                    n += os.readlink(f'/proc/{f.d.proc.pid}/fd/{fd}').startswith('socket:')
+                except OSError:
+                    pass
+            return n
+        wait_for(lambda: held() >= 120, 'the daemon did not accept the 120 peers', 30)
         f.d.proc.send_signal(signal.SIGTERM)
         try:
             code = f.d.proc.wait(5)
@@ -1700,6 +1711,22 @@ def review_r10_pack_cleanup(tmp):
     """R10: a client that dies while its objects are being indexed leaves no temporary pack in the canonical repository."""
     f = project_fixture(tmp)
     tip = seeded(f)
+    packdir = f.canonical / 'objects'
+    # Deterministic part: the stream ends after a header announcing 1000
+    # objects, so index-pack runs and fails on a truncated pack; its
+    # temporary pack must stay in the quarantine, which goes with it.
+    r, w = os.pipe()
+    os.write(w, b'PACK\x00\x00\x00\x02\x00\x00\x03\xe8')
+    os.close(w)
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['land', '-project', 'p', '-objects-fd', '3', tip, 'all'], [null.fileno()] * 3 + [r])
+    os.close(r)
+    reply = json.loads(sock.makefile().readline())
+    sock.close()
+    assert reply['exit'] != 0, reply
+    left = list(packdir.rglob('tmp_pack_*')) + list(packdir.glob('incoming*'))
+    assert not left, f'a truncated pack left temporary files: {left}'
+    print('PASS: R10 a truncated pack leaves no temporary pack (index-pack ran in the quarantine)', flush=True)
     r, w = os.pipe()
     # A pack header announcing more objects than will ever come.
     os.write(w, b'PACK\x00\x00\x00\x02\x00\x00\x03\xe8')
@@ -2127,7 +2154,10 @@ def review_w1c_seed_kept_until_active(tmp):
 @scenario
 def review_w1d_down_during_up(tmp):
     """W1d: a down that arrives while up seeds a new epoch does not write the old epoch back."""
-    f = project_fixture(tmp, maintenance_every=1000)
+    barrier = Path(tmp) / 'barrier'
+    barrier.mkdir(parents=True)
+    (barrier / 'contended-project p.release').touch()  # open until the barrier phase below
+    f = project_fixture(tmp, daemon_env={'BUILD_SNAPSHOTTER_TEST_PAUSE': f'contended-project p:{barrier}'}, maintenance_every=1000)
     gate, ready = f.io() / 'seedgate', f.io() / 'seedready'
     good(f.run_land(f.side('tools/pipeline-seed.sh', SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done'),
                            'gated seed'), 'all'))
@@ -2136,8 +2166,14 @@ def review_w1d_down_during_up(tmp):
     proc = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         wait_for(ready.exists, 'the new epoch\'s seed did not start', 20)
+        (barrier / 'contended-project p.reached').unlink(missing_ok=True)
+        (barrier / 'contended-project p.release').unlink()
         down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(1)
+        # Barrier: down either waits for the up lock (it reached the lock and
+        # found it held) or has already finished; only then the seed goes on.
+        wait_for(lambda: (barrier / 'contended-project p.reached').exists() or down.poll() is not None,
+                 'down neither waited for the up lock nor finished', 60)
+        (barrier / 'contended-project p.release').touch()
     finally:
         gate.touch()
     out, err = proc.communicate(timeout=60)
@@ -3341,7 +3377,10 @@ def review_s4_slow_modules_stream(tmp):
 @scenario
 def review_s5_concurrent_mirror_fill(tmp):
     """S5 (round 14): concurrent landings that fill the same (absent) submodule mirror all succeed."""
-    f = project_fixture(tmp, maintenance_every=1000)
+    barrier = Path(tmp) / 'barrier'
+    barrier.mkdir(parents=True)
+    (barrier / 'modules-locked.release').touch()  # open until the barrier phase below
+    f = project_fixture(tmp, daemon_env={'BUILD_SNAPSHOTTER_TEST_PAUSE': f'modules-locked:{barrier}'}, maintenance_every=1000)
     src, git = submodule_source(f, 'sm')
     file, path = f.yml('sm')
     good(f.d.client('up', '-f', str(file), '--source', str(src)))
@@ -3355,6 +3394,25 @@ def review_s5_concurrent_mirror_fill(tmp):
         git(src, 'add', f'own{i}.txt', 'lib')
         git(src, 'commit', '-qm', f'own {i}')
         commits.append(git(src, 'rev-parse', 'HEAD'))
+    # Barrier: the first landing is held inside the mirrors' critical
+    # section (modules-locked); a second one must not fill the mirror while
+    # it is there (it waits for the modules lock).
+    (barrier / 'modules-locked.reached').unlink(missing_ok=True)
+    (barrier / 'modules-locked.release').unlink()
+    shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
+    first = f.d.client('land', '-project', 'sm', commits[0], cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: (barrier / 'modules-locked.reached').exists(), 'the first landing did not reach the mirrors', 60)
+    (barrier / 'modules-locked.reached').unlink()
+    second = f.d.client('land', '-project', 'sm', commits[1], cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    lib_commit = git(src / 'lib', 'rev-parse', 'HEAD')
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and second.poll() is None:
+        mirrors = list((f.projects / 'sm.modules').rglob('refs/pipeline')) if (f.projects / 'sm.modules').exists() else []
+        assert not any((m / lib_commit).exists() for m in mirrors), 'a second landing filled the mirror while the first held the modules lock'
+        time.sleep(0.05)
+    (barrier / 'modules-locked.release').touch()
+    assert first.wait(120) in (0, 1) and second.wait(120) in (0, 1)
+    print('PASS: S5 a landing inside the mirrors\' critical section keeps the next one out', flush=True)
     for attempt in range(5):
         shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
         procs = [f.d.client('land', '-project', 'sm', c, cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)

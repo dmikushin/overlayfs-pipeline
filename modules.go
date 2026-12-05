@@ -390,6 +390,7 @@ func (p *project) importModules(modules *os.File, commit string) error {
 		return err
 	}
 	defer lock.Close()
+	testPause("modules-locked") // test barrier: inside the mirrors' critical section
 	if modules != nil {
 		if err := p.receiveModules(modules); err != nil {
 			return err
