@@ -1477,11 +1477,17 @@ class Client:
                             for chunk in iter(lambda: f.read(1 << 20), b''):
                                 sha.update(chunk)
                         h = sha.hexdigest()
-                    group = inodes.setdefault((st.st_dev, st.st_ino), p) if st.st_nlink > 1 else ''
-                    out[p] = ('f', m & 0o7777, st.st_size, '', h, xa, st.st_mtime_ns, group)
+                    inodes.setdefault((st.st_dev, st.st_ino), []).append(p)
+                    out[p] = ('f', m & 0o7777, st.st_size, '', h, xa, st.st_mtime_ns, (st.st_dev, st.st_ino))
                 else:
                     kind = 'p' if stat.S_ISFIFO(m) else 'c' if stat.S_ISCHR(m) else 'b' if stat.S_ISBLK(m) else 's'
                     out[p] = (kind, m & 0o7777, 0, str(st.st_rdev), '', xa, st.st_mtime_ns, '')
+        # Hard links by inode number: fuse-overlayfs reports st_nlink
+        # inconsistently for the names of one upper inode (measured: 2 and 1).
+        for p, v in out.items():
+            if v[0] == 'f':
+                names = inodes[v[7]]
+                out[p] = v[:7] + (min(names) if len(names) > 1 else '',)
         return out
 
     @staticmethod
@@ -1497,7 +1503,7 @@ class Client:
                 bad.append((p, a and a[0], b and b[0]))
                 continue
             if a[:6] != b[:6] or a[7] != b[7]:
-                bad.append((p, a[:6], b[:6]))
+                bad.append((p, a[:6] + (a[7],), b[:6] + (b[7],)))
             elif a[0] != 'd' and (b[6] != a[6] if p in upper_served else b[6] > a[6]):
                 bad.append((p, 'mtime', a[6], b[6]))
         return bad
@@ -1572,7 +1578,7 @@ class Client:
 
         # The view of WT: kind, mode, blob id (hashed for touched files), size,
         # whether it must come from the upper whatever its content.
-        view, to_hash = {}, []
+        view, to_hash, inodes = {}, [], {}
         for dirpath, dirnames, filenames in os.walk(wt):
             rel = os.path.relpath(dirpath, wt)
             for n in dirnames + filenames:
@@ -1594,7 +1600,9 @@ class Client:
                     view[p] = ['p', st.st_mode & 0o7777, None, 0, True]
                     continue
                 kind = 'l' if stat.S_ISLNK(st.st_mode) else 'f'
-                pinned = pinned or (kind == 'f' and st.st_nlink > 1) or st.st_mtime_ns < LAYER_MTIME_NS
+                pinned = pinned or st.st_mtime_ns < LAYER_MTIME_NS
+                if kind == 'f':
+                    inodes.setdefault((st.st_dev, st.st_ino), []).append(p)
                 ident = None
                 if not is_touched(p) and p in old_entries:
                     m, o = old_entries[p]
@@ -1608,6 +1616,10 @@ class Client:
                 view[p] = [kind, st.st_mode & 0o7777, ident, 0 if kind == 'l' else st.st_size, pinned]
         for p, h in zip(to_hash, hash_paths([os.path.join(wt, p) for p in to_hash], self.repo)):
             view[p][2] = h
+        for names in inodes.values():  # hard links exist only in an upper
+            if len(names) > 1:
+                for p in names:
+                    view[p][4] = True
 
         def lower_kind(p):
             if p in new_dirs or p in new_gitlinks:

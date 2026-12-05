@@ -3506,6 +3506,18 @@ def review2_concurrent_imports(tmp):
             (m / 'after.txt').write_text('after\n')
             assert (f.uppers / n / 'upper/after.txt').exists(), (delay, 'a write after the import does not land in the upper')
             assert n in {e['name'] for e in f.chain('list')}
+        # recover and unimport of a worktree whose import is running are refused.
+        m = legacy_m(f, legacy, 'cr')
+        (m / 'big.bin').write_bytes(os.urandom(256 << 20))
+        before = view_and_git(m)
+        a = subprocess.Popen([f.bs, 'worktree', 'import', str(m), '--wt-config', str(cfg)], env=f.wenv, cwd=f.user,
+                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_for(lambda: (f.uppers / 'cr.import/journal.json').exists(), 'the import wrote no journal', 30)
+        r = f.wt('recover', 'cr', check=False)
+        out, err = a.communicate()
+        assert r.returncode == 75 and 'is running' in r.stderr, (r.returncode, r.stdout, r.stderr[-300:])
+        assert a.returncode == 0, (out[-400:], err[-300:])
+        assert view_and_git(m) == before
         print('PASS: two imports of one worktree, 0-0.6 s apart: always one completes, the other is refused, the view is intact', flush=True)
     finally:
         f.finish()
@@ -3522,6 +3534,10 @@ def review2_fifo_xattr_mtime_links(tmp):
         (m1 / 'u.txt').write_text('u\n')
         os.setxattr(m1 / 'u.txt', 'user.review', b'keep-me')
         os.link(m1 / 'u.txt', m1 / 'u_hard.txt')
+        # Tracked files whose content equals the new base's: an xattr and a
+        # hard link exist only in the upper, so they must be copied anyway.
+        os.setxattr(m1 / 'a/b/f7.cpp', 'user.review', b'tracked')
+        os.link(m1 / 'a/b/f8.cpp', m1 / 'f8_link.cpp')
         os.utime(m1 / 'a/b/f3.cpp', (1, 1))           # tracked, unchanged, older than any layer
         os.utime(m1 / 'u.txt', ns=(1764000000123456789, 1764000000123456789))
         untouched = os.lstat(m1 / 'a/b/f5.cpp').st_mtime_ns
@@ -3533,6 +3549,8 @@ def review2_fifo_xattr_mtime_links(tmp):
         assert stat.S_ISFIFO(os.lstat(m1 / 'build.fifo').st_mode)
         assert os.getxattr(m1 / 'u.txt', 'user.review') == b'keep-me', 'user xattr lost'
         assert os.lstat(m1 / 'u.txt').st_ino == os.lstat(m1 / 'u_hard.txt').st_ino, 'hard link split'
+        assert os.getxattr(m1 / 'a/b/f7.cpp', 'user.review') == b'tracked', 'xattr of an unchanged tracked file lost'
+        assert os.lstat(m1 / 'a/b/f8.cpp').st_ino == os.lstat(m1 / 'f8_link.cpp').st_ino, 'hard link to a tracked file split'
         assert os.lstat(m1 / 'u.txt').st_mtime_ns == 1764000000123456789, os.lstat(m1 / 'u.txt').st_mtime_ns
         assert os.lstat(m1 / 'a/b/f3.cpp').st_mtime == 1, os.lstat(m1 / 'a/b/f3.cpp').st_mtime
         assert os.lstat(m1 / 'a/b/f5.cpp').st_mtime_ns <= untouched, 'an unchanged source got newer'
@@ -3586,6 +3604,9 @@ def review2_base_on_line_and_capacity(tmp):
         f.git(u, 'commit', '-qm', 'side')
         side = f.git(u, 'rev-parse', 'HEAD')
         f.git(u, 'checkout', '-q', 'main')
+        (u / 'main-moved.txt').write_text('main moved on\n')  # so the side tree is not the tip's
+        f.git(u, 'add', '-A')
+        f.git(u, 'commit', '-qm', 'main moves')
         f.git(u, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side')
         f.git(u, 'push', '-q', str(f.canonical), 'HEAD:refs/heads/published')
         f.chain('extend')
