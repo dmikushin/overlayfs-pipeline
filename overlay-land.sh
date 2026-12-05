@@ -213,12 +213,19 @@ if [[ ${1:-} == --phase ]]; then
             # Only a line that moved is "retry" (75); any other failure of the
             # update (a refusing hook, a full disk) is final, with its cause.
             git -C "$repo" update-ref -m "overlay-land: publish $candidate" "$ref" "$candidate" "$base" || {
-                if [[ $(git -C "$repo" rev-parse --verify "$ref") != "$base" ]]; then
+                now=$(git -C "$repo" rev-parse --verify "$ref") || {
+                    say "publication failed: $ref cannot be read after its update failed (see git's messages above)"
+                    exit 1
+                }
+                if [[ $now != "$base" ]]; then
                     say "the published line is no longer $base; publication refused"
                     exit 75
                 fi
+                # The line is unmoved: the update itself failed (a refusing
+                # hook, lock contention, a full disk). The train retries it a
+                # few times with the same verified candidate (78), then gives up.
                 say "publication failed: git update-ref of $ref to $candidate failed although the line is still at $base (see git's message above)"
-                exit 1
+                exit 78
             }
         ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate (snapshot ${snap}$candidate)"

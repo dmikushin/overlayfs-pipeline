@@ -78,6 +78,14 @@ MUTANTS = {
     'seed_output_direct': ('compose.go', '\t\t\t\tcmd.Stdout, cmd.Stderr = buildOutput, buildOutput', '\t\t\t\tcmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr', ['review_q1_client_descriptors']),
     'reservation_no_rescan': ('reservation.go', '\t\t\t\tchanged = true\n\t\t\t\treturn nil\n\t\t\t})', '\t\t\t\tholders = q.holders(ahead[0])\n\t\t\t\treturn nil\n\t\t\t})', ['review_q4_reservation_diagnostic']),
     'adapter_waits_for_pipes': ('project.go', '\tcmd.WaitDelay = time.Second\n', '', ['daemon_project']),
+    # Round 12.
+    'waitdelay_is_failure': ('project.go', '\tif errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {', '\tif false {', ['review_r12_1_orphaned_pipe']),
+    'decisive_not_resent': ('ops.go', '\t\t\tfor _, line := range w.decisive {\n\t\t\t\t_, _ = w.out.Write(line)\n\t\t\t}', '\t\t\t_ = w.decisive', ['review_r12_2_outcome_lines']),
+    'adapter_lines_not_audited': ('ops.go', '\t\t\t\tauditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))\n', '', ['review_r12_2_outcome_lines']),
+    'reread_failure_ignored': ('overlay-land.sh', '                now=$(git -C "$repo" rev-parse --verify "$ref") || {', '                now=$(git -C "$repo" rev-parse --verify "$ref") || true; [[ -n x ]] || {',
+                               ['review_r12_3_reread_failure']),
+    'backoff_not_interruptible': ('train.go', '\t\t\t\tif err := l.pause(backoff); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}', '\t\t\t\ttime.Sleep(backoff)', ['review_r12_4_backoff_interruptible']),
+    'transient_update_final': ('overlay-land.sh', '                exit 78\n', '                exit 1\n', ['review_r12_5_transient_publish_failure']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

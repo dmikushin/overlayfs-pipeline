@@ -251,6 +251,26 @@ func preparePath(path string) error {
 	return unix.Fchmod(fd, 0700)
 }
 
+// testStep, under BUILD_SNAPSHOTTER_TEST_STEP=NAME:DIR (tests only), stops
+// at the n-th pass of this process through NAME: it creates
+// DIR/NAME.reached-n and waits for DIR/NAME.go-n.
+func testStep(name string) {
+	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_STEP"), ":")
+	if !ok || at != name {
+		return
+	}
+	stepCount++
+	_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s.reached-%d", name, stepCount)), nil, 0600)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%s.go-%d", name, stepCount))); err == nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+var stepCount int
+
 // testPause, under BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR (tests only),
 // creates DIR/NAME.reached and waits for DIR/NAME.release, so a test can
 // interleave another operation at exactly this point.

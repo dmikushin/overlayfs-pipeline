@@ -69,7 +69,9 @@ func setupLogging(cfg *Config, op string) io.Closer {
 			// Synchronous by design: every record reaches the audit log before
 			// the caller goes on. A stalled audit filesystem therefore stalls
 			// callers, lock holders included.
-			handler = slog.NewMultiHandler(stderr, slog.NewJSONHandler(file, nil))
+			audit := slog.NewJSONHandler(file, nil)
+			handler = slog.NewMultiHandler(stderr, audit)
+			auditLogger = slog.New(audit).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
 			closer = file
 		}
 	}
@@ -288,17 +290,30 @@ func writeAtomic(path string, data []byte) error {
 }
 
 // asyncWriter queues writes for a goroutine that writes them to out, so a
-// writer never waits for out's reader. Overflow is dropped and counted.
+// writer never waits for out's reader. Overflow is dropped and counted. Lines
+// that decide or explain an outcome (decisive) are also kept aside: when
+// anything was dropped they are written again at the end, after the count,
+// so the client always learns why. Adapter lines (overlay-land:) also go to
+// the audit log.
 type asyncWriter struct {
-	out     io.Writer
-	queue   chan []byte
-	dropped atomic.Int64
-	done    chan struct{}
-	once    sync.Once
+	name     string
+	out      io.Writer
+	queue    chan []byte
+	dropped  atomic.Int64
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	partial  []byte
+	decisive [][]byte
 }
 
-func newAsyncWriter(out io.Writer, depth int) *asyncWriter {
-	w := &asyncWriter{out: out, queue: make(chan []byte, depth), done: make(chan struct{})}
+const keptLines = 64
+
+func newAsyncWriter(name string, out io.Writer, depth int) *asyncWriter {
+	if n, err := strconv.Atoi(os.Getenv("BUILD_SNAPSHOTTER_TEST_QUEUE")); err == nil && n > 0 {
+		depth = n // tests only: make overflow reachable
+	}
+	w := &asyncWriter{name: name, out: out, queue: make(chan []byte, depth), done: make(chan struct{})}
 	go func() {
 		for line := range w.queue {
 			_, _ = w.out.Write(line)
@@ -308,7 +323,31 @@ func newAsyncWriter(out io.Writer, depth int) *asyncWriter {
 	return w
 }
 
+func isDecisive(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("overlay-land:")) || bytes.Contains(line, []byte("level=ERROR"))
+}
+
 func (w *asyncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.partial = append(w.partial, p...)
+	for {
+		i := bytes.IndexByte(w.partial, '\n')
+		if i < 0 {
+			break
+		}
+		line := bytes.Clone(w.partial[:i+1])
+		w.partial = w.partial[i+1:]
+		if isDecisive(line) {
+			w.decisive = append(w.decisive, line)
+			if len(w.decisive) > keptLines {
+				w.decisive = w.decisive[len(w.decisive)-keptLines:]
+			}
+			if bytes.HasPrefix(line, []byte("overlay-land:")) {
+				auditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))
+			}
+		}
+	}
+	w.mu.Unlock()
 	select {
 	case w.queue <- bytes.Clone(p):
 	default:
@@ -317,19 +356,29 @@ func (w *asyncWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// flush writes what is queued and the count of dropped lines; it waits for
-// the reader and is called only when the process ends, holding no lock.
+// flush writes what is queued, then, if anything was dropped, the count and
+// the decisive lines again; it waits for the reader and is called only when
+// the process ends, holding no lock.
 func (w *asyncWriter) flush() {
 	w.once.Do(func() {
 		close(w.queue)
 		<-w.done
 		if n := w.dropped.Load(); n > 0 {
-			fmt.Fprintf(w.out, "build-snapshotter: %d log lines were not written to stderr because it was not read in time; the audit log has them\n", n)
+			auditLogger.Warn("client output dropped", "stream", w.name, "writes", n)
+			fmt.Fprintf(w.out, "build-snapshotter: %d writes of %s were not written to stderr because it was not read in time; the lines that explain the outcome follow again\n", n, w.name)
+			w.mu.Lock()
+			for _, line := range w.decisive {
+				_, _ = w.out.Write(line)
+			}
+			w.mu.Unlock()
 		}
 	})
 }
 
-var clientStderr = newAsyncWriter(os.Stderr, 256)
+// auditLogger writes to the audit log only (set by setupLogging).
+var auditLogger = slog.New(slog.DiscardHandler)
+
+var clientStderr = newAsyncWriter("the log", os.Stderr, 256)
 
 // clientStdout holds everything a command prints for its client; it is
 // written when the process ends, after every lock is released, so a client
@@ -360,11 +409,25 @@ func (b *lockedBuffer) flush() {
 // verify build among them) to the client without ever blocking the train,
 // which holds a ticket every later landing waits for. It drops and counts
 // only beyond 65536 queued writes.
-var buildOutput = newAsyncWriter(os.Stderr, 65536)
+var buildOutput = newAsyncWriter("build output", os.Stderr, 65536)
 
 // flushClient writes what the client is owed; called when no lock is held.
+// A client that never reads gets flushWait to start reading; then the
+// process ends anyway (the audit log has every record), so it neither hangs
+// forever nor ignores a SIGTERM.
 func flushClient() {
-	clientStdout.flush()
-	buildOutput.flush()
-	clientStderr.flush()
+	done := make(chan struct{})
+	go func() {
+		clientStdout.flush()
+		buildOutput.flush()
+		clientStderr.flush()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(flushWait):
+		auditLogger.Warn("client did not read its output; exiting without it", "waited", flushWait)
+	}
 }
+
+const flushWait = 10 * time.Second

@@ -2893,6 +2893,131 @@ def review_q4_reservation_diagnostic(tmp):
     p.stop()
 
 
+def canonical_hook(f, body):
+    hook = f.canonical / 'hooks' / 'reference-transaction'
+    hook.write_text('#!/bin/sh\n' + body)
+    hook.chmod(0o755)
+    return hook
+
+
+@scenario
+def review_r12_1_orphaned_pipe(tmp):
+    """R1 (round 12): a hook that leaves a background process holding the adapter's output does not turn a publication into a failure."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    hook = canonical_hook(f, '[ "$1" = committed ] && sleep 5 &\nexit 0\n')
+    tip = f.main()
+    r = f.run_land(f.side('src/a.c', 'orphan\n', 'orphan'), 'src/a.c')
+    hook.unlink()
+    assert f.main() != tip, 'not published'
+    assert r.returncode == 0 and r.stdout.strip() == f.main(), (r.returncode, r.stdout, r.stderr[-300:])
+    print('PASS: R1 a published landing whose hook left a process on its pipes exits 0 with the OID', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_2_outcome_lines(tmp):
+    """R2 (round 12): when the client cannot keep up, the line that explains the outcome and the count of dropped lines still arrive,
+    and the adapter's explanation is in the audit log."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env={'BUILD_SNAPSHOTTER_TEST_QUEUE': '1'})
+    tip = f.main()
+    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~0'))
+    good(f.run_land(f.side('src/a.c', 'first\n', 'first'), 'src/a.c'))
+    r, w = os.pipe()
+    fill_pipe(w)
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', conflict, 'src/a.c'], env=f.d.env, cwd=f.user, stdout=subprocess.DEVNULL, stderr=w)
+    os.close(w)
+    servers.append(land)
+    time.sleep(3)  # the landing fails while nobody reads; its queues overflow
+    got = b''
+    os.set_blocking(r, False)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            chunk = os.read(r, 1 << 20)
+            if not chunk:
+                break
+            got += chunk
+        except BlockingIOError:
+            if land.poll() is not None:
+                time.sleep(0.2)
+                try:
+                    got += os.read(r, 1 << 20)
+                except BlockingIOError:
+                    pass
+                break
+            time.sleep(0.05)
+    os.close(r)
+    land.wait(30)
+    text = got.replace(b'x', b'').decode(errors='replace')
+    assert land.returncode == 1, (land.returncode, text[-400:])
+    assert 'conflicts with the published line' in text, ('the explanation of the refusal was dropped', text[-600:])
+    assert 'not written to stderr' in text, ('no count of dropped lines', text[-400:])
+    log = f.p.log.read_text()
+    assert 'conflicts with the published line' in log, 'the adapter\'s explanation is not in the audit log'
+    print('PASS: R2 the explanation of a refusal and the count of dropped lines reach the client; the explanation is in the audit log', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_3_reread_failure(tmp):
+    """R3 (round 12): when the line cannot be read after a failed update, the landing fails with that cause instead of retrying."""
+    f = project_fixture(tmp, maintenance_every=1000, max_attempts=4)
+    hook = canonical_hook(f, f'[ "$1" = prepared ] || exit 0\nrm -f {f.canonical}/refs/heads/published\necho "refused, and the ref deleted" >&2\nexit 1\n')
+    try:
+        r = f.run_land(f.side('src/a.c', 'reread\n', 'reread'), 'src/a.c')
+    finally:
+        hook.unlink()
+    assert r.returncode == 1 and 'cannot be read' in r.stderr and 'max_attempts' not in r.stderr, (r.returncode, r.stderr[-500:])
+    print('PASS: R3 an unreadable line after a failed update is final with its own diagnostic', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_4_backoff_interruptible(tmp):
+    """R4 (round 12): a landing in a long rebuild backoff ends promptly when the project goes down; down drains."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000,
+                        daemon_env={'BUILD_SNAPSHOTTER_TEST_STEP': f'train-publish:{tmp}'})
+    land = f.start(f.side('src/b.c', 'backoff\n', 'backoff'), 'src/b.c')
+    try:
+        # Move the line just before each of seven publications: the rebuild backoff doubles to 5 s.
+        for n in range(1, 8):
+            wait_for(lambda: (f.tmp / f'train-publish.reached-{n}').exists() or land.poll() is not None, f'publication {n} not reached', 30)
+            tip = f.main()
+            moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
+            f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)
+            (f.tmp / f'train-publish.go-{n}').touch()
+        wait_for(lambda: any(json.loads(l).get('backoff') == 5_000_000_000 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l),
+                 'no 5 s backoff', 30)
+        started = time.monotonic()
+        down = f.d.client('down', 'p', timeout=60)
+        took = time.monotonic() - started
+        code, err = finish(land)
+    finally:
+        for n in range(1, 20):
+            (f.tmp / f'train-publish.go-{n}').touch()
+    assert down.returncode == 0 and took < 3, ('down waited for a landing in backoff', down.returncode, took, down.stderr[-300:])
+    assert code == 75 and 'down' in err, (code, err[-300:])
+    print(f'PASS: R4 down drained a landing in a 5 s backoff in {took:.1f}s; the landing exited 75', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r12_5_transient_publish_failure(tmp):
+    """R5 (round 12): an update that fails once with the line unmoved is retried and the verified candidate publishes."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    mark = f.tmp / 'refused-once'
+    hook = canonical_hook(f, f'[ "$1" = prepared ] || exit 0\n[ -e {mark} ] && exit 0\ntouch {mark}\necho "transient refusal" >&2\nexit 1\n')
+    tip = f.main()
+    try:
+        r = f.run_land(f.side('src/a.c', 'transient\n', 'transient'), 'src/a.c')
+    finally:
+        hook.unlink()
+    assert r.returncode == 0 and f.main() != tip and mark.exists(), (r.returncode, r.stderr[-400:])
+    assert len(re.findall(r'msg=attempt ', r.stderr)) == 1, 'the candidate was rebuilt instead of its publication retried'
+    print('PASS: R5 a transient update failure is retried with the same candidate and publishes', flush=True)
+    f.d.stop()
+
+
 @scenario
 def review_z3_bounded_sweep_stamp(tmp):
     """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""

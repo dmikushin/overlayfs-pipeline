@@ -285,7 +285,17 @@ func (p *project) adapter(ctx context.Context, args ...string) error {
 	// Cancelled with SIGTERM, which the adapter passes on to its train.
 	stop := context.AfterFunc(ctx, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })
 	defer stop()
-	if err := cmd.Wait(); err != nil {
+	err = cmd.Wait()
+	// The adapter's own status decides. A pipe still held by a process it left
+	// behind (a hook's background job) only cut the wait for its output short.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {
+		logger.Warn("adapter output still open after it exited (a process it started holds it); not waited for", "adapter_exit", cmd.ProcessState.ExitCode())
+		if cmd.ProcessState.Success() {
+			return nil
+		}
+		return exitStatus(exitStatusOf(cmd.ProcessState))
+	}
+	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			return exitStatus(exitStatusOf(exit.ProcessState))
