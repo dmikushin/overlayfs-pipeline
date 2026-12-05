@@ -4554,7 +4554,8 @@ def wtchain_procs(config, project):
             cmd = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')
         except OSError:
             continue
-        if b'wtchain' in cmd and str(config).encode() in cmd and project.encode() in cmd:
+        # The step itself (`bs wtchain ...`), not the supervisors that run it.
+        if len(cmd) > 1 and cmd[1] == b'wtchain' and str(config).encode() in cmd and project.encode() in cmd:
             out.append(int(pid))
     return out
 
