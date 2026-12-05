@@ -3516,7 +3516,7 @@ def review_u1_mount_sources(tmp):
     over or around the pipeline's directories, sockets or /run /dev /proc /sys."""
     f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/dev')  # an operator allowing too much still gets these refused
     (f.tmp / 'sneak').symlink_to(f.p.root)
-    for mount, message in ((f.tmp / 'sneak' / 'run', 'symlink'), ('/run', 'allowed_mounts'), (f.p.state, 'no build may see')):
+    for mount, message in ((f.tmp / 'sneak' / 'run', 'symlink'), ('/run', 'allowed_mounts'), (f.p.state, 'only root may place')):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
         r = f.d.client('up', '-f', str(file))
