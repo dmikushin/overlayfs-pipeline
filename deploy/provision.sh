@@ -27,16 +27,17 @@ set -euo pipefail
 
 say() { printf 'provision: %s\n' "$*" >&2; }
 name=overlayfs-pipeline prefix="" quota="" start=1
-clients=() paths=()
-while getopts n:c:q:p:w:N opt; do
+clients=() paths=() layers=""
+while getopts n:c:q:p:w:L:N opt; do
     case $opt in
         n) name=$OPTARG ;;
         c) clients+=("$OPTARG") ;;
         q) quota=$OPTARG ;;
         p) prefix=$OPTARG ;;
         w) paths+=(-project-path "$OPTARG") ;;
+        L) layers=$OPTARG ;;
         N) start="" ;;
-        *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-N]"; exit 2 ;;
+        *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-L WORKTREE_LAYERS] [-N]"; exit 2 ;;
     esac
 done
 [[ $name =~ ^[a-z][a-z0-9-]*$ ]] || { say "invalid name $name"; exit 2; }
@@ -79,10 +80,18 @@ if ! "${S[@]}" test -e "$config"; then
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
-        -projects "$home/projects" -user-quota required "${paths[@]}" >/dev/null
+        -projects "$home/projects" -user-quota required "${paths[@]}" ${layers:+-worktree-layers "$layers"} >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"
+fi
+if [[ -n $layers ]]; then
+    # Worktree layers: the service writes them, the clients (this group)
+    # read them; setgid keeps every layer in the group whatever the service's
+    # primary group is (without it a client's mount fails with EACCES).
+    "${S[@]}" install -d -m 2750 -o "$name" -g "$name" "$layers"
+    "${S[@]}" chgrp "$name" "$layers"
+    "${S[@]}" chmod 2750 "$layers"
 fi
 "${S[@]}" chown "root:$name" "$config"
 "${S[@]}" chmod 0640 "$config"

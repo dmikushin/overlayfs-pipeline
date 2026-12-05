@@ -230,11 +230,9 @@ class Chain:
         self.fault = env.get('WTP_TEST_FAULT', '')
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         os.umask(0o022)
-        if not os.path.isdir(self.root):
-            # setgid: the layers stay in the group of worktree_layers (the
-            # clients' group), whatever the service's primary group is.
-            os.makedirs(self.root, mode=0o750)
-            os.chmod(self.root, 0o2750)
+        # worktree_layers is setgid (init, provision.sh -L), so this and every
+        # directory below it stay in the clients' group.
+        os.makedirs(self.root, mode=0o750, exist_ok=True)
         for d in (self.layer_dir(''), os.path.join(self.root, 'chains')):
             os.makedirs(d, mode=0o755, exist_ok=True)
 
