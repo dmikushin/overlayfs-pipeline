@@ -75,6 +75,7 @@ func main() {
 	defer stop()
 	err := dispatch(ctx, os.Args[1:])
 	if err == nil {
+		clientStderr.flush()
 		return
 	}
 	code := exitCode(err)
@@ -82,6 +83,7 @@ func main() {
 	if !finalLogged && !errors.As(err, &status) {
 		logger.Error(err.Error(), "exit", code)
 	}
+	clientStderr.flush()
 	os.Exit(code)
 }
 

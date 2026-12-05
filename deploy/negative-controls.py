@@ -118,6 +118,9 @@ MUTANTS = {
                                  ['review_z2_sweep_hung_git']),
     'bounded_sweep_no_stamp': ('gc.go', '\t\t\t_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))\n', '',
                                ['review_z3_bounded_sweep_stamp']),
+    # Round 10.
+    'stderr_synchronous': ('ops.go', '\tstderr := slog.NewTextHandler(clientStderr, nil)', '\tstderr := slog.NewTextHandler(os.Stderr, nil)', ['review_z5_sweep_unread_stderr']),
+    'stderr_queue_blocks': ('ops.go', '\tcase w.queue <- bytes.Clone(p):\n\tdefault:\n\t\tw.dropped.Add(1)\n\t}', '\tcase w.queue <- bytes.Clone(p):\n\t}', ['review_z5_sweep_unread_stderr']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10

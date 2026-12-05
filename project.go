@@ -274,6 +274,7 @@ func (p *project) adapter(args ...string) error {
 		return err
 	}
 	logger.Info("running landing adapter", "project", p.name, "args", args)
+	clientStderr.flush()
 	return syscall.Exec(cmd.Path, append([]string{cmd.Path}, args...), cmd.Env)
 }
 

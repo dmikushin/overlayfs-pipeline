@@ -2511,6 +2511,37 @@ def review_z2_sweep_hung_git(tmp):
 
 
 @scenario
+def review_z5_sweep_unread_stderr(tmp):
+    """Z5: a sweep whose stderr is never read still releases the maintenance lock; its log reaches the audit log."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=60).start()
+    good(p.build('true', '-commit', 'keep'))
+    names = [f'e{i:03d}-' + 'x' * 190 for i in range(400)]
+    for start in range(0, 400, 64):
+        procs = [subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'keep', '-commit', n, '--', 'true'], env=p.env,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for n in names[start:start + 64]]
+        for proc in procs:
+            assert proc.wait() == 0
+    r, w = os.pipe()  # nobody reads: 400 'snapshot removed' lines of about 300 bytes exceed a 64 KiB pipe
+    sweep = subprocess.Popen([binary, 'sweep', '-config', p.config, '-apply', 'keep'], env=p.env, stdout=subprocess.DEVNULL, stderr=w)
+    os.close(w)
+    servers.append(sweep)
+    try:
+        wait_for(lambda: not [n for n in p.names() if n.startswith('e')] or sweep.poll() is not None, 'the sweep did not remove the snapshots', 60)
+        started = time.monotonic()
+        r2 = p.cli('run', '-generation', 'keep', '--', 'true')  # needs the maintenance lock
+        assert r2.returncode == 0 and time.monotonic() - started < 10, \
+            ('a sweep with unread stderr kept the maintenance lock', r2.returncode, r2.stderr[-300:])
+    finally:
+        sweep.kill()
+        sweep.wait()
+        os.close(r)
+    removed = p.log.read_text().count('"msg":"snapshot removed"')
+    assert removed >= 400, ('the audit log lost records', removed)
+    print('PASS: Z5 a sweep with unread stderr releases the maintenance lock; all its records are in the audit log', flush=True)
+    p.stop()
+
+
+@scenario
 def review_z3_bounded_sweep_stamp(tmp):
     """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
     p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
