@@ -5876,9 +5876,30 @@ def release3_requests_release_worktree_mounts(tmp):
     busy = f.d.client('exec', '-project', 'p', '--', 'sleep', '60', background=True,
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        wait_for(lambda: any(open(f'/proc/{p}/cmdline', 'rb').read() == b'sleep\x0060\x00'
-                             for p in filter(str.isdigit, os.listdir('/proc')) if os.access(f'/proc/{p}/cmdline', os.R_OK)),
-                 'the exec did not start', 60)
+        def descendants(root):
+            kids = {}
+            for p in filter(str.isdigit, os.listdir('/proc')):
+                try:
+                    ppid = int(open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    continue
+                kids.setdefault(ppid, []).append(int(p))
+            out, todo = [], [root]
+            while todo:
+                for c in kids.get(todo.pop(), []):
+                    out.append(c)
+                    todo.append(c)
+            return out
+
+        def our_sleep():  # the exec's own command, under this test's daemon
+            for p in descendants(f.d.proc.pid):
+                try:
+                    if open(f'/proc/{p}/cmdline', 'rb').read() == b'sleep\x0060\x00':
+                        return True
+                except OSError:
+                    pass
+            return False
+        wait_for(our_sleep, 'the exec did not start', 60)
         subprocess.run(['fusermount3', '-u', '-z', d / 'm'], check=True)
         try:
             wait_for(lambda: not os.path.exists(f'/proc/{daemon}'), 'x', 15)
