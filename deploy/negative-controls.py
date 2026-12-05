@@ -131,8 +131,9 @@ MUTANTS = {
     'allowed_prefix_unchecked': ('daemon.go', '\t\tif err := rootOnly(prefix); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts']),
     'mount_chain_unchecked': ('daemon.go', '\t\tif err := rootOnly(dir); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts', 'review_w1_foreign_owner']),
     # Round 19.
-    'project_file_no_deadline': ('daemon.go', '\t\t_ = src.SetReadDeadline(time.Now().Add(idle))\n', '', ['review_x19_stalled_project_file']),
-    'project_file_uncapped': ('daemon.go', '\t\tif len(data) > maxRequest {\n\t\t\treturn nil, usageError{fmt.Errorf("up: project file larger than', '\t\tif false {\n\t\t\treturn nil, usageError{fmt.Errorf("up: project file larger than', ['review_x19_stalled_project_file']),
+    'project_file_no_deadline': ('modules.go', 'n, err := unix.Poll(fds, int(idle/time.Millisecond))', 'n, err := unix.Poll(fds, -1)', ['review_x19_stalled_project_file']),  # with an unbounded wait s4's daemon cannot stop: x19 shows it in 8 s
+    'project_file_uncapped': ('modules.go', '\t\tif total += int64(got); total > limit {', '\t\tif total += int64(got); false {', ['review_x19_stalled_project_file']),
+    'client_flags_changed': ('modules.go', '\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', '\t_ = unix.SetNonblock(fd, true)\n\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', ['review_x20_client_flags']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

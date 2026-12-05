@@ -640,39 +640,22 @@ func strictMountOwners(cfg *Config, files []*os.File) error {
 	return nil
 }
 
-// readClientFile reads a client's project file like every client stream: at
-// most maxRequest bytes, with an idle deadline of request_timeout_seconds
-// (then exit 75), so a writer that never finishes holds no slot.
+// readClientFile reads a client's project file like every client stream
+// (readIdle: the client's descriptor flags untouched): at most maxRequest
+// bytes, with an idle deadline of request_timeout_seconds (then exit 75), so
+// a writer that never finishes holds no slot.
 func readClientFile(cfg *Config, f *os.File) ([]byte, error) {
-	// A received descriptor is not pollable; a non-blocking duplicate is.
-	fd, err := unix.Dup(int(f.Fd()))
-	if err != nil {
-		return nil, err
-	}
-	unix.CloseOnExec(fd)
-	if err := unix.SetNonblock(fd, true); err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-	src := os.NewFile(uintptr(fd), "project-file")
-	defer src.Close()
 	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
-	var data []byte
-	buf := make([]byte, 64<<10)
-	for {
-		_ = src.SetReadDeadline(time.Now().Add(idle))
-		n, err := src.Read(buf)
-		data = append(data, buf[:n]...)
-		if len(data) > maxRequest {
-			return nil, usageError{fmt.Errorf("up: project file larger than %d bytes", maxRequest)}
-		}
-		switch {
-		case errors.Is(err, io.EOF):
-			return data, nil
-		case errors.Is(err, os.ErrDeadlineExceeded):
-			return nil, refusal{fmt.Errorf("up: the client sent no project file bytes for %s (request_timeout_seconds); cut off", idle)}
-		case err != nil:
-			return nil, fmt.Errorf("up: read the project file: %w", err)
-		}
+	var data bytes.Buffer
+	err := readIdle(int(f.Fd()), idle, maxRequest, &data)
+	var over errTooLarge
+	switch {
+	case errors.As(err, &over):
+		return nil, usageError{fmt.Errorf("up: project file larger than %d bytes", maxRequest)}
+	case errors.Is(err, errIdle):
+		return nil, refusal{fmt.Errorf("up: the client sent no project file bytes for %s (request_timeout_seconds); cut off", idle)}
+	case err != nil:
+		return nil, fmt.Errorf("up: read the project file: %w", err)
 	}
+	return data.Bytes(), nil
 }
