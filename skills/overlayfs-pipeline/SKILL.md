@@ -18,7 +18,7 @@ Read `review/overlay-review-m4.md` before changing lifecycle or publication. Sep
 ```sh
 GO111MODULE=on go build -o ~/scratch/<project>/build-snapshotter .
 GO111MODULE=on go test -count=1 .                                       # unit: mountinfo, dqblk, config nesting, lease retry
-python3 integration_test.py ~/scratch/<project>/build-snapshotter     # 90 scenarios (compose_* cover project files; review_* are regressions of review findings), about 70 s
+python3 integration_test.py ~/scratch/<project>/build-snapshotter     # 89 scenarios (compose_* cover project files; review_* are regressions of review findings), about 70 s
 python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
 python3 integration_test.py BINARY -k land_adapter                      # one scenario
 deploy/selftest-isolation.sh --negative                                 # real disposable system user (sudo): kernel-permission checks + their negative controls

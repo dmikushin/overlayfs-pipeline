@@ -3332,13 +3332,13 @@ def review_s5_concurrent_mirror_fill(tmp):
     git(src / 'lib', 'commit', '-qam', 'lib-s5')
     base = git(src, 'rev-parse', 'HEAD')
     commits = []
-    for i in range(8):  # each moves lib to the same new commit and changes its own file
+    for i in range(16):  # each moves lib to the same new commit and changes its own file
         git(src, 'checkout', '-q', '--detach', base)
         (src / f'own{i}.txt').write_text(f'{i}\n')
         git(src, 'add', f'own{i}.txt', 'lib')
         git(src, 'commit', '-qm', f'own {i}')
         commits.append(git(src, 'rev-parse', 'HEAD'))
-    for attempt in range(3):
+    for attempt in range(5):
         shutil.rmtree(f.projects / 'sm.modules', ignore_errors=True)
         procs = [f.d.client('land', '-project', 'sm', c, cwd=src, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                  for c in commits]
@@ -3346,7 +3346,7 @@ def review_s5_concurrent_mirror_fill(tmp):
         bad = [e[-300:] for code, e in errs if code not in (0, 1)]
         bad += [e[-300:] for code, e in errs if code == 1 and 'already contained' not in e and 'mirror' in e.lower()]
         assert not bad, ('a landing failed while others filled the same mirror', bad[:2])
-    print('PASS: S5 eight concurrent landings filling the same submodule mirror, three times: no failure from the mirror', flush=True)
+    print('PASS: S5 sixteen concurrent landings filling the same submodule mirror, five times: no failure from the mirror', flush=True)
     f.d.stop()
 
 
