@@ -3604,7 +3604,7 @@ def review2_base_on_line_and_capacity(tmp):
         f.git(u, 'commit', '-qm', 'side')
         side = f.git(u, 'rev-parse', 'HEAD')
         f.git(u, 'checkout', '-q', 'main')
-        (u / 'main-moved.txt').write_text('main moved on\n')  # so the side tree is not the tip's
+        (u / 'top.txt').write_text('main moved on\n')  # the side's top.txt then differs from the tip's
         f.git(u, 'add', '-A')
         f.git(u, 'commit', '-qm', 'main moves')
         f.git(u, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side')
