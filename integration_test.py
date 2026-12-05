@@ -5296,6 +5296,9 @@ def review3_maintenance_retry(tmp):
     c = json.loads(saved)
     c['min_free_bytes'] = 1 << 62
     config.write_text(json.dumps(c))
+    # A maintenance step already running read the old config: let any finish
+    # first (steps started from now on read the new one).
+    wait_for(lambda: not wtchain_procs(f.p.config, 'p'), 'a maintenance step did not finish', 30)
     try:
         # Builds would be refused too: publish as the train would, then let
         # the daemon's maintenance try.

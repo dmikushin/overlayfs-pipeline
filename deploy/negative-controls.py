@@ -273,7 +273,7 @@ MUTANTS = {
     # Release review round 2.
     'rel2_worktree_roots_same_root_only': ('compose.go', '\t\t\t\t\tcase worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):', '\t\t\t\t\tcase false:', ['release1_worktree_claims']),
     # Owner decision A: name resolution in network: true builds.
-    'rel2_no_resolve_bind': ('isolation.go', '\tif iso.Network {\n\t\tdirs := []string{"/run/systemd/resolve"}', '\tif false {\n\t\tdirs := []string{"/run/systemd/resolve"}', ['release2_network_dns']),
+    'rel2_no_resolve_bind': ('isolation.go', '\tif iso.Network {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', '\tif false {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', ['release2_network_dns']),
 }
 
 
