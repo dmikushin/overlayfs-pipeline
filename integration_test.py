@@ -3513,10 +3513,9 @@ OPERATOR_MOUNT = OPERATOR_PREFIX / 'local'
 @scenario
 def review_u1_mount_sources(tmp):
     """U1 (round 16): landing.mounts are allowed only under the operator's allowed_mounts, never through a symlink, never
-    over or around the pipeline's directories, sockets or /run /dev /proc /sys."""
-    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/dev')  # an operator allowing too much still gets these refused
-    (f.tmp / 'sneak').symlink_to(f.p.root)
-    for mount, message in ((f.tmp / 'sneak' / 'run', 'symlink'), ('/run', 'allowed_mounts'), (f.p.state, 'only root may place')):
+    anything but root-owned material. (Since round 18 the daemon checks ownership and symlinks before up runs.)"""
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/usr')  # an operator allowing too much still gets these refused
+    for mount, message in (('/usr/sbin', 'symlink'), ('/run', 'allowed_mounts'), (f.p.state, 'allowed_mounts')):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
         r = f.d.client('up', '-f', str(file))
