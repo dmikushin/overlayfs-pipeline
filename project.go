@@ -618,20 +618,34 @@ func prepareStreams(dir, repoDir string, revs []string, commit, old string) (*os
 // client's preparation (measured on OpenHRS: preparing submodule packs at
 // host load 469 sent nothing for 10 s and the request was cut off).
 func prepared(stream *os.File, wait func() error, what string) (*os.File, error) {
-	defer stream.Close()
-	file, err := os.CreateTemp("", "build-snapshotter-"+what+"-")
+	dir := os.TempDir()
+	file, err := os.CreateTemp(dir, "build-snapshotter-"+what+"-")
 	if err != nil {
-		return nil, fmt.Errorf("client: spool %s: %w", what, err)
+		stream.Close()
+		_ = wait()
+		return nil, fmt.Errorf("client: spool %s in %s: %w", what, dir, err)
 	}
-	os.Remove(file.Name()) // gone with the descriptor
-	_, copyErr := io.Copy(file, stream)
-	if err := wait(); err != nil {
+	// Gone with the descriptor; a file that cannot be unlinked would stay
+	// behind in a shared directory: refuse.
+	if err := os.Remove(file.Name()); err != nil {
 		file.Close()
-		return nil, fmt.Errorf("client: prepare %s: %w", what, err)
+		stream.Close()
+		_ = wait()
+		return nil, fmt.Errorf("client: spool %s: unlink %s: %w", what, file.Name(), err)
 	}
+	_, copyErr := io.Copy(file, stream)
+	// The read end is closed before waiting: a producer still writing (the
+	// copy stopped early, e.g. on ENOSPC) then gets EPIPE and exits instead
+	// of blocking on a full pipe forever.
+	stream.Close()
+	waitErr := wait()
 	if copyErr != nil {
 		file.Close()
-		return nil, fmt.Errorf("client: spool %s: %w", what, copyErr)
+		return nil, fmt.Errorf("client: spool %s in %s (TMPDIR): %w", what, dir, copyErr)
+	}
+	if waitErr != nil {
+		file.Close()
+		return nil, fmt.Errorf("client: prepare %s: %w", what, waitErr)
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		file.Close()

@@ -275,6 +275,7 @@ MUTANTS = {
     # Owner decision A: name resolution in network: true builds.
     'rel2_no_resolve_bind': ('isolation.go', '\tif iso.Network {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', '\tif false {\n\t\ttarget, _ := os.Readlink("/etc/resolv.conf")', ['release2_network_dns']),
     'rel2_client_streams_unprepared': ('project.go', '\tmodules, err := prepared(stream, waitModules, "modules")\n\tif err != nil {\n\t\tobjects.Close()\n\t\treturn nil, nil, err\n\t}\n\treturn objects, modules, nil', '\t_ = waitModules\n\treturn objects, stream, nil', ['release2_slow_client_preparation']),
+    'rel2_spool_wait_before_close': ('project.go', '\tstream.Close()\n\twaitErr := wait()', '\twaitErr := wait()\n\tstream.Close()', ['release2_client_spool_enospc']),
 }
 
 

@@ -5678,6 +5678,30 @@ def release2_slow_client_preparation(tmp):
     f.d.stop()
 
 
+
+@scenario
+def release2_client_spool_enospc(tmp):
+    """A client whose TMPDIR fills while it prepares a pack fails at once, naming the directory, instead of waiting forever on the packer."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    (f.user / 'big.bin').write_bytes(os.urandom(8 << 20))
+    f.git(f.user, 'add', 'big.bin')
+    f.git(f.user, 'commit', '-qm', 'big')
+    change = f.git(f.user, 'rev-parse', 'HEAD')
+    small = f.tmp / 'small-tmp'
+    small.mkdir()
+    # A 256 KiB tmpfs as TMPDIR, in a private mount namespace (no sudo).
+    script = f'mount -t tmpfs -o size=256k none {small} && TMPDIR={small} exec {f.bs} land -project p {change} src/a.c'
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(['unshare', '-rm', 'sh', '-c', script], env=f.d.env, cwd=f.user, text=True,
+                           capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise AssertionError('the client hung after its TMPDIR filled (the packer blocked on a full pipe)')
+    assert r.returncode != 0 and str(small) in r.stderr and 'no space left' in r.stderr, (r.returncode, r.stderr[-400:])
+    print(f'PASS: with a full TMPDIR the client fails in {time.monotonic() - t0:.1f} s naming {small}', flush=True)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
