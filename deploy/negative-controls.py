@@ -205,6 +205,13 @@ MUTANTS = {
     'r3_no_reverse_delta': ('worktree.py', "            cands += sorted((pos[oid] - pos[d], d) for d in chained if d in pos and pos[d] < pos[oid])\n", "", ['review3_mtime_make']),
     'r3_confirm_unverified': ('worktree.py', "            problems = self.verify_import(j)\n", "            problems = []\n", ['review3_confirm_all']),
     'r3_no_periodic_maintenance': ('daemon.go', "\tstartWorktreeMaintenance(ctx, cfg, self)\n", "", ['review3_maintenance_retry']),
+    # Worktree review round 4.
+    'r4_maintenance_not_coalesced': ('worktree.go', "\tif m.running[name] {", "\tif false {", ['review4_maintenance_bounded']),
+    'r4_chain_lock_untimed': ('worktree.py', "                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd", "                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd", ['review4_maintenance_bounded']),
+    'r4_incomplete_lower_used': ('worktree.py', "        elif have_kept and (not os.path.exists(lower + '.complete') or", "        elif False and (not os.path.exists(lower + '.complete') or", ['review4_partial_old_lower']),
+    'r4_root_allowed': ('worktree.py', "        if os.geteuid() == 0 and not getattr(args, 'allow_root', False):", "        if False:", ['review4_root_and_reclaim']),
+    'r4_reclaim_unconfirmed': ('worktree.py', "            if j is None or j['phase'] != 'committed' or not j.get('confirmed'):\n                raise WtError(f'{name}: the import is not confirmed", "            if j is None or j['phase'] != 'committed':\n                raise WtError(f'{name}: the import is not confirmed", ['review4_root_and_reclaim']),
+    'r4_plan_committed_only': ('worktree.py', "        uppers = 2 * sum(p['est_committed_bytes'] + p['old_upper_bytes'] for p in out.values())", "        uppers = 2 * sum(p['est_committed_bytes'] for p in out.values())", ['review4_plan_prices_uncommitted']),
 }
 
 
