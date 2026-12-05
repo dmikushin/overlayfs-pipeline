@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -223,7 +224,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	}()
 	// Only operator-placed material may ever be mounted into builds.
 	for _, prefix := range cfg.AllowedMounts {
-		if err := rootOnly(prefix, true); err != nil {
+		if err := rootOnly(prefix); err != nil {
 			return usageError{fmt.Errorf("daemon: allowed_mounts entry %s: %v", prefix, err)}
 		}
 	}
@@ -447,6 +448,16 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	// An up request's declared mounts are checked here, outside any request
+	// namespace, where root's ownership is visible as uid 0 (inside, every
+	// unmapped owner looks the same): the child then reads the same bytes.
+	if req.Argv[0] == "up" && len(files) > 3 {
+		if err := strictMountOwners(cfg, files); err != nil {
+			log.Warn("client request refused", "argv", req.Argv, "error", err)
+			reply(controlReply{Exit: exitUsage, Error: err.Error()})
+			return
+		}
+	}
 	// The request runs under its own supervisor (a child subreaper), which
 	// accounts for every descendant and leaves none behind; it gets
 	// SIGTERM when this daemon thread dies.
@@ -571,4 +582,40 @@ func statusError(code int) error {
 		return nil
 	}
 	return exitStatus(code)
+}
+
+// strictMountOwners reads the project file an up request carries (its first
+// extra descriptor), refuses it when a declared mount or any of its ancestors
+// is not owned by root, and replaces the descriptor with a memory file
+// holding the same bytes for the command.
+func strictMountOwners(cfg *Config, files []*os.File) error {
+	data, err := io.ReadAll(io.LimitReader(files[3], maxRequest+1))
+	if err != nil {
+		return fmt.Errorf("up: read the project file: %w", err)
+	}
+	fd, err := unix.MemfdCreate("project-file", unix.MFD_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	copied := os.NewFile(uintptr(fd), "project-file")
+	if _, err := copied.Write(data); err != nil {
+		copied.Close()
+		return err
+	}
+	if _, err := copied.Seek(0, io.SeekStart); err != nil {
+		copied.Close()
+		return err
+	}
+	files[3].Close()
+	files[3] = copied
+	spec, err := parseProjectFile(cfg, data)
+	if err != nil || spec.Landing == nil {
+		return nil // the command reports what is wrong with the file
+	}
+	for _, dir := range spec.Landing.Mounts {
+		if err := rootOnly(dir); err != nil {
+			return fmt.Errorf("up: landing.mounts %s: %v", dir, err)
+		}
+	}
+	return nil
 }

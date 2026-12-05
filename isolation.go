@@ -479,10 +479,9 @@ func checkMountIdentity(fd int, dir string, forbidden []string) error {
 // the operator can place, rename or replace anything there, and nothing the
 // pipeline must hide can be moved inside it later.
 //
-// strict demands uid 0. Without strict (inside a request's user namespace,
-// where root appears as the overflow uid) any owner but the service itself
-// passes; the daemon checks the allowed_mounts prefixes strictly at start.
-func rootOnly(dir string, strict bool) error {
+// It must run outside a request's user namespace (in the daemon): inside,
+// root and every other unmapped owner appear as the same overflow uid.
+func rootOnly(dir string) error {
 	if !absolute(dir) && dir != "/" {
 		return fmt.Errorf("%s is not an absolute canonical path", dir)
 	}
@@ -499,7 +498,7 @@ func rootOnly(dir string, strict bool) error {
 		switch {
 		case st.Mode&unix.S_IFMT != unix.S_IFDIR:
 			return fmt.Errorf("%s is not a directory (a symlink?); only root may place material there", path)
-		case strict && st.Uid != 0 || !strict && int(st.Uid) == os.Geteuid():
+		case st.Uid != 0:
 			return fmt.Errorf("%s belongs to uid %d; only root may place material there", path, st.Uid)
 		case st.Mode&0o022 != 0:
 			return fmt.Errorf("%s is writable by group or others (mode %o); only root may place material there", path, st.Mode&0o7777)
