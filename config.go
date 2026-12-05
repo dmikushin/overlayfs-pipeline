@@ -293,6 +293,11 @@ func initPipeline(args []string) error {
 		if err := os.MkdirAll(cfg.WorktreeLayers, 0750); err != nil {
 			return fmt.Errorf("init: create worktree layers %s: %w", cfg.WorktreeLayers, err)
 		}
+		// setgid: layers stay in this directory's group (the clients' group),
+		// whatever the service's primary group is.
+		if err := os.Chmod(cfg.WorktreeLayers, 0750|os.ModeSetgid); err != nil {
+			return fmt.Errorf("init: chmod worktree layers %s: %w", cfg.WorktreeLayers, err)
+		}
 	}
 	if err := os.MkdirAll(cfg.View, 0755); err != nil {
 		return fmt.Errorf("init: create view %s: %w", cfg.View, err)

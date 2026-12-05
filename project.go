@@ -603,7 +603,9 @@ func receiveObjects(repo string, objects *os.File) error {
 		return fmt.Errorf("receive objects: create quarantine in %s: %w", store, err)
 	}
 	defer os.RemoveAll(quarantine)
-	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin")
+	// --strict: fsck every object, so a tree with "..", ".git" or an absolute
+	// name (which would write outside a worktree layer) never enters.
+	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin", "--strict")
 	index.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)
 	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, os.Stderr
 	if err := os.MkdirAll(filepath.Join(quarantine, "pack"), 0750); err != nil {

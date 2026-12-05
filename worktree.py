@@ -62,6 +62,15 @@ LOCK_REASON = 'overlay worktree managed by overlayfs-pipeline: remove it with `b
 MAX_DEPTH = 32
 MAX_DELTA_FRACTION = 0.05
 OPAQUE = '.wh..wh..opq'
+# Every file of a layer carries this mtime (2000-01-01, after the 1980 floor
+# of zip): older than any build output, so a worktree's build never sees a
+# source from a layer as changed, and the same for every layer and host.
+LAYER_MTIME_NS = 946684800 * 10**9
+# Extended attributes that are a layer implementation's own bookkeeping.
+XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'security.')
+# FUSE worker threads per worktree mount (fuse-overlayfs defaults to one per
+# CPU: 91 threads and 96 descriptors per mount on an 88-CPU host).
+FUSE_THREADS = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_THREADS', '4'))
 
 
 class WtError(Exception):
@@ -126,6 +135,35 @@ def hash_link(target, repo):
 
 
 # ===================================================================== layers
+def check_tree_path(p):
+    """Refuse a tree path that could leave a layer or be read as overlay
+    metadata: every component must be a plain name."""
+    for c in p.split('/'):
+        if c in ('', '.', '..') or c.lower() == '.git' or c.startswith('.wh.') or '\0' in c:
+            raise WtError(f'tree path {p!r}: component {c!r} is not allowed in a layer')
+
+
+def beneath(root_fd, rel):
+    """A descriptor of directory REL below ROOT_FD, created (0755) where
+    missing; every component opened with O_NOFOLLOW, so a symlink can never
+    lead out of the layer (RESOLVE_BENEATH, component by component)."""
+    fd = os.dup(root_fd)
+    for c in [x for x in rel.split('/') if x]:
+        if c in ('.', '..'):
+            os.close(fd)
+            raise WtError(f'path {rel!r} leaves the layer')
+        try:
+            os.mkdir(c, 0o755, dir_fd=fd)
+        except FileExistsError:
+            pass
+        try:
+            nfd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = nfd
+    return fd
+
+
 def merged_view(layers):
     """The overlay view of LAYERS (directories, TOP FIRST), as overlayfs reads
     them: `.wh.<n>` hides n in the layers below, a directory holding
@@ -190,8 +228,13 @@ class Chain:
         self.quota = int(env.get('WTP_QUOTA') or 0)
         self.uid = int(env['WTP_PEER_UID'])
         self.fault = env.get('WTP_TEST_FAULT', '')
+        self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         os.umask(0o022)
-        os.makedirs(self.root, mode=0o750, exist_ok=True)
+        if not os.path.isdir(self.root):
+            # setgid: the layers stay in the group of worktree_layers (the
+            # clients' group), whatever the service's primary group is.
+            os.makedirs(self.root, mode=0o750)
+            os.chmod(self.root, 0o2750)
         for d in (self.layer_dir(''), os.path.join(self.root, 'chains')):
             os.makedirs(d, mode=0o755, exist_ok=True)
 
@@ -258,20 +301,42 @@ class Chain:
     # -- building and verifying layers
     def build_layer(self, lname, src, dst):
         """The layer turning tree SRC (None: empty, a flat base) into tree DST,
-        in a temporary directory; returns (dir, stats, paths written)."""
+        in a temporary directory; returns (dir, stats, paths written).
+
+        Tree paths come from repositories clients send: every component is
+        checked (no empty, ".", "..", ".git" or ".wh." name) and every write
+        goes through directory descriptors opened with O_NOFOLLOW below the
+        layer, so nothing can land outside it."""
         tmp = self.layer_dir(f'.{lname}.tmp')
         if os.path.exists(tmp):
             shutil.rmtree(tmp)
         os.makedirs(tmp, mode=0o755)
         a, adirs = tree_index(self.repo, src) if src else ({}, set())
         b, bdirs = tree_index(self.repo, dst)
+        for p in list(b) + list(a):
+            check_tree_path(p)
+        root = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            return self.write_layer_tree(lname, tmp, root, a, adirs, b, bdirs)
+        finally:
+            os.close(root)
 
+    def write_layer_tree(self, lname, tmp, root, a, adirs, b, bdirs):
         def kind(entries, dirs, p):
             if p in dirs:
                 return 'd'
             if p in entries:
                 return 'g' if entries[p][0] == '160000' else 'b'
             return None
+
+        def touch(dirpath, name):
+            d = beneath(root, dirpath)
+            try:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=d)
+                os.close(fd)
+                os.utime(name, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), dir_fd=d, follow_symlinks=False)
+            finally:
+                os.close(d)
         written, whiteouts, opaque = [], 0, set()
         # Removed paths: one whiteout at the topmost removed one.
         for p in sorted(set(a) | adirs):
@@ -283,8 +348,7 @@ class Chain:
             if self.fault == 'skip-whiteout' and whiteouts == 0:
                 whiteouts += 1
                 continue
-            os.makedirs(os.path.join(tmp, parent), mode=0o755, exist_ok=True)
-            open(os.path.join(tmp, parent, '.wh.' + p.rsplit('/', 1)[-1]), 'w').close()
+            touch(parent, '.wh.' + p.rsplit('/', 1)[-1])
             whiteouts += 1
         # A directory (or gitlink) replacing something that is not a plain
         # directory, or a gitlink replacing a directory: opaque, so nothing of
@@ -293,10 +357,9 @@ class Chain:
             ka, kb = kind(a, adirs, p), kind(b, bdirs, p)
             if ka is None or ka == kb or (kb == 'd' and ka == 'g'):
                 if kb == 'g' and ka is None:
-                    os.makedirs(os.path.join(tmp, p), mode=0o755, exist_ok=True)
+                    os.close(beneath(root, p))
                 continue
-            os.makedirs(os.path.join(tmp, p), mode=0o755, exist_ok=True)
-            open(os.path.join(tmp, p, OPAQUE), 'w').close()
+            touch(p, OPAQUE)
             opaque.add(p)
 
         def under_opaque(p):
@@ -305,11 +368,12 @@ class Chain:
         # Changed and added blobs; under an opaque directory every blob is new.
         todo = [(p, m, o) for p, (m, o) in sorted(b.items())
                 if m != '160000' and (a.get(p) != (m, o) or under_opaque(p))]
+        self.admit(todo)
         if todo:
             cat = subprocess.Popen(['git', '-C', self.repo, 'cat-file', '--batch'],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            # Feed from a thread-free order: write all requests first (git reads
-            # them as it answers; the pipe buffers are drained below).
+            # Requests are written by a thread while answers are read here, so
+            # neither pipe fills up.
             import threading
             feeder = threading.Thread(target=lambda: (cat.stdin.write(''.join(o + '\n' for _, _, o in todo).encode()),
                                                       cat.stdin.close()))
@@ -320,21 +384,48 @@ class Chain:
                     raise WtError(f'git cat-file {o} ({p}) gave {header!r}')
                 data = cat.stdout.read(int(header[2]))
                 cat.stdout.read(1)
-                full = os.path.join(tmp, p)
-                os.makedirs(os.path.dirname(full), mode=0o755, exist_ok=True)
-                if m == '120000':
-                    os.symlink(data.decode(), full)
-                else:
-                    with open(full, 'wb') as f:
-                        f.write(data)
-                    os.chmod(full, 0o755 if m == '100755' else 0o644)
+                parent, name = (p.rsplit('/', 1) if '/' in p else ('', p))
+                d = beneath(root, parent)
+                try:
+                    if m == '120000':
+                        os.symlink(data.decode(), name, dir_fd=d)
+                    else:
+                        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                     0o755 if m == '100755' else 0o644, dir_fd=d)
+                        with os.fdopen(fd, 'wb') as f:
+                            f.write(data)
+                            os.fchmod(f.fileno(), 0o755 if m == '100755' else 0o644)
+                    os.utime(name, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), dir_fd=d, follow_symlinks=False)
+                finally:
+                    os.close(d)
                 written.append(p)
             feeder.join()
             if cat.wait():
                 raise WtError(f'git cat-file --batch failed ({cat.returncode})')
-        return tmp, {'written': len(written), 'whiteouts': whiteouts, 'opaque': len(opaque)}, written
+        for dirpath, _, _ in os.walk(tmp):
+            # Directories inherit setgid from worktree_layers (the group came
+            # with it); a view shows 0755 as the tree's directories are.
+            os.chmod(dirpath, 0o755)
+            os.utime(dirpath, ns=(LAYER_MTIME_NS, LAYER_MTIME_NS), follow_symlinks=False)
+        gitlinks = {p: o for p, (m, o) in b.items() if m == '160000'}
+        return tmp, {'written': len(written), 'whiteouts': whiteouts, 'opaque': len(opaque),
+                     'gitlinks': gitlinks}, written
 
-    def verify_view(self, layers, oid, content_paths=None):
+    def admit(self, todo):
+        """Free-space admission before a layer is written: its blobs plus a
+        block per file must leave WTP_MIN_FREE bytes free (the config's
+        min_free_bytes, as for builds); exit 75 otherwise."""
+        need = len(todo) * 4096
+        if todo:
+            out = self.git('cat-file', '--batch-check=%(objectsize)', input=''.join(o + '\n' for _, _, o in todo))
+            need += sum(int(x) for x in out.split() if x.isdigit())
+        st = os.statvfs(self.root)
+        free = st.f_bavail * st.f_frsize
+        if free - need < self.min_free:
+            raise Refusal(f'project {self.project}: a layer of {need} bytes would leave {free - need} bytes free on '
+                          f'{self.root}, under min_free_bytes {self.min_free}; refused for now')
+
+    def verify_view(self, layers, oid, content_paths=None, recorded=None):
         """Raise unless the overlay view of LAYERS (top first) equals OID's tree:
         path set, kinds, executable bits, gitlinks as empty directories, and the
         blob id of every path in CONTENT_PATHS (None: every file)."""
@@ -371,6 +462,11 @@ class Chain:
             for p in paths:
                 if want[p][0] == '120000' and hash_link(os.readlink(view[p][1]), self.repo) != want[p][1]:
                     problems.append(f'{p}: link target differs from blob {want[p][1][:12]}')
+        if recorded is not None:
+            want_links = {p: o for p, (m, o) in want.items() if m == '160000'}
+            if recorded != want_links:
+                problems.append(f'gitlink ids recorded in the layer {sorted(set(recorded.items()) ^ set(want_links.items()))[:3]} '
+                                'differ from the tree')
         if problems:
             raise WtError(f'layers do not equal tree {oid[:12]}: {len(problems)} differences, '
                           f'e.g. {problems[:4]}')
@@ -409,6 +505,11 @@ class Chain:
                     best = (cid, c)
         return best
 
+    def top_gitlinks(self, chain):
+        """The gitlink ids recorded with the chain's top layer (its commit's)."""
+        rec = self.layer_record(chain['layers'][-1]) or {}
+        return rec.get('gitlinks', {})
+
     def needs_flat(self, layers):
         if len(layers) >= MAX_DEPTH:
             return True
@@ -431,7 +532,8 @@ class Chain:
             # that lost or gained paths would show them as deletions or
             # untracked files (wt, 2026-12-03 21:39: 6445 tracked files appeared
             # deleted); refuse instead of handing out a corrupt view.
-            self.verify_view(self.lowers(found[1]), oid, content_paths=[])
+            self.verify_view(self.lowers(found[1]), oid, content_paths=[], recorded=self.top_gitlinks(found[1]))
+            self.check_quota()
             return found
         self.check_quota()
         chained = {c['oid'] for c in self.chains().values()}
@@ -570,7 +672,7 @@ class Chain:
     def op_verify(self, args):
         out = []
         for cid, c in self.chains().items():
-            n = self.verify_view(self.lowers(c), c['oid'])
+            n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
             out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
         return out
 
@@ -658,6 +760,7 @@ class Client:
             self.repo = os.path.dirname(common) if os.path.basename(common) == '.git' else common
         self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', 'fuse-overlayfs')
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
+        self._uppers_default = False
 
     # -- infrastructure
     def svc(self, op, **kw):
@@ -680,8 +783,27 @@ class Client:
     @property
     def uppers(self):
         if self._uppers is None:
+            self._uppers_default = True
             self._uppers = os.path.join(self.info['root'], f'.overlayfs-pipeline-wt-{os.getuid()}', self.project)
         return self._uppers
+
+    def ensure_uppers(self):
+        """The caller's private area: created 0700 by the caller, or refused
+        when it exists owned by someone else, as a symlink, or open to others
+        (another user could read or rename the uppers in it)."""
+        default_base = os.path.dirname(self.uppers) if self._uppers_default else None
+        for d in [x for x in (default_base, self.uppers) if x]:
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+                raise WtError(f'{d} must be a directory owned by uid {os.getuid()} with mode 0700; it is '
+                              f'{"a symlink" if stat.S_ISLNK(st.st_mode) else "not a directory" if not stat.S_ISDIR(st.st_mode) else oct(st.st_mode & 0o7777)} '
+                              f'owned by uid {st.st_uid}; refusing to keep worktree uppers there')
+        return self.uppers
 
     def git(self, *args, cwd=None, check=True, input=None, env=None):
         return run_git(cwd or self.repo, *args, check=check, input=input, env=env)
@@ -753,7 +875,7 @@ class Client:
         except OSError:
             raise WtError(f'fuse-overlayfs binary {exe} not found')
         key = hashlib.sha1(f'{exe}:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()[:16]
-        os.makedirs(self.uppers, mode=0o700, exist_ok=True)
+        self.ensure_uppers()
         marker = os.path.join(self.uppers, f'.fuse-selftest-{key}')
         if os.path.exists(marker):
             return exe
@@ -765,7 +887,10 @@ class Client:
             for f in ('low/d/f', 'low/f'):
                 with open(os.path.join(root, f), 'w') as fh:
                     fh.write('lower\n')
-            run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log')
+            # With the worker option worktree mounts use: a binary without it
+            # (upstream) fails here, before any worktree depends on it.
+            run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log',
+                     threads=FUSE_THREADS)
             try:
                 for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):
                     with open(os.path.join(d, 't'), 'w') as f:
@@ -787,7 +912,7 @@ class Client:
 
     def mount(self, mountpoint, lowers, upper_dir):
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
-                 f'{upper_dir}/fuse.log', squash=True)
+                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS)
 
     @staticmethod
     def holders(wt):
@@ -859,7 +984,7 @@ class Client:
                 return int(pid)
         return None
 
-    def detach_and_wait(self, wt):
+    def detach_and_wait(self, wt, timeout=30, journaled=None):
         """Lazy detach, then wait on the daemon's pidfd: a fuse daemon unmounts
         its mountpoint BY PATH when it exits, so a new mount made at the same
         path before the old daemon is gone is torn down by it (measured
@@ -875,11 +1000,14 @@ class Client:
         if pidfd is not None:
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
-            exited = poller.poll(30_000)
+            exited = poller.poll(int(timeout * 1000))
             os.close(pidfd)
             if not exited:
-                raise WtError(f'daemon {pid} of {wt} did not exit after the detach (copies still mounted '
-                              f'in namespaces of pids {self.copies_elsewhere(wt)})')
+                # Say exactly what is mounted; nothing is put back here: a new
+                # mount at this path would be torn down when this daemon exits.
+                raise Refusal(f'the daemon {pid} of {wt} did not exit within {timeout} s after the detach: '
+                              f'{wt} is {self.state_of(wt)} here, and the daemon still serves copies in the '
+                              f'mount namespaces of pids {self.copies_elsewhere(wt)}')
 
     def registration(self, wt):
         """(admin dir, locked) of the git registration of WT, or (None, False)."""
@@ -901,6 +1029,18 @@ class Client:
     def lock_worktree(self, wt):
         self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)
 
+    def audit(self, op, **fields):
+        """One JSON line per worktree operation in the caller's audit log
+        (<uppers>/audit.jsonl), as wt's log_file."""
+        try:
+            self.ensure_uppers()
+            with open(os.path.join(self.uppers, 'audit.jsonl'), 'a') as f:
+                f.write(json.dumps({'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'pid': os.getpid(),
+                                    'uid': os.getuid(), 'project': self.project, 'op': op, **fields},
+                                   sort_keys=True, default=str) + '\n')
+        except OSError as e:
+            print(f'worktree: audit log: {e}', file=sys.stderr)
+
     def write_meta(self, name, meta):
         write_json(os.path.join(self.upper_dir(name), 'meta.json'), meta)
 
@@ -911,6 +1051,7 @@ class Client:
         wt, upper = self.wt_path(name), self.upper_dir(name)
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
+        self.ensure_uppers()
         tip = self.fetch_published()
         base = self.git('rev-parse', '--verify', f'{base_rev or tip}^{{commit}}').strip()
         chain = self.svc('ensure', base=base)[0]
@@ -948,6 +1089,7 @@ class Client:
                 os.rmdir(wt)
             self.svc('unregister', name=name)
             raise
+        self.audit('create', name=name, base=base, chain=chain['chain'], worktree=wt)
         return wt, base, chain
 
     def remove(self, name, discard=False):
@@ -990,6 +1132,7 @@ class Client:
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', name=name)
+        self.audit('remove', name=name, discard=discard, prior_state=state)
 
     def status(self, name):
         m = self.meta(name) or {}
@@ -1041,6 +1184,14 @@ class Client:
         return rec
 
     def recover(self, name):
+        """Remount a worktree whose daemon died, or finish or undo an import a
+        crash interrupted (from its journal).  A remount must show the same
+        state: the upper is fingerprinted before and after, and git must
+        still read the worktree."""
+        done = self.recover_import(name)
+        if done is not None:
+            self.audit('recover', name=name, result=done)
+            return done
         m = self.meta(name)
         if m is None:
             raise WtError(f'no worktree {name}')
@@ -1068,33 +1219,165 @@ class Client:
         os.makedirs(wt, exist_ok=True)
         if os.listdir(wt):
             raise WtError(f'{wt} is not empty and not mounted; inspect it before recovering')
+        upper = os.path.join(self.upper_dir(name), 'upper')
+        before = self.fingerprint(upper)
         self.mount(wt, m['lowers'], self.upper_dir(name))
+        problems = []
+        if self.fingerprint(upper) != before:
+            problems.append('the upper changed while it was remounted')
+        if not os.path.lexists(os.path.join(wt, '.git')):
+            problems.append('.git is missing from the remounted view')
+        elif subprocess.run(['git', '-C', wt, 'rev-parse', '--verify', 'HEAD'], capture_output=True,
+                            env=dict(os.environ, GIT_OPTIONAL_LOCKS='0')).returncode:
+            problems.append('git cannot read HEAD in the remounted view')
+        self.audit('recover', name=name, prior_state=state, problems=problems)
+        if problems:
+            raise WtError(f'{wt} remounted (was {state}) but: {"; ".join(problems)}')
         return f'remounted (was {state})'
 
+    def remount(self, name):
+        """Serve a mounted worktree with the configured fuse-overlayfs (wt's
+        remount): detach lazily, wait for the old daemon's exit, mount again over
+        the same layers, and prove that git sees the same state."""
+        m = self.meta(name)
+        if m is None:
+            raise WtError(f'no worktree {name}')
+        wt = self.wt_path(name)
+        if self.mount_state(wt) != 'mounted':
+            raise WtError(f'{wt} is not mounted; use worktree recover {name}')
+        if self.registration(wt)[0] is None:
+            raise WtError(f'{wt} has no git registration; worktree remove --discard {name}')
+        held = self.holders_any_ns(wt)
+        if held:
+            raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
+        exe = self.fuse_selftest()
+        pid = self.daemon_of(wt)
+        old_exe = os.readlink(f'/proc/{pid}/exe') if pid else None
+        if old_exe and os.path.realpath(old_exe) == os.path.realpath(exe):
+            return f'already served by {exe}'
+        before = self.snapshot(wt, self.git)
+        self.detach_and_wait(wt)
+        self.mount(wt, m['lowers'], self.upper_dir(name))
+        after = self.snapshot(wt, self.git)
+        bad = [k for k in before if before[k] != after[k]]
+        self.audit('remount', name=name, old_daemon=old_exe, new_daemon=exe, differences=bad)
+        if bad:
+            raise WtError(f'{wt}: git state differs after remount: {bad} '
+                          f'(upper untouched at {self.upper_dir(name)})')
+        if not self.registration(wt)[1]:
+            self.lock_worktree(wt)
+        return f'remounted with {exe} (was {old_exe})'
+
     # -- import of overlay-worktree's worktrees ---------------------------
+    def line_ancestor(self, line, pos, head, env):
+        """The newest commit of the published first-parent LINE that is an
+        ancestor of HEAD (binary search: along a first-parent line ancestry
+        is monotonic), or None."""
+        lo, hi = 0, len(line)  # line[0] is the tip
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', line[mid], head],
+                              env=env).returncode == 0:
+                hi = mid
+            else:
+                lo = mid + 1
+        return line[lo] if lo < len(line) else None
+
+    def tree_bytes(self, oid, env):
+        if oid not in self._tree_bytes:
+            out = self.git('ls-tree', '-r', '-l', '-z', oid, env=env)
+            total = 0
+            for rec in out.split('\0'):
+                if rec:
+                    size = rec.split('\t', 1)[0].split()[3]
+                    total += int(size) if size.isdigit() else 0
+            self._tree_bytes[oid] = total
+        return self._tree_bytes[oid]
+
     def plan(self, heads, tip, env, forced_base=None):
-        """Choose a published base per worktree that minimises its new upper:
-        candidates are the merge-base of its HEAD with the published line and
-        the published commits around it (wt's planner; a lower costs a delta
-        now, not a full export, so each worktree is chosen on its own)."""
-        self._sizes, self._costs = {}, {}
+        """Choose a base per worktree on the published first-parent line (the
+        only commits a chain grows along by deltas), minimising its committed
+        difference (wt's cost) among the commit where it left the line and the
+        8 line commits on each side; then price the lower layers the chosen
+        bases need, the way `ensure` builds them, and the free space."""
+        self._sizes, self._costs, self._tree_bytes = {}, {}, {}
         line = self.git('rev-list', '--first-parent', tip, env=env).split()
         pos = {o: i for i, o in enumerate(line)}
+        if forced_base and forced_base not in pos:
+            raise WtError(f'--base {forced_base[:12]} is not on the published first-parent line')
         out = {}
         for d, head in heads.items():
             if forced_base:
                 cands = {forced_base}
             else:
-                mb = self.git('merge-base', head, tip, check=False, env=env).strip()
+                fork = self.line_ancestor(line, pos, head, env)
                 cands = {tip}
-                if mb:
-                    cands.add(mb)
-                    i = pos.get(mb)
-                    if i is not None:
-                        cands.update(line[max(0, i - 8):i + 9])
-            best = min(cands, key=lambda b: (self.upper_cost(head, b, env), pos.get(b, len(line))))
+                if fork:
+                    i = pos[fork]
+                    cands.update(line[max(0, i - 8):i + 9])
+            best = min(cands, key=lambda b: (self.upper_cost(head, b, env), pos[b]))
             out[d] = {'base': best, 'head': head, 'est_committed_bytes': self.upper_cost(head, best, env)}
+        # Lower layers, oldest base first, as ensure builds them: a delta from
+        # the previous chained commit, or a flat export when there is none or
+        # the chain would pass 32 layers or 5% of its base in deltas.
+        chained = self.existing_chains()
+        bases = sorted({p['base'] for p in out.values()}, key=lambda b: -pos[b])
+        lower, cur = 0, None  # cur: (oid, depth, base bytes, delta bytes)
+        for b in bases:
+            if b in chained:
+                cur = (b, chained[b][0], chained[b][1], chained[b][2])
+                continue
+            if cur is not None:
+                d = self.upper_cost(b, cur[0], env)
+                if cur[1] + 1 < MAX_DEPTH and cur[3] + d <= MAX_DELTA_FRACTION * cur[2]:
+                    lower += d
+                    cur = (b, cur[1] + 1, cur[2], cur[3] + d)
+                    continue
+            t = self.tree_bytes(b, env)
+            lower += t
+            cur = (b, 1, t, 0)
+        uppers = 2 * sum(p['est_committed_bytes'] for p in out.values())  # layer file + unpacked upper
+        free = self.free_bytes()
+        need = lower + uppers
+        return out, {'bases_in_order': bases, 'lower_bytes': lower, 'upper_bytes': uppers, 'need_bytes': need,
+                     'free_bytes': free, 'shortfall_bytes': max(0, need - free)}
+
+    def existing_chains(self):
+        """oid -> (depth, base bytes, delta bytes) of the service's chains the
+        caller can read (the layers directory is readable to its group)."""
+        out = {}
+        if self.standalone:
+            return out
+        root = self.info['layers']
+        try:
+            names = os.listdir(os.path.join(root, 'chains'))
+        except OSError:
+            return out
+        for n in names:
+            try:
+                c = json.load(open(os.path.join(root, 'chains', n)))
+                recs = [json.load(open(os.path.join(root, 'layers', l + '.json'))) for l in c['layers']]
+            except (OSError, ValueError):
+                continue
+            out[c['oid']] = (len(recs), recs[0]['bytes'], sum(r['bytes'] for r in recs[1:]))
         return out
+
+    def free_bytes(self):
+        """Free bytes where new layers and uppers go (the smaller, if they are
+        on different filesystems)."""
+        test = os.environ.get('OVERLAYFS_PIPELINE_TEST_FREE_BYTES')
+        if test:
+            return int(test)
+        paths = [self.uppers if not self.standalone else self.legacy_root]
+        if not self.standalone:
+            paths.append(self.info['layers'])
+        free = []
+        for p in paths:
+            while not os.path.exists(p):
+                p = os.path.dirname(p)
+            st = os.statvfs(p)
+            free.append(st.f_bavail * st.f_frsize)
+        return min(free)
 
     def blob_sizes(self, shas, env):
         missing = [s for s in shas if s not in self._sizes]
@@ -1144,20 +1427,45 @@ class Client:
         }
 
     @staticmethod
-    def manifest(root, content=True):
-        """path -> (type, mode, size, link target, sha1 of content); '.git' file included."""
-        out = {}
+    def xattrs_of(full):
+        """Extended attributes of FULL (not followed), hex-encoded, without
+        fuse-overlayfs' and overlayfs' own bookkeeping."""
+        try:
+            names = os.listxattr(full, follow_symlinks=False)
+        except OSError:
+            return ()
+        out = []
+        for n in sorted(names):
+            if n.startswith(XATTR_PRIVATE):
+                continue
+            try:
+                out.append((n, os.getxattr(full, n, follow_symlinks=False).hex()))
+            except OSError:
+                continue
+        return tuple(out)
+
+    @classmethod
+    def manifest(cls, root, content=True):
+        """path -> (type, mode, size, link target or device, sha1, xattrs,
+        mtime_ns, hard-link group).  Types: f l d p (FIFO) c b s; only regular
+        files are ever opened.  mtime_ns is None for directories (overlay
+        changes them when it copies up).  The hard-link group is the first path
+        (in sorted walk order) of the same inode, for files with nlink > 1."""
+        out, inodes = {}, {}
         for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
             rel = os.path.relpath(dirpath, root)
-            for n in dirnames + filenames:
+            for n in sorted(dirnames + filenames):
                 full = os.path.join(dirpath, n)
                 p = n if rel == '.' else f'{rel}/{n}'
                 st = os.lstat(full)
-                if stat.S_ISLNK(st.st_mode):
-                    out[p] = ('l', 0, 0, os.readlink(full), '')
-                elif stat.S_ISDIR(st.st_mode):
-                    out[p] = ('d', st.st_mode & 0o7777, 0, '', '')
-                else:
+                xa = cls.xattrs_of(full)
+                m = st.st_mode
+                if stat.S_ISLNK(m):
+                    out[p] = ('l', 0, 0, os.readlink(full), '', xa, st.st_mtime_ns, '')
+                elif stat.S_ISDIR(m):
+                    out[p] = ('d', m & 0o7777, 0, '', '', xa, None, '')
+                elif stat.S_ISREG(m):
                     h = ''
                     if content:
                         sha = hashlib.sha1()
@@ -1165,7 +1473,58 @@ class Client:
                             for chunk in iter(lambda: f.read(1 << 20), b''):
                                 sha.update(chunk)
                         h = sha.hexdigest()
-                    out[p] = ('f', st.st_mode & 0o7777, st.st_size, '', h)
+                    group = inodes.setdefault((st.st_dev, st.st_ino), p) if st.st_nlink > 1 else ''
+                    out[p] = ('f', m & 0o7777, st.st_size, '', h, xa, st.st_mtime_ns, group)
+                else:
+                    kind = 'p' if stat.S_ISFIFO(m) else 'c' if stat.S_ISCHR(m) else 'b' if stat.S_ISBLK(m) else 's'
+                    out[p] = (kind, m & 0o7777, 0, str(st.st_rdev), '', xa, st.st_mtime_ns, '')
+        return out
+
+    @staticmethod
+    def compare_views(ref, new, upper_served):
+        """Differences between two manifests: everything must be equal, except
+        that an entry the chain serves (not in UPPER_SERVED) carries the layer
+        mtime, which may only be older than the reference's (a build compares
+        sources with its outputs by age, so an older source rebuilds nothing)."""
+        bad = []
+        for p in sorted(set(ref) | set(new)):
+            a, b = ref.get(p), new.get(p)
+            if a is None or b is None:
+                bad.append((p, a and a[0], b and b[0]))
+                continue
+            if a[:6] != b[:6] or a[7] != b[7]:
+                bad.append((p, a[:6], b[:6]))
+            elif a[0] != 'd' and (b[6] != a[6] if p in upper_served else b[6] > a[6]):
+                bad.append((p, 'mtime', a[6], b[6]))
+        return bad
+
+    @staticmethod
+    def upper_served(upper):
+        """Paths of the non-directory entries an upper layer itself holds."""
+        out = set()
+        for dirpath, dirnames, filenames in os.walk(upper):
+            rel = os.path.relpath(dirpath, upper)
+            for n in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+                if not n.startswith('.wh.'):
+                    out.add(n if rel == '.' else f'{rel}/{n}')
+        return out
+
+    @classmethod
+    def fingerprint(cls, upper):
+        """Every entry of an old upper layer with what any write changes
+        (size, mtime, ctime, mode, device, xattrs): equal fingerprints mean the
+        upper was not written in between."""
+        out = {}
+        for dirpath, dirnames, filenames in os.walk(upper):
+            rel = os.path.relpath(dirpath, upper)
+            for n in ['.'] if rel == '.' else []:
+                st = os.lstat(dirpath)
+                out['.'] = (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            for n in dirnames + filenames:
+                full = os.path.join(dirpath, n)
+                st = os.lstat(full)
+                out[n if rel == '.' else f'{rel}/{n}'] = (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                                                         st.st_rdev, cls.xattrs_of(full))
         return out
 
     @staticmethod
@@ -1195,7 +1554,7 @@ class Client:
         ops ('dir'|'file'|'tree'|'wh', path) and their file bytes, without
         writing anything.  A path the old upper does not touch is the old base's
         blob (wt verified its lower against `git ls-tree`), so only touched
-        paths are read and hashed."""
+        regular files are read and hashed; nothing else is ever opened."""
         old_entries, _ = old_index
         new_entries, new_dirs = new_index
         new_gitlinks = {p for p, (m, _) in new_entries.items() if m == '160000'}
@@ -1207,7 +1566,8 @@ class Client:
             parts = p.split('/')
             return any('/'.join(parts[:i]) in opaque for i in range(1, len(parts) + 1))
 
-        # The view of WT: kind, mode, blob id (hashed for touched files), size.
+        # The view of WT: kind, mode, blob id (hashed for touched files), size,
+        # whether it must come from the upper whatever its content.
         view, to_hash = {}, []
         for dirpath, dirnames, filenames in os.walk(wt):
             rel = os.path.relpath(dirpath, wt)
@@ -1217,10 +1577,20 @@ class Client:
                     raise WtError(f'{wt}/{p} is named like a whiteout, which overlay would hide; refusing')
                 full = os.path.join(dirpath, n)
                 st = os.lstat(full)
+                # Extended attributes, hard links and pre-layer mtimes exist
+                # only in the upper: such an entry is copied whatever its content.
+                pinned = bool(self.xattrs_of(full))
                 if stat.S_ISDIR(st.st_mode):
-                    view[p] = ['d', st.st_mode & 0o7777, None, 0]
+                    view[p] = ['d', st.st_mode & 0o7777, None, 0, pinned]
+                    continue
+                if stat.S_ISSOCK(st.st_mode) or stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
+                    raise WtError(f'{wt}/{p} is a socket or device node, which a layer file cannot carry '
+                                  'for an unprivileged user; remove it first')
+                if stat.S_ISFIFO(st.st_mode):
+                    view[p] = ['p', st.st_mode & 0o7777, None, 0, True]
                     continue
                 kind = 'l' if stat.S_ISLNK(st.st_mode) else 'f'
+                pinned = pinned or (kind == 'f' and st.st_nlink > 1) or st.st_mtime_ns < LAYER_MTIME_NS
                 ident = None
                 if not is_touched(p) and p in old_entries:
                     m, o = old_entries[p]
@@ -1231,7 +1601,7 @@ class Client:
                         ident = hash_link(os.readlink(full), self.repo)
                     else:
                         to_hash.append(p)
-                view[p] = [kind, st.st_mode & 0o7777, ident, 0 if kind == 'l' else st.st_size]
+                view[p] = [kind, st.st_mode & 0o7777, ident, 0 if kind == 'l' else st.st_size, pinned]
         for p, h in zip(to_hash, hash_paths([os.path.join(wt, p) for p in to_hash], self.repo)):
             view[p][2] = h
 
@@ -1267,48 +1637,207 @@ class Client:
                     continue
                 if v[0] == 'd':
                     if lk == 'd':
-                        if v[1] != lower_mode(p):
+                        if v[1] != lower_mode(p) or v[4]:
                             ops.append(('dir', p))
                         walk(p)
                     else:
                         ops.append(('tree', p))
                         nbytes += sum(x[3] for q, x in view.items() if q.startswith(p + '/'))
                     continue
-                if not (lk == v[0] and new_entries[p][1] == v[2] and (v[0] == 'l' or v[1] == lower_mode(p))):
+                if v[4] or not (lk == v[0] and new_entries[p][1] == v[2] and (v[0] == 'l' or v[1] == lower_mode(p))):
                     ops.append(('file', p))
                     nbytes += v[3]
         walk('')
         return [o for o in ops if o[0] != 'skipped'], nbytes
 
+    def tar_add(self, tar, full, arcname):
+        """One entry, with its xattrs and its exact mtime in PAX records
+        (SCHILY.xattr.* as GNU tar writes them, OVP.mtime_ns for nanoseconds);
+        regular files are the only ones opened."""
+        info = tar.gettarinfo(full, arcname)
+        for n, v in self.xattrs_of(full):
+            info.pax_headers['SCHILY.xattr.' + n] = bytes.fromhex(v).decode('utf-8', 'surrogateescape')
+        info.pax_headers['OVP.mtime_ns'] = str(os.lstat(full).st_mtime_ns)
+        if info.isreg():
+            with open(full, 'rb') as f:
+                tar.addfile(info, f)
+        else:
+            tar.addfile(info)
+
     def write_layer(self, wt, ops, path):
         """The layer file: a tar of the new upper (every ancestor directory
-        with WT's mode, `.wh.<name>` files for whiteouts)."""
+        with WT's mode, `.wh.<name>` files for whiteouts, xattrs, mtimes, hard
+        links, FIFOs)."""
         dirs = set()
         for _, p in ops:
             parts = p.split('/')
             dirs.update('/'.join(parts[:i]) for i in range(1, len(parts)))
-        with tarfile.open(path + '.tmp', 'w', format=tarfile.PAX_FORMAT) as tar:
+        with tarfile.open(path + '.tmp', 'w', format=tarfile.PAX_FORMAT, encoding='utf-8',
+                          errors='surrogateescape') as tar:
             for d in sorted(dirs):
-                tar.add(os.path.join(wt, d), arcname=d, recursive=False)
+                self.tar_add(tar, os.path.join(wt, d), d)
             for op, p in ops:
                 if op == 'wh':
                     info = tarfile.TarInfo(os.path.join(os.path.dirname(p), '.wh.' + os.path.basename(p)))
                     info.mode = 0o644
                     tar.addfile(info)
-                elif op == 'dir':
-                    tar.add(os.path.join(wt, p), arcname=p, recursive=False)
-                else:
-                    tar.add(os.path.join(wt, p), arcname=p, recursive=(op == 'tree'))
+                    continue
+                self.tar_add(tar, os.path.join(wt, p), p)
+                if op == 'tree':
+                    for dirpath, dirnames, filenames in os.walk(os.path.join(wt, p)):
+                        dirnames.sort()
+                        for n in sorted(dirnames + filenames):
+                            full = os.path.join(dirpath, n)
+                            self.tar_add(tar, full, os.path.relpath(full, wt))
         with open(path + '.tmp', 'rb') as f:
             os.fsync(f.fileno())
         os.rename(path + '.tmp', path)
 
-    def import_one(self, legacy, wt, base, env, dry_run):
-        """Take over the overlay-worktree worktree WT at the same path: its view
-        becomes BASE's chain + a new upper, written first as a layer file (the
-        rollback point) and verified, then swapped in.  Any failure leaves (or
-        puts back) the old mount; the old upper is never written."""
-        t0 = datetime.datetime.now()
+    @staticmethod
+    def extract_layer(path, dest):
+        """Unpack a layer file into an upper, then apply its xattrs and mtimes."""
+        with tarfile.open(path, encoding='utf-8', errors='surrogateescape') as tar:
+            members = tar.getmembers()
+            tar.extractall(dest, filter='fully_trusted')
+        for m in members:
+            full = os.path.join(dest, m.name)
+            for k, v in m.pax_headers.items():
+                if k.startswith('SCHILY.xattr.'):
+                    os.setxattr(full, k[len('SCHILY.xattr.'):], v.encode('utf-8', 'surrogateescape'),
+                                follow_symlinks=False)
+        for m in members:
+            ns = m.pax_headers.get('OVP.mtime_ns')
+            if ns and not m.isdir():
+                os.utime(os.path.join(dest, m.name), ns=(int(ns), int(ns)), follow_symlinks=False)
+
+    # -- the import transaction ------------------------------------------
+    def name_lock(self, name):
+        """Per-worktree lock of import, unimport and recovery; refused at once
+        (exit 75) while another holds it."""
+        self.ensure_uppers()
+        fd = os.open(os.path.join(self.uppers, f'.{name}.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Refusal(f'another import, unimport or recovery of {name} is running')
+        return fd
+
+    def journal_path(self, name):
+        return os.path.join(self.upper_dir(name) + '.import', 'journal.json')
+
+    def journal(self, name):
+        p = self.journal_path(name)
+        if not os.path.exists(p):
+            return None
+        with open(p) as f:
+            return json.load(f)
+
+    def phase(self, j, phase):
+        """Record the import's phase on disk before acting on it; recovery
+        reads it after a crash at any step."""
+        j['phase'] = phase
+        j.setdefault('history', []).append([phase, datetime.datetime.now().isoformat(timespec='seconds')])
+        write_json(self.journal_path(j['name']), j)
+        self.audit('import-phase', name=j['name'], phase=phase)
+        if os.environ.get('WT_TEST_KILL_AT') == phase:
+            os.kill(os.getpid(), 9)
+
+    def legacy_daemons(self, j):
+        """pids of fuse-overlayfs processes still serving the old upper."""
+        needle = j['old_upper'].encode()
+        out = []
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                cmd = open(f'/proc/{pid}/cmdline', 'rb').read()
+            except OSError:
+                continue
+            if cmd.startswith(b'fuse-overlayfs') or b'/fuse-overlayfs' in cmd.split(b'\0')[0]:
+                if needle + b',' in cmd or needle + b'\0' in cmd:
+                    out.append(int(pid))
+        return out
+
+    def mount_legacy(self, j, at):
+        run_fuse(j['old_fuse'], [j['old_lower']], j['old_upper'], j['old_work'], at,
+                 os.path.join(os.path.dirname(j['old_upper']), 'fuse.log'))
+
+    def mount_frozen(self, j, at):
+        """The old stack, read-only (no upper): what the worktree held when its
+        daemon exited."""
+        os.makedirs(at, exist_ok=True)
+        run_fuse(self.fuse_selftest(), [j['old_upper'], j['old_lower']], None, None, at,
+                 os.path.join(self.upper_dir(j['name']) + '.import', 'frozen.log'), threads=FUSE_THREADS)
+
+    def state_of(self, wt):
+        """What is mounted at WT, from mountinfo and the serving daemon."""
+        state = self.mount_state(wt)
+        pid = self.daemon_of(wt) if state != 'absent' else None
+        return f'{state}' + (f' (daemon {pid})' if pid else '')
+
+    def rollback(self, j, reason):
+        """Put the old stack back at the worktree path, from any phase.
+        Refuses (exit 75), changing nothing, while an old daemon still serves
+        the old upper somewhere: a dying fuse daemon unmounts its path, so a
+        mount made before it is gone would be torn down."""
+        wt, name = j['worktree'], j['name']
+        if j['phase'] in ('preparing', 'staged'):
+            pass  # the old mount was never touched
+        else:
+            alive = self.legacy_daemons(j)
+            if alive and self.mount_state(wt) != 'mounted':
+                raise Refusal(f'{wt} is NOT mounted ({self.state_of(wt)}); the old daemon {alive} still serves '
+                              f'copies in the mount namespaces of pids {self.copies_elsewhere(wt)}; the old upper '
+                              f'{j["old_upper"]} is intact; run `worktree recover {name}` once they are gone')
+            if self.mount_state(wt) != 'absent':
+                if alive and self.daemon_of(wt) in alive:
+                    pass  # still the old mount: the detach never happened
+                else:
+                    self.detach_and_wait(wt)
+            if self.mount_state(wt) == 'absent':
+                os.makedirs(wt, exist_ok=True)
+                self.mount_legacy(j, wt)
+        for d in ('.verify', '.frozen'):
+            mp = self.upper_dir(name) + d
+            if self.mount_state(mp) != 'absent':
+                self.detach_and_wait(mp)
+            if os.path.isdir(mp) and not os.listdir(mp):
+                os.rmdir(mp)
+        legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
+        imported_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
+        if os.path.exists(imported_meta) and not os.path.exists(legacy_meta):
+            os.rename(imported_meta, legacy_meta)
+        shutil.rmtree(self.upper_dir(name), ignore_errors=True)
+        self.svc('unregister', name=name)
+        j['error'] = str(reason)
+        self.phase(j, 'rolled-back')
+
+    def commit(self, j):
+        """The import's last step, idempotent (recovery repeats it): the old
+        tool stops managing the worktree, the new meta takes over."""
+        legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
+        if os.path.exists(legacy_meta):
+            os.rename(legacy_meta, os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json'))
+        self.write_meta(j['name'], {'name': j['name'], 'project': self.project, 'base': j['base'],
+                                    'chain': j['chain'], 'lowers': j['lowers'], 'worktree': j['worktree'],
+                                    'repo': self.repo, 'created': j.get('created'), 'imported': j['started'],
+                                    'imported_from': os.path.dirname(j['old_upper']),
+                                    'layer_file': j['layer_file']})
+        self.phase(j, 'committed')
+
+    def import_one(self, legacy, wt, base, env, dry_run, detach_timeout=300):
+        """Take over the overlay-worktree worktree WT at the same path.
+
+        Safe by construction, not by timing: (1) stage the new upper from the
+        live view, write it as a layer file, verify it on a separate mount;
+        (2) detach the old mount and wait for its daemon's exit -- after that
+        nothing can write the old upper; (3) compare the old upper with its
+        fingerprint taken before staging, and restage from a read-only mount of
+        the frozen old stack if anything changed; (4) mount the new stack and
+        compare it with the frozen one (manifest with xattrs, mtimes and hard
+        links; git state).  Every phase is journaled first; `worktree recover
+        NAME` rolls back (or, once the new stack is verified, forward) after a
+        crash.  The old upper and lower are never written and stay until
+        `worktree import --confirm`."""
         name = legacy.name_of(wt)
         rec = {'worktree': wt, 'name': name, 'base': base}
         if not name:
@@ -1319,108 +1848,216 @@ class Client:
         old_upper = os.path.join(legacy.upper_dir(name), 'upper')
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `wt recover {name}` first')
-        ops, nbytes = self.stage(wt, old_upper, tree_index(legacy.repo, old['base']),
-                                 tree_index(self.repo, base, env=env))
-        rec.update(upper_entries=len(ops), est_layer_bytes=nbytes, old_base=old['base'],
-                   whiteouts=sum(1 for o in ops if o[0] == 'wh'))
         if dry_run:
+            ops, nbytes = self.stage(wt, old_upper, tree_index(legacy.repo, old['base']),
+                                     tree_index(self.repo, base, env=env))
+            rec.update(upper_entries=len(ops), est_layer_bytes=nbytes, old_base=old['base'],
+                       whiteouts=sum(1 for o in ops if o[0] == 'wh'))
             return rec
         if self.wt_path(name) != wt:
             raise WtError(f'{wt}: the project names this worktree {self.wt_path(name)}; '
                           'worktree.root and worktree.name must give the same path')
+        lock = self.name_lock(name)
+        try:
+            j = self.journal(name)
+            if j and j['phase'] not in ('rolled-back', 'unimported'):
+                raise WtError(f'{wt}: an import is recorded in phase {j["phase"]}; '
+                              f'`worktree recover {name}` (or `worktree unimport {name}`) first')
+            return self.import_txn(legacy, name, wt, old, old_upper, base, env, rec, detach_timeout)
+        finally:
+            os.close(lock)
+
+    def import_txn(self, legacy, name, wt, old, old_upper, base, env, rec, detach_timeout):
+        t0 = datetime.datetime.now()
         upper_dir = self.upper_dir(name)
         staging = upper_dir + '.import'
         if os.path.exists(upper_dir):
             raise WtError(f'{upper_dir} exists; a previous import or worktree owns it')
-        os.makedirs(staging, exist_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging)
         layer_file = os.path.join(staging, 'layer.tar')
-        before = self.snapshot(wt, self.git)
-        before_manifest = self.manifest(wt)
-        self.write_layer(wt, ops, layer_file)
-        write_json(os.path.join(staging, 'manifest.json'), {p: list(v) for p, v in before_manifest.items()})
-        write_json(os.path.join(staging, 'git.json'), before)
-        write_json(os.path.join(staging, 'source.json'), {'worktree': wt, 'old_meta': old, 'base': base})
-        rec['layer_file'] = layer_file
-        rec['layer_file_bytes'] = os.path.getsize(layer_file)
-        chain = self.svc('ensure', base=base)[0]
-        self.svc('register', name=name, base=base, chain=chain['chain'])
-        tmp_mnt = upper_dir + '.verify'
-        mounted_tmp = detached = mounted_final = False
+        j = {'name': name, 'worktree': wt, 'base': base, 'started': t0.isoformat(timespec='seconds'),
+             'created': old.get('created'), 'old_upper': old_upper, 'old_lower': old['lower'],
+             'old_work': os.path.join(legacy.upper_dir(name), 'work'),
+             'old_fuse': shutil.which(legacy.fuse_overlayfs) or legacy.fuse_overlayfs,
+             'layer_file': layer_file}
+        self.phase(j, 'preparing')
         try:
-            os.makedirs(os.path.join(upper_dir, 'work'))
-            os.makedirs(os.path.join(upper_dir, 'upper'))
-            with tarfile.open(layer_file) as tar:
-                tar.extractall(os.path.join(upper_dir, 'upper'), filter='fully_trusted')
-            os.chmod(os.path.join(upper_dir, 'upper'), os.lstat(wt).st_mode & 0o7777)
-            os.makedirs(tmp_mnt)
-            self.mount(tmp_mnt, chain['lowers'], upper_dir)
-            mounted_tmp = True
-            view = self.manifest(tmp_mnt)
-            if view != before_manifest:
-                diff = sorted(set(view.items()) ^ set(before_manifest.items()))[:3]
-                raise WtError(f'new view differs from {wt}: {diff}')
-            self.detach_and_wait(tmp_mnt)
-            mounted_tmp = False
-            os.rmdir(tmp_mnt)
-            # The swap: nobody may hold the old view.
+            chain = self.svc('ensure', base=base)[0]
+            self.svc('register', name=name, base=base, chain=chain['chain'])
+            j.update(chain=chain['chain'], lowers=chain['lowers'])
+            new_index = tree_index(self.repo, base, env=env)
+            old_index = tree_index(legacy.repo, old['base'])
+            # (1) Stage from the live view and verify it on its own mount.
+            fp0 = self.fingerprint(old_upper)
+            view0 = self.manifest(wt)
+            ops = self.stage_and_verify(j, wt, old_upper, old_index, new_index, view0)
+            rec.update(upper_entries=len(ops), old_base=old['base'], whiteouts=sum(1 for o in ops if o[0] == 'wh'))
+            self.phase(j, 'staged')
+            # (2) Freeze: no process may hold the worktree (liveness only: a
+            # holder the scan cannot see changes nothing below); the
+            # registration is locked; detach and wait for the old daemon.
             held = self.holders_any_ns(wt)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
-            # A locked registration survives the moment without a .git file.
             if not self.registration(wt)[1]:
                 self.lock_worktree(wt)
-            self.detach_and_wait(wt)
-            detached = True
+            self.phase(j, 'detaching')
+            self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)
+            self.phase(j, 'frozen')
             if self.fault == 'fail-after-detach':
                 raise WtError('injected fault after the old mount was detached')
+            # (3) The frozen old stack is the reference; restage if the old
+            # upper changed after staging began.
+            frozen = upper_dir + '.frozen'
+            self.mount_frozen(j, frozen)
+            try:
+                ref = self.manifest(frozen)
+                ref_git = self.snapshot(frozen, self.git)
+                restaged = self.fingerprint(old_upper) != fp0 or ref != view0
+                if restaged:
+                    shutil.rmtree(upper_dir)
+                    ops = self.stage_and_verify(j, frozen, old_upper, old_index, new_index, ref)
+            finally:
+                self.detach_and_wait(frozen)
+                os.rmdir(frozen)
+            write_json(os.path.join(staging, 'manifest.json'), {p: list(v) for p, v in ref.items()})
+            write_json(os.path.join(staging, 'git.json'), ref_git)
+            rec['restaged'] = restaged
+            # (4) The new stack at the same path, compared with the frozen one.
+            self.phase(j, 'mounting')
             self.mount(wt, chain['lowers'], upper_dir)
-            mounted_final = True
             after = self.snapshot(wt, self.git)
-            bad = [k for k in before if before[k] != after[k]]
+            bad = [k for k in ref_git if k != 'git_dir' and ref_git[k] != after[k]]
             if bad:
                 raise WtError(f'git state changed by import: {bad}')
-            if self.manifest(wt, content=False) != {p: (*v[:4], '') for p, v in before_manifest.items()}:
-                raise WtError(f'{wt}: view after the swap differs from before')
-            self.write_meta(name, {'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
-                                   'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
-                                   'created': old.get('created'), 'imported': t0.isoformat(timespec='seconds'),
-                                   'imported_from': legacy.upper_dir(name), 'layer_file': layer_file})
+            diff = self.compare_views(ref, self.manifest(wt), self.upper_served(os.path.join(upper_dir, 'upper')))
+            if diff:
+                raise WtError(f'{wt}: view after the swap differs from the frozen one: {diff[:3]}')
+            if not self.registration(wt)[1]:
+                self.lock_worktree(wt)
+            self.phase(j, 'mounted')
+            self.commit(j)
         except Exception as e:
-            if mounted_tmp:
-                subprocess.run(['fusermount3', '-u', '-z', tmp_mnt], capture_output=True)
-            if mounted_final:
-                try:
-                    self.detach_and_wait(wt)
-                except WtError:
-                    pass
-            if detached:
-                # The old stack, untouched: its lower, its upper, its work dir.
-                run_fuse(shutil.which(legacy.fuse_overlayfs) or legacy.fuse_overlayfs, [old['lower']],
-                         old_upper, os.path.join(legacy.upper_dir(name), 'work'), wt,
-                         os.path.join(legacy.upper_dir(name), 'fuse.log'))
-                restored = self.snapshot(wt, self.git)
-                if restored != before:
-                    raise WtError(f'import of {wt} failed ({e}) and the restored old mount differs in '
-                                  f'{[k for k in before if before[k] != restored[k]]}; layer file kept at '
-                                  f'{layer_file}') from None
-            if os.path.isdir(tmp_mnt) and not os.listdir(tmp_mnt):
-                os.rmdir(tmp_mnt)
-            shutil.rmtree(upper_dir, ignore_errors=True)
-            self.svc('unregister', name=name)
+            if os.environ.get('WT_TEST_KILL_AT'):
+                raise
+            try:
+                self.rollback(j, e)
+            except Refusal as stuck:
+                raise Refusal(f'import of {wt} failed ({e}); {stuck}') from None
             raise (Refusal if isinstance(e, Refusal) else WtError)(
-                f'import of {wt} rolled back, old mount in place: {e}') from None
-        # The old wt no longer manages it: its gc keeps the old lower only
-        # while another of its worktrees uses it.
-        os.rename(os.path.join(legacy.upper_dir(name), 'meta.json'),
-                  os.path.join(legacy.upper_dir(name), 'meta.imported.json'))
-        rec['upper_bytes'] = dir_bytes(os.path.join(upper_dir, 'upper'))
-        rec['chain'] = chain['chain']
-        rec['verify'] = 'ok'
-        rec['seconds'] = round((datetime.datetime.now() - t0).total_seconds(), 1)
+                f'import of {wt} rolled back, old mount in place ({self.state_of(wt)}): {e}') from None
+        rec.update(layer_file=layer_file, layer_file_bytes=os.path.getsize(layer_file),
+                   upper_bytes=dir_bytes(os.path.join(upper_dir, 'upper')), chain=j['chain'], verify='ok',
+                   seconds=round((datetime.datetime.now() - t0).total_seconds(), 1))
+        self.audit('import', **rec)
         return rec
 
-    def import_(self, path, all_, legacy_cfg, forced_base, dry_run, jobs, published):
+    def stage_and_verify(self, j, view_root, old_upper, old_index, new_index, view_manifest):
+        """Write the layer file from VIEW_ROOT, unpack it into a fresh upper and
+        check the new stack on its own mountpoint against VIEW_MANIFEST."""
+        upper_dir = self.upper_dir(j['name'])
+        ops, _ = self.stage(view_root, old_upper, old_index, new_index)
+        self.write_layer(view_root, ops, j['layer_file'])
+        os.makedirs(os.path.join(upper_dir, 'work'))
+        os.makedirs(os.path.join(upper_dir, 'upper'))
+        upper = os.path.join(upper_dir, 'upper')
+        self.extract_layer(j['layer_file'], upper)
+        os.chmod(upper, os.lstat(view_root).st_mode & 0o7777)
+        tmp = upper_dir + '.verify'
+        os.makedirs(tmp, exist_ok=True)
+        self.mount(tmp, j['lowers'], upper_dir)
+        try:
+            diff = self.compare_views(view_manifest, self.manifest(tmp), self.upper_served(upper))
+        finally:
+            self.detach_and_wait(tmp)
+            os.rmdir(tmp)
+        if diff:
+            raise WtError(f'new view differs from {view_root}: {diff[:3]}')
+        return ops
+
+    def recover_import(self, name):
+        """Finish or undo an import a crash left in the middle, from its journal."""
+        lock = self.name_lock(name)
+        try:
+            j = self.journal(name)
+            if j is None or j['phase'] in ('committed', 'rolled-back', 'unimported'):
+                return None
+            if j['phase'] == 'mounted':
+                self.commit(j)  # the new stack was verified: roll forward
+                return 'import committed (was mounted)'
+            was = j['phase']
+            self.rollback(j, f'recovered from phase {was}')
+            return f'import rolled back (was {was}); {j["worktree"]}: {self.state_of(j["worktree"])}'
+        finally:
+            os.close(lock)
+
+    def unimport(self, name, discard_new=False):
+        """Put the legacy stack (old lower + untouched old upper) back at the
+        worktree path.  Refused while the new view changed since the import,
+        unless DISCARD_NEW (those changes are then lost)."""
+        lock = self.name_lock(name)
+        try:
+            j = self.journal(name)
+            if j is None or j['phase'] != 'committed':
+                raise WtError(f'{name}: no committed import to undo (phase {j and j["phase"]})')
+            if j.get('confirmed'):
+                raise WtError(f'{name}: the import was confirmed; the old layers may be gone')
+            wt = j['worktree']
+            staging = self.upper_dir(name) + '.import'
+            ref = {p: tuple(v) for p, v in json.load(open(os.path.join(staging, 'manifest.json'))).items()}
+            ref = {p: tuple(tuple(map(tuple, x)) if i == 5 else x for i, x in enumerate(v)) for p, v in ref.items()}
+            if self.mount_state(wt) == 'mounted' and not discard_new:
+                diff = self.compare_views(ref, self.manifest(wt), self.upper_served(
+                    os.path.join(self.upper_dir(name), 'upper')))
+                if diff:
+                    raise WtError(f'{wt} changed since the import ({len(diff)} paths, e.g. {diff[:2]}); '
+                                  'commit and push them, or pass --discard-new')
+            held = self.holders_any_ns(wt)
+            if held:
+                raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
+            if not self.registration(wt)[1]:
+                self.lock_worktree(wt)
+            self.phase(j, 'unimporting')
+            if self.mount_state(wt) != 'absent':
+                self.detach_and_wait(wt)
+            os.makedirs(wt, exist_ok=True)
+            self.mount_legacy(j, wt)
+            legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
+            imported = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
+            if os.path.exists(imported):
+                os.rename(imported, legacy_meta)
+            shutil.rmtree(self.upper_dir(name), ignore_errors=True)
+            self.svc('unregister', name=name)
+            self.phase(j, 'unimported')
+            self.audit('unimport', name=name, discard_new=discard_new)
+            return f'{wt}: legacy stack back ({self.state_of(wt)})'
+        finally:
+            os.close(lock)
+
+    def confirm(self, name):
+        """The operator accepts an import: unimport is no longer offered, and
+        the old upper may be deleted."""
+        lock = self.name_lock(name)
+        try:
+            j = self.journal(name)
+            if j is None or j['phase'] != 'committed':
+                raise WtError(f'{name}: no committed import to confirm')
+            j['confirmed'] = datetime.datetime.now().isoformat(timespec='seconds')
+            write_json(self.journal_path(name), j)
+            self.audit('import-confirm', name=name)
+            return f'{name}: import confirmed; the old upper {os.path.dirname(j["old_upper"])} may be deleted'
+        finally:
+            os.close(lock)
+
+    def import_names(self):
+        if not os.path.isdir(self.uppers):
+            return []
+        return sorted(e[:-len('.import')] for e in os.listdir(self.uppers) if e.endswith('.import'))
+
+    def import_(self, path, all_, legacy_cfg, forced_base, dry_run, jobs, published, detach_timeout=300):
         legacy = Legacy(legacy_cfg)
+        self.legacy_root = legacy.worktree_root
         if self.standalone:
             # Dry run without a service: plan against a ref of the wt repository.
             env = None
@@ -1445,12 +2082,21 @@ class Client:
             except WtError as e:
                 results.append({'worktree': w, 'verify': 'failed', 'error': str(e)})
         base = self.git('rev-parse', '--verify', f'{forced_base}^{{commit}}', env=env).strip() if forced_base else None
-        plan = self.plan(heads, tip, env, base)
-        print(json.dumps({'worktrees': len(wts), 'published': tip, 'dry_run': dry_run}), flush=True)
+        plan, capacity = self.plan(heads, tip, env, base)
+        print(json.dumps({'worktrees': len(wts), 'published': tip, 'dry_run': dry_run, **capacity}), flush=True)
+        if capacity['shortfall_bytes'] > 0:
+            raise Refusal(f'the plan needs {capacity["need_bytes"]} bytes ({capacity["lower_bytes"]} of new lower '
+                          f'layers, {capacity["upper_bytes"]} of uppers and layer files) but {capacity["free_bytes"]} '
+                          f'are free: short by {capacity["shortfall_bytes"]} bytes')
+        if not dry_run:
+            # Bases in published order, oldest first: each chain then grows from
+            # the one before it by a delta instead of a new flat export.
+            for b in capacity['bases_in_order']:
+                self.svc('ensure', base=b)
 
         def one(w):
             try:
-                return {**plan[w], **self.import_one(legacy, w, plan[w]['base'], env, dry_run),
+                return {**plan[w], **self.import_one(legacy, w, plan[w]['base'], env, dry_run, detach_timeout),
                         **({'verify': 'planned'} if dry_run else {})}
             except WtError as e:
                 return {'worktree': w, 'base': plan[w]['base'], 'verify': 'failed', 'error': str(e)}
@@ -1478,7 +2124,7 @@ class Client:
         return bad
 
 
-def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False):
+def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -1488,7 +2134,11 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False):
     caller: the service owns the lowers, and over a service-owned 0644 lower
     every write fails with EACCES otherwise (measured 2026-12-04 22:22)."""
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    opts = f'lowerdir={":".join(lowers)},upperdir={upper},workdir={work}'
+    opts = f'lowerdir={":".join(lowers)}'
+    if upper:
+        opts += f',upperdir={upper},workdir={work}'
+    if threads:
+        opts += f',threads={threads}'
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:
@@ -1524,6 +2174,9 @@ def client_main(argv):
     sub.add_parser('ls')
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
+    p = sub.add_parser('remount'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
+    p = sub.add_parser('unimport'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
+    p.add_argument('--discard-new', action='store_true')
     sub.add_parser('verify')
     p = sub.add_parser('import')
     p.add_argument('path', nargs='?')
@@ -1534,6 +2187,10 @@ def client_main(argv):
     p.add_argument('--wt-config', default=os.environ.get(
         'WT_CONFIG', os.path.expanduser('~/.config/overlay-worktree/config.json')))
     p.add_argument('--published', help='dry run without a project: plan against this ref of the wt repository')
+    p.add_argument('--detach-timeout', type=float, default=300,
+                   help='seconds to wait for the old daemon after the detach (default 300)')
+    p.add_argument('--confirm', action='store_true',
+                   help='accept committed imports (PATH or --all): unimport is no longer offered')
     args = ap.parse_args(argv)
     if args.cmd != 'import':
         args.published = None
@@ -1556,15 +2213,45 @@ def client_main(argv):
                 print(json.dumps(rec, sort_keys=True))
             return 1 if bad and args.cmd == 'status' else 0
         elif args.cmd == 'recover':
-            for n in ([args.name] if args.name else c.names()):
+            for n in ([args.name] if args.name else sorted(set(c.names()) | set(c.import_names()))):
                 print(f'{n}: {c.recover(n)}')
+        elif args.cmd == 'remount':
+            if bool(args.all) == bool(args.name):
+                raise WtError('remount takes either NAME or --all')
+            failed = 0
+            for n in (c.names() if args.all else [args.name]):
+                try:
+                    print(json.dumps({'name': n, 'result': c.remount(n)}), flush=True)
+                except WtError as e:
+                    failed += 1
+                    print(json.dumps({'name': n, 'error': str(e)}), flush=True)
+            return 1 if failed else 0
+        elif args.cmd == 'unimport':
+            if bool(args.all) == bool(args.name):
+                raise WtError('unimport takes either NAME or --all')
+            names = [n for n in c.import_names() if (c.journal(n) or {}).get('phase') == 'committed'] \
+                if args.all else [args.name]
+            failed = 0
+            for n in names:
+                try:
+                    print(json.dumps({'name': n, 'result': c.unimport(n, args.discard_new)}), flush=True)
+                except WtError as e:
+                    failed += 1
+                    print(json.dumps({'name': n, 'error': str(e)}), flush=True)
+            return 1 if failed else 0
         elif args.cmd == 'verify':
             return 1 if c.verify() else 0
         elif args.cmd == 'import':
             if bool(args.all) == bool(args.path):
                 raise WtError('import takes either PATH or --all')
+            if args.confirm:
+                names = [n for n in c.import_names() if (c.journal(n) or {}).get('phase') == 'committed'] \
+                    if args.all else [Legacy(args.wt_config).name_of(os.path.abspath(args.path))]
+                for n in names:
+                    print(c.confirm(n))
+                return 0
             failed = c.import_(args.path, args.all, args.wt_config, args.base, args.dry_run, args.jobs,
-                               args.published)
+                               args.published, args.detach_timeout)
             return 1 if failed else 0
         return 0
     except Refusal as e:

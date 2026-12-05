@@ -103,7 +103,8 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool) erro
 	cmd := exec.Command("/usr/bin/python3", args...)
 	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
-		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid)
+		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
+		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
 	return cmd.Run()
