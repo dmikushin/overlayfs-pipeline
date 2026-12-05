@@ -4940,7 +4940,7 @@ def review2_tree_path_escape(tmp):
         bad = f.tmp / 'evil.yml'
         bad.write_text(wt_yml('evil', f.root).replace('w-{name}-src', 'e-{name}-src'))  # its own pattern: not refused as a claim
         r = f.d.client('up', '-f', str(bad), '--source', str(evil))
-        assert r.returncode != 0 and 'index-pack' in r.stderr, ('the canonical repository accepted a tree with ".."', r.returncode, r.stderr[-600:])
+        assert r.returncode != 0 and 'hasDotdot' in r.stderr, ('the canonical repository accepted a tree with ".."', r.returncode, r.stderr[-600:])
         print('PASS: index-pack --strict refuses a pack with a ".." tree entry', flush=True)
         # An operator could still put such objects in by hand: the layer build refuses them.
         f.git(f.canonical, '-c', 'fetch.fsckObjects=false', 'fetch', '-q', str(evil), f'+{commit}:refs/heads/evil')
