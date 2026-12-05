@@ -208,7 +208,7 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 	// git subprocesses included), releases the lock and reports what it left
 	// (exit 75); the next sweep continues. Not bounded: local filesystem
 	// calls (record, lock and lease files), which do not hang on a healthy
-	// filesystem.
+	// filesystem. Its log lines never block it (ops.go asyncWriter).
 	bound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second
 	ctx, cancelBound := context.WithTimeout(ctx, bound)
 	defer cancelBound()
