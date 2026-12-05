@@ -131,7 +131,7 @@ MUTANTS = {
     'allowed_prefix_unchecked': ('daemon.go', '\t\tif err := rootOnly(prefix); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts']),
     'mount_chain_unchecked': ('daemon.go', '\t\tif err := rootOnly(dir); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts', 'review_w1_foreign_owner']),
     # Round 19.
-    'project_file_no_deadline': ('modules.go', 'n, err := unix.Poll(fds, int(idle/time.Millisecond))', 'n, err := unix.Poll(fds, -1)', ['review_x19_stalled_project_file', 'review_s4_slow_modules_stream']),
+    'project_file_no_deadline': ('modules.go', 'n, err := unix.Poll(fds, int(idle/time.Millisecond))', 'n, err := unix.Poll(fds, -1)', ['review_x19_stalled_project_file']),  # with an unbounded wait s4's daemon cannot stop: x19 shows it in 8 s
     'project_file_uncapped': ('modules.go', '\t\tif total += int64(got); total > limit {', '\t\tif total += int64(got); false {', ['review_x19_stalled_project_file']),
     'client_flags_changed': ('modules.go', '\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', '\t_ = unix.SetNonblock(fd, true)\n\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', ['review_x20_client_flags']),
     # R7
