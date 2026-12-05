@@ -89,7 +89,7 @@ func main() {
 	var status exitStatus
 	switch {
 	case finalLogged || errors.As(err, &status):
-	case ctx.Err() != nil || errors.As(err, new(buildCancelled)):
+	case ctx.Err() != nil:
 		// Stopped on purpose (SIGTERM/SIGINT): a speculative build the
 		// train cancels, an exec the client left, a down. Not a failure.
 		logger.Info("cancelled", "after", err.Error(), "exit", code)
@@ -230,7 +230,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		// (exit 75) and failures were otherwise visible only on the caller's
 		// stderr.
 		if err != nil {
-			if errors.As(err, new(buildCancelled)) || ctx.Err() != nil {
+			if ctx.Err() != nil {
 				// Stopped on purpose (a cancelled speculative build, a
 				// client that left, down): not a failure.
 				logger.Info("cancelled", "after", err.Error(), "exit", exitCode(err))
