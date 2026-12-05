@@ -6121,6 +6121,48 @@ def verify_log_kept_for_rejection(tmp):
     f.d.stop()
 
 
+
+@scenario
+def build_ends_with_its_command(tmp):
+    """When a build's command ends, every process it left behind is killed (gpt's probe): the exec returns at once and the leftover never runs on."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    mark = f.tmp / 'orphan-mark'
+    cmd = f'(trap "" TERM HUP INT; sleep 5; touch {mark}) >/dev/null 2>&1 & exit 0'
+    t0 = time.monotonic()
+    proc = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', cmd, background=True,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=4)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise AssertionError('the build waited for a process its command left behind')
+    assert proc.returncode == 0, (proc.returncode, err[-300:])
+    time.sleep(6)
+    assert not mark.exists(), 'a process the build left behind ran on after the build'
+    print(f'PASS: the exec returned in {time.monotonic() - t0 - 6:.1f} s; the process left behind was killed with the build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def build_needs_nsenter(tmp):
+    """Without nsenter a project build is refused before it starts, naming it, and leaves no snapshot."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    f.d.stop()
+    f.d = Daemon(f.p, f.bs, {'BUILD_SNAPSHOTTER_TEST_NSENTER': '/usr/bin/no-such-nsenter'})
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    before = snapshot_names(f)
+    mark = f.tmp / 'ran'
+    r = f.d.client('exec', '-project', 'p', '--', 'touch', str(mark))
+    assert r.returncode != 0 and '/usr/bin/no-such-nsenter (util-linux) is required' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert not mark.exists(), 'the build ran without nsenter'
+    wait_for(lambda: snapshot_names(f) == before, f'snapshots left: {sorted(set(snapshot_names(f)) - set(before))}', 20)
+    print('PASS: without nsenter the build is refused before it starts, naming nsenter; no snapshot is left', flush=True)
+    f.d.stop()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

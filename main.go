@@ -680,6 +680,12 @@ func mounted(ctx context.Context, args []string) error {
 	if isolate == nil || !isolate.MinimalRoot {
 		return cmd.Run()
 	}
+	// Checked before the build starts: without nsenter the worker could not
+	// leave the old namespace (and a build already running would have to be
+	// killed).
+	if _, err := os.Stat(nsenterPath()); err != nil {
+		return fmt.Errorf("mount worker: %s (util-linux) is required to run a project build: %w", nsenterPath(), err)
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -707,15 +713,26 @@ func leaveOldNamespace(child int) error {
 	// by its parent-death signal) is closed by the exec.
 	argv := []string{"nsenter", fmt.Sprintf("--mount=/proc/%d/ns/mnt", child), "--",
 		workerBinary, "mount-worker-wait", strconv.Itoa(child)}
-	err := unix.Exec("/usr/bin/nsenter", argv, os.Environ())
+	err := unix.Exec(nsenterPath(), argv, os.Environ())
 	return fmt.Errorf("mount worker: exec nsenter into the build's mount namespace: %w", err)
+}
+
+// nsenterPath is util-linux nsenter on the host (reached through the
+// minimal root's /usr); a test names another path to see the refusal.
+func nsenterPath() string {
+	if p := os.Getenv("BUILD_SNAPSHOTTER_TEST_NSENTER"); p != "" {
+		return p
+	}
+	return "/usr/bin/nsenter"
 }
 
 // mountWorkerWait is the rest of the mount worker's life, in the build's
 // mount namespace: the PID namespace's init, it reaps every process of the
 // build, passes termination signals on to the build as the worker did
-// (SIGKILL: the build's own namespace then goes with it), and exits with the
-// build command's status.
+// (SIGKILL), and exits with the build command's status. When the build
+// command ends, every other process of the build (a background child it
+// left) is killed, as the end of the PID namespace's init did before: the
+// build ends when its command ends.
 func mountWorkerWait(args []string) error {
 	if len(args) != 1 {
 		return usageError{errors.New("mount-worker-wait CHILD")}
@@ -731,6 +748,9 @@ func mountWorkerWait(args []string) error {
 			_ = unix.Kill(child, unix.SIGKILL)
 		}
 	}()
+	if os.Getpid() != 1 {
+		return fmt.Errorf("mount-worker-wait is pid %d, not the init of the build's PID namespace; refusing to run", os.Getpid())
+	}
 	status := -1
 	for {
 		var ws unix.WaitStatus
@@ -748,6 +768,9 @@ func mountWorkerWait(args []string) error {
 			case ws.Signaled():
 				status = 128 + int(ws.Signal())
 			}
+			// Pid 1 of the build's PID namespace: -1 reaches every other
+			// process of it, and nothing outside.
+			_ = unix.Kill(-1, unix.SIGKILL)
 		}
 	}
 	if status < 0 {

@@ -310,6 +310,8 @@ MUTANTS = {
     'vl_unbounded': ('train.go', '\tif over := int64(len(b.data)) - b.max; over > 0 {', '\tif over := int64(len(b.data)) - b.max; false && over > 0 {', ['verify_log_kept_for_rejection']),
     'vl_no_rotation': ('train.go', '\tfor len(logs) > l.cfg.verifyLogKeep() {', '\tfor false && len(logs) > l.cfg.verifyLogKeep() {', ['verify_log_kept_for_rejection']),
     'vl_world_readable': ('train.go', '\tif err := os.WriteFile(name+".tmp", body, 0640); err != nil {', '\tif err := os.WriteFile(name+".tmp", body, 0644); err != nil {', ['verify_log_kept_for_rejection']),
+    'e1_leftovers_survive_build': ('main.go', '\t\t\t_ = unix.Kill(-1, unix.SIGKILL)\n', '', ['build_ends_with_its_command']),
+    'e1_nsenter_unchecked': ('main.go', '\tif _, err := os.Stat(nsenterPath()); err != nil {', '\tif _, err := os.Stat(nsenterPath()); false && err != nil {', ['build_needs_nsenter']),
 }
 
 
