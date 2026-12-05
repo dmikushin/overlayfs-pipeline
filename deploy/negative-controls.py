@@ -111,6 +111,8 @@ MUTANTS = {
     'project_paths_visible': ('isolation.go', '\t\t\tfor _, prefix := range c.ProjectPaths {\n\t\t\t\tcovers = append(covers, cover{Dir: prefix, Writable: true})', '\t\t\tfor _, prefix := range []string{} {\n\t\t\t\tcovers = append(covers, cover{Dir: prefix, Writable: true})',
                               ['review_s3_no_host_sockets']),
     'host_run_visible': ('isolation.go', 'covers = append(covers, cover{Dir: "/run"}, cover{Dir: "/tmp", Writable: true})', 'covers = append(covers, cover{Dir: "/tmp", Writable: true})', ['review_s3_no_host_sockets']),
+    'modules_thin_against_old': ('modules.go', '\t\trevs := l.commit + "\\n"\n\t\tprevious := before[l.path]', '\t\trevs := l.commit + "\\n"\n\t\tprevious := before[l.path]\n\t\tif previous != "" {\n\t\t\trevs += "^" + previous + "\\n"\n\t\t}',
+                                 ['review_s7_mirror_lacks_old']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

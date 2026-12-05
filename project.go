@@ -685,12 +685,13 @@ func receiveObjectsFrom(repo string, objects io.Reader) error {
 	defer os.RemoveAll(quarantine)
 	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin")
 	index.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)
-	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, os.Stderr
+	var indexErr bytes.Buffer
+	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, &indexErr
 	if err := os.MkdirAll(filepath.Join(quarantine, "pack"), 0750); err != nil {
 		return err
 	}
 	if err := index.Run(); err != nil {
-		return fmt.Errorf("receive objects into %s: %w", repo, err)
+		return fmt.Errorf("receive objects into %s: %w: %s", repo, err, strings.TrimSpace(indexErr.String()))
 	}
 	// The .idx last: git uses a pack once its index exists.
 	packs, err := filepath.Glob(filepath.Join(quarantine, "pack", "*"))

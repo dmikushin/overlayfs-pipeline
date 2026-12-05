@@ -99,15 +99,10 @@ func collectModulePacks(tw *tar.Writer, gitDir, commit, old, prefix string) erro
 		if _, err := gitIn(moduleDir, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
 			continue
 		}
+		// The whole history of the new commit: the service's mirror may lack
+		// the old one (a thin pack against it then cannot be completed).
 		revs := l.commit + "\n"
 		previous := before[l.path]
-		if previous != "" {
-			if _, err := gitIn(moduleDir, "cat-file", "-e", previous+"^{commit}"); err == nil {
-				revs += "^" + previous + "\n"
-			} else {
-				previous = ""
-			}
-		}
 		pack := exec.Command("git", "-C", moduleDir, "pack-objects", "--stdout", "--revs", "-q")
 		pack.Stdin = strings.NewReader(revs)
 		var data bytes.Buffer
