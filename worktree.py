@@ -686,6 +686,11 @@ class Chain:
             return []
         fd = self.lock()
         try:
+            hang = os.environ.get('WTP_TEST_HANG')
+            if hang:
+                # Test hook: a descendant that never returns while the chain
+                # lock is held, as a hung git call would.
+                subprocess.run([sys.executable, '-c', 'import time; time.sleep(3600)', hang])
             if self.chain_for(tip):
                 return [{'extended': 0, 'tip': tip}]
             history = self.git('rev-list', '--first-parent', '--max-count=256', tip).split()
@@ -2584,7 +2589,12 @@ def client_main(argv):
             failed = 0
             for n in names:
                 j = c.journal(n) or {}
-                if args.all and (j.get('reclaimed') or j.get('phase') in ('rolled-back', 'unimported')):
+                if args.all and (j.get('reclaimed') or j.get('phase') != 'committed' or not j.get('confirmed')):
+                    # --all reclaims confirmed imports only: a failed import
+                    # (rolled back or stuck in any phase), an unconfirmed or
+                    # an unimported one keeps everything.
+                    print(json.dumps({'name': n, 'skipped': 'reclaimed' if j.get('reclaimed') else
+                                      f'not confirmed (phase {j.get("phase")})'}), flush=True)
                     continue
                 try:
                     print(json.dumps({'name': n, 'result': c.reclaim(n)}), flush=True)

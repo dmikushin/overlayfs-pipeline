@@ -4670,6 +4670,85 @@ def review4_plan_prices_uncommitted(tmp):
         f.finish()
 
 
+
+# ------------------------------------------------- worktree review round 5
+def marked_procs(marker):
+    out = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if marker.encode() in open(f'/proc/{pid}/cmdline', 'rb').read():
+                out.append(int(pid))
+        except OSError:
+            continue
+    return out
+
+
+def lock_free(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+@scenario
+def review5_maintenance_tree_killed(tmp):
+    """K1: a maintenance step whose python child hangs (in a git call) is killed with all its descendants at the deadline and when the daemon stops; the chain lock is released."""
+    marker = f'wt-test-hang-{os.path.basename(tmp)}'
+    f = project_fixture(tmp, daemon_env={'WTP_TEST_HANG': marker}, worktree_layers=Path(tmp) / 'layers',
+                        reap_interval=1, publication_wait=3, cleanup_timeout=1)
+    root = f.tmp / 'wtroot'
+    root.mkdir()
+    file, path = f.yml('p')
+    file.write_text(file.read_text() + f'worktree:\n  root: {root}\n  name: w-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(file)))
+    try:
+        wait_for(lambda: marked_procs(marker), 'no maintenance step hung', 15)
+        first = set(marked_procs(marker))
+        # deadline 3 s + cleanup 1 s: the hung descendant must be gone.
+        wait_for(lambda: not (set(marked_procs(marker)) & first), f'hung descendants {first} survived the step deadline', 15)
+        print('PASS: at the step deadline the hung descendant is killed with its step', flush=True)
+        wait_for(lambda: marked_procs(marker), 'the next round did not start', 15)
+        f.d.proc.kill()  # SIGKILL: no graceful cancellation, only the parent-death signal
+        f.d.proc.wait()
+        wait_for(lambda: not marked_procs(marker), f'{marked_procs(marker)} survived the daemon', 15)
+        assert lock_free(f.tmp / 'layers/p/.lock'), 'the chain lock is still held'
+        print('PASS: when the daemon is SIGKILLed, no process of a step survives and the chain lock is free', flush=True)
+    finally:
+        for pid in marked_procs(marker):
+            os.kill(pid, 9)
+
+
+
+@scenario
+def review5_reclaim_all_skips_unconfirmed(tmp):
+    """K3: reclaim --all removes the old layers of confirmed imports only; failed, stuck, unconfirmed and unimported ones keep theirs."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        ms = {n: legacy_m(f, legacy, n) for n in ('ok', 'unconf', 'failed', 'stuck', 'unimp')}
+        for n in ('ok', 'unconf', 'unimp'):
+            f.wt('import', str(ms[n]), '--wt-config', str(cfg))
+        r = f.wt('import', str(ms['failed']), '--wt-config', str(cfg), env={'WT_TEST_FAULT': 'fail-after-detach'}, check=False)
+        assert r.returncode == 1 and journal_phase(f, 'failed') == 'rolled-back'
+        f.wt('import', str(ms['stuck']), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': 'frozen'}, check=False)
+        assert journal_phase(f, 'stuck') == 'frozen'
+        f.wt('unimport', 'unimp')
+        f.wt('import', str(ms['ok']), '--wt-config', str(cfg), '--confirm')
+        r = f.wt('reclaim', '--all')
+        recs = {x['name']: x for x in (json.loads(l) for l in r.stdout.splitlines() if l.startswith('{'))}
+        assert 'result' in recs['ok'] and all('skipped' in recs[n] for n in ('unconf', 'failed', 'stuck', 'unimp')), recs
+        assert not (f.tmp / 'oldupper/ok').exists()
+        for n in ('unconf', 'failed', 'stuck', 'unimp'):
+            assert (f.tmp / f'oldupper/{n}/upper').is_dir(), f'{n}: its old upper was reclaimed'
+        print('PASS: reclaim --all exits 0, reclaims the confirmed import and skips failed, stuck, unconfirmed and unimported ones', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

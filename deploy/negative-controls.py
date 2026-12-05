@@ -213,6 +213,10 @@ MUTANTS = {
     'r4_reclaim_unconfirmed': ('worktree.py', "            if j is None or j['phase'] != 'committed' or not j.get('confirmed'):\n                raise WtError(f'{name}: the import is not confirmed", "            if j is None or j['phase'] != 'committed':\n                raise WtError(f'{name}: the import is not confirmed", ['review4_root_and_reclaim']),
     'r4_plan_committed_only': ('worktree.py', "        uppers = 2 * sum(p['est_committed_bytes'] + p['old_upper_bytes'] for p in out.values())", "        uppers = 2 * sum(p['est_committed_bytes'] for p in out.values())", ['review4_plan_prices_uncommitted']),
     'r4_periodic_serial': ('worktree.go', "\t\t\t\tgo extendWorktreeChain(ctx, cfg, self, name)", "\t\t\t\textendWorktreeChain(ctx, cfg, self, name)", ['review4_maintenance_bounded']),
+    # Worktree review round 5.
+    'r5_step_unsupervised': ('worktree.go', '[]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), "0",\n\t\tself, "wtchain",', '[]string{"wtchain",', ['review5_maintenance_tree_killed']),
+    'r5_step_no_pdeathsig': ('worktree.go', "\tcmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}\n\truntime.LockOSThread()", "\truntime.LockOSThread()", ['review5_maintenance_tree_killed']),
+    'r5_reclaim_all_unconfirmed': ('worktree.py', "                if args.all and (j.get('reclaimed') or j.get('phase') != 'committed' or not j.get('confirmed')):", "                if args.all and (j.get('reclaimed') or j.get('phase') in ('rolled-back', 'unimported')):", ['review5_reclaim_all_skips_unconfirmed']),
 }
 
 

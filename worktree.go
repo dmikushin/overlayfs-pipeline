@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,14 +175,7 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 		if ctx.Err() != nil {
 			return
 		}
-		cctx, cancel := context.WithTimeout(ctx, cfg.publicationWait())
-		cmd := exec.CommandContext(cctx, self, append([]string{"wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)...)
-		cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-		cmd.WaitDelay = cfg.cleanupTimeout()
-		out, err := cmd.CombinedOutput()
-		timedOut := cctx.Err() == context.DeadlineExceeded
-		cancel()
+		out, err, timedOut := runMaintenanceStep(ctx, cfg, self, name, op)
 		if err != nil {
 			var exit *exec.ExitError
 			switch {
@@ -196,6 +190,30 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 			// compact may need on the next round.
 		}
 	}
+}
+
+// runMaintenanceStep runs one wtchain step under the request supervisor, as
+// the daemon runs client requests: the step and every descendant (python,
+// git) live in their own PID namespace, which the kernel ends when the
+// supervisor dies. At the deadline (publication_wait_seconds) or when the
+// daemon stops, the supervisor gets SIGTERM, passes it on and kills the whole
+// namespace after cleanup_timeout_seconds; the supervisor itself dies with
+// this thread (parent-death SIGTERM), so nothing of a step outlives it or
+// keeps the chain lock.
+func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op []string) ([]byte, error, bool) {
+	cctx, cancel := context.WithTimeout(ctx, cfg.publicationWait())
+	defer cancel()
+	argv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), "0",
+		self, "wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)
+	cmd := exec.CommandContext(cctx, self, argv...)
+	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = cfg.cleanupTimeout() + 5*time.Second
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	out, err := cmd.CombinedOutput()
+	return out, err, cctx.Err() == context.DeadlineExceeded
 }
 
 // startWorktreeMaintenance runs extend, compact and gc for every project with
