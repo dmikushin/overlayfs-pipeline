@@ -454,7 +454,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	if req.Argv[0] == "up" && len(files) > 3 {
 		if err := strictMountOwners(cfg, files); err != nil {
 			log.Warn("client request refused", "argv", req.Argv, "error", err)
-			reply(controlReply{Exit: exitUsage, Error: err.Error()})
+			code := exitUsage
+			var later refusal
+			if errors.As(err, &later) {
+				code = exitTempfail
+			}
+			reply(controlReply{Exit: code, Error: err.Error()})
 			return
 		}
 	}
@@ -589,9 +594,9 @@ func statusError(code int) error {
 // is not owned by root, and replaces the descriptor with a memory file
 // holding the same bytes for the command.
 func strictMountOwners(cfg *Config, files []*os.File) error {
-	data, err := io.ReadAll(io.LimitReader(files[3], maxRequest+1))
+	data, err := readClientFile(cfg, files[3])
 	if err != nil {
-		return fmt.Errorf("up: read the project file: %w", err)
+		return err
 	}
 	fd, err := unix.MemfdCreate("project-file", unix.MFD_CLOEXEC)
 	if err != nil {
@@ -618,4 +623,41 @@ func strictMountOwners(cfg *Config, files []*os.File) error {
 		}
 	}
 	return nil
+}
+
+// readClientFile reads a client's project file like every client stream: at
+// most maxRequest bytes, with an idle deadline of request_timeout_seconds
+// (then exit 75), so a writer that never finishes holds no slot.
+func readClientFile(cfg *Config, f *os.File) ([]byte, error) {
+	// A received descriptor is not pollable; a non-blocking duplicate is.
+	fd, err := unix.Dup(int(f.Fd()))
+	if err != nil {
+		return nil, err
+	}
+	unix.CloseOnExec(fd)
+	if err := unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	src := os.NewFile(uintptr(fd), "project-file")
+	defer src.Close()
+	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	var data []byte
+	buf := make([]byte, 64<<10)
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(idle))
+		n, err := src.Read(buf)
+		data = append(data, buf[:n]...)
+		if len(data) > maxRequest {
+			return nil, usageError{fmt.Errorf("up: project file larger than %d bytes", maxRequest)}
+		}
+		switch {
+		case errors.Is(err, io.EOF):
+			return data, nil
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return nil, refusal{fmt.Errorf("up: the client sent no project file bytes for %s (request_timeout_seconds); cut off", idle)}
+		case err != nil:
+			return nil, fmt.Errorf("up: read the project file: %w", err)
+		}
+	}
 }

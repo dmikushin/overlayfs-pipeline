@@ -3612,6 +3612,33 @@ def review_x19_stalled_project_file(tmp):
         os.close(w)
     took = time.monotonic() - started
     assert reply is not None and reply['exit'] == 75 and took < 6, ('a stalled project file held the request', reply, took)
+    # A project file that never ends but keeps coming: refused at the size cap, not held.
+    import threading
+    r, w = os.pipe()
+    stop = threading.Event()
+
+    def flood():
+        try:
+            while not stop.is_set():
+                os.write(w, b'#' * 4096)
+        except OSError:
+            pass
+    with open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [r])
+    os.close(r)
+    thread = threading.Thread(target=flood)
+    thread.start()
+    sock.settimeout(8)
+    try:
+        reply = json.loads(sock.makefile().readline())
+    except (socket.timeout, TimeoutError):
+        reply = None
+    finally:
+        stop.set()
+        sock.close()
+        os.close(w)
+        thread.join()
+    assert reply is not None and reply['exit'] == 2 and 'larger than' in reply.get('error', ''), ('an endless project file held the request', reply)
     big = f.tmp / 'big.yml'
     big.write_text('# ' + 'x' * (70 << 10) + '\n' + project_yml('p', f.warm))
     r2 = f.d.client('up', '-f', str(big))
