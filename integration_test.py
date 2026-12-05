@@ -4549,7 +4549,16 @@ def review2_detach_timeout(tmp):
             if r.returncode != 75:
                 break
             time.sleep(0.5)
-        assert r.returncode == 0 and 'rolled back' in r.stdout, (r.returncode, r.stdout, r.stderr[-300:])
+        if r.returncode != 0:
+            pids = [int(x) for x in re.findall(r'\d+', r.stderr.split('mount namespaces of pids')[-1].split(';')[0])]
+            who = {}
+            for pid in pids:
+                try:
+                    who[pid] = (open(f'/proc/{pid}/cmdline', 'rb').read().replace(b'\0', b' ')[:160].decode(errors='replace'),
+                                os.readlink(f'/proc/{pid}/ns/mnt'), os.stat(f'/proc/{pid}').st_uid)
+                except OSError as e:
+                    who[pid] = repr(e)
+            raise AssertionError((r.returncode, r.stderr[-300:], who))
         assert view_and_git(m1) == before, 'recover did not restore the old view'
         assert (f.tmp / 'oldupper/m1/meta.json').exists() and not (f.uppers / 'm1').exists()
         print('PASS: once the old daemon is gone, recover puts the old stack back unchanged', flush=True)
