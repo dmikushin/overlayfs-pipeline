@@ -526,13 +526,28 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *is
 	if err != nil {
 		return err
 	}
-	// PID namespace ensures background children cannot outlive a completed build.
-	cmd := exec.CommandContext(ctx, "unshare", append([]string{"--user", "--map-root-user", "--mount", "--propagation", "private", "--pid", "--fork", "--kill-child", executable, "mount-worker", path, string(payload), string(hidden)}, args...)...)
+	// The mount worker is the init of a new PID namespace (in a new user and
+	// mount namespace, root mapped to this uid), started directly, not
+	// through unshare(1): when it is killed (cancellation), the kernel kills
+	// and reaps every process of the namespace before the worker itself is
+	// reaped, so when Run returns no process of the build is left and its
+	// mounts are gone. With unshare(1) in between, Run returned as soon as
+	// unshare was killed, and the build's overlay could still be live while
+	// the snapshot was removed ("failed to remove directory ...: directory
+	// not empty").
+	cmd := exec.CommandContext(ctx, executable, append([]string{"mount-worker", path, string(payload), string(hidden)}, args...)...)
 	// Linux delivers Pdeathsig when the creating OS thread exits. Keep
-	// that thread alive until unshare has reaped the namespace worker.
+	// that thread alive until the worker is reaped.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	uid, gid := os.Getuid(), os.Getgid()
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: uid, Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: gid, Size: 1}},
+		GidMappingsEnableSetgroups: false,
+		Pdeathsig:                  syscall.SIGKILL,
+	}
 	cmd.ExtraFiles = leases
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
@@ -563,6 +578,10 @@ func mounted(ctx context.Context, args []string) error {
 		return usageError{errors.New("invalid mount-worker arguments")}
 	}
 	path := args[0]
+	// Nothing mounted here propagates back to the host.
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("mount worker: make mounts private: %w", err)
+	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return err

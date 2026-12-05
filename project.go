@@ -564,14 +564,30 @@ func clientLand(ctx context.Context, args []string) error {
 	// The pack excludes what the published line already has. The canonical
 	// repository belongs to the service user: git refuses to read a
 	// repository owned by another user unless it is named safe.
-	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", info["repo"], info["ref"]); err != nil {
-		return err
-	}
-	tip, err := gitOutput("", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	// The tip is read with ls-remote and the objects fetched without
+	// writing FETCH_HEAD: several landings (or any other fetch) in one
+	// repository must not read each other's FETCH_HEAD (measured: a
+	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
+	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
 	if err != nil {
 		return err
 	}
-	objects, wait, err := packObjects("", commit, "^"+tip)
+	tip, _, _ := strings.Cut(listed, "\t")
+	if !oidPattern.MatchString(tip) {
+		return fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
+	}
+	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
+		return err
+	}
+	exclude := "^" + tip
+	if _, err := gitOutput("", "cat-file", "-e", tip+"^{commit}"); err != nil {
+		exclude = "" // the line moved since ls-remote: send without exclusion
+	}
+	revs := []string{commit}
+	if exclude != "" {
+		revs = append(revs, exclude)
+	}
+	objects, wait, err := packObjects("", revs...)
 	if err != nil {
 		return err
 	}

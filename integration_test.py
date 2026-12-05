@@ -2245,7 +2245,7 @@ def review_x1_lock_order(tmp):
             except subprocess.TimeoutExpired:
                 raise AssertionError(f'round {i}: a landing or sweep did not finish (deadlock?): {proc.args}')
         codes = [p.returncode for p in procs]
-        assert codes[1] != 0 and all(c in (0, 75) for c in (codes[0], codes[2])), (i, codes)
+        assert codes[1] != 0 and all(c in (0, 75) for c in (codes[0], codes[2])), (i, codes, [p.stderr.read()[-600:] for p in procs if p.returncode not in (0, 1, 75)])
         assert all(s.returncode == 0 for s in sweeps), (i, [s.stderr.read()[-300:] for s in sweeps])
     tip = f.main()
     assert f.snap(tip) in f.p.names() or f'flat-{f.snap(tip)}' in f.p.names(), (tip, f.p.names())
@@ -3203,6 +3203,171 @@ def review_p5_sandbox_chown(tmp):
 
 
 @scenario
+def review_s1_path_claims(tmp):
+    """S1 (round 14): no project may claim a build path or cache that equals, contains or lies inside another project's."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache_a = f.tmp / 'cache-a'
+    file = f.tmp / 'p-cache.yml'
+    file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache_a}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    src = f.source('other')
+    cases = {
+        'same cache': (f.tmp / 'warm-o1', f'  caches:\n    cc: {cache_a}\n'),
+        'cache = their build path': (f.tmp / 'warm-o2', f'  caches:\n    cc: {f.warm}\n'),
+        'build path = their cache': (cache_a, ''),
+        'cache inside their cache': (f.tmp / 'warm-o4', f'  caches:\n    cc: {cache_a}/sub\n'),
+        'cache around their paths': (f.tmp / 'warm-o5', f'  caches:\n    cc: {f.tmp}/around\n'),
+        'build path inside their build path': (f.warm / 'inner', ''),
+    }
+    for i, (what, (path, extra)) in enumerate(cases.items()):
+        yml = f.tmp / f'o{i}.yml'
+        yml.write_text(project_yml(f'o{i}', path, extra))
+        r = f.d.client('up', '-f', str(yml), '--source', str(src))
+        assert r.returncode == 2 and 'project p' in r.stderr, (what, r.returncode, r.stderr[-300:])
+    f.exec_out(f'echo kept > {cache_a}/mine')
+    assert (cache_a / 'mine').read_text() == 'kept\n'
+    # Two concurrent ups of new projects claiming the same cache: exactly one wins.
+    racers = []
+    for name in ('r1', 'r2'):
+        yml = f.tmp / f'{name}.yml'
+        yml.write_text(project_yml(name, f.tmp / f'warm-{name}', f'  caches:\n    cc: {f.tmp}/contested\n'))
+        racers.append(f.d.client('up', '-f', str(yml), '--source', str(src), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    codes = sorted(r.wait(60) for r in racers)
+    assert codes == [0, 2], codes
+    print('PASS: S1 equal, nested and enclosing claims on another project\'s paths are refused; of two racing ups one wins', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s2_projects_hidden(tmp):
+    """S2 (round 14): a build sees its own project's canonical repository and mirrors only, read-only; no other project's files."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    f.add_project('q')
+    out = f.exec_out(f'ls -A {f.projects} > "$OVERLAY_LAND_OUT/ls"; git -C {f.projects}/p.git rev-parse refs/heads/published > "$OVERLAY_LAND_OUT/own" 2>&1; '
+                     f'touch {f.projects}/p.git/x 2>/dev/null && echo writable > "$OVERLAY_LAND_OUT/w" || echo ro > "$OVERLAY_LAND_OUT/w"')
+    listed = (out / 'ls').read_text().split()
+    assert 'q.git' not in listed and 'q.json' not in listed and 'p.json' not in listed, listed
+    assert (out / 'own').read_text().strip() == f.main() and (out / 'w').read_text().strip() == 'ro', ((out / 'own').read_text(), (out / 'w').read_text())
+    print('PASS: S2 a build sees only its own project\'s repository, read-only', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s3_no_host_sockets(tmp):
+    """S3 (round 14): with network: false a build reaches no host Unix socket by path (in /run, /tmp or under project_paths)."""
+    import socket as socketlib
+    f = project_fixture(tmp, maintenance_every=1000)
+    socks = []
+    for where in (f.tmp / 'host.sock', Path('/tmp') / f'bs-s3-{os.getpid()}.sock'):
+        s = socketlib.socket(socketlib.AF_UNIX)
+        s.bind(str(where))
+        s.listen(1)
+        socks.append((s, where))
+    run_sock = [p for p in (Path(f'/run/user/{os.getuid()}/bus'), Path('/run/systemd/private')) if p.exists()]
+    try:
+        probes = [str(w) for _, w in socks] + [str(p) for p in run_sock]
+        script = ' ; '.join(f'python3 -c "import socket; socket.socket(socket.AF_UNIX).connect(\'{p}\')" 2>/dev/null && echo "reached {p}" >> "$OVERLAY_LAND_OUT/r"' for p in probes)
+        out = f.exec_out(f'touch "$OVERLAY_LAND_OUT/r"; {script}; echo private > /tmp/s3-mark; true')
+        assert (out / 'r').read_text() == '', (out / 'r').read_text()
+        assert not Path('/tmp/s3-mark').exists(), 'the build wrote the host /tmp'
+    finally:
+        for s, where in socks:
+            s.close()
+            where.unlink(missing_ok=True)
+    print(f'PASS: S3 no host Unix socket by path ({len(probes)} probed) and a private /tmp in a network: false build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s4_slow_modules_stream(tmp):
+    """S4 (round 14): a client that stalls its submodule stream holds no project lock; it is cut off after the idle deadline."""
+    f = project_fixture(tmp, maintenance_every=1000, request_timeout=2)
+    file = f.tmp / 'p-current.yml'
+    file.write_text(project_yml('p', f.warm))
+    r, w = os.pipe()
+    with open(file, 'rb') as project_file, open(os.devnull, 'r+b') as null:
+        sock = f.d.raw_fds(['up', '-file-fd', '3', '-modules-fd', '4'], [null.fileno()] * 3 + [project_file.fileno(), r])
+    os.close(r)
+    os.write(w, b'x' * 100)  # then silence
+    try:
+        time.sleep(1)
+        started = time.monotonic()
+        down = f.d.client('down', 'p', timeout=30)
+        took = time.monotonic() - started
+        assert down.returncode == 0 and took < 3, ('a stalled submodule stream held the project lock', down.returncode, took)
+        reply = json.loads(sock.makefile().readline())
+        assert reply['exit'] != 0, reply
+    finally:
+        os.close(w)
+        sock.close()
+    print('PASS: S4 a stalled submodule stream holds no lock and is cut off', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s6_pins_collected(tmp):
+    """S6 (round 14): submodule pins not used by the published tip are collected after their retention."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    for i in range(3):
+        (src / 'lib' / 'lib.txt').write_text(f'lib{i + 2}\n')
+        git(src / 'lib', 'commit', '-qam', f'lib{i + 2}')
+        git(src, 'commit', '-qam', f'bump lib {i}')
+        good(f.d.client('land', '-project', 'sm', 'HEAD', cwd=src))
+    mirror = f.projects / 'sm.modules' / 'lib.git'
+    before = f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split()
+    time.sleep(2)
+    good(f.p.cli('sweep', '-apply'))
+    after = f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split()
+    tip_lib = f.git(f.projects / 'sm.git', 'rev-parse', 'refs/heads/published:lib')
+    assert len(before) >= 4 and after == [tip_lib], (len(before), after, tip_lib)
+    print(f'PASS: S6 {len(before)} pins collected down to the published tip\'s submodule commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s7_mirror_lacks_old(tmp):
+    """S7 (round 14): a landing still works when the service's mirror lacks the submodule's old commit."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    shutil.rmtree(f.projects / 'sm.modules' / 'lib.git')  # an operator removed it, or it was never complete
+    (src / 'lib' / 'lib.txt').write_text('lib-s7\n')
+    git(src / 'lib', 'commit', '-qam', 'lib-s7')
+    git(src, 'commit', '-qam', 'bump lib s7')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode == 0, ('the landing failed when the mirror lacked the old commit', r.stderr[-500:])
+    print('PASS: S7 a landing sends what the mirror needs even without the old commit', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_s8_cancel_during_writes(tmp):
+    """S8 (round 14): a build cancelled while its processes keep writing leaves no backend directory and no removal failure."""
+    import signal
+    p = Pipeline(tmp, maintenance_every=1000).start()
+    good(p.build('true', '-commit', 'base'))
+    writer = 'for i in 1 2 3 4 5 6 7 8; do (while :; do mkdir -p .git/d$i; echo x > .git/d$i/f$RANDOM; done) & done; touch started; wait'
+    for attempt in range(6):
+        run = subprocess.Popen([binary, 'run', '-config', p.config, '-generation', 'base', '--', 'sh', '-c', writer],
+                               env=p.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        servers.append(run)
+        time.sleep(0.8)
+        run.send_signal(signal.SIGTERM)
+        run.wait(30)
+    time.sleep(0.5)
+    text = p.serve_err.read_text()
+    assert 'failed to remove directory' not in text, [l[:200] for l in text.splitlines() if 'failed to remove' in l][:2]
+    s = p.status()
+    assert s['backend_dirs'] == s['records'] and not [n for n in p.names() if n.startswith('build-')], (s, p.names())
+    print('PASS: S8 six builds cancelled mid-write: no removal failure, backend directories equal records', flush=True)
+    p.stop()
+
+
+@scenario
 def review_z3_bounded_sweep_stamp(tmp):
     """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
     p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=2)
@@ -3304,6 +3469,12 @@ for fn in selected:
         except Exception:
             traceback.print_exc()
             failed.append(fn.__name__)
+            # INTEGRATION_KEEP=DIR keeps a failed scenario's audit log and server output for diagnosis.
+            if os.environ.get('INTEGRATION_KEEP'):
+                keep = Path(os.environ['INTEGRATION_KEEP']) / f'{fn.__name__}-{os.getpid()}'
+                keep.mkdir(parents=True, exist_ok=True)
+                for found in list(Path(tmp).glob('log/audit.jsonl*')) + list(Path(tmp).glob('*.err')):
+                    shutil.copy(found, keep / found.name)
         finally:
             for server in servers:
                 if server.poll() is None:

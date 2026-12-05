@@ -99,6 +99,11 @@ MUTANTS = {
     'submodules_from_remote': ('overlay-land.sh', '        git checkout -q --detach "$tip"\n        modules . ""\n        PIPELINE_TIP', '        git checkout -q --detach "$tip"\n        git submodule update -q --init --recursive\n        PIPELINE_TIP',
                                ['review_p1_submodules']),
     'verify_keeps_old_submodules': ('overlay-land.sh', '            git checkout -q --detach "$candidate"\n            modules . ""\n', '            git checkout -q --detach "$candidate"\n', ['review_p1_submodules']),
+    # Round 14.
+    'worker_not_pid_init': ('main.go', 'Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID,', 'Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,',
+                            ['review_s8_cancel_during_writes']),
+    'request_proc_host': ('supervisor.go', '\tif err := unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {\n\t\treturn fmt.Errorf("request-supervisor: mount the request\'s /proc: %w", err)',
+                          '\tif err := error(nil); err != nil {\n\t\treturn fmt.Errorf("request-supervisor: mount the request\'s /proc: %w", err)', ['daemon_project']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
