@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -202,6 +203,9 @@ func (p *project) receiveModules(stream *os.File) error {
 		if _, err := gitIn(mirror, "update-ref", "refs/pipeline/"+commit, commit); err != nil {
 			return fmt.Errorf("receive submodule %s: %w", modPath, err)
 		}
+		if err := touchPin(mirror, commit); err != nil {
+			return fmt.Errorf("receive submodule %s: %w", modPath, err)
+		}
 	}
 }
 
@@ -309,4 +313,116 @@ func (p *project) importModules(modules *os.File, commit string) error {
 		}
 	}
 	return p.checkModules(p.repo, commit, "")
+}
+
+// Every received submodule commit is pinned (refs/pipeline/<oid>) and its
+// last receipt recorded in <mirror>/pipeline-pins.json, so collectPins can
+// drop pins the published line no longer uses once they are older than
+// module_pin_retention_seconds (a landing in flight is younger).
+func pinsPath(mirror string) string { return filepath.Join(mirror, "pipeline-pins.json") }
+
+func readPins(mirror string) map[string]int64 {
+	pins := map[string]int64{}
+	if data, err := os.ReadFile(pinsPath(mirror)); err == nil {
+		_ = json.Unmarshal(data, &pins)
+	}
+	return pins
+}
+
+func touchPin(mirror, commit string) error {
+	pins := readPins(mirror)
+	pins[commit] = time.Now().Unix()
+	data, err := json.Marshal(pins)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(pinsPath(mirror), data)
+}
+
+// usedModules maps each submodule path (nested joined with /) to the commit
+// the published tip uses, recursively.
+func (p *project) usedModules() (map[string]string, error) {
+	used := map[string]string{}
+	tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+	if err != nil {
+		return used, nil // nothing published
+	}
+	var walk func(dir, commit, prefix string) error
+	walk = func(dir, commit, prefix string) error {
+		links, err := gitlinks(dir, commit)
+		if err != nil {
+			return err
+		}
+		for _, l := range links {
+			used[prefix+l.path] = l.commit
+			if mirror := p.mirrorPath(prefix + l.path); dirExists(mirror) {
+				if err := walk(mirror, l.commit, prefix+l.path+"/"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return used, walk(p.repo, tip, "")
+}
+
+func dirExists(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir()
+}
+
+// collectPins drops, in every mirror of the project, the pins the published
+// tip does not use that are older than the retention, then prunes what they
+// alone kept. It skips a project whose modules lock is busy (it runs inside a
+// sweep, which holds the maintenance lock: it must never wait for a lock
+// taken before maintenance).
+func (p *project) collectPins() (dropped int, err error) {
+	lock, err := lockFile(p.cfg, "project-"+p.name+".modules.lock", unix.LOCK_EX|unix.LOCK_NB, 0, "project "+p.name+" modules")
+	if err != nil {
+		return 0, nil
+	}
+	defer lock.Close()
+	used, err := p.usedModules()
+	if err != nil {
+		return 0, err
+	}
+	retention := time.Duration(p.cfg.ModulePinRetentionSeconds) * time.Second
+	err = filepath.WalkDir(p.modulesDir(), func(dir string, d os.DirEntry, werr error) error {
+		if werr != nil || !d.IsDir() || !strings.HasSuffix(dir, ".git") || strings.Contains(strings.TrimPrefix(dir, p.modulesDir()), ".git/") {
+			return werr
+		}
+		rel, _ := filepath.Rel(p.modulesDir(), dir)
+		modPath := filepath.ToSlash(strings.TrimSuffix(rel, ".git"))
+		pins := readPins(dir)
+		refs, err := gitIn(dir, "for-each-ref", "--format=%(objectname)", "refs/pipeline/")
+		if err != nil {
+			return err
+		}
+		changed := false
+		for _, oid := range strings.Fields(refs) {
+			if oid == used[modPath] || time.Since(time.Unix(pins[oid], 0)) < retention {
+				continue
+			}
+			if _, err := gitIn(dir, "update-ref", "-d", "refs/pipeline/"+oid); err != nil {
+				return err
+			}
+			delete(pins, oid)
+			dropped++
+			changed = true
+		}
+		if changed {
+			data, _ := json.Marshal(pins)
+			if err := writeAtomic(pinsPath(dir), data); err != nil {
+				return err
+			}
+			if _, err := gitIn(dir, "gc", "-q", "--prune=now"); err != nil {
+				return err
+			}
+		}
+		return filepath.SkipDir
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return dropped, err
 }

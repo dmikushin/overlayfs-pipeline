@@ -84,7 +84,11 @@ type Config struct {
 	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
 	// in front was rejected); past it the landing exits 75.
 	MaxAttempts int `json:"max_attempts"`
-	path        string
+	// ModulePinRetentionSeconds keeps a submodule commit pinned in a mirror
+	// this long after it was last received, even when the published tip no
+	// longer uses it (landings in flight still may).
+	ModulePinRetentionSeconds int `json:"module_pin_retention_seconds"`
+	path                      string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
@@ -206,6 +210,9 @@ func (c *Config) validate() error {
 	if c.MaxClients < 1 {
 		problems = append(problems, "max_clients must be at least 1")
 	}
+	if c.ModulePinRetentionSeconds < 1 {
+		problems = append(problems, "module_pin_retention_seconds must be at least 1")
+	}
 	if c.MaxAttempts < 1 {
 		problems = append(problems, "max_attempts must be at least 1")
 	}
@@ -259,6 +266,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
+	flags.IntVar(&cfg.ModulePinRetentionSeconds, "module-pin-retention", 7*24*3600, "seconds a submodule commit the published tip does not use stays pinned")
 	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")

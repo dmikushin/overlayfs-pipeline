@@ -267,6 +267,18 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 		logger.Info("snapshot removed", "snapshot", name, "kind", info.Kind.String(), "parent", info.Parent)
 	}
 	if apply {
+		// Submodule pins the published lines no longer use, past retention.
+		if names, err := projectNames(cfg); err == nil {
+			for _, name := range names {
+				if p, err := loadProject(cfg, name); err == nil {
+					if n, err := p.collectPins(); err != nil {
+						logger.Warn("collecting submodule pins failed", "project", name, "error", err)
+					} else if n > 0 {
+						logger.Info("submodule pins collected", "project", name, "dropped", n)
+					}
+				}
+			}
+		}
 		result.LeasesRemoved = pruneLeases(cfg, plan)
 		if err := cleanupBackend(ctx, sn); err != nil {
 			failures = append(failures, err)
