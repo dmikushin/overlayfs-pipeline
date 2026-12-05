@@ -68,6 +68,10 @@ MUTANTS = {
     'ctrunc_fds_not_taken': ('daemon.go', 'return req, files, fmt.Errorf("request carries more than %d descriptors in one message', 'return req, nil, fmt.Errorf("request carries more than %d descriptors in one message',
                              ['review_u1_truncated_fds_closed']),
     'sweep_ignores_projects': ('gc.go', '\troots = append(slices.Clone(roots), generations...)\n', '\t_ = generations\n', ['review_u3_stale_root']),
+    'publish_section_writes_client': ('overlay-land.sh', ') 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK" 2>&1\n', ') 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK" 2>&2\n',
+                                      ['review_z5b_publish_section_quiet']),
+    'say_fatal': ("overlay-land.sh", "say() { printf 'overlay-land: %s\\n' \"$*\" >&2 || true; }", "say() { printf 'overlay-land: %s\\n' \"$*\" >&2; }",
+                  ['review_z5b_published_despite_stderr']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

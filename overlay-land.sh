@@ -35,7 +35,10 @@
 # Exit status 75 means "refused for now, retry".
 set -euo pipefail
 
-say() { printf 'overlay-land: %s\n' "$*" >&2; }
+# Messages to the client never change an outcome: a client whose stderr cannot
+# take them (non-blocking and full, or closed) must not turn a publication
+# that succeeded into a failure under set -e.
+say() { printf 'overlay-land: %s\n' "$*" >&2 || true; }
 for var in BUILD_SNAPSHOTTER BUILD_SNAPSHOTTER_CONFIG OVERLAY_LAND_PROJECT OVERLAY_LAND_REPO OVERLAY_LAND_REF \
            OVERLAY_LAND_PATH OVERLAY_LAND_SEED OVERLAY_LAND_VERIFY OVERLAY_LAND_LOCK OVERLAY_LAND_MAINT_LOCK OVERLAY_LAND_LOCK_TIMEOUT OVERLAY_LAND_PREFIX OVERLAY_LAND_EPOCH OVERLAY_LAND_TRAIN; do
     [[ -n ${!var:-} ]] || { say "configuration error: $var is not set"; exit 2; }
@@ -188,12 +191,18 @@ if [[ ${1:-} == --phase ]]; then
         # it (a sweep holds it exclusive from reading the published lines to
         # its last removal): a sweep either runs first, while the train still
         # pins the candidate, or reads the new tip.
+        # Nothing in the locked section writes to the client: its messages and
+        # git's are captured and replayed after both locks are released, so a
+        # client that does not read cannot keep the locks.
+        status=0
+        messages=$(
         (
             flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {
                 say "the maintenance lock stayed busy for $OVERLAY_LAND_LOCK_TIMEOUT s (lock_timeout_seconds); publication retried"
                 exit 75
             }
             flock 9
+            [[ -z ${OVERLAY_LAND_TEST_SAY_IN_PUBLISH:-} ]] || say "$OVERLAY_LAND_TEST_SAY_IN_PUBLISH"  # test hook
             # Under set -e a record that cannot be read ends this subshell
             # with `project`'s own error and exit status 1, never as "down".
             record=$("$bs" project -project "$OVERLAY_LAND_PROJECT")
@@ -210,7 +219,10 @@ if [[ ${1:-} == --phase ]]; then
                 say "the published line is no longer $base; publication refused"
                 exit 75
             }
-        ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK"
+        ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK" 2>&1
+        ) || status=$?
+        [[ -z $messages ]] || printf '%s\n' "$messages" >&2 || true
+        (( status == 0 )) || exit "$status"
         say "published $candidate (snapshot ${snap}$candidate)"
         ;;
     discard)

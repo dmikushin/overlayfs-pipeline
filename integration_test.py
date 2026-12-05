@@ -2541,6 +2541,110 @@ def review_z5_sweep_unread_stderr(tmp):
     p.stop()
 
 
+def fill_pipe(w):
+    """Fill the pipe whose write end is w to the last byte, through a separate open file description, so the
+    descriptor the processes under test share stays blocking (O_NONBLOCK is a file description flag)."""
+    filler = os.open(f'/proc/self/fd/{w}', os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(filler, b'x' * size)
+            except BlockingIOError:
+                pass
+    finally:
+        os.close(filler)
+
+
+@scenario
+def review_z5b_publish_section_quiet(tmp):
+    """Z5b: the locked publish section writes nothing to the client: a message it emits there reaches the client after the locks."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60,
+                        daemon_env=dict(pause_env(tmp, 'train-before-publish'), OVERLAY_LAND_TEST_SAY_IN_PUBLISH='forced line inside the locked section'))
+    r, w = os.pipe()
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', f.side('src/a.c', 'z5b\n', 'z5b'), 'src/a.c'], env=f.d.env, cwd=f.user,
+                            stdout=subprocess.PIPE, stderr=w, text=True)
+    servers.append(land)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        fill_pipe(w)  # nobody reads the client's stderr: its next line blocks the writer
+        root = f.snap(f.main())
+        release(tmp, 'train-before-publish')
+        time.sleep(2)
+        try:
+            sweep = subprocess.run([binary, 'sweep', '-config', f.p.config, root], env=f.p.env, text=True, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError('the publish section kept the maintenance lock while writing to an unread stderr')
+        assert sweep.returncode == 0, sweep.stderr[-300:]
+        published = f.main() != root.rsplit('-', 1)[1]
+        os.set_blocking(r, False)
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(r, 1 << 20)
+            except BlockingIOError:
+                if land.poll() is not None:
+                    break
+                time.sleep(0.05)
+        land.wait(30)
+    finally:
+        release(tmp, 'train-before-publish')
+        if land.poll() is None:
+            land.kill()
+            land.wait()
+        os.close(r)
+        os.close(w)
+    assert land.returncode == 0 and published, (land.returncode, got.replace(b'x', b'')[-600:])
+    assert b'forced line inside the locked section' in got, 'the message from the locked section was lost'
+    print('PASS: Z5b the locked publish section held no lock while its message waited for the reader; the message arrived after', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_z5b_published_despite_stderr(tmp):
+    """Z5b: a publication whose client stderr cannot take more output (non-blocking and full) still reports success."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    tip = f.main()
+    r, w = os.pipe()
+    land = subprocess.Popen([f.bs, 'land', '-project', 'p', f.side('src/a.c', 'nb\n', 'nonblocking'), 'src/a.c'], env=f.d.env, cwd=f.user,
+                            stdout=subprocess.PIPE, stderr=w, text=True)
+    servers.append(land)
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
+        os.set_blocking(w, False)  # the client made its stderr non-blocking (shared by every process writing it) ...
+        for size in (4096, 1):  # ... and nobody reads it
+            try:
+                while True:
+                    os.write(w, b'x' * size)
+            except BlockingIOError:
+                pass
+        release(tmp, 'train-before-publish')
+        wait_for(lambda: f.main() != tip, 'not published', 30)
+        time.sleep(2)
+        os.set_blocking(r, False)
+        got = b''
+        for _ in range(100):
+            try:
+                got += os.read(r, 1 << 20)
+            except BlockingIOError:
+                if land.poll() is not None:
+                    break
+                time.sleep(0.05)
+        out, _ = land.communicate(timeout=30)
+    finally:
+        release(tmp, 'train-before-publish')
+        if land.poll() is None:
+            land.kill()
+            land.wait()
+        os.close(r)
+        os.close(w)
+    assert land.returncode == 0 and out.strip() == f.main(), ('published, but the landing reported failure', land.returncode,
+                                                               got.replace(b'x', b'')[-500:])
+    assert f.snap(f.main()) in f.p.names()
+    print('PASS: Z5b a publication with an unwritable client stderr reports success and prints the published OID', flush=True)
+    f.d.stop()
+
+
 @scenario
 def review_z3_bounded_sweep_stamp(tmp):
     """Z3: a sweep stopped at its bound records the maintenance stamp (it did work), so admissions do not sweep on every build."""
