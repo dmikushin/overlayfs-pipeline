@@ -5561,6 +5561,12 @@ def release1_worktree_claims(tmp):
         cyml.write_text(f'version: 1\nproject: c\nworktree:\n  root: {root}\n  name: "{pattern}"\n')
         r = f.d.client('up', '-f', str(cyml), '--source', str(csrc))
         assert r.returncode == 2 and ('worktree root' in r.stderr or 'collides with pattern' in r.stderr), (root, pattern, r.returncode, r.stderr[-300:])
+    # Different roots (N1): a root inside another project's mountpoint or
+    # uppers directory, or containing its root, is refused too.
+    for root in (agents / 'w-foo-src', agents / '.overlayfs-pipeline-wt-1000', agents.parent):
+        cyml.write_text(f'version: 1\nproject: c\nworktree:\n  root: {root}\n  name: d-{{name}}-src\n')
+        r = f.d.client('up', '-f', str(cyml), '--source', str(csrc))
+        assert r.returncode == 2 and 'collides with the worktree root' in r.stderr, (root, r.returncode, r.stderr[-300:])
     cyml.write_text(f'version: 1\nproject: c\nworktree:\n  root: {agents}\n  name: c-{{name}}-src\n')
     good(f.d.client('up', '-f', str(cyml), '--source', str(csrc)))
     print('PASS: a worktree root at another project\'s build path, a pattern naming it, or a colliding pattern in a shared root is refused; a distinct pattern is accepted', flush=True)

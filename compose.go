@@ -313,6 +313,27 @@ var stepCount int
 // testPause, under BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR (tests only),
 // creates DIR/NAME.reached and waits for DIR/NAME.release, so a test can
 // interleave another operation at exactly this point.
+// testPauseFirst is testPause for the first process only: the one that
+// creates NAME.reached waits; any other passes at once (a barrier that holds
+// one request inside a section while others run on).
+func testPauseFirst(name string) {
+	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_PAUSE"), ":")
+	if !ok || at != name {
+		return
+	}
+	file, err := os.OpenFile(filepath.Join(dir, name+".reached"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	file.Close()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, name+".release")); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func testPause(name string) {
 	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_PAUSE"), ":")
 	if !ok || at != name {
@@ -727,8 +748,15 @@ func claim(cfg *Config, spec *projectFile) error {
 		if pattern, root, ok := parseWorktreeClaim(myWorktree); ok {
 			for _, their := range theirs {
 				if tpattern, troot, ok := parseWorktreeClaim(their); ok {
-					if troot == root && patternsCollide(pattern, tpattern) {
-						problems = append(problems, fmt.Sprintf("worktree pattern %s in %s collides with pattern %s of project %s in the same root", pattern, root, tpattern, other))
+					switch {
+					case troot == root:
+						if patternsCollide(pattern, tpattern) {
+							problems = append(problems, fmt.Sprintf("worktree pattern %s in %s collides with pattern %s of project %s in the same root", pattern, root, tpattern, other))
+						}
+					// Different roots: neither may be, contain or lie in the
+					// other's worktree names or uppers directory.
+					case worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):
+						problems = append(problems, fmt.Sprintf("the worktree root %s collides with the worktree root %s (pattern %s) of project %s", root, troot, tpattern, other))
 					}
 				} else if worktreeConflicts(their, pattern, root) {
 					problems = append(problems, fmt.Sprintf("the worktree root %s (pattern %s) collides with %s, claimed by project %s", root, pattern, their, other))
