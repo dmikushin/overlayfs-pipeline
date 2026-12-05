@@ -58,10 +58,6 @@ func (c *Config) isolation() *isolation {
 	if c.LogFile != "" {
 		ro = append(ro, filepath.Dir(c.LogFile))
 	}
-	// Set by `daemon` for everything it runs.
-	if control := os.Getenv(controlEnv); absolute(control) {
-		ro = append(ro, filepath.Dir(control))
-	}
 	if c.Projects != "" {
 		ro = append(ro, c.Projects)
 	}
@@ -70,17 +66,6 @@ func (c *Config) isolation() *isolation {
 	// the service from the accepted file: during a first seed there is no
 	// record yet).
 	current := os.Getenv("OVERLAY_LAND_PROJECT")
-	if names, err := projectNames(c); err == nil {
-		for _, name := range names {
-			p, err := loadProject(c, name)
-			if err != nil || p.file.Landing == nil || name == current {
-				continue
-			}
-			for _, dir := range p.file.Landing.Caches {
-				ro = append(ro, dir)
-			}
-		}
-	}
 	var covers []cover
 	for _, dir := range ro {
 		covers = append(covers, cover{Dir: dir})
@@ -362,5 +347,11 @@ func (iso *isolation) pivot() error {
 		return fmt.Errorf("mount worker: detach the old root: %w", err)
 	}
 	_ = os.Remove("/.oldroot")
+	// The root itself is read-only: mount points created for the binds
+	// (/var/lib/<service>/projects/...) must not become writable look-alikes of
+	// host paths.
+	if err := unix.Mount("", "/", "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
+		return fmt.Errorf("mount worker: make the build's root read-only: %w", err)
+	}
 	return nil
 }

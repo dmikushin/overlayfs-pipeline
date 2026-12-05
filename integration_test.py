@@ -1010,6 +1010,7 @@ def compose_project_file(tmp):
             (project_yml('p', path) + 'worktree:\n  root: /dev/shm\n', 'worktree: not implemented yet'),
             (project_yml('P!', path), 'must match'),
             (project_yml('p', f.p.backend / 'x'), 'overlaps the pipeline'),
+            (project_yml('p', f.d.control.parent), 'overlaps the pipeline'),  # up would chmod the clients' socket directory
             ('version: 2\nproject: p\n', 'version must be 1')):
         bad.write_text(text)
         r = f.d.client('up', '-f', str(bad))
