@@ -561,10 +561,14 @@ class Chain:
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root}]
 
     def op_ensure(self, args):
+        """A chain of BASE; with -name also registered for the caller under
+        the same lock, so no gc between the two can remove it."""
         oid = self.resolve(args.base or self.ref)
         fd = self.lock()
         try:
             cid, c = self.ensure(oid)
+            if args.name:
+                self.register(args.name, oid, cid)
         finally:
             os.close(fd)
         return [{'chain': cid, 'oid': oid, 'layers': c['layers'], 'lowers': self.lowers(c)}]
@@ -574,20 +578,24 @@ class Chain:
             raise WtError('register requires -name, -base and -chain')
         fd = self.lock()
         try:
-            c = self.chains().get(args.chain)
-            if c is None or c['oid'] != args.base or not all(self.layer_record(l) for l in c['layers']):
-                raise WtError(f'chain {args.chain} is not a complete chain of {args.base[:12]}')
-            reg = self.registry()
-            key = f'{self.uid}/{args.name}'
-            if key in reg and reg[key]['chain'] != args.chain:
-                raise WtError(f'worktree {args.name} of uid {self.uid} is registered on chain '
-                              f'{reg[key]["chain"]}; unregister it first')
-            reg[key] = {'uid': self.uid, 'name': args.name, 'base': args.base, 'chain': args.chain,
-                        'registered': datetime.datetime.now().isoformat(timespec='seconds')}
-            write_json(os.path.join(self.root, 'registry.json'), reg)
+            return [self.register(args.name, args.base, args.chain)]
         finally:
             os.close(fd)
-        return [reg[key]]
+
+    def register(self, name, base, chain):
+        """Record the caller's worktree NAME on CHAIN (under the chain lock)."""
+        c = self.chains().get(chain)
+        if c is None or c['oid'] != base or not all(self.layer_record(l) for l in c['layers']):
+            raise WtError(f'chain {chain} is not a complete chain of {base[:12]}')
+        reg = self.registry()
+        key = f'{self.uid}/{name}'
+        if key in reg and reg[key]['chain'] != chain:
+            raise WtError(f'worktree {name} of uid {self.uid} is registered on chain '
+                          f'{reg[key]["chain"]}; unregister it first')
+        reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
+                    'registered': datetime.datetime.now().isoformat(timespec='seconds')}
+        write_json(os.path.join(self.root, 'registry.json'), reg)
+        return reg[key]
 
     def op_unregister(self, args):
         fd = self.lock()
@@ -834,9 +842,12 @@ class Client:
 
     def fetch_published(self):
         """The published line's objects into the user's repository (FETCH_HEAD, as `land` does)."""
-        self.git('-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags',
+        # Not through FETCH_HEAD: concurrent creates in one repository
+        # overwrite each other's (measured in review2_concurrency).
+        tip = self.svc('info')[0]['published']
+        self.git('-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags', '--no-write-fetch-head',
                  self.info['repo'], self.info['ref'])
-        return self.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').strip()
+        return self.git('rev-parse', '--verify', f'{tip}^{{commit}}').strip()
 
     @staticmethod
     def mount_state(path):
@@ -1054,8 +1065,7 @@ class Client:
         self.ensure_uppers()
         tip = self.fetch_published()
         base = self.git('rev-parse', '--verify', f'{base_rev or tip}^{{commit}}').strip()
-        chain = self.svc('ensure', base=base)[0]
-        self.svc('register', name=name, base=base, chain=chain['chain'])
+        chain = self.svc('ensure', base=base, name=name)[0]
         os.makedirs(os.path.join(upper, 'upper'))
         os.makedirs(os.path.join(upper, 'work'))
         registered = mounted = False
@@ -1209,9 +1219,8 @@ class Client:
         if not all(os.path.exists(l + '.json') for l in m['lowers']):
             # The chain is gone (never while registered; an operator may have
             # removed it): another chain of the same commit gives the same view.
-            chain = self.svc('ensure', base=m['base'])[0]
             self.svc('unregister', name=name)
-            self.svc('register', name=name, base=m['base'], chain=chain['chain'])
+            chain = self.svc('ensure', base=m['base'], name=name)[0]
             m.update(chain=chain['chain'], lowers=chain['lowers'])
             self.write_meta(name, m)
         if state == 'stale':
@@ -1883,8 +1892,7 @@ class Client:
              'layer_file': layer_file}
         self.phase(j, 'preparing')
         try:
-            chain = self.svc('ensure', base=base)[0]
-            self.svc('register', name=name, base=base, chain=chain['chain'])
+            chain = self.svc('ensure', base=base, name=name)[0]
             j.update(chain=chain['chain'], lowers=chain['lowers'])
             new_index = tree_index(self.repo, base, env=env)
             old_index = tree_index(legacy.repo, old['base'])
