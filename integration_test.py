@@ -3486,24 +3486,27 @@ def review2_sigkill_phases(tmp):
 
 @scenario
 def review2_concurrent_imports(tmp):
-    """glm 9: two imports of one worktree at once: one is refused, the other completes, the view is intact."""
+    """glm 9: two imports of one worktree, the second started 0 to 0.6 s later: one completes, the other is refused, the view is intact and imported."""
     f = WorktreeFixture(tmp)
     try:
         cfg, legacy = legacy_fixture(f)
-        m1 = legacy_m(f, legacy, 'm1')
-        (m1 / 'big.bin').write_bytes(os.urandom(32 << 20))
-        before = view_and_git(m1)
-        cmd = [f.bs, 'worktree', 'import', str(m1), '--wt-config', str(cfg)]
-        ps = [subprocess.Popen(cmd, env=f.wenv, cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-              for _ in range(2)]
-        outs = [p.communicate() for p in ps]
-        codes = sorted(p.returncode for p in ps)
-        assert codes == [0, 1] or codes == [0, 75], (codes, [o[0][-300:] for o in outs])
-        assert view_and_git(m1) == before
-        (m1 / 'after.txt').write_text('after\n')
-        assert (f.uppers / 'm1/upper/after.txt').exists(), 'a write after the import does not land in the upper'
-        assert [e['name'] for e in f.chain('list')] == ['m1']
-        print(f'PASS: two concurrent imports: exits {codes}, view intact, writes land in the new upper', flush=True)
+        for k, delay in enumerate((0, 0.3, 0.42, 0.47, 0.5, 0.53, 0.56, 0.6)):
+            n = f'c{k}'
+            m = legacy_m(f, legacy, n)
+            (m / 'big.bin').write_bytes(os.urandom(32 << 20))
+            before = view_and_git(m)
+            cmd = [f.bs, 'worktree', 'import', str(m), '--wt-config', str(cfg)]
+            a = subprocess.Popen(cmd, env=f.wenv, cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(delay)
+            b = subprocess.Popen(cmd, env=f.wenv, cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            outs = [p.communicate() for p in (a, b)]
+            codes = sorted(p.returncode for p in (a, b))
+            assert codes[0] == 0 and codes[1] in (1, 75), (delay, codes, [o[0][-400:] for o in outs])
+            assert view_and_git(m) == before, delay
+            (m / 'after.txt').write_text('after\n')
+            assert (f.uppers / n / 'upper/after.txt').exists(), (delay, 'a write after the import does not land in the upper')
+            assert n in {e['name'] for e in f.chain('list')}
+        print('PASS: two imports of one worktree, 0-0.6 s apart: always one completes, the other is refused, the view is intact', flush=True)
     finally:
         f.finish()
 
