@@ -18,6 +18,7 @@
 #   service_config  the service user cannot replace its config (rename over it)
 #   release         every release file is root's and matches SHA256SUMS
 #   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
+#   worktree_layers provision.sh -L under a root-owned parent: 2750 service:group, in the config, recreated by the unit
 # --negative afterwards grants the client ACL access to the store, warm tree,
 # canonical repo and private dir, and requires the permission checks to FAIL.
 # Everything is removed at exit unless --keep.
@@ -64,7 +65,7 @@ cleanup() {
         "${S[@]}" userdel "$name"
     fi
     ! getent group "$name" >/dev/null || "${S[@]}" groupdel "$name"
-    "${S[@]}" rm -rf "$home" "$store" "$prefix" "/run/$name"
+    "${S[@]}" rm -rf "$home" "$store" "$prefix" "/run/$name" "/var/lib/$name-layers"
     rm -rf "$work"
 }
 
@@ -129,7 +130,8 @@ else
     install_ok=""
     "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
 fi
-planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store"
+layers_dir=/var/lib/$name-layers
+planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir"
 
 # Fixture project: two sources, a ninja manifest committed as tools/ninja.in,
 # its own seed (configure + build) and verify (build the named objects)
@@ -188,6 +190,16 @@ if [[ -n $install_ok && -z $root_ran ]]; then
     record install_env 0 "install and provision as root ran no tool from the caller's PATH; the build ignored the caller's module cache"
 else
     record install_env 1 "root ran planted tools: '${root_ran}'; install without the caller's module cache ok=${install_ok:-no}: $(tail -2 "$work/install.log")"
+fi
+
+# --- worktree layers provisioned (-L under a root-owned parent) ----------------
+wl_mode=$("${S[@]}" stat -c '%a %U:%G' "$layers_dir" 2>&1)
+wl_cfg=$("${S[@]}" cat "$home/config.json" | grep -c "\"worktree_layers\": *\"$layers_dir\"")
+wl_unit=$("${S[@]}" grep -c "install -d -m 2750 -o $name -g $name $layers_dir" "/etc/systemd/system/$name.service")
+if [[ $wl_mode == "2750 $name:$name" && $wl_cfg == 1 && $wl_unit == 1 ]]; then
+    record worktree_layers 0 "$layers_dir is 2750 $name:$name, named in the config, recreated by the unit"
+else
+    record worktree_layers 1 "$layers_dir: '$wl_mode', in config: $wl_cfg, unit ExecStartPre: $wl_unit"
 fi
 
 # --- permission checks -------------------------------------------------------

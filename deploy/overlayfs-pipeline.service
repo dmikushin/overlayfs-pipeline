@@ -1,4 +1,5 @@
-# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@ and @STORE@ are replaced.
+# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@, @STORE@ and @LAYERS@ are replaced
+# (the @LAYERS@ line is dropped when no worktree layers are configured).
 [Unit]
 Description=overlayfs-pipeline snapshot, build and landing service (@NAME@)
 After=local-fs.target
@@ -16,6 +17,9 @@ RuntimeDirectoryMode=0750
 # The store is on tmpfs and gone after a reboot; recreate its directories
 # (privileged: /dev/shm is root-owned).
 ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
+# Worktree layers (provision.sh -L): setgid in the clients' group, recreated
+# when on tmpfs; without setgid a client's mount fails with EACCES.
+ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@
 ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json
 # SIGTERM to the daemon only: it terminates the client commands it runs
 # (cleanup_timeout_seconds each), then systemd kills what is left.

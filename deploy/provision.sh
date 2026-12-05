@@ -72,6 +72,16 @@ done
 "${S[@]}" install -d -m 0750 -o root -g "$name" "$home"
 "${S[@]}" install -d -m 0750 -o "$name" -g "$name" "$home/projects"
 "${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
+if [[ -n $layers ]]; then
+    # Worktree layers: the service writes them, the clients (this group)
+    # read them; setgid keeps every layer in the group whatever the service's
+    # primary group is (without it a client's mount fails with EACCES).
+    # Created by root before init: init runs as the service user, which
+    # cannot create it under a root-owned parent such as /var/lib.
+    "${S[@]}" install -d -m 2750 -o "$name" -g "$name" "$layers"
+    "${S[@]}" chgrp "$name" "$layers"
+    "${S[@]}" chmod 2750 "$layers"
+fi
 config=$home/config.json
 if ! "${S[@]}" test -e "$config"; then
     # init runs as the service user (it creates the private directories);
@@ -85,14 +95,6 @@ if ! "${S[@]}" test -e "$config"; then
     "${S[@]}" rm -f "$draft"
     say "config $config created"
 fi
-if [[ -n $layers ]]; then
-    # Worktree layers: the service writes them, the clients (this group)
-    # read them; setgid keeps every layer in the group whatever the service's
-    # primary group is (without it a client's mount fails with EACCES).
-    "${S[@]}" install -d -m 2750 -o "$name" -g "$name" "$layers"
-    "${S[@]}" chgrp "$name" "$layers"
-    "${S[@]}" chmod 2750 "$layers"
-fi
 "${S[@]}" chown "root:$name" "$config"
 "${S[@]}" chmod 0640 "$config"
 
@@ -101,7 +103,10 @@ fi
 "${S[@]}" setquota -u "$name" 0 "$quota" 0 0 /dev/shm
 
 unit=/etc/systemd/system/$name.service
-rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" "$here/overlayfs-pipeline.service")
+# The layers line is kept only when worktree layers are configured.
+layers_sed=(-e "s|@LAYERS@|$layers|g")
+[[ -n $layers ]] || layers_sed=(-e "/@LAYERS@/d")
+rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" "${layers_sed[@]}" "$here/overlayfs-pipeline.service")
 if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
     printf '%s\n' "$rendered" | "${S[@]}" tee "$unit" >/dev/null
     "${S[@]}" systemctl daemon-reload

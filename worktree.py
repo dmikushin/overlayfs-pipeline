@@ -275,9 +275,17 @@ class Chain:
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         os.umask(0o022)
-        # worktree_layers is setgid (init, provision.sh -L), so this and every
-        # directory below it stay in the clients' group.
-        os.makedirs(self.root, mode=0o750, exist_ok=True)
+        # worktree_layers is setgid (init, provision.sh -L, the unit's
+        # ExecStartPre), so this and every directory below it stay in the
+        # clients' group. A parent without setgid (recreated by hand after a
+        # reboot) would give the project's layers the service's primary
+        # group, and clients' mounts would fail with EACCES: refuse.
+        if not os.path.isdir(self.root):
+            parent = os.path.dirname(self.root)
+            if not os.stat(parent).st_mode & stat.S_ISGID:
+                raise WtError(f'worktree_layers {parent} is not setgid (mode {oct(os.stat(parent).st_mode & 0o7777)}); '
+                              'recreate it as provision.sh -L does (install -d -m 2750 -o SERVICE -g GROUP)')
+            os.makedirs(self.root, mode=0o750)
         for d in (self.layer_dir(''), os.path.join(self.root, 'chains')):
             os.makedirs(d, mode=0o755, exist_ok=True)
 
