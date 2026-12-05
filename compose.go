@@ -54,6 +54,11 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 		if err := preparePath(spec.Landing.Path); err != nil {
 			return err
 		}
+		for _, dir := range spec.Landing.Caches {
+			if err := preparePath(dir); err != nil {
+				return err
+			}
+		}
 	}
 	old, oldErr := loadProject(cfg, spec.Project)
 	if _, err := os.Stat(p.repo); errors.Is(err, os.ErrNotExist) {
@@ -212,6 +217,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD int, tip string) err
 // any symbolic link: a link anywhere in it is refused, and the mode is set
 // on the opened directory, never through a path.
 func preparePath(path string) error {
+	path = filepath.Clean(path)
 	how := func(flags uint64) *unix.OpenHow {
 		return &unix.OpenHow{Flags: flags | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS}
 	}
@@ -380,7 +386,13 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		return err
 	}
 	if purge {
-		for _, path := range []string{p.repo, p.recordPath(), trainClosedPath(cfg, name)} {
+		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir()}
+		if p.file.Landing != nil {
+			for _, dir := range p.file.Landing.Caches {
+				paths = append(paths, dir)
+			}
+		}
+		for _, path := range paths {
 			if err := os.RemoveAll(path); err != nil {
 				return err
 			}

@@ -21,6 +21,9 @@ type isolation struct {
 	// ReadOnly directories stay visible (a build fetches the candidate from
 	// the canonical repository) but cannot be written.
 	ReadOnly []string `json:"read_only"`
+	// Network keeps the host's network; without it the build gets a network
+	// namespace of its own with only loopback.
+	Network bool `json:"network"`
 }
 
 // isolation hides the backend, the state, the plugin socket's directory, the
@@ -35,6 +38,26 @@ func (c *Config) isolation() *isolation {
 	if control := os.Getenv(controlEnv); absolute(control) {
 		hidden = append(hidden, filepath.Dir(control))
 	}
+	// A project's build (the adapter names its project) sees its own cache
+	// volumes and no other project's, and the host network only if its file
+	// says network: true. Other builds keep the host network and see no
+	// project's caches.
+	network, current := true, os.Getenv("OVERLAY_LAND_PROJECT")
+	if names, err := projectNames(c); err == nil {
+		for _, name := range names {
+			p, err := loadProject(c, name)
+			if err != nil || p.file.Landing == nil {
+				continue
+			}
+			if name == current {
+				network = p.file.Landing.Network != nil && *p.file.Landing.Network
+				continue
+			}
+			for _, dir := range p.file.Landing.Caches {
+				hidden = append(hidden, dir)
+			}
+		}
+	}
 	slices.Sort(hidden)
 	hidden = slices.Compact(hidden)
 	// A directory inside another hidden one is already invisible; mounting
@@ -45,7 +68,7 @@ func (c *Config) isolation() *isolation {
 			outer = append(outer, dir)
 		}
 	}
-	iso := &isolation{Hidden: outer}
+	iso := &isolation{Hidden: outer, Network: network}
 	if c.Projects != "" {
 		iso.ReadOnly = []string{c.Projects}
 	}
@@ -86,6 +109,33 @@ func (iso *isolation) apply() error {
 		if err := unix.Mount("build-snapshotter-hidden", dir, "tmpfs", unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "size=4k,mode=0555"); err != nil {
 			return fmt.Errorf("mount worker: hide %s from the build: %w", dir, err)
 		}
+	}
+	return nil
+}
+
+// isolateNetwork gives the calling thread, and every process it starts from
+// now on, a network namespace of its own with loopback up. The caller keeps
+// the goroutine on this thread (runtime.LockOSThread) until it has started
+// the build.
+func isolateNetwork() error {
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		return fmt.Errorf("mount worker: new network namespace: %w", err)
+	}
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("mount worker: socket for loopback: %w", err)
+	}
+	defer unix.Close(fd)
+	ifr, err := unix.NewIfreq("lo")
+	if err != nil {
+		return err
+	}
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFFLAGS, ifr); err != nil {
+		return fmt.Errorf("mount worker: read loopback flags: %w", err)
+	}
+	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP)
+	if err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {
+		return fmt.Errorf("mount worker: bring loopback up: %w", err)
 	}
 	return nil
 }

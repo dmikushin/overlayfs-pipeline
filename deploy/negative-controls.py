@@ -88,6 +88,12 @@ MUTANTS = {
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
+    'other_caches_visible': ('isolation.go', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\thidden = append(hidden, dir)\n\t\t\t}', '\t\t\t_ = p.file.Landing.Caches', ['review_p2_caches']),
+    'caches_not_created': ('compose.go', '\t\tfor _, dir := range spec.Landing.Caches {\n\t\t\tif err := preparePath(dir); err != nil {', '\t\tfor _, dir := range []string{} {\n\t\t\tif err := preparePath(dir); err != nil {', ['review_p2_caches']),
+    'purge_keeps_caches': ('compose.go', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\tpaths = append(paths, dir)', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\t_ = dir', ['review_p2_caches']),
+    'cache_path_unchecked': ('project.go', '\t\t\t\tproblems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)\n', '', ['review_p2_caches']),
+    'build_shares_host_network': ('main.go', '\tif isolate != nil && !isolate.Network {', '\tif false {', ['review_p3_network']),
+    'loopback_left_down': ('isolation.go', '\tif err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {', '\tif err := error(nil); err != nil {', ['review_p3_network']),
     # R7
     'compensation_after_prepare': ('publication.go', '\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',
                                    '\t\tactive = ""\n\t\treturn fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)',

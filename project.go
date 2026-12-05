@@ -60,6 +60,31 @@ type landingSpec struct {
 	Seed   string      `yaml:"seed"`
 	Verify string      `yaml:"verify"`
 	Limits *limitsSpec `yaml:"limits"`
+	// Caches are the project's cache volumes: name -> absolute directory,
+	// created by up like the build path, writable in this project's builds
+	// only, kept across snapshots and epochs, removed by down -purge.
+	Caches map[string]string `yaml:"caches"`
+	// Network gives the project's builds the host network (default: only
+	// loopback, in a network namespace of their own).
+	Network *bool `yaml:"network"`
+}
+
+var cacheName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// pathProblems checks a directory a project file names (its build path or a
+// cache): under an allowed prefix, and never over or around the pipeline's
+// own directories.
+func pathProblems(cfg *Config, key, dir string) []string {
+	if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(dir, prefix+"/") }) {
+		return []string{fmt.Sprintf("%s %q is not under an allowed prefix (config project_paths: %s)", key, dir, strings.Join(cfg.ProjectPaths, " "))}
+	}
+	var problems []string
+	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
+		if own != "" && own != "." && (dir == own || strings.HasPrefix(dir, own+"/") || strings.HasPrefix(own, dir+"/")) {
+			problems = append(problems, fmt.Sprintf("%s %q overlaps the pipeline's directory %s", key, dir, own))
+		}
+	}
+	return problems
 }
 
 type limitsSpec struct {
@@ -105,13 +130,19 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 	if l := file.Landing; l != nil {
 		if !absolute(l.Path) {
 			problems = append(problems, fmt.Sprintf("landing.path %q must be an absolute canonical path", l.Path))
-		} else if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(l.Path, prefix+"/") }) {
-			problems = append(problems, fmt.Sprintf("landing.path %q is not under an allowed prefix (config project_paths: %s)", l.Path, strings.Join(cfg.ProjectPaths, " ")))
 		} else {
-			// Never over or around the pipeline's own directories.
-			for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile)} {
-				if own != "" && own != "." && (l.Path == own || strings.HasPrefix(l.Path, own+"/") || strings.HasPrefix(own, l.Path+"/")) {
-					problems = append(problems, fmt.Sprintf("landing.path %q overlaps the pipeline's directory %s", l.Path, own))
+			problems = append(problems, pathProblems(cfg, "landing.path", l.Path)...)
+		}
+		for name, dir := range l.Caches {
+			switch {
+			case !cacheName.MatchString(name):
+				problems = append(problems, fmt.Sprintf("landing.caches: cache name %q must match %s", name, cacheName))
+			case !absolute(dir):
+				problems = append(problems, fmt.Sprintf("landing.caches.%s %q must be an absolute canonical path", name, dir))
+			default:
+				problems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)
+				if dir == l.Path || strings.HasPrefix(dir, l.Path+"/") || strings.HasPrefix(l.Path, dir+"/") {
+					problems = append(problems, fmt.Sprintf("landing.caches.%s %q overlaps landing.path", name, dir))
 				}
 			}
 		}
@@ -166,6 +197,7 @@ func projectsDir(cfg *Config) (string, error) {
 }
 
 func (p *project) recordPath() string { return filepath.Join(p.cfg.Projects, p.name+".json") }
+func (p *project) modulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".modules") }
 func (p *project) lockPath() string   { return stateLockPath(p.cfg, p.name) }
 
 func stateLockPath(cfg *Config, name string) string {

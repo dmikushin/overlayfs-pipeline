@@ -607,6 +607,13 @@ func mounted(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	if isolate != nil && !isolate.Network {
+		// The build is forked from this thread, which holds the namespace.
+		runtime.LockOSThread()
+		if err := isolateNetwork(); err != nil {
+			return err
+		}
+	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.
 	cmd := exec.CommandContext(ctx, args[3], args[4:]...)
 	if isolate != nil {
