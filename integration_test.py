@@ -3555,14 +3555,15 @@ def review_v1_writable_mounts(tmp):
 
 @scenario
 def review_u1_mount_identity(tmp):
-    """U1 (round 16): an allowed, symlink-free mount that is, lies inside or contains the pipeline's directories is refused at up."""
-    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/dev')  # an operator allowing too much (/dev/shm holds the test)
-    for mount in (f.p.state, f.p.state / 'locks', f.d.control.parent, f.tmp):
+    """U1 (round 16): a root-owned mount that is, lies inside or contains /run (where the service's sockets live) is refused by identity.
+    (Since round 18 the daemon refuses non-root-owned mounts first, so the pipeline's own directories never get this far.)"""
+    f = project_fixture(tmp, maintenance_every=1000, allowed_mount='/run')  # an operator allowing too much
+    for mount in ('/run', '/run/systemd'):
         file = f.tmp / 'm.yml'
         file.write_text(project_yml('p', f.warm, f'  mounts:\n    - {mount}\n'))
         r = f.d.client('up', '-f', str(file))
         assert r.returncode == 2 and 'which no build may see' in r.stderr, (str(mount), r.returncode, r.stderr[-300:])
-    print('PASS: U1 mounts equal to, inside or around the pipeline\'s directories are refused by identity', flush=True)
+    print('PASS: U1 mounts equal to or inside /run are refused by identity', flush=True)
     f.d.stop()
 
 
