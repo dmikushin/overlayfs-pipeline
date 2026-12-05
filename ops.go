@@ -326,4 +326,4 @@ func (w *asyncWriter) flush() {
 	})
 }
 
-var clientStderr = newAsyncWriter(os.Stderr, 4096)
+var clientStderr = newAsyncWriter(os.Stderr, 256)
