@@ -77,7 +77,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool) erro
 	}
 	w := p.file.Worktree
 	if w == nil {
-		if op == "extend" || op == "compact" {
+		if op == "extend" || op == "compact" || op == "gc" && apply {
 			return nil // nothing to maintain for a project without worktree mode
 		}
 		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
