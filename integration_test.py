@@ -6839,8 +6839,6 @@ def trash_bounds_and_safety(tmp):
         # T7: a reaper killed while frozen, or while deleting.
         for n, phase, expect in (('k1', 'reaping-frozen', 'put back'), ('k2', 'reaping-deleting', 'removal completed')):
             f.wt('create', n)
-            for other in ('t', 'tr', 'wr'):
-                pass
             time.sleep(0.5)
             r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=phase), cwd=f.user,
                                capture_output=True, text=True)

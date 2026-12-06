@@ -1547,7 +1547,7 @@ class Client:
             idle = self.idle_hours(name)
             rec['idle_hours'] = round(idle, 4)
             if idle >= hours:
-                work = self.unfinished_work(wt)
+                work = self.trash_work_at(os.path.join(self.upper_dir(name), 'trash')) or self.unfinished_work(wt)
                 rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'
         return rec
 
