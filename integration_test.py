@@ -6771,7 +6771,11 @@ def reaper_locks(tmp):
         lock = os.open(f.uppers / '.reaper.lock', os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            r = f.wt('reap', '--mounts-only', '--apply', env={'WT_REAPER_LOCK_WAIT': '1'}, check=False)
+            try:
+                r = subprocess.run([f.bs, 'worktree', 'reap', '--mounts-only', '--apply'], env=dict(f.wenv, WT_REAPER_LOCK_WAIT='1'),
+                                   cwd=f.user, text=True, capture_output=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                raise AssertionError('a reaper pass waited without bound for a held reaper lock')
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             os.close(lock)
