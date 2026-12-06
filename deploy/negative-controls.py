@@ -315,7 +315,6 @@ MUTANTS = {
     'vl_trim_every_write': ('train.go', '\tif over := int64(len(b.data)) - b.max; over >= b.max {', '\tif over := int64(len(b.data)) - b.max; over > 0 {', ['go:TestTailBuffer']),
     'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
     'space_s3_no_admission': ('worktree.py', '        if free < need:\n            raise Refusal(f\'{self.info["root"]} has {free} bytes free', '        if False:\n            raise Refusal(f\'{self.info["root"]} has {free} bytes free', ['space_create_admission']),
-    'space_s2_broken_kept': ('worktree.py', "            if health.startswith('broken') or health.startswith('orphaned'):\n                action = 'discard'", "            if False:\n                action = 'discard'", ['space_reaper']),
     'space_s2_dead_kept': ('worktree.py', "            elif rec['mount'] in ('stale', 'absent') and rec['registered']:\n                action = 'remount'", "            elif False:\n                action = 'remount'", ['space_reaper']),
     'space_s2_idle_with_work_reaped': ('worktree.py', "                rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'", "                rec['idle'] = 'idle: reapable'", ['space_reaper']),
     'space_s2_held_reaped': ('worktree.py', "                action = 'remove-idle' if not held else None", "                action = 'remove-idle'", ['space_reaper']),
@@ -326,6 +325,11 @@ MUTANTS = {
     'space_s1_links_compared': ('worktree.py', "            if a[:6] != b[:6] or (p in upper_served and a[7] != b[7]):", "            if a[:6] != b[:6] or a[7] != b[7]:", ['worktree_import']),
     'space_s4_no_identity_check': ('worktree.py', "        if differ:\n            self.svc('unregister', name=name + '.rechain')", "        if False:\n            self.svc('unregister', name=name + '.rechain')", ['space_rechain']),
     'space_s4_no_switch': ('worktree.py', "        self.svc('switch', name=name)\n", "", ['space_rechain']),
+    'r2_mount_unprotected': ('worktree.py', "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'])", "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS)", ['r1_r2_mount_cannot_harm', 'a0_incident_rm_rf']),
+    'r3_damaged_discarded': ('worktree.py', "                action = 'unregister-empty' if not work else None", "                action = 'unregister-empty'", ['space_reaper']),
+    'r3_branch_is_durable': ('worktree.py', "        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):", "        if self.git('branch', '-a', '--contains', head, check=False).strip():\n            return ''\n        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):", ['space_reaper']),
+    'r3_stash_ignored': ('worktree.py', "                return 'a stash'", "                pass", ['space_reaper']),
+    'r3_not_rechecked_at_deletion': ('worktree.py', "                        work = self.unfinished_work(wt)  # again, at deletion time (R3b)\n", "                        work = ''\n", ['space_reaper']),
 }
 
 

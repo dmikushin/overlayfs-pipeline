@@ -65,6 +65,10 @@ type worktreeSpec struct {
 	// that long and that has no uncommitted or unpublished work is removed by
 	// its owner's reaper (`worktree reap`); 0: never.
 	IdleReapHours float64 `yaml:"idle_reap_hours"`
+	// DurableRefs: refs of the canonical repository (besides the published
+	// one) whose history counts as saved: an idle worktree whose HEAD is
+	// contained in one may be reaped (R3).
+	DurableRefs []string `yaml:"durable_refs"`
 }
 
 type landingSpec struct {
@@ -166,6 +170,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		if w.Quota != "" {
 			if _, err := parseSize(w.Quota); err != nil {
 				problems = append(problems, fmt.Sprintf("worktree.quota: %v", err))
+			}
+		}
+		for _, ref := range w.DurableRefs {
+			if !strings.HasPrefix(ref, "refs/") || exec.Command("git", "check-ref-format", ref).Run() != nil {
+				problems = append(problems, fmt.Sprintf("worktree.durable_refs: %q is not a full ref name (refs/...)", ref))
 			}
 		}
 		if w.IdleReapHours < 0 {

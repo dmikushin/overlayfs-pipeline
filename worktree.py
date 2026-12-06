@@ -275,6 +275,7 @@ class Chain:
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
+        self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self._blob_times = None
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
@@ -700,7 +701,7 @@ class Chain:
     def op_info(self, args):
         return [{'project': self.project, 'repo': self.repo, 'ref': self.ref, 'published': self.published(),
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
-                 'idle_reap_hours': self.idle_reap_hours}]
+                 'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1172,7 +1173,7 @@ class Client:
             # With the worker option worktree mounts use: a binary without it
             # (upstream) fails here, before any worktree depends on it.
             run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log',
-                     threads=FUSE_THREADS)
+                     threads=FUSE_THREADS, protect=['.git'])
             try:
                 for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):
                     with open(os.path.join(d, 't'), 'w') as f:
@@ -1193,8 +1194,11 @@ class Client:
         return exe
 
     def mount(self, mountpoint, lowers, upper_dir):
+        # protect=.git (R2): the worktree's root .git, its link to the
+        # repository, cannot be removed, renamed, replaced, truncated or
+        # changed through the mount (an rm -rf of the worktree whited it out).
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
-                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS)
+                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'])
 
     @staticmethod
     def holders(wt):
@@ -1460,7 +1464,7 @@ class Client:
             return rec
         top = os.path.join(self.upper_dir(name), 'upper')
         if rec['mount'] == 'absent' and admin is not None and os.path.isdir(top) and \
-                not os.path.isfile(os.path.join(top, '.git')) and self.top_whiteouts(top):
+                not os.path.isfile(os.path.join(top, '.git')):
             # Unmounted, and its upper shows the contents were deleted
             # through the mount (the .git file is gone or whited out: a
             # whiteout is a character device of the same name).
@@ -1527,6 +1531,23 @@ class Client:
                 newest = max(newest, st.st_mtime, st.st_ctime)
         return (time.time() - newest) / 3600
 
+    def upper_work(self, name):
+        """What of an agent's work the upper holds ('' when nothing): any
+        regular file, symlink or directory content other than the root .git
+        pointer and whiteouts (character devices or .wh. files)."""
+        top = os.path.join(self.upper_dir(name), 'upper')
+        found = []
+        for dirpath, dirnames, filenames in os.walk(top):
+            for n in filenames:
+                full = os.path.join(dirpath, n)
+                st = os.lstat(full)
+                if stat.S_ISCHR(st.st_mode) or n.startswith('.wh.'):
+                    continue
+                if dirpath == top and n == '.git':
+                    continue
+                found.append(os.path.relpath(full, top))
+        return f'{len(found)} files, e.g. {found[:3]}' if found else ''
+
     def unfinished_work(self, wt):
         """'' when the worktree holds nothing that is not elsewhere: git
         status clean (untracked files included) and HEAD contained in the
@@ -1536,14 +1557,27 @@ class Client:
         if st.strip():
             return f'{len(st.splitlines())} changed or untracked paths'
         head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
-        published = self.info.get('published') or ''
-        if published and subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, published],
-                                         capture_output=True).returncode == 0:
-            return ''
-        if self.git('branch', '-a', '--contains', head, check=False).strip() or \
-                self.git('tag', '--contains', head, check=False).strip():
-            return ''
-        return f'HEAD {head[:12]} is on no branch, tag or the published line'
+        # The stash is the repository's, not the worktree's: an entry counts
+        # as this worktree's when its base commit is HEAD or in HEAD's history.
+        for line in self.git('stash', 'list', '--format=%H %P', cwd=wt).splitlines():
+            parts = line.split()
+            if len(parts) > 1 and subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', parts[1], head],
+                                                 capture_output=True).returncode == 0:
+                return 'a stash'
+        # Durable refs, read from the canonical repository by OID now: the
+        # published ref and the project's worktree.durable_refs.
+        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):
+            r = subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'ls-remote',
+                                self.info['repo'], ref], capture_output=True, text=True)
+            oid = r.stdout.split('\t', 1)[0].strip() if r.returncode == 0 else ''
+            if not oid:
+                continue
+            subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags',
+                            '--no-write-fetch-head', self.info['repo'], oid], capture_output=True)
+            if subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, oid],
+                              capture_output=True).returncode == 0:
+                return ''
+        return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
 
     def reap(self, apply):
         """The caller's worktree housekeeping (run by its reaper timer):
@@ -1552,14 +1586,22 @@ class Client:
         are remounted; with worktree.idle_reap_hours, idle ones that nobody
         holds and that hold no unfinished work are removed. Every action goes
         to the audit log. Layers they used are collected by the service's own
-        maintenance (gc every reap interval)."""
+        maintenance (gc every reap interval). Deletion follows R3: a damaged
+        worktree's upper goes only when it holds no work at all; an idle one
+        only when clean (no untracked file, no stash) with HEAD an ancestor
+        of a durable ref (the published ref or worktree.durable_refs),
+        checked by OID right before removal."""
         out = []
         for name in self.names():
             rec = self.status(name)
             wt, health = rec['worktree'], rec['health']
             action = None
             if health.startswith('broken') or health.startswith('orphaned'):
-                action = 'discard'
+                # Damaged (R5): its upper is kept (R3) unless it provably holds
+                # no work: no file but the .git pointer and whiteouts.
+                work = self.upper_work(name)
+                action = 'unregister-empty' if not work else None
+                rec['damaged'] = f'damaged, upper kept: {work}' if work else 'damaged, upper empty of work'
             elif rec['mount'] in ('stale', 'absent') and rec['registered']:
                 action = 'remount'
             elif rec.get('idle') == 'idle: reapable':
@@ -1570,12 +1612,20 @@ class Client:
             if action is None and health == 'ok' and not self.holders_any_ns(wt):
                 action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
             entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
+            if rec.get('damaged'):
+                entry['damaged'] = rec['damaged']
             if action and apply:
                 try:
                     if action == 'remount':
                         entry['result'] = self.recover(name)
                     elif action == 'rechain':
                         entry['result'] = self.remount(name, rechain=True)
+                    elif action == 'remove-idle':
+                        work = self.unfinished_work(wt)  # again, at deletion time (R3b)
+                        if work:
+                            raise WtError(f'not removed: {work}')
+                        self.remove(name, discard=True)
+                        entry['result'] = 'removed'
                     else:
                         self.remove(name, discard=True)
                         entry['result'] = 'removed'
@@ -2853,7 +2903,7 @@ class Client:
         return bad
 
 
-def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None):
+def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -2868,6 +2918,8 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         opts += f',upperdir={upper},workdir={work}'
     if threads:
         opts += f',threads={threads}'
+    if protect:
+        opts += ',protect=' + ':'.join(protect)
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:
