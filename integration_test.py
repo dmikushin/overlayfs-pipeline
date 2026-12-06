@@ -7093,7 +7093,6 @@ def review_d1_d3_dedup(tmp):
         r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', 'dedup', '-apply'],
                            env=dict(f.p.env, WTP_TEST_FAULT='dedup-kill-after-link'), capture_output=True, text=True)
         assert r.returncode != 0, (r.returncode, r.stdout, r.stderr[-300:])
-        assert len(os.listdir(f.layers / '.relink')) == 1, os.listdir(f.layers / '.relink')
         tree = set(f.git(f.user, 'ls-tree', '-r', '-t', '--name-only', c2).split('\n'))
         for l in layers:
             top = f.layers / 'layers' / l
@@ -7105,6 +7104,7 @@ def review_d1_d3_dedup(tmp):
         assert names(b) <= tree, names(b) - tree
         f.wt('remount', 'b')
         assert names(b) <= tree, names(b) - tree
+        assert len(os.listdir(f.layers / '.relink')) == 1, os.listdir(f.layers / '.relink')
         print('PASS: D2: a dedup killed between link and rename leaves no name in any layer nor in the mount, also after a remount', flush=True)
         out = f.chain('dedup', '-apply')
         assert out[0]['swept'] == 1 and out[0]['mismatched'] == 0 and all(x['verify'] == 'ok' for x in out[1:]), out
