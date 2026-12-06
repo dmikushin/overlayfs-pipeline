@@ -6250,8 +6250,18 @@ def space_reaper(tmp):
         assert 'error' in late and 'not removed' in late['error'] and (f.path('late') / 'arrived.txt').exists(), late
         print('PASS: work that appears between the plan and the removal keeps the worktree (checked again at deletion)', flush=True)
         units = f.wt('reaper', 'print').stdout
-        assert 'reap --apply' in units and f'--project wp' in units, units
-        print('PASS: reaper print gives a systemd user service and timer running reap --apply', flush=True)
+        assert 'reap --mounts-only --apply' in units and 'OnUnitInactiveSec=60s' in units, units
+        assert 'reap --apply' in units and 'OnUnitInactiveSec=15min' in units and '--project wp' in units, units
+        # The cheap watcher remounts a dead mount without git or a walk of the upper.
+        f.wt('create', 'watched')
+        os.kill(fuse_pid(f.path('watched')), 9)
+        time.sleep(0.3)
+        r = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+        acted = [e for e in r if e['action']]
+        assert [e['name'] for e in acted] == ['watched'] and 'remounted' in acted[0].get('result', ''), r
+        assert any(e['name'] == 'dmg_work' and e.get('damaged') for e in r), r
+        assert f.status('watched')['health'] == 'ok'
+        print('PASS: reaper print gives the 60 s mount watcher and the 15 min reaper; the watcher remounts a dead mount', flush=True)
     finally:
         f.finish()
 
@@ -6533,9 +6543,8 @@ def trash_undelete_expiry(tmp):
         assert f.status('a')['trash_bytes'] > 0
         r = f.wt('undelete', 'a', 'wip.txt', 'a/b/f3.cpp')
         assert (w / 'wip.txt').read_text() == 'agent work\n' and (w / 'a/b/f3.cpp').read_text().endswith('// an edit of a committed file\n')
-        entries = {rel for _, rel, _ in []}
-        kept = sorted(p.relative_to(p.parents[len(p.relative_to(f.uppers / 'a/trash').parts) - 2]).as_posix()
-                      for p in (f.uppers / 'a/trash').rglob('*') if p.is_file())
+        trash = f.uppers / 'a/trash'
+        kept = sorted(Path(*p.relative_to(trash).parts[1:]).as_posix() for p in trash.rglob('*') if p.is_file())
         assert 'over.txt' in kept and 'top.txt' not in kept, kept
         r = f.wt('undelete', 'a', 'top.txt', check=False)
         assert r.returncode == 2 and 'not in the trash' in r.stderr, r.stderr

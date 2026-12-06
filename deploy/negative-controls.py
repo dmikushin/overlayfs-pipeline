@@ -330,6 +330,11 @@ MUTANTS = {
     'r3_branch_is_durable': ('worktree.py', "        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):", "        if self.git('branch', '-a', '--contains', head, check=False).strip():\n            return ''\n        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):", ['space_reaper']),
     'r3_stash_ignored': ('worktree.py', "                return 'a stash'", "                pass", ['space_reaper']),
     'r3_not_rechecked_at_deletion': ('worktree.py', "                        work = self.unfinished_work(wt)  # again, at deletion time (R3b)\n", "                        work = ''\n", ['space_reaper']),
+    'trash_not_mounted': ('worktree.py', "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],\n                 trash=f'{upper_dir}/trash')", "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'])", ['trash_undelete_expiry', 'a0_incident_rm_rf']),
+    'trash_never_expires': ('worktree.py', "            if apply:\n                self.expire_trash(name, hours)\n", "", ['trash_undelete_expiry']),
+    'trash_overwrites': ('worktree.py', "            if os.path.lexists(dst):\n                continue\n            os.makedirs(os.path.dirname(dst), exist_ok=True)", "            os.makedirs(os.path.dirname(dst), exist_ok=True)", ['trash_undelete_expiry']),
+    'watcher_remounts_damaged': ('worktree.py', "            if not os.path.isfile(os.path.join(self.upper_dir(name), 'upper', '.git')):\n                # Damaged (R5)", "            if False:\n                # Damaged (R5)", ['space_reaper']),
+    'watcher_ignores_dead': ('worktree.py', "            state = self.mount_state(wt)\n            if state == 'mounted':\n                continue\n            entry = {'name': name, 'mount': state, 'action': 'remount'}", "            state = self.mount_state(wt)\n            continue\n            entry = {'name': name, 'mount': state, 'action': 'remount'}", ['space_reaper']),
 }
 
 

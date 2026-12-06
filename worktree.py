@@ -1650,6 +1650,33 @@ class Client:
                 return ''
         return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
 
+    def reap_mounts(self, apply):
+        """The cheap part of the reaper (every 60 s): no git, no walk of an
+        upper; only mountinfo and a statvfs probe. A registered worktree whose
+        mount is gone or whose FUSE daemon died (ENOTCONN) is remounted."""
+        out = []
+        for name in self.names():
+            wt = self.wt_path(name)
+            state = self.mount_state(wt)
+            if state == 'mounted':
+                continue
+            entry = {'name': name, 'mount': state, 'action': 'remount'}
+            if not os.path.isfile(os.path.join(self.upper_dir(name), 'upper', '.git')):
+                # Damaged (R5): its upper lost the .git pointer. Remounting
+                # would show a view without its repository; the full reaper
+                # decides (keep the upper with work, or unregister it empty).
+                entry.update(action=None, damaged='upper lost .git; left to the full reaper')
+                out.append(entry)
+                continue
+            if apply:
+                try:
+                    entry['result'] = self.recover(name)
+                except WtError as e:
+                    entry['error'] = str(e)
+                self.audit('reap-mounts', **entry)
+            out.append(entry)
+        return out
+
     def reap(self, apply):
         """The caller's worktree housekeeping (run by its reaper timer):
         broken ones (contents deleted through the mount, registration gone)
@@ -1715,19 +1742,25 @@ class Client:
             out.append(entry)
         return out
 
-    def reaper_units(self, interval):
-        """systemd user units that run `worktree reap --apply` for this
-        project every INTERVAL as the caller."""
+    def reaper_units(self, interval, mounts_interval='60s'):
+        """systemd user units for this project, as the caller: a cheap one
+        (`reap --mounts-only --apply`, every MOUNTS_INTERVAL) that remounts
+        gone or dead mounts, and the full reaper (`reap --apply`, every
+        INTERVAL: idle worktrees, trash expiry, rechain)."""
         exe = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
-        unit = f'overlayfs-pipeline-reap-{self.project}'
         env = ''.join(f'Environment={k}={os.environ[k]}\n' for k in ('BUILD_SNAPSHOTTER_CONTROL', 'OVERLAYFS_PIPELINE_FUSE',
                                                                       'OVERLAYFS_PIPELINE_WT_UPPERS') if os.environ.get(k))
-        service = (f'[Unit]\nDescription=overlayfs-pipeline worktree reaper ({self.project})\n\n[Service]\nType=oneshot\n'
-                   f'WorkingDirectory={self.repo}\n{env}'
-                   f'ExecStart={exe} worktree --project {self.project} reap --apply\n')
-        timer = (f'[Unit]\nDescription=overlayfs-pipeline worktree reaper ({self.project})\n\n[Timer]\n'
-                 f'OnBootSec=2min\nOnUnitInactiveSec={interval}\n\n[Install]\nWantedBy=timers.target\n')
-        return unit, service, timer
+        units = []
+        for suffix, args, every in (('mounts', 'reap --mounts-only --apply', mounts_interval), ('', 'reap --apply', interval)):
+            unit = f'overlayfs-pipeline-reap-{self.project}' + (f'-{suffix}' if suffix else '')
+            what = 'mount watcher' if suffix else 'worktree reaper'
+            service = (f'[Unit]\nDescription=overlayfs-pipeline {what} ({self.project})\n\n[Service]\nType=oneshot\n'
+                       f'WorkingDirectory={self.repo}\n{env}'
+                       f'ExecStart={exe} worktree --project {self.project} {args}\n')
+            timer = (f'[Unit]\nDescription=overlayfs-pipeline {what} ({self.project})\n\n[Timer]\n'
+                     f'OnBootSec=1min\nOnUnitInactiveSec={every}\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n')
+            units.append((unit, service, timer))
+        return units
 
     def recover(self, name):
         """Remount a worktree whose daemon died, or finish or undo an import a
@@ -3052,6 +3085,7 @@ def client_main(argv):
     p.add_argument('--discard-new', action='store_true')
     sub.add_parser('verify')
     p = sub.add_parser('reap'); p.add_argument('--apply', action='store_true')
+    p.add_argument('--mounts-only', action='store_true', help='only remount gone or dead mounts (cheap; every 60 s)')
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
@@ -3142,23 +3176,25 @@ def client_main(argv):
             return 0
         elif args.cmd == 'reap':
             failed = 0
-            for entry in c.reap(args.apply):
+            for entry in (c.reap_mounts(args.apply) if args.mounts_only else c.reap(args.apply)):
                 failed += 'error' in entry
                 print(json.dumps(entry, sort_keys=True), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'reaper':
-            unit, service, timer = c.reaper_units(args.interval)
+            units = c.reaper_units(args.interval)
             if args.what == 'print':
-                print(f'# {unit}.service\n{service}\n# {unit}.timer\n{timer}')
+                for unit, service, timer in units:
+                    print(f'# {unit}.service\n{service}\n# {unit}.timer\n{timer}')
                 return 0
             d = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'systemd', 'user')
             os.makedirs(d, exist_ok=True)
-            for ext, text in (('service', service), ('timer', timer)):
-                write_json_text(os.path.join(d, f'{unit}.{ext}'), text)
-            r = subprocess.run(['systemctl', '--user', 'enable', '--now', f'{unit}.timer'], capture_output=True, text=True)
-            if r.returncode:
-                raise WtError(f'systemctl --user enable --now {unit}.timer failed: {r.stderr.strip()}')
-            print(f'{unit}.timer enabled ({d})')
+            for unit, service, timer in units:
+                for ext, text in (('service', service), ('timer', timer)):
+                    write_json_text(os.path.join(d, f'{unit}.{ext}'), text)
+                r = subprocess.run(['systemctl', '--user', 'enable', '--now', f'{unit}.timer'], capture_output=True, text=True)
+                if r.returncode:
+                    raise WtError(f'systemctl --user enable --now {unit}.timer failed: {r.stderr.strip()}')
+                print(f'{unit}.timer enabled ({d})')
             return 0
         elif args.cmd == 'verify':
             return 1 if c.verify() else 0
