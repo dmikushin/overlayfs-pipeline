@@ -143,6 +143,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return mounted(ctx, args)
 	case "mount-worker-wait":
 		return mountWorkerWait(args)
+	case "build-exec-gate":
+		return buildExecGate(args)
 	case "request-supervisor":
 		return superviseRequest(args)
 	case "init":
@@ -689,10 +691,50 @@ func mounted(ctx context.Context, args []string) error {
 	if _, err := os.Stat(nsenterPath()); err != nil {
 		return fmt.Errorf("mount worker: %s (util-linux) is required to run a project build: %w", nsenterPath(), err)
 	}
-	if err := cmd.Start(); err != nil {
+	// The build command must not run before the worker has joined its mount
+	// namespace: a command that ends at once (`true`) took its namespace
+	// with it, and nsenter failed with "cannot open /proc/N/ns/mnt" (seen
+	// under load). The child is this binary as `build-exec-gate`, which
+	// waits for one byte on a pipe and only then execs the command; the
+	// worker sends it from inside the build's namespace (mount-worker-wait).
+	gateR, gateW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("mount worker: gate pipe: %w", err)
+	}
+	gated := exec.CommandContext(ctx, workerBinary, append([]string{"build-exec-gate", "--", args[3]}, args[4:]...)...)
+	gated.SysProcAttr, gated.Dir, gated.ExtraFiles = cmd.SysProcAttr, cmd.Dir, []*os.File{gateR}
+	gated.Stdin, gated.Stdout, gated.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+	if err := gated.Start(); err != nil {
 		return err
 	}
-	return leaveOldNamespace(cmd.Process.Pid)
+	gateR.Close()
+	// The write end crosses the exec into nsenter and mount-worker-wait
+	// (cleared close-on-exec only now: the child must not hold it).
+	if _, err := unix.FcntlInt(gateW.Fd(), unix.F_SETFD, 0); err != nil {
+		return fmt.Errorf("mount worker: gate pipe: %w", err)
+	}
+	return leaveOldNamespace(gated.Process.Pid, int(gateW.Fd()))
+}
+
+// buildExecGate is the build command's first moment: it waits for the mount
+// worker to have joined the build's mount namespace (one byte on fd 3), then
+// execs the command. Without that byte (the worker died first) it exits 1
+// and the command never runs.
+func buildExecGate(args []string) error {
+	if len(args) < 2 || args[0] != "--" {
+		return usageError{errors.New("build-exec-gate -- COMMAND [ARG...]")}
+	}
+	gate := os.NewFile(3, "gate")
+	var b [1]byte
+	if n, _ := gate.Read(b[:]); n != 1 {
+		return errors.New("build-exec-gate: the mount worker ended before the build could start")
+	}
+	gate.Close()
+	path, err := exec.LookPath(args[1])
+	if err != nil {
+		return err
+	}
+	return unix.Exec(path, args[1:], os.Environ())
 }
 
 // leaveOldNamespace makes the worker (the PID namespace's init) leave the
@@ -710,12 +752,16 @@ func mounted(ctx context.Context, args []string) error {
 // goes at once. A Go process cannot setns(CLONE_NEWNS) itself (its threads
 // share fs state); exec ends every other thread and closes every
 // descriptor marked close-on-exec (all of them above stderr, set above).
-func leaveOldNamespace(child int) error {
+func leaveOldNamespace(child, gate int) error {
+	// Test hook: a slow join (as under load), so the order is what decides.
+	if ms, err := strconv.Atoi(os.Getenv("BUILD_SNAPSHOTTER_TEST_JOIN_DELAY_MS")); err == nil {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
 	// Every descriptor the worker holds into the host tree (the lease: `run`
 	// holds the same lock for the build's life; the worker dies with `run`
 	// by its parent-death signal) is closed by the exec.
 	argv := []string{"nsenter", fmt.Sprintf("--mount=/proc/%d/ns/mnt", child), "--",
-		workerBinary, "mount-worker-wait", strconv.Itoa(child)}
+		workerBinary, "mount-worker-wait", strconv.Itoa(child), strconv.Itoa(gate)}
 	err := unix.Exec(nsenterPath(), argv, os.Environ())
 	return fmt.Errorf("mount worker: exec nsenter into the build's mount namespace: %w", err)
 }
@@ -737,10 +783,14 @@ func nsenterPath() string {
 // left) is killed, as the end of the PID namespace's init did before: the
 // build ends when its command ends.
 func mountWorkerWait(args []string) error {
-	if len(args) != 1 {
-		return usageError{errors.New("mount-worker-wait CHILD")}
+	if len(args) != 2 {
+		return usageError{errors.New("mount-worker-wait CHILD GATE-FD")}
 	}
 	child, err := strconv.Atoi(args[0])
+	if err != nil {
+		return usageError{err}
+	}
+	gateFD, err := strconv.Atoi(args[1])
 	if err != nil {
 		return usageError{err}
 	}
@@ -754,6 +804,13 @@ func mountWorkerWait(args []string) error {
 	if os.Getpid() != 1 {
 		return fmt.Errorf("mount-worker-wait is pid %d, not the init of the build's PID namespace; refusing to run", os.Getpid())
 	}
+	// In the build's mount namespace now: the command may start.
+	gate := os.NewFile(uintptr(gateFD), "gate")
+	if _, err := gate.Write([]byte{1}); err != nil {
+		_ = unix.Kill(child, unix.SIGKILL)
+		return fmt.Errorf("mount-worker-wait: open the build's gate: %w", err)
+	}
+	gate.Close()
 	status := -1
 	for {
 		var ws unix.WaitStatus

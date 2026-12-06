@@ -6159,6 +6159,23 @@ def build_ends_with_its_command(tmp):
 
 
 @scenario
+def review_n1_short_build_command(tmp):
+    """gpt N1: a build command that ends at once (`true`) never fails because the mount worker joined its namespace after it ended: with the join delayed 300 ms (as under load) 20 runs of `true` all succeed."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    f.d.stop()
+    f.d = Daemon(f.p, f.bs, {'BUILD_SNAPSHOTTER_TEST_JOIN_DELAY_MS': '300'})
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    procs = [f.d.client('exec', '-project', 'p', '--', 'true', background=True, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True) for _ in range(20)]
+    results = [(p.wait(), p.stderr.read()) for p in procs]
+    bad = [r for r in results if r[0] != 0]
+    assert not bad, (len(bad), bad[0][1][-400:])
+    print('PASS: 20 builds of `true` with a 300 ms namespace join: all succeed', flush=True)
+    f.d.stop()
+
+
+@scenario
 def build_needs_nsenter(tmp):
     """Without nsenter a project build is refused before it starts, naming it, and leaves no snapshot."""
     f = project_fixture(tmp, maintenance_every=1000)
@@ -7154,7 +7171,10 @@ def review_p2_private_links(tmp):
         # still have their own inode numbers, the same as before.
         e2 = 'examples/deep/x/e2.txt'
         before = {p: (w / p).stat().st_ino for p in (e0, e1, e2)}
+        held = os.open(w / e0, os.O_RDONLY)  # gpt N4: an open fd keeps its st_ino across the copy-up
         os.chmod(w / e0, 0o600)
+        assert os.fstat(held).st_ino == before[e0], (os.fstat(held).st_ino, before[e0])
+        os.close(held)
         with open(w / e1, 'a') as fh:
             fh.write('more\n')
         after = {p: (w / p).stat() for p in (e0, e1, e2)}

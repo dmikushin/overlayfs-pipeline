@@ -381,6 +381,8 @@ MUTANTS = {
     'b1b_copyup_shares_ino': ('third_party/fuse-overlayfs/src/overlay.rs', "            && (node.layer_idx != 0 || st.st_nlink == 1)", "            && node.layer_idx != 0", ['review_p2_private_links']),
     'r4_no_recover_step': ('worktree.go', 'range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}}', 'range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}}', ['review_store_kill_points']),
     'r4_no_round_at_start': ('worktree.go', "		for first := true; ; first = false {\n			if !first {", "		for first := false; ; first = false {\n			if !first {", ['review_store_kill_points']),
+    # gpt on 5463a2d: N1 a build command could end before the worker joined its namespace.
+    'n1_no_gate': ('main.go', "	if n, _ := gate.Read(b[:]); n != 1 {", "	if n := 1; n != 1 {", ['review_n1_short_build_command']),
 }
 
 
