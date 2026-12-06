@@ -173,3 +173,31 @@ func TestTailBuffer(t *testing.T) {
 		t.Fatal("a write larger than the cap did not keep its last bytes")
 	}
 }
+
+// gpt P2: a write that races the flush at process end (a daemon goroutine
+// logging while the daemon stops) must not panic with "send on closed
+// channel".
+func TestAsyncWriterWriteAfterFlush(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		var out bytes.Buffer
+		w := newAsyncWriter("test", &out, 4)
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = w.Write([]byte("line\n"))
+				}
+			}
+		}()
+		time.Sleep(time.Millisecond)
+		w.flush()
+		_, _ = w.Write([]byte("after the flush\n"))
+		close(stop)
+		<-done
+	}
+}

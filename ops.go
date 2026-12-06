@@ -316,6 +316,7 @@ type asyncWriter struct {
 	mu       sync.Mutex
 	partial  []byte
 	decisive [][]byte
+	closed   bool // set by flush under mu: a later Write queues nothing
 }
 
 const keptLines = 64
@@ -358,12 +359,19 @@ func (w *asyncWriter) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	w.mu.Unlock()
+	// Queued under mu: flush closes the queue under mu, so a write racing
+	// the process's end (a daemon goroutine logging while it stops) cannot
+	// send on the closed channel (gpt P2: that panic was seen at a stop).
+	if w.closed {
+		w.mu.Unlock()
+		return len(p), nil
+	}
 	select {
 	case w.queue <- bytes.Clone(p):
 	default:
 		w.dropped.Add(1)
 	}
+	w.mu.Unlock()
 	return len(p), nil
 }
 
@@ -372,7 +380,10 @@ func (w *asyncWriter) Write(p []byte) (int, error) {
 // the process ends, holding no lock.
 func (w *asyncWriter) flush() {
 	w.once.Do(func() {
+		w.mu.Lock()
+		w.closed = true
 		close(w.queue)
+		w.mu.Unlock()
 		<-w.done
 		if n := w.dropped.Load(); n > 0 {
 			auditLogger.Warn("client output dropped", "stream", w.name, "writes", n)
