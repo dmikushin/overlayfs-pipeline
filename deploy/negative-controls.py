@@ -324,6 +324,8 @@ MUTANTS = {
     'space_s1_objects_kept': ('worktree.py', "                    if st.st_nlink == 1 or '.tmp-' in n:", "                    if '.tmp-' in n:", ['space_blob_store']),
     'space_s1_dedup_noop': ('worktree.py', "                                os.link(obj, tmp)\n                                os.rename(tmp, full)", "                                pass", ['space_blob_store']),
     'space_s1_links_compared': ('worktree.py', "            if a[:6] != b[:6] or (p in upper_served and a[7] != b[7]):", "            if a[:6] != b[:6] or a[7] != b[7]:", ['worktree_import']),
+    'space_s4_no_identity_check': ('worktree.py', "        if differ:\n            self.svc('unregister', name=name + '.rechain')", "        if False:\n            self.svc('unregister', name=name + '.rechain')", ['space_rechain']),
+    'space_s4_no_switch': ('worktree.py', "        self.svc('switch', name=name)\n", "", ['space_rechain']),
 }
 
 

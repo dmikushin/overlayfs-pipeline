@@ -37,8 +37,8 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch)$`)
 )
 
 func worktreeScript() (string, error) {

@@ -715,6 +715,57 @@ class Chain:
             os.close(fd)
         return [{'chain': cid, 'oid': oid, 'layers': c['layers'], 'lowers': self.lowers(c)}]
 
+    def op_rechain(self, args):
+        """A chain of BASE on the published tip's newest base (S4): when the
+        caller's worktree NAME is registered on a chain over an older base,
+        a delta from the tip's chain to BASE is built (verified like any
+        layer) and held for the caller as NAME.rechain until `switch` (or
+        `unregister` of NAME.rechain). Returns the chain, or the current one
+        when it already lies on the newest base."""
+        if not (args.name and args.base):
+            raise WtError('rechain requires -name and -base')
+        oid = self.resolve(args.base)
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            current = reg.get(f'{self.uid}/{args.name}')
+            tip = self.published()
+            tipchain = self.chain_for(tip) if tip else None
+            chains = self.chains()
+            if current is None or tipchain is None or current['chain'] not in chains:
+                raise WtError(f'{args.name}: no registered chain or no published chain to rechain onto')
+            newest = tipchain[1]['layers'][0]
+            if chains[current['chain']]['layers'][0] == newest:
+                c = chains[current['chain']]
+                return [{'chain': current['chain'], 'changed': False, 'layers': c['layers'], 'lowers': self.lowers(c)}]
+            if oid == tip:
+                cid, c = tipchain
+            else:
+                below = tipchain[1]['layers']
+                lname = f'delta-{tip}-{oid}'
+                self.add_layer(below, lname, tip, oid)
+                cid = self.save_chain(oid, below + [lname])
+                c = self.chains()[cid]
+            self.register(args.name + '.rechain', oid, cid)
+            return [{'chain': cid, 'changed': True, 'old_chain': current['chain'], 'layers': c['layers'],
+                     'lowers': self.lowers(c)}]
+        finally:
+            os.close(fd)
+
+    def op_switch(self, args):
+        """Move the caller's worktree NAME onto the chain held as NAME.rechain."""
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            new = reg.pop(f'{self.uid}/{args.name}.rechain', None)
+            if new is None or f'{self.uid}/{args.name}' not in reg:
+                raise WtError(f'{args.name}: no rechain held')
+            reg[f'{self.uid}/{args.name}'] = {**new, 'name': args.name}
+            write_json(os.path.join(self.root, 'registry.json'), reg)
+            return [reg[f'{self.uid}/{args.name}']]
+        finally:
+            os.close(fd)
+
     def op_register(self, args):
         if not (args.name and args.base and args.chain):
             raise WtError('register requires -name, -base and -chain')
@@ -1516,16 +1567,21 @@ class Client:
                 action = 'remove-idle' if not held else None
                 if held:
                     rec['idle'] = f'idle but held by {", ".join(held)}'
+            if action is None and health == 'ok' and not self.holders_any_ns(wt):
+                action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
             entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
             if action and apply:
                 try:
                     if action == 'remount':
                         entry['result'] = self.recover(name)
+                    elif action == 'rechain':
+                        entry['result'] = self.remount(name, rechain=True)
                     else:
                         self.remove(name, discard=True)
                         entry['result'] = 'removed'
                 except WtError as e:
-                    entry['error'] = str(e)
+                    # A refused rechain is an outcome, not a failure.
+                    entry['refused' if action == 'rechain' else 'error'] = str(e)
                 self.audit('reap', **entry)
             out.append(entry)
         return out
@@ -1595,7 +1651,50 @@ class Client:
             raise WtError(f'{wt} remounted (was {state}) but: {"; ".join(problems)}')
         return f'remounted (was {state})'
 
-    def remount(self, name):
+    def rechain(self, name, m, wt):
+        """Move the worktree onto a chain of the same commit over the newest
+        base, so its old base can go (S4). Allowed only when nothing in its
+        view changes: every path the chain serves (not in the upper) must be
+        the same file, kind, mode and mtime in the new chain (with the blob
+        store an unchanged file is the same object, the same inode); else the
+        new chain is released and the worktree stays."""
+        got = self.svc('rechain', name=name, base=m['base'])[0]
+        if not got['changed']:
+            return 'already on the newest base'
+        upper = os.path.join(self.upper_dir(name), 'upper')
+        served = lambda lowers: {p: v for p, v in merged_view([upper] + lowers).items()
+                                 if not v[1].startswith(upper + '/')}
+        old, new = served(m['lowers']), served(got['lowers'])
+
+        def ident(full):
+            st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                return ('l', os.readlink(full))  # tools follow a link; its own mtime is the layer's
+            return (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ino)
+        differ = sorted(p for p in set(old) | set(new)
+                        if p not in old or p not in new or (old[p][0] != 'd' and ident(old[p][1]) != ident(new[p][1])))
+        if differ:
+            self.svc('unregister', name=name + '.rechain')
+            self.audit('rechain-refused', name=name, differences=differ[:20])
+            raise WtError(f'{wt}: the chain over the newest base would change {len(differ)} served paths '
+                          f'(e.g. {differ[:3]}); it stays on its chain')
+        before = self.snapshot(wt, self.git)
+        self.detach_and_wait(wt)
+        self.mount(wt, got['lowers'], self.upper_dir(name))
+        after = self.snapshot(wt, self.git)
+        bad = [k for k in before if before[k] != after[k]]
+        if bad:
+            self.detach_and_wait(wt)
+            self.mount(wt, m['lowers'], self.upper_dir(name))
+            self.svc('unregister', name=name + '.rechain')
+            raise WtError(f'{wt}: git state differs on the new chain: {bad}; the old chain is mounted again')
+        self.svc('switch', name=name)
+        m.update(chain=got['chain'], lowers=got['lowers'])
+        self.write_meta(name, m)
+        self.audit('rechain', name=name, old_chain=got.get('old_chain'), chain=got['chain'])
+        return f'rechained onto {got["chain"]} (was {got.get("old_chain")})'
+
+    def remount(self, name, rechain=False):
         """Serve a mounted worktree with the configured fuse-overlayfs (wt's
         remount): detach lazily, wait for the old daemon's exit, mount again over
         the same layers, and prove that git sees the same state."""
@@ -1610,6 +1709,8 @@ class Client:
         held = self.holders_any_ns(wt)
         if held:
             raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
+        if rechain:
+            return self.rechain(name, m, wt)
         exe = self.fuse_selftest()
         pid = self.daemon_of(wt)
         old_exe = os.readlink(f'/proc/{pid}/exe') if pid else None
@@ -2813,6 +2914,7 @@ def client_main(argv):
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
     p = sub.add_parser('remount'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
+    p.add_argument('--rechain', action='store_true', help='move onto a chain over the newest base when the view stays the same')
     p = sub.add_parser('unimport'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p.add_argument('--discard-new', action='store_true')
     sub.add_parser('verify')
@@ -2862,7 +2964,7 @@ def client_main(argv):
             failed = 0
             for n in (c.names() if args.all else [args.name]):
                 try:
-                    print(json.dumps({'name': n, 'result': c.remount(n)}), flush=True)
+                    print(json.dumps({'name': n, 'result': c.remount(n, args.rechain)}), flush=True)
                 except WtError as e:
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)

@@ -6199,7 +6199,7 @@ def space_reaper(tmp):
         try:
             plan = {e['name']: e for e in map(json.loads, f.wt('reap').stdout.splitlines())}
             assert plan['rmrf']['action'] == 'discard' and plan['dead']['action'] == 'remount', plan
-            assert plan['idle']['action'] == 'remove-idle' and plan['work']['action'] is None and plan['held']['action'] is None, plan
+            assert plan['idle']['action'] == 'remove-idle' and plan['work']['action'] == 'rechain' and plan['held']['action'] is None, plan
             assert f.path('idle').exists(), 'the plan acted'
             ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines())}
             assert ls['work']['idle'].startswith('idle-with-work'), ls['work']
@@ -6311,6 +6311,64 @@ def space_blob_store(tmp):
         assert (f.path('b') / 'examples/deep/x/e3.txt').read_text() == 'e' * 4096 and f.status('b')['health'] == 'ok'
         assert f.git(f.path('b'), 'status', '--porcelain') == ''
         print(f'PASS: dedup re-links old layers in place: {undup} -> {r[0]["bytes_after"]} bytes, chains verify, a mounted worktree reads the same', flush=True)
+    finally:
+        f.finish()
+
+
+
+@scenario
+def space_rechain(tmp):
+    """S4: a worktree on an old base moves onto a chain of the same commit over the newest base (remount --rechain) when no served file changes; its git state stays, its old base is collected; a worktree whose served files would change stays."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'old')
+        w = f.path('old')
+        (w / 'mine.txt').write_text('agent work\n')
+        old_chain = f.status('old')['chain']
+        old_base = json.loads((f.uppers / 'old/meta.json').read_text())['lowers'][-1]
+        f.publish(lambda u: ((u / 'big3.bin').write_bytes(os.urandom(1200_000)), (u / 'top.txt').write_text('moved on\n')), 'moved on')
+        assert f.chain('compact')[0]['compacted']
+        before = git_state(w), tree_content(w)
+        r = f.wt('remount', 'old', '--rechain')
+        assert 'rechained onto' in r.stdout, r.stdout
+        st = f.status('old')
+        assert st['chain'] != old_chain and st['health'] == 'ok' and (git_state(w), tree_content(w)) == before
+        f.chain('gc', '-apply')
+        assert not os.path.exists(old_base), 'the old base was kept'
+        assert all(x['verify'] == 'ok' for x in f.chain('verify'))
+        print('PASS: remount --rechain moves the worktree onto the newest base with the same view and git state; its old base is collected', flush=True)
+        r = f.wt('remount', 'old', '--rechain')
+        assert 'already on the newest base' in r.stdout, r.stdout
+        print('PASS: a second rechain is a no-op', flush=True)
+        # A worktree whose served files are not the same objects as in the new
+        # chain (a layer from before the blob store) stays where it is.
+        f.wt('create', 'pre')
+        pre_lowers = json.loads((f.uppers / 'pre/meta.json').read_text())['lowers']
+        f.publish(lambda u: (u / 'top.txt').write_text('again\n'), 'again')
+        f.chain('compact')
+        if not f.chain('compact')[0].get('compacted'):
+            f.publish(lambda u: (u / 'big4.bin').write_bytes(os.urandom(1200_000)), 'big4')
+            assert f.chain('compact')[0]['compacted']
+        victim = Path(pre_lowers[-1]) / 'a/b/f1.cpp'
+        data, st0 = victim.read_bytes(), victim.stat()
+        copy = victim.with_name('f1.cpp.copy')
+        copy.write_bytes(data)
+        os.chmod(copy, stat.S_IMODE(st0.st_mode))
+        os.utime(copy, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+        os.rename(copy, victim)
+        pre_chain = f.status('pre')['chain']
+        r = f.wt('remount', 'pre', '--rechain', check=False)
+        assert r.returncode == 1 and 'would change 1 served paths' in r.stdout and 'a/b/f1.cpp' in r.stdout, (r.returncode, r.stdout)
+        assert f.status('pre')['chain'] == pre_chain and f.status('pre')['health'] == 'ok'
+        assert not [e for e in f.chain('list') if e['name'].endswith('.rechain')], f.chain('list')
+        print('PASS: a worktree whose served files would change (another inode) stays on its chain; the held new chain is released', flush=True)
+        # The reaper rechains unheld healthy worktrees.
+        f.wt('create', 'r2', '--base', f.git(f.user, 'rev-parse', 'HEAD~2'))
+        f.publish(lambda u: (u / 'big5.bin').write_bytes(os.urandom(1200_000)), 'big5')
+        assert f.chain('compact')[0]['compacted']
+        rr = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+        assert 'rechained onto' in rr['r2'].get('result', ''), rr['r2']
+        print('PASS: reap --apply rechains an unheld healthy worktree', flush=True)
     finally:
         f.finish()
 
