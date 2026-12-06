@@ -429,7 +429,7 @@ def run(name, work, src, binary_dir):
             target = work / 'cargo-target' / name
             build = subprocess.run(['cargo', 'build', '--release', '--locked', '--offline'], cwd=tree / fork, stdout=out, stderr=out,
                                    env=dict(os.environ, CARGO_TARGET_DIR=str(target),
-                                            CARGO_HOME=os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/cargo-home')))
+                                            CARGO_HOME=os.environ.get('CARGO_HOME_OVERRIDE') or os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/cargo-home')))
             if build.returncode:
                 return name, 'ERROR', f'fork build failed, see {log}'
             fuse = target / 'release/fuse-overlayfs'
