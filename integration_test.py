@@ -1799,6 +1799,13 @@ def review_r9_release_manifest(tmp):
     assert r.returncode != 0 and 'overlay-land.sh' in r.stderr, (r.returncode, r.stderr)
     assert not (prefix / 'current').exists(), 'a tampered release was activated'
     print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
+    # nmcensus is an optional tool: only --tool nmcensus installs it (and lists it in SHA256SUMS).
+    assert not (release / 'nmcensus.sh').exists() and 'nmcensus' not in (release / 'SHA256SUMS').read_text()
+    r = subprocess.run([install, '--tool', 'nmcensus', Path(tmp) / 'prefix2'], text=True, capture_output=True)
+    good(r)
+    rel2 = Path(r.stdout.split()[0]).parent
+    assert (rel2 / 'nmcensus.sh').exists() and (rel2 / 'nmcensus.py').exists() and 'nmcensus.py' in (rel2 / 'SHA256SUMS').read_text()
+    print('PASS: nmcensus is installed only with --tool nmcensus', flush=True)
 
 
 @scenario
@@ -2044,8 +2051,16 @@ def review_u2_reap_after_daemon_kill(tmp):
     f.d.proc.send_signal(signal.SIGKILL)
     f.d.proc.wait()
     client.wait(30)
-    wait_for(lambda: not [pid for pid in processes_mentioning(str(f.tmp)) if pid != f.d.proc.pid and b'sleep' in Path(f'/proc/{pid}/cmdline').read_bytes()]
-             , 'request processes survived the daemon', 15)
+    def sleepers():
+        out = []
+        for pid in processes_mentioning(str(f.tmp)):
+            try:  # a process may end between the listing and this read (MiniMax c)
+                if pid != f.d.proc.pid and b'sleep' in Path(f'/proc/{pid}/cmdline').read_bytes():
+                    out.append(pid)
+            except OSError:
+                pass
+        return out
+    wait_for(lambda: not sleepers(), 'request processes survived the daemon', 15)
     f.d = Daemon(f.p, f.bs)  # no request: only the daemon's start can trigger the reclaim
     deadline = time.monotonic() + 5
     while any(n.startswith('build-') for n in f.p.names()) and time.monotonic() < deadline:
@@ -4473,6 +4488,20 @@ def worktree_gc_and_compaction(tmp):
         f.finish()
 
 
+def sudo_retrying_passwd_lock(argv, check=True):
+    """useradd/userdel through sudo, retried while another one holds the
+    passwd lock (parallel suites: "cannot lock /etc/passwd; try again later",
+    MiniMax b); any other failure is final."""
+    for _ in range(100):
+        r = subprocess.run(['sudo', '-n', *argv], capture_output=True, text=True)
+        if r.returncode == 0 or 'cannot lock' not in r.stderr:
+            break
+        time.sleep(0.2)
+    if check:
+        assert r.returncode == 0, (argv, r.returncode, r.stderr)
+    return r
+
+
 @scenario
 def worktree_squash_foreign_lower(tmp):
     """Over lowers owned by another uid, writes work only with squash_to_uid/gid (sudo, disposable user)."""
@@ -4483,7 +4512,7 @@ def worktree_squash_foreign_lower(tmp):
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for a disposable user')
     f = WorktreeFixture(tmp)
-    subprocess.run(['sudo', '-n', '/usr/bin/useradd', '-r', '-M', '-s', '/usr/bin/nologin', user], check=True)
+    sudo_retrying_passwd_lock(['/usr/bin/useradd', '-r', '-M', '-s', '/usr/bin/nologin', user])
     try:
         f.chain('ensure')
         w = f.path('sq')
@@ -4522,7 +4551,7 @@ def worktree_squash_foreign_lower(tmp):
     finally:
         f.finish()
         subprocess.run(['sudo', '-n', '/usr/bin/chown', '-R', f'{os.getuid()}:{os.getgid()}', f.layers], check=False)
-        subprocess.run(['sudo', '-n', '/usr/bin/userdel', user], check=False)
+        sudo_retrying_passwd_lock(['/usr/bin/userdel', user], check=False)
 
 
 def legacy_fixture(f):
@@ -6387,13 +6416,14 @@ def space_reaper(tmp):
 
 @scenario
 def engine_has_no_project_identifiers(tmp):
-    """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) names a project. A guard for a deny-list; it does not replace the review."""
-    deny = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc')
+    """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) names a project, a build system (cmake, ninja, ccache) or a platform artefact (.obj). A guard for a deny-list; it does not replace the review."""
+    # Project names, and build systems or artefacts of particular projects.
+    deny = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc', 'cmake', 'ninja', r'\.obj\b', 'ccache')
     here = Path(__file__).resolve().parent
     sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'overlay-land.sh', here / 'install.sh'] +
                      list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')))
     found = [f'{p.name}:{i}: {line.strip()[:100]}' for p in sources
-             for i, line in enumerate(p.read_text().splitlines(), 1) if any(d in line.lower() for d in deny)]
+             for i, line in enumerate(p.read_text().splitlines(), 1) if any(re.search(d, line.lower()) for d in deny)]
     assert not found, found
     print(f'PASS: no project identifier ({", ".join(deny)}) in {len(sources)} engine sources', flush=True)
 
@@ -6933,7 +6963,7 @@ def trash_bounds_and_safety(tmp):
 
 @scenario
 def review_e1_trash(tmp):
-    """E1 (review of 107baa7): `rm -rf src build` with build output larger than trash_max keeps every deleted source restorable, and the watcher forwards every eviction into the service's log."""
+    """E1 (review of 107baa7), the R6 bound: a file of S bytes is restorable while the trash entries no larger than S (itself included) total at most trash_max: `rm -rf src build` with build output larger than trash_max keeps every deleted source restorable, and the watcher forwards every eviction into the service's log."""
     cap = 20000000
     f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.0001\n  trash_max_bytes: {cap}\n')
     try:
@@ -7457,7 +7487,9 @@ def harness_fixture_guard(tmp):
     (stale / '.owner').write_text(json.dumps({'pid': dead.pid, 'start': 'gone'}))
     os.utime(stale, (time.time() - 120, time.time() - 120))
     r = subprocess.run(me + ['-k', 'harness_probe_mount'], capture_output=True, text=True)
-    assert r.returncode == 0 and 'swept_fixtures=' in r.stdout and not stale.exists(), (r.stdout[-300:], stale.exists())
+    # Swept by this run or by a concurrent suite's start (MiniMax a): only
+    # that it is gone, with its mount, is the property.
+    assert r.returncode == 0 and not stale.exists(), (r.stdout[-300:], stale.exists())
     print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
 
 

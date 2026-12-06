@@ -134,45 +134,39 @@ fi
 layers_dir=/var/lib/$name-layers
 planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot"
 
-# Fixture project: two sources, a ninja manifest committed as tools/ninja.in,
-# its own seed (configure + build) and verify (build the named objects)
-# scripts, and a target `gate` that blocks (a command list, so the shell stays
-# and its command line carries the marker selftest-gate).
+# Fixture project: two sources, a plain sh build (tools/build.sh: a source
+# target is checked and copied to build/<source>.out; `all` builds both; `gate`
+# blocks, as a shell whose command line carries the marker selftest-gate), its
+# seed (build all) and verify (build the named targets) scripts.
 fixture=$work/src
 git init -q -b main "$fixture"
 mkdir -p "$fixture/src" "$fixture/tools"
 printf 'a1\n' >"$fixture/src/a.c"
 printf 'b1\n' >"$fixture/src/b.c"
 printf 'build/\n' >"$fixture/.gitignore"
-cat >"$fixture/tools/ninja.in" <<'NINJA'
-rule regen
-  command = touch $out
-build build.ninja: regen
-rule check
-  command = ! grep -q BROKEN $in && cp $in $out
-build src/a.c.o: check ../../src/a.c
-build src/b.c.o: check ../../src/b.c
-build all: phony src/a.c.o src/b.c.o
-rule hold
-  command = sleep 600; true selftest-gate
-build gate: hold
-NINJA
+cat >"$fixture/tools/build.sh" <<'BUILD'
+#!/bin/sh
+set -eu
+for t in "$@"; do
+    case $t in
+    all) "$0" src/a.c src/b.c ;;
+    src/*.c) ! grep -q BROKEN "$t"; mkdir -p build/src; cp "$t" "build/$t.out" ;;
+    gate) sh -c 'sleep 600; true selftest-gate' ;;
+    *) echo "build: unknown target $t" >&2; exit 1 ;;
+    esac
+done
+BUILD
 cat >"$fixture/tools/pipeline-seed.sh" <<'SEED'
 #!/bin/sh
 set -eu
-mkdir -p build/host
-cp tools/ninja.in build/host/build.ninja
-ninja -C build/host all
+tools/build.sh all
 SEED
 cat >"$fixture/tools/pipeline-verify.sh" <<'VERIFY'
-#!/usr/bin/env bash
-set -euo pipefail
-targets=()
-for target; do case $target in *.c) targets+=("$target.o") ;; *) targets+=("$target") ;; esac; done
-ninja -C build/host build.ninja >/dev/null
-ninja -C build/host "${targets[@]}"
+#!/bin/sh
+set -eu
+tools/build.sh "$@"
 VERIFY
-chmod +x "$fixture/tools/pipeline-seed.sh" "$fixture/tools/pipeline-verify.sh"
+chmod +x "$fixture/tools/build.sh" "$fixture/tools/pipeline-seed.sh" "$fixture/tools/pipeline-verify.sh"
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" add -A
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" -c user.name=t -c user.email=t@t commit -qm base
 cat >"$work/p.yml" <<YML
