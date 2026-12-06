@@ -274,6 +274,7 @@ class Chain:
         self.fault = env.get('WTP_TEST_FAULT', '')
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
+        self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
         # ExecStartPre), so this and every directory below it stay in the
@@ -634,7 +635,8 @@ class Chain:
     # -- operations
     def op_info(self, args):
         return [{'project': self.project, 'repo': self.repo, 'ref': self.ref, 'published': self.published(),
-                 'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root}]
+                 'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
+                 'idle_reap_hours': self.idle_reap_hours}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1159,6 +1161,7 @@ class Client:
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
         self.ensure_uppers()
+        self.admit_space()
         tip = self.fetch_published()
         base = self.git('rev-parse', '--verify', f'{base_rev or tip}^{{commit}}').strip()
         chain = self.svc('ensure', base=base, name=name)[0]
@@ -1199,6 +1202,19 @@ class Client:
             raise
         self.audit('create', name=name, base=base, chain=chain['chain'], worktree=wt)
         return wt, base, chain
+
+    def admit_space(self):
+        """Refuse a new worktree (exit 75) while the worktree root's file
+        system has less free space than the service's min_free_bytes: a full
+        /dev/shm stops every build and worktree on the host."""
+        st = os.statvfs(self.info['root'])
+        free = st.f_bavail * st.f_frsize
+        need = int(self.info.get('min_free') or 0)
+        if os.environ.get('OVERLAYFS_PIPELINE_TEST_FREE_BYTES'):
+            free = int(os.environ['OVERLAYFS_PIPELINE_TEST_FREE_BYTES'])
+        if free < need:
+            raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
+                          'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
 
     def remove(self, name, discard=False):
         wt, upper = self.wt_path(name), self.upper_dir(name)

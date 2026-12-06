@@ -61,6 +61,10 @@ type worktreeSpec struct {
 	Root  string `yaml:"root"`  // where mountpoints are created; under config project_paths
 	Name  string `yaml:"name"`  // mountpoint name pattern, exactly one {name}, no "/"
 	Quota string `yaml:"quota"` // optional: bytes of the project's lower layers
+	// IdleReapHours: a worktree nobody holds whose upper did not change for
+	// that long and that has no uncommitted or unpublished work is removed by
+	// its owner's reaper (`worktree reap`); 0: never.
+	IdleReapHours float64 `yaml:"idle_reap_hours"`
 }
 
 type landingSpec struct {
@@ -163,6 +167,9 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			if _, err := parseSize(w.Quota); err != nil {
 				problems = append(problems, fmt.Sprintf("worktree.quota: %v", err))
 			}
+		}
+		if w.IdleReapHours < 0 {
+			problems = append(problems, "worktree.idle_reap_hours must not be negative (0: never)")
 		}
 	}
 	if l := file.Landing; l != nil {

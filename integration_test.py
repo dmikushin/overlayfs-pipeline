@@ -6163,6 +6163,22 @@ def build_needs_nsenter(tmp):
     f.d.stop()
 
 
+
+# ------------------------------------------------- space round
+@scenario
+def space_create_admission(tmp):
+    """S3: worktree create is refused (75) when the worktree root's free space is under min_free_bytes, naming the free bytes and the remedy; nothing is left."""
+    f = WorktreeFixture(tmp)
+    try:
+        r = f.wt('create', 'nospace', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '1000'}, check=False)
+        assert r.returncode == 75 and '1000 bytes free, under min_free_bytes' in r.stderr and 'reap' in r.stderr, (r.returncode, r.stderr[-300:])
+        assert not f.path('nospace').exists() and 'nospace' not in {e['name'] for e in f.chain('list')}
+        f.wt('create', 'space')
+        print('PASS: create is refused with 75 under min_free_bytes (free bytes and remedy named), allowed above it', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
