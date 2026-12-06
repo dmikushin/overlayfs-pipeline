@@ -38,8 +38,12 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event)$`)
+	// A client's worktree events the service records in its own log (the
+	// record; the client's audit.jsonl is the user's copy).
+	clientEvent = regexp.MustCompile(`^(trash-evicted)$`)
+	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
 )
 
 func worktreeScript() (string, error) {
@@ -69,9 +73,18 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
+	}
+	if op == "event" {
+		if !clientEvent.MatchString(event) || !worktreeName.MatchString(wtName) {
+			return usageError{fmt.Errorf("wtchain -op event needs -name and -event matching %s", clientEvent)}
+		}
+		uid := os.Getenv(peerUIDEnv)
+		logger.Info("worktree client event", "project", name, "peer_uid", uid, "name", wtName, "event", event,
+			"entry", entry, "bytes", bytes)
+		return nil
 	}
 	p, err := loadProject(cfg, name)
 	if err != nil {

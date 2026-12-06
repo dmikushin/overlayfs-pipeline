@@ -1126,10 +1126,27 @@ class Client:
             return json.load(f)
 
     def names(self):
+        """The caller's worktrees: directories whose meta.json names them
+        (a frozen <name>.reaping-PID or a parked orphan carries the meta of
+        its worktree, not its own name)."""
         if not os.path.isdir(self.uppers):
             return []
-        return sorted(n for n in os.listdir(self.uppers)
-                      if os.path.exists(os.path.join(self.uppers, n, 'meta.json')))
+        out = []
+        for n in os.listdir(self.uppers):
+            try:
+                with open(os.path.join(self.uppers, n, 'meta.json')) as f:
+                    if json.load(f).get('name') == n:
+                        out.append(n)
+            except (OSError, ValueError):
+                continue
+        return sorted(out)
+
+    def orphans(self):
+        """Uppers parked by the reaper (<name>.orphan-<time>): work no worktree
+        shows; copy what is needed out of them, then delete them."""
+        if not os.path.isdir(self.uppers):
+            return []
+        return sorted(n for n in os.listdir(self.uppers) if '.orphan-' in n and os.path.isdir(os.path.join(self.uppers, n)))
 
     def fetch_published(self):
         """The published line's objects into the user's repository (FETCH_HEAD, as `land` does)."""
@@ -1748,22 +1765,38 @@ class Client:
                 return 'a stash' + ('' if mine else ' of unknown origin (its base is in no durable ref)')
         if not contained(head):
             return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
+        # Commits only the worktree's HEAD reflog still reaches (amended,
+        # reset away) are work until they expire (E3).
+        for oid in dict.fromkeys(self.git('reflog', 'show', '--format=%H', '-n', '1000', 'HEAD', cwd=wt, env=env,
+                                          check=False).split()):
+            if not contained(oid):
+                return f'a commit {oid[:12]} only the reflog of HEAD reaches'
         # Per-worktree refs (T6): refs/worktree/* exist only here.
         for line in self.git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/worktree', cwd=wt, env=env).splitlines():
             oid, ref = line.split(' ', 1)
             if not contained(oid):
                 return f'{ref} ({oid[:12]}) is in no durable ref'
-        # The worktree's own submodule repositories (T6): a commit there that
-        # no remote-tracking ref of that repository holds exists nowhere else.
+        # The worktree's own submodule repositories (T6, E3): every commit its
+        # refs, HEAD and reflog reach must be in what its remote (by URL, via
+        # ls-remote; a local refs/remotes/* is not evidence) has.
         modules = os.path.join(gitdir, 'modules')
         for dirpath, dirnames, filenames in os.walk(modules) if os.path.isdir(modules) else []:
             if 'HEAD' in filenames and 'objects' in dirnames:
                 dirnames[:] = [d for d in dirnames if d == 'modules']
+                rel = os.path.relpath(dirpath, modules)
+                url = run_git(dirpath, 'config', '--get', 'remote.origin.url', check=False).strip()
+                remote = []
+                if url:
+                    r = subprocess.run(['git', '-C', dirpath, 'ls-remote', url], capture_output=True, text=True)
+                    remote = [l.split('\t')[0] for l in r.stdout.splitlines()] if r.returncode == 0 else []
                 local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()
+                local += run_git(dirpath, 'reflog', '--format=%H', '-n', '1000', check=False).split()
                 head_oid = run_git(dirpath, 'rev-parse', '--verify', '-q', 'HEAD', check=False).strip()
-                for oid in set(local + ([head_oid] if head_oid else [])):
-                    if not run_git(dirpath, 'branch', '-r', '--contains', oid, check=False).strip():
-                        return f'a commit {oid[:12]} of the submodule repository {os.path.relpath(dirpath, modules)} is on no remote'
+                for oid in dict.fromkeys(local + ([head_oid] if head_oid else [])):
+                    on_remote = any(subprocess.run(['git', '-C', dirpath, 'merge-base', '--is-ancestor', oid, r],
+                                                   capture_output=True).returncode == 0 for r in remote)
+                    if not on_remote:
+                        return f'a commit {oid[:12]} of the submodule repository {rel} is not on its remote ({url or "none"})'
         return ''
 
     @holding_name_lock(0)
@@ -1862,10 +1895,23 @@ class Client:
         return done
 
     def restore_one(self, j, e, name, aside, upper_dir, done):
+        if j['phase'] == 'parked':
+            return done  # recorded: the journal stays with its orphan
         if j['phase'] == 'frozen':
             if os.path.isdir(aside) and not os.path.exists(upper_dir):
                 os.rename(aside, upper_dir)
-            done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
+                done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
+            elif os.path.isdir(aside):
+                # The name was used again meanwhile (E2): the frozen upper is
+                # parked as an orphan, listed by worktree ls; the journal stays.
+                orphan = os.path.join(self.uppers, f'{name}.orphan-{datetime.datetime.now():%Y%m%d-%H%M%S}')
+                os.rename(aside, orphan)
+                write_json(os.path.join(self.uppers, e), {**j, 'phase': 'parked', 'orphan': orphan})
+                done.append({'name': name, 'action': 'restore', 'restored': f'parked as {orphan} (the name is in use again)'})
+                self.audit('reaping-restored', **done[-1])
+                return done
+            else:
+                done.append({'name': name, 'action': 'restore', 'restored': 'nothing to put back (the frozen upper is gone)'})
         else:
             wt = j['worktree']
             self.git('worktree', 'unlock', wt, check=False)
@@ -1880,6 +1926,26 @@ class Client:
         self.audit('reaping-restored', **done[-1])
         return done
 
+    def forward_evictions(self, name):
+        """Evictions the mount made to stay within trash_max (its trash.log):
+        recorded in the service's log (the record) and the caller's audit log,
+        then the log is cleared."""
+        log = os.path.join(self.upper_dir(name), 'trash.log')
+        if not os.path.exists(log):
+            return
+        for line in open(log).read().splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            self.audit('trash-evicted', name=name, **ev)
+            try:
+                self.svc('event', name=name, event='trash-evicted', entry=str(ev.get('evicted', '')),
+                         bytes=str(ev.get('bytes', 0)))
+            except WtError as e:
+                print(f'worktree: recording an eviction in the service log failed: {e}', file=sys.stderr)
+        os.remove(log)
+
     def reap_mounts(self, apply):
         """The cheap part of the reaper (every 60 s): no git, no walk of an
         upper; only mountinfo and a statvfs probe. A registered worktree whose
@@ -1893,7 +1959,7 @@ class Client:
                 out += self.restore_reaping()
             for name in self.names():
                 wt = self.wt_path(name)
-                if self.mount_state(wt) == 'mounted':
+                if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
                 try:
                     self.name_lock(name, 0)
@@ -1903,6 +1969,8 @@ class Client:
                 try:
                     if self.meta(name) is None:
                         continue  # removed meanwhile
+                    if apply:
+                        self.forward_evictions(name)
                     state = self.mount_state(wt)
                     if state == 'mounted':
                         continue
@@ -1975,15 +2043,7 @@ class Client:
     def reap_one(self, name, hours, apply):
         if apply:
             self.expire_trash(name, hours)
-            # Evictions the mount made to stay within trash_max: audited here.
-            log = os.path.join(self.upper_dir(name), 'trash.log')
-            if os.path.exists(log):
-                for line in open(log).read().splitlines():
-                    try:
-                        self.audit('trash-evicted', name=name, **json.loads(line))
-                    except ValueError:
-                        pass
-                os.remove(log)
+            self.forward_evictions(name)
         rec = self.status(name)
         wt, health = rec['worktree'], rec['health']
         action = None
@@ -3460,6 +3520,11 @@ def client_main(argv):
             print(f'removed {args.name}')
         elif args.cmd in ('ls', 'status'):
             names = [args.name] if getattr(args, 'name', None) else c.names()
+            if args.cmd == 'ls':
+                for o in c.orphans():
+                    print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
+                                      'hint': 'work of a removed worktree: copy what you need out of path/upper, then delete path'},
+                                     sort_keys=True))
             bad = 0
             for n in names:
                 rec = c.status(n)
