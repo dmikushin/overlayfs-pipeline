@@ -6179,6 +6179,51 @@ def space_create_admission(tmp):
         f.finish()
 
 
+
+@scenario
+def space_reaper(tmp):
+    """S2: `worktree reap --apply` discards a worktree whose contents were deleted through the mount, remounts one whose FUSE daemon died, removes an idle one without unfinished work, keeps (and reports) idle ones with work or held by a process; every action audited; `reaper print` gives the user timer."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        for n in ('rmrf', 'dead', 'idle', 'work', 'held'):
+            f.wt('create', n)
+        # (a) contents deleted through the mount, then the mount went away.
+        subprocess.run(['rm', '-rf', str(f.path('rmrf'))], capture_output=True)
+        subprocess.run(['fusermount3', '-u', '-z', str(f.path('rmrf'))], check=True)
+        # (b) the FUSE daemon died.
+        os.kill(fuse_pid(f.path('dead')), 9)
+        # (c) idle with work: an uncommitted file.
+        (f.path('work') / 'notes.txt').write_text('unfinished\n')
+        holder = subprocess.Popen(['sleep', '60'], cwd=f.path('held'))
+        time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
+        try:
+            plan = {e['name']: e for e in map(json.loads, f.wt('reap').stdout.splitlines())}
+            assert plan['rmrf']['action'] == 'discard' and plan['dead']['action'] == 'remount', plan
+            assert plan['idle']['action'] == 'remove-idle' and plan['work']['action'] is None and plan['held']['action'] is None, plan
+            assert f.path('idle').exists(), 'the plan acted'
+            ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines())}
+            assert ls['work']['idle'].startswith('idle-with-work'), ls['work']
+            r = f.wt('reap', '--apply')
+        finally:
+            holder.kill()
+            holder.wait()
+        done = {e['name']: e for e in map(json.loads, r.stdout.splitlines())}
+        assert done['rmrf'].get('result') == 'removed' and not (f.uppers / 'rmrf').exists(), done['rmrf']
+        assert 'remounted' in done['dead'].get('result', '') and f.status('dead')['health'] == 'ok', done['dead']
+        assert done['idle'].get('result') == 'removed' and not f.path('idle').exists()
+        assert f.status('work')['health'] == 'ok' and (f.path('work') / 'notes.txt').exists()
+        assert f.status('held')['health'] == 'ok'
+        assert {e['name'] for e in f.chain('list')} == {'dead', 'work', 'held'}, f.chain('list')
+        ops = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines() if '"op": "reap"' in l]
+        assert {o['name'] for o in ops if o.get('action')} == {'rmrf', 'dead', 'idle'}, ops
+        print('PASS: reap discards the rm -rf one, remounts the dead one, removes the idle one; keeps idle-with-work and held ones; audited', flush=True)
+        units = f.wt('reaper', 'print').stdout
+        assert 'reap --apply' in units and 'OnUnitInactiveSec=15min' in units and f'--project wp' in units, units
+        print('PASS: reaper print gives a systemd user service and timer running reap --apply', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

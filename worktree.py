@@ -1275,6 +1275,18 @@ class Client:
             rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
             rec['health'] = f'orphaned: git registration gone; run `worktree remove --discard {name}`'
             return rec
+        top = os.path.join(self.upper_dir(name), 'upper')
+        if rec['mount'] == 'absent' and admin is not None and os.path.isdir(top) and \
+                not os.path.isfile(os.path.join(top, '.git')) and self.top_whiteouts(top):
+            # Unmounted, and its upper shows the contents were deleted
+            # through the mount (the .git file is gone or whited out: a
+            # whiteout is a character device of the same name).
+            rec['top_level_whiteouts'] = self.top_whiteouts(top)
+            rec['upper_bytes'] = dir_bytes(top)
+            rec['health'] = (f'broken: {wt} is not mounted and its upper lost .git ({rec["top_level_whiteouts"]} '
+                             f'top-level whiteouts: contents deleted through the mount); '
+                             f'run `worktree remove --discard {name}`')
+            return rec
         if rec['mount'] == 'mounted' and not os.path.lexists(os.path.join(wt, '.git')):
             # Registered, mounted, but the merged view lost its .git file: the
             # contents were deleted through the mount (an agent's `rm -rf` of
@@ -1305,7 +1317,100 @@ class Client:
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
         healthy = rec['mount'] == 'mounted' and rec['lowers'] == 'complete' and admin is not None
         rec['health'] = 'ok' if healthy else 'needs-recover'
+        hours = float(self.info.get('idle_reap_hours') or 0)
+        if healthy and hours:
+            idle = self.idle_hours(name)
+            rec['idle_hours'] = round(idle, 4)
+            if idle >= hours:
+                work = self.unfinished_work(wt)
+                rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'
         return rec
+
+    @staticmethod
+    def top_whiteouts(top):
+        return sum(1 for e in os.scandir(top)
+                   if e.name.startswith('.wh.') or stat.S_ISCHR(e.stat(follow_symlinks=False).st_mode))
+
+    def idle_hours(self, name):
+        """Hours since anything in the worktree's upper changed (mtime or
+        ctime of any entry, the upper itself included)."""
+        newest = 0
+        for dirpath, dirnames, filenames in os.walk(os.path.join(self.upper_dir(name), 'upper')):
+            for n in [''] + dirnames + filenames:
+                try:
+                    st = os.lstat(os.path.join(dirpath, n))
+                except OSError:
+                    continue
+                newest = max(newest, st.st_mtime, st.st_ctime)
+        return (time.time() - newest) / 3600
+
+    def unfinished_work(self, wt):
+        """'' when the worktree holds nothing that is not elsewhere: git
+        status clean (untracked files included) and HEAD contained in the
+        published line or in a branch or tag; else what is unfinished."""
+        st = self.git('status', '--porcelain', '--untracked-files=all', cwd=wt,
+                      env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'))
+        if st.strip():
+            return f'{len(st.splitlines())} changed or untracked paths'
+        head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
+        published = self.info.get('published') or ''
+        if published and subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, published],
+                                         capture_output=True).returncode == 0:
+            return ''
+        if self.git('branch', '-a', '--contains', head, check=False).strip() or \
+                self.git('tag', '--contains', head, check=False).strip():
+            return ''
+        return f'HEAD {head[:12]} is on no branch, tag or the published line'
+
+    def reap(self, apply):
+        """The caller's worktree housekeeping (run by its reaper timer):
+        broken ones (contents deleted through the mount, registration gone)
+        are discarded; ones whose FUSE daemon died, or that are not mounted,
+        are remounted; with worktree.idle_reap_hours, idle ones that nobody
+        holds and that hold no unfinished work are removed. Every action goes
+        to the audit log. Layers they used are collected by the service's own
+        maintenance (gc every reap interval)."""
+        out = []
+        for name in self.names():
+            rec = self.status(name)
+            wt, health = rec['worktree'], rec['health']
+            action = None
+            if health.startswith('broken') or health.startswith('orphaned'):
+                action = 'discard'
+            elif rec['mount'] in ('stale', 'absent') and rec['registered']:
+                action = 'remount'
+            elif rec.get('idle') == 'idle: reapable':
+                held = self.holders_any_ns(wt)
+                action = 'remove-idle' if not held else None
+                if held:
+                    rec['idle'] = f'idle but held by {", ".join(held)}'
+            entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
+            if action and apply:
+                try:
+                    if action == 'remount':
+                        entry['result'] = self.recover(name)
+                    else:
+                        self.remove(name, discard=True)
+                        entry['result'] = 'removed'
+                except WtError as e:
+                    entry['error'] = str(e)
+                self.audit('reap', **entry)
+            out.append(entry)
+        return out
+
+    def reaper_units(self, interval):
+        """systemd user units that run `worktree reap --apply` for this
+        project every INTERVAL as the caller."""
+        exe = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
+        unit = f'overlayfs-pipeline-reap-{self.project}'
+        env = ''.join(f'Environment={k}={os.environ[k]}\n' for k in ('BUILD_SNAPSHOTTER_CONTROL', 'OVERLAYFS_PIPELINE_FUSE',
+                                                                      'OVERLAYFS_PIPELINE_WT_UPPERS') if os.environ.get(k))
+        service = (f'[Unit]\nDescription=overlayfs-pipeline worktree reaper ({self.project})\n\n[Service]\nType=oneshot\n'
+                   f'WorkingDirectory={self.repo}\n{env}'
+                   f'ExecStart={exe} worktree --project {self.project} reap --apply\n')
+        timer = (f'[Unit]\nDescription=overlayfs-pipeline worktree reaper ({self.project})\n\n[Timer]\n'
+                 f'OnBootSec=2min\nOnUnitInactiveSec={interval}\n\n[Install]\nWantedBy=timers.target\n')
+        return unit, service, timer
 
     def recover(self, name):
         """Remount a worktree whose daemon died, or finish or undo an import a
@@ -2539,6 +2644,14 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         raise WtError(f'{exe} on {mountpoint} failed ({p.returncode}): {tail}')
 
 
+def write_json_text(path, text):
+    """Replace PATH atomically with TEXT."""
+    tmp = f'{path}.tmp-{os.getpid()}'
+    with open(tmp, 'w') as f:
+        f.write(text)
+    os.rename(tmp, path)
+
+
 def dir_bytes(path):
     total = 0
     for dirpath, _, filenames in os.walk(path):
@@ -2568,6 +2681,9 @@ def client_main(argv):
     p = sub.add_parser('unimport'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p.add_argument('--discard-new', action='store_true')
     sub.add_parser('verify')
+    p = sub.add_parser('reap'); p.add_argument('--apply', action='store_true')
+    p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
+    p.add_argument('--interval', default='15min')
     p = sub.add_parser('import')
     p.add_argument('path', nargs='?')
     p.add_argument('--all', action='store_true')
@@ -2649,6 +2765,26 @@ def client_main(argv):
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'reap':
+            failed = 0
+            for entry in c.reap(args.apply):
+                failed += 'error' in entry
+                print(json.dumps(entry, sort_keys=True), flush=True)
+            return 1 if failed else 0
+        elif args.cmd == 'reaper':
+            unit, service, timer = c.reaper_units(args.interval)
+            if args.what == 'print':
+                print(f'# {unit}.service\n{service}\n# {unit}.timer\n{timer}')
+                return 0
+            d = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'systemd', 'user')
+            os.makedirs(d, exist_ok=True)
+            for ext, text in (('service', service), ('timer', timer)):
+                write_json_text(os.path.join(d, f'{unit}.{ext}'), text)
+            r = subprocess.run(['systemctl', '--user', 'enable', '--now', f'{unit}.timer'], capture_output=True, text=True)
+            if r.returncode:
+                raise WtError(f'systemctl --user enable --now {unit}.timer failed: {r.stderr.strip()}')
+            print(f'{unit}.timer enabled ({d})')
+            return 0
         elif args.cmd == 'verify':
             return 1 if c.verify() else 0
         elif args.cmd == 'import':
