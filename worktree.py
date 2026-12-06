@@ -99,6 +99,15 @@ STORE_KILL_POINTS = ('store-object', 'build-link', 'build-renamed', 'dedup-creat
                      'gc-object')
 
 
+def proc_start(pid):
+    """Start time of process PID (clock ticks since boot), or None if gone."""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            return int(f.read().rsplit(')', 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def fsync_dir(path):
     d = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -951,7 +960,7 @@ class Chain:
             if tipchain:
                 keep.add(tipchain[0])
             drop_chains = sorted(set(chains) - keep)
-            used = {l for cid in keep if cid in chains for l in chains[cid]['layers']}
+            used = {l for cid in keep if cid in chains for l in chains[cid]['layers']} | self.pinned()
             drop_layers = sorted(e for e in os.listdir(self.layer_dir(''))
                                  if not e.endswith('.json') and not e.startswith('.') and e not in used)
             # A layer build's temporary directory (.<lname>.tmp): builds run
@@ -1122,18 +1131,52 @@ class Chain:
         return out
 
     def op_verify(self, args):
-        # Under the chain lock: a gc or compaction the daemon runs meanwhile
-        # would remove layers this is reading (seen through the daemon:
-        # hash-object of a delta's file that gc had just removed).
+        """Verify every complete chain without holding the chain lock for the
+        whole read (825 s on the live layers, over lock_timeout): under the
+        lock the chains are read and their layers pinned (gc keeps pinned
+        layers, so a gc meanwhile cannot remove what this reads), then the
+        lock is released for the reading."""
         fd = self.lock()
         try:
-            return self.verify_chains()
+            chains = {cid: c for cid, c in self.chains().items() if all(self.layer_record(l) for l in c['layers'])}
+            pin = self.pin({l for c in chains.values() for l in c['layers']})
         finally:
             os.close(fd)
+        hold = os.environ.get('WTP_TEST_VERIFY_HOLD')  # test hook: verify paused after pinning
+        while hold and os.path.exists(hold):
+            time.sleep(0.05)
+        try:
+            return self.verify_chains(chains)
+        finally:
+            os.remove(pin)
 
-    def verify_chains(self):
+    def pin(self, layers):
+        """Pin LAYERS against gc for this process's life: pins/<pid>.json with
+        the process's start time (a pin of a dead process is void)."""
+        d = os.path.join(self.root, 'pins')
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        path = os.path.join(d, f'{os.getpid()}.json')
+        write_json(path, {'pid': os.getpid(), 'start': proc_start(os.getpid()), 'layers': sorted(layers)})
+        return path
+
+    def pinned(self):
+        """Layers live pins hold; pins of dead processes are removed."""
+        d = os.path.join(self.root, 'pins')
+        out = set()
+        for n in os.listdir(d) if os.path.isdir(d) else []:
+            try:
+                p = json.load(open(os.path.join(d, n)))
+            except (OSError, ValueError):
+                continue  # being written: its writer holds the lock gc holds, so not a pin yet
+            if proc_start(p['pid']) == p['start']:
+                out |= set(p['layers'])
+            else:
+                os.remove(os.path.join(d, n))
+        return out
+
+    def verify_chains(self, chains=None):
         out = []
-        for cid, c in self.chains().items():
+        for cid, c in (self.chains() if chains is None else chains).items():
             if not all(self.layer_record(l) for l in c['layers']):
                 continue  # incomplete: never handed out (chain_for), rebuilt by ensure
             n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))

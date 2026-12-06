@@ -7201,6 +7201,39 @@ def review_p2_private_links(tmp):
 
 
 @scenario
+def review_n2_verify_unlocked(tmp):
+    """gpt N2: verify does not hold the chain lock while it reads (825 s on the live layers): a gc -apply during a paused verify finishes at once, and keeps the layers verify pinned; once verify ends, gc removes them."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.git(f.user, 'checkout', '-q', '-b', 'side')
+        (f.user / 'side.txt').write_text('side\n')
+        f.git(f.user, 'add', '-A')
+        f.git(f.user, 'commit', '-qm', 'side')
+        f.git(f.user, 'push', '-q', str(f.canonical), 'HEAD:refs/heads/side')
+        side = f.chain('ensure', '-base', f.git(f.user, 'rev-parse', 'HEAD'))[0]['layers'][-1]
+        f.git(f.user, 'checkout', '-q', 'main')
+        hold = f.tmp / 'verify-hold'
+        hold.touch()
+        v = subprocess.Popen([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', 'verify'],
+                             env=dict(f.p.env, WTP_TEST_VERIFY_HOLD=str(hold)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        servers.append(v)
+        wait_for(lambda: (f.layers / 'pins').exists() and os.listdir(f.layers / 'pins'), 'verify did not pin', 30)
+        t0 = time.monotonic()
+        f.chain('gc', '-apply')
+        took = time.monotonic() - t0
+        assert (f.layers / 'layers' / side).exists(), 'gc removed a layer verify had pinned'
+        hold.unlink()
+        out, err = v.communicate(timeout=120)
+        assert v.returncode == 0 and '"verify": "ok"' in out, err[-400:]
+        assert not os.listdir(f.layers / 'pins')
+        f.chain('gc', '-apply')
+        assert not (f.layers / 'layers' / side).exists(), 'the side layer outlived the pin'
+        print(f'PASS: gc ran in {took:.1f} s during a paused verify and kept its pinned layer; after verify gc removed it', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_store_kill_points(tmp):
     """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every point of STORE_KILL_POINTS end, after only a daemon restart (its recover pass), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
     f = WorktreeFixture(tmp)

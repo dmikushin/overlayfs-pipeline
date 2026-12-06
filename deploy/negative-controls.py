@@ -383,6 +383,7 @@ MUTANTS = {
     'r4_no_round_at_start': ('worktree.go', "		for first := true; ; first = false {\n			if !first {", "		for first := false; ; first = false {\n			if !first {", ['review_store_kill_points']),
     # gpt on 5463a2d: N1 a build command could end before the worker joined its namespace.
     'n1_no_gate': ('main.go', "	if n, _ := gate.Read(b[:]); n != 1 {", "	if n := 1; n != 1 {", ['review_n1_short_build_command']),
+    'n2_gc_ignores_pins': ('worktree.py', "chains[cid]['layers']} | self.pinned()", "chains[cid]['layers']}", ['review_n2_verify_unlocked']),
 }
 
 
