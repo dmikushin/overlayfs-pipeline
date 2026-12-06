@@ -1133,12 +1133,19 @@ class Client:
             return []
         out = []
         for n in os.listdir(self.uppers):
+            meta = os.path.join(self.uppers, n, 'meta.json')
             try:
-                with open(os.path.join(self.uppers, n, 'meta.json')) as f:
+                with open(meta) as f:
                     if json.load(f).get('name') == n:
                         out.append(n)
-            except (OSError, ValueError):
+            except FileNotFoundError:
                 continue
+            except (OSError, ValueError):
+                # Unreadable or damaged: still the caller's worktree, so the
+                # reaper reports it instead of skipping it silently. A frozen
+                # or parked copy is told by its name.
+                if NAME_RE.match(n) and '.reaping-' not in n and '.orphan-' not in n:
+                    out.append(n)
         return sorted(out)
 
     def orphans(self):
