@@ -392,6 +392,7 @@ MUTANTS = {
     # gpt on a5c8978: P1 the mark of a refused build, P2 a write racing the flush.
     'p1_mark_kept_on_refusal': ('worktree.py', "        if not getattr(self, '_marked', False):\n            return\n        self._marked = False\n", "        if not getattr(self, '_marked', False) or sys.exc_info()[0] is not None:\n            return\n        self._marked = False\n", ['review_p1_refused_build_unmarked']),
     'p2_queue_after_close': ('ops.go', "	if w.closed {\n		w.mu.Unlock()\n		return len(p), nil\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
+    'p3_limit_unnamed': ('worktree.py', "        if 'too many FUSE filesystems mounted' in tail:", "        if False:", ['review_p3_fuse_mount_limit']),
 }
 
 

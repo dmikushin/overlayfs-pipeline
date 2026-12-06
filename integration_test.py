@@ -6666,7 +6666,20 @@ def r1_r2_mount_cannot_harm(tmp):
 @scenario
 def a0_incident_rm_rf(tmp):
     """A0 (first half): N registered worktrees with unique committed and uncommitted WIP; a reaper runs rm -rf on every mount. .git survives everywhere (EPERM), every worktree still reads its HEAD (the committed WIP) and git restores its tree; no registration is lost or damaged; engine data unchanged."""
-    n = int(os.environ.get('A0_WORKTREES', '133'))
+    want = int(os.environ.get('A0_WORKTREES', '133'))
+    # The host's FUSE mount limit (gpt P3: 3 of 4 parallel suites hit
+    # "too many FUSE filesystems mounted"): one A0 at a time on the host, and
+    # N within the slots free now (mount_max of /etc/fuse.conf, default 1000,
+    # less every FUSE mount, less a margin for the other tests).
+    hold = os.open('/dev/shm/overlayfs-pipeline-test-a0.lock', os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.flock(hold, fcntl.LOCK_EX)
+    mount_max = 1000
+    for line in open('/etc/fuse.conf') if os.path.exists('/etc/fuse.conf') else []:
+        if line.split('#')[0].strip().startswith('mount_max'):
+            mount_max = int(line.split('=')[1])
+    fuse_now = sum(1 for line in open('/proc/mounts') if line.split()[2].startswith('fuse'))
+    n = min(want, max(8, mount_max - fuse_now - 200))
+    print(f'A0: N={n} (asked {want}; mount_max {mount_max}, FUSE mounts now {fuse_now})', flush=True)
     f = WorktreeFixture(tmp)
     try:
         heads = {}
@@ -7303,6 +7316,22 @@ def review_n2_verify_unlocked(tmp):
         f.chain('gc', '-apply')
         assert not (f.layers / 'layers' / side).exists(), 'the side layer outlived the pin'
         print(f'PASS: gc ran in {took:.1f} s during a paused verify and kept its pinned layer; after verify gc removed it', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_p3_fuse_mount_limit(tmp):
+    """gpt P3: when the host's FUSE mount limit is reached, worktree create refuses (exit 75) naming mount_max, the mounts in use and the remedy, and leaves nothing behind (a fork wrapper answers as fusermount3 does at the limit for this worktree's mount)."""
+    f = WorktreeFixture(tmp)
+    try:
+        wrapper = f.tmp / 'fuse-at-limit'
+        wrapper.write_text(f'#!/bin/sh\ncase "$*" in *w-full-src*) echo "fusermount3: too many FUSE filesystems mounted; mount_max=N can be set in /etc/fuse.conf" >&2; exit 1 ;; esac\nexec {WT_FUSE} "$@"\n')
+        wrapper.chmod(0o755)
+        r = f.wt('create', 'full', check=False, env={'OVERLAYFS_PIPELINE_FUSE': str(wrapper)})
+        assert r.returncode == 75 and 'FUSE mounts (mount_max in /etc/fuse.conf)' in r.stderr and 'worktree reap' in r.stderr, (r.returncode, r.stderr[-400:])
+        assert not f.path('full').exists() and 'full' not in {e['name'] for e in f.chain('list')}
+        print('PASS: at the host FUSE limit create refuses with 75, naming mount_max, the mounts in use and the remedy', flush=True)
     finally:
         f.finish()
 

@@ -3790,6 +3790,17 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         with open(log_path, 'rb') as log:
             log.seek(start)
             tail = log.read().decode(errors='replace').strip()
+        if 'too many FUSE filesystems mounted' in tail:
+            # The host's limit (gpt P3), not this worktree: name it and how
+            # far it is reached; the caller may retry once mounts are gone.
+            limit = 1000
+            if os.path.exists('/etc/fuse.conf'):
+                for line in open('/etc/fuse.conf'):
+                    if line.split('#')[0].strip().startswith('mount_max'):
+                        limit = int(line.split('=')[1])
+            now = sum(1 for line in open('/proc/mounts') if line.split()[2].startswith('fuse'))
+            raise Refusal(f'mounting {mountpoint}: the host allows {limit} FUSE mounts (mount_max in /etc/fuse.conf) '
+                          f'and {now} are mounted; remove unused worktrees (worktree reap) or raise mount_max')
         raise WtError(f'{exe} on {mountpoint} failed ({p.returncode}): {tail}')
 
 
