@@ -2698,10 +2698,12 @@ class Client:
             if a is None or b is None:
                 bad.append((p, a and a[0], b and b[0]))
                 continue
-            # Hard-link groups compare everywhere: the fork's
-            # private_lower_links shows the blob store's shared inodes as
-            # separate files, so only the worktree's own links form groups.
-            if a[:6] != b[:6] or a[7] != b[7]:
+            # Hard-link groups matter where the upper holds the file: files
+            # the chain serves share inodes whenever their content and mode
+            # are equal (the blob store), which is no link of the worktree's.
+            # (Needed although mounts hide the store's links: unimport reads
+            # the upper directly; without it review2_unimport fails.)
+            if a[:6] != b[:6] or (p in upper_served and a[7] != b[7]):
                 bad.append((p, a[:6] + (a[7],), b[:6] + (b[7],)))
             elif a[0] != 'd' and (b[6] != a[6] if p in upper_served else b[6] < a[6]):
                 bad.append((p, 'mtime', a[6], b[6]))

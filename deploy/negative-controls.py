@@ -319,6 +319,7 @@ MUTANTS = {
     'space_s2_idle_with_work_reaped': ('worktree.py', "                rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'", "                rec['idle'] = 'idle: reapable'", ['space_reaper']),
     'space_s2_held_reaped': ('worktree.py', "            action = 'remove-idle' if not held else None", "            action = 'remove-idle'", ['space_reaper']),
     'engine_names_a_project': ('main.go', 'package main', 'package main\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),
+    'space_s1_links_compared': ('worktree.py', "            if a[:6] != b[:6] or (p in upper_served and a[7] != b[7]):", "            if a[:6] != b[:6] or a[7] != b[7]:", ['worktree_import', 'review2_unimport']),
     'space_s1_copies': ('worktree.py', "                    os.link(self.object_path(m, o, t), name, dst_dir_fd=d, follow_symlinks=False)", "                    shutil.copy2(self.object_path(m, o, t), f'/proc/self/fd/{d}/{name}')", ['space_blob_store']),
     'space_s1_objects_kept': ('worktree.py', "                    if st.st_nlink == 1:  # a killed store_object's temporary too", "                    if False:", ['space_blob_store']),
     'space_s1_dedup_noop': ('worktree.py', "                    os.rename(staged, full)\n", "                    os.remove(staged)\n", ['space_blob_store']),
