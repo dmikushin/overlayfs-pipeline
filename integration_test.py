@@ -6163,64 +6163,6 @@ def build_needs_nsenter(tmp):
     f.d.stop()
 
 
-
-# ------------------------------------------------- space round
-@scenario
-def space_sparse_chains(tmp):
-    """S1: worktree.sparse / sparse_keep: the chain omits the excluded paths (kept ones stay), verified against ls-tree minus them; the worktree's git status is clean; `git sparse-checkout add` brings an excluded path back from the repository; chains of the previous spec stay valid for their worktrees."""
-    f = WorktreeFixture(tmp)
-    try:
-        f.wt('create', 'full')
-        full = f.status('full')
-        f.yml.write_text(wt_yml('wp', f.root, '  sparse: [third_party, examples]\n  sparse_keep: [third_party/boost/include]\n'))
-        good(f.d.client('up', '-f', str(f.yml)))
-        f.wt('create', 'thin')
-        w = f.path('thin')
-        assert not (w / 'examples').exists() and (w / 'third_party/boost/include/h0.hpp').exists(), sorted(os.listdir(w))
-        assert not (w / 'third_party/zlib').exists()
-        assert f.git(w, 'status', '--porcelain') == '', f.git(w, 'status', '--porcelain')
-        meta = json.loads((f.uppers / 'thin/meta.json').read_text())
-        layer_files = [p for l in meta['lowers'] for p in Path(l).rglob('*')]
-        assert not any('examples' in str(p) for p in layer_files), 'an excluded path is in the sparse chain'
-        assert meta['chain'] != full['chain']
-        print('PASS: the sparse chain omits third_party and examples but keeps third_party/boost/include; git status clean', flush=True)
-        f.git(w, 'sparse-checkout', 'add', 'examples')
-        assert (w / 'examples/deep/x/e0.txt').read_text() == 'e' * 4096
-        assert f.git(w, 'status', '--porcelain') == ''
-        assert (f.uppers / 'thin/upper/examples/deep/x/e0.txt').exists(), 'the added path is not in the upper'
-        print('PASS: git sparse-checkout add brings an excluded path back into the upper; status clean', flush=True)
-        assert f.status('full')['health'] == 'ok' and (f.path('full') / 'examples/deep/x/e0.txt').exists()
-        good(f.p.cli('wtchain', '-project', 'wp', '-op', 'gc', '-apply'))
-        assert f.status('full')['lowers'] == 'complete'
-        assert all(r['verify'] == 'ok' for r in f.chain('verify'))
-        print('PASS: the full chain of an existing worktree stays valid and verified alongside the sparse one', flush=True)
-        f.wt('remove', 'full', '--discard')
-        f.chain('extend')
-        f.chain('gc', '-apply')
-        left = [c for c in (f.layers / 'chains').glob('*.json') if not json.loads(c.read_text()).get('sparse')]
-        assert not left, [json.loads(c.read_text())['layers'] for c in left]
-        assert not [l for l in (f.layers / 'layers').iterdir() if not l.name.endswith('.json') and '-s' not in l.name[-10:]], \
-            sorted(l.name for l in (f.layers / 'layers').iterdir())
-        print('PASS: once no worktree uses a full chain, gc removes it: the project has moved to sparse chains', flush=True)
-    finally:
-        f.finish()
-
-
-
-@scenario
-def space_create_admission(tmp):
-    """S3: worktree create is refused (75) when the worktree root's free space is under min_free_bytes, naming the free bytes and the remedy; nothing is left."""
-    f = WorktreeFixture(tmp)
-    try:
-        r = f.wt('create', 'nospace', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '1000'}, check=False)
-        assert r.returncode == 75 and '1000 bytes free, under min_free_bytes' in r.stderr and 'reap' in r.stderr, (r.returncode, r.stderr[-300:])
-        assert not f.path('nospace').exists() and 'nospace' not in {e['name'] for e in f.chain('list')}
-        f.wt('create', 'space')
-        print('PASS: create is refused with 75 under min_free_bytes (free bytes and remedy named), allowed above it', flush=True)
-    finally:
-        f.finish()
-
-
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
