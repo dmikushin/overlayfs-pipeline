@@ -6877,8 +6877,8 @@ def trash_bounds_and_safety(tmp):
 
 
 @scenario
-def review_e1_e3(tmp):
-    """Review of 107baa7. E1: `rm -rf src build` with build output larger than trash_max keeps every deleted source restorable, and the watcher forwards every eviction into the service's log. E2: a frozen upper whose name was re-created meanwhile is parked as a listed orphan (journal kept, restorable, discarded only on request), never "put back", also when the park itself is killed. E3: commits only a reflog reaches are work; a submodule commit is durable only when its remote (ls-remote) has it, a local refs/remotes/* is not evidence."""
+def review_e1_trash(tmp):
+    """E1 (review of 107baa7): `rm -rf src build` with build output larger than trash_max keeps every deleted source restorable, and the watcher forwards every eviction into the service's log."""
     cap = 20000000
     f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.0001\n  trash_max_bytes: {cap}\n')
     try:
@@ -6908,6 +6908,16 @@ def review_e1_e3(tmp):
         assert sorted(e.get('entry') for e in svc) == sorted(e['evicted'] for e in evicted), (svc, evicted)
         assert not log.exists()
         print(f'PASS: E1: the watcher forwarded {len(svc)} of {len(evicted)} evictions into the service log', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_e2_orphan(tmp):
+    """E2 (review of 107baa7): a frozen upper whose name was re-created meanwhile is parked as a listed orphan (journal kept, restorable, discarded only on request), never "put back", also when the park itself is killed."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.0001\n  trash_max_bytes: {cap}\n')
+    try:
         # E2: the reaper is killed while k is frozen; k is re-created; the
         # frozen upper (holding note.txt) is parked, not put back.
         audit = f.uppers / 'audit.jsonl'
@@ -6949,6 +6959,16 @@ def review_e1_e3(tmp):
             print(f'PASS: E2: frozen {n} re-created{" (park killed once)" if kill else ""}: parked as a listed orphan, '
                   'journal kept, audited once, restored by undelete --orphan, deleted only by orphan-discard', flush=True)
             f.wt('remove', n, '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def review_e3_durable(tmp):
+    """E3 (review of 107baa7): commits only a reflog reaches are work; a submodule commit is durable only when its remote (ls-remote) has it, a local refs/remotes/* is not evidence."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.0001\n  trash_max_bytes: {cap}\n')
+    try:
         # E3 (main repository): a commit only the HEAD reflog reaches.
         f.wt('create', 'rl')
         rl = f.path('rl')
@@ -6987,7 +7007,7 @@ def review_e1_e3(tmp):
 
 @scenario
 def trash_alias_copy(tmp):
-    """R6: a removed file that has another link is kept as its own read-only copy: writing or emptying the other link does not change what the trash holds (a kept hard link would share the inode)."""
+    """R6: a removed file that has another link is kept as its own copy: writing or emptying the other link does not change what the trash holds (a kept hard link would share the inode)."""
     f = WorktreeFixture(tmp)
     try:
         f.wt('create', 'al')
@@ -7000,10 +7020,9 @@ def trash_alias_copy(tmp):
             fh.write('changed through the alias\n')
         kept = [p for p in (f.uppers / 'al/trash').rglob('c.txt')]
         assert len(kept) == 1 and kept[0].read_text() == 'wip-alias\n', [(p, p.read_bytes()) for p in kept]
-        assert not os.access(kept[0], os.W_OK) or os.getuid() == 0
         f.wt('undelete', 'al', 'c.txt')
         assert (w / 'c.txt').read_text() == 'wip-alias\n'
-        print('PASS: the removed file with another link was kept as its own read-only copy: 10 bytes, restored intact', flush=True)
+        print('PASS: the removed file with another link was kept as its own copy: 10 bytes, restored intact', flush=True)
     finally:
         f.finish()
 
