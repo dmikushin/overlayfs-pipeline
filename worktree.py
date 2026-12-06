@@ -1169,7 +1169,7 @@ class Client:
         try:
             for d in ('low/d', 'up', 'work', 'm'):
                 os.makedirs(os.path.join(root, d))
-            for f in ('low/d/f', 'low/f'):
+            for f in ('low/d/f', 'low/f', 'low/.git'):
                 with open(os.path.join(root, f), 'w') as fh:
                     fh.write('lower\n')
             # With the worker option worktree mounts use: a binary without it
@@ -1178,6 +1178,16 @@ class Client:
             run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log',
                      threads=FUSE_THREADS, protect=['.git'], trash=f'{root}/trash')
             try:
+                # The protection worktree mounts rely on (R2): a binary that
+                # ignores protect= (an older build) must not pass.
+                try:
+                    os.unlink(os.path.join(root, 'm/.git'))
+                    unprotected = True
+                except PermissionError:
+                    unprotected = False
+                if unprotected:
+                    raise WtError(f'{exe} does not protect .git (protect=.git ignored): use the fork built from '
+                                  'third_party/fuse-overlayfs (deploy/build-fuse-overlayfs.sh)')
                 for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):
                     with open(os.path.join(d, 't'), 'w') as f:
                         f.write('new\n')
