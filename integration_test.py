@@ -642,10 +642,11 @@ for t in "$@"; do
     src/*.c)
         if grep -q BROKEN "$t"; then echo "build: $t is BROKEN" >&2; exit 1; fi
         mkdir -p build/src; cp "$t" "build/$t.out" ;;
-    failgate) touch "$io/failgate.started"; while [ ! -e "$io/failgate" ]; do sleep 0.05; done; exit 1 ;;
+    failgate) touch "$io/failgate.started"; sh -c "while [ ! -e $io/failgate ]; do sleep 0.05; done"; exit 1 ;;
     {gates})
         if [ ! -e "build/$t" ]; then
-            touch "$io/$t.started"; while [ ! -e "$io/$t" ]; do sleep 0.05; done; mkdir -p build; touch "build/$t"
+            # the waiting process names its flag (tests find it by that)
+            touch "$io/$t.started"; sh -c "while [ ! -e $io/$t ]; do sleep 0.05; done"; mkdir -p build; touch "build/$t"
         fi ;;
     *) echo "build: unknown target $t" >&2; exit 1 ;;
     esac
