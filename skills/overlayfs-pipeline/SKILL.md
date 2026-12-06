@@ -184,3 +184,23 @@ Agents' development trees. Ownership split: the service owns the lowers, the cal
 - **Lock order**: a client holds at most its per-name lock (`<uppers>/.<name>.lock`) and calls the service; the service takes the chain lock (`<layers>/<project>/.lock`) inside one `wtchain` process and never calls a client; the daemon's post-landing maintenance runs extend, compact and gc one after another, each under the chain lock. `review2_concurrency` runs creates, removes and an import against extend/compact/gc.
 
 Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]` and the user reaper timer (`worktree reaper install`); project-specific operations scripts do not belong in this repository.
+
+### Worktree mount protections and the reaper (engine goals slice 1)
+
+- **Mount options** (fork `third_party/fuse-overlayfs`), set on every worktree mount and proven by the self-test:
+  - `protect=.git`: the root `.git` cannot be removed, renamed, replaced, truncated, written, chmod/chown'ed, linked to, or have its xattrs changed through the mount (EPERM); protection follows the file underneath, so an alias is protected too. With protect set, no `.wh.*` name can be created anywhere, and the root's mode and owner cannot be changed. If `.git` is a directory (not a gitdir file), only that root entry is protected, not its contents.
+  - `trash=<upper_dir>/trash,trash_max=<worktree.trash_max_bytes, 1 GiB>`: a file the upper holds is kept before an unlink, a rename over it, or a shrinking truncation. The oldest entries are evicted first (logged, then audited by the reaper). A removal whose copy cannot be kept is refused.
+  - Unknown options fail the mount.
+- **`worktree undelete NAME [PATH...]`**: restores from the trash and never follows a symlink.
+- **Reaper.** The reaper and the 60 s mount watcher hold `<uppers>/.reaper.lock`, and every worktree transition holds `<uppers>/.<name>.lock`.
+  - **Removals are decided on a frozen copy**, journaled in `<name>.reaping.json`. An interrupted one is undone or finished by the next pass.
+  - **Work** (never deleted without `--discard`): any of
+    - changes, untracked or ignored files;
+    - edits hidden by assume-unchanged or skip-worktree;
+    - operations in progress;
+    - a note on HEAD;
+    - dirty submodules;
+    - an unsaved commit of the worktree's own submodule repositories;
+    - stashes (as described for `unfinished_work`);
+    - `refs/worktree/*` and HEAD outside the durable refs (the published ref and `worktree.durable_refs`);
+    - unexpired trash.
