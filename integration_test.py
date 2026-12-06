@@ -2636,8 +2636,13 @@ def review_z5b_publish_section_quiet(tmp):
         wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
         fill_pipe(w)  # nobody reads the client's stderr: its next line blocks the writer
         root = f.snap(f.main())
+        before = f.main()
         release(tmp, 'train-before-publish')
-        time.sleep(2)
+        # The publication itself holds the maintenance lock while it runs; a
+        # fixed 2 s was too short for it under load (gpt N3: 4 of 4 parallel
+        # suites). Only once it has published is a held lock the stderr wait.
+        wait_for(lambda: f.main() != before, 'the landing did not publish', 60)
+        time.sleep(0.5)
         try:
             sweep = subprocess.run([binary, 'sweep', '-config', f.p.config, root], env=f.p.env, text=True, capture_output=True, timeout=20)
         except subprocess.TimeoutExpired:
@@ -5331,10 +5336,10 @@ def review3_maintenance_retry(tmp):
         f.git(f.canonical, 'update-ref', 'refs/heads/published', change)
         chains = f.tmp / 'layers' / 'p' / 'chains'
         time.sleep(2.5)
-        assert not any(json.load(open(chains / n))['oid'] == change for n in os.listdir(chains)), 'built despite no space'
+        assert not any(json.load(open(chains / n))['oid'] == change for n in os.listdir(chains) if n.endswith('.json')), 'built despite no space'
     finally:
         config.write_text(saved)
-    wait_for(lambda: any(json.load(open(chains / n))['oid'] == change for n in os.listdir(chains)),
+    wait_for(lambda: any(json.load(open(chains / n))['oid'] == change for n in os.listdir(chains) if n.endswith('.json')),
              'the chain did not catch up without a landing', 20)
     print('PASS: refused for space, the chain catches up on the daemon\'s next maintenance round', flush=True)
     f.d.stop()
