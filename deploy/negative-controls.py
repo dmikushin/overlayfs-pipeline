@@ -344,6 +344,10 @@ MUTANTS = {
     'r3_in_progress_not_work': ('worktree.py', "        if busy:\n            return f'an operation in progress", "        if False:\n            return f'an operation in progress", ['space_reaper']),
     'r3_note_not_work': ('worktree.py', "            return 'a note on HEAD'", "            pass", ['space_reaper']),
     'r3_remove_any_branch': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = '' if self.git('branch', '-a', '--contains', 'HEAD', cwd=wt, check=False).strip() else self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
+    'w1_remove_unlocked': ('worktree.py', "    @holding_name_lock(60)\n    def remove(self, name, discard=False):", "    def remove(self, name, discard=False):", ['reaper_locks']),
+    'w1_watcher_ignores_lock': ('worktree.py', "                try:\n                    self.name_lock(name, 0)\n                except Refusal:\n                    out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})\n                    continue\n                try:\n                    if self.meta(name) is None:\n                        continue  # removed meanwhile", "                self.name_lock(name, 60)\n                try:\n                    if self.meta(name) is None:\n                        continue  # removed meanwhile", ['reaper_locks']),
+    'w2_one_failure_stops_pass': ('worktree.py', "                except Exception as e:  # one worktree never stops the pass (W2)", "                except WtError as e:  # one worktree never stops the pass (W2)", ['reaper_locks']),
+    'w2_reapers_concurrent': ('worktree.py', "        reaper = self.reaper_lock() if apply else None\n        try:\n            for name in self.names():\n                wt = self.wt_path(name)", "        reaper = None\n        try:\n            for name in self.names():\n                wt = self.wt_path(name)", ['reaper_locks']),
 }
 
 

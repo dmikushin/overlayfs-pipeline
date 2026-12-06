@@ -6690,6 +6690,83 @@ def r2_selftest_and_unreadable_upper(tmp):
         f.finish()
 
 
+
+@scenario
+def reaper_locks(tmp):
+    """Review W1/W2: every worktree transition holds the worktree's lock; the mount watcher skips a worktree whose lock is held (a remove between its unmount and its deletion; a reaper removal while frozen) instead of remounting it; one failing worktree does not stop a reaper pass; the watcher and the full reaper never run at the same time."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        def at_barrier(cmd, name_phase, then):
+            barrier = f.tmp / f'barrier-{name_phase}'
+            barrier.mkdir()
+            proc = subprocess.Popen([f.bs, 'worktree', *cmd], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                    cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            seen = None
+            while proc.poll() is None:
+                for r in barrier.glob('*.reached'):
+                    key = r.name[:-len('.reached')]
+                    if key == name_phase and seen is None:
+                        seen = then()
+                    (barrier / (key + '.release')).touch()
+                time.sleep(0.05)
+            out, err = proc.communicate()
+            return proc.returncode, out, err, seen
+        # W1: the watcher during a user's remove.
+        f.wt('create', 'w1')
+        def watch():
+            return [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+        rc, out, err, watched = at_barrier(['remove', 'w1', '--discard'], 'w1.remove-unmounted', watch)
+        assert rc == 0, err[-300:]
+        assert any(e['name'] == 'w1' and e.get('busy') for e in watched), watched
+        assert Client_mount_state(f.path('w1')) == 'absent' and not f.path('w1').exists() and 'w1' not in {e['name'] for e in f.chain('list')}
+        print('PASS: W1: the watcher skips a worktree being removed; the removal completes, nothing is mounted', flush=True)
+        # W2: the watcher during a reaper removal's freeze waits for the reaper
+        # (one reaper lock) and then finds the worktree gone, not remounted.
+        f.wt('create', 'w2')
+        time.sleep(0.5)
+        watcher = {}
+
+        def start_watcher():
+            watcher['proc'] = subprocess.Popen([f.bs, 'worktree', 'reap', '--mounts-only', '--apply'], env=f.wenv, cwd=f.user,
+                                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(1.0)
+            return watcher['proc'].poll() is None
+        rc, out, err, waited = at_barrier(['reap', '--apply'], 'w2.frozen', start_watcher)
+        assert rc == 0, (out[-300:], err[-300:])
+        assert waited, 'the watcher ran during the reaper removal'
+        wout, _ = watcher['proc'].communicate(timeout=60)
+        assert 'w2' not in wout and Client_mount_state(f.path('w2')) == 'absent' and not f.path('w2').exists(), wout
+        done = {e['name']: e for e in (json.loads(l) for l in out.splitlines())}
+        assert done['w2'].get('result') == 'removed', done['w2']
+        print('PASS: W2: the watcher waits for the reaper and does not remount the worktree it removed', flush=True)
+        # One failing worktree does not stop the pass.
+        f.wt('create', 'bad')
+        f.wt('create', 'good1')
+        time.sleep(0.5)
+        (f.uppers / 'bad/meta.json').chmod(0)
+        try:
+            r = f.wt('reap', '--apply', check=False)
+        finally:
+            (f.uppers / 'bad/meta.json').chmod(0o600)
+        done = {e['name']: e for e in (json.loads(l) for l in r.stdout.splitlines())}
+        assert 'error' in done['bad'] and done['good1'].get('result') == 'removed', done
+        print('PASS: a worktree whose reaping fails is reported and the pass goes on', flush=True)
+        # The watcher waits while the full reaper runs.
+        lock = os.open(f.uppers / '.reaper.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proc = subprocess.Popen([f.bs, 'worktree', 'reap', '--mounts-only', '--apply'], env=f.wenv, cwd=f.user,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        running = proc.poll() is None
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.close(lock)
+        proc.wait(timeout=60)
+        assert running, 'the watcher ran while the reaper lock was held'
+        print('PASS: the watcher waits for a running reaper (one reaper lock per user and project)', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

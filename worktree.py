@@ -1022,6 +1022,21 @@ class Legacy:
                       if os.path.exists(os.path.join(self.upper_root, n, 'meta.json')))
 
 
+def holding_name_lock(wait):
+    """Run a Client method that changes worktree NAME (its first argument)
+    under the per-worktree lock, waiting WAIT seconds for it."""
+    def wrap(fn):
+        def locked(self, name, *args, **kwargs):
+            self.name_lock(name, wait)
+            try:
+                return fn(self, name, *args, **kwargs)
+            finally:
+                self.name_unlock(name)
+        locked.__name__, locked.__doc__ = fn.__name__, fn.__doc__
+        return locked
+    return wrap
+
+
 class Client:
     def __init__(self, args):
         if os.geteuid() == 0 and not getattr(args, 'allow_root', False):
@@ -1043,6 +1058,7 @@ class Client:
         self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', 'fuse-overlayfs')
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
         self._uppers_default = False
+        self._held = {}
 
     # -- infrastructure
     def svc(self, op, **kw):
@@ -1360,6 +1376,7 @@ class Client:
         write_json(os.path.join(self.upper_dir(name), 'meta.json'), meta)
 
     # -- commands
+    @holding_name_lock(60)
     def create(self, name, base_rev=None):
         if not NAME_RE.match(name):
             raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')
@@ -1422,6 +1439,7 @@ class Client:
             raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
                           'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
 
+    @holding_name_lock(60)
     def remove(self, name, discard=False):
         wt, upper = self.wt_path(name), self.upper_dir(name)
         meta = self.meta(name)
@@ -1454,6 +1472,7 @@ class Client:
             p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
             if p.returncode:
                 raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
+        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
         shutil.rmtree(upper, ignore_errors=True)
@@ -1568,6 +1587,7 @@ class Client:
                     out.append((ns, os.path.relpath(full, base), full))
         return sorted(out, reverse=True)
 
+    @holding_name_lock(60)
     def undelete(self, name, paths):
         """Restore files removed through the mount from the trash: the newest
         kept version of each PATH (all paths when none given) that is not in
@@ -1698,6 +1718,7 @@ class Client:
             return ''
         return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
 
+    @holding_name_lock(0)
     def reap_remove(self, name, kind):
         """Remove a worktree the reaper planned to remove (KIND: 'idle' or
         'damaged'), deciding on a frozen copy (M1, M2): the mount is detached
@@ -1760,28 +1781,47 @@ class Client:
     def reap_mounts(self, apply):
         """The cheap part of the reaper (every 60 s): no git, no walk of an
         upper; only mountinfo and a statvfs probe. A registered worktree whose
-        mount is gone or whose FUSE daemon died (ENOTCONN) is remounted."""
+        mount is gone or whose FUSE daemon died (ENOTCONN) is remounted. A
+        worktree whose lock is held (an operation on it is running) is left
+        alone; the state is checked again under the lock."""
         out = []
-        for name in self.names():
-            wt = self.wt_path(name)
-            state = self.mount_state(wt)
-            if state == 'mounted':
-                continue
-            entry = {'name': name, 'mount': state, 'action': 'remount'}
-            if not os.path.isfile(os.path.join(self.upper_dir(name), 'upper', '.git')):
-                # Damaged (R5): its upper lost the .git pointer. Remounting
-                # would show a view without its repository; the full reaper
-                # decides (keep the upper with work, or unregister it empty).
-                entry.update(action=None, damaged='upper lost .git; left to the full reaper')
-                out.append(entry)
-                continue
-            if apply:
+        reaper = self.reaper_lock() if apply else None
+        try:
+            for name in self.names():
+                wt = self.wt_path(name)
+                if self.mount_state(wt) == 'mounted':
+                    continue
                 try:
-                    entry['result'] = self.recover(name)
-                except WtError as e:
-                    entry['error'] = str(e)
-                self.audit('reap-mounts', **entry)
-            out.append(entry)
+                    self.name_lock(name, 0)
+                except Refusal:
+                    out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
+                    continue
+                try:
+                    if self.meta(name) is None:
+                        continue  # removed meanwhile
+                    state = self.mount_state(wt)
+                    if state == 'mounted':
+                        continue
+                    entry = {'name': name, 'mount': state, 'action': 'remount'}
+                    if not os.path.isfile(os.path.join(self.upper_dir(name), 'upper', '.git')):
+                        # Damaged (R5): its upper lost the .git pointer. Remounting
+                        # would show a view without its repository; the full reaper
+                        # decides (keep the upper with work, or unregister it empty).
+                        entry.update(action=None, damaged='upper lost .git; left to the full reaper')
+                        out.append(entry)
+                        continue
+                    if apply:
+                        try:
+                            entry['result'] = self.recover(name)
+                        except Exception as e:  # one worktree never stops the pass
+                            entry['error'] = str(e)
+                        self.audit('reap-mounts', **entry)
+                    out.append(entry)
+                finally:
+                    self.name_unlock(name)
+        finally:
+            if reaper is not None:
+                os.close(reaper)
         return out
 
     def reap(self, apply):
@@ -1798,48 +1838,75 @@ class Client:
         checked by OID right before removal."""
         out = []
         hours = float(self.info.get('trash_hours') if self.info.get('trash_hours') is not None else 24)
-        for name in self.names():
-            if apply:
-                self.expire_trash(name, hours)
-            rec = self.status(name)
-            wt, health = rec['worktree'], rec['health']
-            action = None
-            if health.startswith('broken') or health.startswith('orphaned'):
-                # Damaged (R5): its upper is kept (R3) unless it provably holds
-                # no work: no file but the .git pointer and whiteouts.
-                work = self.upper_work(name)
-                action = 'unregister-empty' if not work else None
-                rec['damaged'] = f'damaged, upper kept: {work}' if work else 'damaged, upper empty of work'
-            elif rec['mount'] in ('stale', 'absent') and rec['registered']:
-                action = 'remount'
-            elif rec.get('idle') == 'idle: reapable':
-                held = self.holders_any_ns(wt)
-                action = 'remove-idle' if not held else None
-                if held:
-                    rec['idle'] = f'idle but held by {", ".join(held)}'
-            if action is None and health == 'ok' and not self.holders_any_ns(wt):
-                action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
-            entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
-            if rec.get('damaged'):
-                entry['damaged'] = rec['damaged']
-            if action and apply:
+        reaper = self.reaper_lock() if apply else None
+        try:
+            for name in self.names():
+                if apply:
+                    # Under the worktree's lock (W1): a worktree something else
+                    # is changing is left for the next pass.
+                    try:
+                        self.name_lock(name, 0)
+                    except Refusal:
+                        out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
+                        continue
                 try:
-                    if action == 'remount':
-                        entry['result'] = self.recover(name)
-                    elif action == 'rechain':
-                        entry['result'] = self.remount(name, rechain=True)
-                    elif action == 'remove-idle':
-                        self.reap_remove(name, 'idle')
-                        entry['result'] = 'removed'
-                    else:
-                        self.reap_remove(name, 'damaged')
-                        entry['result'] = 'removed'
-                except WtError as e:
-                    # A refused rechain is an outcome, not a failure.
-                    entry['refused' if action == 'rechain' else 'error'] = str(e)
-                self.audit('reap', **entry)
-            out.append(entry)
+                    if apply and self.meta(name) is None:
+                        continue  # removed meanwhile
+                    entry = self.reap_one(name, hours, apply)
+                except Exception as e:  # one worktree never stops the pass (W2)
+                    entry = {'name': name, 'action': None, 'error': f'{type(e).__name__}: {e}'}
+                    if apply:
+                        self.audit('reap', **entry)
+                finally:
+                    if apply:
+                        self.name_unlock(name)
+                out.append(entry)
+        finally:
+            if reaper is not None:
+                os.close(reaper)
         return out
+
+    def reap_one(self, name, hours, apply):
+        if apply:
+            self.expire_trash(name, hours)
+        rec = self.status(name)
+        wt, health = rec['worktree'], rec['health']
+        action = None
+        if health.startswith('broken') or health.startswith('orphaned'):
+            # Damaged (R5): its upper is kept (R3) unless it provably holds
+            # no work: no file but the .git pointer and whiteouts.
+            work = self.upper_work(name)
+            action = 'unregister-empty' if not work else None
+            rec['damaged'] = f'damaged, upper kept: {work}' if work else 'damaged, upper empty of work'
+        elif rec['mount'] in ('stale', 'absent') and rec['registered']:
+            action = 'remount'
+        elif rec.get('idle') == 'idle: reapable':
+            held = self.holders_any_ns(wt)
+            action = 'remove-idle' if not held else None
+            if held:
+                rec['idle'] = f'idle but held by {", ".join(held)}'
+        if action is None and health == 'ok' and not self.holders_any_ns(wt):
+            action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
+        entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
+        if rec.get('damaged'):
+            entry['damaged'] = rec['damaged']
+        if action and apply:
+            try:
+                if action == 'remount':
+                    entry['result'] = self.recover(name)
+                elif action == 'rechain':
+                    entry['result'] = self.remount(name, rechain=True)
+                elif action == 'remove-idle':
+                    self.reap_remove(name, 'idle')
+                    entry['result'] = 'removed'
+                else:
+                    self.reap_remove(name, 'damaged')
+                    entry['result'] = 'removed'
+            except WtError as e:
+                # A refused rechain is an outcome, not a failure.
+                entry['refused' if action == 'rechain' else 'error'] = str(e)
+            self.audit('reap', **entry)
+        return entry
 
     def reaper_units(self, interval, mounts_interval='60s'):
         """systemd user units for this project, as the caller: a cheap one
@@ -1861,6 +1928,7 @@ class Client:
             units.append((unit, service, timer))
         return units
 
+    @holding_name_lock(60)
     def recover(self, name):
         """Remount a worktree whose daemon died, or finish or undo an import a
         crash interrupted (from its journal).  A remount must show the same
@@ -1955,6 +2023,7 @@ class Client:
         self.audit('rechain', name=name, old_chain=got.get('old_chain'), chain=got['chain'])
         return f'rechained onto {got["chain"]} (was {got.get("old_chain")})'
 
+    @holding_name_lock(60)
     def remount(self, name, rechain=False):
         """Serve a mounted worktree with the configured fuse-overlayfs (wt's
         remount): detach lazily, wait for the old daemon's exit, mount again over
@@ -2463,16 +2532,44 @@ class Client:
                 os.utime(os.path.join(dest, m.name), ns=(int(ns), int(ns)), follow_symlinks=False)
 
     # -- the import transaction ------------------------------------------
-    def name_lock(self, name):
-        """Per-worktree lock of import, unimport and recovery; refused at once
-        (exit 75) while another holds it."""
+    def name_lock(self, name, wait=0):
+        """The per-worktree lock every state transition holds (create, remove,
+        recover, remount, reaper removals, the mount watcher, import,
+        unimport). Reentrant within this process. WAIT seconds for it, then
+        refused (exit 75); the returned value goes to name_unlock."""
+        if name in self._held:
+            self._held[name][1] += 1
+            return name
         self.ensure_uppers()
         fd = os.open(os.path.join(self.uppers, f'.{name}.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            raise Refusal(f'another import, unimport or recovery of {name} is running')
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise Refusal(f'another operation on worktree {name} is running (its lock is held)')
+                time.sleep(0.1)
+        self._held[name] = [fd, 1]
+        return name
+
+    def name_unlock(self, name):
+        held = self._held.get(name)
+        if not held:
+            return
+        held[1] -= 1
+        if held[1] == 0:
+            del self._held[name]
+            os.close(held[0])
+
+    def reaper_lock(self):
+        """One reaper at a time per user and project: the mount watcher and the
+        full reaper never run concurrently (both take it, blocking)."""
+        self.ensure_uppers()
+        fd = os.open(os.path.join(self.uppers, '.reaper.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         return fd
 
     def journal_path(self, name):
@@ -2585,11 +2682,11 @@ class Client:
         for n in stray:
             src = os.path.join(wt, n)
             if into_upper and not os.path.lexists(os.path.join(into_upper, n)):
-                os.rename(src, os.path.join(into_upper, n))
+                shutil.move(src, os.path.join(into_upper, n))
                 moved.append(f'{n} -> the worktree')
             else:
                 os.makedirs(keep, mode=0o700, exist_ok=True)
-                os.rename(src, os.path.join(keep, n))
+                shutil.move(src, os.path.join(keep, n))
                 moved.append(f'{n} -> {keep}')
         print(f'worktree: {wt} held {len(stray)} entries written while it was unmounted: {moved}', file=sys.stderr)
         self.audit('stray-entries', name=j['name'], moved=moved)
@@ -2716,7 +2813,7 @@ class Client:
                               f'`worktree recover {name}` (or `worktree unimport {name}`) first')
             return self.import_txn(legacy, name, wt, old, old_upper, base, env, rec, detach_timeout)
         finally:
-            os.close(lock)
+            self.name_unlock(lock)
 
     def layer_mtimes(self, base, env, chain=None):
         """path -> the mtime (ns) the chain serves it with: exact from the
@@ -2886,7 +2983,7 @@ class Client:
             self.rollback(j, f'recovered from phase {was}')
             return f'import rolled back (was {was}); {j["worktree"]}: {self.state_of(j["worktree"])}'
         finally:
-            os.close(lock)
+            self.name_unlock(lock)
 
     def new_upper_changed(self, j):
         """How the new stack's view differs from the one the import verified,
@@ -2933,7 +3030,7 @@ class Client:
             self.phase(j, 'unimport-frozen')
             return self.unimport_finish(j)
         finally:
-            os.close(lock)
+            self.name_unlock(lock)
 
     def unimport_finish(self, j):
         wt, name, upper_dir = j['worktree'], j['name'], self.upper_dir(j['name'])
@@ -3010,7 +3107,7 @@ class Client:
             return (f'{name}: import confirmed; the old upper {os.path.dirname(j["old_upper"])} and the kept old '
                     f'lower {j.get("old_lower_kept")} may be deleted')
         finally:
-            os.close(lock)
+            self.name_unlock(lock)
 
     def reclaim(self, name):
         """Delete what a CONFIRMED import keeps for unimport: the old upper and
@@ -3038,7 +3135,7 @@ class Client:
             self.audit('reclaim', name=name, removed=gone)
             return f'{name}: removed {gone}'
         finally:
-            os.close(lock)
+            self.name_unlock(lock)
 
     def import_names(self):
         if not os.path.isdir(self.uppers):
