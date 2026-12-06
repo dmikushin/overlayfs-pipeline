@@ -158,8 +158,8 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		} else if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return w.Root == prefix || strings.HasPrefix(w.Root, prefix+"/") }) {
 			problems = append(problems, fmt.Sprintf("worktree.root %q is not under an allowed prefix (config project_paths: %s)", w.Root, strings.Join(cfg.ProjectPaths, " ")))
 		} else {
-			// The root may hold the pipeline's directories (/dev/shm holds the
-			// store), but never lie inside one, and none of them may be named
+			// The root may hold the pipeline's directories (the root's file system
+			// may hold the store), but never lie inside one, and none of them may be named
 			// like a worktree mountpoint.
 			pre, post, _ := strings.Cut(w.Name, "{name}")
 			for _, own := range pipelineDirs(cfg) {

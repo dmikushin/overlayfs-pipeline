@@ -1704,7 +1704,7 @@ class Client:
     def admit_space(self):
         """Refuse a new worktree (exit 75) while the worktree root's file
         system has less free space than the service's min_free_bytes: a full
-        /dev/shm stops every build and worktree on the host."""
+        root's file system stops every build and worktree on it."""
         st = os.statvfs(self.info['root'])
         free = st.f_bavail * st.f_frsize
         need = int(self.info.get('min_free') or 0)

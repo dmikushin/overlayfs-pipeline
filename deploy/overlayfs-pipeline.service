@@ -14,8 +14,9 @@ UMask=0027
 # /run/@NAME@: 0750, so only the group's members reach control.sock (0660).
 RuntimeDirectory=@NAME@
 RuntimeDirectoryMode=0750
-# The store is on tmpfs and gone after a reboot; recreate its directories
-# (privileged: /dev/shm is root-owned).
+# The store may be on tmpfs (provision.sh -s, default /dev/shm) and gone
+# after a reboot; recreate its directories (privileged: the store's root is
+# root-owned).
 ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
 # Worktree layers (provision.sh -L): setgid in the clients' group, recreated
 # when on tmpfs; without setgid a client's mount fails with EACCES.
