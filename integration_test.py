@@ -6238,6 +6238,79 @@ def engine_has_no_project_identifiers(tmp):
     print(f'PASS: no project identifier ({", ".join(deny)}) in {len(sources)} engine sources', flush=True)
 
 
+
+def real_bytes(*tops):
+    seen, total = set(), 0
+    for top in tops:
+        for p in Path(top).rglob('*'):
+            st = p.lstat()
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_blocks * 512
+    return total
+
+
+@scenario
+def space_blob_store(tmp):
+    """S1: every regular file of every layer is a hard link to the project's blob store: equal content and mode cost one inode across files, layers and chains; a write through the mount touches only its path; gc drops objects no layer links; existing layers are re-linked in place (dedup) without a content change."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        chain = f.chain('ensure')[0]
+        base = Path(chain['lowers'][-1])
+        e0, e1 = base / 'examples/deep/x/e0.txt', base / 'examples/deep/x/e1.txt'
+        assert e0.stat().st_ino == e1.stat().st_ino, 'equal blobs are separate inodes'
+        objects = f.layers / 'objects'
+        assert e0.stat().st_nlink >= 3 and any(o.stat().st_ino == e0.stat().st_ino for o in objects.rglob('*') if o.is_file())
+        print('PASS: equal blobs in a layer are one inode, linked from the blob store', flush=True)
+        (w / 'examples/deep/x/e0.txt').write_text('changed\n')
+        assert (w / 'examples/deep/x/e1.txt').read_text() == 'e' * 4096 and e1.read_text() == 'e' * 4096
+        assert f.git(w, 'status', '--porcelain').strip() == 'M examples/deep/x/e0.txt', f.git(w, 'status', '--porcelain')
+        f.git(w, 'checkout', '--', '.')
+        print('PASS: a write through the mount changes only its own path; the shared object is untouched', flush=True)
+        # A flat base for a later commit (compaction) shares every unchanged file.
+        before = real_bytes(f.layers / 'layers', objects)
+        big = f.publish(lambda u: (u / 'big2.bin').write_bytes(os.urandom(2 << 20)), 'big2')
+        r = f.chain('compact')[0]
+        assert r['compacted'], r
+        added = real_bytes(f.layers / 'layers', objects) - before
+        assert added < (2 << 20) + (2 << 20) + (512 << 10), f'a second flat base added {added} bytes'
+        print(f'PASS: a second flat base adds {added} bytes for a 2 MiB change of an ~18 MiB tree', flush=True)
+        f.wt('remove', 'a', '--discard')
+        f.chain('gc', '-apply')
+        linked = sum(1 for o in objects.rglob('*') if o.is_file() and o.stat().st_nlink == 1)
+        assert linked == 0, f'{linked} objects linked by no layer survived gc'
+        assert all(r['verify'] == 'ok' for r in f.chain('verify'))
+        print('PASS: gc drops objects no layer links; the remaining chains verify', flush=True)
+        # Layers made before the store (each file its own copy) are re-linked in place.
+        f.wt('create', 'b')
+        lowers = json.loads((f.uppers / 'b/meta.json').read_text())['lowers']
+        for top in lowers:
+            for p in Path(top).rglob('*'):
+                if p.is_file() and not p.is_symlink() and p.stat().st_nlink > 1:
+                    data, st = p.read_bytes(), p.stat()
+                    tmp_copy = p.with_name(p.name + '.copy')
+                    tmp_copy.write_bytes(data)
+                    os.chmod(tmp_copy, stat.S_IMODE(st.st_mode))
+                    os.utime(tmp_copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    os.rename(tmp_copy, p)
+        for o in objects.rglob('*'):
+            if o.is_file():
+                o.unlink()
+        undup = real_bytes(f.layers / 'layers', objects)
+        r = f.chain('dedup', '-apply')
+        # The fixture's 20 equal 4 KiB files: 19 copies go.
+        assert r[0]['bytes_after'] <= undup - 19 * 4096 and all(x['verify'] == 'ok' for x in r[1:]), (undup, r)
+        e = [Path(lowers[-1]) / f'examples/deep/x/e{i}.txt' for i in range(20)]
+        assert len({p.stat().st_ino for p in e}) == 1, 'dedup left equal blobs in separate inodes'
+        assert (f.path('b') / 'examples/deep/x/e3.txt').read_text() == 'e' * 4096 and f.status('b')['health'] == 'ok'
+        assert f.git(f.path('b'), 'status', '--porcelain') == ''
+        print(f'PASS: dedup re-links old layers in place: {undup} -> {r[0]["bytes_after"]} bytes, chains verify, a mounted worktree reads the same', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

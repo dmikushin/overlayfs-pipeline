@@ -275,6 +275,7 @@ class Chain:
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
+        self._blob_times = None
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
         # ExecStartPre), so this and every directory below it stay in the
@@ -434,40 +435,47 @@ class Chain:
         # Changed and added blobs; under an opaque directory every blob is new.
         todo = [(p, m, o) for p, (m, o) in sorted(b.items())
                 if m != '160000' and (a.get(p) != (m, o) or under_opaque(p))]
-        self.admit(todo)
-        if todo:
+        # Regular files are hard links to the project's content-addressed
+        # blob store (objects/<mode>/<blob id>): a file whose content and mode
+        # are already in any layer costs no space; only missing objects are
+        # read from git. Symlinks are written per layer, as before.
+        need = [(p, m, o) for p, m, o in todo if m == '120000' or not os.path.exists(self.object_path(m, o))]
+        self.admit(need)
+        data_of = {}
+        if need:
             cat = subprocess.Popen(['git', '-C', self.repo, 'cat-file', '--batch'],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             # Requests are written by a thread while answers are read here, so
             # neither pipe fills up.
             import threading
-            feeder = threading.Thread(target=lambda: (cat.stdin.write(''.join(o + '\n' for _, _, o in todo).encode()),
+            feeder = threading.Thread(target=lambda: (cat.stdin.write(''.join(o + '\n' for _, _, o in need).encode()),
                                                       cat.stdin.close()))
             feeder.start()
-            for p, m, o in todo:
+            for p, m, o in need:
                 header = cat.stdout.readline().split()
                 if len(header) != 3 or header[1] != b'blob':
                     raise WtError(f'git cat-file {o} ({p}) gave {header!r}')
                 data = cat.stdout.read(int(header[2]))
                 cat.stdout.read(1)
-                parent, name = (p.rsplit('/', 1) if '/' in p else ('', p))
-                d = beneath(root, parent)
-                try:
-                    if m == '120000':
-                        os.symlink(data.decode(), name, dir_fd=d)
-                    else:
-                        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                     0o755 if m == '100755' else 0o644, dir_fd=d)
-                        with os.fdopen(fd, 'wb') as f:
-                            f.write(data)
-                            os.fchmod(f.fileno(), 0o755 if m == '100755' else 0o644)
-                    os.utime(name, ns=(stamp, stamp), dir_fd=d, follow_symlinks=False)
-                finally:
-                    os.close(d)
-                written.append(p)
+                if m == '120000':
+                    data_of[p] = data
+                else:
+                    self.store_object(m, o, data, self.blob_time(o, stamp))
             feeder.join()
             if cat.wait():
                 raise WtError(f'git cat-file --batch failed ({cat.returncode})')
+        for p, m, o in todo:
+            parent, name = (p.rsplit('/', 1) if '/' in p else ('', p))
+            d = beneath(root, parent)
+            try:
+                if m == '120000':
+                    os.symlink(data_of[p].decode(), name, dir_fd=d)
+                    os.utime(name, ns=(stamp, stamp), dir_fd=d, follow_symlinks=False)
+                else:
+                    os.link(self.object_path(m, o), name, dst_dir_fd=d, follow_symlinks=False)
+            finally:
+                os.close(d)
+            written.append(p)
         for dirpath, _, _ in os.walk(tmp):
             # Directories inherit setgid from worktree_layers (the group came
             # with it); a view shows 0755 as the tree's directories are.
@@ -476,6 +484,60 @@ class Chain:
         gitlinks = {p: o for p, (m, o) in b.items() if m == '160000'}
         return tmp, {'written': len(written), 'whiteouts': whiteouts, 'opaque': len(opaque),
                      'gitlinks': gitlinks}, written
+
+    def object_path(self, mode, oid):
+        return os.path.join(self.root, 'objects', '755' if mode == '100755' else '644', oid)
+
+    def store_object(self, mode, oid, data, mtime):
+        """Add blob OID with MODE to the store (no-op when present): written to
+        a temporary name, mode and mtime set, then renamed; never changed
+        after (every layer shares its inode)."""
+        path = self.object_path(mode, oid)
+        if os.path.exists(path):
+            return path
+        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+        tmp = f'{path}.tmp-{os.getpid()}'
+        with open(tmp, 'wb') as f:
+            f.write(data)
+            os.fchmod(f.fileno(), 0o755 if mode == '100755' else 0o644)
+        os.utime(tmp, ns=(mtime, mtime))
+        os.rename(tmp, path)
+        return path
+
+    def blob_time(self, oid, fallback):
+        """The committer time (ns) of the first commit on the published
+        first-parent line that introduced blob OID; FALLBACK (the layer's own
+        commit time) for a blob the line does not have. An object keeps this
+        one mtime in every layer that links it; an import measures the real
+        mtimes (a file older than in its old view stays in the upper)."""
+        if self._blob_times is None:
+            self._blob_times = {}
+            if self.published():
+                out = self.git('log', '--first-parent', '--reverse', '--root', '--raw', '--no-abbrev', '--no-renames',
+                               '--format=@%ct', self.ref)
+                t = 0
+                for line in out.splitlines():
+                    if line.startswith('@'):
+                        t = int(line[1:]) * 10**9
+                    elif line.startswith(':'):
+                        new = line.split()[3]
+                        self._blob_times.setdefault(new, t)
+        return self._blob_times.get(oid, fallback)
+
+    def real_bytes(self):
+        """Disk bytes of the layers and the blob store, each inode once."""
+        seen, total = set(), 0
+        for top in (self.layer_dir(''), os.path.join(self.root, 'objects')):
+            for dirpath, dirnames, filenames in os.walk(top):
+                for n in dirnames + filenames:
+                    try:
+                        st = os.lstat(os.path.join(dirpath, n))
+                    except OSError:
+                        continue
+                    if (st.st_dev, st.st_ino) not in seen:
+                        seen.add((st.st_dev, st.st_ino))
+                        total += st.st_blocks * 512
+        return total
 
     def admit(self, todo):
         """Free-space admission before a layer is written: its blobs plus a
@@ -584,8 +646,10 @@ class Chain:
         return base['bytes'] > 0 and deltas > MAX_DELTA_FRACTION * base['bytes']
 
     def check_quota(self):
-        used = self.layers_bytes()
-        if self.quota and used > self.quota:
+        if not self.quota:
+            return
+        used = self.real_bytes()
+        if used > self.quota:
             raise Refusal(f'project {self.project}: worktree layers use {used} bytes, over its worktree.quota '
                           f'{self.quota}; gc releases layers no registered worktree uses')
 
@@ -754,11 +818,79 @@ class Chain:
                     if os.path.exists(rec):
                         os.remove(rec)  # the record first: never a record without its layer
                     shutil.rmtree(self.layer_dir(l))
+            # Blob objects no layer links any more (only the store holds them),
+            # and objects a build left half-written.
+            drop_objects = 0
+            objects = os.path.join(self.root, 'objects')
+            for dirpath, _, filenames in os.walk(objects):
+                for n in filenames:
+                    full = os.path.join(dirpath, n)
+                    try:
+                        st = os.lstat(full)
+                    except OSError:
+                        continue
+                    if st.st_nlink == 1 or '.tmp-' in n:
+                        drop_objects += 1
+                        if args.apply:
+                            os.remove(full)
             verb = 'removed' if args.apply else 'would remove'
             return ([{'chain': c, 'action': verb} for c in drop_chains]
-                    + [{'layer': l, 'action': verb} for l in drop_layers])
+                    + [{'layer': l, 'action': verb} for l in drop_layers]
+                    + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
         finally:
             os.close(fd)
+
+    def op_dedup(self, args):
+        """Re-link existing layers onto the blob store (layers built before
+        it hold their own copy of every file): each regular file of a complete
+        layer becomes a hard link to the object of its blob id and mode, as
+        the layer's commit tree names them (the layer was verified against it
+        when built); a missing object takes the file itself. No content
+        changes; every chain is verified after. -apply performs it."""
+        fd = self.lock()
+        try:
+            before = self.real_bytes()
+            relinked = adopted = 0
+            for e in sorted(os.listdir(self.layer_dir(''))):
+                if e.endswith('.json') or e.startswith('.'):
+                    continue
+                rec = self.layer_record(e)
+                if rec is None:
+                    continue
+                entries, _ = tree_index(self.repo, rec['to'])
+                top = self.layer_dir(e)
+                for dirpath, _, filenames in os.walk(top):
+                    for n in filenames:
+                        full = os.path.join(dirpath, n)
+                        p = os.path.relpath(full, top)
+                        st = os.lstat(full)
+                        if not stat.S_ISREG(st.st_mode) or n.startswith('.wh.') or p not in entries:
+                            continue
+                        m, oid = entries[p]
+                        if m not in ('100644', '100755'):
+                            continue
+                        obj = self.object_path(m, oid)
+                        if os.path.exists(obj):
+                            if os.path.samefile(obj, full):
+                                continue
+                            relinked += 1
+                            if args.apply:
+                                tmp = f'{full}.dedup-{os.getpid()}'
+                                os.link(obj, tmp)
+                                os.rename(tmp, full)
+                        else:
+                            adopted += 1
+                            if args.apply:
+                                os.makedirs(os.path.dirname(obj), mode=0o755, exist_ok=True)
+                                os.link(full, obj)
+            out = [{'relinked': relinked, 'adopted': adopted, 'bytes_before': before}]
+            if args.apply:
+                out[0]['bytes_after'] = self.real_bytes()
+        finally:
+            os.close(fd)
+        if args.apply:
+            out += self.op_verify(args)
+        return out
 
     def op_verify(self, args):
         out = []
@@ -1734,7 +1866,10 @@ class Client:
             if a is None or b is None:
                 bad.append((p, a and a[0], b and b[0]))
                 continue
-            if a[:6] != b[:6] or a[7] != b[7]:
+            # Hard-link groups matter where the upper holds the file: files
+            # the chain serves share inodes whenever their content and mode
+            # are equal (the blob store), which is no link of the worktree's.
+            if a[:6] != b[:6] or (p in upper_served and a[7] != b[7]):
                 bad.append((p, a[:6] + (a[7],), b[:6] + (b[7],)))
             elif a[0] != 'd' and (b[6] != a[6] if p in upper_served else b[6] < a[6]):
                 bad.append((p, 'mtime', a[6], b[6]))
