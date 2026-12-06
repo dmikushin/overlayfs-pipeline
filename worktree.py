@@ -1622,8 +1622,6 @@ class Client:
         regular file, symlink or directory content other than the root .git
         pointer and whiteouts (character devices or .wh. files)."""
         found, errors = [], []
-        if not os.access(top, os.R_OK | os.X_OK):
-            return f'the upper {top} is not readable: treated as holding work'
         for dirpath, dirnames, filenames in os.walk(top, onerror=errors.append):
             for n in filenames:
                 full = os.path.join(dirpath, n)
