@@ -6546,6 +6546,9 @@ def trash_undelete_expiry(tmp):
         trash = f.uppers / 'a/trash'
         kept = sorted(Path(*p.relative_to(trash).parts[1:]).as_posix() for p in trash.rglob('*') if p.is_file())
         assert 'over.txt' in kept and 'top.txt' not in kept, kept
+        (w / 'wip.txt').write_text('newer work\n')
+        f.wt('undelete', 'a', 'wip.txt')
+        assert (w / 'wip.txt').read_text() == 'newer work\n', 'undelete overwrote a file that exists again'
         r = f.wt('undelete', 'a', 'top.txt', check=False)
         assert r.returncode == 2 and 'not in the trash' in r.stderr, r.stderr
         print('PASS: removed and replaced upper files are kept in the trash and restored by undelete; committed files are not (git restores them)', flush=True)
