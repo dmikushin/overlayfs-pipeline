@@ -274,6 +274,14 @@ class Chain:
         self.fault = env.get('WTP_TEST_FAULT', '')
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
+        # worktree.sparse / sparse_keep: paths the chains omit (and keep under
+        # an omitted one). Chains of another spec stay valid for the
+        # worktrees registered on them; new chains follow the current spec.
+        self.sparse = sorted(json.loads(env.get('WTP_SPARSE') or '[]'))
+        self.sparse_keep = sorted(json.loads(env.get('WTP_SPARSE_KEEP') or '[]'))
+        self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
+        self.spec_id = ('s' + hashlib.sha1(json.dumps([self.sparse, self.sparse_keep]).encode()).hexdigest()[:8]
+                        if self.sparse else '')
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
         # ExecStartPre), so this and every directory below it stay in the
@@ -355,6 +363,32 @@ class Chain:
                     total += json.load(f).get('bytes', 0)
         return total
 
+    @staticmethod
+    def excluded(p, spec, is_dir=False):
+        """Whether the sparse spec [sparse, keep] omits path P (a directory
+        stays when a kept path lies below it)."""
+        sparse, keep = spec
+        if not any(p == e or p.startswith(e + '/') for e in sparse):
+            return False
+        if any(p == k or p.startswith(k + '/') for k in keep):
+            return False
+        if is_dir and any(k.startswith(p + '/') for k in keep):
+            return False
+        return True
+
+    def tree(self, oid, spec=None):
+        """tree_index of OID minus what the sparse spec omits (None: the
+        current spec)."""
+        spec = spec if spec is not None else [self.sparse, self.sparse_keep]
+        entries, dirs = tree_index(self.repo, oid)
+        if not spec[0]:
+            return entries, dirs
+        return ({p: v for p, v in entries.items() if not self.excluded(p, spec)},
+                {d for d in dirs if not self.excluded(d, spec, is_dir=True)})
+
+    def lname(self, kind, *oids):
+        return '-'.join((kind,) + oids + ((self.spec_id,) if self.spec_id else ()))
+
     def resolve(self, rev):
         p = subprocess.run(['git', '-C', self.repo, 'rev-parse', '--verify', '--quiet', rev + '^{commit}'],
                            capture_output=True, text=True)
@@ -375,8 +409,8 @@ class Chain:
         if os.path.exists(tmp):
             shutil.rmtree(tmp)
         os.makedirs(tmp, mode=0o755)
-        a, adirs = tree_index(self.repo, src) if src else ({}, set())
-        b, bdirs = tree_index(self.repo, dst)
+        a, adirs = self.tree(src) if src else ({}, set())
+        b, bdirs = self.tree(dst)
         for p in list(b) + list(a):
             check_tree_path(p)
         stamp = int(self.git('show', '-s', '--format=%ct', dst).strip()) * 10**9
@@ -490,11 +524,11 @@ class Chain:
             raise Refusal(f'project {self.project}: a layer of {need} bytes would leave {free - need} bytes free on '
                           f'{self.root}, under min_free_bytes {self.min_free}; refused for now')
 
-    def verify_view(self, layers, oid, content_paths=None, recorded=None):
+    def verify_view(self, layers, oid, content_paths=None, recorded=None, spec=None):
         """Raise unless the overlay view of LAYERS (top first) equals OID's tree:
         path set, kinds, executable bits, gitlinks as empty directories, and the
         blob id of every path in CONTENT_PATHS (None: every file)."""
-        want, wdirs = tree_index(self.repo, oid)
+        want, wdirs = self.tree(oid, spec)
         view = merged_view(layers)
         problems = []
         gitlinks = {p for p, (m, _) in want.items() if m == '160000'}
@@ -557,15 +591,17 @@ class Chain:
         cid = hashlib.sha1(json.dumps(layers).encode()).hexdigest()[:16]
         p = os.path.join(self.root, 'chains', cid + '.json')
         if not os.path.exists(p):
-            write_json(p, {'id': cid, 'oid': oid, 'layers': layers,
+            write_json(p, {'id': cid, 'oid': oid, 'layers': layers, 'sparse': self.spec_id,
+                           'sparse_spec': [self.sparse, self.sparse_keep],
                            'created': datetime.datetime.now().isoformat(timespec='microseconds')})
         return cid
 
     def chain_for(self, oid):
-        """Newest chain of OID whose layers are all complete, as (id, record), or None."""
+        """Newest chain of OID of the current sparse spec whose layers are all
+        complete, as (id, record), or None."""
         best = None
         for cid, c in self.chains().items():
-            if c['oid'] == oid and all(self.layer_record(l) for l in c['layers']):
+            if c['oid'] == oid and c.get('sparse', '') == self.spec_id and all(self.layer_record(l) for l in c['layers']):
                 if best is None or c['created'] >= best[1]['created']:
                     best = (cid, c)
         return best
@@ -601,7 +637,7 @@ class Chain:
             self.check_quota()
             return found
         self.check_quota()
-        chained = {c['oid'] for c in self.chains().values()}
+        chained = {c['oid'] for c in self.chains().values() if c.get('sparse', '') == self.spec_id}
         # Candidates: chained commits on OID's first-parent history
         # (ancestors: a forward delta) and, on the published line, chained
         # commits after it (descendants: a reverse delta). Descendants first:
@@ -622,11 +658,11 @@ class Chain:
             if self.needs_flat(got[1]['layers']):
                 break
             below = got[1]['layers']
-            lname = f'delta-{near}-{oid}'
+            lname = self.lname('delta', near, oid)
             self.add_layer(below, lname, near, oid)
             cid = self.save_chain(oid, below + [lname])
             return cid, self.chains()[cid]
-        lname = f'base-{oid}'
+        lname = self.lname('base', oid)
         self.add_layer([], lname, None, oid)
         cid = self.save_chain(oid, [lname])
         return cid, self.chains()[cid]
@@ -634,7 +670,9 @@ class Chain:
     # -- operations
     def op_info(self, args):
         return [{'project': self.project, 'repo': self.repo, 'ref': self.ref, 'published': self.published(),
-                 'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root}]
+                 'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'sparse': self.sparse,
+                 'sparse_keep': self.sparse_keep, 'sparse_id': self.spec_id, 'min_free': self.min_free,
+                 'idle_reap_hours': self.idle_reap_hours}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -721,7 +759,7 @@ class Chain:
             got = self.chain_for(tip)
             if got is None or not self.needs_flat(got[1]['layers']):
                 return [{'compacted': False, 'tip': tip}]
-            lname = f'base-{tip}'
+            lname = self.lname('base', tip)
             self.add_layer([], lname, None, tip)
             cid = self.save_chain(tip, [lname])
             return [{'compacted': True, 'tip': tip, 'chain': cid, 'old_chain': got[0]}]
@@ -761,7 +799,7 @@ class Chain:
     def op_verify(self, args):
         out = []
         for cid, c in self.chains().items():
-            n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
+            n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c), spec=c.get('sparse_spec', [[], []]))
             out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
         return out
 
@@ -1159,6 +1197,7 @@ class Client:
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
         self.ensure_uppers()
+        self.admit_space()
         tip = self.fetch_published()
         base = self.git('rev-parse', '--verify', f'{base_rev or tip}^{{commit}}').strip()
         chain = self.svc('ensure', base=base, name=name)[0]
@@ -1179,11 +1218,13 @@ class Client:
             self.mount(wt, chain['lowers'], upper)
             mounted = True
             self.git('reset', '-q', cwd=wt)
+            self.sparse_checkout(wt)
             dirty = self.git('status', '--porcelain', '--untracked-files=no', cwd=wt)
             if dirty:
                 raise WtError(f'fresh worktree is not clean: {dirty.splitlines()[:3]}')
             self.write_meta(name, {'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
                                    'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
+                                   'sparse': self.info.get('sparse_id', ''),
                                    'created': datetime.datetime.now().isoformat(timespec='seconds')})
         except Exception:
             if mounted:
@@ -1199,6 +1240,30 @@ class Client:
             raise
         self.audit('create', name=name, base=base, chain=chain['chain'], worktree=wt)
         return wt, base, chain
+
+    def admit_space(self):
+        """Refuse a new worktree (exit 75) while the worktree root's file
+        system has less free space than the service's min_free_bytes: a full
+        /dev/shm stops every build and worktree on the host."""
+        st = os.statvfs(self.info['root'])
+        free = st.f_bavail * st.f_frsize
+        need = int(self.info.get('min_free') or 0)
+        if os.environ.get('OVERLAYFS_PIPELINE_TEST_FREE_BYTES'):
+            free = int(os.environ['OVERLAYFS_PIPELINE_TEST_FREE_BYTES'])
+        if free < need:
+            raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
+                          'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
+
+    def sparse_checkout(self, wt):
+        """git's sparse checkout matching the chain's sparse spec: the paths the
+        chain omits are skip-worktree (git status stays clean); `git sparse-checkout
+        add PATH` later checks PATH out from this repository's objects into the
+        upper layer."""
+        sparse, keep = self.info.get('sparse') or [], self.info.get('sparse_keep') or []
+        if not sparse:
+            return
+        patterns = ['/*'] + [f'!/{p}' for p in sparse] + [f'/{k}' for k in keep]
+        self.git('sparse-checkout', 'set', '--no-cone', '--stdin', cwd=wt, input='\n'.join(patterns) + '\n')
 
     def remove(self, name, discard=False):
         wt, upper = self.wt_path(name), self.upper_dir(name)
@@ -1316,7 +1381,11 @@ class Client:
             return 'already-mounted' + ('' if locked else ', locked')
         if not all(os.path.exists(l + '.json') for l in m['lowers']):
             # The chain is gone (never while registered; an operator may have
-            # removed it): another chain of the same commit gives the same view.
+            # removed it): another chain of the same commit gives the same view,
+            # if it has the same sparse spec.
+            if m.get('sparse', '') != self.info.get('sparse_id', ''):
+                raise WtError(f'{wt}: its chain is gone and the project\'s sparse spec changed since it was created; '
+                              f'a new chain would change its view: worktree remove {name} and create it again')
             self.svc('unregister', name=name)
             chain = self.svc('ensure', base=m['base'], name=name)[0]
             m.update(chain=chain['chain'], lowers=chain['lowers'])
