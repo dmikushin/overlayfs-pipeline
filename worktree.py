@@ -2408,7 +2408,9 @@ class Client:
             self.detach_and_wait(wt)
             self.mount(wt, m['lowers'], self.upper_dir(name))
             self.svc('unregister', name=name + '.rechain')
-            raise WtError(f'{wt}: git state differs on the new chain: {bad}; the old chain is mounted again')
+            raise WtError(f'{wt}: git state differs on the new chain: {bad} '
+                          f'(e.g. {bad[0]} before {before[bad[0]][:300]!r}, after {after[bad[0]][:300]!r}); '
+                          'the old chain is mounted again')
         self.svc('switch', name=name)
         m.update(chain=got['chain'], lowers=got['lowers'])
         self.write_meta(name, m)

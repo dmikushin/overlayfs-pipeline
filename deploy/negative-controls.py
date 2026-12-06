@@ -374,7 +374,7 @@ MUTANTS = {
     'd3_no_metadata_check': ('worktree.py', "        times = self.path_times(oid)\n        for p, (m, _) in want.items():", "        times = self.path_times(oid)\n        for p, (m, _) in {}.items():", ['review_d1_d3_dedup']),
     # Part 2 review (glm): B1 hidden links, B2 dead builds, B3 kill points.
     'b1_links_visible': ('worktree.py', "        opts += ',protect=' + ':'.join(protect) + ',private_lower_links'", "        opts += ',protect=' + ':'.join(protect)", ['review_p2_private_links']),
-    'b1_fork_links_visible': ('third_party/fuse-overlayfs/src/overlay.rs', "if config.private_lower_links && node.layer_idx != 0 && !node.is_dir() {", "if false && config.private_lower_links {", ['review_p2_private_links']),
+    'b1_fork_links_visible': ('third_party/fuse-overlayfs/src/overlay.rs', "if config.private_lower_links && node.layer_idx != 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {", "if false && config.private_lower_links {", ['review_p2_private_links']),
     'b2_gc_keeps_dead_build': ('worktree.py', "            dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))", "            dead_tmp = sorted(e for e in [] if os.listdir(self.layer_dir(''))", ['review_store_kill_points']),
     'b3_renamed_layer_not_replaced': ('worktree.py', "            shutil.rmtree(final)  # a build that died between rename and record", "            pass", ['review_store_kill_points']),
 }
