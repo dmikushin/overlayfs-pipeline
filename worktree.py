@@ -704,21 +704,23 @@ class Chain:
         if rec is not None:
             return rec
         self.op_started('build')
-        tmp, stats, written = self.build_layer(lname, src, dst)
-        files = self.verify_view([tmp] + [self.layer_dir(l) for l in reversed(below)], dst,
-                                 None if src is None else written)
-        final = self.layer_dir(lname)
-        if os.path.exists(final):
-            shutil.rmtree(final)  # a build that died between rename and record
-        # Durable before the record says complete (a store on disk).
-        for dirpath, _, _ in os.walk(tmp):
-            fsync_dir(dirpath)
-        os.rename(tmp, final)
-        self.kill_point('build-renamed')
-        rec = {'name': lname, 'from': src, 'to': dst, 'files': files, 'bytes': dir_bytes(final), **stats}
-        write_json(final + '.json', rec)
-        self.op_finished()
-        return rec
+        try:
+            tmp, stats, written = self.build_layer(lname, src, dst)
+            files = self.verify_view([tmp] + [self.layer_dir(l) for l in reversed(below)], dst,
+                                     None if src is None else written)
+            final = self.layer_dir(lname)
+            if os.path.exists(final):
+                shutil.rmtree(final)  # a build that died between rename and record
+            # Durable before the record says complete (a store on disk).
+            for dirpath, _, _ in os.walk(tmp):
+                fsync_dir(dirpath)
+            os.rename(tmp, final)
+            self.kill_point('build-renamed')
+            rec = {'name': lname, 'from': src, 'to': dst, 'files': files, 'bytes': dir_bytes(final), **stats}
+            write_json(final + '.json', rec)
+            return rec
+        finally:
+            self.op_finished()
 
     def save_chain(self, oid, layers):
         cid = hashlib.sha1(json.dumps(layers).encode()).hexdigest()[:16]
@@ -1001,14 +1003,13 @@ class Chain:
                         if args.apply:
                             os.remove(full)
                             self.kill_point('gc-object')
-            if args.apply:
-                self.op_finished()
             verb = 'removed' if args.apply else 'would remove'
             return ([{'chain': c, 'action': verb} for c in drop_chains]
                     + [{'layer': l, 'action': verb} for l in drop_layers]
                     + [{'dead_build': e, 'action': verb} for e in dead_tmp]
                     + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
         finally:
+            self.op_finished()
             os.close(fd)
 
     def op_started(self, op):
@@ -1016,8 +1017,15 @@ class Chain:
         behind means it was killed, and recover then verifies every chain."""
         write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()},
                    kill_at=self._kill_at == 'store-op-mark')
+        self._marked = True
 
     def op_finished(self):
+        """Clear the mark this process set, on every exit but a kill (gpt P1:
+        a build refused by admission left it, and recover then re-verified
+        every chain after each refused extend)."""
+        if not getattr(self, '_marked', False):
+            return
+        self._marked = False
         p = os.path.join(self.root, '.store-op.json')
         if os.path.exists(p):
             os.remove(p)
@@ -1029,9 +1037,11 @@ class Chain:
         layer build, dedup or gc left (staged links, .tmp layer directories,
         layers without a completion record, objects only the store links),
         and a killed build is redone by extend. This pass adds what gc cannot
-        tell: when an operation was killed (its mark is left), every chain is
-        verified, and the kill is logged. It runs before gc, whose own mark
-        would replace the killed one."""
+        tell: when an operation was killed (its mark, or the temporary of a
+        mark being written, is left), every complete chain is verified, and
+        the kill is logged. The verify reads pinned layers without the chain
+        lock (as verify does). It runs before gc, whose own mark would replace
+        the killed one."""
         fd = self.lock()
         try:
             mark = os.path.join(self.root, '.store-op.json')
@@ -1043,13 +1053,19 @@ class Chain:
             if not os.path.exists(mark) and not temps:
                 return [{'killed_op': None}]
             killed = json.load(open(mark)).get('op') if os.path.exists(mark) else 'starting'
-            out = {'killed_op': killed, 'verified': len(self.verify_chains())}
+            chains = {cid: c for cid, c in self.chains().items() if all(self.layer_record(l) for l in c['layers'])}
+            pin_fd, pin_path = self.pin({l for c in chains.values() for l in c['layers']})
             if os.path.exists(mark):
                 os.remove(mark)
-            print(f'worktree service: recover: killed_op={killed} verified={out["verified"]}', file=sys.stderr)
-            return [out]
         finally:
             os.close(fd)
+        try:
+            out = {'killed_op': killed, 'verified': len(self.verify_chains(chains))}
+        finally:
+            os.remove(pin_path)
+            os.close(pin_fd)
+        print(f'worktree service: recover: killed_op={killed} verified={out["verified"]}', file=sys.stderr)
+        return [out]
 
     def relink_dir(self):
         """Where dedup stages its links: in the store's root, never inside a
@@ -1132,9 +1148,9 @@ class Chain:
                     touched.add(os.path.dirname(full))
                 for d in sorted(touched):
                     fsync_dir(d)
-                self.op_finished()
                 out[0]['bytes_after'] = self.real_bytes()
         finally:
+            self.op_finished()
             os.close(fd)
         if args.apply:
             out += self.op_verify(args)

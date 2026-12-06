@@ -7308,6 +7308,29 @@ def review_n2_verify_unlocked(tmp):
 
 
 @scenario
+def review_p1_refused_build_unmarked(tmp):
+    """gpt P1: a layer build refused by its space admission is no killed operation: it leaves no store-op mark, so the next recover verifies nothing (it re-verified every chain under the lock after each refused extend)."""
+    f = WorktreeFixture(tmp)
+    try:
+        change = f.publish_noextend(lambda u: (u / 'p1.txt').write_text('refused\n'), 'p1')
+        config = Path(f.p.config)
+        saved = config.read_text()
+        c = json.loads(saved)
+        c['min_free_bytes'] = 1 << 62
+        config.write_text(json.dumps(c))
+        try:
+            r = f.chain('ensure', '-base', change, check=False)
+        finally:
+            config.write_text(saved)
+        assert not (f.layers / '.store-op.json').exists(), 'the refused build left its store-op mark'
+        out = f.chain('recover')
+        assert out == [{'killed_op': None}], out
+        print('PASS: a build refused by admission leaves no mark; recover then does nothing', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_store_kill_points(tmp):
     """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every point of STORE_KILL_POINTS end, after only a daemon restart (its recover pass), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
     f = WorktreeFixture(tmp)

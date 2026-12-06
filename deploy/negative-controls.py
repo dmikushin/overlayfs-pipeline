@@ -389,6 +389,9 @@ MUTANTS = {
     # Part 3 (glm audit): optional nmcensus, deny-list.
     'p3_nmcensus_always': ('install.sh', 'files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")', 'files=(build-snapshotter overlay-land.sh worktree.py nmcensus.sh nmcensus.py "${tools[@]}")', ['review_r9_release_manifest']),
     'p3_engine_names_ninja': ('worktree.py', "def proc_start(pid):\n", "# a ninja build tree\ndef proc_start(pid):\n", ['engine_has_no_project_identifiers']),
+    # gpt on a5c8978: P1 the mark of a refused build, P2 a write racing the flush.
+    'p1_mark_kept_on_refusal': ('worktree.py', "        if not getattr(self, '_marked', False):\n            return\n        self._marked = False\n", "        if not getattr(self, '_marked', False) or sys.exc_info()[0] is not None:\n            return\n        self._marked = False\n", ['review_p1_refused_build_unmarked']),
+    'p2_queue_after_close': ('ops.go', "	if w.closed {\n		w.mu.Unlock()\n		return len(p), nil\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
 }
 
 

@@ -24,7 +24,10 @@
 # Everything is removed at exit unless --keep.
 set -euo pipefail
 
-name=overlayfs-pipeline-selftest
+# SELFTEST_NAME: another disposable name (a run whose files a hung
+# filesystem holds cannot be reused); it must start with the default.
+name=${SELFTEST_NAME:-overlayfs-pipeline-selftest}
+[[ $name == overlayfs-pipeline-selftest* && $name =~ ^[a-z0-9-]+$ ]] || { echo "SELFTEST_NAME must start with overlayfs-pipeline-selftest" >&2; exit 2; }
 client=$(id -un)
 keep="" negative=""
 for arg; do
