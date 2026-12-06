@@ -90,6 +90,23 @@ def run_git(repo, *args, check=True, input=None, env=None):
     return p.stdout
 
 
+# The points where a store operation (layer build, dedup, gc) can be killed
+# with WTP_TEST_KILL_AT=<point>[:<n>] (SIGKILL at the n-th pass, default 1).
+# None of these operations is journaled: each is idempotent on rerun (R4 in
+# REPORT.md), and the test review_store_kill_points kills at every point
+# listed here and checks the rerun ends complete with nothing left over.
+STORE_KILL_POINTS = ('store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link', 'gc-record',
+                     'gc-object')
+
+
+def fsync_dir(path):
+    d = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
 def write_json(path, obj):
     """Replace PATH atomically."""
     tmp = f'{path}.tmp-{os.getpid()}'
@@ -272,6 +289,8 @@ class Chain:
         self.quota = int(env.get('WTP_QUOTA') or 0)
         self.uid = int(env['WTP_PEER_UID'])
         self.fault = env.get('WTP_TEST_FAULT', '')
+        at = env.get('WTP_TEST_KILL_AT', '')
+        self._kill_at, self._kill_n, self._kill_seen = at.split(':')[0], int((at.split(':') + ['1'])[1]), 0
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
@@ -295,6 +314,13 @@ class Chain:
             os.makedirs(d, mode=0o755, exist_ok=True)
 
     # -- infrastructure
+    def kill_point(self, name):
+        """Test hook: SIGKILL at the n-th pass of point NAME (STORE_KILL_POINTS)."""
+        if name == self._kill_at:
+            self._kill_seen += 1
+            if self._kill_seen == self._kill_n:
+                os.kill(os.getpid(), 9)
+
     def layer_dir(self, lname):
         return os.path.join(self.root, 'layers', lname) if lname else os.path.join(self.root, 'layers')
 
@@ -465,6 +491,7 @@ class Chain:
                     os.utime(name, ns=(t, t), dir_fd=d, follow_symlinks=False)
                 else:
                     os.link(self.object_path(m, o, t), name, dst_dir_fd=d, follow_symlinks=False)
+                    self.kill_point('build-link')
             finally:
                 os.close(d)
             written.append(p)
@@ -523,8 +550,12 @@ class Chain:
         with open(tmp, 'wb') as f:
             f.write(data)
             os.fchmod(f.fileno(), 0o755 if mode == '100755' else 0o644)
+            f.flush()
+            os.fsync(f.fileno())
         os.utime(tmp, ns=(mtime, mtime))
+        self.kill_point('store-object')
         os.rename(tmp, path)
+        fsync_dir(os.path.dirname(path))
         return path
 
     def path_times(self, commit):
@@ -666,7 +697,11 @@ class Chain:
         final = self.layer_dir(lname)
         if os.path.exists(final):
             shutil.rmtree(final)  # a build that died between rename and record
+        # Durable before the record says complete (a store on disk).
+        for dirpath, _, _ in os.walk(tmp):
+            fsync_dir(dirpath)
         os.rename(tmp, final)
+        self.kill_point('build-renamed')
         rec = {'name': lname, 'from': src, 'to': dst, 'files': files, 'bytes': dir_bytes(final), **stats}
         write_json(final + '.json', rec)
         return rec
@@ -917,13 +952,21 @@ class Chain:
             used = {l for cid in keep if cid in chains for l in chains[cid]['layers']}
             drop_layers = sorted(e for e in os.listdir(self.layer_dir(''))
                                  if not e.endswith('.json') and not e.startswith('.') and e not in used)
+            # A layer build's temporary directory (.<lname>.tmp): builds run
+            # under this lock, so any one seen here was left by a build that
+            # was killed; its files' links would keep their objects forever.
+            dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))
+                              if e.startswith('.') and e.endswith('.tmp') and os.path.isdir(self.layer_dir(e)))
             if args.apply:
+                for e in dead_tmp:
+                    shutil.rmtree(self.layer_dir(e))
                 for cid in drop_chains:
                     os.remove(os.path.join(self.root, 'chains', cid + '.json'))
                 for l in drop_layers:
                     rec = self.layer_dir(l) + '.json'
                     if os.path.exists(rec):
                         os.remove(rec)  # the record first: never a record without its layer
+                    self.kill_point('gc-record')
                     shutil.rmtree(self.layer_dir(l))
             # Blob objects no layer links any more (only the store holds them),
             # and objects a build left half-written.
@@ -942,9 +985,11 @@ class Chain:
                         drop_objects += 1
                         if args.apply:
                             os.remove(full)
+                            self.kill_point('gc-object')
             verb = 'removed' if args.apply else 'would remove'
             return ([{'chain': c, 'action': verb} for c in drop_chains]
                     + [{'layer': l, 'action': verb} for l in drop_layers]
+                    + [{'dead_build': e, 'action': verb} for e in dead_tmp]
                     + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
         finally:
             os.close(fd)
@@ -1018,13 +1063,17 @@ class Chain:
             if args.apply:
                 for (_, m, oid, t), data in self.cat_blobs(missing):
                     self.store_object(m, oid, data, t)
+                    self.kill_point('dedup-created')
                 os.makedirs(self.relink_dir(), mode=0o700, exist_ok=True)
                 staged = os.path.join(self.relink_dir(), f'link-{os.getpid()}')
+                touched = set()
                 for full, m, oid, t in plan:
                     os.link(self.object_path(m, oid, t), staged)
-                    if self.fault == 'dedup-kill-after-link':
-                        os.kill(os.getpid(), 9)
+                    self.kill_point('dedup-link')
                     os.rename(staged, full)
+                    touched.add(os.path.dirname(full))
+                for d in sorted(touched):
+                    fsync_dir(d)
                 out[0]['bytes_after'] = self.real_bytes()
         finally:
             os.close(fd)
@@ -3588,7 +3637,10 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
     if threads:
         opts += f',threads={threads}'
     if protect:
-        opts += ',protect=' + ':'.join(protect)
+        # Every fork mount (protect marks one): a lower regular file is shown
+        # as a file of its own (st_nlink 1, its own st_ino), so the blob
+        # store's shared inodes are invisible to cp -a, tar and rsync -H.
+        opts += ',protect=' + ':'.join(protect) + ',private_lower_links'
     if trash:
         opts += f',trash={trash}'
     if trash_max:

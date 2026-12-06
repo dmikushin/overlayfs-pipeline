@@ -369,9 +369,15 @@ MUTANTS = {
     'mtime_first_introduction': ('worktree.py', "                    times[tokens[i + 1].decode('utf-8', 'surrogateescape')] = t", "                    times.setdefault(tokens[i + 1].decode('utf-8', 'surrogateescape'), t)", ['review_mtime_revert']),
     'd1_adopt_legacy_inode': ('worktree.py', "                for (_, m, oid, t), data in self.cat_blobs(missing):\n                    self.store_object(m, oid, data, t)", "                for full, m, oid, t in missing:\n                    os.makedirs(os.path.dirname(self.object_path(m, oid, t)), exist_ok=True)\n                    os.link(full, self.object_path(m, oid, t))", ['review_d1_d3_dedup']),
     'd1_no_hash_before_relink': ('worktree.py', "            mismatched = [x[0] for x, h in zip(plan, hashes) if h != x[2]]\n            plan = [x for x, h in zip(plan, hashes) if h == x[2]]", "            mismatched = []", ['review_d1_d3_dedup']),
-    'd2_temp_in_layer': ('worktree.py', "                staged = os.path.join(self.relink_dir(), f'link-{os.getpid()}')\n                for full, m, oid, t in plan:\n", "                for full, m, oid, t in plan:\n                    staged = f'{full}.dedup-{os.getpid()}'\n", ['review_d1_d3_dedup']),
+    'd2_temp_in_layer': ('worktree.py', "                touched = set()\n                for full, m, oid, t in plan:\n", "                touched = set()\n                for full, m, oid, t in plan:\n                    staged = f'{full}.dedup-{os.getpid()}'\n", ['review_d1_d3_dedup']),
     'd2_no_sweep': ('worktree.py', "            swept = self.sweep_relink() if args.apply else 0", "            swept = 0", ['review_d1_d3_dedup']),
     'd3_no_metadata_check': ('worktree.py', "        times = self.path_times(oid)\n        for p, (m, _) in want.items():", "        times = self.path_times(oid)\n        for p, (m, _) in {}.items():", ['review_d1_d3_dedup']),
+    # Part 2 review (glm): B1 hidden links, B2 dead builds, B3 kill points.
+    'b1_links_visible': ('worktree.py', "        opts += ',protect=' + ':'.join(protect) + ',private_lower_links'", "        opts += ',protect=' + ':'.join(protect)", ['review_p2_private_links']),
+    'b1_fork_links_visible': ('third_party/fuse-overlayfs/src/overlay.rs', "if config.private_lower_links && node.layer_idx != 0 && !node.is_dir() {", "if false && config.private_lower_links {", ['review_p2_private_links']),
+    'b2_gc_keeps_dead_build': ('worktree.py', "            dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))", "            dead_tmp = sorted(e for e in [] if os.listdir(self.layer_dir(''))", ['review_store_kill_points']),
+    'b3_renamed_layer_not_replaced': ('worktree.py', "            shutil.rmtree(final)  # a build that died between rename and record", "            pass", ['review_store_kill_points']),
+    'b3_gc_keeps_tmp_objects': ('worktree.py', "                    if st.st_nlink == 1 or '.tmp-' in n:", "                    if st.st_nlink == 1:", ['review_store_kill_points']),
 }
 
 

@@ -7091,7 +7091,7 @@ def review_d1_d3_dedup(tmp):
         os.utime(bad, ns=(0, os.stat(bad).st_mtime_ns))
         # D2: killed between the link and the rename, with b mounted.
         r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', 'dedup', '-apply'],
-                           env=dict(f.p.env, WTP_TEST_FAULT='dedup-kill-after-link'), capture_output=True, text=True)
+                           env=dict(f.p.env, WTP_TEST_KILL_AT='dedup-link'), capture_output=True, text=True)
         assert r.returncode != 0, (r.returncode, r.stdout, r.stderr[-300:])
         tree = set(f.git(f.user, 'ls-tree', '-r', '-t', '--name-only', c2).split('\n'))
         for l in layers:
@@ -7122,6 +7122,121 @@ def review_d1_d3_dedup(tmp):
         assert f.git(b, 'status', '--porcelain') == '' and (b / 'top.txt').read_text() == 'changed\n'
         print(f'PASS: D1: {len(legacy)} legacy files relinked onto fresh objects (mode from git, last-change mtime, no xattrs, '
               'no legacy inode in the store); verify ok; the mount reads the same', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_p2_private_links(tmp):
+    """Part 2 review (glm, B1/P2b): paths that share one store object are, through the mount, files of their own (st_nlink 1, distinct st_ino), so cp -a, tar and rsync -H of a worktree make no hard links; on disk they still share the inode; gc by link count still collects after the worktree is removed."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        base = Path(f.chain('ensure')[0]['lowers'][-1])
+        e0, e1 = 'examples/deep/x/e0.txt', 'examples/deep/x/e1.txt'
+        assert (base / e0).stat().st_ino == (base / e1).stat().st_ino and (base / e0).stat().st_nlink > 2
+        s0, s1 = (w / e0).stat(), (w / e1).stat()
+        assert s0.st_ino != s1.st_ino and s0.st_nlink == 1 == s1.st_nlink, (s0, s1)
+        print(f'PASS: through the mount e0/e1 show st_ino {s0.st_ino:x} / {s1.st_ino:x}, st_nlink 1; on disk one inode', flush=True)
+        dst = f.tmp / 'copy'
+        subprocess.run(['cp', '-a', w / 'examples', dst], check=True)
+        assert (dst / 'deep/x/e0.txt').stat().st_ino != (dst / 'deep/x/e1.txt').stat().st_ino
+        (dst / 'deep/x/e0.txt').write_text('edited\n')
+        assert (dst / 'deep/x/e1.txt').read_text() == 'e' * 4096
+        listing = subprocess.run(['tar', '-cvvf', '/dev/null', '-C', w, 'examples'], capture_output=True, text=True, check=True).stdout
+        assert ' link to ' not in listing and listing.count('e0.txt') == 1, listing[:600]
+        if shutil.which('rsync'):
+            subprocess.run(['rsync', '-aH', f'{w}/examples/', f.tmp / 'rs'], check=True)
+            assert (f.tmp / 'rs/deep/x/e0.txt').stat().st_nlink == 1
+        print('PASS: cp -a, tar and rsync -H of the worktree make no hard links between unrelated files', flush=True)
+        f.wt('remove', 'a', '--discard')
+        f.publish(lambda u: (u / 'examples/deep/x/e0.txt').write_text('new\n'), 'move on')
+        f.chain('compact')
+        f.chain('gc', '-apply')
+        objects = f.layers / 'objects'
+        assert not [o for o in objects.rglob('*') if o.is_file() and o.stat().st_nlink == 1]
+        print('PASS: gc by link count still collects objects after the worktree is removed', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_store_kill_points(tmp):
+    """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every point of STORE_KILL_POINTS end, after a rerun (and gc), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
+    f = WorktreeFixture(tmp)
+    wt = _wtmod()
+    try:
+        def cli(op, kill=None, check=True):
+            r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', op, *(['-apply'] if op in ('gc', 'dedup') else [])],
+                               env=dict(f.p.env, **({'WTP_TEST_KILL_AT': kill} if kill else {})), capture_output=True, text=True)
+            if kill:
+                assert r.returncode != 0, (kill, r.returncode, r.stdout[-300:])
+            elif check:
+                assert r.returncode == 0, (op, r.stdout[-300:], r.stderr[-600:])
+            return r
+
+        def clean(point):
+            layers = f.layers / 'layers'
+            left = [e for e in os.listdir(layers) if e.endswith('.tmp')]
+            left += [e for e in os.listdir(layers) if not e.endswith('.json') and not e.startswith('.') and not (layers / f'{e}.json').exists()]
+            left += [str(o) for o in (f.layers / 'objects').rglob('*') if o.is_file() and ('.tmp-' in o.name or o.stat().st_nlink == 1)]
+            left += os.listdir(f.layers / '.relink') if (f.layers / '.relink').exists() else []
+            assert not left, (point, left)
+            assert all(r['verify'] == 'ok' for r in f.chain('verify')), point
+
+        def legacy():
+            for p in (f.layers / 'layers').rglob('*'):
+                if p.is_file() and not p.is_symlink() and not p.name.startswith('.wh.') and p.stat().st_nlink > 1:
+                    c = p.with_name(p.name + '.x')
+                    shutil.copy2(p, c)
+                    os.rename(c, p)
+        assert set(wt.STORE_KILL_POINTS) == {'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link', 'gc-record', 'gc-object'}
+        f.wt('create', 'r')
+        for i, point in enumerate(wt.STORE_KILL_POINTS):
+            # A new published commit with new content: a build to kill, an
+            # old base for gc to drop, layers to make legacy for dedup.
+            f.publish_noextend(lambda u: (u / f'k{i}.txt').write_text(f'kill point {point}\n'), f'k{i}')
+            if point.startswith(('store-', 'build-')):
+                cli('extend', kill=point)
+                cli('extend')
+                cli('gc')
+            elif point.startswith('dedup-'):
+                cli('extend')
+                legacy()
+                shutil.rmtree(f.layers / 'objects')
+                cli('dedup', kill=point)
+                cli('dedup')
+                cli('gc')
+            else:
+                cli('extend')
+                # A chain of a side commit no worktree uses: a delta layer
+                # and objects only it links, for gc to drop.
+                f.git(f.user, 'checkout', '-q', '-b', f'side{i}')
+                (f.user / f'side{i}.txt').write_text(f'only on the side {i}\n')
+                f.git(f.user, 'add', '-A')
+                f.git(f.user, 'commit', '-qm', f'side{i}')
+                f.git(f.user, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/side{i}')
+                f.chain('ensure', '-base', f.git(f.user, 'rev-parse', 'HEAD'))
+                f.git(f.user, 'checkout', '-q', 'main')
+                cli('gc', kill=point)
+                cli('gc')
+            f.wt('remount', 'r', '--rechain', check=False)
+            clean(point)
+            assert (f.path('r') / 'top.txt').read_text() == 'top\n'
+            print(f'PASS: killed at {point}: the rerun completed; nothing left over; chains verify', flush=True)
+        # B2: a build killed mid-loop whose layer is never built again (the
+        # line moved on): gc removes its .tmp directory and collects.
+        f.publish_noextend(lambda u: (u / 'dead.txt').write_text('a build that died\n'), 'dead')
+        cli('extend', kill='build-link')
+        assert [e for e in os.listdir(f.layers / 'layers') if e.endswith('.tmp')]
+        f.publish_noextend(lambda u: (u / 'dead.txt').write_text('moved on\n'), 'moved on')
+        f.chain('ensure', '-base', f.git(f.user, 'rev-parse', 'HEAD'))
+        f.wt('remount', 'r', '--rechain', check=False)
+        cli('gc')
+        cli('gc')
+        clean('a build killed, the line moved on')
+        print('PASS: B2: gc removes the .tmp directory of a killed build the line moved past, and collects its objects', flush=True)
     finally:
         f.finish()
 
