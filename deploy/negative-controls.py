@@ -314,6 +314,12 @@ MUTANTS = {
     'e1_nsenter_unchecked': ('main.go', '\tif _, err := os.Stat(nsenterPath()); err != nil {', '\tif _, err := os.Stat(nsenterPath()); false && err != nil {', ['build_needs_nsenter']),
     'vl_trim_every_write': ('train.go', '\tif over := int64(len(b.data)) - b.max; over >= b.max {', '\tif over := int64(len(b.data)) - b.max; over > 0 {', ['go:TestTailBuffer']),
     'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
+    'space_s3_no_admission': ('worktree.py', '        if free < need:\n            raise Refusal(f\'{self.info["root"]} has {free} bytes free', '        if False:\n            raise Refusal(f\'{self.info["root"]} has {free} bytes free', ['space_create_admission']),
+    'space_s2_broken_kept': ('worktree.py', "            if health.startswith('broken') or health.startswith('orphaned'):\n                action = 'discard'", "            if False:\n                action = 'discard'", ['space_reaper']),
+    'space_s2_dead_kept': ('worktree.py', "            elif rec['mount'] in ('stale', 'absent') and rec['registered']:\n                action = 'remount'", "            elif False:\n                action = 'remount'", ['space_reaper']),
+    'space_s2_idle_with_work_reaped': ('worktree.py', "                rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'", "                rec['idle'] = 'idle: reapable'", ['space_reaper']),
+    'space_s2_held_reaped': ('worktree.py', "                action = 'remove-idle' if not held else None", "                action = 'remove-idle'", ['space_reaper']),
+    'engine_names_a_project': ('main.go', 'package main', 'package main\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),
 }
 
 

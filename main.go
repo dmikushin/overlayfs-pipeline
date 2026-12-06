@@ -699,7 +699,7 @@ func mounted(ctx context.Context, args []string) error {
 // namespace ends. While it lived, every host mount that existed when the
 // build started (a worktree's FUSE mount) stayed alive with it: its daemon
 // could not exit after an unmount until the build ended (measured on
-// OpenHRS, worktree imports and removals waited for whole landings). The
+// a 26k-file tree, worktree imports and removals waited for whole landings). The
 // worker execs nsenter into the build's own mount namespace (a copy of the
 // minimal root only), which then re-executes this binary (bound into the
 // minimal root) as `mount-worker-wait`: no process remains in the old

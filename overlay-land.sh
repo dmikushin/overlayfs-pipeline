@@ -49,7 +49,7 @@ export BUILD_SNAPSHOTTER_CONFIG
 # No git command in a snapshot (the pipeline's own fetch and checkout, and
 # whatever the project's seed and verify run) collects garbage or runs
 # maintenance on its own: a repack inside a verify build rewrote the whole
-# object store into the landing's layer (~0.5 GB per layer on OpenHRS) and
+# object store into the landing's layer (~0.5 GB per layer on a 26k-file tree) and
 # made the build's other git commands fail on vanished packs. A project
 # script that names its own GIT_CONFIG_* replaces these.
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false

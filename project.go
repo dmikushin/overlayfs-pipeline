@@ -674,7 +674,7 @@ func prepareStreams(dir, repoDir string, revs []string, commit, old string) (*os
 // tar) completely into an unlinked temporary file before the client
 // connects, and returns that file at offset 0: the daemon's idle deadline
 // (request_timeout_seconds) then measures only the transfer, not the
-// client's preparation (measured on OpenHRS: preparing submodule packs at
+// client's preparation (measured on a 26k-file tree: preparing submodule packs at
 // host load 469 sent nothing for 10 s and the request was cut off).
 func prepared(stream *os.File, wait func() error, what string) (*os.File, error) {
 	dir := os.TempDir()

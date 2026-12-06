@@ -2263,7 +2263,7 @@ class Client:
             # Content is hashed only for the decisive comparison (the frozen
             # old stack against the new stack on its private mount); the early
             # checks compare everything else (measured: each full hash of an
-            # OpenHRS view costs about 10 s).
+            # 26k-file view costs about 10 s).
             fp0 = self.fingerprint(old_upper)
             view0 = self.manifest(wt, content=False)
             lap('manifest_live')

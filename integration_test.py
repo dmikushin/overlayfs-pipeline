@@ -6224,6 +6224,20 @@ def space_reaper(tmp):
         f.finish()
 
 
+
+@scenario
+def engine_has_no_project_identifiers(tmp):
+    """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) names a project. A guard for a deny-list; it does not replace the review."""
+    deny = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc')
+    here = Path(__file__).resolve().parent
+    sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'overlay-land.sh', here / 'install.sh'] +
+                     list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')))
+    found = [f'{p.name}:{i}: {line.strip()[:100]}' for p in sources
+             for i, line in enumerate(p.read_text().splitlines(), 1) if any(d in line.lower() for d in deny)]
+    assert not found, found
+    print(f'PASS: no project identifier ({", ".join(deny)}) in {len(sources)} engine sources', flush=True)
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
