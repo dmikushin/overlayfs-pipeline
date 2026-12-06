@@ -1603,10 +1603,12 @@ class Client:
         return gone
 
     def upper_work(self, name):
-        """What of an agent's work the upper holds ('' when nothing): any
+        return self.upper_work_at(os.path.join(self.upper_dir(name), 'upper'))
+
+    def upper_work_at(self, top):
+        """What of an agent's work the upper TOP holds ('' when nothing): any
         regular file, symlink or directory content other than the root .git
         pointer and whiteouts (character devices or .wh. files)."""
-        top = os.path.join(self.upper_dir(name), 'upper')
         found = []
         for dirpath, dirnames, filenames in os.walk(top):
             for n in filenames:
@@ -1649,6 +1651,64 @@ class Client:
                               capture_output=True).returncode == 0:
                 return ''
         return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
+
+    def reap_remove(self, name, kind):
+        """Remove a worktree the reaper planned to remove (KIND: 'idle' or
+        'damaged'), deciding on a frozen copy (M1, M2): the mount is detached
+        and its daemon gone, so nothing writes through it; the upper is then
+        moved aside atomically, so nothing writes into it by its path; only
+        the moved copy is checked again, and the worktree is put back (and
+        remounted) when it holds any work. Raises WtError when kept."""
+        wt, upper_dir = self.wt_path(name), self.upper_dir(name)
+        m = self.meta(name) or {}
+        test_barrier(name, 'plan')  # test hook: work may appear after the plan
+        was_mounted = self.mount_state(wt) != 'absent'
+        if was_mounted:
+            self.detach_and_wait(wt)
+        aside = f'{upper_dir}.reaping-{os.getpid()}'
+        os.rename(upper_dir, aside)
+        test_barrier(name, 'frozen')  # test hook: writes attempted while frozen
+        try:
+            if kind == 'idle':
+                # Committed files live in the upper too: only git decides.
+                work = self.frozen_unfinished_work(name, aside, m['lowers'])
+            else:
+                work = self.upper_work_at(os.path.join(aside, 'upper'))
+            # Anything written by path while the mount was detached landed on
+            # the bare mountpoint: work too.
+            if not work and os.path.isdir(wt) and os.listdir(wt):
+                work = f'{len(os.listdir(wt))} entries written while it was frozen'
+        except Exception as e:
+            work = f'the check failed: {e}'
+        if work:
+            os.rename(aside, upper_dir)
+            if was_mounted:
+                self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
+                self.mount(wt, m['lowers'], upper_dir)
+            raise WtError(f'not removed: {work}')
+        self.git('worktree', 'unlock', wt, check=False)
+        self.git('worktree', 'remove', '--force', wt, check=False)
+        self.git('worktree', 'prune')
+        shutil.rmtree(aside, ignore_errors=True)
+        if os.path.isdir(wt) and not os.listdir(wt):
+            os.rmdir(wt)
+        self.svc('unregister', name=name)
+        self.audit('remove', name=name, discard=True, reaped=kind)
+
+    def frozen_unfinished_work(self, name, aside, lowers):
+        """unfinished_work of the frozen worktree: its moved upper and its
+        lowers mounted read-only at a private mountpoint (git reads the
+        index and the repository through the .git pointer)."""
+        at = f'{aside}.view'
+        os.makedirs(at, exist_ok=True)
+        run_fuse(self.fuse_selftest(), [os.path.join(aside, 'upper')] + lowers, None, None, at,
+                 os.path.join(aside, 'frozen.log'), threads=FUSE_THREADS)
+        try:
+            # Only uncommitted-state checks read the worktree; work done.
+            return self.unfinished_work(at)
+        finally:
+            self.detach_and_wait(at)
+            os.rmdir(at)
 
     def reap_mounts(self, apply):
         """The cheap part of the reaper (every 60 s): no git, no walk of an
@@ -1722,18 +1782,10 @@ class Client:
                     elif action == 'rechain':
                         entry['result'] = self.remount(name, rechain=True)
                     elif action == 'remove-idle':
-                        barrier = os.environ.get('WT_TEST_REAP_BARRIER')
-                        if barrier:  # test hook: work may appear between the plan and the removal
-                            open(os.path.join(barrier, f'{name}.reached'), 'w').close()
-                            while not os.path.exists(os.path.join(barrier, f'{name}.release')):
-                                time.sleep(0.05)
-                        work = self.unfinished_work(wt)  # again, at deletion time (R3b)
-                        if work:
-                            raise WtError(f'not removed: {work}')
-                        self.remove(name, discard=True)
+                        self.reap_remove(name, 'idle')
                         entry['result'] = 'removed'
                     else:
-                        self.remove(name, discard=True)
+                        self.reap_remove(name, 'damaged')
                         entry['result'] = 'removed'
                 except WtError as e:
                     # A refused rechain is an outcome, not a failure.
@@ -3044,6 +3096,17 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
             log.seek(start)
             tail = log.read().decode(errors='replace').strip()
         raise WtError(f'{exe} on {mountpoint} failed ({p.returncode}): {tail}')
+
+
+def test_barrier(name, phase):
+    """Test hook (WT_TEST_REAP_BARRIER=DIR): announce DIR/NAME.PHASE.reached
+    and wait for DIR/NAME.PHASE.release."""
+    barrier = os.environ.get('WT_TEST_REAP_BARRIER')
+    if not barrier:
+        return
+    open(os.path.join(barrier, f'{name}.{phase}.reached'), 'w').close()
+    while not os.path.exists(os.path.join(barrier, f'{name}.{phase}.release')):
+        time.sleep(0.05)
 
 
 def write_json_text(path, text):

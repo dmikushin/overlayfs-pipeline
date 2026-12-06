@@ -6235,20 +6235,35 @@ def space_reaper(tmp):
         assert done['unpub'].get('result') == 'removed', done['unpub']
         assert done['stash']['action'] != 'remove-idle' and f.status('stash')['health'] == 'ok', done['stash']
         print('PASS: a worktree whose HEAD is in a durable ref listed in the project file is reaped', flush=True)
-        # Work that appears after the plan, before the removal, keeps the worktree (R3b at deletion time).
+        # M1/M2: work that appears after the plan, and writes attempted while
+        # the worktree is frozen, keep it (idle and damaged alike).
+        def reap_with(writes):
+            barrier = f.tmp / f'reap-barrier-{len(list(f.tmp.glob("reap-barrier-*")))}'
+            barrier.mkdir()
+            proc = subprocess.Popen([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                    cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pending = dict(writes)
+            while proc.poll() is None:
+                for key, write in list(pending.items()):
+                    if (barrier / f'{key}.reached').exists():
+                        write()
+                        (barrier / f'{key}.release').touch()
+                        del pending[key]
+                for r in barrier.glob('*.reached'):  # other worktrees, other phases: go on
+                    if r.name[:-len('.reached')] not in pending:
+                        (barrier / (r.name[:-len('.reached')] + '.release')).touch()
+                time.sleep(0.05)
+            out, err = proc.communicate(timeout=120)
+            return {e['name']: e for e in (json.loads(l) for l in out.splitlines() if l.startswith('{'))}
         f.wt('create', 'late')
+        f.wt('create', 'frozen')
         time.sleep(0.5)
-        barrier = f.tmp / 'reap-barrier'
-        barrier.mkdir()
-        proc = subprocess.Popen([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
-                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        wait_for(lambda: (barrier / 'late.reached').exists(), 'the reaper did not reach the removal of late', 60)
-        (f.path('late') / 'arrived.txt').write_text('new work\n')
-        (barrier / 'late.release').touch()
-        out, err = proc.communicate(timeout=120)
-        late = next(json.loads(l) for l in out.splitlines() if '"late"' in l)
-        assert 'error' in late and 'not removed' in late['error'] and (f.path('late') / 'arrived.txt').exists(), late
-        print('PASS: work that appears between the plan and the removal keeps the worktree (checked again at deletion)', flush=True)
+        done = reap_with({'late.plan': lambda: [(f.path('late') / f'arrived-{i}.txt').write_text('new\n') for i in range(50)],
+                          'frozen.frozen': lambda: (f.path('frozen') / 'while-frozen.txt').write_text('x\n')})
+        assert 'not removed' in done['late'].get('error', '') and len(list(f.path('late').glob('arrived-*'))) == 50, done['late']
+        assert 'not removed' in done['frozen'].get('error', '') and (f.path('frozen') / 'while-frozen.txt').exists(), done['frozen']
+        assert f.status('late')['health'] == 'ok' and f.status('frozen')['health'] == 'ok'
+        print('PASS: 50 files written after the plan, and a write while frozen, keep their worktrees (decided on the frozen copy, put back and remounted)', flush=True)
         units = f.wt('reaper', 'print').stdout
         assert 'reap --mounts-only --apply' in units and 'OnUnitInactiveSec=60s' in units, units
         assert 'reap --apply' in units and 'OnUnitInactiveSec=15min' in units and '--project wp' in units, units
