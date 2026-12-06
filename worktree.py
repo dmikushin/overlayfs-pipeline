@@ -1138,7 +1138,7 @@ class Client:
                 with open(meta) as f:
                     if json.load(f).get('name') == n:
                         out.append(n)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             except (OSError, ValueError):
                 # Unreadable or damaged: still the caller's worktree, so the
