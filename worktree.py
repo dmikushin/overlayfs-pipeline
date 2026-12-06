@@ -1605,16 +1605,46 @@ class Client:
                     out.append((ns, os.path.relpath(full, base), full))
         return sorted(out, reverse=True)
 
+    def orphan_entries(self, orphan):
+        """(rank, path, file) of a parked orphan (E2): the files its upper
+        holds (whiteouts and the root .git pointer are not files of the
+        work), ranked before the versions its trash keeps."""
+        if orphan not in self.orphans():
+            raise WtError(f'no orphaned upper {orphan!r} (worktree ls lists them)')
+        top = os.path.join(self.uppers, orphan, 'upper')
+        out = []
+        for dirpath, _, filenames in os.walk(top):
+            for n in filenames:
+                full = os.path.join(dirpath, n)
+                st = os.lstat(full)
+                if stat.S_ISCHR(st.st_mode) or n.startswith('.wh.') or (dirpath == top and n == '.git'):
+                    continue
+                out.append((1 << 64, os.path.relpath(full, top), full))
+        return sorted(out, reverse=True) + self.trash_entries(orphan)
+
+    def discard_orphan(self, orphan):
+        """Delete a parked orphan and its journal: the owner's explicit
+        discard of exactly that orphan (R3a)."""
+        if orphan not in self.orphans():
+            raise WtError(f'no orphaned upper {orphan!r} (worktree ls lists them)')
+        path = os.path.join(self.uppers, orphan)
+        shutil.rmtree(path)
+        journal = f'{path}.reaping.json'
+        if os.path.exists(journal):
+            os.remove(journal)
+        self.audit('orphan-discarded', orphan=orphan)
+
     @holding_name_lock(60)
-    def undelete(self, name, paths):
+    def undelete(self, name, paths, orphan=None):
         """Restore files removed through the mount from the trash: the newest
         kept version of each PATH (all paths when none given) that is not in
-        the worktree now, written through the mount."""
+        the worktree now, written through the mount. With ORPHAN, from that
+        parked orphan instead (its upper's files, then its trash)."""
         wt = self.wt_path(name)
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `worktree recover {name}` first')
         done, seen, refused = [], set(), []
-        for ns, rel, full in self.trash_entries(name):
+        for ns, rel, full in (self.orphan_entries(orphan) if orphan else self.trash_entries(name)):
             if rel in seen or (paths and rel not in paths):
                 continue
             seen.add(rel)
@@ -1649,7 +1679,8 @@ class Client:
                 os.close(d)
             done.append(rel)
         missing = sorted(set(paths) - seen) if paths else []
-        self.audit('undelete', name=name, restored=done, not_in_trash=missing, refused=refused)
+        self.audit('undelete', name=name, restored=done, not_in_trash=missing, refused=refused,
+                   **({'orphan': orphan} if orphan else {}))
         if refused:
             raise WtError(f'refused (a symlink or a missing directory in the path): {refused}; restored {len(done)}')
         if missing:
@@ -1766,11 +1797,17 @@ class Client:
         if not contained(head):
             return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
         # Commits only the worktree's HEAD reflog still reaches (amended,
-        # reset away) are work until they expire (E3).
-        for oid in dict.fromkeys(self.git('reflog', 'show', '--format=%H', '-n', '1000', 'HEAD', cwd=wt, env=env,
-                                          check=False).split()):
-            if not contained(oid):
-                return f'a commit {oid[:12]} only the reflog of HEAD reaches'
+        # reset away) are work while git keeps the entry (E3): every entry
+        # present counts, so one past gc.reflogExpire that no gc has pruned
+        # yet still keeps the worktree. One rev-list for all of them: a
+        # commit reachable from the reflog and from no durable OID.
+        logged = list(dict.fromkeys(self.git('reflog', 'show', '--format=%H', 'HEAD', cwd=wt, env=env, check=False).split()))
+        if logged:
+            r = subprocess.run(['git', '-C', self.repo, 'rev-list', '--max-count=1', '--stdin'],
+                               input='\n'.join(logged + ['^' + o for o in durable]) + '\n', capture_output=True, text=True)
+            if r.returncode or r.stdout.strip():
+                return f'a commit {(r.stdout.strip() or "?")[:12]} only the reflog of HEAD reaches' + (
+                    f' (rev-list failed: {r.stderr.strip()[:200]})' if r.returncode else '')
         # Per-worktree refs (T6): refs/worktree/* exist only here.
         for line in self.git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/worktree', cwd=wt, env=env).splitlines():
             oid, ref = line.split(' ', 1)
@@ -1785,18 +1822,24 @@ class Client:
                 dirnames[:] = [d for d in dirnames if d == 'modules']
                 rel = os.path.relpath(dirpath, modules)
                 url = run_git(dirpath, 'config', '--get', 'remote.origin.url', check=False).strip()
+                # The remote's tips this repository has the objects of (a tip
+                # it lacks cannot vouch for anything here).
                 remote = []
                 if url:
                     r = subprocess.run(['git', '-C', dirpath, 'ls-remote', url], capture_output=True, text=True)
-                    remote = [l.split('\t')[0] for l in r.stdout.splitlines()] if r.returncode == 0 else []
+                    tips = {l.split('\t')[0] for l in r.stdout.splitlines()} if r.returncode == 0 else set()
+                    remote = [t for t in tips if subprocess.run(['git', '-C', dirpath, 'cat-file', '-e', f'{t}^{{commit}}'],
+                                                                capture_output=True).returncode == 0]
                 local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()
-                local += run_git(dirpath, 'reflog', '--format=%H', '-n', '1000', check=False).split()
+                local += run_git(dirpath, 'reflog', '--format=%H', check=False).split()
                 head_oid = run_git(dirpath, 'rev-parse', '--verify', '-q', 'HEAD', check=False).strip()
-                for oid in dict.fromkeys(local + ([head_oid] if head_oid else [])):
-                    on_remote = any(subprocess.run(['git', '-C', dirpath, 'merge-base', '--is-ancestor', oid, r],
-                                                   capture_output=True).returncode == 0 for r in remote)
-                    if not on_remote:
-                        return f'a commit {oid[:12]} of the submodule repository {rel} is not on its remote ({url or "none"})'
+                local = list(dict.fromkeys(local + ([head_oid] if head_oid else [])))
+                if local:
+                    r = subprocess.run(['git', '-C', dirpath, 'rev-list', '--max-count=1', '--stdin'],
+                                       input='\n'.join(local + ['^' + t for t in remote]) + '\n', capture_output=True, text=True)
+                    if r.returncode or r.stdout.strip():
+                        return (f'a commit {(r.stdout.strip() or local[0])[:12]} of the submodule repository {rel} '
+                                f'is not on its remote ({url or "none"})')
         return ''
 
     @holding_name_lock(0)
@@ -1896,19 +1939,41 @@ class Client:
 
     def restore_one(self, j, e, name, aside, upper_dir, done):
         if j['phase'] == 'parked':
-            return done  # recorded: the journal stays with its orphan
+            # The journal stays with its orphan until `worktree orphan-discard`.
+            # A park a crash interrupted (journal written, upper not moved
+            # yet) is finished here.
+            if os.path.isdir(aside) and not os.path.exists(j['orphan']):
+                os.rename(aside, j['orphan'])
+                done.append({'name': name, 'action': 'restore', 'parked': j['orphan'],
+                             'restored': f'parked as {os.path.basename(j["orphan"])} (the name is in use again)'})
+                self.audit('reaping-parked', **done[-1])
+            return done
         if j['phase'] == 'frozen':
+            parked = [p for p in self.parked_journals() if p.get('aside') == aside]
+            if parked and not os.path.isdir(aside):
+                # Parked by an earlier pass that was killed before it removed
+                # this journal: the orphan's journal is the record now.
+                os.remove(os.path.join(self.uppers, e))
+                return done
             if os.path.isdir(aside) and not os.path.exists(upper_dir):
                 os.rename(aside, upper_dir)
                 done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
             elif os.path.isdir(aside):
                 # The name was used again meanwhile (E2): the frozen upper is
-                # parked as an orphan, listed by worktree ls; the journal stays.
-                orphan = os.path.join(self.uppers, f'{name}.orphan-{datetime.datetime.now():%Y%m%d-%H%M%S}')
+                # not put back over the new worktree and not deleted. It is
+                # parked as a named orphan that `worktree ls` lists, `worktree
+                # undelete NAME --orphan ORPHAN` restores from and only
+                # `worktree orphan-discard ORPHAN` deletes. Order: the
+                # orphan's journal, the move, then this journal goes.
+                orphan = os.path.join(self.uppers, f'{name}.orphan-{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}')
+                write_json(f'{orphan}.reaping.json', {**j, 'phase': 'parked', 'orphan': orphan})
+                if os.environ.get('WT_TEST_KILL_AT') == 'parking':
+                    os.kill(os.getpid(), 9)
                 os.rename(aside, orphan)
-                write_json(os.path.join(self.uppers, e), {**j, 'phase': 'parked', 'orphan': orphan})
-                done.append({'name': name, 'action': 'restore', 'restored': f'parked as {orphan} (the name is in use again)'})
-                self.audit('reaping-restored', **done[-1])
+                os.remove(os.path.join(self.uppers, e))
+                done.append({'name': name, 'action': 'restore', 'parked': orphan,
+                             'restored': f'parked as {os.path.basename(orphan)} (the name is in use again)'})
+                self.audit('reaping-parked', **done[-1])
                 return done
             else:
                 done.append({'name': name, 'action': 'restore', 'restored': 'nothing to put back (the frozen upper is gone)'})
@@ -1925,6 +1990,16 @@ class Client:
         os.remove(os.path.join(self.uppers, e))
         self.audit('reaping-restored', **done[-1])
         return done
+
+    def parked_journals(self):
+        out = []
+        for e in os.listdir(self.uppers):
+            if '.orphan-' in e and e.endswith('.reaping.json'):
+                try:
+                    out.append(json.load(open(os.path.join(self.uppers, e))))
+                except (OSError, ValueError):
+                    continue
+        return out
 
     def forward_evictions(self, name):
         """Evictions the mount made to stay within trash_max (its trash.log):
@@ -3490,6 +3565,8 @@ def client_main(argv):
     p = sub.add_parser('reap'); p.add_argument('--apply', action='store_true')
     p.add_argument('--mounts-only', action='store_true', help='only remount gone or dead mounts (cheap; every 60 s)')
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
+    p.add_argument('--orphan', help='restore from this parked orphan (worktree ls) instead of the trash')
+    p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
     p = sub.add_parser('import')
@@ -3523,7 +3600,7 @@ def client_main(argv):
             if args.cmd == 'ls':
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
-                                      'hint': 'work of a removed worktree: copy what you need out of path/upper, then delete path'},
+                                      'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
                                      sort_keys=True))
             bad = 0
             for n in names:
@@ -3579,8 +3656,12 @@ def client_main(argv):
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'undelete':
-            for rel in c.undelete(args.name, args.paths):
+            for rel in c.undelete(args.name, args.paths, orphan=args.orphan):
                 print(rel)
+            return 0
+        elif args.cmd == 'orphan-discard':
+            c.discard_orphan(args.orphan)
+            print(f'discarded {args.orphan}')
             return 0
         elif args.cmd == 'reap':
             failed = 0

@@ -6876,10 +6876,187 @@ def trash_bounds_and_safety(tmp):
         f.finish()
 
 
+@scenario
+def review_e1_e3(tmp):
+    """Review of 107baa7. E1: `rm -rf src build` with build output larger than trash_max keeps every deleted source restorable, and the watcher forwards every eviction into the service's log. E2: a frozen upper whose name was re-created meanwhile is parked as a listed orphan (journal kept, restorable, discarded only on request), never "put back", also when the park itself is killed. E3: commits only a reflog reaches are work; a submodule commit is durable only when its remote (ls-remote) has it, a local refs/remotes/* is not evidence."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.0001\n  trash_max_bytes: {cap}\n')
+    try:
+        # E1
+        f.wt('create', 'e')
+        w = f.path('e')
+        (w / 'src').mkdir()
+        (w / 'build').mkdir()
+        sources = {f'src/s{i}.c': f'int s{i};\n' * (i + 1) for i in range(5)}
+        for rel, text in sources.items():
+            (w / rel).write_text(text)
+        for i in range(2):
+            (w / f'build/huge{i}.o').write_bytes(b'\1' * (cap + (1 << 20)))  # each larger than the cap
+        for i in range(4):
+            (w / f'build/m{i}.o').write_bytes(b'\2' * (8 << 20))
+        shutil.rmtree(w / 'src')
+        shutil.rmtree(w / 'build')
+        log = f.uppers / 'e/trash.log'
+        evicted = [json.loads(l) for l in log.read_text().splitlines()]
+        restored = set(f.wt('undelete', 'e', *sources).stdout.split())
+        assert restored == set(sources) and all((w / r).read_text() == t for r, t in sources.items()), restored
+        kept = sum(p.stat().st_size for p in (f.uppers / 'e/trash').rglob('*') if p.is_file())
+        assert kept <= cap, kept
+        print(f'PASS: E1: rm -rf src build ({len(evicted)} evictions, trash {kept} bytes): 5 of 5 sources restored', flush=True)
+        f.wt('reap', '--mounts-only', '--apply')
+        svc = [json.loads(l) for l in f.p.log.read_text().splitlines() if '"trash-evicted"' in l]
+        assert sorted(e.get('entry') for e in svc) == sorted(e['evicted'] for e in evicted), (svc, evicted)
+        assert not log.exists()
+        print(f'PASS: E1: the watcher forwarded {len(svc)} of {len(evicted)} evictions into the service log', flush=True)
+        # E2: the reaper is killed while k is frozen; k is re-created; the
+        # frozen upper (holding note.txt) is parked, not put back.
+        audit = f.uppers / 'audit.jsonl'
+        for n, kill in (('k', None), ('kp', 'parking')):
+            f.wt('create', n)
+            time.sleep(0.5)
+            r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT='reaping-frozen'),
+                               cwd=f.user, capture_output=True, text=True)
+            assert r.returncode < 0, r.stderr[-300:]
+            aside = json.loads((f.uppers / f'{n}.reaping.json').read_text())['aside']
+            Path(aside, 'upper/note.txt').write_text(f'frozen work of {n}\n')
+            f.wt('create', n)
+            if kill:
+                r = subprocess.run([f.bs, 'worktree', 'reap', '--mounts-only', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=kill),
+                                   cwd=f.user, capture_output=True, text=True)
+                assert r.returncode < 0, r.stderr[-300:]
+            done = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            mine = [e for e in done if e['name'] == n and 'restored' in e]
+            assert len(mine) == 1 and 'parked' in mine[0]['restored'] and 'put back' not in mine[0]['restored'], done
+            orphan = os.path.basename(mine[0]['parked'])
+            again = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            assert not [e for e in again if e['name'] == n and 'restored' in e], again
+            assert not (f.uppers / f'{n}.reaping.json').exists()
+            journal = json.loads((f.uppers / f'{orphan}.reaping.json').read_text())
+            assert journal['phase'] == 'parked' and journal['aside'] == aside, journal
+            assert not Path(aside).exists() and (f.uppers / orphan / 'upper/note.txt').exists()
+            ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+            assert [e['name'] for e in ls if e.get('health') == 'orphaned-upper'].count(orphan) == 1, ls
+            assert f.status(n)['health'] == 'ok' and not (f.path(n) / 'note.txt').exists(), f.status(n)
+            recs = [json.loads(l) for l in audit.read_text().splitlines()]
+            said = [e for e in recs if e.get('name') == n and e.get('op', '').startswith('reaping-')]
+            assert [e['op'] for e in said] == ['reaping-parked'] and said[0]['parked'].endswith(orphan), said
+            assert f.wt('undelete', n, '--orphan', orphan, 'note.txt').stdout.split() == ['note.txt']
+            assert (f.path(n) / 'note.txt').read_text() == f'frozen work of {n}\n'
+            f.wt('orphan-discard', orphan)
+            assert not (f.uppers / orphan).exists() and not (f.uppers / f'{orphan}.reaping.json').exists()
+            assert orphan not in f.wt('ls').stdout
+            print(f'PASS: E2: frozen {n} re-created{" (park killed once)" if kill else ""}: parked as a listed orphan, '
+                  'journal kept, audited once, restored by undelete --orphan, deleted only by orphan-discard', flush=True)
+            f.wt('remove', n, '--discard')
+        # E3 (main repository): a commit only the HEAD reflog reaches.
+        f.wt('create', 'rl')
+        rl = f.path('rl')
+        f.git(rl, 'commit', '-q', '--allow-empty', '-m', 'amended away')
+        f.git(rl, 'reset', '-q', '--hard', f.base)
+        time.sleep(0.5)
+        plan = {e['name']: e for e in map(json.loads, f.wt('reap').stdout.splitlines())}
+        assert plan['rl']['action'] != 'remove-idle', plan['rl']
+        assert 'reflog' in f.status('rl')['idle'], f.status('rl')
+        print('PASS: E3: a commit only the reflog of HEAD reaches keeps the worktree', flush=True)
+        # E3 (submodule repositories): a local refs/remotes/* is not evidence.
+        remote = f.tmp / 'sub-remote.git'
+        f.git(f.tmp, 'init', '-q', '--bare', str(remote))
+        seed = f.tmp / 'sub-seed'
+        f.git(f.tmp, 'init', '-q', '-b', 'main', str(seed))
+        f.git(seed, 'commit', '-q', '--allow-empty', '-m', 'sub base')
+        f.git(seed, 'push', '-q', str(remote), 'main')
+        for n, local_only in (('sm', True), ('sc', False)):
+            f.wt('create', n)
+            mod = Path(f.git(f.path(n), 'rev-parse', '--absolute-git-dir')) / 'modules/sub'
+            f.git(f.tmp, 'clone', '-q', '--bare', str(remote), str(mod))
+            if local_only:
+                tree = f.git(mod, 'rev-parse', 'main^{tree}')
+                c = f.git(mod, 'commit-tree', tree, '-p', 'main', '-m', 'local only')
+                f.git(mod, 'update-ref', 'refs/heads/x', c)
+                f.git(mod, 'update-ref', 'refs/remotes/origin/x', c)  # forged: not on the remote
+        time.sleep(0.5)
+        plan = {e['name']: e for e in map(json.loads, f.wt('reap').stdout.splitlines())}
+        assert plan['sm']['action'] != 'remove-idle' and 'submodule' in f.status('sm')['idle'], (plan['sm'], f.status('sm'))
+        assert plan['sc']['action'] == 'remove-idle', plan['sc']
+        print('PASS: E3: a submodule commit under a forged refs/remotes/origin/x keeps the worktree; one its remote has does not', flush=True)
+    finally:
+        f.finish()
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
+import fixture_guard  # noqa: E402
+
+
+def _probe_mount(d):
+    for x in ('low', 'up', 'work', 'm'):
+        (d / x).mkdir(parents=True, exist_ok=True)
+    subprocess.run([WT_FUSE, '-o', f'lowerdir={d}/low,upperdir={d}/up,workdir={d}/work', d / 'm'], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@scenario
+def harness_probe_mount(tmp):
+    """A fixture with a FUSE mount; HARNESS_PROBE=kill ends the test process with SIGKILL while mounted, =leak returns with it mounted (used by harness_fixture_guard); unset: unmounts it."""
+    d = Path(tmp) / 'probe'
+    _probe_mount(d)
+    mode = os.environ.get('HARNESS_PROBE')
+    if mode == 'kill':
+        print(f'PROBE {tmp}', flush=True)
+        os.kill(os.getpid(), 9)
+    if mode == 'leak':
+        print(f'PROBE {tmp}', flush=True)
+        return
+    subprocess.run(['fusermount3', '-u', d / 'm'], check=True)
+    print('PASS: the probe mounted and unmounted', flush=True)
+
+
+@scenario
+def harness_fixture_guard(tmp):
+    """B6: a fixture whose test process is killed outright is unmounted and removed by its guard; a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; a fixture with a dead owner is swept by the next run."""
+    me = [sys.executable, Path(__file__).resolve(), binary]
+
+    def probe(mode):
+        r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=dict(os.environ, HARNESS_PROBE=mode),
+                           capture_output=True, text=True)
+        return r, Path(r.stdout.split('PROBE ', 1)[1].split()[0]) if 'PROBE ' in r.stdout else None
+    r, d = probe('kill')
+    assert r.returncode == -9 and d, (r.returncode, r.stdout[-300:])
+    wait_for(lambda: not d.exists(), f'the guard did not remove {d} after SIGKILL', 30)
+    assert not fixture_guard.mounts_under(d)
+    print('PASS: after SIGKILL of the test process its guard unmounted and removed the fixture', flush=True)
+    r, d = probe('leak')
+    assert r.returncode == 1 and 'leaked_mounts=1' in r.stdout and 'fail1=leaked_mounts' in r.stdout, r.stdout[-300:]
+    assert not d.exists() and not fixture_guard.mounts_under(d)
+    print('PASS: a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; the mount is then removed', flush=True)
+    stale = Path(tempfile.mkdtemp(prefix='bs-', dir='/dev/shm'))
+    _probe_mount(stale / 'x')
+    dead = subprocess.Popen(['true'])
+    dead.wait()
+    (stale / '.owner').write_text(json.dumps({'pid': dead.pid, 'start': 'gone'}))
+    os.utime(stale, (time.time() - 120, time.time() - 120))
+    r = subprocess.run(me + ['-k', 'harness_probe_mount'], capture_output=True, text=True)
+    assert r.returncode == 0 and 'swept_fixtures=' in r.stdout and not stale.exists(), (r.stdout[-300:], stale.exists())
+    print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
+
+
+# Fixtures are directories this harness creates and must reclaim (engine goal
+# B6): fixtures whose owner is gone (a run killed outright) are swept first.
+swept_dirs, swept_mounts = fixture_guard.sweep('/dev/shm/bs-*')
+if swept_dirs:
+    print(f'swept_fixtures={swept_dirs} swept_mounts={swept_mounts}', flush=True)
 failed = []
+leaked_total = 0
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
-    with tempfile.TemporaryDirectory(prefix='bs-', dir='/dev/shm') as tmp:
+    tmp = tempfile.mkdtemp(prefix='bs-', dir='/dev/shm')
+    with open(os.path.join(tmp, '.owner'), 'w') as fh:
+        json.dump({'pid': os.getpid(), 'start': fixture_guard.start_time(os.getpid()),
+                   'suite': os.environ.get('BS_SUITE_ID', '')}, fh)
+    # The guard cleans the fixture when this process ends, even by SIGKILL.
+    guard = subprocess.Popen([sys.executable, Path(__file__).resolve().parent / 'tests/fixture_guard.py', tmp],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    if True:
         started = time.monotonic()
         try:
             fn(tmp)
@@ -6898,9 +7075,20 @@ for fn in selected:
                     server.terminate()
                     server.wait()
             servers.clear()
+            # What the scenario's own teardown left mounted: a leak (B6).
+            leaked = fixture_guard.mounts_under(tmp)
+            if leaked:
+                print(f'LEAK: {fn.__name__} left {len(leaked)} mounts, e.g. {leaked[:3]}', flush=True)
+                leaked_total += len(leaked)
+            fixture_guard.cleanup(tmp)
+            guard.stdin.close()
+            guard.wait()
         print(f'-- {fn.__name__}: {"FAIL" if fn.__name__ in failed else "ok"} {time.monotonic() - started:.1f}s', flush=True)
 if via_daemon:
     print(f'via-daemon: {len(routed)} CLI calls went through the control socket', flush=True)
+print(f'leaked_mounts={leaked_total}', flush=True)
+if leaked_total:
+    failed.append('leaked_mounts')
 print(f'total={len(selected)} passed={len(selected) - len(failed)} failed={len(failed)}'
       + ''.join(f' fail{i + 1}={name}' for i, name in enumerate(failed)))
 sys.exit(1 if failed else 0)
