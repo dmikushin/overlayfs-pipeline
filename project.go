@@ -72,6 +72,9 @@ type worktreeSpec struct {
 	// TrashHours: how long files removed from a worktree's upper through its
 	// mount stay restorable (`worktree undelete`); 0: the default, 24.
 	TrashHours float64 `yaml:"trash_hours"`
+	// TrashMaxBytes bounds each worktree's trash (oldest evicted first);
+	// "" : 1 GiB.
+	TrashMaxBytes string `yaml:"trash_max_bytes"`
 }
 
 type landingSpec struct {
@@ -178,6 +181,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		for _, ref := range w.DurableRefs {
 			if !strings.HasPrefix(ref, "refs/") || exec.Command("git", "check-ref-format", ref).Run() != nil {
 				problems = append(problems, fmt.Sprintf("worktree.durable_refs: %q is not a full ref name (refs/...)", ref))
+			}
+		}
+		if w.TrashMaxBytes != "" {
+			if _, err := parseSize(w.TrashMaxBytes); err != nil {
+				problems = append(problems, fmt.Sprintf("worktree.trash_max_bytes: %v", err))
 			}
 		}
 		if w.TrashHours < 0 {

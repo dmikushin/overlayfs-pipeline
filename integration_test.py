@@ -6767,6 +6767,97 @@ def reaper_locks(tmp):
         f.finish()
 
 
+
+@scenario
+def trash_bounds_and_safety(tmp):
+    """Review T1-T7: the trash is bounded (oldest evicted, audited); a removal whose copy cannot be kept is refused; a shrinking truncation keeps the old content; undelete never follows a symlink out of the worktree; unexpired trash and per-worktree refs are work; a reaper killed while frozen or while deleting is undone or finished by the next."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n  trash_max_bytes: 20000000\n')
+    try:
+        f.wt('create', 't')
+        w = f.path('t')
+        trash = f.uppers / 't/trash'
+        for i in range(6):
+            (w / f'big{i}').write_bytes(b'\0' * (8 << 20))
+            os.remove(w / f'big{i}')
+        kept = sum(p.stat().st_size for p in trash.rglob('*') if p.is_file())
+        assert kept <= 20000000, kept
+        f.wt('reap', '--apply')
+        ev = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines() if '"trash-evicted"' in l]
+        assert len(ev) >= 4, ev
+        print(f'PASS: T1: 48 MiB removed, the trash holds {kept} bytes (cap 20 MB), {len(ev)} evictions audited', flush=True)
+        (w / 'precious.txt').write_text('keep me\n')
+        trash.chmod(0)
+        try:
+            try:
+                os.remove(w / 'precious.txt')
+                raise AssertionError('a removal whose copy could not be kept went ahead')
+            except PermissionError:
+                pass
+        finally:
+            trash.chmod(0o700)
+        assert (w / 'precious.txt').read_text() == 'keep me\n'
+        print('PASS: T2: a removal whose copy cannot be kept is refused; the file stays', flush=True)
+        (w / 'trunc.txt').write_text('old content\n')
+        os.truncate(w / 'trunc.txt', 3)
+        with open(w / 'shrink.txt', 'w') as fh:
+            fh.write('first\n')
+        with open(w / 'shrink.txt', 'w') as fh:
+            fh.write('2\n')
+        olds = {p.read_text() for p in trash.rglob('*') if p.is_file() and p.name in ('trunc.txt', 'shrink.txt')}
+        assert {'old content\n', 'first\n'} <= olds, olds
+        print('PASS: T3: truncate and an O_TRUNC open keep the old content in the trash', flush=True)
+        outside = f.tmp / 'outside'
+        outside.mkdir()
+        (w / 'd').mkdir()
+        (w / 'd/x.txt').write_text('x\n')
+        os.remove(w / 'd/x.txt')
+        os.rmdir(w / 'd')
+        os.symlink(outside, w / 'd')
+        r = f.wt('undelete', 't', 'd/x.txt', check=False)
+        assert r.returncode == 2 and 'refused' in r.stderr and not list(outside.iterdir()), (r.stderr, list(outside.iterdir()))
+        print('PASS: T4: undelete through a symlinked parent is refused; nothing written outside', flush=True)
+        # T5: a clean worktree with unexpired trash is not reaped.
+        f.wt('create', 'tr')
+        (f.path('tr') / 'n.txt').write_text('n\n')
+        os.remove(f.path('tr') / 'n.txt')
+        time.sleep(0.5)
+        done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply').stdout.splitlines())}
+        assert done['tr'].get('result') != 'removed' and f.path('tr').exists(), done['tr']
+        print('PASS: T5: unexpired trash keeps an otherwise clean worktree', flush=True)
+        # T6: a per-worktree ref to a commit no durable ref holds is work.
+        f.wt('create', 'wr')
+        wr = f.path('wr')
+        f.git(wr, 'commit', '-q', '--allow-empty', '-m', 'only here')
+        f.git(wr, 'update-ref', 'refs/worktree/keep', 'HEAD')
+        f.git(wr, 'checkout', '-q', '--detach', f.base)
+        time.sleep(0.5)
+        plan = {e['name']: e for e in map(json.loads, f.wt('reap').stdout.splitlines())}
+        assert plan['wr']['action'] != 'remove-idle', plan['wr']
+        ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines())}
+        assert 'refs/worktree/keep' in ls['wr']['idle'], ls['wr']
+        print('PASS: T6: a refs/worktree/* ref to an unsaved commit keeps the worktree', flush=True)
+        # T7: a reaper killed while frozen, or while deleting.
+        for n, phase, expect in (('k1', 'reaping-frozen', 'put back'), ('k2', 'reaping-deleting', 'removal completed')):
+            f.wt('create', n)
+            for other in ('t', 'tr', 'wr'):
+                pass
+            time.sleep(0.5)
+            r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=phase), cwd=f.user,
+                               capture_output=True, text=True)
+            assert r.returncode < 0 and (f.uppers / f'{n}.reaping.json').exists(), (phase, r.returncode, r.stderr[-200:])
+            done = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            assert any(e['name'] == n and expect in e.get('restored', '') for e in done), done
+            assert not (f.uppers / f'{n}.reaping.json').exists()
+            if phase == 'reaping-frozen':
+                assert f.status(n)['health'] == 'ok', f.status(n)
+                f.wt('remove', n, '--discard')
+            else:
+                assert not (f.uppers / n).exists() and n not in {e['name'] for e in f.chain('list')}
+            print(f'PASS: T7: a reaper killed at {phase}: the next one {expect}', flush=True)
+    finally:
+        f.finish()
+
+
 failed = []
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:

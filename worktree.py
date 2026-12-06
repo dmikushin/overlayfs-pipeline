@@ -277,6 +277,7 @@ class Chain:
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
+        self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self._blob_times = None
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
@@ -703,7 +704,7 @@ class Chain:
         return [{'project': self.project, 'repo': self.repo, 'ref': self.ref, 'published': self.published(),
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
-                 'trash_hours': self.trash_hours}]
+                 'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1233,7 +1234,7 @@ class Client:
         os.makedirs(f'{upper_dir}/trash', mode=0o700, exist_ok=True)
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
-                 trash=f'{upper_dir}/trash')
+                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))
 
     @staticmethod
     def holders(wt):
@@ -1595,22 +1596,45 @@ class Client:
         wt = self.wt_path(name)
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `worktree recover {name}` first')
-        done, seen = [], set()
+        done, seen, refused = [], set(), []
         for ns, rel, full in self.trash_entries(name):
             if rel in seen or (paths and rel not in paths):
                 continue
             seen.add(rel)
-            dst = os.path.join(wt, rel)
-            if os.path.lexists(dst):
+            # Every component below the worktree root is opened without
+            # following symlinks (T4): a symlinked parent cannot lead the
+            # restore outside the worktree.
+            parent, base = (rel.rsplit('/', 1) if '/' in rel else ('', rel))
+            try:
+                root_fd = os.open(wt, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    d = beneath(root_fd, parent)
+                finally:
+                    os.close(root_fd)
+            except (OSError, WtError) as e:
+                refused.append(f'{rel} ({e})')
                 continue
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.islink(full):
-                os.symlink(os.readlink(full), dst)
-            else:
-                shutil.copy2(full, dst)
+            try:
+                try:
+                    os.lstat(base, dir_fd=d)
+                    continue  # exists again: never overwritten
+                except FileNotFoundError:
+                    pass
+                if os.path.islink(full):
+                    os.symlink(os.readlink(full), base, dir_fd=d)
+                else:
+                    st = os.lstat(full)
+                    out = os.open(base, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, stat.S_IMODE(st.st_mode), dir_fd=d)
+                    with open(full, 'rb') as src, os.fdopen(out, 'wb') as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.utime(base, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=d)
+            finally:
+                os.close(d)
             done.append(rel)
         missing = sorted(set(paths) - seen) if paths else []
-        self.audit('undelete', name=name, restored=done, not_in_trash=missing)
+        self.audit('undelete', name=name, restored=done, not_in_trash=missing, refused=refused)
+        if refused:
+            raise WtError(f'refused (a symlink or a missing directory in the path): {refused}; restored {len(done)}')
         if missing:
             raise WtError(f'not in the trash of {name}: {missing}; restored {len(done)}')
         return done
@@ -1635,7 +1659,15 @@ class Client:
         return gone
 
     def upper_work(self, name):
-        return self.upper_work_at(os.path.join(self.upper_dir(name), 'upper'))
+        return (self.upper_work_at(os.path.join(self.upper_dir(name), 'upper'))
+                or self.trash_work_at(os.path.join(self.upper_dir(name), 'trash')))
+
+    @staticmethod
+    def trash_work_at(trash):
+        """Unexpired trash is work (T5): files removed through the mount that
+        can still be restored."""
+        n = sum(len(fs) for _, _, fs in os.walk(trash)) if os.path.isdir(trash) else 0
+        return f'{n} files in the trash (restorable with worktree undelete)' if n else ''
 
     def upper_work_at(self, top):
         """What of an agent's work the upper TOP holds ('' when nothing): any
@@ -1714,9 +1746,25 @@ class Client:
                                   capture_output=True).returncode == 0
             if mine or not contained(base):
                 return 'a stash' + ('' if mine else ' of unknown origin (its base is in no durable ref)')
-        if contained(head):
-            return ''
-        return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
+        if not contained(head):
+            return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
+        # Per-worktree refs (T6): refs/worktree/* exist only here.
+        for line in self.git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/worktree', cwd=wt, env=env).splitlines():
+            oid, ref = line.split(' ', 1)
+            if not contained(oid):
+                return f'{ref} ({oid[:12]}) is in no durable ref'
+        # The worktree's own submodule repositories (T6): a commit there that
+        # no remote-tracking ref of that repository holds exists nowhere else.
+        modules = os.path.join(gitdir, 'modules')
+        for dirpath, dirnames, filenames in os.walk(modules) if os.path.isdir(modules) else []:
+            if 'HEAD' in filenames and 'objects' in dirnames:
+                dirnames[:] = [d for d in dirnames if d == 'modules']
+                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()
+                head_oid = run_git(dirpath, 'rev-parse', '--verify', '-q', 'HEAD', check=False).strip()
+                for oid in set(local + ([head_oid] if head_oid else [])):
+                    if not run_git(dirpath, 'branch', '-r', '--contains', oid, check=False).strip():
+                        return f'a commit {oid[:12]} of the submodule repository {os.path.relpath(dirpath, modules)} is on no remote'
+        return ''
 
     @holding_name_lock(0)
     def reap_remove(self, name, kind):
@@ -1733,13 +1781,20 @@ class Client:
         if was_mounted:
             self.detach_and_wait(wt)
         aside = f'{upper_dir}.reaping-{os.getpid()}'
+        # Journaled before the move (T7, R4): a reaper killed at any point is
+        # finished or undone by the next one (restore_reaping).
+        journal = f'{upper_dir}.reaping.json'
+        write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt})
         os.rename(upper_dir, aside)
+        if os.environ.get('WT_TEST_KILL_AT') == 'reaping-frozen':
+            os.kill(os.getpid(), 9)
         test_barrier(name, 'frozen')  # test hook: writes attempted while frozen
         try:
-            if kind == 'idle':
+            work = self.trash_work_at(os.path.join(aside, 'trash'))
+            if not work and kind == 'idle':
                 # Committed files live in the upper too: only git decides.
                 work = self.frozen_unfinished_work(name, aside, m['lowers'])
-            else:
+            elif not work:
                 work = self.upper_work_at(os.path.join(aside, 'upper'))
             # Anything written by path while the mount was detached landed on
             # the bare mountpoint: work too.
@@ -1749,11 +1804,15 @@ class Client:
             work = f'the check failed: {e}'
         if work:
             os.rename(aside, upper_dir)
+            os.remove(journal)
             if was_mounted:
                 self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
                 self.mount(wt, m['lowers'], upper_dir)
             raise WtError(f'not removed: {work}')
+        write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt})
         test_barrier(name, 'decided')  # test hook: writes by path after the decision
+        if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
+            os.kill(os.getpid(), 9)
         self.git('worktree', 'unlock', wt, check=False)
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
@@ -1761,6 +1820,7 @@ class Client:
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', name=name)
+        os.remove(journal)
         self.audit('remove', name=name, discard=True, reaped=kind)
 
     def frozen_unfinished_work(self, name, aside, lowers):
@@ -1778,6 +1838,36 @@ class Client:
             self.detach_and_wait(at)
             os.rmdir(at)
 
+    def restore_reaping(self):
+        """Finish or undo reaper removals a crash interrupted (T7): a frozen
+        one is put back (the watcher then remounts it); one past its decision
+        is completed. Returns what it did."""
+        done = []
+        if not os.path.isdir(self.uppers):
+            return done
+        for e in sorted(os.listdir(self.uppers)):
+            if not e.endswith('.reaping.json'):
+                continue
+            j = json.load(open(os.path.join(self.uppers, e)))
+            name, aside, upper_dir = j['name'], j['aside'], self.upper_dir(j['name'])
+            if j['phase'] == 'frozen':
+                if os.path.isdir(aside) and not os.path.exists(upper_dir):
+                    os.rename(aside, upper_dir)
+                done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
+            else:
+                wt = j['worktree']
+                self.git('worktree', 'unlock', wt, check=False)
+                self.git('worktree', 'remove', '--force', wt, check=False)
+                self.git('worktree', 'prune')
+                shutil.rmtree(aside, ignore_errors=True)
+                if os.path.isdir(wt) and not os.listdir(wt):
+                    os.rmdir(wt)
+                self.svc('unregister', name=name)
+                done.append({'name': name, 'action': 'restore', 'restored': 'removal completed (was deleting)'})
+            os.remove(os.path.join(self.uppers, e))
+            self.audit('reaping-restored', **done[-1])
+        return done
+
     def reap_mounts(self, apply):
         """The cheap part of the reaper (every 60 s): no git, no walk of an
         upper; only mountinfo and a statvfs probe. A registered worktree whose
@@ -1787,6 +1877,8 @@ class Client:
         out = []
         reaper = self.reaper_lock() if apply else None
         try:
+            if apply:
+                out += self.restore_reaping()
             for name in self.names():
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted':
@@ -1840,6 +1932,8 @@ class Client:
         hours = float(self.info.get('trash_hours') if self.info.get('trash_hours') is not None else 24)
         reaper = self.reaper_lock() if apply else None
         try:
+            if apply:
+                out += self.restore_reaping()
             for name in self.names():
                 if apply:
                     # Under the worktree's lock (W1): a worktree something else
@@ -1869,6 +1963,15 @@ class Client:
     def reap_one(self, name, hours, apply):
         if apply:
             self.expire_trash(name, hours)
+            # Evictions the mount made to stay within trash_max: audited here.
+            log = os.path.join(self.upper_dir(name), 'trash.log')
+            if os.path.exists(log):
+                for line in open(log).read().splitlines():
+                    try:
+                        self.audit('trash-evicted', name=name, **json.loads(line))
+                    except ValueError:
+                        pass
+                os.remove(log)
         rec = self.status(name)
         wt, health = rec['worktree'], rec['health']
         action = None
@@ -3213,7 +3316,8 @@ class Client:
         return bad
 
 
-def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None):
+def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
+             trash_max=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -3232,6 +3336,8 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         opts += ',protect=' + ':'.join(protect)
     if trash:
         opts += f',trash={trash}'
+    if trash_max:
+        opts += f',trash_max={trash_max}'
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:
