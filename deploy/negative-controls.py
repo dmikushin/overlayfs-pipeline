@@ -236,7 +236,7 @@ MUTANTS = {
     'r2_no_path_check': ('worktree.py', "        if c in ('', '.', '..') or c.lower() == '.git' or c.startswith('.wh.') or '\\0' in c:", "        if False:", ['review2_tree_path_escape']),
     'r2_no_strict_pack': ('project.go', '"index-pack", "--stdin", "--fix-thin", "--strict")', '"index-pack", "--stdin", "--fix-thin")', ['review2_tree_path_escape']),
     'r2_uppers_unchecked': ('worktree.py', "            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:", "            if False:", ['review2_uppers_owner']),
-    'r2_default_fuse_threads': ('worktree.py', "f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS)", "f'{upper_dir}/fuse.log', squash=True)", ['review2_threads_gitlinks_audit']),
+    'r2_default_fuse_threads': ('worktree.py', "f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'])", "f'{upper_dir}/fuse.log', squash=True, protect=['.git'])", ['review2_threads_gitlinks_audit']),
     'r2_no_gitlink_check': ('worktree.py', "            if recorded != want_links:", "            if False:", ['review2_threads_gitlinks_audit']),
     'r2_no_audit': ('worktree.py', "        (<uppers>/audit.jsonl), as wt's log_file.\"\"\"\n", "        (<uppers>/audit.jsonl), as wt's log_file.\"\"\"\n        return\n", ['review2_threads_gitlinks_audit']),
     'r2_recover_no_state_check': ('worktree.py', "        if problems:\n            raise WtError(f'{wt} remounted", "        if False:\n            raise WtError(f'{wt} remounted", ['review2_remount_recover']),
