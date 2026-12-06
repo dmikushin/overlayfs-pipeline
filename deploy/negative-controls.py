@@ -363,7 +363,7 @@ MUTANTS = {
     'e2_park_not_finished': ('worktree.py', "            if os.path.isdir(aside) and not os.path.exists(j['orphan']):", "            if False:", ['review_e2_orphan']),
     'e2_orphan_not_listed': ('worktree.py', "                for o in c.orphans():\n", "                for o in []:\n", ['review_e2_orphan']),
     'e3_reflog_ignored': ('worktree.py', "        if logged:\n", "        if False:\n", ['review_e3_durable']),
-    'e3_remote_tracking_trusted': ('worktree.py', "                remote = []\n                if url:", "                remote = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/remotes', check=False).split()\n                if url:", ['review_e3_durable']),
+    'e3_remote_tracking_trusted': ('worktree.py', "                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", "                remote += run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/remotes', check=False).split()\n                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", ['review_e3_durable']),
 }
 
 

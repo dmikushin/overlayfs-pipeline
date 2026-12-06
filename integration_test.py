@@ -6954,7 +6954,7 @@ def review_e2_orphan(tmp):
             assert f.wt('undelete', n, '--orphan', orphan, 'note.txt').stdout.split() == ['note.txt']
             assert (f.path(n) / 'note.txt').read_text() == f'frozen work of {n}\n'
             f.wt('orphan-discard', orphan)
-            assert not (f.uppers / orphan).exists() and not (f.uppers / f'{orphan}.reaping.json').exists()
+            assert not (f.uppers / orphan).exists() and not list(f.uppers.glob(f'{n}.*reaping.json')), list(f.uppers.iterdir())
             assert orphan not in f.wt('ls').stdout
             print(f'PASS: E2: frozen {n} re-created{" (park killed once)" if kill else ""}: parked as a listed orphan, '
                   'journal kept, audited once, restored by undelete --orphan, deleted only by orphan-discard', flush=True)
