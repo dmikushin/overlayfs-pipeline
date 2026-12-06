@@ -4086,6 +4086,8 @@ class WorktreeFixture:
 
     def finish(self):
         """Leave nothing mounted under the fixture."""
+        if getattr(self, 'release_on_finish', None) and self.release_on_finish.exists():
+            self.release_on_finish.unlink()
         with open('/proc/self/mountinfo') as f:
             for line in f:
                 mp = line.split()[4]
@@ -7214,6 +7216,7 @@ def review_n2_verify_unlocked(tmp):
         f.git(f.user, 'checkout', '-q', 'main')
         hold = f.tmp / 'verify-hold'
         hold.touch()
+        f.release_on_finish = hold  # a failing check must not leave verify paused
         v = subprocess.Popen([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', 'verify'],
                              env=dict(f.p.env, WTP_TEST_VERIFY_HOLD=str(hold)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         servers.append(v)
