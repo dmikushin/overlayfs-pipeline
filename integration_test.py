@@ -6263,6 +6263,24 @@ def space_reaper(tmp):
         assert 'not removed' in done['late'].get('error', '') and len(list(f.path('late').glob('arrived-*'))) == 50, done['late']
         assert 'not removed' in done['frozen'].get('error', '') and (f.path('frozen') / 'while-frozen.txt').exists(), done['frozen']
         assert f.status('late')['health'] == 'ok' and f.status('frozen')['health'] == 'ok'
+        # A write by path into the upper after the decision cannot reach the
+        # copy that is deleted: it fails, or what it wrote survives.
+        for p in f.path('late').glob('arrived-*'):  # clean again: reapable
+            p.unlink()
+        time.sleep(0.5)
+        outcome = {}
+
+        def write_after_decision():
+            try:
+                (f.uppers / 'late' / 'upper' / 'after-decision.txt').write_text('precious\n')
+                outcome['wrote'] = True
+            except OSError as e:
+                outcome['refused'] = e.errno
+        done = reap_with({'late.decided': write_after_decision})
+        assert done['late'].get('result') == 'removed', done['late']
+        survived = list(f.uppers.rglob('after-decision.txt'))
+        assert outcome.get('refused') or survived, (outcome, 'a write after the decision was deleted with the worktree')
+        print(f'PASS: a write by path after the decision cannot be lost ({outcome})', flush=True)
         print('PASS: 50 files written after the plan, and a write while frozen, keep their worktrees (decided on the frozen copy, put back and remounted)', flush=True)
         units = f.wt('reaper', 'print').stdout
         assert 'reap --mounts-only --apply' in units and 'OnUnitInactiveSec=60s' in units, units

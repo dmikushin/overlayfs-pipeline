@@ -1686,6 +1686,7 @@ class Client:
                 self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
                 self.mount(wt, m['lowers'], upper_dir)
             raise WtError(f'not removed: {work}')
+        test_barrier(name, 'decided')  # test hook: writes by path after the decision
         self.git('worktree', 'unlock', wt, check=False)
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
