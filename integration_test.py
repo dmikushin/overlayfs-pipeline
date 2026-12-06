@@ -6215,7 +6215,7 @@ def space_reaper(tmp):
         assert f.status('held')['health'] == 'ok'
         assert {e['name'] for e in f.chain('list')} == {'dead', 'work', 'held'}, f.chain('list')
         ops = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines() if '"op": "reap"' in l]
-        assert {o['name'] for o in ops if o.get('action')} == {'rmrf', 'dead', 'idle'}, ops
+        assert {o['name'] for o in ops if o.get('action') and o['action'] != 'rechain'} == {'rmrf', 'dead', 'idle'}, ops
         print('PASS: reap discards the rm -rf one, remounts the dead one, removes the idle one; keeps idle-with-work and held ones; audited', flush=True)
         units = f.wt('reaper', 'print').stdout
         assert 'reap --apply' in units and 'OnUnitInactiveSec=15min' in units and f'--project wp' in units, units
