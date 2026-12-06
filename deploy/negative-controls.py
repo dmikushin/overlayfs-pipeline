@@ -377,7 +377,6 @@ MUTANTS = {
     'b1_fork_links_visible': ('third_party/fuse-overlayfs/src/overlay.rs', "if config.private_lower_links && node.layer_idx != 0 && !node.is_dir() {", "if false && config.private_lower_links {", ['review_p2_private_links']),
     'b2_gc_keeps_dead_build': ('worktree.py', "            dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))", "            dead_tmp = sorted(e for e in [] if os.listdir(self.layer_dir(''))", ['review_store_kill_points']),
     'b3_renamed_layer_not_replaced': ('worktree.py', "            shutil.rmtree(final)  # a build that died between rename and record", "            pass", ['review_store_kill_points']),
-    'b3_gc_keeps_tmp_objects': ('worktree.py', "                    if st.st_nlink == 1 or '.tmp-' in n:", "                    if st.st_nlink == 1:", ['review_store_kill_points']),
 }
 
 

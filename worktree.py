@@ -968,8 +968,8 @@ class Chain:
                         os.remove(rec)  # the record first: never a record without its layer
                     self.kill_point('gc-record')
                     shutil.rmtree(self.layer_dir(l))
-            # Blob objects no layer links any more (only the store holds them),
-            # and objects a build left half-written.
+            # Blob objects no layer links any more (only the store holds them);
+            # a temporary a killed store_object left has one link too.
             drop_objects = 0
             if args.apply:
                 self.sweep_relink()  # a killed dedup's staged link holds an object
@@ -981,7 +981,7 @@ class Chain:
                         st = os.lstat(full)
                     except OSError:
                         continue
-                    if st.st_nlink == 1 or '.tmp-' in n:
+                    if st.st_nlink == 1:  # a killed store_object's temporary too
                         drop_objects += 1
                         if args.apply:
                             os.remove(full)
