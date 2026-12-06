@@ -6234,6 +6234,20 @@ def space_reaper(tmp):
         assert done['unpub'].get('result') == 'removed', done['unpub']
         assert done['stash']['action'] != 'remove-idle' and f.status('stash')['health'] == 'ok', done['stash']
         print('PASS: a worktree whose HEAD is in a durable ref listed in the project file is reaped', flush=True)
+        # Work that appears after the plan, before the removal, keeps the worktree (R3b at deletion time).
+        f.wt('create', 'late')
+        time.sleep(0.5)
+        barrier = f.tmp / 'reap-barrier'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_for(lambda: (barrier / 'late.reached').exists(), 'the reaper did not reach the removal of late', 60)
+        (f.path('late') / 'arrived.txt').write_text('new work\n')
+        (barrier / 'late.release').touch()
+        out, err = proc.communicate(timeout=120)
+        late = next(json.loads(l) for l in out.splitlines() if '"late"' in l)
+        assert 'error' in late and 'not removed' in late['error'] and (f.path('late') / 'arrived.txt').exists(), late
+        print('PASS: work that appears between the plan and the removal keeps the worktree (checked again at deletion)', flush=True)
         units = f.wt('reaper', 'print').stdout
         assert 'reap --apply' in units and f'--project wp' in units, units
         print('PASS: reaper print gives a systemd user service and timer running reap --apply', flush=True)

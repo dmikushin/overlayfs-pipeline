@@ -1621,6 +1621,11 @@ class Client:
                     elif action == 'rechain':
                         entry['result'] = self.remount(name, rechain=True)
                     elif action == 'remove-idle':
+                        barrier = os.environ.get('WT_TEST_REAP_BARRIER')
+                        if barrier:  # test hook: work may appear between the plan and the removal
+                            open(os.path.join(barrier, f'{name}.reached'), 'w').close()
+                            while not os.path.exists(os.path.join(barrier, f'{name}.release')):
+                                time.sleep(0.05)
                         work = self.unfinished_work(wt)  # again, at deletion time (R3b)
                         if work:
                             raise WtError(f'not removed: {work}')
