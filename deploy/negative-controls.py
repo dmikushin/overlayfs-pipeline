@@ -337,6 +337,13 @@ MUTANTS = {
     'trash_overwrites': ('worktree.py', "            if os.path.lexists(dst):\n                continue\n            os.makedirs(os.path.dirname(dst), exist_ok=True)", "            os.makedirs(os.path.dirname(dst), exist_ok=True)", ['trash_undelete_expiry']),
     'watcher_remounts_damaged': ('worktree.py', "            if not os.path.isfile(os.path.join(self.upper_dir(name), 'upper', '.git')):\n                # Damaged (R5)", "            if False:\n                # Damaged (R5)", ['space_reaper']),
     'watcher_ignores_dead': ('worktree.py', "            state = self.mount_state(wt)\n            if state == 'mounted':\n                continue\n            entry = {'name': name, 'mount': state, 'action': 'remount'}", "            state = self.mount_state(wt)\n            continue\n            entry = {'name': name, 'mount': state, 'action': 'remount'}", ['space_reaper']),
+    'g3_unreadable_is_empty': ('worktree.py', "        if not os.access(top, os.R_OK | os.X_OK):\n            return f'the upper {top} is not readable: treated as holding work'\n", "", ['r2_selftest_and_unreadable_upper']),
+    'g4_selftest_no_protect_check': ('worktree.py', "                    if unprotected:\n                        raise WtError(f'{exe} does not protect .git", "                    if False:\n                        raise WtError(f'{exe} does not protect .git", ['r2_selftest_and_unreadable_upper']),
+    'r3_ignored_not_work': ('worktree.py', "'--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',", "'--untracked-files=all', '--ignore-submodules=none',", ['space_reaper']),
+    'r3_hidden_edits_not_work': ('worktree.py', "        if hidden:\n            return f'{len(hidden)} edits hidden", "        if False:\n            return f'{len(hidden)} edits hidden", ['space_reaper']),
+    'r3_in_progress_not_work': ('worktree.py', "        if busy:\n            return f'an operation in progress", "        if False:\n            return f'an operation in progress", ['space_reaper']),
+    'r3_note_not_work': ('worktree.py', "            return 'a note on HEAD'", "            pass", ['space_reaper']),
+    'r3_remove_any_branch': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = '' if self.git('branch', '-a', '--contains', 'HEAD', cwd=wt, check=False).strip() else self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
 }
 
 
