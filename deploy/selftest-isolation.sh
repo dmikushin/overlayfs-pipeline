@@ -37,7 +37,8 @@ done
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/.." && pwd)
 work=${SELFTEST_WORK:-$HOME/scratch/overlayfs-pipeline/service/selftest}
-prefix=/opt/$name home=/var/lib/$name store=/dev/shm/$name
+# A store root other than the default, as provision.sh -s gives it.
+prefix=/opt/$name home=/var/lib/$name storeroot=/dev/shm/$name-store store=$storeroot/$name
 ctl=/run/$name/control.sock
 canonical=$home/projects/p.git warm=$store/warm-p
 # Every privileged step runs as root with an empty environment and the
@@ -65,7 +66,7 @@ cleanup() {
         "${S[@]}" userdel "$name"
     fi
     ! getent group "$name" >/dev/null || "${S[@]}" groupdel "$name"
-    "${S[@]}" rm -rf "$home" "$store" "$prefix" "/run/$name" "/var/lib/$name-layers"
+    "${S[@]}" rm -rf "$home" "$storeroot" "$prefix" "/run/$name" "/var/lib/$name-layers"
     rm -rf "$work"
 }
 
@@ -131,7 +132,7 @@ else
     "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
 fi
 layers_dir=/var/lib/$name-layers
-planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir"
+planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot"
 
 # Fixture project: two sources, a ninja manifest committed as tools/ninja.in,
 # its own seed (configure + build) and verify (build the named objects)

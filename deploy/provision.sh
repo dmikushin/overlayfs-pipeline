@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # provision.sh [options] -- create (idempotently) the system user and group,
-# directories, config, /dev/shm quota and systemd unit of an overlayfs-pipeline
+# directories, config, store quota and systemd unit of an overlayfs-pipeline
 # service. Run as a user with sudo; every privileged step runs through
 # /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin.
 #
 #   -n NAME     user, group, unit and directory name (default overlayfs-pipeline)
 #   -c USER     client user added to the group NAME (repeatable; default: none)
-#   -q KIB      hard block quota of NAME on /dev/shm in KiB (required)
+#   -q KIB      hard block quota of NAME on the store's filesystem in KiB (required)
+#   -s STORE    directory under which the service's store (STORE/NAME) lives
+#               (default /dev/shm; created root:root 0755 when missing)
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
 #   -w DIR      directory under which project files may put their build path
 #               (landing.path; repeatable; only when the config is created)
@@ -19,16 +21,16 @@
 #   /var/lib/NAME/private    0700 NAME:NAME  state/, run/plugin.sock, log/audit.jsonl
 #   /var/lib/NAME/projects   0750 NAME:NAME  <project>.git (the service writes, the group
 #                                            reads), <project>.yml and <project>.state (`up`)
-#   /dev/shm/NAME            0700 NAME:NAME  backend/, view/, warm trees
+#   STORE/NAME               0700 NAME:NAME  backend/, view/, warm trees
 #   /run/NAME/control.sock   0660 NAME:NAME  clients = members of group NAME
 # A client's existing processes get the new group only with a new login
 # session (or `sudo -u USER ...`, which initialises the groups again).
 set -euo pipefail
 
 say() { printf 'provision: %s\n' "$*" >&2; }
-name=overlayfs-pipeline prefix="" quota="" start=1
+name=overlayfs-pipeline prefix="" quota="" start=1 storeroot=/dev/shm
 clients=() paths=() layers=""
-while getopts n:c:q:p:w:L:N opt; do
+while getopts n:c:q:p:w:L:s:N opt; do
     case $opt in
         n) name=$OPTARG ;;
         c) clients+=("$OPTARG") ;;
@@ -36,15 +38,17 @@ while getopts n:c:q:p:w:L:N opt; do
         p) prefix=$OPTARG ;;
         w) paths+=(-project-path "$OPTARG") ;;
         L) layers=$OPTARG ;;
+        s) storeroot=$OPTARG ;;
         N) start="" ;;
-        *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-L WORKTREE_LAYERS] [-N]"; exit 2 ;;
+        *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-L WORKTREE_LAYERS] [-s STORE] [-N]"; exit 2 ;;
     esac
 done
 [[ $name =~ ^[a-z][a-z0-9-]*$ ]] || { say "invalid name $name"; exit 2; }
-[[ $quota =~ ^[1-9][0-9]*$ ]] || { say "-q KIB (hard block quota on /dev/shm) is required"; exit 2; }
+[[ $quota =~ ^[1-9][0-9]*$ ]] || { say "-q KIB (hard block quota on the store's filesystem) is required"; exit 2; }
+[[ $storeroot == /* ]] || { say "-s STORE must be an absolute path"; exit 2; }
 prefix=${prefix:-/opt/$name}
 home=/var/lib/$name
-store=/dev/shm/$name
+store=$storeroot/$name
 bin=$prefix/current/build-snapshotter
 [[ -x $bin ]] || { say "$bin is missing: install a release first (install.sh --activate $prefix)"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -70,6 +74,7 @@ done
 # rename anything over it either; projects/ is the service's (`up` creates
 # canonical repositories and stores project files there).
 "${S[@]}" install -d -m 0750 -o root -g "$name" "$home"
+"${S[@]}" test -d "$storeroot" || "${S[@]}" install -d -m 0755 -o root -g root "$storeroot"
 "${S[@]}" install -d -m 0750 -o "$name" -g "$name" "$home/projects"
 "${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
 if [[ -n $layers ]]; then
@@ -100,7 +105,9 @@ fi
 
 # Own quota: admission (space.go) reads the service's quota, so agents'
 # files cannot starve landings and landings cannot fill the agents' quota.
-"${S[@]}" setquota -u "$name" 0 "$quota" 0 0 /dev/shm
+# The quota is set on the filesystem that holds the store.
+quotafs=$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")
+"${S[@]}" setquota -u "$name" 0 "$quota" 0 0 "$quotafs"
 
 unit=/etc/systemd/system/$name.service
 # The layers line is kept only when worktree layers are configured.
