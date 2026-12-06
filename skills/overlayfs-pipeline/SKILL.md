@@ -94,15 +94,15 @@ Project file `overlayfs-pipeline.yml` (in the project's repository; strict: unkn
 
 ```yaml
 version: 1
-project: openhrs                    # [a-z0-9][a-z0-9-]*
+project: example                    # [a-z0-9][a-z0-9-]*
 landing:                            # optional
-  path: /dev/shm/openhrs-warm       # absolute, under config project_paths, not over the pipeline's own directories
+  path: /dev/shm/example-warm       # absolute, under config project_paths, not over the pipeline's own directories
   seed: tools/pipeline-seed.sh      # relative, inside the project tree, no ..
   verify: tools/pipeline-verify.sh
   limits: { speculation_depth: 8, queue_max: 128, quota: 64G }   # optional
-  caches: { ccache: /dev/shm/openhrs-ccache }                   # optional cache volumes
+  caches: { objcache: /dev/shm/example-objcache }               # optional cache volumes
   network: false                                                # optional; true gives builds the host network
-  mounts: [/opt/toolchains/clang-19]                            # optional host directories, read-only
+  mounts: [/opt/toolchains/example]                             # optional host directories, read-only
 worktree:                           # optional; needs config worktree_layers
   root: /dev/shm                    # where mountpoints are; under config project_paths, not inside the pipeline's directories
   name: w-{name}-src                # exactly one {name}, no "/" (quote it if it starts with "{")
@@ -166,12 +166,9 @@ The new binary keeps leases in `state/leases/` and locks in `state/locks/`. A bu
 
 A service runs a release, never this working tree: `./install.sh [--activate] PREFIX` builds `git archive HEAD` into the immutable `PREFIX/releases/<commit12>/{build-snapshotter,overlay-land.sh,nmcensus.sh,nmcensus.py,worktree.py,SHA256SUMS}`; when PREFIX is not writable everything after `git archive` happens as root in a 0700 stage through `/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin` (sudo on this host keeps the caller's PATH; every deployment script calls root this way), root's own module cache `PREFIX/.gomodcache` (downloaded and verified against go.sum and the checksum database; needs network) and build cache `PREFIX/.gocache`. SHA256SUMS is written by the build step itself: it detects changes made after the install, nothing earlier. `--activate` verifies the release against its SHA256SUMS, then renames the symlink `PREFIX/current` to it; the unit execs `PREFIX/current/build-snapshotter`. Upgrading is installing and activating a new release, then `systemctl restart overlayfs-pipeline`.
 
-## Link census (`nmcensus.sh`, `nmcensus.py`)
+## Optional tools
 
-`nmcensus.py [--crosscheck] [--ignore-object-library NAME]... [--nm P] [--cxxfilt P] [--jobs N] PRESET BUILD_DIR LOG_DIR [TARGET...]` works on any configured CMake/Ninja tree. For every target with a link rule (`<KIND>_LINKER__<target>_<config>`, C and C++, shared, static, executable; all of them when none is named) it runs the re-configure, builds the target's objects with `ninja -k 0` (never the link), and reports own_undefined = U minus own definitions over those objects. A target with no objects of its own is measured over the objects it links, minus `--ignore-object-library` targets. A target whose objects did not all build, are missing or are unknown to ninja gets no number and its old symbol file is removed. `--crosscheck` links each target and counts linker undefined names (matched mangled or demangled) that are not in own_undefined.
-
-`nmcensus.sh [options] OUTDIR PRESET...` runs it for `build/<PRESET>` at the tip of the published ref through `"$OVERLAY_LAND" --exec -o OUTDIR`, where `OVERLAY_LAND` is the project's landing entry point (it must accept `--exec -o DIR -- CMD`); results come back as a tar stream, so the pipeline never writes the caller's directory. It has no settings of its own.
-
+`install.sh --tool nmcensus` adds a link census of a project's build tree; it is documented in NMCENSUS.md beside this file.
 
 ## Worktree mode (`worktree.py`, taken over from overlay-worktree's `wt`)
 
@@ -189,7 +186,7 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
 
 - Every regular file of a layer is a hard link to `<worktree_layers>/<project>/objects/<644|755>/<blob>-<mtime ns>`. An object is created only from git's blob content, with mode 0644/0755 from git, no xattrs, and the mtime the engine defines for the path: the committer time of the last commit on the layer commit's first-parent line that changed it (merges against their first parent). A delta layer also writes a path whose blob is unchanged but whose last change differs, so every commit's view shows exactly its own times, and a reverted file is never older than the change it reverts.
 - `wtchain -op dedup [-apply]` (operator) relinks layers built before the store: every file is hashed first (a file whose content is not its blob is left alone and listed as `mismatched`), missing objects are created fresh from git, and each link is staged under `<project>/.relink/` and renamed over the file, so a killed dedup never leaves a name inside a layer; the next dedup or `gc -apply` sweeps `.relink/`. Every chain is verified after.
-- Every fork mount sets `private_lower_links`: a lower regular file shows st_nlink 1 and an st_ino derived from its path (cp -a, tar, rsync -H see no links between store-shared files); an upper regular file shows its own upper inode, stable across remounts and link-count changes. Remaining case: a file's st_ino changes once, at its copy-up (also for a descriptor open across it).
+- Every fork mount sets `private_lower_links`: a lower regular file shows st_nlink 1 and an st_ino derived from its path (cp -a, tar, rsync -H see no links between store-shared files); an upper regular file shows its own upper inode, stable across remounts and link-count changes. Remaining case: a file's st_ino changes once, at its copy-up (also for a descriptor open across it). Ranges, disjoint by construction (fork unit test `private_ino_tests`): lower files' path inodes have bit 62 set and bit 63 clear (2^62 to 2^63-1); upper files' inodes are below 2^62 (a raw or hashed inode at or above it is folded in). Not combinable with `ino32_t` (refused).
 - `verify` also checks each regular file's metadata: the exact mode, no xattrs, and an mtime not older than the path's last change.
 
 ### Worktree mount protections and the reaper (engine goals slice 1)

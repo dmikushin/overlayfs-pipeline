@@ -6420,8 +6420,11 @@ def engine_has_no_project_identifiers(tmp):
     # Project names, and build systems or artefacts of particular projects.
     deny = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc', 'cmake', 'ninja', r'\.obj\b', 'ccache')
     here = Path(__file__).resolve().parent
+    # The engine's documentation too (glm part 3): SKILL.md; the optional
+    # tools' documents (NMCENSUS.md) are not the engine's.
     sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'overlay-land.sh', here / 'install.sh'] +
-                     list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')))
+                     list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')) +
+                     [here / 'skills/overlayfs-pipeline/SKILL.md'])
     found = [f'{p.name}:{i}: {line.strip()[:100]}' for p in sources
              for i, line in enumerate(p.read_text().splitlines(), 1) if any(re.search(d, line.lower()) for d in deny)]
     assert not found, found

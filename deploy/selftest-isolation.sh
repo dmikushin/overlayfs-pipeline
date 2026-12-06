@@ -144,16 +144,16 @@ planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "
 fixture=$work/src
 git init -q -b main "$fixture"
 mkdir -p "$fixture/src" "$fixture/tools"
-printf 'a1\n' >"$fixture/src/a.c"
-printf 'b1\n' >"$fixture/src/b.c"
+printf 'a1\n' >"$fixture/src/a.txt"
+printf 'b1\n' >"$fixture/src/b.txt"
 printf 'build/\n' >"$fixture/.gitignore"
 cat >"$fixture/tools/build.sh" <<'BUILD'
 #!/bin/sh
 set -eu
 for t in "$@"; do
     case $t in
-    all) "$0" src/a.c src/b.c ;;
-    src/*.c) ! grep -q BROKEN "$t"; mkdir -p build/src; cp "$t" "build/$t.out" ;;
+    all) "$0" src/a.txt src/b.txt ;;
+    src/*.txt) ! grep -q BROKEN "$t"; mkdir -p build/src; cp "$t" "build/$t.out" ;;
     gate) sh -c 'sleep 600; true selftest-gate' ;;
     *) echo "build: unknown target $t" >&2; exit 1 ;;
     esac
@@ -229,10 +229,10 @@ user=$work/user
 cgit() { as_client git -c safe.directory="$canonical" -C "$canonical" "$@"; }
 as_client git -c safe.directory="$canonical" clone -q "$canonical" "$user"
 as_client git -C "$user" worktree add -q -b w "$work/worker"
-printf 'a2\n' >"$work/worker/src/a.c"
+printf 'a2\n' >"$work/worker/src/a.txt"
 as_client git -C "$work/worker" commit -qam good
 base=$(cgit rev-parse refs/heads/published)
-printed=$(cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.c 2>"$work/land.err") || true
+printed=$(cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.txt 2>"$work/land.err") || true
 published=$(cgit rev-parse refs/heads/published)
 if [[ $published != "$base" && $(cgit rev-parse refs/heads/published^) == "$base" && $printed == "$published" ]]; then
     record land 0 "published line $base -> $published; land printed the published OID"
@@ -242,7 +242,7 @@ fi
 
 # --- the client's death kills its build ----------------------------------------
 as_client git -C "$work/worker" reset -q --hard HEAD^
-printf 'b2\n' >"$work/worker/src/b.c"
+printf 'b2\n' >"$work/worker/src/b.txt"
 as_client git -C "$work/worker" commit -qam slow
 (cd "$work/worker" && as_client sh -c 'echo $$ > "$1"; exec "$2" land -project p HEAD gate' sh "$work/client.pid" "$bs") \
     >/dev/null 2>"$work/hangup.err" &
