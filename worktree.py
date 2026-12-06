@@ -1796,6 +1796,11 @@ class Client:
                 return 'a stash' + ('' if mine else ' of unknown origin (its base is in no durable ref)')
         if not contained(head):
             return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
+        # Per-worktree refs (T6): refs/worktree/* exist only here.
+        for line in self.git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/worktree', cwd=wt, env=env).splitlines():
+            oid, ref = line.split(' ', 1)
+            if not contained(oid):
+                return f'{ref} ({oid[:12]}) is in no durable ref'
         # Commits only the worktree's HEAD reflog still reaches (amended,
         # reset away) are work while git keeps the entry (E3): every entry
         # present counts, so one past gc.reflogExpire that no gc has pruned
@@ -1808,11 +1813,6 @@ class Client:
             if r.returncode or r.stdout.strip():
                 return f'a commit {(r.stdout.strip() or "?")[:12]} only the reflog of HEAD reaches' + (
                     f' (rev-list failed: {r.stderr.strip()[:200]})' if r.returncode else '')
-        # Per-worktree refs (T6): refs/worktree/* exist only here.
-        for line in self.git('for-each-ref', '--format=%(objectname) %(refname)', 'refs/worktree', cwd=wt, env=env).splitlines():
-            oid, ref = line.split(' ', 1)
-            if not contained(oid):
-                return f'{ref} ({oid[:12]}) is in no durable ref'
         # The worktree's own submodule repositories (T6, E3): every commit its
         # refs, HEAD and reflog reach must be in what its remote (by URL, via
         # ls-remote; a local refs/remotes/* is not evidence) has.

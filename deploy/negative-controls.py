@@ -355,6 +355,15 @@ MUTANTS = {
     't7_no_restore': ('worktree.py', "            if apply:\n                out += self.restore_reaping()\n            for name in self.names():\n                wt = self.wt_path(name)", "            for name in self.names():\n                wt = self.wt_path(name)", ['trash_bounds_and_safety']),
     'w_lock_name_unchecked': ('worktree.py', "        if not NAME_RE.match(name):\n            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
     'w3_reaper_lock_unbounded': ('worktree.py', "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", ['reaper_locks']),
+    # E1-E3 (review of 107baa7).
+    'e1_new_entry_not_candidate': ('third_party/fuse-overlayfs/src/overlay.rs', "            while entries.values().sum::<u64>() + size > self.config.trash_max {\n                if size > entries.values().copied().max().unwrap_or(0) {\n                    trash_log_eviction(trash, &stamp, size);\n                    return Ok(());\n                }\n                self.trash_evict_one(trash, entries);\n            }", "            self.trash_evict(trash, entries, self.config.trash_max.saturating_sub(size));", ['review_e1_trash']),
+    'e1_oldest_first': ('third_party/fuse-overlayfs/src/overlay.rs', '.max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))', '.min_by(|a, b| a.0.cmp(b.0))', ['review_e1_trash']),
+    'e1_evictions_not_forwarded': ('worktree.py', "                self.svc('event', name=name, event='trash-evicted',", "                (lambda *a, **k: None)('event', name=name, event='trash-evicted',", ['review_e1_trash']),
+    'e2_not_parked': ('worktree.py', "            elif os.path.isdir(aside):\n                # The name was used again meanwhile (E2)", "            elif False:\n                # The name was used again meanwhile (E2)", ['review_e2_orphan']),
+    'e2_park_not_finished': ('worktree.py', "            if os.path.isdir(aside) and not os.path.exists(j['orphan']):", "            if False:", ['review_e2_orphan']),
+    'e2_orphan_not_listed': ('worktree.py', "                for o in c.orphans():\n", "                for o in []:\n", ['review_e2_orphan']),
+    'e3_reflog_ignored': ('worktree.py', "        if logged:\n", "        if False:\n", ['review_e3_durable']),
+    'e3_remote_tracking_trusted': ('worktree.py', "                remote = []\n                if url:", "                remote = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/remotes', check=False).split()\n                if url:", ['review_e3_durable']),
 }
 
 
@@ -364,6 +373,14 @@ def run(name, work, src, binary_dir):
     subprocess.run(['rm', '-rf', tree], check=True)
     tree.mkdir(parents=True)
     subprocess.run(f'git -C {src} archive HEAD | tar -x -C {tree}', shell=True, check=True)
+    # The fork's source too (git archive leaves submodules out): a mutant of
+    # the fork is built from it; every other mutant runs with the fork binary
+    # of the commit this repository records.
+    fork = 'third_party/fuse-overlayfs'
+    recorded = subprocess.run(['git', '-C', src, 'ls-tree', 'HEAD', fork], capture_output=True, text=True, check=True).stdout.split()[2]
+    fuse = Path(os.path.expanduser(f'~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-{recorded[:12]}'))
+    if file.startswith(fork + '/'):
+        subprocess.run(f'git -C {src}/{fork} archive {recorded} | tar -x -C {tree}/{fork}', shell=True, check=True)
     path = tree / file
     text = path.read_text()
     if old not in text:
@@ -379,6 +396,15 @@ def run(name, work, src, binary_dir):
                                env=dict(os.environ, GO111MODULE='on'))
         if build.returncode:
             return name, 'ERROR', f'build failed, see {log}'
+        if file.startswith(fork + '/'):
+            target = work / 'cargo-target' / name
+            build = subprocess.run(['cargo', 'build', '--release', '--locked', '--offline'], cwd=tree / fork, stdout=out, stderr=out,
+                                   env=dict(os.environ, CARGO_TARGET_DIR=str(target),
+                                            CARGO_HOME=os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/cargo-home')))
+            if build.returncode:
+                return name, 'ERROR', f'fork build failed, see {log}'
+            fuse = target / 'release/fuse-overlayfs'
+        tenv = dict(os.environ, WT_TEST_FUSE=str(fuse))
         failed = []
         for scenario in scenarios:
             if scenario.startswith('go:'):
@@ -387,7 +413,7 @@ def run(name, work, src, binary_dir):
                                    stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
             else:
                 r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
-                                   stdout=out, stderr=subprocess.STDOUT)
+                                   stdout=out, stderr=subprocess.STDOUT, env=tenv)
             if r.returncode:
                 failed.append(scenario)
     if failed:

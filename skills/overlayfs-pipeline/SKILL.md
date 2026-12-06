@@ -189,18 +189,19 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
 
 - **Mount options** (fork `third_party/fuse-overlayfs`), set on every worktree mount and proven by the self-test:
   - `protect=.git`: the root `.git` cannot be removed, renamed, replaced, truncated, written, chmod/chown'ed, linked to, or have its xattrs changed through the mount (EPERM); protection follows the file underneath, so an alias is protected too. With protect set, no `.wh.*` name can be created anywhere, and the root's mode and owner cannot be changed. If `.git` is a directory (not a gitdir file), only that root entry is protected, not its contents.
-  - `trash=<upper_dir>/trash,trash_max=<worktree.trash_max_bytes, 1 GiB>`: a file the upper holds is kept before an unlink, a rename over it, or a shrinking truncation. The oldest entries are evicted first (logged, then audited by the reaper). A removal whose copy cannot be kept is refused.
+  - `trash=<upper_dir>/trash,trash_max=<worktree.trash_max_bytes, 1 GiB>`: a file the upper holds is kept before an unlink, a rename over it, or a shrinking truncation. When the cap is exceeded the largest entry goes first, the new one included (ties: the oldest). The bound: a removed file of S bytes stays restorable as long as the kept entries no larger than S (it included) fit in trash_max, until `worktree.trash_hours`; a single file larger than trash_max is not kept at all. So `rm -rf src build` keeps the sources whenever they alone fit, however large the build output. Every eviction is written to `<upper_dir>/trash.log`; the 60 s watcher (and the reaper) forwards each into the service's log (`worktree client event`, `event=trash-evicted`: the record) and the user's `audit.jsonl`, then clears trash.log. A removal whose copy cannot be kept is refused.
   - Unknown options fail the mount.
-- **`worktree undelete NAME [PATH...]`**: restores from the trash and never follows a symlink.
+- **`worktree undelete NAME [PATH...] [--orphan ORPHAN]`**: restores from the trash (or from a parked orphan) and never follows a symlink or overwrites an existing file.
 - **Reaper.** The reaper and the 60 s mount watcher hold `<uppers>/.reaper.lock`, and every worktree transition holds `<uppers>/.<name>.lock`.
-  - **Removals are decided on a frozen copy**, journaled in `<name>.reaping.json`. An interrupted one is undone or finished by the next pass.
+  - **Removals are decided on a frozen copy**, journaled in `<name>.reaping.json`. An interrupted one is undone or finished by the next pass. If the name was re-created meanwhile, the frozen upper is not put back and not deleted: it is parked as `<name>.orphan-<time>-<pid>` with its journal `<orphan>.reaping.json` (phase `parked`), audited as `reaping-parked`, listed by `worktree ls` (`health: orphaned-upper`), restorable with `worktree undelete NAME --orphan ORPHAN`, and deleted only by `worktree orphan-discard ORPHAN`.
   - **Work** (never deleted without `--discard`): any of
     - changes, untracked or ignored files;
     - edits hidden by assume-unchanged or skip-worktree;
     - operations in progress;
     - a note on HEAD;
     - dirty submodules;
-    - an unsaved commit of the worktree's own submodule repositories;
+    - a commit of the worktree's own submodule repositories (refs, HEAD, reflog) that no tip of its remote, read by `ls-remote`, contains (a local `refs/remotes/*` is not evidence);
+    - a commit only the worktree's HEAD reflog reaches (every entry git still keeps, also past `gc.reflogExpire` until a gc prunes it);
     - stashes (as described for `unfinished_work`);
     - `refs/worktree/*` and HEAD outside the durable refs (the published ref and `worktree.durable_refs`);
     - unexpired trash.
