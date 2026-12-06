@@ -1082,11 +1082,18 @@ class Chain:
         return out
 
     def op_verify(self, args):
-        out = []
-        for cid, c in self.chains().items():
-            n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
-            out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
-        return out
+        # Under the chain lock: a gc or compaction the daemon runs meanwhile
+        # would remove layers this is reading (seen through the daemon:
+        # hash-object of a delta's file that gc had just removed).
+        fd = self.lock()
+        try:
+            out = []
+            for cid, c in self.chains().items():
+                n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
+                out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
+            return out
+        finally:
+            os.close(fd)
 
 
 def service_main(argv):
