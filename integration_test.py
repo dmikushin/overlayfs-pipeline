@@ -4163,7 +4163,7 @@ def worktree_lifecycle(tmp):
 
         # remove: unlanded HEAD refused; a dirty tree refused; a holder refused.
         r = f.wt('remove', 'alpha', check=False)
-        assert r.returncode == 2 and 'no branch or tag' in r.stderr, r.stderr
+        assert r.returncode == 2 and 'unsaved work' in r.stderr and 'durable ref' in r.stderr, r.stderr
         (b / 'dirty.txt').write_text('x\n')
         r = f.wt('remove', 'beta', check=False)
         assert r.returncode == 2 and 'uncommitted changes' in r.stderr, r.stderr
@@ -4262,7 +4262,7 @@ def worktree_lifecycle(tmp):
         # A fuse-overlayfs that resurrects lower files is refused.
         if os.path.exists(WT_FUSE_BROKEN) and os.path.realpath(WT_FUSE_BROKEN) != os.path.realpath(WT_FUSE):
             r = f.wt('create', 'broken', env={'OVERLAYFS_PIPELINE_FUSE': WT_FUSE_BROKEN}, check=False)
-            assert r.returncode == 2 and 'resurrects' in r.stderr, r.stderr
+            assert r.returncode == 2 and ('resurrects' in r.stderr or 'does not protect .git' in r.stderr), r.stderr
             assert not os.path.exists(f.path('broken'))
             assert 'broken' not in {e['name'] for e in f.chain('list')}
             print(f'PASS: {WT_FUSE_BROKEN} is refused by the self-test, nothing left behind', flush=True)
@@ -6195,14 +6195,26 @@ def space_create_admission(tmp):
 @scenario
 def space_reaper(tmp):
     """S2 under R3/R5: `worktree reap --apply` remounts dead or absent mounts; a damaged worktree (its upper lost .git) keeps its upper unless the upper provably holds no work; an idle worktree is removed only when clean, stash-free and contained in a durable ref, checked by OID; idle ones with work or held by a process stay and are reported; every action audited."""
-    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n  durable_refs: [refs/heads/stashbase, refs/heads/noted]\n')
     try:
-        for n in ('dead', 'idle', 'work', 'held', 'unpub', 'stash', 'dmg_empty', 'dmg_work'):
+        holes = ('ignored', 'hidden', 'merging', 'noted')
+        for n in ('dead', 'idle', 'work', 'held', 'unpub', 'stash', 'dmg_empty', 'dmg_work') + holes:
             f.wt('create', n)
+        # R3 holes (review): an ignored file, an edit hidden by assume-unchanged,
+        # a merge in progress with a clean tree, a note on HEAD.
+        (f.path('ignored') / 'secret.o').write_text('ignored but unsaved\n')
+        f.git(f.path('hidden'), 'update-index', '--assume-unchanged', 'top.txt')
+        (f.path('hidden') / 'top.txt').write_text('hidden edit\n')
+        gd = f.git(f.path('merging'), 'rev-parse', '--absolute-git-dir')
+        Path(gd, 'MERGE_HEAD').write_text(f.base + '\n')
+        f.git(f.path('noted'), 'commit', '-q', '--allow-empty', '-m', 'noted')
+        f.git(f.path('noted'), 'push', '-q', str(f.canonical), 'HEAD:refs/heads/noted')  # durable: only the note keeps it
+        f.git(f.path('noted'), 'notes', 'add', '-m', 'a note', 'HEAD')
         os.kill(fuse_pid(f.path('dead')), 9)
         (f.path('work') / 'notes.txt').write_text('unfinished\n')
         f.git(f.path('unpub'), 'commit', '-q', '--allow-empty', '-m', 'local only')
         f.git(f.path('unpub'), 'branch', 'mine')  # a branch is not a durable ref
+        # HEAD durable from the start: only the stash keeps this worktree.
         f.git(f.path('stash'), 'commit', '-q', '--allow-empty', '-m', 'stash base')
         f.git(f.path('stash'), 'push', '-q', str(f.canonical), 'HEAD:refs/heads/stashbase')
         (f.path('stash') / 'top.txt').write_text('stashed\n')
@@ -6218,10 +6230,12 @@ def space_reaper(tmp):
             assert plan['dead']['action'] == 'remount' and plan['idle']['action'] == 'remove-idle', plan
             assert plan['dmg_empty']['action'] == 'unregister-empty' and plan['dmg_work']['action'] is None, plan
             assert plan['dmg_work']['damaged'].startswith('damaged, upper kept'), plan['dmg_work']
-            for n in ('work', 'unpub', 'stash', 'held'):
+            for n in ('work', 'unpub', 'stash', 'held') + holes:
                 assert plan[n]['action'] in (None, 'rechain'), (n, plan[n])
             ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines())}
             assert ls['work']['idle'].startswith('idle-with-work') and 'durable ref' in ls['unpub']['idle'] and 'stash' in ls['stash']['idle'], ls
+            why = {n: ls[n]['idle'] for n in holes}
+            assert 'ignored' in why['ignored'] and 'hidden' in why['hidden'] and 'in progress' in why['merging'] and 'note' in why['noted'], why
             r = f.wt('reap', '--apply')
         finally:
             holder.kill()
@@ -6231,20 +6245,22 @@ def space_reaper(tmp):
         assert done['idle'].get('result') == 'removed' and not f.path('idle').exists()
         assert done['dmg_empty'].get('result') == 'removed' and not (f.uppers / 'dmg_empty').exists()
         assert (f.uppers / 'dmg_work/upper/wip.txt').read_text() == 'agent work\n', 'a damaged upper with work was deleted'
-        for n in ('work', 'unpub', 'stash', 'held'):
+        for n in ('work', 'unpub', 'stash', 'held') + holes:
             assert f.status(n)['health'] == 'ok', n
-        assert {e['name'] for e in f.chain('list')} == {'dead', 'work', 'held', 'unpub', 'stash', 'dmg_work'}, f.chain('list')
+        assert {e['name'] for e in f.chain('list')} == {'dead', 'work', 'held', 'unpub', 'stash', 'dmg_work'} | set(holes), f.chain('list')
         ops = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines() if '"op": "reap"' in l]
         assert {o['name'] for o in ops if o.get('action') and o['action'] != 'rechain'} == {'dead', 'idle', 'dmg_empty'}, ops
-        print('PASS: reap remounts the dead one, removes the clean idle one and the damaged one with an empty upper; keeps damaged-with-work, unpublished (branch only), stashed, changed and held ones; audited', flush=True)
+        print('PASS: reap remounts the dead one, removes the clean idle one and the damaged one with an empty upper; keeps damaged-with-work, unpublished (branch only), stashed, changed, held, ignored-file, hidden-edit, merging and noted ones; audited', flush=True)
         # A durable ref listed in the project file makes the unpublished one reapable.
         f.git(f.path('unpub'), 'push', '-q', str(f.canonical), 'HEAD:refs/heads/saved')
-        f.yml.write_text(wt_yml('wp', f.root, '  idle_reap_hours: 0.0001\n  durable_refs: [refs/heads/saved, refs/heads/stashbase]\n'))
+        f.yml.write_text(wt_yml('wp', f.root, '  idle_reap_hours: 0.0001\n  durable_refs: [refs/heads/saved, refs/heads/stashbase, refs/heads/noted]\n'))
+        f.git(f.user, 'stash', 'drop', '-q')  # its stash gone: the stash worktree is reapable too
+        f.git(f.user, 'notes', 'remove', f.git(f.path('noted'), 'rev-parse', 'HEAD'))
         good(f.d.client('up', '-f', str(f.yml)))
         time.sleep(0.5)
         done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply').stdout.splitlines())}
         assert done['unpub'].get('result') == 'removed', done['unpub']
-        assert done['stash']['action'] != 'remove-idle' and f.status('stash')['health'] == 'ok', done['stash']
+        assert done['stash'].get('result') == 'removed' and done['noted'].get('result') == 'removed', (done['stash'], done['noted'])
         print('PASS: a worktree whose HEAD is in a durable ref listed in the project file is reaped', flush=True)
         # M1/M2: work that appears after the plan, and writes attempted while
         # the worktree is frozen, keep it (idle and damaged alike).
@@ -6496,23 +6512,57 @@ def r1_r2_mount_cannot_harm(tmp):
                 assert e.errno == E.EPERM, (name, e)
         assert git_file.read_text() == pointer and f.git(A, 'status', '--porcelain') == ''
         print(f'PASS: R2: {len(calls)} kinds of change to A/.git through the mount fail with EPERM; the pointer is intact', flush=True)
+        # Review G1-G3: whiteout names anywhere, a link to .git, a pre-existing
+        # alias in the upper, the root's mode.
+        more = {
+            'create .wh..git': lambda: open(A / '.wh..git', 'w'),
+            'create .wh..wh..opq': lambda: open(A / '.wh..wh..opq', 'w'),
+            'create a/.wh.b': lambda: open(A / 'a/.wh.b', 'w'),
+            'mkdir .wh.x': lambda: os.mkdir(A / '.wh.x'),
+            'rename to .wh.top.txt': lambda: os.rename(A / 'top.txt', A / '.wh.top.txt'),
+            'link .git': lambda: os.link(git_file, A / 'alias'),
+            'chmod root': lambda: os.chmod(A, 0),
+            'chown root': lambda: os.chown(A, os.getuid(), os.getgid()),
+        }
+        for name, call in more.items():
+            try:
+                call()
+                raise AssertionError(f'{name} succeeded')
+            except PermissionError as e:
+                assert e.errno == E.EPERM, (name, e)
+        subprocess.run(['fusermount3', '-u', '-z', str(A)], check=True)
+        os.link(f.uppers / 'a/upper/.git', f.uppers / 'a/upper/alias')  # made beside it in the upper
+        f.wt('recover', 'a')
+        try:
+            (A / 'alias').write_text('gitdir: /hijack\n')
+            raise AssertionError('writing a pre-existing alias of .git succeeded')
+        except PermissionError:
+            pass
+        subprocess.run(['fusermount3', '-u', '-z', str(A)], check=True)
+        os.unlink(f.uppers / 'a/upper/alias')  # the upper is changed beside a mount only while unmounted
+        f.wt('recover', 'a')
+        assert git_file.read_text() == pointer and stat.S_IMODE((f.uppers / 'a/upper').stat().st_mode) != 0
+        print(f'PASS: R2 (review G1-G3): {len(more)} more attacks and writing a pre-existing alias fail with EPERM; .git intact', flush=True)
         outcomes = {}
         paths = sorted((p for p in A.rglob('*') if p.name != '.git'), key=lambda p: -len(p.parts))
         for p in paths:
-            for name, call in (('chmod', lambda: os.chmod(p, 0o700, follow_symlinks=False) if not p.is_symlink() else None),
-                               ('chown', lambda: os.chown(p, os.getuid(), os.getgid(), follow_symlinks=False)),
-                               ('setxattr', lambda: os.setxattr(p, 'user.r1', b'1', follow_symlinks=False)),
-                               ('link', lambda: os.link(p, p.with_name(p.name + '.ln'), follow_symlinks=False) if p.is_file() and not p.is_symlink() else None),
-                               ('symlink', lambda: os.symlink('x', p.with_name(p.name + '.sl'))),
-                               ('truncate', lambda: os.truncate(p, 0) if p.is_file() and not p.is_symlink() else None),
-                               ('rename', lambda: os.rename(p, p.with_name(p.name + '.mv')) if p.exists() or p.is_symlink() else None),
-                               ('unlink-rmdir', lambda: (shutil.rmtree(p.with_name(p.name + '.mv')) if p.with_name(p.name + '.mv').is_dir() and not p.with_name(p.name + '.mv').is_symlink()
-                                                         else os.unlink(p.with_name(p.name + '.mv'))) if os.path.lexists(p.with_name(p.name + '.mv')) else None)):
+            moved = p.with_name(p.name + '.mv')
+            calls = [('chmod', lambda: os.chmod(p, 0o700)) if not p.is_symlink() else None,
+                     ('chown', lambda: os.chown(p, os.getuid(), os.getgid(), follow_symlinks=False)),
+                     ('setxattr', lambda: os.setxattr(p, 'user.r1', b'1', follow_symlinks=False)) if not p.is_symlink() else None,
+                     ('link', lambda: os.link(p, p.with_name(p.name + '.ln'))) if p.is_file() and not p.is_symlink() else None,
+                     ('symlink', lambda: os.symlink('x', p.with_name(p.name + '.sl'))),
+                     ('truncate', lambda: os.truncate(p, 0)) if p.is_file() and not p.is_symlink() else None,
+                     ('rename', lambda: os.rename(p, moved)),
+                     ('unlink-rmdir', lambda: shutil.rmtree(moved) if moved.is_dir() and not moved.is_symlink() else os.unlink(moved))]
+            for call in filter(None, calls):  # only calls that reach the filesystem are counted
+                name, fn = call
                 try:
-                    call()
+                    fn()
                     outcomes[name] = outcomes.get(name, 0) + 1
                 except OSError as e:
-                    outcomes[f'{name}:{E.errorcode.get(e.errno)}'] = outcomes.get(f'{name}:{E.errorcode.get(e.errno)}', 0) + 1
+                    key = f'{name}:{E.errorcode.get(e.errno)}'
+                    outcomes[key] = outcomes.get(key, 0) + 1
         subprocess.run(['rm', '-rf', str(A)], capture_output=True)
         after = engine_state(f)
         assert after == before, [i for i in range(4) if after[i] != before[i]]
@@ -6554,7 +6604,7 @@ def a0_incident_rm_rf(tmp):
             assert (w / f'committed-{int(name[1:])}.txt').exists() and f.git(w, 'status', '--porcelain', '--untracked-files=no') == ''
         reg = {e['name'] for e in f.chain('list')}
         assert reg == set(heads), set(heads) ^ reg
-        assert all(f.status(name)['health'] == 'ok' for name in list(heads)[:10])
+        assert all(f.status(name)['health'] == 'ok' for name in heads)
         assert engine_state(f)[:2] + (f.git(f.canonical, 'for-each-ref'),) == before
         # Owner decision B: every uncommitted file the rm -rf removed is restorable from the trash.
         for name in heads:
@@ -6606,6 +6656,36 @@ def trash_undelete_expiry(tmp):
         f.wt('remove', 'a', '--discard')
         assert not (f.uppers / 'a').exists()
         print('PASS: the trash expires after trash_hours (audited) and goes with worktree remove', flush=True)
+    finally:
+        f.finish()
+
+
+
+@scenario
+def r2_selftest_and_unreadable_upper(tmp):
+    """Review G4: a fuse-overlayfs that ignores protect= is refused by the self-test, nothing is mounted. G3: an upper that cannot be read completely counts as holding work (never deleted by the reaper)."""
+    f = WorktreeFixture(tmp)
+    try:
+        old = sorted(Path(WT_FUSE).parent.glob('fuse-overlayfs-9697f0c*'))
+        if old:
+            r = f.wt('create', 'old', env={'OVERLAYFS_PIPELINE_FUSE': str(old[0]), 'OVERLAYFS_PIPELINE_WT_UPPERS': str(f.tmp / 'uppers-old')}, check=False)
+            assert r.returncode == 2 and ('does not protect .git' in r.stderr or 'unknown option' in r.stderr), r.stderr[-300:]
+            assert not f.path('old').exists()
+            print(f'PASS: {old[0].name} (no protect option) is refused, nothing is mounted', flush=True)
+        f.wt('create', 'u')
+        (f.path('u') / 'wip.c').write_text('int x;\n')
+        subprocess.run(['fusermount3', '-u', '-z', str(f.path('u'))], check=True)
+        (f.uppers / 'u/upper/.git').unlink()
+        (f.uppers / 'u/upper').chmod(0)
+        try:
+            plan = {e['name']: e for e in map(json.loads, f.wt('reap').stdout.splitlines())}
+            assert plan['u']['action'] is None and 'not readable' in plan['u'].get('damaged', ''), plan['u']
+            done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+            assert done['u']['action'] is None and (f.uppers / 'u/upper').exists()
+        finally:
+            (f.uppers / 'u/upper').chmod(0o755)
+        assert (f.uppers / 'u/upper/wip.c').read_text() == 'int x;\n'
+        print('PASS: an unreadable upper counts as holding work: kept', flush=True)
     finally:
         f.finish()
 

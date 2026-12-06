@@ -1178,16 +1178,6 @@ class Client:
             run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log',
                      threads=FUSE_THREADS, protect=['.git'], trash=f'{root}/trash')
             try:
-                # The protection worktree mounts rely on (R2): a binary that
-                # ignores protect= (an older build) must not pass.
-                try:
-                    os.unlink(os.path.join(root, 'm/.git'))
-                    unprotected = True
-                except PermissionError:
-                    unprotected = False
-                if unprotected:
-                    raise WtError(f'{exe} does not protect .git (protect=.git ignored): use the fork built from '
-                                  'third_party/fuse-overlayfs (deploy/build-fuse-overlayfs.sh)')
                 for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):
                     with open(os.path.join(d, 't'), 'w') as f:
                         f.write('new\n')
@@ -1195,6 +1185,17 @@ class Client:
                     os.unlink(os.path.join(d, 'f'))
                     if os.path.lexists(os.path.join(d, 'f')):
                         resurrected.append(os.path.relpath(d, root))
+                # The protection worktree mounts rely on (R2): a binary that
+                # ignores protect= (an older build) must not pass.
+                if not resurrected:
+                    try:
+                        os.unlink(os.path.join(root, 'm/.git'))
+                        unprotected = True
+                    except PermissionError:
+                        unprotected = False
+                    if unprotected:
+                        raise WtError(f'{exe} does not protect .git (protect=.git ignored): use the fork built from '
+                                      'third_party/fuse-overlayfs (deploy/build-fuse-overlayfs.sh)')
             finally:
                 subprocess.run(['fusermount3', '-u', '-z', f'{root}/m'], capture_output=True)
         finally:
@@ -1432,12 +1433,10 @@ class Client:
             if dirty:
                 raise WtError(f'{wt} has uncommitted changes ({len(dirty.splitlines())} paths); '
                               'commit them or pass --discard')
-            head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
-            reach = self.git('branch', '-a', '--contains', head, check=False)
-            tags = self.git('tag', '--contains', head, check=False)
-            if not reach.strip() and not tags.strip():
-                raise WtError(f'{wt} HEAD {head[:12]} is on no branch or tag; push or branch it '
-                              'first, or pass --discard')
+            work = self.unfinished_work(wt)
+            if work:
+                raise WtError(f'{wt} holds unsaved work ({work}); save it (commit and land, or push to a durable '
+                              'ref) or pass --discard')
         if state == 'mounted':
             held = self.holders(wt)
             if held:
@@ -1534,8 +1533,11 @@ class Client:
 
     @staticmethod
     def top_whiteouts(top):
-        return sum(1 for e in os.scandir(top)
-                   if e.name.startswith('.wh.') or stat.S_ISCHR(e.stat(follow_symlinks=False).st_mode))
+        try:
+            return sum(1 for e in os.scandir(top)
+                       if e.name.startswith('.wh.') or stat.S_ISCHR(e.stat(follow_symlinks=False).st_mode))
+        except OSError:
+            return 0  # unreadable: upper_work treats it as holding work
 
     def idle_hours(self, name):
         """Hours since anything in the worktree's upper changed (mtime or
@@ -1619,47 +1621,83 @@ class Client:
         """What of an agent's work the upper TOP holds ('' when nothing): any
         regular file, symlink or directory content other than the root .git
         pointer and whiteouts (character devices or .wh. files)."""
-        found = []
-        for dirpath, dirnames, filenames in os.walk(top):
+        found, errors = [], []
+        if not os.access(top, os.R_OK | os.X_OK):
+            return f'the upper {top} is not readable: treated as holding work'
+        for dirpath, dirnames, filenames in os.walk(top, onerror=errors.append):
             for n in filenames:
                 full = os.path.join(dirpath, n)
-                st = os.lstat(full)
+                try:
+                    st = os.lstat(full)
+                except OSError as e:
+                    errors.append(e)
+                    continue
                 if stat.S_ISCHR(st.st_mode) or n.startswith('.wh.'):
                     continue
                 if dirpath == top and n == '.git':
                     continue
                 found.append(os.path.relpath(full, top))
+        if errors:
+            # Never deletable when it cannot be read completely (G3).
+            return f'parts of the upper are not readable ({errors[0]}): treated as holding work'
         return f'{len(found)} files, e.g. {found[:3]}' if found else ''
 
     def unfinished_work(self, wt):
-        """'' when the worktree holds nothing that is not elsewhere: git
-        status clean (untracked files included) and HEAD contained in the
-        published line or in a branch or tag; else what is unfinished."""
-        st = self.git('status', '--porcelain', '--untracked-files=all', cwd=wt,
-                      env=dict(os.environ, GIT_OPTIONAL_LOCKS='0'))
+        """'' when the worktree holds nothing that is not saved elsewhere (R3);
+        else what is unfinished. Work is any of: a change or an untracked or
+        ignored file (git status, submodules included); an edit hidden by
+        assume-unchanged or skip-worktree; an operation in progress (merge,
+        rebase, cherry-pick, revert, bisect); a note on HEAD; a stash entry
+        based on HEAD's history, or based on a commit no durable ref holds
+        (its worktree cannot be told); a HEAD not contained in a durable ref
+        (the published ref or worktree.durable_refs), checked by OID."""
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
+        st = self.git('status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+                      cwd=wt, env=env)
         if st.strip():
-            return f'{len(st.splitlines())} changed or untracked paths'
+            return f'{len(st.splitlines())} changed, untracked or ignored paths'
+        hidden = []
+        stage = {l.split('\t', 1)[1]: l.split()[1] for l in self.git('ls-files', '-s', '-z', cwd=wt, env=env).split('\0') if '\t' in l}
+        for entry in self.git('ls-files', '-v', '-z', cwd=wt, env=env).split('\0'):
+            if len(entry) > 2 and (entry[0].islower() or entry[0] == 'S'):
+                path = entry[2:]
+                full = os.path.join(wt, path)
+                if os.path.lexists(full) and os.path.isfile(full) and hash_paths([full], self.repo)[0] != stage.get(path):
+                    hidden.append(path)
+        if hidden:
+            return f'{len(hidden)} edits hidden by assume-unchanged or skip-worktree, e.g. {hidden[:3]}'
+        gitdir = self.git('rev-parse', '--absolute-git-dir', cwd=wt).strip()
+        busy = [n for n in ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
+                if os.path.exists(os.path.join(gitdir, n))]
+        if busy:
+            return f'an operation in progress ({", ".join(busy)})'
         head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
-        # The stash is the repository's, not the worktree's: an entry counts
-        # as this worktree's when its base commit is HEAD or in HEAD's history.
-        for line in self.git('stash', 'list', '--format=%H %P', cwd=wt).splitlines():
-            parts = line.split()
-            if len(parts) > 1 and subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', parts[1], head],
-                                                 capture_output=True).returncode == 0:
-                return 'a stash'
-        # Durable refs, read from the canonical repository by OID now: the
-        # published ref and the project's worktree.durable_refs.
+        if subprocess.run(['git', '-C', wt, 'notes', 'list', head], capture_output=True, env=env).stdout.strip():
+            return 'a note on HEAD'
+        durable = []
         for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):
             r = subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'ls-remote',
                                 self.info['repo'], ref], capture_output=True, text=True)
             oid = r.stdout.split('\t', 1)[0].strip() if r.returncode == 0 else ''
-            if not oid:
+            if oid:
+                subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags',
+                                '--no-write-fetch-head', self.info['repo'], oid], capture_output=True)
+                durable.append(oid)
+
+        def contained(commit):
+            return any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', commit, oid],
+                                      capture_output=True).returncode == 0 for oid in durable)
+        for line in self.git('stash', 'list', '--format=%H %P', cwd=wt).splitlines():
+            parts = line.split()
+            if len(parts) < 2:
                 continue
-            subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags',
-                            '--no-write-fetch-head', self.info['repo'], oid], capture_output=True)
-            if subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, oid],
-                              capture_output=True).returncode == 0:
-                return ''
+            base = parts[1]
+            mine = subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', base, head],
+                                  capture_output=True).returncode == 0
+            if mine or not contained(base):
+                return 'a stash' + ('' if mine else ' of unknown origin (its base is in no durable ref)')
+        if contained(head):
+            return ''
         return f'HEAD {head[:12]} is not contained in a durable ref (the published ref or worktree.durable_refs)'
 
     def reap_remove(self, name, kind):
@@ -2507,8 +2545,10 @@ class Client:
             lower = kept
         if not os.path.isdir(lower):
             raise WtError(f'the old lower {lower} is gone (and no copy was kept); the legacy stack cannot be mounted')
-        run_fuse(j['old_fuse'], [lower], j['old_upper'], j['old_work'], at,
-                 os.path.join(os.path.dirname(j['old_upper']), 'fuse.log'))
+        # The fork, with .git protected, as every worktree mount (the old tool's
+        # binary may ignore protect=; unknown options would fail on the fork).
+        run_fuse(self.fuse_selftest(), [lower], j['old_upper'], j['old_work'], at,
+                 os.path.join(os.path.dirname(j['old_upper']), 'fuse.log'), protect=['.git'])
 
     def mount_frozen(self, j, at):
         """The old stack, read-only (no upper): what the worktree held when its
