@@ -381,7 +381,6 @@ MUTANTS = {
     'b1b_copyup_shares_ino': ('third_party/fuse-overlayfs/src/overlay.rs', "            && (node.layer_idx != 0 || st.st_nlink == 1)", "            && node.layer_idx != 0", ['review_p2_private_links']),
     'r4_no_recover_step': ('worktree.go', 'range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}}', 'range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}}', ['review_store_kill_points']),
     'r4_no_round_at_start': ('worktree.go', "		for first := true; ; first = false {\n			if !first {", "		for first := false; ; first = false {\n			if !first {", ['review_store_kill_points']),
-    'r4_recover_skips_dead_layers': ('worktree.py', "            for e in dead:\n                shutil.rmtree(os.path.join(layers, e))", "            for e in []:\n                shutil.rmtree(os.path.join(layers, e))", ['review_store_kill_points']),
 }
 
 

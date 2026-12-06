@@ -199,6 +199,10 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 			return
 		}
 		out, err, timedOut := runMaintenanceStep(ctx, cfg, self, name, op)
+		if err == nil && op[0] == "recover" && strings.Contains(string(out), "recover: killed_op=") {
+			// A store operation was killed: what recover found is the record.
+			logger.Warn("worktree store recovered", "project", name, "output", strings.TrimSpace(string(out)))
+		}
 		if err != nil {
 			var exit *exec.ExitError
 			switch {

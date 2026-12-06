@@ -1011,36 +1011,23 @@ class Chain:
 
     def op_recover(self, args):
         """The automatic rerun of the store's operations (R4 without a
-        journal; the daemon runs it at its start and before every
-        maintenance round): removes what a killed layer build, dedup or gc
-        left (staged links, .tmp layer directories, layer directories without
-        a completion record, objects only the store links) and, when one was
-        killed (its mark is left), verifies every chain. Idempotent."""
+        journal). The daemon runs it first in every maintenance round and at
+        its start; the gc -apply of the same round removes what a killed
+        layer build, dedup or gc left (staged links, .tmp layer directories,
+        layers without a completion record, objects only the store links),
+        and a killed build is redone by extend. This pass adds what gc cannot
+        tell: when an operation was killed (its mark is left), every chain is
+        verified, and the kill is logged. It runs before gc, whose own mark
+        would replace the killed one."""
         fd = self.lock()
         try:
             mark = os.path.join(self.root, '.store-op.json')
-            killed = json.load(open(mark)) if os.path.exists(mark) else None
-            out = {'swept_links': self.sweep_relink(), 'killed_op': killed and killed.get('op')}
-            layers = self.layer_dir('')
-            dead = sorted(e for e in os.listdir(layers) if os.path.isdir(os.path.join(layers, e))
-                          and ((e.startswith('.') and e.endswith('.tmp'))
-                               or (not e.startswith('.') and self.layer_record(e) is None)))
-            for e in dead:
-                shutil.rmtree(os.path.join(layers, e))
-            out['dead_layers'] = dead
-            objects, gone = os.path.join(self.root, 'objects'), 0
-            for dirpath, _, filenames in os.walk(objects):
-                for n in filenames:
-                    full = os.path.join(dirpath, n)
-                    if os.lstat(full).st_nlink == 1:
-                        os.remove(full)
-                        gone += 1
-            out['objects_removed'] = gone
-            if killed:
-                out['verified'] = len(self.verify_chains())
-                os.remove(mark)
-            if dead or gone or out['swept_links'] or killed:
-                print(f'worktree service: recover: {json.dumps(out)}', file=sys.stderr)
+            if not os.path.exists(mark):
+                return [{'killed_op': None}]
+            killed = json.load(open(mark)).get('op')
+            out = {'killed_op': killed, 'verified': len(self.verify_chains())}
+            os.remove(mark)
+            print(f'worktree service: recover: killed_op={killed} verified={out["verified"]}', file=sys.stderr)
             return [out]
         finally:
             os.close(fd)

@@ -7199,6 +7199,8 @@ def review_store_kill_points(tmp):
             left += ['.store-op.json'] if (f.layers / '.store-op.json').exists() else []
             return left
 
+        recovered = {}
+
         def restart():
             """Only the daemon is restarted: its first maintenance round
             (recover, extend, compact, gc) is the rerun (R4)."""
@@ -7206,8 +7208,14 @@ def review_store_kill_points(tmp):
             f.d.proc.wait()
             f.d = Daemon(f.p, f.bs)
 
+        op_of = {'store': 'build', 'build': 'build', 'dedup': 'dedup', 'gc': 'gc'}
+
         def clean(point):
             wait_for(lambda: not leftovers(), f'{point}: left after the daemon restart: {leftovers()}', 60)
+            said = f'recover: killed_op={op_of[point.split("-")[0]]} '
+            wait_for(lambda: f.d.err.read_text().count(said) > recovered.get(said, 0),
+                     f'{point}: the daemon did not report the killed operation ({said})', 60)
+            recovered[said] = f.d.err.read_text().count(said)
             assert all(r['verify'] == 'ok' for r in f.chain('verify')), point
 
         def legacy():
