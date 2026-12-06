@@ -6271,7 +6271,9 @@ def space_blob_store(tmp):
         print('PASS: a write through the mount changes only its own path; the shared object is untouched', flush=True)
         # A flat base for a later commit (compaction) shares every unchanged file.
         before = real_bytes(f.layers / 'layers', objects)
-        big = f.publish(lambda u: (u / 'big2.bin').write_bytes(os.urandom(2 << 20)), 'big2')
+        # The published commit also replaces a file: its old blob then lives
+        # only in the old base, which gc removes.
+        big = f.publish(lambda u: ((u / 'big2.bin').write_bytes(os.urandom(2 << 20)), (u / 'top.txt').write_text('new top\n')), 'big2')
         r = f.chain('compact')[0]
         assert r['compacted'], r
         added = real_bytes(f.layers / 'layers', objects) - before
@@ -6281,6 +6283,8 @@ def space_blob_store(tmp):
         f.chain('gc', '-apply')
         linked = sum(1 for o in objects.rglob('*') if o.is_file() and o.stat().st_nlink == 1)
         assert linked == 0, f'{linked} objects linked by no layer survived gc'
+        old_top = f.git(f.user, 'rev-parse', 'HEAD~1:top.txt')
+        assert not list(objects.rglob(old_top)), 'the old blob of top.txt survived gc'
         assert all(r['verify'] == 'ok' for r in f.chain('verify'))
         print('PASS: gc drops objects no layer links; the remaining chains verify', flush=True)
         # Layers made before the store (each file its own copy) are re-linked in place.
