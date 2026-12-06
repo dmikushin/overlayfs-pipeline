@@ -4200,8 +4200,11 @@ def worktree_lifecycle(tmp):
         w = f.path('q2c')
         f.git(f.user, 'worktree', 'unlock', str(w))
         r = subprocess.run(['git', '-C', f.user, 'worktree', 'remove', '--force', str(w)], capture_output=True, text=True)
-        assert r.returncode != 0 and 'busy' in r.stderr.lower(), r.stderr
-        assert not os.path.exists(w / '.git'), '.git survived'
+        # Without the lock git deletes the files through the mount; the
+        # protected .git (R2) survives, but git, run on the user's own
+        # repository, drops the registration: the lock is the defence here.
+        assert r.returncode != 0 and 'operation not permitted' in r.stderr.lower(), r.stderr
+        assert (w / '.git').is_file(), '.git did not survive'
         assert f.status('q2c')['health'].startswith('orphaned')
         r = f.wt('recover', 'q2c', check=False)
         assert r.returncode == 2 and 'no git registration' in r.stderr, r.stderr
@@ -4214,18 +4217,16 @@ def worktree_lifecycle(tmp):
         assert os.path.exists(w / '.git')
         f.git(f.user, 'worktree', 'unlock', str(w))
         assert 'locked' in f.wt('recover', 'q2l').stdout and f.status('q2l')['locked'] is True
-        print('PASS: the worktree lock makes git refuse remove --force (control without it empties the view)', flush=True)
+        print('PASS: the worktree lock makes git refuse remove --force (control without it: files deleted, registration dropped, .git kept)', flush=True)
 
-        # rm -rf through the mount is flagged.
+        # rm -rf through the mount: the protected .git stays (EPERM), git restores the files.
         r = subprocess.run(['rm', '-rf', str(w)], capture_output=True, text=True)
-        assert r.returncode != 0 and 'busy' in r.stderr.lower(), r.stderr
-        s = f.status('q2l')
-        assert s['health'].startswith('broken') and s['top_level_whiteouts'] > 0, s
-        r = f.wt('verify', check=False)
-        assert r.returncode == 1 and 'q2l: broken' in r.stdout, r.stdout
+        assert r.returncode != 0 and 'operation not permitted' in r.stderr.lower(), r.stderr
+        assert f.status('q2l')['health'] == 'ok'
+        f.git(w, 'checkout', '--', '.')
+        assert f.git(w, 'status', '--porcelain') == '' and f.wt('verify').returncode == 0
         f.wt('remove', 'q2l', '--discard')
-        assert f.wt('verify').returncode == 0
-        print('PASS: rm -rf through the mount is reported broken by status and verify', flush=True)
+        print('PASS: rm -rf through the mount cannot remove .git; the worktree stays healthy and git restores it', flush=True)
 
         # Rename-over saves then checkout / reset (the 23:00 defect), in a subdirectory and at the root.
         f.wt('create', 'rs')
