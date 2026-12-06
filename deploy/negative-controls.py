@@ -302,7 +302,7 @@ MUTANTS = {
     'xs_private_walk_strict': ('modules.go', '\t\t\t\tif private {\n\t\t\t\t\tif _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t}\n', '', ['exec_commit_submodules']),
     'xs_no_submodule_remote_reset': ('overlay-land.sh', '                [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "${OVERLAY_LAND_EXEC_MODULES:-$OVERLAY_LAND_MODULES}/$prefix$path.git"\n', '', ['exec_commit_submodules_private']),
     'xs_fetch_recurses': ('overlay-land.sh', '            git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"\n', '            git fetch -q --no-tags "$repo" "$tip"\n', ['exec_commit_submodules_private']),
-    'e1_worker_stays_in_host_tree': ('main.go', '\treturn leaveOldNamespace(cmd.Process.Pid)', '\treturn cmd.Wait()', ['build_releases_host_unmounts']),
+    'e1_worker_stays_in_host_tree': ('main.go', '\treturn leaveOldNamespace(gated.Process.Pid, int(gateW.Fd()))', '\t_, _ = gateW.Write([]byte{1})\n\treturn gated.Wait()', ['build_releases_host_unmounts']),
     'cancel_logged_as_failure': ('main.go', '\t\t\tif ctx.Err() != nil {\n\t\t\t\t// Stopped on purpose', '\t\t\tif false {\n\t\t\t\t// Stopped on purpose', ['speculative_train']),
     # Rejected candidates keep their verify output.
     'vl_not_captured': ('train.go', '\tcmd.Stderr = io.MultiWriter(cmd.Stderr, l.verifyOutput)\n', '', ['verify_log_kept_for_rejection']),
@@ -374,7 +374,7 @@ MUTANTS = {
     'd3_no_metadata_check': ('worktree.py', "        times = self.path_times(oid)\n        for p, (m, _) in want.items():", "        times = self.path_times(oid)\n        for p, (m, _) in {}.items():", ['review_d1_d3_dedup']),
     # Part 2 review (glm): B1 hidden links, B2 dead builds, B3 kill points.
     'b1_links_visible': ('worktree.py', "        opts += ',protect=' + ':'.join(protect) + ',private_lower_links'", "        opts += ',protect=' + ':'.join(protect)", ['review_p2_private_links']),
-    'b1_fork_links_visible': ('third_party/fuse-overlayfs/src/overlay.rs', "if config.private_lower_links && node.layer_idx != 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {", "if false && config.private_lower_links {", ['review_p2_private_links']),
+    'b1_fork_links_visible': ('third_party/fuse-overlayfs/src/overlay.rs', "        if config.private_lower_links\n            && (st.st_mode", "        if false && config.private_lower_links\n            && (st.st_mode", ['review_p2_private_links']),
     'b2_gc_keeps_dead_build': ('worktree.py', "            dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))", "            dead_tmp = sorted(e for e in [] if os.listdir(self.layer_dir(''))", ['review_store_kill_points']),
     'b3_renamed_layer_not_replaced': ('worktree.py', "            shutil.rmtree(final)  # a build that died between rename and record", "            pass", ['review_store_kill_points']),
     # Part 2b review (glm): B1b copy-up identity, R4 automatic recovery.
