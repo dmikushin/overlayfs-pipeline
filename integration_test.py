@@ -6502,7 +6502,54 @@ def a0_incident_rm_rf(tmp):
         assert reg == set(heads), set(heads) ^ reg
         assert all(f.status(name)['health'] == 'ok' for name in list(heads)[:10])
         assert engine_state(f)[:2] + (f.git(f.canonical, 'for-each-ref'),) == before
-        print(f'PASS: A0: rm -rf of {n} mounts: .git kept everywhere (EPERM), every HEAD (committed WIP) intact and restorable, {n} registrations kept, engine data unchanged; uncommitted WIP deleted by the rm in {lost_uncommitted} of {n} uppers (R1 allows it: the owner\'s own files)', flush=True)
+        # Owner decision B: every uncommitted file the rm -rf removed is restorable from the trash.
+        for name in heads:
+            i = int(name[1:])
+            restored = f.wt('undelete', name).stdout.split()
+            assert f'uncommitted-{i}.txt' in restored, (name, restored)
+            assert (f.path(name) / f'uncommitted-{i}.txt').read_text() == f'uncommitted {i}\n'
+        print(f'PASS: A0: rm -rf of {n} mounts: .git kept everywhere (EPERM), every HEAD (committed WIP) intact and restorable, {n} registrations kept, engine data unchanged; the uncommitted file the rm removed in {lost_uncommitted} of {n} uppers is restored from each trash', flush=True)
+    finally:
+        f.finish()
+
+
+
+@scenario
+def trash_undelete_expiry(tmp):
+    """Owner decision B: files removed from a worktree's upper through its mount (rm, rm -rf, a rename over one) are kept in its trash and restored by `worktree undelete`; committed (lower) files need none; the trash counts in status, expires after worktree.trash_hours (audited) and goes with `worktree remove`."""
+    f = WorktreeFixture(tmp, yml_extra='  trash_hours: 0.0003\n')
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'wip.txt').write_text('agent work\n')
+        (w / 'over.txt').write_text('first version\n')
+        (w / 'src.txt').write_text('second version\n')
+        os.rename(w / 'src.txt', w / 'over.txt')
+        with open(w / 'a/b/f3.cpp', 'a') as fh:
+            fh.write('// an edit of a committed file\n')
+        os.remove(w / 'wip.txt')
+        os.remove(w / 'a/b/f3.cpp')
+        os.remove(w / 'top.txt')  # committed, unchanged: git restores it, no trash
+        assert f.status('a')['trash_bytes'] > 0
+        r = f.wt('undelete', 'a', 'wip.txt', 'a/b/f3.cpp')
+        assert (w / 'wip.txt').read_text() == 'agent work\n' and (w / 'a/b/f3.cpp').read_text().endswith('// an edit of a committed file\n')
+        entries = {rel for _, rel, _ in []}
+        kept = sorted(p.relative_to(p.parents[len(p.relative_to(f.uppers / 'a/trash').parts) - 2]).as_posix()
+                      for p in (f.uppers / 'a/trash').rglob('*') if p.is_file())
+        assert 'over.txt' in kept and 'top.txt' not in kept, kept
+        r = f.wt('undelete', 'a', 'top.txt', check=False)
+        assert r.returncode == 2 and 'not in the trash' in r.stderr, r.stderr
+        print('PASS: removed and replaced upper files are kept in the trash and restored by undelete; committed files are not (git restores them)', flush=True)
+        time.sleep(1.2)  # trash_hours 0.0003 = 1.08 s
+        f.wt('reap', '--apply')
+        assert not list((f.uppers / 'a/trash').iterdir()), 'the trash did not expire'
+        ops = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines() if '"op": "trash-expired"' in l]
+        assert ops and ops[-1]['count'] >= 2, ops
+        (w / 'again.txt').write_text('x\n')
+        os.remove(w / 'again.txt')
+        f.wt('remove', 'a', '--discard')
+        assert not (f.uppers / 'a').exists()
+        print('PASS: the trash expires after trash_hours (audited) and goes with worktree remove', flush=True)
     finally:
         f.finish()
 

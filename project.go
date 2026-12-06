@@ -69,6 +69,9 @@ type worktreeSpec struct {
 	// one) whose history counts as saved: an idle worktree whose HEAD is
 	// contained in one may be reaped (R3).
 	DurableRefs []string `yaml:"durable_refs"`
+	// TrashHours: how long files removed from a worktree's upper through its
+	// mount stay restorable (`worktree undelete`); 0: the default, 24.
+	TrashHours float64 `yaml:"trash_hours"`
 }
 
 type landingSpec struct {
@@ -176,6 +179,9 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			if !strings.HasPrefix(ref, "refs/") || exec.Command("git", "check-ref-format", ref).Run() != nil {
 				problems = append(problems, fmt.Sprintf("worktree.durable_refs: %q is not a full ref name (refs/...)", ref))
 			}
+		}
+		if w.TrashHours < 0 {
+			problems = append(problems, "worktree.trash_hours must not be negative (0: the default, 24)")
 		}
 		if w.IdleReapHours < 0 {
 			problems = append(problems, "worktree.idle_reap_hours must not be negative (0: never)")

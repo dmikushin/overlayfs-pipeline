@@ -276,6 +276,7 @@ class Chain:
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
+        self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self._blob_times = None
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
@@ -701,7 +702,8 @@ class Chain:
     def op_info(self, args):
         return [{'project': self.project, 'repo': self.repo, 'ref': self.ref, 'published': self.published(),
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
-                 'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs}]
+                 'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
+                 'trash_hours': self.trash_hours}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1172,8 +1174,9 @@ class Client:
                     fh.write('lower\n')
             # With the worker option worktree mounts use: a binary without it
             # (upstream) fails here, before any worktree depends on it.
+            os.makedirs(f'{root}/trash')
             run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log',
-                     threads=FUSE_THREADS, protect=['.git'])
+                     threads=FUSE_THREADS, protect=['.git'], trash=f'{root}/trash')
             try:
                 for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):
                     with open(os.path.join(d, 't'), 'w') as f:
@@ -1197,8 +1200,13 @@ class Client:
         # protect=.git (R2): the worktree's root .git, its link to the
         # repository, cannot be removed, renamed, replaced, truncated or
         # changed through the mount (an rm -rf of the worktree whited it out).
+        # trash (owner decision B): a file removed from the upper through the
+        # mount is kept in <upper_dir>/trash (same filesystem: a hard link)
+        # for worktree.trash_hours; `worktree undelete` restores it.
+        os.makedirs(f'{upper_dir}/trash', mode=0o700, exist_ok=True)
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
-                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'])
+                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
+                 trash=f'{upper_dir}/trash')
 
     @staticmethod
     def holders(wt):
@@ -1502,6 +1510,7 @@ class Client:
             rec['deleted'] = len(self.git('ls-files', '--deleted', cwd=wt).splitlines())
             rec['head'] = self.git('rev-parse', '--short=12', 'HEAD', cwd=wt).strip()
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
+        rec['trash_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'trash'))
         healthy = rec['mount'] == 'mounted' and rec['lowers'] == 'complete' and admin is not None
         rec['health'] = 'ok' if healthy else 'needs-recover'
         hours = float(self.info.get('idle_reap_hours') or 0)
@@ -1530,6 +1539,68 @@ class Client:
                     continue
                 newest = max(newest, st.st_mtime, st.st_ctime)
         return (time.time() - newest) / 3600
+
+    def trash_entries(self, name):
+        """(removal time ns, path, file) of every file kept in the trash,
+        newest first."""
+        top = os.path.join(self.upper_dir(name), 'trash')
+        out = []
+        if not os.path.isdir(top):
+            return out
+        for stamp in os.listdir(top):
+            ns = int(stamp.split('-', 1)[0]) if stamp.split('-', 1)[0].isdigit() else 0
+            base = os.path.join(top, stamp)
+            for dirpath, _, filenames in os.walk(base):
+                for n in filenames:
+                    full = os.path.join(dirpath, n)
+                    out.append((ns, os.path.relpath(full, base), full))
+        return sorted(out, reverse=True)
+
+    def undelete(self, name, paths):
+        """Restore files removed through the mount from the trash: the newest
+        kept version of each PATH (all paths when none given) that is not in
+        the worktree now, written through the mount."""
+        wt = self.wt_path(name)
+        if self.mount_state(wt) != 'mounted':
+            raise WtError(f'{wt} is not mounted; `worktree recover {name}` first')
+        done, seen = [], set()
+        for ns, rel, full in self.trash_entries(name):
+            if rel in seen or (paths and rel not in paths):
+                continue
+            seen.add(rel)
+            dst = os.path.join(wt, rel)
+            if os.path.lexists(dst):
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(full):
+                os.symlink(os.readlink(full), dst)
+            else:
+                shutil.copy2(full, dst)
+            done.append(rel)
+        missing = sorted(set(paths) - seen) if paths else []
+        self.audit('undelete', name=name, restored=done, not_in_trash=missing)
+        if missing:
+            raise WtError(f'not in the trash of {name}: {missing}; restored {len(done)}')
+        return done
+
+    def expire_trash(self, name, hours):
+        """Remove trash older than HOURS (audited); returns the removed
+        entries' paths."""
+        top = os.path.join(self.upper_dir(name), 'trash')
+        gone = []
+        if not os.path.isdir(top):
+            return gone
+        limit = time.time_ns() - int(hours * 3600 * 10**9)
+        for stamp in os.listdir(top):
+            head = stamp.split('-', 1)[0]
+            if head.isdigit() and int(head) < limit:
+                for ns, rel, full in [(0, os.path.relpath(os.path.join(d, n), os.path.join(top, stamp)), None)
+                                      for d, _, fs in os.walk(os.path.join(top, stamp)) for n in fs]:
+                    gone.append(rel)
+                shutil.rmtree(os.path.join(top, stamp), ignore_errors=True)
+        if gone:
+            self.audit('trash-expired', name=name, paths=gone[:50], count=len(gone))
+        return gone
 
     def upper_work(self, name):
         """What of an agent's work the upper holds ('' when nothing): any
@@ -1592,7 +1663,10 @@ class Client:
         of a durable ref (the published ref or worktree.durable_refs),
         checked by OID right before removal."""
         out = []
+        hours = float(self.info.get('trash_hours') if self.info.get('trash_hours') is not None else 24)
         for name in self.names():
+            if apply:
+                self.expire_trash(name, hours)
             rec = self.status(name)
             wt, health = rec['worktree'], rec['health']
             action = None
@@ -2908,7 +2982,7 @@ class Client:
         return bad
 
 
-def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None):
+def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -2925,6 +2999,8 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         opts += f',threads={threads}'
     if protect:
         opts += ',protect=' + ':'.join(protect)
+    if trash:
+        opts += f',trash={trash}'
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:
@@ -2976,6 +3052,7 @@ def client_main(argv):
     p.add_argument('--discard-new', action='store_true')
     sub.add_parser('verify')
     p = sub.add_parser('reap'); p.add_argument('--apply', action='store_true')
+    p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
     p = sub.add_parser('import')
@@ -3059,6 +3136,10 @@ def client_main(argv):
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'undelete':
+            for rel in c.undelete(args.name, args.paths):
+                print(rel)
+            return 0
         elif args.cmd == 'reap':
             failed = 0
             for entry in c.reap(args.apply):
