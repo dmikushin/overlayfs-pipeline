@@ -4806,7 +4806,8 @@ def review2_concurrent_imports(tmp):
         wait_for(lambda: (f.uppers / 'cr.import/journal.json').exists(), 'the import wrote no journal', 30)
         r = f.wt('recover', 'cr', check=False)
         out, err = a.communicate()
-        assert r.returncode == 75 and 'is running' in r.stderr, (r.returncode, r.stdout, r.stderr[-300:])
+        # recover waits for the import (the worktree's lock) or is refused; it never acts during it.
+        assert (r.returncode == 75 and 'running' in r.stderr) or (r.returncode == 0 and 'already-mounted' in r.stdout), (r.returncode, r.stdout, r.stderr[-300:])
         assert a.returncode == 0, (out[-400:], err[-300:])
         assert view_and_git(m) == before
         print('PASS: two imports of one worktree, 0-0.6 s apart: always one completes, the other is refused, the view is intact', flush=True)
@@ -6219,6 +6220,8 @@ def space_reaper(tmp):
         f.git(f.path('stash'), 'push', '-q', str(f.canonical), 'HEAD:refs/heads/stashbase')
         (f.path('stash') / 'top.txt').write_text('stashed\n')
         f.git(f.path('stash'), 'stash', '-q')
+        shutil.rmtree(f.uppers / 'stash/trash')  # what git stash replaced: only the stash may keep it
+        (f.uppers / 'stash/trash').mkdir()
         (f.path('dmg_work') / 'wip.txt').write_text('agent work\n')
         for n in ('dmg_empty', 'dmg_work'):
             subprocess.run(['fusermount3', '-u', '-z', str(f.path(n))], check=True)
@@ -6294,6 +6297,8 @@ def space_reaper(tmp):
         # copy that is deleted: it fails, or what it wrote survives.
         for p in f.path('late').glob('arrived-*'):  # clean again: reapable
             p.unlink()
+        shutil.rmtree(f.uppers / 'late/trash')  # and their trash (unexpired trash is work)
+        (f.uppers / 'late/trash').mkdir()
         time.sleep(0.5)
         outcome = {}
 

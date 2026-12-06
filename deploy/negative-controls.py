@@ -353,6 +353,7 @@ MUTANTS = {
     't5_trash_not_work': ('worktree.py', "                work = self.trash_work_at(os.path.join(self.upper_dir(name), 'trash')) or self.unfinished_work(wt)", "                work = self.unfinished_work(wt)", ['trash_bounds_and_safety']),
     't6_worktree_refs_ignored': ('worktree.py', "            if not contained(oid):\n                return f'{ref} ({oid[:12]}) is in no durable ref'", "            if False:\n                return f'{ref} ({oid[:12]}) is in no durable ref'", ['trash_bounds_and_safety']),
     't7_no_restore': ('worktree.py', "            if apply:\n                out += self.restore_reaping()\n            for name in self.names():\n                wt = self.wt_path(name)", "            for name in self.names():\n                wt = self.wt_path(name)", ['trash_bounds_and_safety']),
+    'w_lock_name_unchecked': ('worktree.py', "        if not NAME_RE.match(name):\n            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
 }
 
 

@@ -1547,7 +1547,7 @@ class Client:
             idle = self.idle_hours(name)
             rec['idle_hours'] = round(idle, 4)
             if idle >= hours:
-                work = self.trash_work_at(os.path.join(self.upper_dir(name), 'trash')) or self.unfinished_work(wt)
+                work = self.unfinished_work(wt) or self.trash_work_at(os.path.join(self.upper_dir(name), 'trash'))
                 rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'
         return rec
 
@@ -2640,6 +2640,8 @@ class Client:
         recover, remount, reaper removals, the mount watcher, import,
         unimport). Reentrant within this process. WAIT seconds for it, then
         refused (exit 75); the returned value goes to name_unlock."""
+        if not NAME_RE.match(name):
+            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')
         if name in self._held:
             self._held[name][1] += 1
             return name
