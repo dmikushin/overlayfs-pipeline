@@ -7150,6 +7150,20 @@ def review_p2_private_links(tmp):
             subprocess.run(['rsync', '-aH', f'{w}/examples/', f.tmp / 'rs'], check=True)
             assert (f.tmp / 'rs/deep/x/e0.txt').stat().st_nlink == 1
         print('PASS: cp -a, tar and rsync -H of the worktree make no hard links between unrelated files', flush=True)
+        # B1b: after copy-up (chmod of one, append to another) the paths
+        # still have their own inode numbers, the same as before.
+        e2 = 'examples/deep/x/e2.txt'
+        before = {p: (w / p).stat().st_ino for p in (e0, e1, e2)}
+        os.chmod(w / e0, 0o600)
+        with open(w / e1, 'a') as fh:
+            fh.write('more\n')
+        after = {p: (w / p).stat() for p in (e0, e1, e2)}
+        assert len({s.st_ino for s in after.values()}) == 3 and all(s.st_nlink == 1 for s in after.values()), after
+        assert all(after[p].st_ino == before[p] for p in (e0, e1, e2)), (before, after)
+        subprocess.run(['cp', w / e1, w / e2], check=True)
+        assert (w / e2).read_text() == 'e' * 4096 + 'more\n'
+        f.git(w, 'checkout', '--', '.')
+        print('PASS: after copy-up each path keeps its own st_ino (cp between two of them works)', flush=True)
         f.wt('remove', 'a', '--discard')
         f.publish(lambda u: (u / 'examples/deep/x/e0.txt').write_text('new\n'), 'move on')
         f.chain('compact')
@@ -7163,7 +7177,7 @@ def review_p2_private_links(tmp):
 
 @scenario
 def review_store_kill_points(tmp):
-    """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every point of STORE_KILL_POINTS end, after a rerun (and gc), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
+    """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every point of STORE_KILL_POINTS end, after only a daemon restart (its recover pass), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
     f = WorktreeFixture(tmp)
     wt = _wtmod()
     try:
@@ -7176,13 +7190,24 @@ def review_store_kill_points(tmp):
                 assert r.returncode == 0, (op, r.stdout[-300:], r.stderr[-600:])
             return r
 
-        def clean(point):
+        def leftovers():
             layers = f.layers / 'layers'
             left = [e for e in os.listdir(layers) if e.endswith('.tmp')]
             left += [e for e in os.listdir(layers) if not e.endswith('.json') and not e.startswith('.') and not (layers / f'{e}.json').exists()]
             left += [str(o) for o in (f.layers / 'objects').rglob('*') if o.is_file() and ('.tmp-' in o.name or o.stat().st_nlink == 1)]
             left += os.listdir(f.layers / '.relink') if (f.layers / '.relink').exists() else []
-            assert not left, (point, left)
+            left += ['.store-op.json'] if (f.layers / '.store-op.json').exists() else []
+            return left
+
+        def restart():
+            """Only the daemon is restarted: its first maintenance round
+            (recover, extend, compact, gc) is the rerun (R4)."""
+            f.d.proc.kill()
+            f.d.proc.wait()
+            f.d = Daemon(f.p, f.bs)
+
+        def clean(point):
+            wait_for(lambda: not leftovers(), f'{point}: left after the daemon restart: {leftovers()}', 60)
             assert all(r['verify'] == 'ok' for r in f.chain('verify')), point
 
         def legacy():
@@ -7199,15 +7224,11 @@ def review_store_kill_points(tmp):
             f.publish_noextend(lambda u: (u / f'k{i}.txt').write_text(f'kill point {point}\n'), f'k{i}')
             if point.startswith(('store-', 'build-')):
                 cli('extend', kill=point)
-                cli('extend')
-                cli('gc')
             elif point.startswith('dedup-'):
                 cli('extend')
                 legacy()
                 shutil.rmtree(f.layers / 'objects')
                 cli('dedup', kill=point)
-                cli('dedup')
-                cli('gc')
             else:
                 cli('extend')
                 # A chain of a side commit no worktree uses: a delta layer
@@ -7220,11 +7241,11 @@ def review_store_kill_points(tmp):
                 f.chain('ensure', '-base', f.git(f.user, 'rev-parse', 'HEAD'))
                 f.git(f.user, 'checkout', '-q', 'main')
                 cli('gc', kill=point)
-                cli('gc')
+            restart()
             f.wt('remount', 'r', '--rechain', check=False)
             clean(point)
             assert (f.path('r') / 'top.txt').read_text() == 'top\n'
-            print(f'PASS: killed at {point}: the rerun completed; nothing left over; chains verify', flush=True)
+            print(f'PASS: killed at {point}: after only a daemon restart nothing is left over; chains verify', flush=True)
         # B2: a build killed mid-loop whose layer is never built again (the
         # line moved on): gc removes its .tmp directory and collects.
         f.publish_noextend(lambda u: (u / 'dead.txt').write_text('a build that died\n'), 'dead')
@@ -7235,7 +7256,7 @@ def review_store_kill_points(tmp):
         f.wt('remount', 'r', '--rechain', check=False)
         cli('gc')
         cli('gc')
-        clean('a build killed, the line moved on')
+        assert not leftovers(), leftovers()
         print('PASS: B2: gc removes the .tmp directory of a killed build the line moved past, and collects its objects', flush=True)
     finally:
         f.finish()

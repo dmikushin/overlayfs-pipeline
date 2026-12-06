@@ -691,6 +691,7 @@ class Chain:
         rec = self.layer_record(lname)
         if rec is not None:
             return rec
+        self.op_started('build')
         tmp, stats, written = self.build_layer(lname, src, dst)
         files = self.verify_view([tmp] + [self.layer_dir(l) for l in reversed(below)], dst,
                                  None if src is None else written)
@@ -704,6 +705,7 @@ class Chain:
         self.kill_point('build-renamed')
         rec = {'name': lname, 'from': src, 'to': dst, 'files': files, 'bytes': dir_bytes(final), **stats}
         write_json(final + '.json', rec)
+        self.op_finished()
         return rec
 
     def save_chain(self, oid, layers):
@@ -958,6 +960,7 @@ class Chain:
             dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))
                               if e.startswith('.') and e.endswith('.tmp') and os.path.isdir(self.layer_dir(e)))
             if args.apply:
+                self.op_started('gc')
                 for e in dead_tmp:
                     shutil.rmtree(self.layer_dir(e))
                 for cid in drop_chains:
@@ -986,11 +989,59 @@ class Chain:
                         if args.apply:
                             os.remove(full)
                             self.kill_point('gc-object')
+            if args.apply:
+                self.op_finished()
             verb = 'removed' if args.apply else 'would remove'
             return ([{'chain': c, 'action': verb} for c in drop_chains]
                     + [{'layer': l, 'action': verb} for l in drop_layers]
                     + [{'dead_build': e, 'action': verb} for e in dead_tmp]
                     + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
+        finally:
+            os.close(fd)
+
+    def op_started(self, op):
+        """Mark a store operation (build, dedup, gc) as running: a mark left
+        behind means it was killed, and recover then verifies every chain."""
+        write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()})
+
+    def op_finished(self):
+        p = os.path.join(self.root, '.store-op.json')
+        if os.path.exists(p):
+            os.remove(p)
+
+    def op_recover(self, args):
+        """The automatic rerun of the store's operations (R4 without a
+        journal; the daemon runs it at its start and before every
+        maintenance round): removes what a killed layer build, dedup or gc
+        left (staged links, .tmp layer directories, layer directories without
+        a completion record, objects only the store links) and, when one was
+        killed (its mark is left), verifies every chain. Idempotent."""
+        fd = self.lock()
+        try:
+            mark = os.path.join(self.root, '.store-op.json')
+            killed = json.load(open(mark)) if os.path.exists(mark) else None
+            out = {'swept_links': self.sweep_relink(), 'killed_op': killed and killed.get('op')}
+            layers = self.layer_dir('')
+            dead = sorted(e for e in os.listdir(layers) if os.path.isdir(os.path.join(layers, e))
+                          and ((e.startswith('.') and e.endswith('.tmp'))
+                               or (not e.startswith('.') and self.layer_record(e) is None)))
+            for e in dead:
+                shutil.rmtree(os.path.join(layers, e))
+            out['dead_layers'] = dead
+            objects, gone = os.path.join(self.root, 'objects'), 0
+            for dirpath, _, filenames in os.walk(objects):
+                for n in filenames:
+                    full = os.path.join(dirpath, n)
+                    if os.lstat(full).st_nlink == 1:
+                        os.remove(full)
+                        gone += 1
+            out['objects_removed'] = gone
+            if killed:
+                out['verified'] = len(self.verify_chains())
+                os.remove(mark)
+            if dead or gone or out['swept_links'] or killed:
+                print(f'worktree service: recover: {json.dumps(out)}', file=sys.stderr)
+            return [out]
         finally:
             os.close(fd)
 
@@ -1061,6 +1112,7 @@ class Chain:
             out = [{'relinked': len(plan), 'created': len(missing), 'mismatched': len(mismatched),
                     'mismatched_files': mismatched[:20], 'swept': swept, 'bytes_before': before}]
             if args.apply:
+                self.op_started('dedup')
                 for (_, m, oid, t), data in self.cat_blobs(missing):
                     self.store_object(m, oid, data, t)
                     self.kill_point('dedup-created')
@@ -1074,6 +1126,7 @@ class Chain:
                     touched.add(os.path.dirname(full))
                 for d in sorted(touched):
                     fsync_dir(d)
+                self.op_finished()
                 out[0]['bytes_after'] = self.real_bytes()
         finally:
             os.close(fd)
@@ -1087,13 +1140,18 @@ class Chain:
         # hash-object of a delta's file that gc had just removed).
         fd = self.lock()
         try:
-            out = []
-            for cid, c in self.chains().items():
-                n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
-                out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
-            return out
+            return self.verify_chains()
         finally:
             os.close(fd)
+
+    def verify_chains(self):
+        out = []
+        for cid, c in self.chains().items():
+            if not all(self.layer_record(l) for l in c['layers']):
+                continue  # incomplete: never handed out (chain_for), rebuilt by ensure
+            n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
+            out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
+        return out
 
 
 def service_main(argv):

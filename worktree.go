@@ -39,7 +39,7 @@ var (
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
 	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted)$`)
@@ -92,7 +92,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	}
 	w := p.file.Worktree
 	if w == nil {
-		if op == "extend" || op == "compact" || op == "gc" && apply {
+		if op == "extend" || op == "compact" || op == "recover" || op == "gc" && apply {
 			return nil // nothing to maintain for a project without worktree mode
 		}
 		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
@@ -190,8 +190,11 @@ func extendWorktreeChain(ctx context.Context, cfg *Config, self, name string) {
 }
 
 func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) {
-	// gc -apply removes only chains and layers no registered worktree uses.
-	for _, op := range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}} {
+	// recover first: it finishes or undoes what a killed layer build, dedup
+	// or gc left (R4, without a journal: each is idempotent and this pass is
+	// the automatic rerun). gc -apply removes only chains and layers no
+	// registered worktree uses.
+	for _, op := range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}} {
 		if ctx.Err() != nil {
 			return
 		}
@@ -236,18 +239,22 @@ func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op 
 	return out, err, cctx.Err() == context.DeadlineExceeded
 }
 
-// startWorktreeMaintenance runs extend, compact and gc for every project with
-// a worktree section every reap_interval_seconds, so a chain left behind by a
+// startWorktreeMaintenance runs recover, extend, compact and gc for every project with
+// a worktree section at the daemon's start and every reap_interval_seconds, so a chain left behind by a
 // refused or failed post-landing run catches up without the next landing.
 func startWorktreeMaintenance(ctx context.Context, cfg *Config, self string) {
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
 		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
+		// The first round runs at once: the daemon's start is when a killed
+		// store operation is recovered.
+		for first := true; ; first = false {
+			if !first {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
 			}
 			names, err := projectNames(cfg)
 			if err != nil {
