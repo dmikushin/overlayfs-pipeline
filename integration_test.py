@@ -627,21 +627,31 @@ def serve_recovery_and_config(tmp):
 
 
 GATES = ['gate', 'gate2', 'gate3', 'gate4'] + [f'g{i}' for i in range(5, 16)]
-NINJA = '''rule regen
-  command = touch $out
-build build.ninja: regen
-rule check
-  command = ! grep -q BROKEN $in && cp $in $out
-build src/a.c.{ext}: check ../../src/a.c
-build src/b.c.{ext}: check ../../src/b.c
-build all: phony src/a.c.{ext} src/b.c.{ext}
-rule wait
-  command = touch $flag.started; while [ ! -e $flag ]; do sleep 0.05; done; touch $out
-rule failwait
-  command = touch $flag.started; while [ ! -e $flag ]; do sleep 0.05; done; exit 1
-build failgate: failwait
-  flag = {tmp}/failgate
-''' + ''.join(f'build {g}: wait\n  flag = {{tmp}}/{g}\n' for g in GATES)
+# The fixture project's build: a plain sh script, no build system. A source
+# target src/X.c is checked (no BROKEN) and copied to build/src/X.c.out; `all`
+# builds every source; a gate waits for its flag in the test I/O directory
+# once (its output then exists, as a build system would skip it); failgate
+# waits and fails; anything else is an unknown target.
+BUILD_SCRIPT = '''#!/bin/sh
+set -eu
+io={tmp}
+[ $# -gt 0 ] || set -- all
+for t in "$@"; do
+    case $t in
+    all) set -- src/*.c; for s in "$@"; do "$0" "$s"; done ;;
+    src/*.c)
+        if grep -q BROKEN "$t"; then echo "build: $t is BROKEN" >&2; exit 1; fi
+        mkdir -p build/src; cp "$t" "build/$t.out" ;;
+    failgate) touch "$io/failgate.started"; while [ ! -e "$io/failgate" ]; do sleep 0.05; done; exit 1 ;;
+    {gates})
+        if [ ! -e "build/$t" ]; then
+            touch "$io/$t.started"; while [ ! -e "$io/$t" ]; do sleep 0.05; done; mkdir -p build; touch "build/$t"
+        fi ;;
+    *) echo "build: unknown target $t" >&2; exit 1 ;;
+    esac
+done
+'''
+GATES = ['gate', 'gate2', 'gate3', 'gate4'] + [f'g{i}' for i in range(5, 16)]
 
 
 @scenario
@@ -788,31 +798,22 @@ def processes_mentioning(text):
 
 
 SEED_SCRIPT = '''#!/usr/bin/env bash
-# Fixture project's seed: configure both presets, build everything.
+# Fixture project's seed: build everything.
 set -euo pipefail
 {extra}
-for p in linux windows; do mkdir -p build/$p; cp tools/ninja-$p.in build/$p/build.ninja; done
-for p in linux windows; do ninja -C build/$p all; done
+tools/build.sh all
 '''
 
 VERIFY_SCRIPT = r'''#!/usr/bin/env bash
-# Fixture project's verify (what the pipeline used to do itself before
-# project files): a C source argument names its object in every preset; the
-# cover check rejects a change whose diff contains COVERFAIL; a change that
-# turns a non-empty file into an empty one is refused, naming the files.
+# Fixture project's verify: builds the landing's targets (all when none) and
+# compares each named source's output with the source; the cover check rejects a
+# change whose diff contains COVERFAIL; a change that turns a non-empty file
+# into an empty one is refused, naming the files.
 set -euo pipefail
 printf '%s\0' "$@" > {tmp}/verify.args
-targets=("$@")
-[ $# -gt 0 ] || targets=(all)
-for preset in linux windows; do
-    ext=.o
-    [ "$preset" = windows ] && ext=.obj
-    objects=()
-    for target in "${{targets[@]}}"; do
-        case $target in *.c) objects+=("$target$ext") ;; *) objects+=("$target") ;; esac
-    done
-    ninja -C "build/$preset" build.ninja >/dev/null
-    ninja -C "build/$preset" "${{objects[@]}}"
+tools/build.sh "$@"
+for s in "$@"; do
+    case $s in src/*.c) cmp -s "$s" "build/$s.out" || {{ echo "verify: build/$s.out differs from $s" >&2; exit 1; }} ;; esac
 done
 printf '%s %s\n' "$PIPELINE_BASE" "$PIPELINE_CANDIDATE" >> {tmp}/cover.calls
 if git diff "$PIPELINE_BASE" "$PIPELINE_CANDIDATE" | grep -q COVERFAIL; then
@@ -877,7 +878,7 @@ class ProjectFixture:
         return r.stdout.strip()
 
     def source(self, name, seed_extra='', files=None):
-        """The project's own repository: sources, ninja manifests, seed and verify scripts, overlayfs-pipeline.yml."""
+        """The project's own repository: sources, its sh build, seed and verify scripts, overlayfs-pipeline.yml."""
         src = self.tmp / f'src-{name}'
         subprocess.run(['git', 'init', '-q', '-b', 'main', src], env=self.genv, check=True)
         (src / 'src').mkdir()
@@ -886,9 +887,8 @@ class ProjectFixture:
         (src / 'src/b.c').write_text('b1\n')
         (src / 'BRIEF.md').write_text('brief\n')
         (src / '.gitignore').write_text('build/\n')
-        for preset, ext in (('linux', 'o'), ('windows', 'obj')):
-            (src / 'tools' / f'ninja-{preset}.in').write_text(NINJA.format(ext=ext, tmp=self.io(name)))
-        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.io(name)))):
+        for script, text in (('pipeline-seed.sh', SEED_SCRIPT.format(extra=seed_extra)), ('pipeline-verify.sh', VERIFY_SCRIPT.format(tmp=self.io(name))),
+                             ('build.sh', BUILD_SCRIPT.format(tmp=self.io(name), gates='|'.join(GATES)))):
             (src / 'tools' / script).write_text(text)
             (src / 'tools' / script).chmod(0o755)
         for path, text in (files or {}).items():
@@ -1083,13 +1083,13 @@ def compose_land(tmp):
     candidate = f.main()
     assert r.stdout.strip() == candidate and candidate != base and f.git(f.canonical, 'rev-parse', 'refs/heads/published^') == base
     assert f.snap(candidate) in f.p.names()
-    out = f.exec_out('cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/linux"; cat build/windows/src/a.c.obj > "$OVERLAY_LAND_OUT/windows"')
-    assert (out / 'linux').read_text() == 'a2\n' and (out / 'windows').read_text() == 'a2\n'
-    print('PASS: land prints the published OID; the project verify built both presets\' objects in the snapshot', flush=True)
+    out = f.exec_out('cat build/src/a.c.out > "$OVERLAY_LAND_OUT/a"')
+    assert (out / 'a').read_text() == 'a2\n'
+    print('PASS: land prints the published OID; the project verify built the landed source\'s output in the snapshot', flush=True)
 
     args = ['src/b.c', 'with space', '--weird', '-x=1', '']
     r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), *args)
-    assert r.returncode != 0  # ninja does not know '--weird'
+    assert r.returncode != 0  # the build does not know '--weird'
     assert (f.io() / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.io() / 'verify.args').read_bytes()
     print('PASS: verify receives the landing\'s arguments verbatim and its exit code decides', flush=True)
 
@@ -1205,6 +1205,36 @@ def compose_land(tmp):
     assert 'p.unpublished' not in f.p.names() and f.snap(tip) in f.p.names(), f.p.names()
     f.p.consistent_with(f.d.err)
     print('PASS: a pinned unpublished snapshot survives a sweep; the published tip\'s snapshot is protected without any named root', flush=True)
+    f.d.stop()
+
+
+@scenario
+def compose_plain_cc(tmp):
+    """A project without a build system: its seed and verify call cc directly; a landing whose program does not print what the change expects is refused, one that does is published, and the published build is in the snapshot."""
+    f = project_fixture(tmp)
+    seed = '#!/bin/sh\nset -eu\nmkdir -p build\ncc -o build/hello hello.c\n'
+    verify = '#!/bin/sh\nset -eu\nmkdir -p build\ncc -o build/hello hello.c\ntest "$(./build/hello)" = "$(cat expected.txt)"\n'
+    f.add_project('cc', files={'hello.c': '#include <stdio.h>\nint main(void) { puts("one"); return 0; }\n',
+                               'expected.txt': 'one\n', 'tools/pipeline-seed.sh': seed, 'tools/pipeline-verify.sh': verify})
+    canonical = f.projects / 'cc.git'
+    user = f.tmp / 'user-cc'
+    subprocess.run(['git', 'clone', '-q', canonical, user], env=f.genv, check=True)
+
+    def change(text, expected, msg):
+        f.git(user, '-c', f'safe.directory={canonical}', 'fetch', '-q', canonical, '+refs/heads/published:refs/remotes/canon/published')
+        f.git(user, 'checkout', '-q', '-B', msg, 'refs/remotes/canon/published')
+        (user / 'hello.c').write_text(f'#include <stdio.h>\nint main(void) {{ puts("{text}"); return 0; }}\n')
+        (user / 'expected.txt').write_text(expected + '\n')
+        f.git(user, 'commit', '-qam', msg)
+        return f.git(user, 'rev-parse', 'HEAD')
+    tip = f.git(canonical, 'rev-parse', 'refs/heads/published')
+    r = f.d.client('land', '-project', 'cc', change('two', 'three', 'wrong'), cwd=user)
+    assert r.returncode != 0 and f.git(canonical, 'rev-parse', 'refs/heads/published') == tip, r.stderr[-300:]
+    good(f.d.client('land', '-project', 'cc', change('two', 'two', 'right'), cwd=user))
+    out = f.tmp / 'exec-cc'
+    good(f.d.client('exec', '-project', 'cc', '-o', str(out), '--', 'sh', '-c', './build/hello > "$OVERLAY_LAND_OUT/said"'))
+    assert (out / 'said').read_text() == 'two\n'
+    print('PASS: a cc project without a build system: a wrong landing is refused, a right one published and built in the snapshot', flush=True)
     f.d.stop()
 
 
@@ -1364,7 +1394,7 @@ def daemon_project(tmp):
 
     base = f.main()
     assert good(p.cli('generation', '-project', 'p')).strip() == f.snap(base)
-    out = f.exec_out('git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; cat build/linux/src/a.c.o > "$OVERLAY_LAND_OUT/obj"')
+    out = f.exec_out('git rev-parse HEAD > "$OVERLAY_LAND_OUT/head"; cat build/src/a.c.out > "$OVERLAY_LAND_OUT/obj"')
     assert (out / 'head').read_text().strip() == base and (out / 'obj').read_text() == 'a1\n'
     assert f.warm.stat().st_mode & 0o777 == 0o700 and not any(f.warm.iterdir())
     print('PASS: up seeds the published tip in a snapshot at the build path with the project\'s seed; the build path stays an empty 0700 mount point', flush=True)
