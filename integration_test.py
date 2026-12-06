@@ -7221,6 +7221,9 @@ def review_n2_verify_unlocked(tmp):
                              env=dict(f.p.env, WTP_TEST_VERIFY_HOLD=str(hold)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         servers.append(v)
         wait_for(lambda: (f.layers / 'pins').exists() and os.listdir(f.layers / 'pins'), 'verify did not pin', 30)
+        # A gc plan through the daemon runs in another PID namespace: a pin
+        # identified by pid looked dead there and was removed.
+        good(f.d.client('wtchain', '-project', f.name, '-op', 'gc'))
         t0 = time.monotonic()
         f.chain('gc', '-apply')
         took = time.monotonic() - t0

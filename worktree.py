@@ -1139,7 +1139,7 @@ class Chain:
         fd = self.lock()
         try:
             chains = {cid: c for cid, c in self.chains().items() if all(self.layer_record(l) for l in c['layers'])}
-            pin = self.pin({l for c in chains.values() for l in c['layers']})
+            pin_fd, pin_path = self.pin({l for c in chains.values() for l in c['layers']})
         finally:
             os.close(fd)
         hold = os.environ.get('WTP_TEST_VERIFY_HOLD')  # test hook: verify paused after pinning
@@ -1148,30 +1148,41 @@ class Chain:
         try:
             return self.verify_chains(chains)
         finally:
-            os.remove(pin)
+            os.remove(pin_path)
+            os.close(pin_fd)
 
     def pin(self, layers):
-        """Pin LAYERS against gc for this process's life: pins/<pid>.json with
-        the process's start time (a pin of a dead process is void)."""
+        """Pin LAYERS against gc while this process lives: pins/<pid>-<ns>.json
+        held with a shared flock (a pid alone is no identity: each request
+        runs in its own PID namespace). Returns the open descriptor; closing
+        it ends the pin. Made under the chain lock, as gc reads pins."""
         d = os.path.join(self.root, 'pins')
         os.makedirs(d, mode=0o755, exist_ok=True)
-        path = os.path.join(d, f'{os.getpid()}.json')
-        write_json(path, {'pid': os.getpid(), 'start': proc_start(os.getpid()), 'layers': sorted(layers)})
-        return path
+        path = os.path.join(d, f'{os.getpid()}-{time.time_ns()}.json')
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        os.write(fd, json.dumps({'layers': sorted(layers)}).encode())
+        return fd, path
 
     def pinned(self):
-        """Layers live pins hold; pins of dead processes are removed."""
+        """Layers live pins hold; a pin nobody holds (its process ended) is
+        removed. Called under the chain lock."""
         d = os.path.join(self.root, 'pins')
         out = set()
         for n in os.listdir(d) if os.path.isdir(d) else []:
+            path = os.path.join(d, n)
             try:
-                p = json.load(open(os.path.join(d, n)))
-            except (OSError, ValueError):
-                continue  # being written: its writer holds the lock gc holds, so not a pin yet
-            if proc_start(p['pid']) == p['start']:
-                out |= set(p['layers'])
-            else:
-                os.remove(os.path.join(d, n))
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    os.remove(path)  # nobody holds it
+                except BlockingIOError:
+                    out |= set(json.loads(os.read(fd, 1 << 26) or b'{}').get('layers', []))
+            finally:
+                os.close(fd)
         return out
 
     def verify_chains(self, chains=None):

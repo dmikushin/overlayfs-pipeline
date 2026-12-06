@@ -384,6 +384,7 @@ MUTANTS = {
     # gpt on 5463a2d: N1 a build command could end before the worker joined its namespace.
     'n1_no_gate': ('main.go', "	if n, _ := gate.Read(b[:]); n != 1 {", "	if n, _ := len(b), 0; n != 1 {", ['review_n1_short_build_command']),
     'n2_gc_ignores_pins': ('worktree.py', "chains[cid]['layers']} | self.pinned()", "chains[cid]['layers']}", ['review_n2_verify_unlocked']),
+    'n2_pin_by_pid': ('worktree.py', "                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                    os.remove(path)  # nobody holds it", "                    if not os.path.exists(f'/proc/{n.split(\"-\")[0]}'):\n                        raise BlockingIOError\n                    os.remove(path)", ['review_n2_verify_unlocked']),
 }
 
 
