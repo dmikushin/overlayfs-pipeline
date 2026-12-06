@@ -7199,7 +7199,7 @@ def review_store_kill_points(tmp):
             left += ['.store-op.json'] if (f.layers / '.store-op.json').exists() else []
             return left
 
-        recovered = {}
+        recovered, failed_before = {}, [0]
 
         def restart():
             """Only the daemon is restarted: its first maintenance round
@@ -7207,6 +7207,7 @@ def review_store_kill_points(tmp):
             f.d.proc.kill()
             f.d.proc.wait()
             f.d = Daemon(f.p, f.bs)
+            failed_before[0] = f.d.err.read_text().count('worktree chain maintenance failed')
 
         op_of = {'store': 'build', 'build': 'build', 'dedup': 'dedup', 'gc': 'gc'}
 
@@ -7216,6 +7217,9 @@ def review_store_kill_points(tmp):
             wait_for(lambda: f.d.err.read_text().count(said) > recovered.get(said, 0),
                      f'{point}: the daemon did not report the killed operation ({said})', 60)
             recovered[said] = f.d.err.read_text().count(said)
+            # The first round itself succeeds: no step of it failed.
+            assert f.d.err.read_text().count('worktree chain maintenance failed') == failed_before[0], \
+                (point, f.d.err.read_text()[-1500:])
             assert all(r['verify'] == 'ok' for r in f.chain('verify')), point
 
         def legacy():
