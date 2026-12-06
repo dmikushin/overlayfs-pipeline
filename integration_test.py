@@ -629,7 +629,7 @@ def serve_recovery_and_config(tmp):
 GATES = ['gate', 'gate2', 'gate3', 'gate4'] + [f'g{i}' for i in range(5, 16)]
 # The fixture project's build: a plain sh script, no build system. A source
 # target src/X.c is checked (no BROKEN) and copied to build/src/X.c.out; `all`
-# builds every source; a gate waits for its flag in the test I/O directory
+# builds every source (each printed, as a build prints its progress); a gate waits for its flag in the test I/O directory
 # once (its output then exists, as a build system would skip it); failgate
 # waits and fails; anything else is an unknown target.
 BUILD_SCRIPT = '''#!/bin/sh
@@ -641,7 +641,7 @@ for t in "$@"; do
     all) set -- src/*.c; for s in "$@"; do "$0" "$s"; done ;;
     src/*.c)
         if grep -q BROKEN "$t"; then echo "build: $t is BROKEN" >&2; exit 1; fi
-        mkdir -p build/src; cp "$t" "build/$t.out" ;;
+        mkdir -p build/src; cp "$t" "build/$t.out"; echo "build: $t -> build/$t.out" ;;
     failgate) touch "$io/failgate.started"; sh -c "while [ ! -e $io/failgate ]; do sleep 0.05; done"; exit 1 ;;
     {gates})
         if [ ! -e "build/$t" ]; then
