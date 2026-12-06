@@ -1850,22 +1850,34 @@ class Client:
                 continue
             j = json.load(open(os.path.join(self.uppers, e)))
             name, aside, upper_dir = j['name'], j['aside'], self.upper_dir(j['name'])
-            if j['phase'] == 'frozen':
-                if os.path.isdir(aside) and not os.path.exists(upper_dir):
-                    os.rename(aside, upper_dir)
-                done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
-            else:
-                wt = j['worktree']
-                self.git('worktree', 'unlock', wt, check=False)
-                self.git('worktree', 'remove', '--force', wt, check=False)
-                self.git('worktree', 'prune')
-                shutil.rmtree(aside, ignore_errors=True)
-                if os.path.isdir(wt) and not os.listdir(wt):
-                    os.rmdir(wt)
-                self.svc('unregister', name=name)
-                done.append({'name': name, 'action': 'restore', 'restored': 'removal completed (was deleting)'})
-            os.remove(os.path.join(self.uppers, e))
-            self.audit('reaping-restored', **done[-1])
+            try:
+                self.name_lock(name, 0)  # the name's lock too (order: reaper lock, then the name's)
+            except Refusal:
+                done.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
+                continue
+            try:
+                self.restore_one(j, e, name, aside, upper_dir, done)
+            finally:
+                self.name_unlock(name)
+        return done
+
+    def restore_one(self, j, e, name, aside, upper_dir, done):
+        if j['phase'] == 'frozen':
+            if os.path.isdir(aside) and not os.path.exists(upper_dir):
+                os.rename(aside, upper_dir)
+            done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
+        else:
+            wt = j['worktree']
+            self.git('worktree', 'unlock', wt, check=False)
+            self.git('worktree', 'remove', '--force', wt, check=False)
+            self.git('worktree', 'prune')
+            shutil.rmtree(aside, ignore_errors=True)
+            if os.path.isdir(wt) and not os.listdir(wt):
+                os.rmdir(wt)
+            self.svc('unregister', name=name)
+            done.append({'name': name, 'action': 'restore', 'restored': 'removal completed (was deleting)'})
+        os.remove(os.path.join(self.uppers, e))
+        self.audit('reaping-restored', **done[-1])
         return done
 
     def reap_mounts(self, apply):
@@ -2025,6 +2037,7 @@ class Client:
             what = 'mount watcher' if suffix else 'worktree reaper'
             service = (f'[Unit]\nDescription=overlayfs-pipeline {what} ({self.project})\n\n[Service]\nType=oneshot\n'
                        f'WorkingDirectory={self.repo}\n{env}'
+                       f'TimeoutStartSec={"50s" if suffix else "30min"}\n'
                        f'ExecStart={exe} worktree --project {self.project} {args}\n')
             timer = (f'[Unit]\nDescription=overlayfs-pipeline {what} ({self.project})\n\n[Timer]\n'
                      f'OnBootSec=1min\nOnUnitInactiveSec={every}\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n')
@@ -2669,13 +2682,26 @@ class Client:
             del self._held[name]
             os.close(held[0])
 
-    def reaper_lock(self):
+    def reaper_lock(self, wait=50):
         """One reaper at a time per user and project: the mount watcher and the
-        full reaper never run concurrently (both take it, blocking)."""
+        full reaper never run concurrently. Waited for at most WAIT seconds
+        (less than the watcher's period): a pass that cannot have it is
+        skipped, naming the holder, instead of queueing behind a hung one."""
         self.ensure_uppers()
-        fd = os.open(os.path.join(self.uppers, '.reaper.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
+        path = os.path.join(self.uppers, '.reaper.lock')
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        deadline = time.monotonic() + float(os.environ.get('WT_REAPER_LOCK_WAIT', wait))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    holders = lock_holders(path)
+                    self.audit('reaper-skipped', held_by=holders)
+                    raise Refusal(f'another reaper pass holds {path} (pids {holders}); this pass is skipped')
+                time.sleep(0.2)
 
     def journal_path(self, name):
         return os.path.join(self.upper_dir(name) + '.import', 'journal.json')

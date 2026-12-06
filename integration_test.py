@@ -6767,6 +6767,17 @@ def reaper_locks(tmp):
         os.close(lock)
         proc.wait(timeout=60)
         assert running, 'the watcher ran while the reaper lock was held'
+        # A pass that cannot have the reaper lock within its bound is skipped, naming the holder.
+        lock = os.open(f.uppers / '.reaper.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            r = f.wt('reap', '--mounts-only', '--apply', env={'WT_REAPER_LOCK_WAIT': '1'}, check=False)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            os.close(lock)
+        assert r.returncode == 75 and 'is skipped' in r.stderr and str(os.getpid()) in r.stderr, (r.returncode, r.stderr[-300:])
+        units = f.wt('reaper', 'print').stdout
+        assert 'TimeoutStartSec=50s' in units and 'TimeoutStartSec=30min' in units, units
         print('PASS: the watcher waits for a running reaper (one reaper lock per user and project)', flush=True)
     finally:
         f.finish()
