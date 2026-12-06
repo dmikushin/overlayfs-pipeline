@@ -6904,7 +6904,7 @@ def review_e1_e3(tmp):
         assert kept <= cap, kept
         print(f'PASS: E1: rm -rf src build ({len(evicted)} evictions, trash {kept} bytes): 5 of 5 sources restored', flush=True)
         f.wt('reap', '--mounts-only', '--apply')
-        svc = [json.loads(l) for l in f.p.log.read_text().splitlines() if '"trash-evicted"' in l]
+        svc = [json.loads(l) for l in f.p.log.read_text().splitlines() if '"worktree client event"' in l]
         assert sorted(e.get('entry') for e in svc) == sorted(e['evicted'] for e in evicted), (svc, evicted)
         assert not log.exists()
         print(f'PASS: E1: the watcher forwarded {len(svc)} of {len(evicted)} evictions into the service log', flush=True)
@@ -6919,6 +6919,7 @@ def review_e1_e3(tmp):
             assert r.returncode < 0, r.stderr[-300:]
             aside = json.loads((f.uppers / f'{n}.reaping.json').read_text())['aside']
             Path(aside, 'upper/note.txt').write_text(f'frozen work of {n}\n')
+            f.wt('remove', n, '--discard')  # what the refusal of a re-create says to run
             f.wt('create', n)
             if kill:
                 r = subprocess.run([f.bs, 'worktree', 'reap', '--mounts-only', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=kill),
@@ -6982,6 +6983,29 @@ def review_e1_e3(tmp):
     finally:
         f.finish()
 
+
+
+@scenario
+def trash_alias_copy(tmp):
+    """R6: a removed file that has another link is kept as its own read-only copy: writing or emptying the other link does not change what the trash holds (a kept hard link would share the inode)."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'al')
+        w = f.path('al')
+        (w / 'c.txt').write_text('wip-alias\n')
+        os.link(w / 'c.txt', w / 'd.txt')
+        os.remove(w / 'c.txt')
+        (w / 'd.txt').write_text('')
+        with open(w / 'd.txt', 'a') as fh:
+            fh.write('changed through the alias\n')
+        kept = [p for p in (f.uppers / 'al/trash').rglob('c.txt')]
+        assert len(kept) == 1 and kept[0].read_text() == 'wip-alias\n', [(p, p.read_bytes()) for p in kept]
+        assert not os.access(kept[0], os.W_OK) or os.getuid() == 0
+        f.wt('undelete', 'al', 'c.txt')
+        assert (w / 'c.txt').read_text() == 'wip-alias\n'
+        print('PASS: the removed file with another link was kept as its own read-only copy: 10 bytes, restored intact', flush=True)
+    finally:
+        f.finish()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
 import fixture_guard  # noqa: E402
