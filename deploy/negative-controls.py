@@ -365,6 +365,13 @@ MUTANTS = {
     'e3_reflog_ignored': ('worktree.py', "        if logged:\n", "        if False:\n", ['review_e3_durable']),
     'e3_remote_tracking_trusted': ('worktree.py', "                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", "                remote += run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/remotes', check=False).split()\n                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", ['review_e3_durable']),
     'names_skips_unreadable': ('worktree.py', "                if NAME_RE.match(n) and '.reaping-' not in n and '.orphan-' not in n:\n                    out.append(n)", "                pass", ['reaper_locks']),
+    # D1-D3 and the mtime rule (review of a7ce960, gpt-5.6-sol).
+    'mtime_first_introduction': ('worktree.py', "                    times[tokens[i + 1].decode('utf-8', 'surrogateescape')] = t", "                    times.setdefault(tokens[i + 1].decode('utf-8', 'surrogateescape'), t)", ['review_mtime_revert']),
+    'd1_adopt_legacy_inode': ('worktree.py', "                for (_, m, oid, t), data in self.cat_blobs(missing):\n                    self.store_object(m, oid, data, t)", "                for full, m, oid, t in missing:\n                    os.makedirs(os.path.dirname(self.object_path(m, oid, t)), exist_ok=True)\n                    os.link(full, self.object_path(m, oid, t))", ['review_d1_d3_dedup']),
+    'd1_no_hash_before_relink': ('worktree.py', "            mismatched = [x[0] for x, h in zip(plan, hashes) if h != x[2]]\n            plan = [x for x, h in zip(plan, hashes) if h == x[2]]", "            mismatched = []", ['review_d1_d3_dedup']),
+    'd2_temp_in_layer': ('worktree.py', "                staged = os.path.join(self.relink_dir(), f'link-{os.getpid()}')\n                for full, m, oid, t in plan:\n", "                for full, m, oid, t in plan:\n                    staged = f'{full}.dedup-{os.getpid()}'\n", ['review_d1_d3_dedup']),
+    'd2_no_sweep': ('worktree.py', "            swept = self.sweep_relink() if args.apply else 0", "            swept = 0", ['review_d1_d3_dedup']),
+    'd3_no_metadata_check': ('worktree.py', "        times = self.path_times(oid)\n        for p, (m, _) in want.items():", "        times = self.path_times(oid)\n        for p, (m, _) in {}.items():", ['review_d1_d3_dedup']),
 }
 
 

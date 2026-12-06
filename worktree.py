@@ -278,7 +278,7 @@ class Chain:
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
-        self._blob_times = None
+        self._path_times = {}
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
         # ExecStartPre), so this and every directory below it stay in the
@@ -385,13 +385,15 @@ class Chain:
         for p in list(b) + list(a):
             check_tree_path(p)
         stamp = int(self.git('show', '-s', '--format=%ct', dst).strip()) * 10**9
+        ta = self.path_times(src) if src else {}
+        tb = self.path_times(dst)
         root = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            return self.write_layer_tree(lname, tmp, root, a, adirs, b, bdirs, stamp)
+            return self.write_layer_tree(lname, tmp, root, a, adirs, b, bdirs, stamp, ta, tb)
         finally:
             os.close(root)
 
-    def write_layer_tree(self, lname, tmp, root, a, adirs, b, bdirs, stamp):
+    def write_layer_tree(self, lname, tmp, root, a, adirs, b, bdirs, stamp, ta, tb):
         def kind(entries, dirs, p):
             if p in dirs:
                 return 'd'
@@ -435,47 +437,34 @@ class Chain:
         def under_opaque(p):
             parts = p.split('/')
             return any('/'.join(parts[:i]) in opaque for i in range(1, len(parts)))
-        # Changed and added blobs; under an opaque directory every blob is new.
-        todo = [(p, m, o) for p, (m, o) in sorted(b.items())
-                if m != '160000' and (a.get(p) != (m, o) or under_opaque(p))]
-        # Regular files are hard links to the project's content-addressed
-        # blob store (objects/<mode>/<blob id>): a file whose content and mode
-        # are already in any layer costs no space; only missing objects are
-        # read from git. Symlinks are written per layer, as before.
-        need = [(p, m, o) for p, m, o in todo if m == '120000' or not os.path.exists(self.object_path(m, o))]
-        self.admit(need)
+        # Changed and added entries; under an opaque directory every one is
+        # new. An entry is its mode, blob and defined mtime (path_times): a
+        # path whose blob is unchanged but whose last change differs (changed
+        # and changed back between the two commits) is written too, so the
+        # view of every commit shows exactly its own times.
+        todo = [(p, m, o, tb.get(p, stamp)) for p, (m, o) in sorted(b.items())
+                if m != '160000' and (a.get(p) != (m, o) or ta.get(p) != tb.get(p) or under_opaque(p))]
+        # Regular files are hard links to the project's blob store
+        # (objects/<mode>/<blob id>-<mtime>): a file whose content, mode and
+        # mtime are already in any layer costs no space; only missing objects
+        # are read from git. Symlinks are written per layer, as before.
+        need = [(p, m, o, t) for p, m, o, t in todo if m == '120000' or not os.path.exists(self.object_path(m, o, t))]
+        self.admit([(p, m, o) for p, m, o, _ in need])
         data_of = {}
-        if need:
-            cat = subprocess.Popen(['git', '-C', self.repo, 'cat-file', '--batch'],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            # Requests are written by a thread while answers are read here, so
-            # neither pipe fills up.
-            import threading
-            feeder = threading.Thread(target=lambda: (cat.stdin.write(''.join(o + '\n' for _, _, o in need).encode()),
-                                                      cat.stdin.close()))
-            feeder.start()
-            for p, m, o in need:
-                header = cat.stdout.readline().split()
-                if len(header) != 3 or header[1] != b'blob':
-                    raise WtError(f'git cat-file {o} ({p}) gave {header!r}')
-                data = cat.stdout.read(int(header[2]))
-                cat.stdout.read(1)
-                if m == '120000':
-                    data_of[p] = data
-                else:
-                    self.store_object(m, o, data, self.blob_time(o, stamp))
-            feeder.join()
-            if cat.wait():
-                raise WtError(f'git cat-file --batch failed ({cat.returncode})')
-        for p, m, o in todo:
+        for (p, m, o, t), data in self.cat_blobs(need):
+            if m == '120000':
+                data_of[p] = data
+            else:
+                self.store_object(m, o, data, t)
+        for p, m, o, t in todo:
             parent, name = (p.rsplit('/', 1) if '/' in p else ('', p))
             d = beneath(root, parent)
             try:
                 if m == '120000':
                     os.symlink(data_of[p].decode(), name, dir_fd=d)
-                    os.utime(name, ns=(stamp, stamp), dir_fd=d, follow_symlinks=False)
+                    os.utime(name, ns=(t, t), dir_fd=d, follow_symlinks=False)
                 else:
-                    os.link(self.object_path(m, o), name, dst_dir_fd=d, follow_symlinks=False)
+                    os.link(self.object_path(m, o, t), name, dst_dir_fd=d, follow_symlinks=False)
             finally:
                 os.close(d)
             written.append(p)
@@ -488,14 +477,45 @@ class Chain:
         return tmp, {'written': len(written), 'whiteouts': whiteouts, 'opaque': len(opaque),
                      'gitlinks': gitlinks}, written
 
-    def object_path(self, mode, oid):
-        return os.path.join(self.root, 'objects', '755' if mode == '100755' else '644', oid)
+    def object_path(self, mode, oid, mtime):
+        """The store's object for blob OID with MODE and MTIME (ns). The mtime
+        is part of the key: every layer linking an object shows the time the
+        engine defines for that path at that layer's commit (path_times), so
+        sharing an inode never makes a file look older than its last change."""
+        return os.path.join(self.root, 'objects', '755' if mode == '100755' else '644', f'{oid}-{mtime}')
+
+    def cat_blobs(self, items):
+        """(item, content) for each item (path, mode, blob id, ...) in order,
+        read with one git cat-file --batch."""
+        if not items:
+            return
+        cat = subprocess.Popen(['git', '-C', self.repo, 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # Requests are written by a thread while answers are read here, so
+        # neither pipe fills up.
+        import threading
+        feeder = threading.Thread(target=lambda: (cat.stdin.write(''.join(it[2] + '\n' for it in items).encode()),
+                                                  cat.stdin.close()))
+        feeder.start()
+        try:
+            for it in items:
+                header = cat.stdout.readline().split()
+                if len(header) != 3 or header[1] != b'blob':
+                    raise WtError(f'git cat-file {it[2]} ({it[0]}) gave {header!r}')
+                data = cat.stdout.read(int(header[2]))
+                cat.stdout.read(1)
+                yield it, data
+        finally:
+            feeder.join()
+            if cat.wait():
+                raise WtError(f'git cat-file --batch failed ({cat.returncode})')
 
     def store_object(self, mode, oid, data, mtime):
-        """Add blob OID with MODE to the store (no-op when present): written to
-        a temporary name, mode and mtime set, then renamed; never changed
-        after (every layer shares its inode)."""
-        path = self.object_path(mode, oid)
+        """Add blob OID with MODE and MTIME to the store (no-op when present),
+        always created fresh from the blob's content with the engine's
+        metadata only (mode from git, MTIME, no xattrs): written to a
+        temporary name in the store, then renamed; never changed after
+        (every layer shares its inode)."""
+        path = self.object_path(mode, oid, mtime)
         if os.path.exists(path):
             return path
         os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
@@ -507,25 +527,32 @@ class Chain:
         os.rename(tmp, path)
         return path
 
-    def blob_time(self, oid, fallback):
-        """The committer time (ns) of the first commit on the published
-        first-parent line that introduced blob OID; FALLBACK (the layer's own
-        commit time) for a blob the line does not have. An object keeps this
-        one mtime in every layer that links it; an import measures the real
-        mtimes (a file older than in its old view stays in the upper)."""
-        if self._blob_times is None:
-            self._blob_times = {}
-            if self.published():
-                out = self.git('log', '--first-parent', '--reverse', '--root', '--raw', '--no-abbrev', '--no-renames',
-                               '--format=@%ct', self.ref)
-                t = 0
-                for line in out.splitlines():
-                    if line.startswith('@'):
-                        t = int(line[1:]) * 10**9
-                    elif line.startswith(':'):
-                        new = line.split()[3]
-                        self._blob_times.setdefault(new, t)
-        return self._blob_times.get(oid, fallback)
+    def path_times(self, commit):
+        """path -> mtime (ns) the engine defines for each path at COMMIT: the
+        committer time of the last commit on COMMIT's first-parent line that
+        changed the path (merges compared with their first parent). Along a
+        line it never decreases, and it increases when the content changes,
+        also when a change is reverted (a time per blob would give a reverted
+        file its old time back, older than outputs built from the change)."""
+        if commit in self._path_times:
+            return self._path_times[commit]
+        out = subprocess.run(['git', '-C', self.repo, 'log', '--first-parent', '--reverse', '--diff-merges=first-parent',
+                              '--root', '--raw', '-z', '--no-abbrev', '--no-renames', '--format=%x01%ct', commit],
+                             capture_output=True, check=True).stdout
+        times = {}
+        for chunk in out.split(b'\x01')[1:]:
+            tokens = chunk.split(b'\0')
+            t = int(tokens[0]) * 10**9
+            i = 1
+            while i < len(tokens) - 1:
+                tok = tokens[i].lstrip(b'\n')
+                if tok.startswith(b':'):
+                    times[tokens[i + 1].decode('utf-8', 'surrogateescape')] = t
+                    i += 2
+                else:
+                    i += 1
+        self._path_times[commit] = times
+        return times
 
     def real_bytes(self):
         """Disk bytes of the layers and the blob store, each inode once."""
@@ -583,6 +610,22 @@ class Chain:
         for g in gitlinks:
             if any(q.startswith(g + '/') for q in view):
                 problems.append(f'{g}: gitlink directory is not empty in the view')
+        # The metadata the engine defines for a regular file (D3): exactly
+        # the mode git names, no extended attributes, and an mtime not older
+        # than the path's last change at OID (path_times).
+        times = self.path_times(oid)
+        for p, (m, _) in want.items():
+            v = view.get(p)
+            if m not in ('100644', '100755') or v is None or v[0] != 'f':
+                continue
+            st = os.lstat(v[1])
+            if stat.S_IMODE(st.st_mode) != (0o755 if m == '100755' else 0o644):
+                problems.append(f'{p}: mode {oct(stat.S_IMODE(st.st_mode))} differs from {m}')
+            xattrs = os.listxattr(v[1], follow_symlinks=False)
+            if xattrs:
+                problems.append(f'{p}: extended attributes {sorted(xattrs)[:3]}')
+            if p in times and st.st_mtime_ns < times[p]:
+                problems.append(f'{p}: mtime {st.st_mtime_ns} is older than its last change {times[p]}')
         if not problems:
             paths = [p for p in (want if content_paths is None else content_paths)
                      if p in want and want[p][0] != '160000']
@@ -599,8 +642,17 @@ class Chain:
                 problems.append(f'gitlink ids recorded in the layer {sorted(set(recorded.items()) ^ set(want_links.items()))[:3]} '
                                 'differ from the tree')
         if problems:
+            # The first 4, plus the first of every other kind (the word after
+            # the path), so one kind of problem cannot hide the others.
+            shown = problems[:4]
+            kinds = {q.split(': ', 1)[-1].split(' ', 1)[0] for q in shown}
+            for q in problems[4:]:
+                k = q.split(': ', 1)[-1].split(' ', 1)[0]
+                if k not in kinds:
+                    kinds.add(k)
+                    shown.append(q)
             raise WtError(f'layers do not equal tree {oid[:12]}: {len(problems)} differences, '
-                          f'e.g. {problems[:4]}')
+                          f'e.g. {shown}')
         return len(want)
 
     def add_layer(self, below, lname, src, dst):
@@ -876,6 +928,8 @@ class Chain:
             # Blob objects no layer links any more (only the store holds them),
             # and objects a build left half-written.
             drop_objects = 0
+            if args.apply:
+                self.sweep_relink()  # a killed dedup's staged link holds an object
             objects = os.path.join(self.root, 'objects')
             for dirpath, _, filenames in os.walk(objects):
                 for n in filenames:
@@ -895,17 +949,39 @@ class Chain:
         finally:
             os.close(fd)
 
+    def relink_dir(self):
+        """Where dedup stages its links: in the store's root, never inside a
+        layer, so a name made before a crash is never visible in a view."""
+        return os.path.join(self.root, '.relink')
+
+    def sweep_relink(self):
+        """Remove links a killed dedup left staged (the startup sweep of dedup
+        and gc)."""
+        d = self.relink_dir()
+        gone = 0
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                os.remove(os.path.join(d, n))
+                gone += 1
+        return gone
+
     def op_dedup(self, args):
-        """Re-link existing layers onto the blob store (layers built before
-        it hold their own copy of every file): each regular file of a complete
-        layer becomes a hard link to the object of its blob id and mode, as
-        the layer's commit tree names them (the layer was verified against it
-        when built); a missing object takes the file itself. No content
-        changes; every chain is verified after. -apply performs it."""
+        """Re-link existing layers onto the blob store (layers built before it
+        hold their own copy of every file, with whatever metadata they got).
+        Each regular file of a complete layer whose content hashes to the blob
+        its layer's commit names (hashed before anything is changed; a file
+        that does not is left alone and reported) becomes a hard link to the
+        object (mode, blob, path_times at the layer's commit). A missing object
+        is created fresh from git's blob, never by adopting the old inode, so
+        no old mode, mtime or xattr reaches the store. The link is made under
+        .relink/ in the store root and renamed over the file: a crash leaves
+        at most a staged link outside every layer, swept by the next dedup or
+        gc. Every chain is verified after. -apply performs it."""
         fd = self.lock()
         try:
+            swept = self.sweep_relink() if args.apply else 0
             before = self.real_bytes()
-            relinked = adopted = 0
+            plan = []  # (file, mode, blob, mtime)
             for e in sorted(os.listdir(self.layer_dir(''))):
                 if e.endswith('.json') or e.startswith('.'):
                     continue
@@ -913,6 +989,8 @@ class Chain:
                 if rec is None:
                     continue
                 entries, _ = tree_index(self.repo, rec['to'])
+                times = self.path_times(rec['to'])
+                stamp = int(self.git('show', '-s', '--format=%ct', rec['to']).strip()) * 10**9
                 top = self.layer_dir(e)
                 for dirpath, _, filenames in os.walk(top):
                     for n in filenames:
@@ -924,22 +1002,29 @@ class Chain:
                         m, oid = entries[p]
                         if m not in ('100644', '100755'):
                             continue
-                        obj = self.object_path(m, oid)
-                        if os.path.exists(obj):
-                            if os.path.samefile(obj, full):
-                                continue
-                            relinked += 1
-                            if args.apply:
-                                tmp = f'{full}.dedup-{os.getpid()}'
-                                os.link(obj, tmp)
-                                os.rename(tmp, full)
-                        else:
-                            adopted += 1
-                            if args.apply:
-                                os.makedirs(os.path.dirname(obj), mode=0o755, exist_ok=True)
-                                os.link(full, obj)
-            out = [{'relinked': relinked, 'adopted': adopted, 'bytes_before': before}]
+                        t = times.get(p, stamp)
+                        obj = self.object_path(m, oid, t)
+                        if os.path.exists(obj) and os.path.samefile(obj, full):
+                            continue
+                        plan.append((full, m, oid, t))
+            # Hashed first: nothing is relinked onto a blob its file does not hold.
+            hashes = hash_paths([x[0] for x in plan], self.repo)
+            mismatched = [x[0] for x, h in zip(plan, hashes) if h != x[2]]
+            plan = [x for x, h in zip(plan, hashes) if h == x[2]]
+            missing = list({(m, oid, t): (full, m, oid, t) for full, m, oid, t in plan
+                            if not os.path.exists(self.object_path(m, oid, t))}.values())
+            out = [{'relinked': len(plan), 'created': len(missing), 'mismatched': len(mismatched),
+                    'mismatched_files': mismatched[:20], 'swept': swept, 'bytes_before': before}]
             if args.apply:
+                for (_, m, oid, t), data in self.cat_blobs(missing):
+                    self.store_object(m, oid, data, t)
+                os.makedirs(self.relink_dir(), mode=0o700, exist_ok=True)
+                staged = os.path.join(self.relink_dir(), f'link-{os.getpid()}')
+                for full, m, oid, t in plan:
+                    os.link(self.object_path(m, oid, t), staged)
+                    if self.fault == 'dedup-kill-after-link':
+                        os.kill(os.getpid(), 9)
+                    os.rename(staged, full)
                 out[0]['bytes_after'] = self.real_bytes()
         finally:
             os.close(fd)

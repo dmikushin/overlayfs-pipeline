@@ -185,6 +185,12 @@ Agents' development trees. Ownership split: the service owns the lowers, the cal
 
 Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]` and the user reaper timer (`worktree reaper install`); project-specific operations scripts do not belong in this repository.
 
+### Layer blob store
+
+- Every regular file of a layer is a hard link to `<worktree_layers>/<project>/objects/<644|755>/<blob>-<mtime ns>`. An object is created only from git's blob content, with mode 0644/0755 from git, no xattrs, and the mtime the engine defines for the path: the committer time of the last commit on the layer commit's first-parent line that changed it (merges against their first parent). A delta layer also writes a path whose blob is unchanged but whose last change differs, so every commit's view shows exactly its own times, and a reverted file is never older than the change it reverts.
+- `wtchain -op dedup [-apply]` (operator) relinks layers built before the store: every file is hashed first (a file whose content is not its blob is left alone and listed as `mismatched`), missing objects are created fresh from git, and each link is staged under `<project>/.relink/` and renamed over the file, so a killed dedup never leaves a name inside a layer; the next dedup or `gc -apply` sweeps `.relink/`. Every chain is verified after.
+- `verify` also checks each regular file's metadata: the exact mode, no xattrs, and an mtime not older than the path's last change.
+
 ### Worktree mount protections and the reaper (engine goals slice 1)
 
 - **Mount options** (fork `third_party/fuse-overlayfs`), set on every worktree mount and proven by the self-test:

@@ -7004,6 +7004,128 @@ def review_e3_durable(tmp):
         f.finish()
 
 
+def _wtmod():
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import importlib
+    return importlib.import_module('worktree')
+
+
+def _commit_at(f, change, msg, when):
+    """A commit on the published line with committer time WHEN (s)."""
+    change(f.user)
+    f.git(f.user, 'add', '-A')
+    r = subprocess.run(['git', '-C', f.user, 'commit', '-q', '-m', msg], env=dict(f.genv, GIT_COMMITTER_DATE=f'@{when} +0000'),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    f.git(f.user, 'push', '-q', str(f.canonical), 'HEAD:refs/heads/published')
+    return f.git(f.user, 'rev-parse', 'HEAD')
+
+
+def _layer_files(f, layers):
+    """(layer name, path, full) of every regular file of LAYERS but whiteouts."""
+    for l in layers:
+        top = f.layers / 'layers' / l
+        for p in top.rglob('*'):
+            if p.is_file() and not p.is_symlink() and not p.name.startswith('.wh.'):
+                yield l, str(p.relative_to(top)), p
+
+
+@scenario
+def review_mtime_revert(tmp):
+    """Review of a7ce960 (gpt-5.6-sol), the mtime rule objects are keyed by: a path's mtime is the committer time of its last change on the line, so a reverted file is not older than the change before it."""
+    f = WorktreeFixture(tmp)
+    wt = _wtmod()
+    try:
+        b0 = int(f.git(f.user, 'show', '-s', '--format=%ct', f.base))
+        c1 = _commit_at(f, lambda u: (u / 'top.txt').write_text('X\n'), 'change top', b0 + 100)
+        c2 = _commit_at(f, lambda u: (u / 'top.txt').write_text('top\n'), 'revert top', b0 + 200)
+        views = {}
+        for c in (c1, c2):
+            info = f.chain('ensure', '-base', c)[0]
+            view = wt.merged_view([str(f.layers / 'layers' / l) for l in reversed(info['layers'])])
+            views[c] = os.lstat(view['top.txt'][1]).st_mtime_ns
+        assert views[c1] == (b0 + 100) * 10**9 and views[c2] == (b0 + 200) * 10**9, views
+        print('PASS: mtimes: top.txt changed at +100 s and reverted at +200 s shows +100 s, then +200 s (never its old time)', flush=True)
+        assert all(r['verify'] == 'ok' for r in f.chain('verify'))
+    finally:
+        f.finish()
+
+
+@scenario
+def review_d1_d3_dedup(tmp):
+    """Review of a7ce960 (gpt-5.6-sol). D1: dedup creates every object fresh from git with the engine's metadata (mode from git, the path's last-change mtime, no xattrs), never adopting a legacy inode, and hashes every file before relinking it. D3: verify fails on a wrong mode, an xattr or an mtime older than the path's last change. D2: a dedup killed between link and rename leaves no name in any layer or in a real mount (also after a remount); the next dedup sweeps it."""
+    f = WorktreeFixture(tmp)
+    try:
+        c2 = _commit_at(f, lambda u: (u / 'top.txt').write_text('changed\n'), 'change top',
+                        int(f.git(f.user, 'show', '-s', '--format=%ct', f.base)) + 100)
+        f.wt('create', 'b')
+        b = f.path('b')
+        chain = f.chain('ensure', '-base', c2)[0]
+        layers = chain['layers']
+        objects = f.layers / 'objects'
+        # Legacy layers: each file its own inode, mode 0664/0775, an xattr,
+        # and an mtime of its own (run.sh's older than its last change).
+        legacy = {}
+        for l, p, full in _layer_files(f, layers):
+            st = full.stat()
+            copy = full.with_name(full.name + '.legacy')
+            copy.write_bytes(full.read_bytes())
+            os.chmod(copy, stat.S_IMODE(st.st_mode) | 0o020)
+            os.setxattr(copy, 'user.legacy', b'x')
+            os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns - (10**9 if p == 'run.sh' else -10**9)))
+            os.rename(copy, full)
+            legacy[(l, p)] = full.stat().st_ino
+        shutil.rmtree(objects)
+        vr = f.p.cli('wtchain', '-project', f.name, '-op', 'verify')
+        assert vr.returncode != 0 and 'differs from 100644' in vr.stderr and 'extended attributes' in vr.stderr \
+            and 'is older than its last change' in vr.stderr, vr.stderr[-600:]
+        print('PASS: D3: verify fails on legacy metadata (mode, xattr, an mtime older than the last change)', flush=True)
+        # Hashed before anything changes: a file whose content is not its blob is left alone.
+        bad_l, bad_p, bad = next((l, p, x) for l, p, x in _layer_files(f, layers) if p == 'top.txt')
+        good = bad.read_bytes()
+        bad.write_bytes(b'XXX\n' if len(good) == 4 else b'X' * len(good))
+        plan = f.chain('dedup')[0]
+        assert plan['mismatched'] == 1 and plan['mismatched_files'][0].endswith('top.txt'), plan
+        bad.write_bytes(good)
+        os.utime(bad, ns=(0, os.stat(bad).st_mtime_ns))
+        # D2: killed between the link and the rename, with b mounted.
+        r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', 'dedup', '-apply'],
+                           env=dict(f.p.env, WTP_TEST_FAULT='dedup-kill-after-link'), capture_output=True, text=True)
+        assert r.returncode != 0, (r.returncode, r.stdout, r.stderr[-300:])
+        assert len(os.listdir(f.layers / '.relink')) == 1, os.listdir(f.layers / '.relink')
+        tree = set(f.git(f.user, 'ls-tree', '-r', '-t', '--name-only', c2).split('\n'))
+        for l in layers:
+            top = f.layers / 'layers' / l
+            extra = [str(p.relative_to(top)) for p in top.rglob('*')
+                     if not p.name.startswith('.wh.') and str(p.relative_to(top)) not in tree]
+            assert not extra, (l, extra)
+        def names(root):
+            return {str(p.relative_to(root)) for p in root.rglob('*') if '.git' not in p.relative_to(root).parts}
+        assert names(b) <= tree, names(b) - tree
+        f.wt('remount', 'b')
+        assert names(b) <= tree, names(b) - tree
+        print('PASS: D2: a dedup killed between link and rename leaves no name in any layer nor in the mount, also after a remount', flush=True)
+        out = f.chain('dedup', '-apply')
+        assert out[0]['swept'] == 1 and out[0]['mismatched'] == 0 and all(x['verify'] == 'ok' for x in out[1:]), out
+        assert not os.listdir(f.layers / '.relink')
+        store_inos = {o.stat().st_ino for o in objects.rglob('*') if o.is_file()}
+        assert not store_inos & set(legacy.values()), 'a legacy inode was adopted into the store'
+        for l, p, full in _layer_files(f, layers):
+            st = full.stat()
+            rec = json.loads((f.layers / 'layers' / f'{l}.json').read_text())
+            last = int(f.git(f.user, 'log', '-1', '--first-parent', '--format=%ct', rec['to'], '--', p)) * 10**9
+            mode = 0o755 if p == 'run.sh' else 0o644
+            assert stat.S_IMODE(st.st_mode) == mode and not os.listxattr(full) and st.st_mtime_ns == last, \
+                (l, p, oct(st.st_mode), os.listxattr(full), st.st_mtime_ns, last)
+            assert st.st_ino in store_inos, (l, p)
+        assert f.git(b, 'status', '--porcelain') == '' and (b / 'top.txt').read_text() == 'changed\n'
+        print(f'PASS: D1: {len(legacy)} legacy files relinked onto fresh objects (mode from git, last-change mtime, no xattrs, '
+              'no legacy inode in the store); verify ok; the mount reads the same', flush=True)
+    finally:
+        f.finish()
+
+
 
 @scenario
 def trash_alias_copy(tmp):
