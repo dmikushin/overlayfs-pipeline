@@ -95,8 +95,8 @@ def run_git(repo, *args, check=True, input=None, env=None):
 # None of these operations is journaled: each is idempotent on rerun (R4 in
 # REPORT.md), and the test review_store_kill_points kills at every point
 # listed here and checks the rerun ends complete with nothing left over.
-STORE_KILL_POINTS = ('store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link', 'gc-record',
-                     'gc-object')
+STORE_KILL_POINTS = ('store-op-mark', 'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link',
+                     'gc-record', 'gc-object')
 
 
 def proc_start(pid):
@@ -116,14 +116,17 @@ def fsync_dir(path):
         os.close(d)
 
 
-def write_json(path, obj):
-    """Replace PATH atomically."""
+def write_json(path, obj, kill_at=False):
+    """Replace PATH atomically. KILL_AT (test hook): SIGKILL once the
+    temporary is written."""
     tmp = f'{path}.tmp-{os.getpid()}'
     with open(tmp, 'w') as f:
         json.dump(obj, f, sort_keys=True)
         f.write('\n')
         f.flush()
         os.fsync(f.fileno())
+    if kill_at:
+        os.kill(os.getpid(), 9)
     os.rename(tmp, path)
     # The rename itself is durable only once the directory is synced.
     d = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
@@ -1011,7 +1014,8 @@ class Chain:
     def op_started(self, op):
         """Mark a store operation (build, dedup, gc) as running: a mark left
         behind means it was killed, and recover then verifies every chain."""
-        write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()})
+        write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()},
+                   kill_at=self._kill_at == 'store-op-mark')
 
     def op_finished(self):
         p = os.path.join(self.root, '.store-op.json')
@@ -1031,11 +1035,17 @@ class Chain:
         fd = self.lock()
         try:
             mark = os.path.join(self.root, '.store-op.json')
-            if not os.path.exists(mark):
+            # A kill inside write_json of the mark itself leaves only its
+            # temporary: an operation was starting, so it counts as killed.
+            temps = [n for n in os.listdir(self.root) if n.startswith('.store-op.json.tmp-')]
+            for n in temps:
+                os.remove(os.path.join(self.root, n))
+            if not os.path.exists(mark) and not temps:
                 return [{'killed_op': None}]
-            killed = json.load(open(mark)).get('op')
+            killed = json.load(open(mark)).get('op') if os.path.exists(mark) else 'starting'
             out = {'killed_op': killed, 'verified': len(self.verify_chains())}
-            os.remove(mark)
+            if os.path.exists(mark):
+                os.remove(mark)
             print(f'worktree service: recover: killed_op={killed} verified={out["verified"]}', file=sys.stderr)
             return [out]
         finally:

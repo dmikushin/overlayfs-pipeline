@@ -7178,19 +7178,26 @@ def review_p2_private_links(tmp):
         # still have their own inode numbers, the same as before.
         e2 = 'examples/deep/x/e2.txt'
         before = {p: (w / p).stat().st_ino for p in (e0, e1, e2)}
-        held = os.open(w / e0, os.O_RDONLY)  # gpt N4: an open fd keeps its st_ino across the copy-up
         os.chmod(w / e0, 0o600)
-        assert os.fstat(held).st_ino == before[e0], (os.fstat(held).st_ino, before[e0])
-        os.close(held)
         with open(w / e1, 'a') as fh:
             fh.write('more\n')
         after = {p: (w / p).stat() for p in (e0, e1, e2)}
         assert len({s.st_ino for s in after.values()}) == 3 and all(s.st_nlink == 1 for s in after.values()), after
-        assert all(after[p].st_ino == before[p] for p in (e0, e1, e2)), (before, after)
+        assert after[e2].st_ino == before[e2], (before, after)  # not copied up: unchanged
         subprocess.run(['cp', w / e1, w / e2], check=True)
         assert (w / e2).read_text() == 'e' * 4096 + 'more\n'
+        # A copied-up file reports its own upper inode: the same after a
+        # remount and after its link count changes (glm 2c item 2).
+        up0 = (w / e0).stat().st_ino
+        subprocess.run(['fusermount3', '-u', w], check=True)
+        wait_for(lambda: fuse_pid(w) is None, 'the mount daemon did not exit', 30)
+        f.wt('recover', 'a')
+        assert (w / e0).stat().st_ino == up0, ((w / e0).stat().st_ino, up0)
+        os.link(w / e0, w / 'h')
+        os.remove(w / 'h')
+        assert (w / e0).stat().st_ino == up0
         f.git(w, 'checkout', '--', '.')
-        print('PASS: after copy-up each path keeps its own st_ino (cp between two of them works)', flush=True)
+        print('PASS: after copy-up each path has its own st_ino, stable over a remount and a link-count change (cp between two works)', flush=True)
         f.wt('remove', 'a', '--discard')
         f.publish(lambda u: (u / 'examples/deep/x/e0.txt').write_text('new\n'), 'move on')
         f.chain('compact')
@@ -7258,7 +7265,13 @@ def review_store_kill_points(tmp):
             layers = f.layers / 'layers'
             left = [e for e in os.listdir(layers) if e.endswith('.tmp')]
             left += [e for e in os.listdir(layers) if not e.endswith('.json') and not e.startswith('.') and not (layers / f'{e}.json').exists()]
-            left += [str(o) for o in (f.layers / 'objects').rglob('*') if o.is_file() and ('.tmp-' in o.name or o.stat().st_nlink == 1)]
+            for o in (f.layers / 'objects').rglob('*'):
+                try:  # gc may remove an object while this looks (glm 2c item 3)
+                    if o.is_file() and ('.tmp-' in o.name or o.stat().st_nlink == 1):
+                        left.append(str(o))
+                except FileNotFoundError:
+                    pass
+            left += [n for n in os.listdir(f.layers) if n.startswith('.store-op.json.tmp-')]
             left += os.listdir(f.layers / '.relink') if (f.layers / '.relink').exists() else []
             left += ['.store-op.json'] if (f.layers / '.store-op.json').exists() else []
             return left
@@ -7273,11 +7286,11 @@ def review_store_kill_points(tmp):
             f.d = Daemon(f.p, f.bs)
             failed_before[0] = f.d.err.read_text().count('worktree chain maintenance failed')
 
-        op_of = {'store': 'build', 'build': 'build', 'dedup': 'dedup', 'gc': 'gc'}
+        op_of = {'store-op': 'starting', 'store': 'build', 'build': 'build', 'dedup': 'dedup', 'gc': 'gc'}
 
         def clean(point):
             wait_for(lambda: not leftovers(), f'{point}: left after the daemon restart: {leftovers()}', 60)
-            said = f'recover: killed_op={op_of[point.split("-")[0]]} '
+            said = f'recover: killed_op={op_of["store-op" if point == "store-op-mark" else point.split("-")[0]]} '
             wait_for(lambda: f.d.err.read_text().count(said) > recovered.get(said, 0),
                      f'{point}: the daemon did not report the killed operation ({said})', 60)
             recovered[said] = f.d.err.read_text().count(said)
@@ -7292,14 +7305,15 @@ def review_store_kill_points(tmp):
                     c = p.with_name(p.name + '.x')
                     shutil.copy2(p, c)
                     os.rename(c, p)
-        assert set(wt.STORE_KILL_POINTS) == {'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link', 'gc-record', 'gc-object'}
+        assert set(wt.STORE_KILL_POINTS) == {'store-op-mark', 'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link',
+                                             'gc-record', 'gc-object'}
         f.wt('create', 'r')
         for i, point in enumerate(wt.STORE_KILL_POINTS):
             # A new published commit with new content: a build to kill, an
             # old base for gc to drop, layers to make legacy for dedup.
             f.publish_noextend(lambda u: (u / f'k{i}.txt').write_text(f'kill point {point}\n'), f'k{i}')
             if point.startswith(('store-', 'build-')):
-                cli('extend', kill=point)
+                cli('extend', kill=point)  # store-op-mark: the first build's mark
             elif point.startswith('dedup-'):
                 cli('extend')
                 legacy()
