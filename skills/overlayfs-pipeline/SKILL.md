@@ -182,6 +182,18 @@ Agents' development trees. Ownership split: the service owns the lowers, the cal
 
 Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]` and the user reaper timer (`worktree reaper install`); project-specific operations scripts do not belong in this repository.
 
+### Store lost (R7) and worktree removal (R3)
+
+- `init` writes a store id into the backend (`<root>/.store-id`) and the state (`<state>/store-id`). Before it listens, the daemon compares them. On a mismatch (the store's tmpfs was cleared, e.g. a reboot) it:
+  - writes `<state>/store-lost.json` (time, affected projects, pending re-seeds) and `<state>/store-lost-at`;
+  - resets the state that pointed into the store (head, admissions, leases, mount points);
+  - reads the quota;
+  - writes the new id last (a daemon killed at any step repeats the recovery).
+- While a project is being re-seeded, every request to it ends with 75 naming the cause and the time, before anything runs: no landing enters the train and no rejection log is written. The daemon re-seeds each project's published tip as `up` does, then the maintenance rebuilds its worktree layers. A failed re-seed keeps the gate with its reason until an operator's `up -f FILE`.
+- `quota_bytes` (set by `provision.sh -q`) is re-applied by the unit at every start. With `user_quota=required`, a quota that reads no limit fails closed with 75.
+- `worktree ls` lists each worktree a loss took as `lost (store cleared at T)` with its path and HEAD; `worktree remove NAME` unregisters it.
+- `worktree remove` without `--discard` refuses (75) while the worktree is unmounted and its upper exists. Before any unregistration an unsaved HEAD is kept as `refs/overlayfs-pipeline/lost/<name>` in the user's repository.
+
 ### Layer blob store
 
 - Every regular file of a layer is a hard link to `<worktree_layers>/<project>/objects/<644|755>/<blob>-<mtime ns>`. An object is created only from git's blob content, with mode 0644/0755 from git, no xattrs, and the mtime the engine defines for the path: the committer time of the last commit on the layer commit's first-parent line that changed it (merges against their first parent). A delta layer also writes a path whose blob is unchanged but whose last change differs, so every commit's view shows exactly its own times, and a reverted file is never older than the change it reverts.
