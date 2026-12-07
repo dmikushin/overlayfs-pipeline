@@ -78,6 +78,15 @@ func measure(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) (headro
 		if err != nil {
 			return h, fmt.Errorf("space check: read user quota of uid %d on %s (user_quota=%s): %w", os.Getuid(), cfg.Root, cfg.UserQuota, err)
 		}
+		if os.Getenv("BUILD_SNAPSHOTTER_TEST_QUOTA_LIMIT_ZERO") != "" {
+			limit = 0 // test hook: the quota as a reboot leaves it on tmpfs
+		}
+		if limit == 0 && cfg.UserQuota == "required" && cfg.QuotaBytes > 0 {
+			// B9: the configured quota is gone (a tmpfs quota does not
+			// survive a reboot); "no limit" is not read as unlimited.
+			return h, refusal{fmt.Errorf("space check: the user quota of uid %d on %s reads no limit, but quota_bytes=%d is configured "+
+				"(a tmpfs quota is lost at reboot): restart the unit, which re-applies it with setquota", os.Getuid(), cfg.Root, cfg.QuotaBytes)}
+		}
 		h.QuotaChecked, h.QuotaLimit, h.QuotaUsed = true, limit, used
 	}
 	if cfg.MaxBackendBytes != 0 && sn != nil {

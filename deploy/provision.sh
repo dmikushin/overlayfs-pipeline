@@ -95,7 +95,7 @@ if ! "${S[@]}" test -e "$config"; then
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
-        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required "${paths[@]}" ${layers:+-worktree-layers "$layers"} >/dev/null
+        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${paths[@]}" ${layers:+-worktree-layers "$layers"} >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"
@@ -105,7 +105,8 @@ fi
 
 # Own quota: admission (space.go) reads the service's quota, so agents'
 # files cannot starve landings and landings cannot fill the agents' quota.
-# The quota is set on the filesystem that holds the store.
+# The quota is set on the filesystem that holds the store (and again by the
+# unit at every start: a tmpfs quota does not survive a reboot).
 quotafs=$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")
 "${S[@]}" setquota -u "$name" 0 "$quota" 0 0 "$quotafs"
 
@@ -113,7 +114,7 @@ unit=/etc/systemd/system/$name.service
 # The layers line is kept only when worktree layers are configured.
 layers_sed=(-e "s|@LAYERS@|$layers|g")
 [[ -n $layers ]] || layers_sed=(-e "/@LAYERS@/d")
-rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" "${layers_sed[@]}" "$here/overlayfs-pipeline.service")
+rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" -e "s|@QUOTA_KIB@|$quota|g" -e "s|@QUOTAFS@|$quotafs|g" "${layers_sed[@]}" "$here/overlayfs-pipeline.service")
 if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
     printf '%s\n' "$rendered" | "${S[@]}" tee "$unit" >/dev/null
     "${S[@]}" systemctl daemon-reload

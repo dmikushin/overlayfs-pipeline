@@ -104,7 +104,11 @@ type Config struct {
 	// this long after it was last received, even when the published tip no
 	// longer uses it (landings in flight still may).
 	ModulePinRetentionSeconds int `json:"module_pin_retention_seconds"`
-	path                      string
+	// QuotaBytes is the service's configured user quota (provision.sh -q);
+	// the unit re-applies it at start. With user_quota=required a limit of 0
+	// read while this is set fails closed (a tmpfs quota is lost at reboot).
+	QuotaBytes uint64 `json:"quota_bytes,omitempty"`
+	path       string
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"
@@ -318,6 +322,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.ModulePinRetentionSeconds, "module-pin-retention", 7*24*3600, "seconds a submodule commit the published tip does not use stays pinned")
 	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
+	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	var protect, projectPaths, allowedMounts stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
@@ -366,6 +371,10 @@ func initPipeline(args []string) error {
 		if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0700); err != nil {
 			return fmt.Errorf("init: create log directory: %w", err)
 		}
+	}
+	// R7: the store's identity, compared by the daemon at every start.
+	if err := writeStoreID(&cfg); err != nil {
+		return fmt.Errorf("init: %w", err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

@@ -18,6 +18,9 @@ RuntimeDirectoryMode=0750
 # after a reboot; recreate its directories (privileged: the store's root is
 # root-owned).
 ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
+# The service's quota (provision.sh -q): a tmpfs quota does not survive a
+# reboot, so it is applied again at every start (B9).
+ExecStartPre=+/usr/bin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
 # Worktree layers (provision.sh -L): setgid in the clients' group, recreated
 # when on tmpfs; without setgid a client's mount fails with EACCES.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@

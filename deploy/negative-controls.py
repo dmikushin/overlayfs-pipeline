@@ -396,6 +396,13 @@ MUTANTS = {
     # Slice R7: R3a/R3b.
     'r3a_check_only_mounted': ('worktree.py', "        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):", "        if False:", ['review_r3_remove_unmounted']),
     'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return None\n        head = ", "        admin, _ = self.registration(wt)\n        if True:\n            return None\n        head = ", ['review_r3_remove_unmounted']),
+    # Slice R7: store lost.
+    'r7_no_recovery': ('daemon.go', "	reseed, err := recoverStore(cfg)\n", "	reseed, err := []string(nil), error(nil)\n", ['review_r7_store_lost', 'review_r7_recovery_kill_points']),
+    'r7_no_gate': ('daemon.go', "		if reason := gateReason(name); reason != \"\" {", "		if reason := \"\"; reason != \"\" {", ['review_r7_store_lost']),
+    'r7_no_reseed': ('daemon.go', "		go reseedAfterLoss(ctx, cfg, self, reseed)\n", "		_ = reseed\n", ['review_r7_store_lost', 'review_r7_recovery_kill_points']),
+    'r7_up_keeps_gate': ('daemon.go', "		clearSeededGates(ctx, cfg)\n", "", ['review_r7_store_lost']),
+    'r7_quota_zero_unlimited': ('space.go', "		if limit == 0 && cfg.UserQuota == \"required\" && cfg.QuotaBytes > 0 {", "		if false {", ['review_r7_quota_fails_closed']),
+    'r7_lost_not_listed': ('worktree.py', "                for n, path, head in c.lost():", "                for n, path, head in []:", ['review_r7_lost_worktrees_listed']),
 }
 
 

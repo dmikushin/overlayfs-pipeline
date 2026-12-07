@@ -7339,6 +7339,132 @@ def review_p3_fuse_mount_limit(tmp):
         f.finish()
 
 
+def lose_store(f, extra=()):
+    """A reboot of the store's tmpfs: the daemon dies, every mount under the
+    fixture goes, the backend, view and warm trees (and EXTRA) are emptied;
+    the state, the projects and the canonical repositories stay."""
+    f.d.proc.kill()
+    f.d.proc.wait()
+    with open('/proc/self/mountinfo') as fh:
+        points = sorted((l.split()[4] for l in fh if l.split()[4].startswith(str(f.tmp) + '/')), key=len, reverse=True)
+    for mp in points:
+        subprocess.run(['fusermount3', '-u', '-z', mp], capture_output=True)
+        subprocess.run(['umount', '-l', mp], capture_output=True)
+    for d in [f.p.backend, f.p.view, *extra]:
+        subprocess.run(['rm', '-rf', str(d)], check=True)
+    f.p.view.mkdir()
+
+
+@scenario
+def review_r7_store_lost(tmp):
+    """R7: the store lost (tmpfs cleared) while the state survives. Before it listens the daemon detects it, records the loss, gates the project: land and exec end with 75 naming the cause and time, no landing enters the train and no rejection log is written; it re-seeds the published tip by itself and the gate goes; a seed that fails keeps the gate with its reason until an operator's up."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    hold = f.io('q') / 'reseed-hold'  # the seed sees project q's test I/O volume
+    fail = f.io('q') / 'reseed-fail'
+    src = f.source('q', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
+    file, _ = f.yml('q')
+    f.io('q').mkdir(parents=True, exist_ok=True)
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    f.name, f.canonical = 'q', f.projects / 'q.git'
+    f.user = f.tmp / 'user-q'
+    subprocess.run(['git', 'clone', '-q', f.canonical, f.user], env=f.genv, check=True)
+    good(f.run_land(f.side('src/a.c', 'a2\n', 'before the loss'), 'src/a.c'))
+    published = f.main()
+    hold.touch()
+    lose_store(f, [f.tmp / 'warm-q'])
+    f.d = Daemon(f.p, f.bs)
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    rejected = f.projects / 'q.rejected'
+    before = sorted(rejected.glob('*.log')) if rejected.exists() else []
+    r = f.run_land(f.side('src/b.c', 'b2\n', 'during the re-seed'), 'src/b.c')
+    assert r.returncode == 75 and 'store was lost at' in r.stderr and 're-seeding' in r.stderr, (r.returncode, r.stderr[-400:])
+    r2 = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r2.returncode == 75 and 'store was lost' in r2.stderr, (r2.returncode, r2.stderr[-300:])
+    assert (sorted(rejected.glob('*.log')) if rejected.exists() else []) == before, 'a rejection log was written'
+    assert f.main() == published and not f.depth()
+    record = json.loads((f.p.state / 'store-lost.json').read_text())
+    assert 'q' in record['pending'] and record['time'], record
+    print('PASS: store lost: land and exec end with 75 naming the cause and time; no landing entered the train, no rejection log', flush=True)
+    hold.unlink()
+    wait_for(lambda: f.p.cli('generation', '-project', 'q').returncode == 0, 'the re-seed did not bring the generation back', 120)
+    wait_for(lambda: f.run_land(f.side('src/b.c', 'b3\n', 'after'), 'src/b.c').returncode == 0, 'land after the re-seed', 60)
+    assert f.main() != published and not (f.p.state / 'store-lost.json').exists()
+    print('PASS: the daemon re-seeded the published tip by itself; the gate went; landing works again', flush=True)
+    # A re-seed that fails keeps the gate, with its reason, until an operator's up.
+    fail.touch()
+    lose_store(f, [f.tmp / 'warm-q'])
+    f.d = Daemon(f.p, f.bs)
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    wait_for(lambda: (f.p.state / 'store-lost.json').exists() and 'q' in json.loads((f.p.state / 'store-lost.json').read_text()).get('failed', {}),
+             'the failed re-seed was not recorded', 120)
+    r = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r.returncode == 75 and 're-seed failed' in r.stderr and 'up -f q.yml' in r.stderr, (r.returncode, r.stderr[-400:])
+    fail.unlink()
+    good(f.d.client('up', '-f', str(file)))
+    good(f.d.client('exec', '-project', 'q', '--', 'true'))
+    assert not (f.p.state / 'store-lost.json').exists()
+    print('PASS: a failed re-seed keeps the gate with its reason; an operator\'s up lifts it', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_recovery_kill_points(tmp):
+    """R7: the daemon killed at every step of the store recovery (record, reset, quota, id) finds the loss again at its next start and finishes: the project is re-seeded."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    published = f.main()
+    for step in ('record', 'reset', 'quota', 'id'):
+        lose_store(f, [f.warm])
+        proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
+                              capture_output=True, text=True, timeout=60)
+        assert proc.returncode == -9, (step, proc.returncode, proc.stderr[-300:])
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, f'{step}: no re-seed after the restart', 120)
+        assert not (f.p.state / 'store-lost.json').exists() and f.main() == published
+        print(f'PASS: killed at {step}: the next start recovered and re-seeded', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_quota_fails_closed(tmp):
+    """B9: with user_quota=required and a configured quota_bytes, a quota that reads no limit (as a reboot leaves tmpfs) fails closed: admission ends with 75 naming quota_bytes; the daemon still starts."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    f.d.stop()
+    c = json.loads(Path(f.p.config).read_text())
+    c['user_quota'], c['quota_bytes'] = 'required', 1 << 40
+    Path(f.p.config).write_text(json.dumps(c))
+    f.d = Daemon(f.p, f.bs, {'BUILD_SNAPSHOTTER_TEST_QUOTA_LIMIT_ZERO': '1'})
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    r = f.d.client('exec', '-project', 'p', '--', 'true')
+    assert r.returncode == 75 and 'quota_bytes=' in r.stderr and 'setquota' in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: a quota that reads no limit with quota_bytes configured fails closed (75, names the cause); the daemon started', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_lost_worktrees_listed(tmp):
+    """R7: a worktree whose upper a store loss took is listed once by worktree ls as lost (store cleared at T) with its path and HEAD; remove then unregisters it."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        head = f.git(f.path('a'), 'rev-parse', 'HEAD')
+        lose_store(f, [f.tmp / 'layers' / 'wp', f.uppers])
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+        when = (f.p.state / 'store-lost-at').read_text().strip()
+        ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+        lost = [e for e in ls if e['name'] == 'a']
+        assert len(lost) == 1 and lost[0]['health'] == f'lost (store cleared at {when})' and lost[0]['head'] == head \
+            and lost[0]['worktree'] == str(f.path('a')), ls
+        f.wt('remove', 'a')
+        assert not [e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e['name'] == 'a']
+        print('PASS: the lost worktree is listed once as lost (store cleared at T) with path and HEAD; remove unregisters it', flush=True)
+    finally:
+        f.finish()
+
+
 @scenario
 def review_r3_remove_unmounted(tmp):
     """R3 (live defect in a6acc44): remove without --discard of an unmounted worktree whose upper exists refuses and keeps the uncommitted work, with and without a store loss; after the loss of the layers and uppers, remove works and the registration's unsaved HEAD stays reachable (refs/overlayfs-pipeline/lost/<name>)."""

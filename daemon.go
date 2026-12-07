@@ -273,6 +273,11 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
+	// R7: a lost store is recovered before any client is served.
+	reseed, err := recoverStore(cfg)
+	if err != nil {
+		return fmt.Errorf("daemon: store recovery: %w", err)
+	}
 	if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("daemon: remove stale control socket: %w", err)
 	}
@@ -296,6 +301,9 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	self, err := os.Executable()
 	if err != nil {
 		return err
+	}
+	if len(reseed) > 0 {
+		go reseedAfterLoss(ctx, cfg, self, reseed)
 	}
 	reap := startReaper(ctx, cfg)
 	// Worktree chains catch up even when a post-landing run was refused (no
@@ -500,6 +508,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	// R7: while a project's lost store is being re-seeded (or its re-seed
+	// failed), every request to it is refused here, before anything of it
+	// runs: no landing enters the train, no verify runs, no rejection log.
+	// `up` stays allowed: it is the operator's remedy.
+	if name := flagValue(req.Argv[1:], "project"); name != "" && req.Argv[0] != "up" {
+		if reason := gateReason(name); reason != "" {
+			log.Warn("client request refused: store lost", "argv", req.Argv, "project", name)
+			reply(controlReply{Exit: exitTempfail, Error: reason})
+			return
+		}
+	}
 	// An up request's declared mounts are checked here, outside any request
 	// namespace, where root's ownership is visible as uid 0 (inside, every
 	// unmapped owner looks the same): the child then reads the same bytes.
@@ -568,6 +587,11 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	}
 	log.Info("client request finished", "argv", req.Argv, "exit", code)
 	reply(controlReply{Exit: code})
+	if req.Argv[0] == "up" && code == 0 {
+		// An operator's up may have re-seeded a project whose automatic
+		// re-seed failed: its gate goes once its generation exists.
+		clearSeededGates(ctx, cfg)
+	}
 	if req.Argv[0] == "land" && code == 0 {
 		// A publication appends the published commit's delta layer to the
 		// project's worktree source chain (and compacts it), in the background.

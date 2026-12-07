@@ -309,6 +309,7 @@ class Chain:
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
+        self.store_lost_at = env.get('WTP_STORE_LOST_AT', '')
         self._path_times = {}
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
@@ -807,7 +808,8 @@ class Chain:
         return [{'project': self.project, 'repo': self.repo, 'ref': self.ref, 'published': self.published(),
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
-                 'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes}]
+                 'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
+                 'store_lost_at': self.store_lost_at}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1413,6 +1415,30 @@ class Client:
                 if NAME_RE.match(n) and '.reaping-' not in n and '.orphan-' not in n:
                     out.append(n)
         return sorted(out)
+
+    def lost(self):
+        """R7: worktrees a store loss took: git registrations that carry the
+        engine's lock reason, whose path matches this project's worktrees and
+        have no upper (nor meta). Each as (name, path, HEAD)."""
+        out = []
+        pre, post = self.info['name'].split('{name}', 1)
+        root = self.info['root']
+        listing = self.git('worktree', 'list', '--porcelain', check=False)
+        for block in listing.split('\n\n'):
+            lines = block.splitlines()
+            path = next((l.split(' ', 1)[1] for l in lines if l.startswith('worktree ')), None)
+            reason = next((l.split(' ', 1)[1] for l in lines if l.startswith('locked ')), '')
+            head = next((l.split(' ', 1)[1] for l in lines if l.startswith('HEAD ')), '')
+            if not path or reason != LOCK_REASON or os.path.dirname(path) != root:
+                continue
+            base = os.path.basename(path)
+            if not (base.startswith(pre) and base.endswith(post) and len(base) > len(pre) + len(post)):
+                continue
+            name = base[len(pre):len(base) - len(post)]
+            if os.path.exists(self.upper_dir(name)):
+                continue
+            out.append((name, path, head))
+        return out
 
     def orphans(self):
         """Uppers parked by the reaper (<name>.orphan-<time>): work no worktree
@@ -3927,6 +3953,12 @@ def client_main(argv):
         elif args.cmd in ('ls', 'status'):
             names = [args.name] if getattr(args, 'name', None) else c.names()
             if args.cmd == 'ls':
+                when = c.info.get('store_lost_at') or 'an unknown time'
+                for n, path, head in c.lost():
+                    print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
+                                      'hint': f'its uncommitted work is lost; commits stay in the repository; '
+                                              f'`worktree remove {n}` unregisters it (an unsaved HEAD is kept as '
+                                              f'refs/overlayfs-pipeline/lost/{n})'}, sort_keys=True))
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
