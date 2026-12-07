@@ -395,7 +395,7 @@ MUTANTS = {
     'p3_limit_unnamed': ('worktree.py', "        if 'too many FUSE filesystems mounted' in tail:", "        if False:", ['review_p3_fuse_mount_limit']),
     # Slice R7: R3a/R3b.
     'r3a_check_only_mounted': ('worktree.py', "        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):", "        if False:", ['review_r3_remove_unmounted']),
-    'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return None\n        head = ", "        admin, _ = self.registration(wt)\n        if True:\n            return None\n        head = ", ['review_r3_remove_unmounted']),
+    'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return []\n", "        admin, _ = self.registration(wt)\n        if True:\n            return []\n", ['review_r3_remove_unmounted']),
     # Slice R7: store lost.
     'r7_no_recovery': ('daemon.go', "	reseed, err := recoverStore(cfg)\n", "	reseed, err := []string(nil), error(nil)\n", ['review_r7_store_lost', 'review_r7_recovery_kill_points']),
     'r7_no_gate': ('daemon.go', "		if reason := gateReason(name); reason != \"\" {", "		if reason := \"\"; reason != \"\" {", ['review_r7_store_lost']),
@@ -403,6 +403,14 @@ MUTANTS = {
     'r7_up_keeps_gate': ('daemon.go', "		clearSeededGates(ctx, cfg)\n", "", ['review_r7_store_lost']),
     'r7_quota_zero_unlimited': ('space.go', "		if limit == 0 && cfg.UserQuota == \"required\" && cfg.QuotaBytes > 0 {", "		if false {", ['review_r7_quota_fails_closed']),
     'r7_lost_not_listed': ('worktree.py', "                for n, path, head in c.lost():", "                for n, path, head in []:", ['review_r7_lost_worktrees_listed']),
+    # glm/gpt on slice R7.
+    'r7_1_one_ref_per_name': ('worktree.py', "            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'", "            ref = f'refs/overlayfs-pipeline/lost/{name}'", ['review_r3_remove_unmounted']),
+    'r7_2_reflog_ignored': ('worktree.py', "        if os.path.exists(log):\n            for line in open(log, errors='replace'):", "        if False:\n            for line in open(log, errors='replace'):", ['review_r3_remove_unmounted']),
+    'r7_3_status_not_lost': ('worktree.py', "        if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:", "        if False:", ['review_r7_lost_worktrees_listed']),
+    'r7_4_auto_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if limit == 0 && cfg.QuotaBytes > 0 && cfg.UserQuota == \"required\" {", ['review_r7_quota_fails_closed']),
+    'r7_5_gate_everything': ('storeloss.go', "	case \"land\", \"exec\", \"generation\":\n		return true", "	case \"land\", \"exec\", \"generation\", \"logs\", \"config\":\n		return true", ['review_r7_store_lost']),
+    'r7_6_adoption_unchecked': ('daemon.go', "		reseed = append(reseed, adoptedStoreCheck(ctx, cfg)...)\n", "", ['review_r7_adopted_store_checked']),
+    'r7_8_lost_not_reported': ('worktree.py', "            self.svc('event', name=n, event='worktree-lost', entry='', bytes='')\n", "", ['review_r7_lost_worktrees_listed']),
 }
 
 

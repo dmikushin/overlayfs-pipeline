@@ -1440,6 +1440,28 @@ class Client:
             out.append((name, path, head))
         return out
 
+    def report_lost_once(self):
+        """R7: each worktree a store loss took is reported once to the
+        service's log, by the first client call after the loss (the daemon
+        cannot read the users' repositories). Reported (name, HEAD) pairs are
+        kept in <uppers>/.lost-reported.json."""
+        lost = self.lost()
+        if not lost:
+            return
+        path = os.path.join(self.uppers, '.lost-reported.json')
+        try:
+            done = json.load(open(path))
+        except (OSError, ValueError):
+            done = {}
+        new = [(n, h) for n, _, h in lost if done.get(n) != h]
+        for n, h in new:
+            self.svc('event', name=n, event='worktree-lost', entry='', bytes='')
+            self.audit('worktree-lost', name=n, head=h, store_lost_at=self.info.get('store_lost_at'))
+            done[n] = h
+        if new:
+            self.ensure_uppers()
+            write_json(path, done)
+
     def orphans(self):
         """Uppers parked by the reaper (<name>.orphan-<time>): work no worktree
         shows; copy what is needed out of them, then delete them."""
@@ -1817,6 +1839,11 @@ class Client:
         admin, locked = self.registration(wt)
         rec['registered'] = admin is not None
         rec['locked'] = locked
+        if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:
+            # R7: the store loss took its upper (and meta); what worktree ls
+            # lists as lost.
+            rec['health'] = f'lost (store cleared at {self.info.get("store_lost_at") or "an unknown time"})'
+            return rec
         if admin is None and rec['mount'] != 'absent':
             # The registration was deleted behind our back (git worktree
             # remove/prune); nothing can be recovered, only discarded.
@@ -2156,26 +2183,43 @@ class Client:
         return durable
 
     def keep_unsaved_head(self, name, wt):
-        """R3: before a registration goes, its HEAD stays reachable when no
-        durable ref contains it: refs/overlayfs-pipeline/lost/<name> in the
-        user's repository (after its upper was lost, the registration was the
-        only record of the commit, and pruning it made the commit
-        collectable). Returns the ref written, or None."""
+        """R3: before a registration goes, every commit it alone records stays
+        reachable: its HEAD and each commit of its HEAD reflog that no durable
+        ref contains get refs/overlayfs-pipeline/lost/<name>/<oid12> in the
+        user's repository (one ref per commit: a reused name never overwrites
+        an earlier loss's ref). After the upper is lost the registration (its
+        HEAD and logs/HEAD, on disk) is the only record of those commits.
+        Returns the refs written."""
         admin, _ = self.registration(wt)
         if admin is None:
-            return None
+            return []
+        cands = []
         head = subprocess.run(['git', '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD'],
                               capture_output=True, text=True).stdout.strip()
-        if not head:
-            return None
+        if head:
+            cands.append(head)
+        log = os.path.join(admin, 'logs', 'HEAD')
+        if os.path.exists(log):
+            for line in open(log, errors='replace'):
+                for oid in line.split()[:2]:
+                    if len(oid) == 40 and oid.strip('0'):
+                        cands.append(oid)
+        cands = [c for c in dict.fromkeys(cands)
+                 if subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode == 0]
+        if not cands:
+            return []
         durable = self.durable_oids()
-        if any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, d],
-                              capture_output=True).returncode == 0 for d in durable):
-            return None
-        ref = f'refs/overlayfs-pipeline/lost/{name}'
-        self.git('update-ref', ref, head)
-        self.audit('head-kept', name=name, ref=ref, head=head)
-        return ref
+        refs = []
+        for c in cands:
+            if any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', c, d],
+                                  capture_output=True).returncode == 0 for d in durable):
+                continue
+            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'
+            self.git('update-ref', ref, c)
+            refs.append(ref)
+        if refs:
+            self.audit('head-kept', name=name, refs=refs)
+        return refs
 
     @holding_name_lock(0)
     def reap_remove(self, name, kind):
@@ -3944,6 +3988,11 @@ def client_main(argv):
         if args.cmd == 'import' and args.published is not None and not args.dry_run:
             raise WtError('--published is for --dry-run only (a real import needs the project)')
         c = Client(args)
+        if c.project and args.cmd not in ('import',):
+            try:
+                c.report_lost_once()
+            except (WtError, OSError) as e:
+                print(f'worktree: reporting lost worktrees to the service failed: {e}', file=sys.stderr)
         if args.cmd == 'create':
             wt, base, chain = c.create(args.name, args.base)
             print(f'worktree={wt} base={base} chain={chain["chain"]} depth={len(chain["layers"])}')

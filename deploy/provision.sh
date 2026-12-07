@@ -88,6 +88,20 @@ if [[ -n $layers ]]; then
     "${S[@]}" chmod 2750 "$layers"
 fi
 config=$home/config.json
+if "${S[@]}" test -e "$config"; then
+    # An existing config gets the configured quota (B9; configs from before
+    # quota_bytes have none), everything else kept.
+    "${S[@]}" python3 -c 'import json, os, sys
+p, q = sys.argv[1], int(sys.argv[2])
+c = json.load(open(p))
+if c.get("quota_bytes") != q:
+    c["quota_bytes"] = q
+    t = p + ".new"
+    with open(t, "w") as f:
+        json.dump(c, f, indent=2); f.write("\n"); f.flush(); os.fsync(f.fileno())
+    os.chmod(t, 0o640); os.rename(t, p)
+    print("provision: quota_bytes=%d set in %s" % (q, p), file=sys.stderr)' "$config" $((quota * 1024))
+fi
 if ! "${S[@]}" test -e "$config"; then
     # init runs as the service user (it creates the private directories);
     # root then installs its config where only root can write.

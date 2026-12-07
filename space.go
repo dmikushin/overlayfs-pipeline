@@ -81,7 +81,7 @@ func measure(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) (headro
 		if os.Getenv("BUILD_SNAPSHOTTER_TEST_QUOTA_LIMIT_ZERO") != "" {
 			limit = 0 // test hook: the quota as a reboot leaves it on tmpfs
 		}
-		if limit == 0 && cfg.UserQuota == "required" && cfg.QuotaBytes > 0 {
+		if limit == 0 && cfg.QuotaBytes > 0 {
 			// B9: the configured quota is gone (a tmpfs quota does not
 			// survive a reboot); "no limit" is not read as unlimited.
 			return h, refusal{fmt.Errorf("space check: the user quota of uid %d on %s reads no limit, but quota_bytes=%d is configured "+

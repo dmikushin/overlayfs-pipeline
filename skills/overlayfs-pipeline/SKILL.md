@@ -189,10 +189,12 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
   - resets the state that pointed into the store (head, admissions, leases, mount points);
   - reads the quota;
   - writes the new id last (a daemon killed at any step repeats the recovery).
-- While a project is being re-seeded, every request to it ends with 75 naming the cause and the time, before anything runs: no landing enters the train and no rejection log is written. The daemon re-seeds each project's published tip as `up` does, then the maintenance rebuilds its worktree layers. A failed re-seed keeps the gate with its reason until an operator's `up -f FILE`.
+- While a project is being re-seeded, `land`, `exec`, `generation` and the worktree operations that build or hand out chains end with 75 naming the cause and the time, before anything runs: no landing enters the train and no rejection log is written. Read-only requests (status, logs, config, `worktree ls`) and `up`/`down` stay available.
+- A store without an id (a pipeline from before store ids) is adopted at the first start; any project that is up without its generation in it is then treated as lost (gated and re-seeded).
+- A partial loss (the id file intact, some snapshots gone) is not a store loss: the requests that need the missing generation fail with `no snapshot ... (run up)`, and `up` re-seeds it. The daemon re-seeds each project's published tip as `up` does, then the maintenance rebuilds its worktree layers. A failed re-seed keeps the gate with its reason until an operator's `up -f FILE`.
 - `quota_bytes` (set by `provision.sh -q`) is re-applied by the unit at every start. With `user_quota=required`, a quota that reads no limit fails closed with 75.
-- `worktree ls` lists each worktree a loss took as `lost (store cleared at T)` with its path and HEAD; `worktree remove NAME` unregisters it.
-- `worktree remove` without `--discard` refuses (75) while the worktree is unmounted and its upper exists. Before any unregistration an unsaved HEAD is kept as `refs/overlayfs-pipeline/lost/<name>` in the user's repository.
+- `worktree ls` and `worktree status` show each worktree a loss took as `lost (store cleared at T)` with its path and HEAD. The first client call after the loss reports each one once to the service's log (`worktree-lost`). `worktree remove NAME` unregisters it. Not detected: a registration removed with `git worktree remove -f -f` or by deleting its admin directory.
+- `worktree remove` without `--discard` refuses (75) while the worktree is unmounted and its upper exists. Before any unregistration every commit only that registration records (its HEAD and the commits of its HEAD reflog that no durable ref contains) is kept as `refs/overlayfs-pipeline/lost/<name>/<oid12>` in the user's repository: one ref per commit, so a reused name never overwrites an earlier one.
 
 ### Layer blob store
 

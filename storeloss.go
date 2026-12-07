@@ -102,46 +102,36 @@ var StoreRecoverySteps = []string{"record", "reset", "quota", "id"}
 
 // recoverStore runs before the daemon listens. It returns the projects to
 // re-seed (those of a new loss, or still pending from an earlier one).
-func recoverStore(cfg *Config) ([]string, error) {
+func recoverStore(cfg *Config) (pending []string, adopted bool, err error) {
 	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
 	if recorded == "" && current == "" {
 		// A pipeline from before store ids, or a fresh one: nothing to
 		// compare with; the store is taken as it is and given an id.
 		if err := writeStoreID(cfg); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return pendingFromRecord(cfg)
+		pending, err := pendingFromRecord(cfg)
+		return pending, true, err
 	}
 	if recorded != "" && recorded == current {
-		return pendingFromRecord(cfg)
+		pending, err := pendingFromRecord(cfg)
+		return pending, false, err
 	}
 	// (1)-(2) The loss record, on disk first.
-	var loss storeLoss
-	if data, err := os.ReadFile(lossRecordPath(cfg)); err == nil && json.Unmarshal(data, &loss) == nil && loss.Time != "" {
-		// A recovery that was killed: its record stands (same time).
-	} else {
-		loss = storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}
-	}
-	names, err := projectNames(cfg)
+	// Every mismatch is a new loss: Pending is every project that is up
+	// (one re-seeded after an earlier loss is lost again), with a new time.
+	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}
+	names, err := upProjects(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("store recovery: list projects: %w", err)
+		return nil, false, err
 	}
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil || p.state.Down || p.file.Landing == nil {
-			continue
-		}
-		if !slices.Contains(loss.Projects, name) {
-			loss.Projects = append(loss.Projects, name)
-			loss.Pending = append(loss.Pending, name)
-		}
-	}
+	loss.Projects, loss.Pending = names, slices.Clone(names)
 	data, _ := json.MarshalIndent(loss, "", "  ")
 	if err := writeAtomic(lossRecordPath(cfg), append(data, '\n')); err != nil {
-		return nil, fmt.Errorf("store recovery: write the loss record: %w", err)
+		return nil, false, fmt.Errorf("store recovery: write the loss record: %w", err)
 	}
 	if err := writeAtomic(lastLossPath(cfg), []byte(loss.Time+"\n")); err != nil {
-		return nil, fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
+		return nil, false, fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
 	}
 	logger.Error("store lost: its id does not match the state's (the store's filesystem was cleared, e.g. a reboot of tmpfs); recovering",
 		"store", cfg.Root, "recorded_id", recorded, "store_id", current, "projects", loss.Projects, "time", loss.Time)
@@ -170,10 +160,73 @@ func recoverStore(cfg *Config) ([]string, error) {
 	storeKillPoint("quota")
 	// (5) The new id, last.
 	if err := writeStoreID(cfg); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	storeKillPoint("id")
-	return armGates(&loss), nil
+	return armGates(&loss), false, nil
+}
+
+// upProjects are the projects that are up with a landing section (those a
+// store holds a generation of).
+func upProjects(cfg *Config) ([]string, error) {
+	names, err := projectNames(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("store recovery: list projects: %w", err)
+	}
+	var out []string
+	for _, name := range names {
+		p, err := loadProject(cfg, name)
+		if err != nil || p.state.Down || p.file.Landing == nil {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+// adoptedStoreCheck runs once the plugin serves, after a store without an
+// id was adopted (a pipeline from before store ids): every project that is up
+// must have its generation, and one that has none counts as lost, recorded,
+// gated and re-seeded like a detected loss.
+func adoptedStoreCheck(ctx context.Context, cfg *Config) []string {
+	names, err := upProjects(cfg)
+	if err != nil {
+		logger.Error("store adoption check", "error", err)
+		return nil
+	}
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		logger.Error("store adoption check: dial", "error", err)
+		return nil
+	}
+	records, err := walkRecords(ctx, sn)
+	closeConn()
+	if err != nil {
+		logger.Error("store adoption check: records", "error", err)
+		return nil
+	}
+	var lost []string
+	for _, name := range names {
+		p, err := loadProject(cfg, name)
+		if err != nil {
+			continue
+		}
+		if generation, err := generationOf(ctx, p, records); err == nil && generation == "" {
+			lost = append(lost, name)
+		}
+	}
+	if len(lost) == 0 {
+		return nil
+	}
+	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339), Projects: lost, Pending: slices.Clone(lost)}
+	data, _ := json.MarshalIndent(loss, "", "  ")
+	lossRecordMu.Lock()
+	_ = writeAtomic(lossRecordPath(cfg), append(data, '\n'))
+	_ = writeAtomic(lastLossPath(cfg), []byte(loss.Time+"\n"))
+	lossRecordMu.Unlock()
+	logger.Error("store adopted without an id, and projects that are up have no generation in it: treated as a store loss",
+		"projects", lost, "time", loss.Time)
+	return armGates(&loss)
 }
 
 func pendingFromRecord(cfg *Config) ([]string, error) {
@@ -200,6 +253,23 @@ func armGates(loss *storeLoss) []string {
 }
 
 var lossRecordMu sync.Mutex
+
+// gatedRequest: the requests a lost store would make fail or mislead
+// (landing, exec, the generation, and the worktree operations that build or
+// hand out chains). Read-only ones (status, logs, config, ls, info, list) and
+// up and down stay available.
+func gatedRequest(argv []string) bool {
+	switch argv[0] {
+	case "land", "exec", "generation":
+		return true
+	case "wtchain":
+		switch flagValue(argv[1:], "op") {
+		case "ensure", "register", "extend", "compact", "rechain", "switch", "dedup":
+			return true
+		}
+	}
+	return false
+}
 
 // clearSeededGates lifts the gate of every gated project that has a
 // generation again (an operator's up after a failed automatic re-seed), and

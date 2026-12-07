@@ -19,6 +19,7 @@
 #   release         every release file is root's and matches SHA256SUMS
 #   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
 #   worktree_layers provision.sh -L under a root-owned parent: 2750 service:group, in the config, recreated by the unit
+#   quota_config    quota_bytes in the config (added to an older one by provision.sh), re-applied by the unit at start
 # --negative afterwards grants the client ACL access to the store, warm tree,
 # canonical repo and private dir, and requires the permission checks to FAIL.
 # Everything is removed at exit unless --keep.
@@ -290,6 +291,25 @@ if [[ $q == 4194304 && $limit == $((4194304 * 1024)) ]]; then
     record quota 0 "service quota on /dev/shm: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
 else
     record quota 1 "service quota on /dev/shm is '$q' KiB (expected 4194304); status quota_limit_bytes='$limit'"
+fi
+
+# --- quota_config: configured quota kept in the config, re-applied (B9) -----------
+home_config=/var/lib/$name/config.json
+cq() { "${S[@]}" python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("quota_bytes", ""))' "$home_config"; }
+qc1=$(cq)
+# A config from before quota_bytes: provision.sh adds it, keeping the rest.
+"${S[@]}" python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c.pop("quota_bytes", None); json.dump(c, open(p, "w"))' "$home_config"
+"$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot" -N >"$work/reprovision.log" 2>&1
+qc2=$(cq)
+# A reboot of tmpfs drops the quota: the unit's start re-applies it.
+"${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")"
+"${S[@]}" systemctl restart "$name.service"
+for _ in $(seq 1 100); do "${S[@]}" test -S "$ctl" && break; sleep 0.1; done
+limit2=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("quota_limit_bytes", ""))')
+if [[ $qc1 == $((4194304 * 1024)) && $qc2 == "$qc1" && $limit2 == "$qc1" ]]; then
+    record quota_config 0 "config quota_bytes=$qc1; restored by provision.sh into an older config; re-applied by the unit after a reset to 0 (status reads $limit2)"
+else
+    record quota_config 1 "config quota_bytes '$qc1', after provision.sh on a config without it '$qc2', status after a reset and restart '$limit2' ($(tail -2 "$work/reprovision.log"))"
 fi
 
 # --- the service cannot replace its config or project settings ----------------

@@ -7381,6 +7381,8 @@ def review_r7_store_lost(tmp):
     r2 = f.d.client('exec', '-project', 'q', '--', 'true')
     assert r2.returncode == 75 and 'store was lost' in r2.stderr, (r2.returncode, r2.stderr[-300:])
     assert (sorted(rejected.glob('*.log')) if rejected.exists() else []) == before, 'a rejection log was written'
+    for argv in (('logs', 'q'), ('config', 'q'), ('status',)):  # gpt R7-5: read-only requests stay available
+        good(f.d.client(*argv))
     assert f.main() == published and not f.depth()
     record = json.loads((f.p.state / 'store-lost.json').read_text())
     assert 'q' in record['pending'] and record['time'], record
@@ -7437,7 +7439,33 @@ def review_r7_quota_fails_closed(tmp):
     f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
     r = f.d.client('exec', '-project', 'p', '--', 'true')
     assert r.returncode == 75 and 'quota_bytes=' in r.stderr and 'setquota' in r.stderr, (r.returncode, r.stderr[-400:])
-    print('PASS: a quota that reads no limit with quota_bytes configured fails closed (75, names the cause); the daemon started', flush=True)
+    f.d.stop()
+    c['user_quota'] = 'auto'  # glm R7-4: with auto too (the store's mount has usrquota)
+    Path(f.p.config).write_text(json.dumps(c))
+    f.d = Daemon(f.p, f.bs, {'BUILD_SNAPSHOTTER_TEST_QUOTA_LIMIT_ZERO': '1'})
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    r = f.d.client('exec', '-project', 'p', '--', 'true')
+    assert r.returncode == 75 and 'quota_bytes=' in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: a quota that reads no limit with quota_bytes configured fails closed (75, names the cause), required and auto; the daemon started', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_adopted_store_checked(tmp):
+    """gpt R7-6: a pipeline from before store ids (no id on either side) whose store was lost: the daemon adopts the store, finds a project that is up without its generation, and treats it as a loss (gate, re-seed) instead of letting a landing fail as a rejection."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    published = f.main()
+    lose_store(f, [f.warm])
+    (f.p.state / 'store-id').unlink()
+    f.d = Daemon(f.p, f.bs)
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    rejected = f.projects / 'p.rejected'
+    before = sorted(rejected.glob('*.log')) if rejected.exists() else []
+    wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, 'the adopted store was not re-seeded', 120)
+    assert (sorted(rejected.glob('*.log')) if rejected.exists() else []) == before and f.main() == published
+    assert 'store adopted without an id' in f.d.err.read_text()
+    good(f.run_land(f.side('src/a.c', 'a3\n', 'after adoption'), 'src/a.c'))
+    print('PASS: an adopted store without the generation is treated as lost and re-seeded; landing works', flush=True)
     f.d.stop()
 
 
@@ -7458,6 +7486,11 @@ def review_r7_lost_worktrees_listed(tmp):
         lost = [e for e in ls if e['name'] == 'a']
         assert len(lost) == 1 and lost[0]['health'] == f'lost (store cleared at {when})' and lost[0]['head'] == head \
             and lost[0]['worktree'] == str(f.path('a')), ls
+        st = f.status('a')
+        assert st['health'] == f'lost (store cleared at {when})', st
+        reported = [l for l in f.p.log.read_text().splitlines()
+                    if '"worktree client event"' in l and '"worktree-lost"' in l and '"name":"a"' in l]
+        assert len(reported) == 1, reported
         f.wt('remove', 'a')
         assert not [e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e['name'] == 'a']
         print('PASS: the lost worktree is listed once as lost (store cleared at T) with path and HEAD; remove unregisters it', flush=True)
@@ -7502,9 +7535,41 @@ def review_r3_remove_unmounted(tmp):
         f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
                       OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
         f.wt('remove', 'b')
-        assert f.git(f.user, 'rev-parse', 'refs/overlayfs-pipeline/lost/b') == c
+        assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{c[:12]}') == c
         assert c not in f.git(f.user, 'fsck', '--unreachable', '--no-reflogs', check=False)
-        print('PASS: after the loss remove works, and the unsaved commit stays reachable as refs/overlayfs-pipeline/lost/b', flush=True)
+        print('PASS: after the loss remove works, and the unsaved commit stays reachable as refs/overlayfs-pipeline/lost/b/<oid12>', flush=True)
+        # glm R7-1/R7-2: the name b reused and lost again, with a second
+        # commit and one only its reflog reaches (commit, then reset away).
+        f.d.stop()
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+        f.wt('create', 'b')
+        b = f.path('b')
+        (b / 'gone.txt').write_text('reset away\n')
+        f.git(b, 'add', 'gone.txt')
+        f.git(b, 'commit', '-q', '-m', 'reset away')
+        r1 = f.git(b, 'rev-parse', 'HEAD')
+        f.git(b, 'reset', '-q', '--hard', 'HEAD~1')
+        (b / 'second.txt').write_text('second loss\n')
+        f.git(b, 'add', 'second.txt')
+        f.git(b, 'commit', '-q', '-m', 'second loss')
+        c2 = f.git(b, 'rev-parse', 'HEAD')
+        f.d.proc.kill()
+        f.d.proc.wait()
+        subprocess.run(['fusermount3', '-u', '-z', b], capture_output=True)
+        time.sleep(1)
+        shutil.rmtree(f.layers)
+        shutil.rmtree(f.uppers)
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+        f.wt('remove', 'b')
+        unreachable = f.git(f.user, 'fsck', '--unreachable', '--no-reflogs', check=False)
+        assert all(x not in unreachable for x in (c, r1, c2)), [x[:12] for x in (c, r1, c2) if x in unreachable]
+        print('PASS: a reused name lost again keeps the first loss\'s commit, the second HEAD and a reflog-only commit reachable', flush=True)
     finally:
         f.finish()
 

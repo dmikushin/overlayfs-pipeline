@@ -42,7 +42,7 @@ var (
 	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
-	clientEvent = regexp.MustCompile(`^(trash-evicted)$`)
+	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
 )
 

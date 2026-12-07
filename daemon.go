@@ -274,7 +274,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
 	// R7: a lost store is recovered before any client is served.
-	reseed, err := recoverStore(cfg)
+	reseed, adopted, err := recoverStore(cfg)
 	if err != nil {
 		return fmt.Errorf("daemon: store recovery: %w", err)
 	}
@@ -301,6 +301,10 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	self, err := os.Executable()
 	if err != nil {
 		return err
+	}
+	if adopted {
+		// A store taken over without an id: its generations decide.
+		reseed = append(reseed, adoptedStoreCheck(ctx, cfg)...)
 	}
 	if len(reseed) > 0 {
 		go reseedAfterLoss(ctx, cfg, self, reseed)
@@ -512,7 +516,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	// failed), every request to it is refused here, before anything of it
 	// runs: no landing enters the train, no verify runs, no rejection log.
 	// `up` stays allowed: it is the operator's remedy.
-	if name := flagValue(req.Argv[1:], "project"); name != "" && req.Argv[0] != "up" {
+	if name := flagValue(req.Argv[1:], "project"); name != "" && gatedRequest(req.Argv) {
 		if reason := gateReason(name); reason != "" {
 			log.Warn("client request refused: store lost", "argv", req.Argv, "project", name)
 			reply(controlReply{Exit: exitTempfail, Error: reason})
