@@ -7340,6 +7340,50 @@ def review_p3_fuse_mount_limit(tmp):
 
 
 @scenario
+def review_r3_remove_unmounted(tmp):
+    """R3 (live defect in a6acc44): remove without --discard of an unmounted worktree whose upper exists refuses and keeps the uncommitted work, with and without a store loss; after the loss of the layers and uppers, remove works and the registration's unsaved HEAD stays reachable (refs/overlayfs-pipeline/lost/<name>)."""
+    f = WorktreeFixture(tmp)
+    try:
+        # No loss: an unmounted worktree with uncommitted work.
+        f.wt('create', 'a')
+        (f.path('a') / 'wip.txt').write_text('wip\n')
+        subprocess.run(['fusermount3', '-u', '-z', f.path('a')], check=True)
+        wait_for(lambda: fuse_pid(f.path('a')) is None, 'the mount daemon did not exit', 30)
+        up = f.uppers / 'a/upper/wip.txt'
+        r = f.wt('remove', 'a', check=False)
+        assert r.returncode == 75 and 'not mounted' in r.stderr and '--discard' in r.stderr and up.exists(), (r.returncode, r.stderr[-300:])
+        f.wt('recover', 'a')
+        r = f.wt('remove', 'a', check=False)
+        assert r.returncode != 0 and up.exists(), (r.returncode, r.stderr[-300:])
+        print('PASS: remove of an unmounted worktree with an upper refuses (75); its uncommitted file stays', flush=True)
+        # glm's probe: the layers and uppers are lost (tmpfs), the agent's
+        # commit lives only in the registration.
+        f.wt('create', 'b')
+        b = f.path('b')
+        (b / 'work.txt').write_text('agent work\n')
+        f.git(b, 'add', 'work.txt')
+        f.git(b, 'commit', '-q', '-m', 'agent work')
+        c = f.git(b, 'rev-parse', 'HEAD')
+        f.d.proc.kill()
+        f.d.proc.wait()
+        for n in ('a', 'b'):
+            subprocess.run(['fusermount3', '-u', '-z', f.path(n)], capture_output=True)
+        time.sleep(1)
+        shutil.rmtree(f.layers)
+        shutil.rmtree(f.uppers)
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+        f.wt('remove', 'b')
+        assert f.git(f.user, 'rev-parse', 'refs/overlayfs-pipeline/lost/b') == c
+        assert c not in f.git(f.user, 'fsck', '--unreachable', '--no-reflogs', check=False)
+        print('PASS: after the loss remove works, and the unsaved commit stays reachable as refs/overlayfs-pipeline/lost/b', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_p1_refused_build_unmarked(tmp):
     """gpt P1: a layer build refused by its space admission is no killed operation: it leaves no store-op mark, so the next recover verifies nothing (it re-verified every chain under the lock after each refused extend)."""
     f = WorktreeFixture(tmp)

@@ -393,6 +393,9 @@ MUTANTS = {
     'p1_mark_kept_on_refusal': ('worktree.py', "        if not getattr(self, '_marked', False):\n            return\n        self._marked = False\n", "        if not getattr(self, '_marked', False) or sys.exc_info()[0] is not None:\n            return\n        self._marked = False\n", ['review_p1_refused_build_unmarked']),
     'p2_queue_after_close': ('ops.go', "	if w.closed {\n		w.mu.Unlock()\n		return len(p), nil\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
     'p3_limit_unnamed': ('worktree.py', "        if 'too many FUSE filesystems mounted' in tail:", "        if False:", ['review_p3_fuse_mount_limit']),
+    # Slice R7: R3a/R3b.
+    'r3a_check_only_mounted': ('worktree.py', "        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):", "        if False:", ['review_r3_remove_unmounted']),
+    'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return None\n        head = ", "        admin, _ = self.registration(wt)\n        if True:\n            return None\n        head = ", ['review_r3_remove_unmounted']),
 }
 
 

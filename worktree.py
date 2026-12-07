@@ -1737,6 +1737,13 @@ class Client:
         if meta is None and not os.path.lexists(wt):
             raise WtError(f'no worktree {name}')
         state = self.mount_state(wt)
+        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):
+            # R3: the check needs the worktree's view; without the mount an
+            # existing upper may hold uncommitted work (release a6acc44
+            # deleted it here: the check ran only when mounted).
+            raise Refusal(f'{wt} is not mounted ({state}) and its upper {upper}/upper exists: it may hold '
+                          f'uncommitted work. Mount it (`worktree recover {name}`) so it can be checked, '
+                          f'or pass --discard')
         if state == 'mounted' and not discard:
             dirty = self.git('status', '--porcelain', cwd=wt)
             if dirty:
@@ -1764,6 +1771,7 @@ class Client:
             if p.returncode:
                 raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
+        self.keep_unsaved_head(name, wt)
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
         shutil.rmtree(upper, ignore_errors=True)
@@ -2045,15 +2053,7 @@ class Client:
         head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
         if subprocess.run(['git', '-C', wt, 'notes', 'list', head], capture_output=True, env=env).stdout.strip():
             return 'a note on HEAD'
-        durable = []
-        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):
-            r = subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'ls-remote',
-                                self.info['repo'], ref], capture_output=True, text=True)
-            oid = r.stdout.split('\t', 1)[0].strip() if r.returncode == 0 else ''
-            if oid:
-                subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags',
-                                '--no-write-fetch-head', self.info['repo'], oid], capture_output=True)
-                durable.append(oid)
+        durable = self.durable_oids()
 
         def contained(commit):
             return any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', commit, oid],
@@ -2115,6 +2115,42 @@ class Client:
                                 f'is not on its remote ({url or "none"})')
         return ''
 
+    def durable_oids(self):
+        """OIDs of the durable refs (the published ref, worktree.durable_refs),
+        read by ls-remote from the canonical repository and fetched here."""
+        durable = []
+        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):
+            r = subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'ls-remote',
+                                self.info['repo'], ref], capture_output=True, text=True)
+            oid = r.stdout.split('\t', 1)[0].strip() if r.returncode == 0 else ''
+            if oid:
+                subprocess.run(['git', '-C', self.repo, '-c', f'safe.directory={self.info["repo"]}', 'fetch', '-q', '--no-tags',
+                                '--no-write-fetch-head', self.info['repo'], oid], capture_output=True)
+                durable.append(oid)
+        return durable
+
+    def keep_unsaved_head(self, name, wt):
+        """R3: before a registration goes, its HEAD stays reachable when no
+        durable ref contains it: refs/overlayfs-pipeline/lost/<name> in the
+        user's repository (after its upper was lost, the registration was the
+        only record of the commit, and pruning it made the commit
+        collectable). Returns the ref written, or None."""
+        admin, _ = self.registration(wt)
+        if admin is None:
+            return None
+        head = subprocess.run(['git', '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD'],
+                              capture_output=True, text=True).stdout.strip()
+        if not head:
+            return None
+        durable = self.durable_oids()
+        if any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, d],
+                              capture_output=True).returncode == 0 for d in durable):
+            return None
+        ref = f'refs/overlayfs-pipeline/lost/{name}'
+        self.git('update-ref', ref, head)
+        self.audit('head-kept', name=name, ref=ref, head=head)
+        return ref
+
     @holding_name_lock(0)
     def reap_remove(self, name, kind):
         """Remove a worktree the reaper planned to remove (KIND: 'idle' or
@@ -2162,6 +2198,7 @@ class Client:
         test_barrier(name, 'decided')  # test hook: writes by path after the decision
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
             os.kill(os.getpid(), 9)
+        self.keep_unsaved_head(name, wt)
         self.git('worktree', 'unlock', wt, check=False)
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
@@ -2252,6 +2289,7 @@ class Client:
                 done.append({'name': name, 'action': 'restore', 'restored': 'nothing to put back (the frozen upper is gone)'})
         else:
             wt = j['worktree']
+            self.keep_unsaved_head(name, wt)
             self.git('worktree', 'unlock', wt, check=False)
             self.git('worktree', 'remove', '--force', wt, check=False)
             self.git('worktree', 'prune')
