@@ -14626,7 +14626,8 @@ def s4_verify_kill_points(tmp):
     seeded(f)
     tickets = lambda: list((f.p.state / 'locks' / 'train-p.queue').glob('*.ticket'))
     for point in kill_points('verify-folder'):
-        for good_change in (True, False):
+        # A rejected candidate is never committed: vfolder-committed is reached by a verified one only.
+        for good_change in ((True,) if point == 'vfolder-committed' else (True, False)):
             text = f'{point} {good_change}\n' if good_change else f'COVERFAIL {point}\n'
             change = f.side('src/a.c', text, f'{point} {good_change}')
             tip = f.main()
