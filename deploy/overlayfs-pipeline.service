@@ -39,6 +39,10 @@ ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@
 # children from the same release). The reason is the unit's last log line,
 # so `systemctl status @NAME@` shows it.
 ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS || { echo "@NAME@: refusing to start: release @PREFIX@/current does not match its SHA256SUMS (files listed above); install and activate an intact release" >&2; exit 1; }'
+# B3 (a): the daemon runs every landing and exec in a cgroup of its own
+# (memory.max = 2 x its reservation) below the service's cgroup; without
+# delegation it refuses them.
+Delegate=yes
 ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json
 # reload = socket handover (install.sh --activate does the same through
 # `build-snapshotter handover @PREFIX@`): the daemon starts the release

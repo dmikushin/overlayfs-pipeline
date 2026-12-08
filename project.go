@@ -88,7 +88,7 @@ type landingSpec struct {
 	// Caches are the project's cache volumes: name -> absolute directory,
 	// created by up like the build path, writable in this project's builds
 	// only, kept across snapshots and epochs, removed by down -purge.
-	Caches map[string]string `yaml:"caches"`
+	Caches map[string]cacheVolume `yaml:"caches"`
 	// Network gives the project's builds the host network (default: only
 	// loopback, in a network namespace of their own).
 	Network *bool `yaml:"network"`
@@ -98,6 +98,46 @@ type landingSpec struct {
 }
 
 var cacheName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// defaultCacheSoftBytes is a cache volume's soft size when its soft_bytes
+// is not given (ENGINE-GOALS B4 (2)).
+const defaultCacheSoftBytes = 10 << 30
+
+// cacheVolume is one entry of landing.caches: either its directory alone
+// (`NAME: DIR`) or `NAME: {path: DIR, soft_bytes: SIZE}`. Reclaim (B4 step
+// 2) cuts the volume back to soft_bytes, least recently used files first.
+type cacheVolume struct {
+	Path      string
+	SoftBytes uint64
+}
+
+func (c *cacheVolume) UnmarshalYAML(node *yaml.Node) error {
+	c.SoftBytes = defaultCacheSoftBytes
+	switch node.Kind {
+	case yaml.ScalarNode:
+		return node.Decode(&c.Path)
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key, value := node.Content[i].Value, node.Content[i+1]
+			switch key {
+			case "path":
+				if err := value.Decode(&c.Path); err != nil {
+					return err
+				}
+			case "soft_bytes":
+				size, err := parseSize(value.Value)
+				if err != nil {
+					return fmt.Errorf("line %d: soft_bytes: %v", value.Line, err)
+				}
+				c.SoftBytes = size
+			default:
+				return fmt.Errorf("line %d: field %s not found in a cache volume (path, soft_bytes)", node.Content[i].Line, key)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("line %d: a cache volume is a directory or {path: DIR, soft_bytes: SIZE}", node.Line)
+}
 
 // pathProblems checks a directory a project file names (its build path or a
 // cache): under an allowed prefix, and never over or around the pipeline's
@@ -213,7 +253,8 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		} else {
 			problems = append(problems, pathProblems(cfg, "landing.path", l.Path)...)
 		}
-		for name, dir := range l.Caches {
+		for name, cache := range l.Caches {
+			dir := cache.Path
 			switch {
 			case !cacheName.MatchString(name):
 				problems = append(problems, fmt.Sprintf("landing.caches: cache name %q must match %s", name, cacheName))
@@ -350,14 +391,14 @@ func (p *project) environ(epoch int) ([]string, error) {
 		"OVERLAY_LAND_LOCK_TIMEOUT="+strconv.Itoa(p.cfg.LockTimeoutSeconds), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
 		"OVERLAY_LAND_TRAIN="+p.name)
 	var caches []string
-	for _, dir := range l.Caches {
-		caches = append(caches, dir)
+	for _, cache := range l.Caches {
+		caches = append(caches, cache.Path)
 	}
 	slices.Sort(caches)
 	// The hooks' view of the project: its build path and cache volumes.
 	env = append(env, "PIPELINE_PATH="+l.Path)
-	for name, dir := range l.Caches {
-		env = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+dir)
+	for name, cache := range l.Caches {
+		env = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+cache.Path)
 	}
 	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
 		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),

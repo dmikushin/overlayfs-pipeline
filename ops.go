@@ -28,6 +28,7 @@ const (
 	exitFailure   = 1
 	exitUsage     = 2
 	exitTempfail  = 75 // EX_TEMPFAIL: paused, low space or lock timeout; retry later
+	exitConfig    = 78 // EX_CONFIG: the service's configuration does not allow it; retrying does not help
 	componentName = "build-snapshotter"
 )
 

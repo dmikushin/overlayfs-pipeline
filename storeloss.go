@@ -454,7 +454,8 @@ func (p *project) missingRuntime(ctx context.Context) (missing string, generatio
 	} else if err != nil {
 		return "", false, fmt.Errorf("stat landing path %s: %w", p.file.Landing.Path, err)
 	}
-	for name, dir := range p.file.Landing.Caches {
+	for name, cache := range p.file.Landing.Caches {
+		dir := cache.Path
 		if _, err := boundedStat(p.cfg, dir); errors.Is(err, os.ErrNotExist) {
 			parts = append(parts, fmt.Sprintf("its cache %s (%s)", name, dir))
 		} else if err != nil {
@@ -757,8 +758,8 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 	if err := preparePath(p.file.Landing.Path); err != nil {
 		return err
 	}
-	for _, dir := range p.file.Landing.Caches {
-		if err := preparePath(dir); err != nil {
+	for _, cache := range p.file.Landing.Caches {
+		if err := preparePath(cache.Path); err != nil {
 			return err
 		}
 	}
@@ -842,10 +843,10 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 	}
 }
 
-func mapValues(m map[string]string) []string {
+func mapValues(m map[string]cacheVolume) []string {
 	out := make([]string, 0, len(m))
 	for _, v := range m {
-		out = append(out, v)
+		out = append(out, v.Path)
 	}
 	return out
 }

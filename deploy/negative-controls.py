@@ -85,8 +85,8 @@ MUTANTS = {
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
-    'caches_not_created': ('compose.go', '\t\tfor _, dir := range spec.Landing.Caches {\n\t\t\tif err := preparePath(dir); err != nil {', '\t\tfor _, dir := range []string{} {\n\t\t\tif err := preparePath(dir); err != nil {', ['review_p2_caches']),
-    'purge_keeps_caches': ('compose.go', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\tpaths = append(paths, dir)', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\t_ = dir', ['review_p2_caches']),
+    'caches_not_created': ('compose.go', '\t\tfor _, cache := range spec.Landing.Caches {\n\t\t\tif err := preparePath(cache.Path); err != nil {', '\t\tfor _, cache := range []cacheVolume{} {\n\t\t\tif err := preparePath(cache.Path); err != nil {', ['review_p2_caches']),
+    'purge_keeps_caches': ('compose.go', '\t\t\tfor _, cache := range p.file.Landing.Caches {\n\t\t\t\tpaths = append(paths, cache.Path)', '\t\t\tfor _, cache := range p.file.Landing.Caches {\n\t\t\t\t_ = cache', ['review_p2_caches']),
     'cache_path_unchecked': ('project.go', '\t\t\t\tproblems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)\n', '', ['review_p2_caches']),
     'build_shares_host_network': ('main.go', '\tif isolate != nil && !isolate.Network {', '\tif false {', ['review_p3_network']),
     'loopback_left_down': ('isolation.go', '\tif err := unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr); err != nil {', '\tif err := error(nil); err != nil {', ['review_p3_network']),
@@ -125,7 +125,7 @@ MUTANTS = {
                              '\tif err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {', ['review_u2_live_marker_race']),
     'operator_sees_claims': ('isolation.go', '\t\t\t\tif current == "" {\n\t\t\t\t\tro = append(ro, dirs...)', '\t\t\t\tif false {\n\t\t\t\t\tro = append(ro, dirs...)', ['review_u3_operator_run']),
     'operator_sees_control': ('isolation.go', '\tif absolute(c.Control) {\n\t\tro = append(ro, filepath.Dir(c.Control))', '\tif false {\n\t\tro = append(ro, filepath.Dir(c.Control))', ['review_u3_operator_run']),
-    'hook_caches_unnamed': ('project.go', '\t\tenv = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+dir)', '\t\t_, _ = name, dir', ['review_u4_hook_environment']),
+    'hook_caches_unnamed': ('project.go', '\t\tenv = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+cache.Path)', '\t\t_, _ = name, cache', ['review_u4_hook_environment']),
     # Round 17.
     'allowed_prefix_unchecked': ('daemon.go', '\t\tif err := rootOnly(prefix); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts']),
     'mount_chain_unchecked': ('daemon.go', '\t\tif err := rootOnly(dir); err != nil {', '\t\tif err := error(nil); err != nil {', ['review_v1_writable_mounts', 'review_w1_foreign_owner']),
@@ -504,6 +504,42 @@ MUTANTS = {
     'h_event_names_daemon': ('compose.go', 'pid, uid, cmdline := caller()', 'pid, uid, cmdline := os.Getpid(), os.Getuid(), ""', ['review_h2_up_hooks_epoch']),
     'h_request_cmdline_unaudited': ('daemon.go', '"peer_pid", cred.Pid, "peer_cmdline", cmdline,', '"peer_pid", cred.Pid,', ['review_h2_up_hooks_epoch']),
     'h_landing_no_verify_hook': ('train.go', '"attempts", attempt, "verify_hook", verifyHook(candidate))', '"attempts", attempt)', ['review_h2_up_hooks_epoch']),
+    # Self-balancing (B1-B4, B8; slice spaceloop).
+    'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
+    'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
+                                  ['go:TestSpaceReclaimOrder', 'spaceloop_unsaved_work']),
+    'sl_reservation_ignored': ('spaceloop.go', "kind: kind, project: project, key: key, reserve: reserve,", "kind: kind, project: project, key: key, reserve: 0,",
+                               ['go:TestSpaceReservationRefuses', 'spaceloop_outside_writer']),
+    'sl_inodes_unchecked': ('spaceloop.go', "\t\tif v.FreeInodes < ti.Critical+ti.Low+1 {", "\t\tif false {", ['go:TestSpaceInodesNamed', 'spaceloop_inodes']),
+    'sl_fuse_limit_off': ('spaceloop.go', "\t\tif s.FuseMounts+creating > s.FuseMountMax {", "\t\tif false {",
+                          ['go:TestSpaceFuseMountLimit', 'spaceloop_fuse_mount_limit']),
+    'sl_trash_not_reported': ('worktree.py', "            self.report_bytes(name, 'trash-bytes', rec.get('trash_bytes'))\n", "", ['spaceloop_unsaved_work']),
+    # Review of df704a897a3e (glm-5.3): per-job cgroups, never-0 reservations, worktree lifetime booking, memory
+    # admission, cache trim exclusion, per-cache soft_bytes.
+    'sl_no_job_cgroup': ('daemon.go', "\t\tcmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd\n", "\t\t_ = jobCg.fd\n", ['spaceloop_job_bound']),
+    'sl_default_zero': ('spaceloop.go', "\treturn max(floor, 1), \"default\"", "\treturn 0, \"default\"", ['go:TestSpaceDefaultReservation']),
+    'sl_worktree_released_at_create': ('spaceloop.go', "\tif ok {\n\t\tj.created = true\n", "\tif ok {\n\t\tdelete(l.live, j.id)\n",
+                                       ['go:TestSpaceWorktreeLifetime', 'spaceloop_unsaved_work']),
+    'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
+                               ['go:TestSpaceMemoryAdmission']),
+    'sl_trim_no_exclusion': ('spaceloop.go', " && l.rateOK(now) && !l.trimming[project] {", " && l.rateOK(now) {", ['go:TestSpaceCacheTrimExclusion']),
+    'sl_cache_soft_default_off': ('project.go', "\tc.SoftBytes = defaultCacheSoftBytes\n", "\tc.SoftBytes = 0\n", ['spaceloop_cache_trim']),
+    # Review of 366ad7e4d7fc (gpt-5.6-sol): SP-1 reservation from shmem + anon, oom events are not failures;
+    # SP-2 no double count of a worktree's upper, reports bounded, sums saturate; SP-3 no delegation -> 78.
+    'sl_reserve_counts_page_cache': ('jobcgroup.go', 'if ok && (key == "shmem" || key == "anon") {', 'if ok && (key == "shmem" || key == "anon" || key == "file") {',
+                                     ['go:TestJobCgroupAccounting', 'spaceloop_read_only']),
+    'sl_oom_event_fails_job': ('jobcgroup.go', "\treturn kills != 0 || exitCode != 0 && ooms != 0", "\treturn kills != 0 || ooms != 0",
+                               ['go:TestJobCgroupAccounting']),
+    'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_bound']),
+    'sl_upper_double_counted': ('spaceloop.go', "\tif j.kind == \"worktree\" {\n\t\tb -= min(b, j.upper)\n\t}\n", "",
+                                ['go:TestSpaceWorktreeBookingNoDoubleCount', 'spaceloop_unsaved_work']),
+    'sl_upper_unbounded': ('spaceloop.go', "\tif size := l.fsSize(\"worktree\", project); size != 0 && n > size {", "\tif size := l.fsSize(\"worktree\", project); false && n > size {",
+                           ['go:TestSpaceUpperReportBounded', 'spaceloop_unsaved_work']),
+    'sl_sum_wraps': ('spaceloop.go', "\t\t\ttotal = satAdd(total, j.booked())\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {",
+                     "\t\t\ttotal += j.booked()\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {", ['go:TestSpaceUpperReportBounded']),
+    'sl_measure_below_default': ('spaceloop.go', "\t\tif m := slices.Max(past); m > floor {", "\t\tif m := slices.Max(past); m > 0 {", ['go:TestSpaceDefaultIsFloor']),
+    'sl_no_delegation_tempfail': ('daemon.go', "\t\treply(controlReply{Exit: exitConfig, Error: err.Error()})", "\t\treply(controlReply{Exit: exitTempfail, Error: err.Error()})",
+                                  ['spaceloop_no_delegation']),
 }
 
 

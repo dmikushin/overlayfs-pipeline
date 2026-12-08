@@ -102,6 +102,13 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 			facts["admission_space"] = short
 		}
 	}
+	// The daemon's space ledger (B1-B4), as its sampler last wrote it.
+	if data, err := os.ReadFile(spaceViewPath(cfg)); err == nil {
+		var view map[string]any
+		if json.Unmarshal(data, &view) == nil {
+			facts["space"] = view
+		}
+	}
 	if asJSON {
 		data, err := json.Marshal(facts)
 		if err != nil {

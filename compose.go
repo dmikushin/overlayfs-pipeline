@@ -84,8 +84,8 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if err := preparePath(spec.Landing.Path); err != nil {
 			return err
 		}
-		for _, dir := range spec.Landing.Caches {
-			if err := preparePath(dir); err != nil {
+		for _, cache := range spec.Landing.Caches {
+			if err := preparePath(cache.Path); err != nil {
 				return err
 			}
 		}
@@ -524,8 +524,8 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		defer mods.Close()
 		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name)}
 		if p.file.Landing != nil {
-			for _, dir := range p.file.Landing.Caches {
-				paths = append(paths, dir)
+			for _, cache := range p.file.Landing.Caches {
+				paths = append(paths, cache.Path)
 			}
 		}
 		for _, path := range paths {
@@ -720,8 +720,8 @@ func claims(spec *projectFile) []string {
 		return nil
 	}
 	dirs := []string{filepath.Clean(spec.Landing.Path)}
-	for _, dir := range spec.Landing.Caches {
-		dirs = append(dirs, filepath.Clean(dir))
+	for _, cache := range spec.Landing.Caches {
+		dirs = append(dirs, filepath.Clean(cache.Path))
 	}
 	return dirs
 }

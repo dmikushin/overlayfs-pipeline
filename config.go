@@ -40,6 +40,15 @@ type Config struct {
 	// MinFreeBytes must stay available on the backend filesystem (and in the
 	// user quota, when one is enforced) before a build is admitted.
 	MinFreeBytes uint64 `json:"min_free_bytes"`
+	// DefaultReservationBytes is the reservation of a landing, exec or
+	// worktree whose kind was never measured for its project, when the warm
+	// tree is smaller or unknown (B3); 0: 1 GiB. A landing's or exec's
+	// memory.max is Q times its reservation.
+	DefaultReservationBytes uint64 `json:"default_reservation_bytes,omitempty"`
+	// DefaultWorktreeReservationBytes is the same for a worktree never
+	// measured for its project; 0: 256 MiB. A worktree is booked for its
+	// whole life, so this is per registered worktree.
+	DefaultWorktreeReservationBytes uint64 `json:"default_worktree_reservation_bytes,omitempty"`
 	// MaxBackendBytes caps the sum of snapshot usage; 0 disables the cap.
 	MaxBackendBytes uint64 `json:"max_backend_bytes"`
 	// UserQuota: "auto" checks the user quota when the backend mount has a
@@ -185,6 +194,20 @@ func loadConfig(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+func (c *Config) defaultReservation() uint64 {
+	if c.DefaultReservationBytes == 0 {
+		return 1 << 30
+	}
+	return c.DefaultReservationBytes
+}
+
+func (c *Config) defaultWorktreeReservation() uint64 {
+	if c.DefaultWorktreeReservationBytes == 0 {
+		return 256 << 20
+	}
+	return c.DefaultWorktreeReservationBytes
+}
+
 func (c *Config) validate() error {
 	var problems []string
 	paths := map[string]string{"root": c.Root, "socket": c.Socket, "state": c.State, "view": c.View}
@@ -323,6 +346,8 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.VerifyLogKeep, "verify-log-keep", 0, "rejection logs kept per project (0: 20)")
 	flags.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", 24, "flatten a parent chain of this many layers")
 	flags.Uint64Var(&cfg.MinFreeBytes, "min-free-bytes", 1<<30, "free bytes required to admit a build")
+	flags.Uint64Var(&cfg.DefaultReservationBytes, "default-reservation-bytes", 1<<30, "reservation of a landing or exec never measured for its project (B3)")
+	flags.Uint64Var(&cfg.DefaultWorktreeReservationBytes, "default-worktree-reservation-bytes", 256<<20, "reservation of a worktree never measured for its project (B3)")
 	flags.Uint64Var(&cfg.MaxBackendBytes, "max-backend-bytes", 0, "cap on total snapshot usage; 0 disables")
 	flags.StringVar(&cfg.UserQuota, "user-quota", "auto", "auto, required or off")
 	flags.IntVar(&cfg.MaintenanceEvery, "maintenance-every", 8, "sweep on every Nth admission")

@@ -53,7 +53,7 @@ try:
         '-worktree-layers', f'{root}/layers', '-min-free-bytes', str(1 << 30))
     os.makedirs(f'{root}/ctl')
     ctl = f'{root}/ctl/control.sock'
-    daemon = subprocess.Popen([bsr, 'daemon', '-config', cfgp, '-control', ctl], env=env,
+    daemon = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes', bsr, 'daemon', '-config', cfgp, '-control', ctl], env=env,
                               stderr=open(f'{root}/daemon.err', 'w'))
     for _ in range(100):
         if os.path.exists(ctl):
