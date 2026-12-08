@@ -6981,7 +6981,8 @@ def review_e1_trash(tmp):
         for rel, text in sources.items():
             (w / rel).write_text(text)
         for i in range(2):
-            (w / f'build/huge{i}.o').write_bytes(b'\1' * (cap + (1 << 20)))  # each larger than the cap
+            # each larger than half the cap (one larger than the cap is refused: review_trash_a_oversize_refused)
+            (w / f'build/huge{i}.o').write_bytes(b'\1' * (cap // 2 + (1 << 20)))
         for i in range(4):
             (w / f'build/m{i}.o').write_bytes(b'\2' * (8 << 20))
         shutil.rmtree(w / 'src')
@@ -7055,21 +7056,16 @@ def review_trash_b_tracked_kept(tmp):
             (w / f'build/o{i}.o').write_bytes(b'\0' * (1 << 20))  # ignored
         shutil.rmtree(w / 'src')
         os.remove(w / 'notes.txt')
-        try:
-            shutil.rmtree(w / 'build')
-        except OSError:
-            print('DEBUGLOG', (f.uppers / 'b/fuse.log').read_text()[-3000:], flush=True)
-            raise
+        shutil.rmtree(w / 'build')
         trash = f.uppers / 'b/trash'
         kept = sum(p.stat().st_size for p in trash.rglob('*') if p.is_file())
-        print("DEBUG", sorted((p.relative_to(trash).as_posix(), p.stat().st_size) for p in trash.rglob("*") if p.is_file()), (f.uppers / "b/trash.log").read_text() if (f.uppers / "b/trash.log").exists() else None, flush=True)
         assert kept <= cap, kept
         f.wt('undelete', 'b', *srcs, 'notes.txt')
         assert all((w / rel).read_bytes() == bytes([65 + i]) * (3 << 20) for i, rel in enumerate(srcs))
         assert (w / 'notes.txt').stat().st_size == 2 << 20
         print(f'PASS: 9b: rm -rf src build (build files smaller than sources): 3 of 3 tracked sources and the untracked file restored, trash {kept} bytes', flush=True)
-        # Fill the trash with tracked changed work, then remove a tracked file it cannot hold.
-        shutil.rmtree(w / 'src')
+        # The trash keeps 9 MiB of tracked changed sources; a 12 MiB tracked
+        # changed file does not fit beside them even with the untracked entry evicted.
         os.remove(w / 'notes.txt')
         (w / 'big.dat').write_bytes(b'B' * (12 << 20))
         try:
@@ -7079,7 +7075,7 @@ def review_trash_b_tracked_kept(tmp):
             assert e.errno == errno.ENOSPC, e
         assert (w / 'big.dat').stat().st_size == 12 << 20
         assert trash_files(trash, 'notes.txt'), 'the refused removal evicted the untracked entry anyway'
-        assert len([p for p in trash.rglob('s*.c') if p.is_file() and p.stat().st_size == 3 << 20]) == 6
+        assert len([p for p in trash.rglob('s*.c') if p.is_file() and p.stat().st_size == 3 << 20]) == 3
         print('PASS: 9b: a tracked changed file the trash cannot hold is refused (ENOSPC); nothing evicted for it', flush=True)
     finally:
         f.finish()
