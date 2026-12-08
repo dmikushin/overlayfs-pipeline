@@ -54,14 +54,15 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			_ = os.Remove(claimPath(cfg, spec.Project))
 		}
 	}()
-	// The up lock first, without waiting: a second up of a project being
-	// brought up ends at once (75), before its upload is copied.
-	lock, err := upLock(cfg, spec.Project, "bringing up")
-	if err != nil {
+	// A second up of a project being brought up ends at once (75), before
+	// its upload is copied; the lock is not held while the client's streams
+	// are read (a stalled stream must not hold the project).
+	if probe, err := upLock(cfg, spec.Project, "bringing up"); err != nil {
 		return err
+	} else {
+		probe.Close()
 	}
-	defer lock.Close()
-	// The client's streams are read completely before any other lock.
+	// The client's streams are read completely before any lock is taken.
 	var objects, modules *os.File
 	if objectsFD >= 0 {
 		if objects, err = spool(cfg, objectsFD, "objects"); err != nil {
@@ -74,6 +75,11 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			return err
 		}
 	}
+	lock, err := upLock(cfg, spec.Project, "bringing up")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	p := &project{name: spec.Project, repo: filepath.Join(cfg.Projects, spec.Project+".git"), cfg: cfg, file: spec}
 	if spec.Landing != nil {
 		if err := preparePath(spec.Landing.Path); err != nil {

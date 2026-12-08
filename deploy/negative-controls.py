@@ -409,7 +409,7 @@ MUTANTS = {
     # glm/gpt re-review of R7.
     # R7 restart policy (owner's ruling 2026-12-08).
     'rp_no_recovery': ('daemon.go', "	if err := recoverStore(cfg); err != nil {", "	if err := error(nil); err != nil {", ['review_r7_recovery_kill_points']),
-    'rp_policy_ignored': ('storeloss.go', "	return p.file.Restart == \"unless-stopped\" || p.file.Restart == \"always\"", "	return true", ['review_r7_restart_policy']),
+    'rp_policy_ignored': ('storeloss.go', "	return p.file.Restart == \"unless-stopped\"\n", "	return true\n", ['review_r7_restart_policy']),
     'rp_no_restore_at_start': ('storeloss.go', "		case p.restarts():\n			startRestore(ctx, cfg, name, missing)\n", "		case p.restarts():\n", ['review_r7_restart_policy', 'review_r7_restore_lifecycle']),
     'rp_gate_off': ('storeloss.go', "	if reason := gateReason(name); reason != \"\" {\n		return reason\n	}\n	p, err := loadProject(cfg, name)", "	p, err := loadProject(cfg, name)", ['review_r7_restore_lifecycle']),
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),

@@ -1544,18 +1544,17 @@ def review_r4_seed_sandbox(tmp):
     ups = [f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
            for _ in range(2)]
     try:
-        wait_for(lambda: list(f.io('slow').glob('cfg.*')) or any(u.poll() is not None for u in ups), 'no up started its seed', 30)
-        ended = [u.stderr.read() for u in ups if u.poll() is not None]
-        assert not ended, ('an up ended before seeding', ended)
-        time.sleep(1)
-        started = len(list(f.io('slow').glob('cfg.*')))
-        assert started == 1, f'{started} seeds of one project ran at the same time'
+        # One up seeds; the other ends with 75 at once naming it (red team 2).
+        wait_for(lambda: any(u.poll() is not None for u in ups), 'the second up waited', 30)
+        refused = [u for u in ups if u.poll() is not None]
+        assert len(refused) == 1 and refused[0].returncode == 75 and 'bringing up since' in refused[0].stderr.read(), [u.returncode for u in refused]
+        wait_for(lambda: list(f.io('slow').glob('cfg.*')), 'no up started its seed', 30)
     finally:
         gate.touch()
-    for u in ups:
-        assert u.wait(60) == 0, u.stderr.read()
+    winner = [u for u in ups if u not in refused][0]
+    assert winner.wait(60) == 0, winner.stderr.read()
     assert len(list(f.io('slow').glob('cfg.*'))) == 1
-    print('PASS: R4 the seed runs in the sandbox (state invisible); two concurrent ups of one project seed it once', flush=True)
+    print('PASS: R4 the seed runs in the sandbox (state invisible); of two concurrent ups of one project one seeds, the other ends with 75 naming it', flush=True)
 
 @scenario
 def review_projects_isolated(tmp):
@@ -2207,11 +2206,8 @@ def review_w1c_seed_kept_until_active(tmp):
 
 @scenario
 def review_w1d_down_during_up(tmp):
-    """W1d: a down that arrives while up seeds a new epoch does not write the old epoch back."""
-    barrier = Path(tmp) / 'barrier'
-    barrier.mkdir(parents=True)
-    (barrier / 'contended-project p.release').touch()  # open until the barrier phase below
-    f = project_fixture(tmp, daemon_env={'BUILD_SNAPSHOTTER_TEST_PAUSE': f'contended-project p:{barrier}'}, maintenance_every=1000)
+    """W1d: a down that arrives while up seeds a new epoch ends with 75 at once naming the up (red team 2: never a wait on the up lock) and does not write the old epoch back; after the up, down works."""
+    f = project_fixture(tmp, maintenance_every=1000)
     gate, ready = f.io() / 'seedgate', f.io() / 'seedready'
     good(f.run_land(f.side('tools/pipeline-seed.sh', SEED_SCRIPT.format(extra=f'touch {ready}; while [ ! -e {gate} ]; do sleep .02; done'),
                            'gated seed'), 'all'))
@@ -2220,25 +2216,17 @@ def review_w1d_down_during_up(tmp):
     proc = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         wait_for(ready.exists, 'the new epoch\'s seed did not start', 20)
-        (barrier / 'contended-project p.reached').unlink(missing_ok=True)
-        (barrier / 'contended-project p.release').unlink()
-        down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        # Barrier: down either waits for the up lock (it reached the lock and
-        # found it held) or has already finished; only then the seed goes on.
-        wait_for(lambda: (barrier / 'contended-project p.reached').exists() or down.poll() is not None,
-                 'down neither waited for the up lock nor finished', 60)
-        (barrier / 'contended-project p.release').touch()
+        r = f.d.client('down', 'p', timeout=15)
+        assert r.returncode == 75 and 'bringing up since' in r.stderr and 'pid' in r.stderr, (r.returncode, r.stderr[-300:])
     finally:
         gate.touch()
     out, err = proc.communicate(timeout=60)
     assert proc.returncode == 0, err[-500:]
-    dout, derr = down.communicate(timeout=60)
-    assert down.returncode == 0, derr[-500:]
-    assert f.epoch() == 2, ('down wrote back the epoch it read before up switched', f.epoch())
-    assert re.search(r'^p\tdown\t', good(f.d.client('ps')), re.M), 'the down that came after up was lost'
-    good(f.d.client('up', '-f', str(file)))
     assert f.epoch() == 2
-    print('PASS: W1d down after a concurrent up keeps up\'s epoch', flush=True)
+    good(f.d.client('down', 'p'))
+    assert f.epoch() == 2, ('down wrote back an old epoch', f.epoch())
+    assert re.search(r'^p\tdown\t', good(f.d.client('ps')), re.M)
+    print('PASS: W1d down during an up ends with 75 naming it; after the up, down works and keeps up\'s epoch', flush=True)
     f.d.stop()
 
 

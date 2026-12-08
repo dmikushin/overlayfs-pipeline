@@ -461,6 +461,9 @@ func mapValues(m map[string]string) []string {
 // is refused with the cause (75), before anything is built and before a
 // landing enters the train.
 func (p *project) requireRuntime(ctx context.Context) error {
+	if p.state.Down {
+		return nil // the down project's own refusal follows
+	}
 	missing, _, err := p.missingRuntime(ctx)
 	if err != nil {
 		return refusal{fmt.Errorf("project %s: its runtime cannot be checked (%v); nothing was built and no landing entered the train", p.name, err)}
