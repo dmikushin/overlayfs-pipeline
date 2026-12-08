@@ -426,7 +426,7 @@ MUTANTS = {
     'holders_remove_unchecked': ('worktree.py', "        held = self.in_use(wt, upper, dev)\n        if held:", "        held = self.in_use(wt, upper, dev)\n        if False:", ['holders_cross_ns']),
     'holders_own_ns_only': ('worktree_holders.py', "            roots = roots_of[ns] + ([wt] if ns == own else [])", "            roots = ([wt] if ns == own else [])", ['holders_cross_ns']),
     'holders_maps_ignored': ('worktree_holders.py', "            with open(f'{base}/maps') as f:\n                links += [l.split(None, 5)[5].rstrip('\\n') for l in f if len(l.split(None, 5)) == 6]\n", "", ['holders_cross_ns']),
-    'holders_idle_daemon_kept': ('worktree.py', "            signal.pidfd_send_signal(pidfd, signal.SIGTERM)\n", "", ['holders_cross_ns']),
+    'holders_idle_daemon_kept': ('worktree.py', '                signal.pidfd_send_signal(pidfd, signal.SIGTERM)\n', '                pass\n', ['holders_cross_ns']),
     'holders_reap_unchecked': ('worktree.py', "            raise WtError(f'not removed: in use by {\", \".join(held)}')\n        if was_mounted:", "            pass\n        if was_mounted:", ['holders_cross_ns']),
     'holders_unimport_unchecked': ('worktree.py', "            held = self.in_use(wt, self.upper_dir(name), dev)\n            if held:", "            held = self.in_use(wt, self.upper_dir(name), dev)\n            if False:", ['holders_cross_ns']),
 }
