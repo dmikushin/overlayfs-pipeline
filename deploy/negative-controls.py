@@ -431,6 +431,9 @@ MUTANTS = {
                                    '\tcase <-make(chan struct{}):\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {', ['handover_activation']),
     'ho_no_mainpid': ('daemon.go', '\t\tstate = fmt.Sprintf("MAINPID=%d\\nREADY=1", os.Getpid())', '\t\t_ = fmt.Sprintf', ['handover_activation']),
     'ho_broken_release_taken': ('handover.go', '\t\tif s == "ready" {', '\t\tif s == "ready" || true {', ['handover_activation']),
+    'ho_no_follow_draining': ('handover.go', '\t\tserving = rec.NewPID\n', '\t\tbreak\n', ['handover_activation']),
+    'ho_release_sums_unchecked': ('handover.go', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want && false {', ['handover_activation']),
+    'ho_no_handover_probe': ('handover.go', '\tif !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {', '\tif false {', ['handover_activation']),
 }
 
 

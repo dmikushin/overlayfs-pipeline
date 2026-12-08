@@ -431,7 +431,15 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 				logger.Error("handover: write record", "error", err)
 			}
 			if handedOver.Load() {
-				return
+				// Later SIGUSR2s: `handover` follows the record to the successor.
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-handoverRequests:
+						logger.Warn("handover requested of a daemon that has handed over already; ignored (the successor serves)", "new_pid", pid)
+					}
+				}
 			}
 		}
 	}()

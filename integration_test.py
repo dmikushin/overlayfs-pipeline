@@ -7878,12 +7878,16 @@ def handover_activation(tmp):
     prefix = tmp / 'prefix'
     (prefix / 'releases').mkdir(parents=True)
 
-    def make_release(name):
+    def make_release(name, script=None):
         rel = prefix / 'releases' / name
         rel.mkdir()
         files = ['build-snapshotter', 'overlay-land.sh', 'worktree.py']
         for name_ in files:
             shutil.copy2(f.bs if name_ == 'build-snapshotter' else f.bs.parent / name_, rel / name_)
+        if script:
+            (rel / 'build-snapshotter').unlink()
+            (rel / 'build-snapshotter').write_text(script)
+            (rel / 'build-snapshotter').chmod(0o755)
         sums = subprocess.run(['sha256sum', *files], cwd=rel, check=True, capture_output=True, text=True).stdout
         (rel / 'SHA256SUMS').write_text(sums)
         return rel
@@ -7973,6 +7977,20 @@ def handover_activation(tmp):
         quick_exec('during2')
         assert served_by('during2') == third
 
+        # A third activation while the pid file still names a draining daemon (as right after a handover, before the
+        # successor wrote it): the request follows the drained daemon's record to the serving one.
+        make_release('e' * 12)
+        point_current('e' * 12)
+        (f.d.control.parent / (f.d.control.name + '.pid')).write_text(f'{second}\n')
+        r = subprocess.run([prefix / 'releases' / ('e' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode == 0 and f'pid {second} is draining' in r.stderr, (r.returncode, r.stderr)
+        fourth = serving_pid()
+        later.append(fourth)
+        assert fourth not in (first, second, third) and exe(fourth) == str(prefix / 'releases' / ('e' * 12) / 'build-snapshotter'), (fourth, r.stderr)
+        assert f'pid {third} finishes' in r.stderr, r.stderr
+        drained3, third = third, fourth
+        print('PASS: an activation that finds a draining daemon in the pid file follows it to the serving one', flush=True)
+
         # The middle daemon's requests end first: it exits after its last request although the first daemon still
         # holds the metadata store (its plugin server never opened it, so it waits for nobody).
         (io / 'go2').touch()
@@ -7993,7 +8011,7 @@ def handover_activation(tmp):
         published = f.subjects(f.git(f.canonical, 'rev-list', '--max-parents=0', 'refs/heads/published'))
         assert all(f'handover-{i}' in published for i in range(4)), published
         print('PASS: all 25 in-flight requests finished with their own outcome across two activations', flush=True)
-        wait_for(lambda: not _alive(first) and not _alive(second), 'old daemons did not exit after their last request', 30)
+        wait_for(lambda: not _alive(first) and not _alive(second) and not _alive(drained3), 'old daemons did not exit after their last request', 30)
         assert f.d.proc.wait() == 0, f.d.proc.returncode
         assert _alive(third) and serving_pid() == third
         # The plugin server moved too: the newest daemon serves it once the older ones are gone.
@@ -8004,10 +8022,8 @@ def handover_activation(tmp):
         print('PASS: the old daemons exited after their last request; the newest serves control and plugin sockets', flush=True)
 
         # A release whose daemon cannot start: the handover fails, the serving daemon keeps serving.
-        broken = make_release('d' * 12)
-        (broken / 'build-snapshotter').unlink()
-        (broken / 'build-snapshotter').write_text('#!/bin/sh\necho broken release >&2\nexit 3\n')
-        (broken / 'build-snapshotter').chmod(0o755)
+        make_release('d' * 12, '#!/bin/sh\n[ "$1" != handover ] || { echo "usage: build-snapshotter handover PREFIX" >&2; exit 2; }\n'
+                                'echo broken release >&2\nexit 3\n')
         point_current('d' * 12)
         r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
         assert r.returncode != 0 and f'pid {third} keeps serving' in r.stderr and 'exited before it accepted' in r.stderr, (r.returncode, r.stderr)
@@ -8015,6 +8031,31 @@ def handover_activation(tmp):
         quick_exec('afterbroken')
         assert served_by('afterbroken') == third
         print('PASS: a release whose daemon does not start is refused; the serving daemon keeps serving', flush=True)
+
+        # A release from before socket handover (e.g. a rollback to one): refused before anything starts.
+        make_release('0' * 12, '#!/bin/sh\necho "unknown command \\"$1\\"" >&2\nexit 2\n')
+        point_current('0' * 12)
+        r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode != 0 and 'has no socket handover' in r.stderr and f'pid {third} keeps serving' in r.stderr, (r.returncode, r.stderr)
+        # A release whose files no longer match its SHA256SUMS: refused, never started.
+        tampered = make_release('f' * 12)
+        with open(tampered / 'overlay-land.sh', 'a') as fh:
+            fh.write('# changed after install\n')
+        point_current('f' * 12)
+        r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode != 0 and 'overlay-land.sh does not match its SHA256SUMS' in r.stderr, (r.returncode, r.stderr)
+        assert serving_pid() == third and _alive(third)
+        # Rollback to a release that has handover: handed over like any activation.
+        point_current('a' * 12)
+        r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode == 0 and f'pid {third} finishes' in r.stderr, (r.returncode, r.stderr)
+        rolled = serving_pid()
+        later.append(rolled)
+        assert exe(rolled) == str(prefix / 'releases' / ('a' * 12) / 'build-snapshotter')
+        quick_exec('afterrollback')
+        assert served_by('afterrollback') == rolled
+        wait_for(lambda: not _alive(third), 'the daemon rolled back from did not exit', 30)
+        print('PASS: a release without handover or with changed files is refused; a rollback to a release with it hands over', flush=True)
     finally:
         for pid in later:
             if _alive(pid):

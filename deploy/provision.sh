@@ -136,9 +136,8 @@ if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
 fi
 if [[ -n $start ]]; then
     "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2; exit 1; }
-    # The unit is Type=notify (systemctl returns after the daemon's READY=1,
-    # sent once it listens); the socket is still checked, as with the former
-    # Type=simple, where a client 8 ms early found no socket.
+    # The unit's ExecStartPost waits for the control socket; it is checked
+    # here too (with Type=simple alone a client 8 ms early found no socket).
     for _ in $(seq 1 300); do
         "${S[@]}" test -S "/run/$name/control.sock" && break
         sleep 0.1

@@ -33,6 +33,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -163,6 +164,9 @@ func startSuccessor(control *net.UnixListener, controlLock *os.File, plugin *net
 	path := os.Args[0]
 	if !filepath.IsAbs(path) {
 		return 0, "", fmt.Errorf("the daemon was started as %q, not by an absolute path (PREFIX/current/build-snapshotter), so the new release cannot be found", path)
+	}
+	if err := checkRelease(path); err != nil {
+		return 0, "", err
 	}
 	controlFile, err := dupListener(control, "control")
 	if err != nil {
@@ -304,13 +308,28 @@ func handoverCommand(args []string) error {
 	return nil
 }
 
-// handOver signals the daemon serving control (named by CONTROL.pid, one of
-// pids) and waits for its record of the outcome.
+// handOver signals the daemon serving control and waits for its record of
+// the outcome. The pid file can still name a daemon that has handed over
+// already (a second activation right after the first, before the successor
+// wrote the file): such a daemon accepts nothing and ignores SIGUSR2, so the
+// request follows its record to the successor. The outcome counts only when
+// the successor runs target.
 func handOver(control string, pids []int, target string) error {
 	raw, err := os.ReadFile(control + ".pid")
 	serving, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || perr != nil || !containsPID(pids, serving) {
-		return fmt.Errorf("daemon pids %v have not recorded a serving pid in %s.pid (%v): they predate socket handover; not signalled. A restart activates %s and terminates their requests", pids, control, errors.Join(err, perr), target)
+		return fmt.Errorf("daemon pids %v have not recorded a serving pid in %s.pid (%v): this release of the running daemon has no handover; use install.sh --activate after one `systemctl restart` (which terminates its requests in flight), or restart", pids, control, errors.Join(err, perr))
+	}
+	for hop := 0; ; hop++ {
+		rec, ok := readHandover(control)
+		if !ok || rec.OldPID != serving || rec.Outcome != "handed over" {
+			break
+		}
+		if hop > 16 || !containsPID(pids, rec.NewPID) && !processAlive(rec.NewPID) {
+			return fmt.Errorf("pid %d handed over to pid %d, which no longer runs; nothing signalled", serving, rec.NewPID)
+		}
+		fmt.Fprintf(os.Stderr, "handover %s: pid %d is draining (handed over to pid %d); asking pid %d\n", control, serving, rec.NewPID, rec.NewPID)
+		serving = rec.NewPID
 	}
 	if exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", serving)); exe == target {
 		fmt.Fprintf(os.Stderr, "handover %s: pid %d already runs %s; nothing to do\n", control, serving, target)
@@ -322,22 +341,73 @@ func handOver(control string, pids []int, target string) error {
 	}
 	deadline := started.Add(handoverReadyTimeout + 30*time.Second)
 	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(control + ".handover"); err == nil {
-			var rec handoverRecord
-			if json.Unmarshal(data, &rec) == nil && rec.OldPID == serving {
-				if t, err := time.Parse(time.RFC3339Nano, rec.Time); err == nil && !t.Before(started) {
-					if rec.Outcome != "handed over" {
-						return fmt.Errorf("pid %d keeps serving: %s", serving, rec.Outcome)
-					}
-					fmt.Fprintf(os.Stderr, "handover %s: pid %d finishes its %d requests in flight, then exits; pid %d (%s) serving\n",
-						control, serving, rec.InFlight, rec.NewPID, rec.NewExe)
-					return nil
+		if rec, ok := readHandover(control); ok && rec.OldPID == serving {
+			if t, err := time.Parse(time.RFC3339Nano, rec.Time); err == nil && !t.Before(started) {
+				if rec.Outcome != "handed over" {
+					return fmt.Errorf("pid %d keeps serving: %s", serving, rec.Outcome)
 				}
+				if rec.NewExe != target {
+					return fmt.Errorf("pid %d handed over to pid %d running %s, not %s (PREFIX/current changed meanwhile?); run the handover again", serving, rec.NewPID, rec.NewExe, target)
+				}
+				fmt.Fprintf(os.Stderr, "handover %s: pid %d finishes its %d requests in flight, then exits; pid %d (%s) serving\n",
+					control, serving, rec.InFlight, rec.NewPID, rec.NewExe)
+				return nil
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("pid %d recorded no outcome in %s.handover within %s", serving, control, handoverReadyTimeout+30*time.Second)
+}
+
+func readHandover(control string) (handoverRecord, bool) {
+	var rec handoverRecord
+	data, err := os.ReadFile(control + ".handover")
+	return rec, err == nil && json.Unmarshal(data, &rec) == nil
+}
+
+func processAlive(pid int) bool {
+	return pid > 0 && syscall.Kill(pid, 0) == nil
+}
+
+// checkRelease refuses a successor binary whose release directory does not
+// match its SHA256SUMS (the check the unit's start would do), or that has no
+// socket handover (a release from before it would find the control lock held
+// and exit; a rollback to it needs a restart).
+func checkRelease(path string) error {
+	exe, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", path, err)
+	}
+	dir := filepath.Dir(exe)
+	sums, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
+	if err != nil {
+		return fmt.Errorf("release %s has no SHA256SUMS (%v); refusing to start it", dir, err)
+	}
+	listed := false
+	for _, line := range strings.Split(strings.TrimSpace(string(sums)), "\n") {
+		want, name, ok := strings.Cut(line, "  ")
+		if !ok || strings.Contains(name, "/") {
+			return fmt.Errorf("release %s: SHA256SUMS line %q is not `HASH  NAME`; refusing to start it", dir, line)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("release %s: %v; refusing to start it", dir, err)
+		}
+		if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {
+			return fmt.Errorf("release %s: %s does not match its SHA256SUMS; refusing to start it", dir, name)
+		}
+		listed = listed || name == filepath.Base(exe)
+	}
+	if !listed {
+		return fmt.Errorf("release %s: SHA256SUMS does not list %s; refusing to start it", dir, filepath.Base(exe))
+	}
+	// `handover` without arguments answers with its usage line in every
+	// release that has it.
+	out, _ := exec.Command(exe, "handover").CombinedOutput()
+	if !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {
+		return fmt.Errorf("release %s has no socket handover (a release from before it); a switch to it needs a restart, which terminates requests in flight", dir)
+	}
+	return nil
 }
 
 func containsPID(pids []int, pid int) bool {
