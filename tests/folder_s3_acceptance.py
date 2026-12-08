@@ -2,7 +2,7 @@
 """Acceptance of slice S3 of design/one-folder.md: the folder's own repository and its agent channel,
 everything run from inside the sandbox deploy/agent_sandbox.py builds.
 
-usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill] [--keep]
+usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|submodule] [--keep]
 
 Environment, fixture and helpers: tests/folder_acceptance.py (Env). `--only kill` needs a testhooks
 build (journal-points family folder-create).
@@ -221,13 +221,46 @@ def kill_tests(e):
     check("kill_create_then_create", r.returncode == 0 and "OK" in r.stdout, r.stdout[-200:] + r.stderr[-300:])
 
 
+def submodule_tests(e):
+    """A landing that moves the submodule, then a folder on the new tip: the folder's repository gets
+    modules/sub from the whole chain (the landed layer holds only sub's index and config, no HEAD), so
+    `git submodule status` is clean and a commit inside the submodule works."""
+    S, P = e.home + "/subrepo", e.src
+    script = r'''
+set -eu
+printf 'int util_thrice(int x) { return 3 * x; }\n' >> "$S/util.c"
+git -C "$S" commit -qam sub-2
+git -C "$P" checkout -q k
+git -C "$P/sub" -c protocol.file.allow=always fetch -q origin
+git -C "$P/sub" checkout -q "$(git -C "$S" rev-parse HEAD)"
+git -C "$P" add sub
+git -C "$P" commit -qm ksub
+git -C "$P" rev-parse HEAD
+git -C "$S" rev-parse HEAD
+'''
+    out = e.as_agent("env", "S=" + S, "P=" + P, "sh", "-c", script).stdout.split()
+    e.oid["ksub"], sub = out[-2], out[-1]
+    e.land("ksub")
+    tip = published_tip(e)
+    f = create(e, "--name", "s3sub")
+    r = e.sandbox(f, "set -e; git submodule status; cd sub; git rev-parse HEAD; echo '/* agent */' >> util.c; "
+                     "git commit -qam agent-sub; git rev-parse HEAD^; cd ..; git status --porcelain", check_rc=False)
+    lines = r.stdout.splitlines()
+    status = lines[0] if lines else ""
+    check("s3_submodule_status_after_landing", r.returncode == 0 and status.startswith(" " + sub + " sub"),
+          "rc=%d tip=%s sub=%s out=%r err=%r" % (r.returncode, tip[:12], sub[:12], r.stdout[-400:], r.stderr[-400:]))
+    check("s3_submodule_commit_in_folder", r.returncode == 0 and len(lines) >= 4 and lines[1] == sub and lines[2] == sub
+          and any(l.strip() == "M sub" for l in lines[3:]),
+          "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-400:], r.stderr[-400:]))
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
-    a.add_argument("--only", choices=("main", "kill"))
+    a.add_argument("--only", choices=("main", "kill", "submodule"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")
     # fa.Env.setup (S4) passes it to `bs init`; same default as folder_acceptance.py.
@@ -241,6 +274,8 @@ def main():
                 main_tests(e)
             if a.only == "kill":
                 kill_tests(e)
+            if a.only in (None, "submodule"):
+                submodule_tests(e)
         except SystemExit as x:
             # A step's command failed outright (sh() raises): the checks so far stand, the rest
             # did not run.

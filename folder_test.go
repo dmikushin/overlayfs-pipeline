@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -68,5 +70,57 @@ func TestFlagPairsSkipsBools(t *testing.T) {
 	got = flagPairs([]string{"exec", "-project", "p", "-tar-out", "--", "-x", "y"})
 	if got["project"] != "p" || got["x"] != "" {
 		t.Errorf("flagPairs stops at --: %v", got)
+	}
+}
+
+// TestMergeLayerDir: a folder repository's modules/ is .git/modules as the
+// chain shows it. A landed layer holds only the files the landing changed
+// (here sub's index and config, no HEAD); the copy of the top layer alone
+// left the submodule without HEAD, so linkSubmodules skipped it.
+func TestMergeLayerDir(t *testing.T) {
+	d := t.TempDir()
+	write := func(p, s string) {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(d, p)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, p), []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join(d, p))
+		if err != nil {
+			return "<absent>"
+		}
+		return string(b)
+	}
+	m := ".git/modules/"
+	write("base/"+m+"sub/HEAD", "h0")
+	write("base/"+m+"sub/index", "i0")
+	write("base/"+m+"sub/config", "c0")
+	write("base/"+m+"gone/HEAD", "g")
+	write("base/"+m+"old/HEAD", "o")
+	write("base/"+m+"old/x", "x")
+	write("land/"+m+"sub/index", "i1") // the landed diff
+	write("land/"+m+"sub/config", "c1")
+	write("land/"+m+".wh.gone", "")
+	write("land/"+m+"old/.wh..wh..opq", "") // opaque: base's old/ is hidden
+	write("land/"+m+"old/HEAD", "o1")
+	if err := mergeLayerDir([]string{filepath.Join(d, "land"), filepath.Join(d, "base")}, ".git/modules", filepath.Join(d, "out")); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{"out/sub/HEAD": "h0", "out/sub/index": "i1", "out/sub/config": "c1",
+		"out/gone/HEAD": "<absent>", "out/old/HEAD": "o1", "out/old/x": "<absent>", "out/.wh.gone": "<absent>"} {
+		if got := read(p); got != want {
+			t.Errorf("%s = %q, want %q", p, got, want)
+		}
+	}
+	// A layer whose .git is replaced by a file drops the modules below it.
+	write("top/.git", "gitdir: elsewhere")
+	if err := mergeLayerDir([]string{filepath.Join(d, "top"), filepath.Join(d, "land"), filepath.Join(d, "base")}, ".git/modules", filepath.Join(d, "out2")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(d, "out2")); !os.IsNotExist(err) {
+		t.Errorf("modules under a replaced .git kept: %v", err)
 	}
 }

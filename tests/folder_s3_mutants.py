@@ -17,6 +17,7 @@ from folder_mutants import tree  # noqa: E402
 WORK = "/dev/shm/slice-folder-s3/mutants"
 MAIN = ["folder_s3_acceptance.py", "--only", "main"]
 KILL = ["folder_s3_acceptance.py", "--only", "kill"]
+SUBMODULE = ["folder_s3_acceptance.py", "--only", "submodule"]
 
 # name: ([(file, old, new)...], acceptance args, check that must fail)
 MUTANTS = {
@@ -39,6 +40,9 @@ MUTANTS = {
     "whiteouts_kept": ([("folder_repo.go", "		if d.Type()&fs.ModeCharDevice != 0 {", "		if false {")], MAIN, "s3_repo_no_whiteouts_after_engine_run"),
     "no_create_recovery": ([("folder.go", "		if err := recoverCreate(ctx, cfg, cid); err != nil {", "		if err := error(nil); err != nil {")],
                            KILL, "kill_create_folder-create-view"),
+    # .git/modules from the top lower only (the defect before mergeLayerDir).
+    "modules_top_layer_only": ([("folder_repo.go", "for i := len(layers) - 1; i >= 0; i-- {", "for i := 0; i >= 0; i-- {")],
+                               SUBMODULE, "s3_submodule_status_after_landing"),
 }
 
 

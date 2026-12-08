@@ -34,6 +34,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // gitStore is where a sandbox finds the canonical repository (read-only), and
@@ -67,7 +69,13 @@ func folderRepoConfig(emptyHooks string) []byte {
 		"\thooksPath = " + emptyHooks + "\n" +
 		"\tfsmonitor = false\n" +
 		"[gc]\n" +
-		"\tauto = 0\n")
+		"\tauto = 0\n" +
+		// Every submodule is active: the template has no
+		// submodule.<name>.url and the agent cannot add one, so without
+		// this `git submodule status` marks each submodule "-" (not
+		// initialized) though its repository is linked and checked out.
+		"[submodule]\n" +
+		"\tactive = .\n")
 }
 
 // sanitizeFolderRepo puts the engine's state back into the parts of REPO git
@@ -191,17 +199,12 @@ func buildFolderRepo(r *folderRecord, base string) error {
 			return err
 		}
 		// The submodules' repositories (their `.git` files name
-		// ../.git/modules/<path>): copied from the git directory of the
-		// topmost lower that has one.
-		for _, l := range r.Lowers {
-			if st, err := os.Lstat(filepath.Join(l, ".git")); err == nil {
-				if mods := filepath.Join(l, ".git", "modules"); st.IsDir() && fileExists(mods) {
-					if out, err := exec.Command("cp", "-R", mods, filepath.Join(tmp, "modules")).CombinedOutput(); err != nil {
-						return fmt.Errorf("folder repository: copy %s: %w: %s", mods, err, out)
-					}
-				}
-				break
-			}
+		// ../.git/modules/<path>): .git/modules as the folder's chain shows
+		// it. A landed layer is a diff (a landing that moves a submodule
+		// holds only that module's index and config, no HEAD), so the copy
+		// is merged from every lower, bottom up, as the overlay merges them.
+		if err := mergeLayerDir(r.Lowers, filepath.Join(".git", "modules"), filepath.Join(tmp, "modules")); err != nil {
+			return fmt.Errorf("folder repository: assemble .git/modules from the chain: %w", err)
 		}
 		if r.SentObjects != "" {
 			if err := copyObjects(filepath.Join(r.SentObjects, "objects"), filepath.Join(tmp, "objects")); err != nil {
@@ -271,6 +274,139 @@ func linkSubmodules(r *folderRecord) error {
 		}
 	}
 	return nil
+}
+
+// mergeLayerDir writes into dst the directory rel as an overlay of layers
+// (top first, as Lowers) shows it: layers are applied bottom up; a whiteout
+// (0/0 character device or .wh.<name>) removes the name, an opaque directory
+// (trusted. or user.overlay.opaque=y, or .wh..wh..opq) drops what lies below
+// it, a later file replaces an earlier one. A layer where rel or one of its
+// parents is a whiteout or not a directory drops everything below.
+func mergeLayerDir(layers []string, rel, dst string) error {
+	found := false
+	for i := len(layers) - 1; i >= 0; i-- {
+		l := layers[i]
+		hidden := false
+		for p := rel; ; p = filepath.Dir(p) {
+			if layerHides(l, p) {
+				hidden = true
+			}
+			if st, err := os.Lstat(filepath.Join(l, p)); err == nil && (!st.IsDir() || (p != rel && isOpaqueDir(filepath.Join(l, p)))) {
+				hidden = true // replaced by a non-directory, or an opaque parent
+			}
+			if filepath.Dir(p) == "." {
+				break
+			}
+		}
+		src := filepath.Join(l, rel)
+		st, err := os.Lstat(src)
+		if hidden && err == nil && st.IsDir() {
+			// An opaque parent: this layer's own copy is all there is.
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
+			hidden = false
+		}
+		if hidden {
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
+			found = false
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if isOpaqueDir(src) {
+			if err := os.RemoveAll(dst); err != nil {
+				return err
+			}
+		}
+		if err := applyLayerDir(src, dst); err != nil {
+			return err
+		}
+		found = true
+	}
+	if !found {
+		return os.RemoveAll(dst)
+	}
+	return nil
+}
+
+// layerHides: layer l has a whiteout for path p, or p (a directory on the
+// way) is a whiteout device there.
+func layerHides(l, p string) bool {
+	if st, err := os.Lstat(filepath.Join(l, p)); err == nil && isWhiteout(st) {
+		return true
+	}
+	_, err := os.Lstat(filepath.Join(l, filepath.Dir(p), ".wh."+filepath.Base(p)))
+	return err == nil
+}
+
+func isOpaqueDir(dir string) bool {
+	buf := make([]byte, 8)
+	for _, name := range []string{"trusted.overlay.opaque", "user.overlay.opaque"} {
+		if n, err := unix.Lgetxattr(dir, name, buf); err == nil && n == 1 && buf[0] == 'y' {
+			return true
+		}
+	}
+	_, err := os.Lstat(filepath.Join(dir, ".wh..wh..opq"))
+	return err == nil
+}
+
+// applyLayerDir applies one layer's directory src onto dst.
+func applyLayerDir(src, dst string) error {
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return err
+	}
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == src {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		target := filepath.Join(dst, rel)
+		name := d.Name()
+		if name == ".wh..wh..opq" {
+			return nil
+		}
+		if strings.HasPrefix(name, ".wh.") {
+			return os.RemoveAll(filepath.Join(filepath.Dir(target), strings.TrimPrefix(name, ".wh.")))
+		}
+		st, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if isWhiteout(st) {
+			return os.RemoveAll(target)
+		}
+		if old, err := os.Lstat(target); err == nil && (!old.IsDir() || !d.IsDir()) {
+			if err := os.RemoveAll(target); err != nil {
+				return err
+			}
+		}
+		switch {
+		case d.IsDir():
+			if isOpaqueDir(path) {
+				if err := os.RemoveAll(target); err != nil {
+					return err
+				}
+			}
+			return os.MkdirAll(target, 0700)
+		case st.Mode()&fs.ModeSymlink != 0:
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case st.Mode().IsRegular():
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(target, data, st.Mode().Perm()|0600)
+		}
+		return nil // sockets, fifos, devices: nothing git keeps
+	})
 }
 
 // copyObjects copies loose objects and packs (not info/, not quarantines).
