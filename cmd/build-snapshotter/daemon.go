@@ -1349,8 +1349,8 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		}
 	}()
 	// H9: the supervisor's own exit is waited for at most
-	// request_timeout_seconds after the command's status is known (or after
-	// a termination): a leftover stuck in uninterruptible I/O keeps the
+	// supervisorExitGrace after the command's status is known (and at most
+	// request_timeout_seconds after a termination's SIGKILL): a leftover stuck in uninterruptible I/O keeps the
 	// supervisor (the init of the request's PID namespace) from exiting,
 	// and the client is answered and the slot released without it; the
 	// supervisor is reaped whenever it ends.
@@ -1368,7 +1368,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	case code = <-reported:
 		select {
 		case <-done:
-		case <-time.After(cfg.fsTimeout()):
+		case <-time.After(supervisorExitGrace):
 			abandoned = true
 		}
 	}
@@ -1428,6 +1428,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 // active snapshot, the train discards its candidate) and kills what is left
 // after cleanup_timeout_seconds. Should the supervisor itself not finish in
 // that time plus a margin, it is killed.
+// supervisorExitGrace is how long the daemon waits for a request's
+// supervisor to exit once it has reported the command's status: everything
+// left of the request was SIGKILLed then, so only a process stuck in the
+// kernel can keep it longer.
+const supervisorExitGrace = 500 * time.Millisecond
+
 // gateGrace is how long past its deadline a runtime gate may take to report
 // which of its steps did not finish, before the daemon answers without it.
 const gateGrace = 500 * time.Millisecond

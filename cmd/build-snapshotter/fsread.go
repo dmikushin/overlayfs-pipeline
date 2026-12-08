@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -92,6 +93,14 @@ func fsReadMain() int {
 		cfg.path = req.ConfigPath
 	}
 	logger = slog.New(slog.DiscardHandler)
+	if testHook("FS_READ_WRITE_PROBE") == req.Group && cfg != nil {
+		// Test hook (selftest-fsread-dstate.sh): open a file for writing
+		// first, which on a frozen filesystem sleeps uninterruptibly
+		// (mnt_want_write): a helper that SIGKILL cannot end.
+		if f, err := os.Create(filepath.Join(cfg.State, ".fs-read-write-probe")); err == nil {
+			f.Close()
+		}
+	}
 	value, err := read(cfg, req.ConfigPath)
 	var reply fsReadReply
 	reply.Value, _ = json.Marshal(value)

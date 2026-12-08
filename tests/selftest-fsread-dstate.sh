@@ -1,0 +1,155 @@
+#!/bin/bash
+# selftest-fsread-dstate.sh BINARY WORKDIR -- a read-only command exits within
+# about one bound while its filesystem is really hung (slice-hygiene3 review
+# H1/H2/H9). The service state lives on a dm device that is suspended
+# (`dmsetup suspend` freezes the filesystem: reads of uncached data and every
+# open for writing sleep in D state until the resume). Needs sudo for the
+# device only; every device and mount is named overlayfs-pipeline-selftest-*.
+#
+# Checks, all while the device is suspended (bound: request_timeout 2 s):
+#   direct   `status` (with -config) exits in < 4 s, the state group is
+#            "unknown (filesystem unresponsive ...)", and its fs-read helper
+#            is seen in D state (so the hang is real);
+#   daemon   3 `status` through the daemon each exit in < 4 s (the daemon
+#            answers without the stuck request supervisor and frees the slot);
+#            the later ones find the group's helper in flight and are refused
+#            at once without a new helper;
+#   format   `status` with a FIFO at format_version (another state, no
+#            device) exits 75 in < 4 s.
+# BINARY must be a testhooks build: the hook FS_READ_WRITE_PROBE=state makes
+# the state group's helper open a file for writing first, which on the frozen
+# filesystem sleeps in mnt_want_write, a wait SIGKILL does not end (measured:
+# a plain read sleeps killably in folio_wait_bit and dies on the kill).
+# Prints PASS/FAIL lines and `total= passed= failed=`; exit 1 on any failure.
+set -u
+BS=$(realpath "$1")
+W=$2
+F=$W/fmt
+DEV=overlayfs-pipeline-selftest-hy3r-$$
+MNT=$W/$DEV-mnt
+IMG=$W/$DEV.img
+BOUND=2
+LIMIT_MS=3500 # bound + 0.5 s supervisor exit grace + 1 s slack
+passed=0 failed=0
+check() { # NAME CONDITION-RESULT DETAIL
+  if [ "$2" = 0 ]; then echo "PASS: $1: $3"; passed=$((passed+1)); else echo "FAIL: $1: $3"; failed=$((failed+1)); fi
+}
+ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+# bounded OUT ERR UNBLOCK -- BS status ...: run it, give it 10 s, and if it is
+# still running then (a regression: the command hangs with the filesystem)
+# run UNBLOCK (resume the device, feed the FIFO) so this test never hangs;
+# sets rc (124 for a hang) and t (ms until it ended or was found hanging).
+bounded() {
+  local out=$1 err=$2 unblock=$3 T i P; shift 3
+  T=$(date +%s%N)
+  "$@" > "$out" 2> "$err" & P=$!
+  for i in $(seq 100); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+  t=$(ms $T)
+  if kill -0 $P 2>/dev/null; then
+    $unblock; wait $P; rc=124
+  else
+    wait $P; rc=$?
+  fi
+}
+resume_dev() { sudo dmsetup resume $DEV; }
+feed_fifo() { : > $F/state/format_version; }
+cleanup() {
+  sudo dmsetup resume $DEV 2>/dev/null
+  [ -n "${DP:-}" ] && kill $DP 2>/dev/null
+  [ -n "${SP:-}" ] && kill $SP 2>/dev/null
+  wait 2>/dev/null
+  sudo umount $MNT 2>/dev/null
+  # A process of another mount namespace that copied the mount keeps the
+  # device open; it is named, not killed.
+  if ! sudo dmsetup remove --retry $DEV 2>/dev/null; then
+    for f in /proc/[0-9]*/mountinfo; do grep -q "$DEV" $f 2>/dev/null && echo "cleanup: $DEV still mounted in the namespace of pid ${f//[^0-9]/}"; done
+  fi
+  [ -n "${LOOP:-}" ] && sudo losetup -d $LOOP
+}
+trap cleanup EXIT
+rm -rf "$W"; mkdir -p "$W" "$MNT"
+truncate -s 64M $IMG
+LOOP=$(sudo losetup -f --show $IMG)
+echo "0 $(sudo blockdev --getsz $LOOP) linear $LOOP 0" | sudo dmsetup create $DEV
+sudo mkfs.ext4 -q /dev/mapper/$DEV
+sudo mount /dev/mapper/$DEV $MNT && sudo chown "$(id -u):$(id -g)" $MNT
+
+# Drop the page cache of every file of DIR (no sudo: posix_fadvise DONTNEED),
+# so a read of its data goes to the suspended device.
+uncache() { find "$1" -type f -exec dd if={} iflag=nocache count=0 status=none \; ; }
+helpers_in_d() { # count fs-read helpers with a thread in D state
+  local n=0 p t
+  for p in $(pgrep -u "$(id -u)" -x "$(basename "$BS" | cut -c1-15)"); do
+    # A helper is marked in its environment; one killed while a thread is
+    # stuck is a zombie leader (Zl) whose environ and cmdline are gone.
+    if ! { tr '\0' '\n' < /proc/$p/environ; } 2>/dev/null | grep -qx 'BUILD_SNAPSHOTTER_FS_READ_HELPER=1'; then
+      [ "$(awk '/^State/{print $2}' /proc/$p/status 2>/dev/null)" = Z ] || continue
+    fi
+    for t in /proc/$p/task/*; do
+      if [ "$(awk '/^State/{print $2}' $t/status 2>/dev/null)" = D ]; then
+        echo "pid $p task ${t##*/} D wchan=$(cat $t/wchan 2>/dev/null)" >> $W/helpers.txt
+        n=$((n+1)); break
+      fi
+    done
+  done
+  echo $n
+}
+
+# --- direct, with a serve for the plugin socket
+$BS init -config $W/c.json -root $W/root -socket $W/sock/s.sock -state $MNT/state -view $W/view \
+  -request-timeout $BOUND -user-quota off -control $W/ctl.sock -read-only-clients 1 -max-clients-per-uid 64 >/dev/null
+echo seed > $MNT/state/head
+$BS serve -config $W/c.json 2>$W/serve.log & SP=$!
+for i in $(seq 50); do [ -S $W/sock/s.sock ] && break; sleep 0.1; done
+$BS status -config $W/c.json > $W/warm.out 2>&1; check warm $? "status before the suspend exit=$?"
+sync; uncache $MNT/state
+cat $MNT/state/format_version >/dev/null  # cached: the hang is in status's own groups
+sudo dmsetup suspend $DEV
+# H3: without the write hook, status takes no write access anywhere: every
+# helper it kills sleeps killably and is gone 1 s later (an open for writing
+# would sleep in mnt_want_write and stay).
+bounded $W/ro.out $W/ro.err resume_dev $BS status -config $W/c.json
+sleep 1; d=$(helpers_in_d)
+check readonly $([ $rc = 0 ] && [ $d = 0 ] && grep -q '^head=unknown' $W/ro.out && echo 0 || echo 1) "status exited $rc after ${t} ms; helpers left in D: $d"
+export BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE=state
+bounded $W/direct.out $W/direct.err resume_dev $BS status -config $W/c.json
+check direct-exit $([ $t -lt $LIMIT_MS ] && [ $rc = 0 ] && echo 0 || echo 1) "status exited $rc after ${t} ms with the device suspended (limit $LIMIT_MS)"
+grep -q '^head=unknown (.*filesystem unresponsive: fs-read state' $W/direct.out
+check direct-field $? "$(grep '^head=' $W/direct.out | cut -c1-150)"
+sleep 1; d=$(helpers_in_d)
+check direct-real-hang $([ $d -ge 1 ] && echo 0 || echo 1) "fs-read helpers still in D state 1 s after their SIGKILL: $d"
+bounded $W/direct2.out $W/direct2.err resume_dev $BS status -config $W/c.json
+grep -q '^head=unknown (.*earlier command has not returned' $W/direct2.out
+check direct-one-in-flight $([ $? = 0 ] && [ $t -lt $LIMIT_MS ] && echo 0 || echo 1) "second status exited $rc after ${t} ms: $(grep '^head=' $W/direct2.out | cut -c1-140)"
+sudo dmsetup resume $DEV
+sleep 0.5
+check direct-helpers-gone $([ "$(helpers_in_d)" = 0 ] && echo 0 || echo 1) "no fs-read helper left after the resume"
+kill $SP; wait $SP 2>/dev/null; SP=
+
+# --- through the daemon
+$BS daemon -config $W/c.json 2>$W/daemon.log & DP=$!
+export BUILD_SNAPSHOTTER_CONTROL=$W/ctl.sock
+for i in $(seq 100); do [ -S $W/ctl.sock ] && [ -S $W/sock/s.sock ] && break; sleep 0.1; done
+$BS status > $W/dwarm.out 2>&1; check daemon-warm $? "status through the daemon before the suspend"
+sync; uncache $MNT/state
+cat $MNT/state/format_version >/dev/null  # cached: the hang is in status's own groups
+sudo dmsetup suspend $DEV
+for n in 1 2 3; do
+  bounded $W/daemon$n.out $W/daemon$n.err resume_dev $BS status
+  check daemon-exit-$n $([ $t -lt $LIMIT_MS ] && echo 0 || echo 1) "status $n through the daemon exited $rc after ${t} ms (one read-only slot; limit $LIMIT_MS)"
+done
+grep -q '^head=unknown (.*earlier command has not returned' $W/daemon3.out
+check daemon-one-in-flight $? "$(grep '^head=' $W/daemon3.out | cut -c1-160)"
+d=$(helpers_in_d)
+check daemon-helpers $([ $d = 1 ] && echo 0 || echo 1) "fs-read helpers in D state after 3 requests: $d (one: the state group's, in flight)"
+sudo dmsetup resume $DEV
+unset BUILD_SNAPSHOTTER_CONTROL
+
+# --- format_version a FIFO (no device)
+$BS init -config $F/c.json -root $F/root -socket $F/sock/s.sock -state $F/state -view $F/view -request-timeout $BOUND -user-quota off >/dev/null
+rm -f $F/state/format_version; mkfifo $F/state/format_version
+bounded $F/out $F/err feed_fifo $BS status -config $F/c.json
+check format-exit $([ $t -lt $LIMIT_MS ] && [ $rc = 75 ] && echo 0 || echo 1) "status exited $rc after ${t} ms with format_version a FIFO: $(grep -o 'state_format_error=.*' $F/out | cut -c1-120)"
+
+echo "total=$((passed+failed)) passed=$passed failed=$failed"
+[ $failed = 0 ]
