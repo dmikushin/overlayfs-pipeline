@@ -45,6 +45,8 @@ _version = subprocess.run([binary, '-version'], capture_output=True, text=True).
 if 'testhooks=on' not in _version:
     sys.exit(f'integration_test: {binary} is not a test build (-version: {_version.strip() or "none"}); '
              'build it with `go build -tags testhooks`')
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
+import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or CHECKOUT/.scratch)
 # BS_TEST_ROOT: where the scenarios' private bs-* directories go (default /dev/shm).
 TEST_ROOT = os.environ.get('BS_TEST_ROOT', '/dev/shm')
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
@@ -537,7 +539,7 @@ def quota_reading(tmp):
     s = p.status()
     assert s['quota_checked'] and s['quota_used_bytes'] > 0, s
     p.stop()
-    disk = Path(os.environ.get('BS_DISK_TMP', Path.home() / 'scratch'))
+    disk = scratch_paths.disk_tmp()
     if not disk.is_dir():
         print(f'SKIP: zeroed-dqblk check needs a non-quota disk directory (BS_DISK_TMP={disk})', flush=True)
         return
@@ -2046,6 +2048,35 @@ def review_t3_unread_large_reply(tmp):
     finally:
         sock.close()
     print(f'PASS: T3 a {len(line)}-byte error reply (send buffer {sndbuf}) unread by its client is cut off by the write deadline; the slot is freed', flush=True)
+
+
+@scenario
+def harness_defaults_follow_checkout(tmp):
+    """The harness's host paths (fork binary, upstream build, BS_DISK_TMP) default under the checkout, or under
+    $OVERLAYFS_PIPELINE_SCRATCH: a checkout in another directory names no path of this host."""
+    checkout = Path(tmp) / 'elsewhere' / 'checkout'
+    (checkout / 'tests').mkdir(parents=True)
+    shutil.copy(Path(__file__).resolve().parent / 'tests' / 'scratch_paths.py', checkout / 'tests')
+    sub = '0123456789abcdef0123456789abcdef01234567'
+    genv = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t',
+                GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
+    for argv in (['init', '-q'], ['update-index', '--add', '--cacheinfo', f'160000,{sub},third_party/fuse-overlayfs'],
+                 ['commit', '-qm', 'x']):
+        subprocess.run(['git', '-C', checkout, *argv], check=True, env=genv)
+    env = {k: v for k, v in os.environ.items() if k not in ('OVERLAYFS_PIPELINE_SCRATCH', 'BS_DISK_TMP')}
+
+    def defaults(**extra):
+        out = subprocess.run([sys.executable, checkout / 'tests' / 'scratch_paths.py'], capture_output=True, text=True,
+                             env=dict(env, **extra), check=True).stdout
+        return dict(line.split('=', 1) for line in out.splitlines())
+    d = defaults()
+    scratch = checkout / '.scratch'
+    assert d == {'scratch_root': str(scratch), 'fork_binary': f'{scratch}/fuse-build/fuse-overlayfs-{sub[:12]}',
+                 'upstream_fuse': f'{scratch}/worktree/fuse-upstream-9afb0e41dae1', 'disk_tmp': str(scratch)}, d
+    other = Path(tmp) / 'scratch-root'
+    d = defaults(OVERLAYFS_PIPELINE_SCRATCH=str(other))
+    assert d['fork_binary'] == f'{other}/fuse-build/fuse-overlayfs-{sub[:12]}' and d['disk_tmp'] == str(other), d
+    print('PASS: the harness defaults resolve under the checkout (CHECKOUT/.scratch) or $OVERLAYFS_PIPELINE_SCRATCH', flush=True)
 
 
 @scenario
@@ -4212,18 +4243,7 @@ disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime
 # Scenarios taken over from overlay-worktree's integration_test.py (real FUSE
 # mounts in disposable directories), adapted to the service's source chains,
 # plus the chain, gc, compaction, squash and import checks.
-def _fork_binary():
-    """The fuse-overlayfs of the commit this tree records for its submodule
-    (built by deploy/build-fuse-overlayfs.sh), never an older build."""
-    here = Path(__file__).resolve().parent
-    recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
-                              text=True).stdout.split()
-    if len(recorded) < 3:
-        return os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs')
-    return os.path.expanduser(f'~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-{recorded[2][:12]}')
-
-
-WT_FUSE = os.environ.get('WT_TEST_FUSE', _fork_binary())
+WT_FUSE = os.environ.get('WT_TEST_FUSE', scratch_paths.fork_binary())
 WT_FUSE_BROKEN = os.environ.get('WT_TEST_FUSE_BROKEN', '/usr/bin/fuse-overlayfs')
 LEGACY_WT = Path(__file__).resolve().parent / 'tests' / 'legacy_wt.py'
 
@@ -5019,7 +5039,7 @@ def worktree_lifecycle(tmp):
             assert not os.path.exists(f.path('broken'))
             assert 'broken' not in {e['name'] for e in f.chain('list')}
             print(f'PASS: {WT_FUSE_BROKEN} is refused by the self-test, nothing left behind', flush=True)
-        upstream = os.environ.get('WT_TEST_FUSE_UPSTREAM', os.path.expanduser('~/scratch/overlayfs-pipeline/worktree/fuse-upstream-9afb0e41dae1'))
+        upstream = os.environ.get('WT_TEST_FUSE_UPSTREAM', scratch_paths.upstream_fuse())
         if os.path.exists(upstream):
             # Upstream 2.0.0 passes in a subdirectory and fails at the mount root.
             r = f.wt('create', 'upstream', env={'OVERLAYFS_PIPELINE_FUSE': upstream, 'OVERLAYFS_PIPELINE_WT_UPPERS': str(f.tmp / 'uppers2')}, check=False)
