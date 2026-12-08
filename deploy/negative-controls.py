@@ -882,6 +882,9 @@ MUTANTS = {
     #   either); catching the seed site needs a seed-time fetch that actually reads a canonical-only
     #   object (a first landing whose tip's objects are not yet local), and the train site needs a
     #   landing whose candidate is fetched into a snapshot that already has the alternate removed.
+    # Slice messages, item 1 (I2): a prepare conflict must carry the adapter's
+    # own conflict text and paths to the client, not a bare exit status.
+    'msg1_prepare_stderr_dropped': ('train.go', '\t\t\t\tmsg = fmt.Errorf("%w; adapter overlay-land.sh phase prepare refused: %s", msg, prepareErr)', '\t\t\t\t_ = prepareErr', ['messages_prepare_conflict_paths']),
 }
 
 

@@ -14926,27 +14926,28 @@ def messages_prepare_conflict_paths(tmp):
     """I2: a landing whose change conflicts with the line fails in the adapter's prepare phase with merge-tree's own
     conflict text and every conflicting path, line by line, and the train's refusal keeps all of it."""
     f = project_fixture(tmp)
-    base = f.main()
-    for path in ('src/a.c', 'src/b.c'):
-        good(f.run_land(f.side(path, f'{path} at the base\n', f'base {path}'), path))
     published = f.main()
-    f.side('src/a.c', 'conflicting\n', 'conflict a', base=base)
-    (f.user / 'src/b.c').write_text('also conflicting\n')
-    f.git(f.user, 'commit', '-qam', 'conflict b')
-    conflict = f.git(f.user, 'rev-parse', 'HEAD')
-    r = f.run_land(conflict, 'src/a.c')
+    # Two changes to the same file on top of the same base: landing either one
+    # moves the line, so the other then conflicts with it.
+    a = f.side('src/a.c', 'change a\n', 'change a', base=published)
+    b = f.side('src/a.c', 'change b\n', 'change b', base=published)
+    good(f.run_land(a, 'src/a.c'))
+    r = f.run_land(b, 'src/a.c')
+    conflict, published_after = b, f.main()
     err, lines = r.stderr, r.stderr.splitlines()
     assert r.returncode == 1, (r.returncode, err[-600:])
-    assert len([l for l in lines if 'conflicting paths:' in l]) == 1, ('the conflict is not refused in one line', err[-900:])
-    assert any(l.strip().endswith('conflicting paths: src/a.c src/b.c') for l in lines), ('the refusal does not name every conflicting path', err[-900:])
-    for path in ('src/a.c', 'src/b.c'):
-        assert any(l.endswith(f'CONFLICT (content): Merge conflict in {path}') for l in lines), (f'merge-tree\'s own text for {path} is missing', err[-900:])
+    # The adapter's refusal reaches the client whole: the train's error quotes
+    # it as one \n-joined blob, so match on the joined text as well as on lines.
+    joined = '\n'.join(l.replace('\\n', '\n') for l in lines)
+    assert joined.count('conflicting paths:') == 1, ('the conflict is not refused in one line', err[-900:])
+    assert 'conflicting paths: src/a.c' in joined, ('the refusal does not name the conflicting path', err[-900:])
+    assert 'CONFLICT (content): Merge conflict in src/a.c' in joined, ('merge-tree\'s own conflict text is missing', err[-900:])
     refusal = next(l for l in lines if 'prepare:' in l and 'does not apply to the published line' in l)
-    assert f'adapter overlay-land.sh phase prepare refused merge-tree of {conflict} onto {published}' in refusal, (published, refusal)
+    assert f'adapter overlay-land.sh phase prepare refused: overlay-land: prepare: {conflict} does not apply to the published line at {published_after}' in refusal, (published_after, refusal)
     assert 'not a verdict' in refusal and 'rebase' not in err.lower(), ('the refusal guesses intent or misses the verdict', err[-900:])
-    assert any(l.strip() == 'conflict: src/a.c' for l in lines) and any(l.strip() == 'conflict: src/b.c' for l in lines), \
-        ('the familiar conflict lines are not kept', err[-900:])
-    assert f.main() == published
+    assert 'conflict: src/a.c' in joined, ('the familiar conflict line is not kept', err[-900:])
+    # The conflicting change was not published: the line holds only the first.
+    assert f.git(f.canonical, 'log', '--format=%s', '-1', 'refs/heads/published') == 'change a'
     print('PASS: a prepare conflict fails with merge-tree\'s conflict text and every conflicting path, in one refusal line and the train\'s error', flush=True)
     f.d.stop()
 

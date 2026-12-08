@@ -177,6 +177,21 @@ func (l *lander) output(phase, base, candidate string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
+// outputWithStderr runs a short phase and returns its trimmed standard output
+// and its standard error: a phase that fails names its own cause in both, and
+// the refusal that reaches the client must carry the adapter's words, not only
+// the exit status (I2: every refusal names the component, the operation and
+// the confirmed cause).
+func (l *lander) outputWithStderr(phase, base, candidate string) (string, string, error) {
+	var out, errbuf bytes.Buffer
+	cmd := l.phaseCmd(phase, base, candidate, &out)
+	cmd.Stderr = &errbuf
+	if err := cmd.Run(); err != nil {
+		return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("train phase %s (base %s candidate %s): %w", phase, base, candidate, err)
+	}
+	return strings.TrimSpace(out.String()), strings.TrimSpace(errbuf.String()), nil
+}
+
 // waitUntil polls the queue until ready says so. publication_wait_seconds
 // bounds the wait; the refusal exits 75 and names the front of the queue.
 func (l *lander) waitUntil(what string, ready func(position) (bool, error)) (position, error) {
@@ -360,8 +375,11 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		}
 		l.log.Info("attempt", "n", attempt, "base", base, "ahead", p.ahead)
 		// A failed prepare (the change does not apply to base, or the
-		// adapter failed) is never a verdict of the project's check.
-		out, unprepared := l.output("prepare", base, "")
+		// adapter failed) is never a verdict of the project's check. Its
+		// stderr is captured too: the adapter's refusal (its conflicting
+		// paths, its own cause) is what the client must read, not the exit
+		// status alone (I2).
+		out, prepareErr, unprepared := l.outputWithStderr("prepare", base, "")
 		var verdict error
 		candidate = base // transparent until a candidate verifies
 		if unprepared == nil && out != "" {
@@ -426,7 +444,14 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		}
 		if unprepared != nil {
 			l.log.Warn("prepare failed; not a verdict", "base", base, "error", unprepared)
-			return fmt.Errorf("%w; the change was not verified (not a verdict of the project's verify check)", unprepared)
+			// The refusal carries the adapter's own words (its conflict
+			// text and paths) after the confirmed cause, so the client reads
+			// what the change did not apply to, not a bare exit status.
+			msg := fmt.Errorf("%w; the change was not verified (not a verdict of the project's verify check)", unprepared)
+			if prepareErr != "" {
+				msg = fmt.Errorf("%w; adapter overlay-land.sh phase prepare refused: %s", msg, prepareErr)
+			}
+			return msg
 		}
 		if nohook != nil {
 			executed, proposed := verifyHooks(base, candidate)

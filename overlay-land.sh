@@ -215,8 +215,12 @@ if [[ ${1:-} == --phase ]]; then
                 say "overlay-land: prepare: merge-tree of $commit onto $base failed, naming no conflicting path (not a conflict of the change with the line); nothing was built; not a verdict of the project's verify hook: $(head -c 600 <<<"$tree" | tr '\n' ' ')"
                 exit 1
             fi
-            pathlist=$(printf '%s\n' "$tree" | sed -n "2,$((paths + 1))p")
-            detail=$(printf '%s\n' "$tree" | sed -n "$((paths + 3)),\$p")
+            # --name-only prints no conflict count: the first line is the tree
+            # OID and the conflicting paths are every line up to the first
+            # blank one (verified against git-merge-tree(1) 2026-12-08: tree,
+            # paths, blank, informational messages).
+            pathlist=$(printf '%s\n' "$tree" | sed -n '2,/^$/p' | sed '/^$/d')
+            detail=$(printf '%s\n' "$tree" | sed -n '/^$/,$p' | sed '1d')
             # The refusal in one line each (I2): the component and phase, the
             # change, the line it does not apply to, and the confirmed cause
             # (merge-tree's paths and its own lines for them). It goes to stderr
