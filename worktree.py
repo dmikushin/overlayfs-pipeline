@@ -1917,10 +1917,12 @@ class Chain:
                                 f'(period {self.reap_interval} s); its owner unregisters it with `worktree remove`'})
         return out
 
-    def private_lock(self, wait=30):
+    def private_lock(self, wait=None):
         """The private repository's own lock (never the chain lock: engine
         state syncs and its gc must not stall chain operations, nor wait for
-        them). WAIT seconds, then refused (75)."""
+        them). WAIT seconds (WTP_PRIVATE_LOCK_WAIT, default 30), then refused (75)."""
+        if wait is None:
+            wait = float(os.environ.get('WTP_PRIVATE_LOCK_WAIT') or 30)
         path = f'{self.private}.lock'
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)

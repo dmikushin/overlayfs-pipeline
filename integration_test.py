@@ -4584,7 +4584,7 @@ class WorktreeFixture:
     """A pipeline with worktree_layers and a daemon; project `wp` declares only
     `worktree:`; the user's repository is the project's source."""
 
-    def __init__(self, tmp, name='wp', layers=True, yml_extra='', ref_format='files', **settings):
+    def __init__(self, tmp, name='wp', layers=True, yml_extra='', ref_format='files', daemon_env=None, **settings):
         self.ref_format = ref_format
         self.tmp = Path(tmp)
         self.bs = release_dir(self.tmp)
@@ -4592,7 +4592,7 @@ class WorktreeFixture:
         if layers:
             settings['worktree_layers'] = self.tmp / 'layers'
         self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
-        self.d = Daemon(self.p, self.bs)
+        self.d = Daemon(self.p, self.bs, env=daemon_env)
         self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
                          GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
         self.d.env.update({k: v for k, v in self.genv.items() if k.startswith('GIT_')})
@@ -12905,7 +12905,8 @@ def review_gs_watcher_cheap(tmp):
 @scenario
 def review_gs_shadow_bounded(tmp):
     """gpt GS-E/GS-F (independent review F8, F9): the private repository grew without bound (64 MiB kept after the commit was dropped and the worktree discarded), nothing gc'd it, down -purge left it. The maintenance round's shadowgc drops the oldest states past worktree.shadow_max_bytes (audited) and prunes; down -purge removes it; status shows its path."""
-    f = WorktreeFixture(tmp, yml_extra='  shadow_max_bytes: 2M\n')
+    f = WorktreeFixture(tmp, yml_extra='  shadow_max_bytes: 2M\n',
+                       daemon_env={'BUILD_SNAPSHOTTER_TEST_PRIVATE_LOCK_WAIT': '1'})
     try:
         f.wt('create', 'a')
         a = f.path('a')
@@ -12916,6 +12917,20 @@ def review_gs_shadow_bounded(tmp):
             f.git(a, 'add', f'big{i}.bin')
             f.git(a, 'commit', '-q', '-m', f'big{i}')
             f.wt('gitstate', 'a')
+        # A contended engine-state lock is refused (75) after the wait, naming the holder,
+        # not waited out: hold <private>.lock and run a second sync.
+        lock_path = Path(str(_private(f)) + '.lock')
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            r = subprocess.run([f.bs, 'wtchain', '-project', f.name, '-op', 'gitinfo', '-name', 'a'],
+                               env=f.wenv, cwd=f.user, capture_output=True, text=True)
+            assert r.returncode == 75 and 'engine state lock' in r.stderr and 'for more than 1.0 s' in r.stderr, \
+                (r.returncode, r.stdout[-300:], r.stderr[-400:])
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            os.close(lock)
+        print('PASS: a contended engine-state lock refuses the gitinfo (75) naming the holder pid', flush=True)
         before = sum(p.stat().st_size for p in _private(f).rglob('*') if p.is_file())
         assert before > (2 << 20), before
         f.chain('shadowgc')
