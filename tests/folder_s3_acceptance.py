@@ -143,7 +143,9 @@ def main_tests(e):
           and cfg.startswith("[core]"), r.stdout[-300:])
     # 8. An engine-side git call never runs a filter planted in the repository's config (planted
     #    as root, standing for any way around the two read-only layers), nor a hook.
-    mark = os.path.join(e.X, "filter-ran")
+    mark = os.path.join(e.svc, "filter-ran")  # writable by the service, as whom the engine's git runs
+    # (A mutant without protect= lets the host step above remove config, leaving a whiteout device.)
+    e.root("sh", "-c", "if [ -c %s/config ]; then rm -f %s/config; fi" % (rec["repo"], rec["repo"]))
     e.root("sh", "-c", "printf '[filter \"evil\"]\\n\\tclean = sh -c \"touch %s; cat\"\\n[core]\\n\\thooksPath = %s\\n' >> %s/config && "
                        "printf '* filter=evil\\n' > %s/info/attributes && mkdir -p %s/hooks && printf '#!/bin/sh\\ntouch %s\\n' > %s/hooks/post-checkout && "
                        "chmod +x %s/hooks/post-checkout"
@@ -223,10 +225,15 @@ def main():
     e = fa.Env(a)
     e.setup()
     try:
-        if a.only in (None, "main"):
-            main_tests(e)
-        if a.only == "kill":
-            kill_tests(e)
+        try:
+            if a.only in (None, "main"):
+                main_tests(e)
+            if a.only == "kill":
+                kill_tests(e)
+        except SystemExit as x:
+            # A step's command failed outright (sh() raises): the checks so far stand, the rest
+            # did not run.
+            check("harness_completed", False, str(x)[-600:])
     finally:
         if not a.keep:
             e.teardown()
