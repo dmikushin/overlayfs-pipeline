@@ -140,7 +140,8 @@ type Config struct {
 	ReadonlyPluginTimeoutSeconds int `json:"readonly_plugin_timeout_seconds"`
 	// RestoreTimeoutSeconds bounds one project's restore after a store loss
 	// (its seed): past it the restore is killed, the project stays gated
-	// with that error, and the next maintenance round retries it.
+	// with that error, and the next maintenance round retries it. 0 (a
+	// config written before the key existed) means 1800.
 	RestoreTimeoutSeconds int `json:"restore_timeout_seconds"`
 	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
 	// in front was rejected); past it the landing exits 75.
@@ -174,6 +175,9 @@ func (c *Config) readonlyPluginTimeout() time.Duration {
 }
 
 func (c *Config) restoreTimeout() time.Duration {
+	if c.RestoreTimeoutSeconds == 0 {
+		return 1800 * time.Second
+	}
 	return time.Duration(c.RestoreTimeoutSeconds) * time.Second
 }
 
@@ -389,8 +393,8 @@ func (c *Config) validate() error {
 	if c.SweepTimeoutSeconds < 1 {
 		problems = append(problems, "sweep_timeout_seconds must be at least 1")
 	}
-	if c.RestoreTimeoutSeconds < 1 {
-		problems = append(problems, "restore_timeout_seconds must be at least 1")
+	if c.RestoreTimeoutSeconds < 0 {
+		problems = append(problems, "restore_timeout_seconds must not be negative (0 means 1800)")
 	}
 	if c.ReapIntervalSeconds < 1 {
 		problems = append(problems, "reap_interval_seconds must be at least 1")

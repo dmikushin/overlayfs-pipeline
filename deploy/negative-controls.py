@@ -818,6 +818,8 @@ MUTANTS = {
     # Verify hook from the published line at the base, never from the candidate's tree.
     'vh_hook_from_candidate': ('overlay-land.sh', 'PIPELINE_CANDIDATE=$candidate "./$run" "$@" &', 'PIPELINE_CANDIDATE=$candidate "./$verify" "$@" &', ['train_verify_hook_forged', 'train_verify_hook_change_after_publish']),
     'vh_executed_hash_not_audited': ('train.go', '\t\t\texecuted, proposed := verifyHooks(base, candidate)\n\t\t\tl.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), "verify_hook", executed, ', '\t\t\t_, proposed := verifyHooks(base, candidate)\n\t\t\tl.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), ', ['train_verify_hook_forged']),
+    # B1 of the activation rehearsal: a config without restore_timeout_seconds (or 0) means 1800, not a refusal.
+    'restore_timeout_zero_rejected': ('config.go', '\tif c.RestoreTimeoutSeconds < 0 {', '\tif c.RestoreTimeoutSeconds < 1 {', ['config_restore_timeout_default', 'go:TestRestoreTimeoutDefault']),
     # flagValue reads name/value pairs: a value is never read as a flag name.
     'flag_value_not_skipped': ('worktree.go', '\t\t\tout[name] = args[i+1]\n\t\t\ti++\n', '\t\t\tout[name] = args[i+1]\n', ['go:TestFlagValuePairs']),
     'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),

@@ -837,7 +837,7 @@ func superviseRestore(ctx context.Context, cfg *Config, name string) error {
 	switch {
 	case tctx.Err() == context.DeadlineExceeded && ctx.Err() == nil:
 		return fmt.Errorf("the restore of %s did not end within restore_timeout_seconds=%d and was killed: %s",
-			name, cfg.RestoreTimeoutSeconds, tail(strings.TrimSpace(out.String()+"\n"+errOut.String()), 400))
+			name, int(cfg.restoreTimeout().Seconds()), tail(strings.TrimSpace(out.String()+"\n"+errOut.String()), 400))
 	case err == nil:
 		return nil
 	case last == restoreBusyLine:

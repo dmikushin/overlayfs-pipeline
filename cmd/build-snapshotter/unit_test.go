@@ -650,3 +650,20 @@ func TestFlagValuePairs(t *testing.T) {
 		}
 	}
 }
+
+// restore_timeout_seconds absent or 0 (a config older than the key) means
+// 1800 and is accepted; a negative value is rejected.
+func TestRestoreTimeoutDefault(t *testing.T) {
+	c := validConfig()
+	c.RestoreTimeoutSeconds = 0
+	if err := c.validate(); err != nil {
+		t.Fatalf("restore_timeout_seconds 0 rejected: %v", err)
+	}
+	if got := c.restoreTimeout(); got != 1800*time.Second {
+		t.Errorf("restoreTimeout() with 0 = %v, want 30m", got)
+	}
+	c.RestoreTimeoutSeconds = -1
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "restore_timeout_seconds") {
+		t.Errorf("restore_timeout_seconds -1: got %v, want a refusal naming the key", err)
+	}
+}

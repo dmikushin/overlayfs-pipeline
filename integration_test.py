@@ -2080,6 +2080,30 @@ def harness_defaults_follow_checkout(tmp):
 
 
 @scenario
+def config_restore_timeout_default(tmp):
+    """A config without restore_timeout_seconds (written by an older init; the live one had none) or with 0 loads and
+    serves (0 means 1800); a negative value is rejected naming the key."""
+    p = Pipeline(tmp)
+    cfg = json.loads(p.config.read_text())
+    for label, value in (('absent', None), ('zero', 0)):
+        cfg.pop('restore_timeout_seconds', None)
+        if value is not None:
+            cfg['restore_timeout_seconds'] = value
+        p.config.write_text(json.dumps(cfg))
+        r = p.cli('check-state')
+        assert r.returncode == 0, (label, r.returncode, r.stderr[-300:])
+        p.start()
+        good(p.cli('status'))
+        p.stop()
+        print(f'PASS: restore_timeout_seconds {label}: check-state accepts the config and serve starts', flush=True)
+    cfg['restore_timeout_seconds'] = -1
+    p.config.write_text(json.dumps(cfg))
+    r = p.cli('check-state')
+    assert r.returncode == 1 and 'restore_timeout_seconds must not be negative' in r.stderr, (r.returncode, r.stderr[-300:])
+    print('PASS: restore_timeout_seconds -1 is rejected naming the key', flush=True)
+
+
+@scenario
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
