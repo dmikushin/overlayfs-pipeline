@@ -7,8 +7,12 @@
 # (worktree.py's default FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
 # and resurrects lower files), built with cargo --locked by the invoking
 # user (that user's cargo: $HOME/.cargo/bin or PATH; root never runs cargo)
-# under SCRATCH/install-build/ (SCRATCH: $OVERLAYFS_PIPELINE_SCRATCH, default
-# CHECKOUT/.scratch); only the copy into PREFIX runs as root. Without a cargo
+# in a fresh private directory SCRATCH/install-build.XXXXXXXX (0700, made
+# for this install and removed after it; SCRATCH: $OVERLAYFS_PIPELINE_SCRATCH,
+# default CHECKOUT/.scratch), from a submodule checkout that must be at the
+# recorded commit and clean; no build output of an earlier run is reused.
+# Only the copy into PREFIX runs as root; the sums are computed from the
+# copies in PREFIX. Without a cargo
 # the install fails: no other fuse-overlayfs is shipped. Its sum is in
 # bin/SHA256SUMS (the top-level manifest's names have no "/": a running
 # daemon of an older release checks it before a handover and refuses one).
@@ -178,6 +182,10 @@ fork_commit=$(git -C "$src" ls-tree HEAD "$fork" | awk '$2 == "commit" {print $3
 [[ -n $fork_commit ]] || { say "HEAD $commit records no commit for $fork"; exit 1; }
 git -C "$src/$fork" cat-file -e "$fork_commit^{commit}" 2>/dev/null ||
     { say "$src/$fork lacks commit $fork_commit (HEAD's record); run git submodule update --init $fork"; exit 1; }
+[[ $(git -C "$src/$fork" rev-parse HEAD) == "$fork_commit" ]] ||
+    { say "$src/$fork is not at the recorded commit $fork_commit (HEAD of the checkout: $(git -C "$src/$fork" rev-parse HEAD)); run git submodule update $fork"; exit 1; }
+[[ -z $(git -C "$src/$fork" status --porcelain) ]] ||
+    { say "$src/$fork has local changes (git -C $src/$fork status); the fork is built only from a clean checkout of the recorded commit"; exit 1; }
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 
@@ -189,25 +197,22 @@ if [[ -e $release ]]; then
     [[ -n $activate ]] || exit 1
 else
     # The fork at the recorded commit (git archive leaves submodules out),
-    # built as the invoking user before anything runs as root.
+    # built as the invoking user before anything runs as root, in a private
+    # directory of this install only.
     cargo=$(PATH=$HOME/.cargo/bin:$PATH command -v cargo) ||
         { say "no cargo for user $(id -un) (looked in $HOME/.cargo/bin and PATH): $fork cannot be built; install a Rust toolchain (rustup) for this user"; exit 1; }
-    forkbuild=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}/install-build/fuse-overlayfs-${fork_commit:0:12}
-    # Sources per invocation (concurrent installs of one commit must not
-    # delete each other's); the target directory is shared (cargo locks it)
-    # and the binary is copied out right after this invocation's build.
-    forksrc=$forkbuild/src.$$
-    rm -rf "$forksrc"
-    mkdir -p "$forksrc"
-    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forksrc"
-    ( cd "$forksrc" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
-        { rm -rf "$forksrc"; say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
-    rm -rf "$forksrc"
-    forkbin=$forkbuild/fuse-overlayfs.$$
-    cp -- "$forkbuild/target/release/fuse-overlayfs" "$forkbin"
+    scratchroot=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}
+    mkdir -p "$scratchroot"
+    forkbuild=$(mktemp -d "$scratchroot/install-build.XXXXXXXX")
+    chmod 0700 "$forkbuild"
+    cleanup() { rm -rf -- "$forkbuild"; [[ -z ${stage:-} ]] || "${sudo[@]}" rm -rf "$stage"; }
+    trap cleanup EXIT
+    mkdir "$forkbuild/src"
+    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forkbuild/src"
+    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
+        { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
-    trap '"${sudo[@]}" rm -rf "$stage"' EXIT
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
     # The release's identity (build-snapshotter -version, status release=);
     # a release build has no test hooks (no -tags testhooks).
@@ -227,8 +232,7 @@ else
     for file in "${files[@]}"; do
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$file" "$stage/release/$file"
     done
-    "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
-    rm -f -- "$forkbin"
+    "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbuild/target/release/fuse-overlayfs" "$stage/release/bin/fuse-overlayfs"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"
     "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"

@@ -41,6 +41,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -355,6 +356,31 @@ func processAlive(pid int) bool {
 	return pid > 0 && syscall.Kill(pid, 0) == nil
 }
 
+// verifyManifest checks every file DIR/SHA256SUMS lists (lines "HASH  NAME",
+// NAME without "/") and returns the names.
+func verifyManifest(dir string) ([]string, error) {
+	sums, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
+	if err != nil {
+		return nil, fmt.Errorf("release %s has no SHA256SUMS (%v); refusing to start it", dir, err)
+	}
+	var names []string
+	for _, line := range strings.Split(strings.TrimSpace(string(sums)), "\n") {
+		want, name, ok := strings.Cut(line, "  ")
+		if !ok || strings.Contains(name, "/") {
+			return nil, fmt.Errorf("release %s: SHA256SUMS line %q is not `HASH  NAME`; refusing to start it", dir, line)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, fmt.Errorf("release %s: %v; refusing to start it", dir, err)
+		}
+		if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {
+			return nil, fmt.Errorf("release %s: %s does not match its SHA256SUMS; refusing to start it", dir, name)
+		}
+		names = append(names, name)
+	}
+	return names, nil
+}
+
 // checkRelease refuses a successor binary whose release directory does not
 // match its SHA256SUMS (the check the unit's start would do), or that has no
 // socket handover (a release from before it would find the control lock held
@@ -365,27 +391,22 @@ func checkRelease(path string) error {
 		return fmt.Errorf("resolve %s: %w", path, err)
 	}
 	dir := filepath.Dir(exe)
-	sums, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
+	names, err := verifyManifest(dir)
 	if err != nil {
-		return fmt.Errorf("release %s has no SHA256SUMS (%v); refusing to start it", dir, err)
+		return err
 	}
-	listed := false
-	for _, line := range strings.Split(strings.TrimSpace(string(sums)), "\n") {
-		want, name, ok := strings.Cut(line, "  ")
-		if !ok || strings.Contains(name, "/") {
-			return fmt.Errorf("release %s: SHA256SUMS line %q is not `HASH  NAME`; refusing to start it", dir, line)
-		}
-		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return fmt.Errorf("release %s: %v; refusing to start it", dir, err)
-		}
-		if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {
-			return fmt.Errorf("release %s: %s does not match its SHA256SUMS; refusing to start it", dir, name)
-		}
-		listed = listed || name == filepath.Base(exe)
-	}
-	if !listed {
+	if !slices.Contains(names, filepath.Base(exe)) {
 		return fmt.Errorf("release %s: SHA256SUMS does not list %s; refusing to start it", dir, filepath.Base(exe))
+	}
+	// The fork's FUSE binary (bin/, its own manifest: the top-level names have
+	// no "/", which daemons of older releases require). A release from before
+	// bin/ has none.
+	if _, err := os.Lstat(filepath.Join(dir, "bin")); err == nil {
+		if _, err := verifyManifest(filepath.Join(dir, "bin")); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("release %s: %v; refusing to start it", dir, err)
 	}
 	// `handover` without arguments answers with its usage line in every
 	// release that has it.

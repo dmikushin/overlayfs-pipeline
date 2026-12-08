@@ -8,7 +8,17 @@ in its file (refused otherwise, naming the lines it occurs at, so a site added
 later with the same text can neither be left unguarded nor silently take the
 mutant's place),
 built, and run with integration_test.py -k on the named scenarios. A control
-holds when at least one of its scenarios FAILS. Mutants run in parallel.
+holds when at least one of its scenarios FAILS at its own assertions. Mutants
+run in parallel.
+
+Each mutant repository is a git repository with the fork submodule checked out
+at the recorded commit (install.sh needs it), like a developer checkout. A
+scenario whose output carries a setup-failure signature (SETUP_SIGNATURES: a
+missing commit, binary, toolchain...) proves nothing about the mutated
+mechanism: the mutant is reported ERROR, never HOLDS, and the run stops (no
+further mutant starts) and exits 2. The no-op mutant NOOP_CONTROL (a change
+that alters nothing) always runs too: it must be NOT SHOWN; if it HOLDS, the
+scenarios fail for a reason of the runner's, and the run exits 2.
 
 Nothing runs at import (a tool that loads this module starts no mutant, no
 build and no mount); --list names every mutant without running one.
@@ -16,7 +26,9 @@ build and no mount); --list names every mutant without running one.
 import argparse
 import concurrent.futures
 import os
+import re
 import subprocess
+import threading
 import sys
 from pathlib import Path
 
@@ -829,6 +841,25 @@ MUTANTS = {
 }
 
 
+# Output that means a scenario failed before reaching what it tests.
+SETUP_SIGNATURES = (
+    r'records no commit for third_party/fuse-overlayfs',
+    r'third_party/fuse-overlayfs lacks commit',
+    r'third_party/fuse-overlayfs is not at the recorded commit',
+    r'third_party/fuse-overlayfs has local changes',
+    r'no cargo for user',
+    r'is not a test build',
+    r'fuse-overlayfs binary \S+ not found',
+    r'needs passwordless sudo',
+)
+
+# The self-check: a mutant that changes nothing, over scenarios that use install.sh and a Go test.
+NOOP_CONTROL = 'noop_control'
+MUTANTS[NOOP_CONTROL] = ('README.md', '\n## Operations\n', '\n## Operations\n',
+                         ['review_r9_release_manifest', 'handover_activation', 'go:TestFlagValuePairs'])
+
+STOP = threading.Event()
+
 SCENARIO_LIMIT = int(os.environ.get('NEGATIVE_CONTROLS_SCENARIO_LIMIT', '900'))
 
 
@@ -843,18 +874,21 @@ def mutant_sites(text, old):
 
 def run(name, work, src, binary_dir):
     file, old, new, scenarios = MUTANTS[name]
+    if STOP.is_set():
+        return name, 'SKIPPED', 'the run stopped on a setup failure'
     tree = work / name
     subprocess.run(['rm', '-rf', tree], check=True)
     tree.mkdir(parents=True)
     subprocess.run(f'git -C {src} archive HEAD | tar -x -C {tree}', shell=True, check=True)
-    # The fork's source too (git archive leaves submodules out): a mutant of
-    # the fork is built from it; every other mutant runs with the fork binary
-    # of the commit this repository records.
+    # The fork submodule as a checkout of the recorded commit (git archive
+    # leaves submodules out): install.sh builds it, and a mutant of the fork
+    # edits it; every other mutant runs with the fork binary of that commit.
     fork = 'third_party/fuse-overlayfs'
     recorded = subprocess.run(['git', '-C', src, 'ls-tree', 'HEAD', fork], capture_output=True, text=True, check=True).stdout.split()[2]
     fuse = Path(os.path.expanduser(f'~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-{recorded[:12]}'))
-    if file.startswith(fork + '/'):
-        subprocess.run(f'git -C {src}/{fork} archive {recorded} | tar -x -C {tree}/{fork}', shell=True, check=True)
+    subprocess.run(['rm', '-rf', tree / fork], check=True)
+    subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', src / fork, tree / fork], check=True)
+    subprocess.run(['git', '-C', tree / fork, 'checkout', '-q', '--detach', recorded], check=True)
     path = tree / GO_DIR / file if file.endswith('.go') else tree / file
     if not path.is_file():
         return name, 'ERROR', f'file not found: {GO_DIR + "/" + file if file.endswith(".go") else file}'
@@ -866,7 +900,12 @@ def run(name, work, src, binary_dir):
     # install.sh builds the committed HEAD of its repository: the mutant is one.
     genv = dict(os.environ, GIT_AUTHOR_NAME='m', GIT_AUTHOR_EMAIL='m@m', GIT_COMMITTER_NAME='m', GIT_COMMITTER_EMAIL='m@m',
                 GIT_CONFIG_GLOBAL='/dev/null')
-    subprocess.run(f'git init -q . && git add -A && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
+    # The fork's commit (not its edited working tree) becomes the gitlink, as in a developer checkout.
+    subprocess.run(f'git init -q . && git add -A 2>/dev/null && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
+    if subprocess.run(['git', '-C', tree, 'ls-tree', 'HEAD', fork], capture_output=True, text=True).stdout.split()[2:3] != [recorded]:
+        STOP.set()
+        return name, 'ERROR', f'setup: the mutant repository records no gitlink {recorded[:12]} for {fork}'
+
     log = work / f'{name}.log'
     with open(log, 'w') as out:
         build = subprocess.run(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/build-snapshotter'], cwd=tree, stdout=out, stderr=out,
@@ -884,19 +923,28 @@ def run(name, work, src, binary_dir):
         tenv = dict(os.environ, WT_TEST_FUSE=str(fuse))
         failed = []
         for scenario in scenarios:
+            if STOP.is_set():
+                return name, 'SKIPPED', 'the run stopped on a setup failure'
             if scenario.startswith('go:'):
                 # A Go unit test of the mutated tree (go:TestName).
                 r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', './cmd/build-snapshotter'], cwd=tree,
-                                   stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, GO111MODULE='on'))
             else:
                 # A scenario that hangs under a mutant proves nothing: it is
                 # reported as HUNG (not as held) after SCENARIO_LIMIT seconds.
                 try:
                     r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
-                                       stdout=out, stderr=subprocess.STDOUT, env=tenv, timeout=SCENARIO_LIMIT)
-                except subprocess.TimeoutExpired:
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=tenv, timeout=SCENARIO_LIMIT)
+                except subprocess.TimeoutExpired as e:
+                    out.write(e.stdout.decode(errors='replace') if isinstance(e.stdout, bytes) else (e.stdout or ''))
                     return name, 'HUNG', f'{scenario} did not end within {SCENARIO_LIMIT} s (log {log})'
+            out.write(r.stdout)
+            out.flush()
             if r.returncode:
+                hit = next((sig for sig in SETUP_SIGNATURES if re.search(sig, r.stdout)), None)
+                if hit:
+                    STOP.set()
+                    return name, 'ERROR', f'setup: {scenario} failed with the setup-failure signature {hit!r}, not at its assertions (log {log})'
                 failed.append(scenario)
     if failed:
         return name, 'HOLDS', f'failing without it: {" ".join(failed)} (log {log})'
@@ -923,12 +971,18 @@ def main():
     names = args.names or list(MUTANTS)
     src = Path(__file__).resolve().parent.parent
     work.mkdir(parents=True, exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
-        results = list(pool.map(lambda n: run(n, work, src, None), names))
+    names = [n for n in names if n != NOOP_CONTROL]
+    with concurrent.futures.ThreadPoolExecutor(len(names) + 1) as pool:
+        results = list(pool.map(lambda n: run(n, work, src, None), [NOOP_CONTROL] + names))
+    (_, noop_verdict, noop_detail), results = results[0], results[1:]
     for name, verdict, detail in results:
         print(f'{verdict:9} {name}: {detail}')
+    print(f'self-check {NOOP_CONTROL}: {noop_verdict} {noop_detail}')
     held = sum(v == 'HOLDS' for _, v, _ in results)
     print(f'total={len(results)} held={held} not_held={len(results) - held}')
+    if STOP.is_set() or noop_verdict != 'NOT SHOWN':
+        print('negative-controls: the run is void: a setup failure, or the no-op mutant was not NOT SHOWN (above)')
+        return 2
     return 0 if held == len(results) else 1
 
 

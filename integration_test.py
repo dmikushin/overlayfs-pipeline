@@ -1796,13 +1796,30 @@ def install_ships_fork_fuse(tmp):
     assert not os.path.exists('/usr/bin/cargo') and (Path.home() / '.cargo/bin/cargo').exists()
     ienv = {'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin', 'GOCACHE': os.environ.get('GOCACHE', str(Path(tmp) / 'gocache')),
             'GOTMPDIR': os.environ.get('GOTMPDIR', '/dev/shm'), 'TMPDIR': os.environ.get('TMPDIR', '/dev/shm'),
-            **({'OVERLAYFS_PIPELINE_SCRATCH': os.environ['OVERLAYFS_PIPELINE_SCRATCH']} if 'OVERLAYFS_PIPELINE_SCRATCH' in os.environ else {})}
+            'OVERLAYFS_PIPELINE_SCRATCH': str(Path(tmp) / 'scratch')}
     nohome = Path(tmp) / 'nohome'
     nohome.mkdir()
     userprefix = Path(tmp) / 'userprefix'
     r = subprocess.run([here / 'install.sh', userprefix], text=True, capture_output=True, env=dict(ienv, HOME=str(nohome)))
     assert r.returncode == 1 and 'no cargo for user' in r.stderr and not list((userprefix / 'releases').glob('*')), (r.returncode, r.stderr[-500:])
     print('PASS: install.sh without a cargo for the user fails naming it, nothing installed', flush=True)
+    # The fork is built only from a clean submodule checkout at the recorded commit (a clone of this checkout).
+    co = Path(tmp) / 'checkout'
+    subprocess.run(['git', 'clone', '-q', '--shared', here, co], check=True)
+    subprocess.run(['git', '-C', co, 'checkout', '-q', '--detach', subprocess.run(['git', '-C', here, 'rev-parse', 'HEAD'],
+                    capture_output=True, text=True, check=True).stdout.strip()], check=True)
+    (co / 'third_party' / 'fuse-overlayfs').rmdir()
+    subprocess.run(['git', 'clone', '-q', '--shared', here / 'third_party' / 'fuse-overlayfs', co / 'third_party' / 'fuse-overlayfs'], check=True)
+    fork_head = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True, text=True, check=True).stdout.split()[2]
+    subprocess.run(['git', '-C', co / 'third_party' / 'fuse-overlayfs', 'checkout', '-q', '--detach', fork_head + '~1'], check=True)
+    r = subprocess.run([co / 'install.sh', Path(tmp) / 'p1'], text=True, capture_output=True, env=ienv)
+    assert r.returncode == 1 and 'is not at the recorded commit' in r.stderr, (r.returncode, r.stderr[-500:])
+    subprocess.run(['git', '-C', co / 'third_party' / 'fuse-overlayfs', 'checkout', '-q', '--detach', fork_head], check=True)
+    with open(co / 'third_party' / 'fuse-overlayfs' / 'src' / 'main.rs', 'a') as fh:
+        fh.write('// local change\n')
+    r = subprocess.run([co / 'install.sh', Path(tmp) / 'p2'], text=True, capture_output=True, env=ienv)
+    assert r.returncode == 1 and 'has local changes' in r.stderr, (r.returncode, r.stderr[-500:])
+    print('PASS: install.sh refuses a fork checkout off the recorded commit and one with local changes', flush=True)
 
     prefix = Path(tmp) / 'overlayfs-pipeline-selftest-prefix'
     subprocess.run(['sudo', '-n', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', prefix], check=True)
@@ -1817,7 +1834,8 @@ def install_ships_fork_fuse(tmp):
         subprocess.run(['sha256sum', '--quiet', '--strict', '-c', 'SHA256SUMS'], cwd=release / 'bin', check=True)
         recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
                                   text=True, check=True).stdout.split()[2]
-        print(f'PASS: install.sh into a root-owned prefix, cargo only in ~/.cargo/bin: bin/fuse-overlayfs (root, 0555) for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS', flush=True)
+        assert not list((Path(tmp) / 'scratch').glob('install-build.*')), list((Path(tmp) / 'scratch').iterdir())
+        print(f'PASS: install.sh into a root-owned prefix, cargo only in ~/.cargo/bin: bin/fuse-overlayfs (root, 0555) for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS; its private build directory is gone', flush=True)
 
         work = Path(tmp) / 'mount'
         for d in ('low', 'up', 'work', 'm'):
@@ -13295,6 +13313,11 @@ def handover_activation(tmp):
             (rel / 'build-snapshotter').chmod(0o755)
         sums = subprocess.run(['sha256sum', *files], cwd=rel, check=True, capture_output=True, text=True).stdout
         (rel / 'SHA256SUMS').write_text(sums)
+        # The fork's FUSE binary with its own manifest, as install.sh lays it out.
+        (rel / 'bin').mkdir()
+        shutil.copy2(WT_FUSE, rel / 'bin' / 'fuse-overlayfs')
+        sums = subprocess.run(['sha256sum', 'fuse-overlayfs'], cwd=rel / 'bin', check=True, capture_output=True, text=True).stdout
+        (rel / 'bin' / 'SHA256SUMS').write_text(sums)
         return rel
 
     def point_current(name):
@@ -13455,6 +13478,15 @@ def handover_activation(tmp):
         point_current('f' * 12)
         r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
         assert r.returncode != 0 and 'overlay-land.sh does not match its SHA256SUMS' in r.stderr, (r.returncode, r.stderr)
+        assert serving_pid() == third and _alive(third)
+        # A release whose bin/fuse-overlayfs no longer matches bin/SHA256SUMS: refused as well.
+        tampered = make_release('9' * 12)
+        (tampered / 'bin' / 'fuse-overlayfs').chmod(0o755)
+        with open(tampered / 'bin' / 'fuse-overlayfs', 'ab') as fh:
+            fh.write(b'changed after install')
+        point_current('9' * 12)
+        r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode != 0 and 'fuse-overlayfs does not match its SHA256SUMS' in r.stderr, (r.returncode, r.stderr)
         assert serving_pid() == third and _alive(third)
         # Rollback to a release that has handover: handed over like any activation.
         point_current('a' * 12)
@@ -14172,7 +14204,18 @@ def hygiene_unit_verifies_release(tmp):
     r = subprocess.run(argv, capture_output=True, text=True)
     assert r.returncode != 0 and 'refusing to start' in r.stderr and 'does not match its SHA256SUMS' in r.stderr \
         and 'build-snapshotter: FAILED' in r.stdout + r.stderr, ('a modified release passed the unit check, or silently', r.stdout, r.stderr)
-    print('PASS: the unit starts an intact release and refuses a modified one', flush=True)
+    # bin/fuse-overlayfs against bin/SHA256SUMS.
+    (release / 'build-snapshotter').write_bytes(b'binary\n')
+    (release / 'bin').mkdir()
+    (release / 'bin' / 'fuse-overlayfs').write_bytes(b'fuse\n')
+    subprocess.run(['sh', '-c', 'sha256sum fuse-overlayfs > SHA256SUMS'], cwd=release / 'bin', check=True)
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode == 0, ('intact release with bin/ refused', r.stdout, r.stderr)
+    (release / 'bin' / 'fuse-overlayfs').write_bytes(b'modified fuse\n')
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode != 0 and 'refusing to start' in r.stderr and 'fuse-overlayfs: FAILED' in r.stdout + r.stderr, \
+        ('a modified bin/fuse-overlayfs passed the unit check', r.stdout, r.stderr)
+    print('PASS: the unit starts an intact release and refuses a modified one, bin/fuse-overlayfs included', flush=True)
 
 
 @scenario

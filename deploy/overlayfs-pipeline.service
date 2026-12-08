@@ -38,11 +38,12 @@ ExecStartPre=-+/usr/bin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
 # Worktree layers (provision.sh -L): setgid in the clients' group, recreated
 # when on tmpfs; without setgid a client's mount fails with EACCES.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@
-# The release must match the SHA256SUMS install.sh wrote: a release changed
+# The release must match the SHA256SUMS install.sh wrote, and bin/ (the
+# fork's FUSE binary) its bin/SHA256SUMS: a release changed
 # after installation is refused here, not started (the daemon execs its
 # children from the same release). The reason is the unit's last log line,
 # so `systemctl status @NAME@` shows it.
-ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS || { echo "@NAME@: refusing to start: release @PREFIX@/current does not match its SHA256SUMS (files listed above); install and activate an intact release" >&2; exit 1; }'
+ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS && { test ! -e bin || { cd bin && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS; }; } || { echo "@NAME@: refusing to start: release @PREFIX@/current does not match its SHA256SUMS or bin/SHA256SUMS (files listed above); install and activate an intact release" >&2; exit 1; }'
 # B3 (a): the daemon runs every landing and exec in a cgroup of its own
 # (memory.max = 2 x its reservation) below the service's cgroup; without
 # delegation it refuses them.
