@@ -207,7 +207,7 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 // agent can call wtchain through the socket without the Python client.
 func TestWorktreeNameRules(t *testing.T) {
 	bad := []string{"x.lock", "a..b", "x.orphan-1", "x.reaping.json", "x.reaping-12", "x.rechain", "x.json", "x.",
-		".x", "../x", "a/b", "", "x y", strings.Repeat("a", 65)}
+		".x", "../x", "a/b", "", "x y", "abc\n", "abc\n\n", strings.Repeat("a", 65)}
 	good := []string{"k", "ok-1.v2_b", "lock", "x.lockfile", "a.b.c", "json-x", strings.Repeat("a", 64)}
 	for _, n := range bad {
 		if why := worktreeNameProblem(n); why == "" {
@@ -236,7 +236,7 @@ func TestWorktreeNameRules(t *testing.T) {
 		}
 	}
 	// wtchain refuses before it loads anything, for every op that takes -name.
-	for _, op := range []string{"info", "ensure", "register", "unregister", "rechain", "switch", "event", "recover"} {
+	for _, op := range []string{"info", "ensure", "register", "unregister", "release", "rechain", "switch", "event", "recover"} {
 		err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, false, "trash-evicted", "", "")
 		if err == nil || !strings.Contains(err.Error(), "invalid worktree name") {
 			t.Errorf("wtchain -op %s -name x.lock: %v", op, err)
@@ -254,7 +254,7 @@ func TestWorktreeNameRules(t *testing.T) {
 		}
 	}
 	// Even with -legacy-name the pattern holds: no separators, no leading dot.
-	for _, n := range []string{"../x", ".x", "a/b", ""} {
+	for _, n := range []string{"../x", ".x", "a/b", "", "abc\n"} {
 		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "unregister", "-name", n, "-legacy-name"}, 0); err == nil {
 			t.Errorf("-legacy-name accepted -name %q", n)
 		}

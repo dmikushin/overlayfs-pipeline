@@ -51,7 +51,7 @@ import tarfile
 import tempfile
 import time
 
-NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')  # always fullmatch: '$' matches before a final newline
 # `git worktree lock` makes `git worktree remove --force` (single force) and
 # `git worktree prune` refuse the worktree.  Without it an agent's
 # `git worktree remove --force` deletes every file of the merged view through
@@ -100,7 +100,7 @@ def name_problem(name, _seen={}):
     if name in _seen:
         return _seen[name]
     why = None
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         why = 'use [A-Za-z0-9._-], at most 64 characters, starting with a letter or digit'
     elif any(p in name for p in RESERVED_NAME_PARTS):
         why = f'it contains {next(p for p in RESERVED_NAME_PARTS if p in name)!r}, reserved for the reaper\'s own entries'
@@ -960,6 +960,19 @@ class Chain:
         write_json(os.path.join(self.root, 'registry.json'), reg)
         return reg[key]
 
+    def op_release(self, args):
+        """Drop the caller's held rechain registration of NAME (NAME.rechain,
+        made by op_rechain): the suffix is the service's own, never a name the
+        client sends (`.rechain` is reserved in client names)."""
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            gone = reg.pop(f'{self.uid}/{args.name}.rechain', None)
+            write_json(os.path.join(self.root, 'registry.json'), reg)
+        finally:
+            os.close(fd)
+        return [{'released': args.name, 'was': gone}]
+
     def op_unregister(self, args):
         fd = self.lock()
         try:
@@ -1330,7 +1343,7 @@ class Legacy:
         if os.path.dirname(path) != self.worktree_root or not (base.startswith(pre) and base.endswith(post)):
             return None
         name = base[len(pre):len(base) - len(post)]
-        return name if NAME_RE.match(name) else None
+        return name if NAME_RE.fullmatch(name) else None
 
     def path(self, name):
         return os.path.join(self.worktree_root, self.worktree_name.format(name=name))
@@ -1473,7 +1486,7 @@ class Client:
                 # Unreadable or damaged: still the caller's worktree, so the
                 # reaper reports it instead of skipping it silently. A frozen
                 # or parked copy is told by its name.
-                if NAME_RE.match(n) and '.reaping-' not in n and '.orphan-' not in n:
+                if NAME_RE.fullmatch(n) and '.reaping-' not in n and '.orphan-' not in n:
                     out.append(n)
         return sorted(out)
 
@@ -2754,7 +2767,7 @@ class Client:
         differ = sorted(p for p in set(old) | set(new)
                         if p not in old or p not in new or (old[p][0] != 'd' and ident(old[p][1]) != ident(new[p][1])))
         if differ:
-            self.svc('unregister', name=name + '.rechain')
+            self.svc('release', name=name)
             self.audit('rechain-refused', name=name, differences=differ[:20])
             raise WtError(f'{wt}: the chain over the newest base would change {len(differ)} served paths '
                           f'(e.g. {differ[:3]}); it stays on its chain')
@@ -2766,7 +2779,7 @@ class Client:
         if bad:
             self.detach_and_wait(wt)
             self.mount(wt, m['lowers'], self.upper_dir(name))
-            self.svc('unregister', name=name + '.rechain')
+            self.svc('release', name=name)
             raise WtError(f'{wt}: git state differs on the new chain: {bad} '
                           f'(e.g. {bad[0]} before {before[bad[0]][:300]!r}, after {after[bad[0]][:300]!r}); '
                           'the old chain is mounted again')
@@ -3295,7 +3308,7 @@ class Client:
         (remove --legacy-name only): a name an older client created that the
         rules now refuse is accepted if it still matches the pattern (no
         separator, no leading dot), so the lock file stays inside the uppers."""
-        if not (legacy and NAME_RE.match(name)):
+        if not (legacy and NAME_RE.fullmatch(name)):
             check_name(name)
         if name in self._held:
             self._held[name][1] += 1

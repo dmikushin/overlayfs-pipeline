@@ -438,6 +438,10 @@ MUTANTS = {
     'names_legacy_lost_ref_unsanitized': ('worktree.py', "    part = name if name_problem(name) is None else hashlib.sha256(name.encode()).hexdigest()[:12]", "    part = name", ['review_names_commit_loss']),
     'names_legacy_any_op': ('worktree.go', '\tcase legacy && op != "unregister":', '\tcase false:', ['go:TestWorktreeNameRules']),
     'names_legacy_unaudited': ('worktree.py', "            if legacy:\n                self.audit('legacy-name-remove',", "            if False:\n                self.audit('legacy-name-remove',", ['review_names_commit_loss']),
+    # gpt-5.6-sol on 55b9d10a7676: N-1 the held rechain registration, N-2 a final newline.
+    'names_release_suffix_from_client': ('worktree.py', "            gone = reg.pop(f'{self.uid}/{args.name}.rechain', None)\n            write_json(os.path.join(self.root, 'registry.json'), reg)\n        finally:\n            os.close(fd)\n        return [{'released'", "            gone = reg.pop(f'{self.uid}/{args.name}', None)\n            write_json(os.path.join(self.root, 'registry.json'), reg)\n        finally:\n            os.close(fd)\n        return [{'released'", ['space_rechain']),
+    'names_newline_accepted': ('worktree.py', "        if not (legacy and NAME_RE.fullmatch(name)):", "        if not (legacy and re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', name)):", ['review_names_commit_loss']),
+    'names_go_newline_accepted': ('worktree.go', "{0,63}\\z`)", "{0,63}(?m)$`)", ['go:TestWorktreeNameRules']),
 }
 
 

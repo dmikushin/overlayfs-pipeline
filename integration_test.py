@@ -7209,6 +7209,9 @@ def review_names_commit_loss(tmp):
         head = f.git(f.path('v1'), 'rev-parse', 'HEAD')
         f.wt('remove', 'v1', '--discard')
         assert lost_refs().get(f'refs/overlayfs-pipeline/lost/v1/{head[:12]}') == head, lost_refs()
+        r = f.wt('remove', 'abc\n', '--legacy-name', check=False)
+        assert r.returncode != 0 and "invalid worktree name 'abc\\n'" in r.stderr and not list(f.uppers.glob('.abc*')), r.stderr[-300:]
+        print('PASS: remove --legacy-name refuses a name with a trailing newline (no lock file made)', flush=True)
         r = f.wt('remove', 'v2', '--legacy-name', check=False)
         assert r.returncode != 0 and 'no worktree v2' in r.stderr, r.stderr[-300:]
         print('PASS: a valid name is removed as before (lost ref under its name)', flush=True)
