@@ -13433,6 +13433,8 @@ def handover_activation(tmp):
         assert len({first, second, third}) == 3 and all(map(_alive, (first, second, third)))
         assert exe(third) == str(prefix / 'releases' / ('c' * 12) / 'build-snapshotter')
         assert any(f'MAINPID={third}' in n for n in notes), notes
+        # Each notification is confirmed with BARRIER=1 (its descriptor closed by the listener above).
+        assert sum('BARRIER=1' in n for n in notes) >= 2, notes
         # Every notification reached the socket: the journal of a start or handover holds no notify error.
         assert 'systemd notification failed' not in f.d.err.read_text(), [l for l in f.d.err.read_text().splitlines() if 'notification' in l][:3]
         quick_exec('during2')

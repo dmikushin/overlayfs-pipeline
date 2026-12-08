@@ -840,6 +840,9 @@ MUTANTS = {
     'bin_unverified_handover': ('handover.go', '\t\tif _, err := verifyManifest(filepath.Join(dir, "bin")); err != nil {', '\t\tif _, err := verifyManifest(dir); err != nil {', ['handover_activation']),
     'bin_unverified_unit': ('deploy/overlayfs-pipeline.service', 'test ! -e bin ||', 'true ||', ['hygiene_unit_verifies_release']),
     'default_fuse_ignored': ('worktree.py', "os.environ.get('OVERLAYFS_PIPELINE_FUSE') or default_fuse()", "os.environ.get('OVERLAYFS_PIPELINE_FUSE') or 'fuse-overlayfs'", ['install_ships_fork_fuse']),
+    # Review F4/F5: systemd notification (MAINPID handover, BARRIER confirmation).
+    'notify_socket_unused': ('handover.go', '\tpath := os.Getenv("NOTIFY_SOCKET")\n', '\tpath := ""\n', ['handover_activation']),
+    'notify_no_barrier': ('handover.go', '\terr = unix.Sendmsg(fd, []byte("BARRIER=1"), unix.UnixRights(pipe[1]), addr, 0)', '\terr = nil', ['handover_activation']),
     # flagValue reads name/value pairs: a value is never read as a flag name.
     'flag_value_not_skipped': ('worktree.go', '\t\t\tout[name] = args[i+1]\n\t\t\ti++\n', '\t\t\tout[name] = args[i+1]\n', ['go:TestFlagValuePairs']),
     'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),
