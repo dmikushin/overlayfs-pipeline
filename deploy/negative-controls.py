@@ -148,8 +148,7 @@ MUTANTS = {
     'path_overlap_allowed': ('project.go', '\tfor _, own := range pipelineDirs(cfg) {\n\t\tif overlapsDir(dir, own) {\n\t\t\tproblems = append(problems, fmt.Sprintf("%s %q overlaps', '\tfor _, own := range []string{} {\n\t\tif overlapsDir(dir, own) {\n\t\t\tproblems = append(problems, fmt.Sprintf("%s %q overlaps', ['compose_project_file']),
     'up_unlocked': ('compose.go', '\tlock, err := upLock(cfg, spec.Project)', '\tlock, err := os.Open(os.DevNull)', ['review_r4_seed_sandbox']),
     'no_reseed_on_change': ('compose.go', '\t\t\tepoch, fresh = epoch+1, true', '\t\t\tepoch, fresh = epoch, fresh', ['compose_project_file']),
-    'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
-    'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),
+    'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(closed); err == nil {\n\t\treturn trainClosed(name)', '\tif _, err := os.Stat(closed); err == nil && false {\n\t\treturn trainClosed(name)', ['compose_project_file']),
     'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
                           '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
     'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),
@@ -416,6 +415,15 @@ MUTANTS = {
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
+    # Slice harmless (R8: no operator authentication; mistakes made harmless).
+    'h_down_cancels_in_flight': ('train.go', '\t// merits.\n\tvar p position\n', '\t// merits.\n\tvar p position\n\tif _, err := os.Stat(trainClosedPath(l.cfg, l.name)); err == nil {\n\t\treturn p, trainClosed(l.name)\n\t}\n', ['review_h1_down_drains']),
+    'h_down_releases_snapshots': ('compose.go', '\tif purge {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tif true {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', ['review_h1_down_drains']),
+    'h_verify_path_ignored': ('compose.go', ' || old.file.Landing.Verify != spec.Landing.Verify ||', ' ||', ['review_h2_up_hooks_epoch']),
+    'h_hook_content_ignored': ('compose.go', '(old.state.Hooks != (hookState{}) && old.state.Hooks != hooks)', 'false', ['review_h2_up_hooks_epoch', 'compose_project_file']),
+    'h_no_hooks_event': ('compose.go', '\t\tif hooksChanged {\n\t\t\tpid, uid, cmdline := caller()', '\t\tif false {\n\t\t\tpid, uid, cmdline := caller()', ['review_h2_up_hooks_epoch']),
+    'h_event_names_daemon': ('compose.go', 'pid, uid, cmdline := caller()', 'pid, uid, cmdline := os.Getpid(), os.Getuid(), ""', ['review_h2_up_hooks_epoch']),
+    'h_request_cmdline_unaudited': ('daemon.go', '"peer_pid", cred.Pid, "peer_cmdline", cmdline,', '"peer_pid", cred.Pid,', ['review_h2_up_hooks_epoch']),
+    'h_landing_no_verify_hook': ('train.go', '"attempts", attempt, "verify_hook", verifyHook(candidate))', '"attempts", attempt)', ['review_h2_up_hooks_epoch']),
 }
 
 

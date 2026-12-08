@@ -97,7 +97,6 @@ type lander struct {
 	t       *heldTicket
 	command []string
 	log     *slog.Logger
-	closed  string // a file whose existence closes the train (`down`)
 	name    string // the train's (project's) name
 	// verifyOutput keeps the last bytes of the latest verification's output.
 	verifyOutput *tailBuffer
@@ -109,10 +108,10 @@ func trainClosed(name string) error {
 }
 
 func (l *lander) observe() (position, error) {
+	// A closed train (down) admits no new landing (land), but never cancels
+	// one already in it: down drains the train, each landing ends on its own
+	// merits.
 	var p position
-	if _, err := os.Stat(l.closed); err == nil {
-		return p, trainClosed(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(l.closed), trainPrefix), ".closed"))
-	}
 	err := l.q.withLock(l.cfg, func() error {
 		live, err := l.q.scan()
 		for _, other := range live {
@@ -288,13 +287,16 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 	if _, err := os.Stat(closed); err == nil {
 		return trainClosed(name)
 	}
+	// A landing admitted here may enqueue after down found the train empty
+	// and marked the project down: its publication is then refused (exit 75).
+	testPause("train-before-enqueue")
 	q := trainQueue(cfg, name)
 	t, err := q.enqueue(cfg)
 	if err != nil {
 		return err
 	}
 	defer t.release()
-	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq), closed: closed, name: name}
+	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq), name: name}
 
 	// The candidate snapshot of the current attempt, its pin, and whether it
 	// was published; an unpublished one is discarded on every exit path.
@@ -395,7 +397,7 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			if kerr != nil {
 				l.log.Error("keeping the rejected candidate's output failed", "error", kerr)
 			}
-			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept)
+			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_hook", verifyHook(candidate))
 			if kept != "" {
 				return fmt.Errorf("%w; verify output kept in %s", verdict, kept)
 			}
@@ -428,9 +430,25 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return fmt.Errorf("train phase publish (base %s candidate %s): %w", base, candidate, err)
 		}
 		published = true
-		l.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt)
+		l.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt, "verify_hook", verifyHook(candidate))
 		return nil
 	}
+}
+
+// verifyHook is the git blob id of the verify hook a project landing ran: the
+// hook (OVERLAY_LAND_VERIFY, a path in the tree) as it is in the candidate,
+// read from the canonical repository (OVERLAY_LAND_REPO). Empty for a train
+// outside a project; a lookup failure is recorded as such, never as a hash.
+func verifyHook(candidate string) string {
+	repo, hook := os.Getenv("OVERLAY_LAND_REPO"), os.Getenv("OVERLAY_LAND_VERIFY")
+	if repo == "" || hook == "" || candidate == "" {
+		return ""
+	}
+	oid, err := gitText(repo, "rev-parse", "--verify", "-q", candidate+":"+hook)
+	if err != nil || oid == "" {
+		return "unknown: " + hook + " not found in " + candidate
+	}
+	return oid
 }
 
 // publishRetries bounds the retries of an update that failed with the line
@@ -457,14 +475,11 @@ func (l *lander) publish(base, candidate string) error {
 	}
 }
 
-// pause waits d, but returns at once (exit 75) when the train is closed or
-// the landing is cancelled: no backoff keeps a ticket from down.
+// pause waits d, but returns at once when the landing is cancelled. A closed
+// train does not end it: down drains the landings in the train.
 func (l *lander) pause(d time.Duration) error {
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(l.closed); err == nil {
-			return trainClosed(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(l.closed), trainPrefix), ".closed"))
-		}
 		if l.ctx.Err() != nil {
 			return l.ctx.Err()
 		}

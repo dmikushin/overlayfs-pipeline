@@ -484,6 +484,32 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	return req, files, nil
 }
 
+const (
+	peerPIDEnv     = "BUILD_SNAPSHOTTER_PEER_PID"
+	peerCmdlineEnv = "BUILD_SNAPSHOTTER_PEER_CMDLINE"
+)
+
+// peerCmdline is the command line of a peer process, arguments joined by
+// spaces, read from /proc when the request arrives (a peer that already
+// exited, or one in a PID namespace the daemon cannot see, is named so).
+func peerCmdline(pid int32) string {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+	return strings.TrimSpace(strings.ReplaceAll(string(data), "\x00", " "))
+}
+
+// caller is the process a request came from: the daemon's peer (passed to the
+// request by the daemon) or, for an operator's direct call, this process.
+func caller() (pid, uid int, cmdline string) {
+	if p, err := strconv.Atoi(os.Getenv(peerPIDEnv)); err == nil {
+		uid, _ = strconv.Atoi(os.Getenv(peerUIDEnv))
+		return p, uid, os.Getenv(peerCmdlineEnv)
+	}
+	return os.Getpid(), os.Getuid(), peerCmdline(int32(os.Getpid()))
+}
+
 func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, reap *reaper) {
 	defer conn.Close()
 	var cred *unix.Ucred
@@ -494,7 +520,10 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		logger.Error("client request refused: no peer credentials")
 		return
 	}
-	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "request", newID()[:12])
+	// R8: no request is authenticated beyond its uid (one uid serves owner and
+	// agents alike), so every request is audited with who sent it.
+	cmdline := peerCmdline(cred.Pid)
+	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "peer_cmdline", cmdline, "request", newID()[:12])
 	// Written within a deadline, so a client that never reads its reply
 	// (which may quote the client's own oversized request) cannot hold this
 	// handler and its slot.
@@ -562,7 +591,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	cmd := exec.Command(self, argv...)
 	// The worktree registry records who registered a worktree; the peer's
 	// uid comes from the kernel (SO_PEERCRED), never from the request.
-	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)))
+	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)), peerPIDEnv+"="+strconv.Itoa(int(cred.Pid)), peerCmdlineEnv+"="+cmdline)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
