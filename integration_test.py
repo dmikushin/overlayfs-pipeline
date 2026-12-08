@@ -1851,9 +1851,11 @@ def install_ships_fork_fuse(tmp):
         print('PASS: the release\'s bin/fuse-overlayfs mounts with lockfile= (PATH.alive held) and serves the lower', flush=True)
         assert (release / 'bin' / 'FORK_COMMIT').read_text().strip() == recorded and \
             'FORK_COMMIT' in (release / 'bin' / 'SHA256SUMS').read_text()
+        stable = prefix / f'fuse-overlayfs-{recorded[:12]}'
+        assert stable.stat().st_uid == 0 and stat.S_IMODE(stable.stat().st_mode) == 0o555 and stable.read_bytes() == fuse.read_bytes()
 
         # A worktree created through the installed release's client, without --fuse or $OVERLAYFS_PIPELINE_FUSE:
-        # the default is PREFIX/current/bin/fuse-overlayfs.
+        # the default is PREFIX/fuse-overlayfs-<fork12>.
         subprocess.run(['sudo', '-n', 'ln', '-s', f'releases/{release.name}', prefix / 'current'], check=True)
         (Path(tmp) / 'wt').mkdir()
         f = WorktreeFixture(Path(tmp) / 'wt')
@@ -1867,11 +1869,11 @@ def install_ships_fork_fuse(tmp):
         wt = f.path('inst')
         assert (wt / 'top.txt').read_text() == 'top\n'
         pid = fuse_pid(wt)
-        assert pid and os.readlink(f'/proc/{pid}/exe') == str(fuse), (pid, pid and os.readlink(f'/proc/{pid}/exe'))
+        assert pid and os.readlink(f'/proc/{pid}/exe') == str(stable), (pid, pid and os.readlink(f'/proc/{pid}/exe'))
         rec = json.loads((f.uppers / '.client.json').read_text())
-        assert rec == {'fuse': str(prefix / 'current' / 'bin' / 'fuse-overlayfs'), 'fork': recorded, 'release': release.name}, rec
+        assert rec == {'fuse': str(stable), 'fork': None, 'release': release.name}, rec
         print('PASS: worktree create through the installed release, no --fuse and no $OVERLAYFS_PIPELINE_FUSE, mounts with '
-              'PREFIX/current/bin/fuse-overlayfs; .client.json records that path and the release and fork commits', flush=True)
+              'PREFIX/fuse-overlayfs-<fork12>; .client.json records that path and the release commit', flush=True)
         # Another release with the same fork build (a copy under another name): the daemon of the old release is
         # the same FUSE build by commit, so remount keeps it.
         other = prefix / 'releases' / ('e' * 12)
@@ -1880,9 +1882,33 @@ def install_ships_fork_fuse(tmp):
         r = client('remount', 'inst')
         assert r.returncode == 0 and 'already served by' in r.stdout and fuse_pid(wt) == pid, (r.returncode, r.stdout, r.stderr[-500:])
         print('PASS: after another activation with the same fork commit, remount sees the running daemon as the same build', flush=True)
+        # A rollback to a release without bin/: the recorded binary is still there, so the owner's reaper remounts.
+        old = prefix / 'releases' / ('0' * 12)
+        subprocess.run(['sudo', '-n', 'cp', '-a', release, old], check=True)
+        subprocess.run(['sudo', '-n', 'rm', '-r', old / 'bin'], check=True)
+        subprocess.run(['sudo', '-n', 'ln', '-sfn', f'releases/{old.name}', prefix / 'current'], check=True)
+        subprocess.run(['fusermount3', '-u', wt], check=True)
+        r = subprocess.run([prefix / 'current' / 'build-snapshotter', 'worktree', 'reap', '--mounts-only', '--apply'],
+                           env=env, text=True, capture_output=True, cwd='/')
+        done = [json.loads(l) for l in r.stdout.splitlines()]
+        assert r.returncode == 0 and any(e['name'] == 'inst' and 'result' in e and 'error' not in e for e in done), (r.returncode, r.stdout, r.stderr[-500:])
+        assert os.readlink(f'/proc/{fuse_pid(wt)}/exe') == str(stable)
+        print('PASS: after a rollback to a release without bin/, the owner\'s reaper remounts with the recorded PREFIX/fuse-overlayfs-<fork12>', flush=True)
         r = client('remove', 'inst', '--discard')
         assert r.returncode == 0, (r.returncode, r.stderr[-800:])
         subprocess.run(['sudo', '-n', 'rm', prefix / 'current'], check=True)
+        # PREFIX/fuse-overlayfs-<fork12> changed after install: --activate refuses the release.
+        subprocess.run(['sudo', '-n', 'sh', '-c', 'echo tampered >> "$1"', 'tamper', stable], check=True)
+        r = subprocess.run([here / 'install.sh', '--activate', prefix], text=True, capture_output=True, env=ienv)
+        assert r.returncode == 1 and 'differs from' in r.stderr and not (prefix / 'current').exists(), (r.returncode, r.stderr[-500:])
+        subprocess.run(['sudo', '-n', 'install', '-m', '0555', fuse, stable], check=True)
+        print('PASS: install.sh --activate refuses a release whose PREFIX/fuse-overlayfs-<fork12> differs from its bin/', flush=True)
+        # Activating an installed release builds nothing: a checkout whose fork submodule has local changes may do it.
+        r = subprocess.run([co / 'install.sh', '--activate', prefix], text=True, capture_output=True, env=ienv)
+        assert r.returncode == 0 and 'already exists' in r.stderr and os.readlink(prefix / 'current') == f'releases/{release.name}', \
+            (r.returncode, r.stderr[-500:])
+        subprocess.run(['sudo', '-n', 'rm', prefix / 'current'], check=True)
+        print('PASS: --activate of an installed release does not check the fork checkout', flush=True)
 
         # From outside a release (the harness's release_dir) the default is USER_FUSE, which install.sh --user-fuse installs.
         xdg = Path(tmp) / 'xdg'

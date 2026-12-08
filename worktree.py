@@ -120,10 +120,11 @@ XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'se
 # CPU: 91 threads and 96 descriptors per mount on an 88-CPU host).
 FUSE_THREADS = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_THREADS', '4'))
 # The default FUSE binary is the fork install.sh builds (the submodule's
-# recorded commit, with bin/FORK_COMMIT beside it); a distro fuse-overlayfs
-# lacks lockfile= and fails the self-test (rehearsal B5). Run from a release
-# (PREFIX/releases/<commit>/worktree.py): PREFIX/current/bin/fuse-overlayfs, a
-# path no activation invalidates. Run from elsewhere (a checkout): USER_FUSE,
+# recorded commit); a distro fuse-overlayfs lacks lockfile= and fails the
+# self-test (rehearsal B5). Run from a release (PREFIX/releases/<commit>/
+# worktree.py): PREFIX/fuse-overlayfs-<fork12> of the fork commit the release
+# records (bin/FORK_COMMIT), a path that outlives activations and rollbacks,
+# also to a release without bin/. Run from elsewhere (a checkout): USER_FUSE,
 # which `install.sh --user-fuse` installs.
 USER_FUSE = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
                          'overlayfs-pipeline', 'bin', 'fuse-overlayfs')
@@ -131,9 +132,13 @@ USER_FUSE = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('
 
 def default_fuse(script=__file__):
     release = os.path.dirname(os.path.realpath(script))
-    if os.path.basename(os.path.dirname(release)) == 'releases':
-        return os.path.join(os.path.dirname(os.path.dirname(release)), 'current', 'bin', 'fuse-overlayfs')
-    return USER_FUSE
+    if os.path.basename(os.path.dirname(release)) != 'releases':
+        return USER_FUSE
+    commit = fuse_commit(os.path.join(release, 'bin', 'fuse-overlayfs'))
+    if not commit:
+        # A release without the commit record: its own copy.
+        return os.path.join(release, 'bin', 'fuse-overlayfs')
+    return os.path.join(os.path.dirname(os.path.dirname(release)), f'fuse-overlayfs-{commit[:12]}')
 
 
 def fuse_commit(exe):
@@ -146,15 +151,19 @@ def fuse_commit(exe):
         return None
 
 
-def same_fuse(a, b):
-    """Whether binaries A and B are the same FUSE build: by fork commit when
-    both record one (the same build in another release is the same binary),
-    else the same file."""
-    ca, cb = fuse_commit(a), fuse_commit(b)
-    if ca and cb:
-        return ca == cb
+def same_fuse(pid, exe):
+    """Whether the FUSE daemon PID runs the build EXE: the content behind
+    /proc/PID/exe against EXE's. A daemon whose binary was replaced or removed
+    (/proc/PID/exe ends in " (deleted)") runs another build, even when a file
+    of the same path or the same recorded commit exists now."""
     try:
-        return os.path.samefile(a, b)
+        if os.readlink(f'/proc/{pid}/exe').endswith(' (deleted)'):
+            return False
+        digests = []
+        for path in (f'/proc/{pid}/exe', exe):
+            with open(path, 'rb') as f:
+                digests.append(hashlib.file_digest(f, 'sha256').digest())
+        return digests[0] == digests[1]
     except OSError:
         return False
 
@@ -3285,9 +3294,8 @@ class Client:
         """'ofd' when DAEMON runs the current fork binary (OFD busy lock),
         else 'any' (it may be an older fork that flocks .busy)."""
         try:
-            exe = os.readlink(f'/proc/{daemon}/exe') if daemon else None
-            return 'ofd' if exe and same_fuse(exe, self.fuse_selftest()) else 'any'
-        except OSError:
+            return 'ofd' if daemon and same_fuse(daemon, self.fuse_selftest()) else 'any'
+        except (OSError, WtError):
             return 'any'
 
     def upper_busy(self, upper_dir):
@@ -5700,6 +5708,17 @@ class Client:
                         entry.update(action=None, damaged='upper lost .git; left to the full reaper')
                         out.append(entry)
                         continue
+                    fuse = shutil.which(self.fuse) or self.fuse
+                    if not os.path.isfile(fuse):
+                        # The recorded FUSE binary is gone (a rollback, a removed
+                        # install): reported, not attempted; the next client run
+                        # records its binary again.
+                        entry.update(action='remount-needed', reason=f'FUSE binary {fuse} is missing; '
+                                     'run any worktree command as its owner (it records its binary) or install it')
+                        if apply:
+                            self.audit('reap-mounts', **entry)
+                        out.append(entry)
+                        continue
                     if apply:
                         try:
                             entry['result'] = self.recover(name)
@@ -6294,7 +6313,7 @@ class Client:
         exe = self.fuse_selftest()
         pid = self.daemon_of(wt)
         old_exe = os.readlink(f'/proc/{pid}/exe') if pid else None
-        if old_exe and same_fuse(old_exe, exe):
+        if old_exe and same_fuse(pid, exe):
             return f'already served by {exe}'
         before = self.snapshot(wt, self.git)
         test_barrier(name, 'remount-checked')  # test hook: a user arriving after the check

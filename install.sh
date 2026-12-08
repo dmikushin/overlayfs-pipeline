@@ -16,8 +16,11 @@
 # the install fails: no other fuse-overlayfs is shipped. Its sum is in
 # bin/SHA256SUMS (the top-level manifest's names have no "/": a running
 # daemon of an older release checks it before a handover and refuses one).
-# bin/FORK_COMMIT names the fork commit (worktree clients compare FUSE
-# builds by it). install.sh --user-fuse installs the same build for clients
+# bin/FORK_COMMIT names the fork commit. The first install of a fork commit
+# also installs that binary as PREFIX/fuse-overlayfs-<fork12>, the clients'
+# FUSE path from any release: it outlives activations and rollbacks (also to
+# a release without bin/); later installs of that commit ship this file, and
+# every activation checks that it equals the release's bin/fuse-overlayfs. install.sh --user-fuse installs the same build for clients
 # run outside a release (see below).
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
@@ -57,11 +60,14 @@
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
-# The fork submodule must be at the commit HEAD records, with no local changes.
-fork_checks() {
+# The fork commit HEAD records (no checkout needed).
+fork_record() {
     fork=third_party/fuse-overlayfs
     fork_commit=$(git -C "$src" ls-tree HEAD "$fork" | awk '$2 == "commit" {print $3}')
     [[ -n $fork_commit ]] || { say "HEAD $commit records no commit for $fork"; exit 1; }
+}
+# Before a build: the fork submodule must be at that commit, with no local changes.
+fork_checks() {
     git -C "$src/$fork" cat-file -e "$fork_commit^{commit}" 2>/dev/null ||
         { say "$src/$fork lacks commit $fork_commit (HEAD's record); run git submodule update --init $fork"; exit 1; }
     [[ $(git -C "$src/$fork" rev-parse HEAD) == "$fork_commit" ]] ||
@@ -98,14 +104,15 @@ if [[ ${1:-} == --user-fuse ]]; then
     src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
     commit=$(git -C "$src" rev-parse --short=12 HEAD)
     sudo=()
+    fork_record
     fork_checks
     build_fork
     dest=${XDG_DATA_HOME:-$HOME/.local/share}/overlayfs-pipeline/bin
     mkdir -p "$dest"
     install -m 0555 "$forkbuild/target/release/fuse-overlayfs" "$dest/.fuse-overlayfs.$$"
     printf '%s\n' "$fork_commit" > "$dest/.FORK_COMMIT.$$"
-    mv -f "$dest/.FORK_COMMIT.$$" "$dest/FORK_COMMIT"
     mv -f "$dest/.fuse-overlayfs.$$" "$dest/fuse-overlayfs"
+    mv -f "$dest/.FORK_COMMIT.$$" "$dest/FORK_COMMIT"
     say "installed $dest/fuse-overlayfs (fork $fork_commit)"
     printf '%s\n' "$dest/fuse-overlayfs"
     exit 0
@@ -144,6 +151,14 @@ verify() {
     [[ ! -e $release/bin ]] ||
         "${sudo[@]}" sh -c 'cd "$1/bin" && sha256sum --quiet --strict -c SHA256SUMS' verify "$release" >&2 ||
         { say "$release/bin does not match its SHA256SUMS (files listed above); refusing it"; exit 1; }
+    # The clients' FUSE binary PREFIX/fuse-overlayfs-<fork12>, which outlives
+    # activations and rollbacks, is the release's bin/fuse-overlayfs.
+    if [[ -e $release/bin/FORK_COMMIT ]]; then
+        local stable
+        stable=$prefix/fuse-overlayfs-$(head -c 12 "$release/bin/FORK_COMMIT")
+        "${sudo[@]}" cmp -s "$release/bin/fuse-overlayfs" "$stable" ||
+            { say "$stable is missing or differs from $release/bin/fuse-overlayfs; refusing it"; exit 1; }
+    fi
 }
 
 # Point PREFIX/current at releases/$1 (atomic rename), recording the release
@@ -233,7 +248,8 @@ src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
 files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py)
-fork_checks
+fork_record
+stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 
@@ -244,7 +260,16 @@ if [[ -e $release ]]; then
     say "$release already exists; a release is immutable"
     [[ -n $activate ]] || exit 1
 else
-    build_fork
+    # The fork's binary: PREFIX/fuse-overlayfs-<fork12> when an earlier
+    # install of this fork commit made it (root's, verified against its
+    # release at every activation), else a fresh build.
+    if [[ -e $stable ]]; then
+        forkbin=$stable
+    else
+        fork_checks
+        build_fork
+        forkbin=$forkbuild/target/release/fuse-overlayfs
+    fi
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
@@ -266,11 +291,15 @@ else
     for file in "${files[@]}"; do
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$file" "$stage/release/$file"
     done
-    "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbuild/target/release/fuse-overlayfs" "$stage/release/bin/fuse-overlayfs"
+    "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"
     printf '%s\n' "$fork_commit" | "${sudo[@]}" sh -c 'cat > "$1" && chmod 0444 "$1"' fork-commit "$stage/release/bin/FORK_COMMIT"
     "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs FORK_COMMIT > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"
+    if [[ ! -e $stable ]]; then
+        "${sudo[@]}" install -m 0555 "${owner[@]}" "$release/bin/fuse-overlayfs" "$prefix/.fuse-overlayfs.$$"
+        "${sudo[@]}" mv -T "$prefix/.fuse-overlayfs.$$" "$stable"
+    fi
     say "installed $commit"
 fi
 if [[ -n $activate ]]; then
