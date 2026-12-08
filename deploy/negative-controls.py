@@ -417,7 +417,7 @@ MUTANTS = {
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
     # Red-team finding 2 (trainenv): only the project's verify hook gives a verdict; infrastructure failures are 75, no rejection.
-    'te_any_failure_is_verdict': ('train.go', "\t\t\tif errors.As(err, &exit) && exit.ExitCode() == exitRejected {", "\t\t\tif err != nil {",
+    'te_any_failure_is_verdict': ('train.go', "\t\t\tif errors.As(err, &exit) && exit.ExitCode() == exitRejected {", "\t\t\tif _ = exit; err != nil {",
                                   ['train_verify_infra_plugin_down', 'train_verify_infra_admission_paused']),
     'te_infra_not_refused': ('train.go', "\t\tif broken != nil {\n\t\t\t// Not a verdict", "\t\tif false {\n\t\t\t// Not a verdict", ['train_verify_infra_lock_timeout']),
     'te_hook_status_passed_through': ('overlay-land.sh', '                exit "$rejected"\n            fi', '                exit "$status"\n            fi', ['train_verify_hook_verdict']),
