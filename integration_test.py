@@ -7918,13 +7918,33 @@ def hygiene_identity(tmp):
     assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (r.returncode, r.stderr[-400:])
     assert 'state_format_version=2' in r.stdout and 'state_format_supported=1' in r.stdout and 'release=' in r.stdout, r.stdout
     print('PASS: operator status on a state of format 2 exits 75, printing release and both formats', flush=True)
+    def tree(root):
+        return {str(q.relative_to(root)): (q.stat().st_mtime_ns, q.stat().st_size) for q in root.rglob('*')}
+    before = tree(p.state)
     d = Daemon(p, binary)  # it must come up and listen, not exit
     for args in (['status'], ['ps']):
         r = d.client(*args)
         assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (args, r.returncode, r.stderr[-400:])
+    # A flood of idle clients (more than max_clients) does not keep a new
+    # client from the refusal.
+    idle = []
+    for _ in range(300):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(d.control))
+        idle.append(s)
+    started = time.monotonic()
+    r = d.client('status')
+    took = time.monotonic() - started
+    for s in idle:
+        s.close()
+    assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr and took < 3, \
+        (r.returncode, round(took, 2), r.stderr[-300:])
     assert d.proc.poll() is None, 'daemon exited on a state of format 2'
-    assert (p.state / 'format_version').read_text() == '2\n' and not journal.exists(), 'an unsupported state was changed'
     d.stop()
+    after = tree(p.state)
+    assert before == after, ('the daemon wrote into a state it cannot read',
+                             {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)})
+    print(f'PASS: with 300 idle clients connected, a new client gets the 75 refusal in {took:.2f}s', flush=True)
     print('PASS: the daemon on a state of format 2 stays up and answers every request with 75 naming the format; the state is untouched', flush=True)
 
 

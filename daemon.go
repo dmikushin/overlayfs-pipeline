@@ -273,18 +273,22 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
-	if err := writeDaemonRecord(cfg); err != nil {
-		return fmt.Errorf("daemon: write %s: %w", daemonRecordPath(cfg), err)
-	}
 	// An older state is migrated before anything reads it. A state this
 	// release cannot read (newer, damaged, a failed step) is left untouched
 	// and the daemon stays up answering every request with 75 and the
 	// reason, instead of exiting into a restart loop.
 	formatErr := migrateState(cfg)
 	if formatErr != nil {
+		// Nothing more is written into a state this release cannot read.
 		logger.Error("daemon: state not usable by this release; every request is refused", "error", formatErr)
-	} else if err := recoverStore(cfg); err != nil { // R7: a lost store is recovered before any client is served.
-		return fmt.Errorf("daemon: store recovery: %w", err)
+	} else {
+		if err := writeDaemonRecord(cfg); err != nil {
+			return fmt.Errorf("daemon: write %s: %w", daemonRecordPath(cfg), err)
+		}
+		// R7: a lost store is recovered before any client is served.
+		if err := recoverStore(cfg); err != nil {
+			return fmt.Errorf("daemon: store recovery: %w", err)
+		}
 	}
 	if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("daemon: remove stale control socket: %w", err)
@@ -422,13 +426,18 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 
 // refuseAll answers every client with exit 75 and reason until the daemon
 // is stopped: the service stays reachable and says why it does no work.
+// The refusal is written as soon as a connection is accepted, before the
+// request is read, and no client slot is taken: idle or flooding clients
+// (each dropped after request_timeout_seconds) cannot keep another client
+// from its answer.
 func refuseAll(ctx context.Context, cfg *Config, listener *net.UnixListener, reason error) error {
 	logger.Info("daemon listening (refusing every request)", "control", listener.Addr().String(), "reason", reason.Error())
 	go func() {
 		<-ctx.Done()
 		listener.Close()
 	}()
-	slots := make(chan struct{}, cfg.MaxClients)
+	data, _ := json.Marshal(controlReply{Exit: exitTempfail, Error: reason.Error()})
+	data = append(data, '\n')
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -438,21 +447,21 @@ func refuseAll(ctx context.Context, cfg *Config, listener *net.UnixListener, rea
 			if errors.Is(err, net.ErrClosed) {
 				return fmt.Errorf("daemon: accept: %w", err)
 			}
+			// EMFILE and the like: the connection stays queued; retry.
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		slots <- struct{}{}
 		go func() {
-			defer func() { conn.Close(); <-slots }()
-			deadline := time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second)
-			_ = conn.SetDeadline(deadline)
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
+			_, _ = conn.Write(data)
+			// The request is read (and its descriptors closed) only so the
+			// client's send does not fail before it reads the answer.
 			req, files, _ := readRequest(conn)
 			for _, f := range files {
 				f.Close()
 			}
 			logger.Warn("client request refused: state format", "argv", req.Argv)
-			data, _ := json.Marshal(controlReply{Exit: exitTempfail, Error: reason.Error()})
-			_, _ = conn.Write(append(data, '\n'))
 		}()
 	}
 }

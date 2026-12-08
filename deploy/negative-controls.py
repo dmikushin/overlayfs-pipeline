@@ -422,6 +422,8 @@ MUTANTS = {
     'hy_selftest_ignores_missing_binary': ('tests/selftest-worktree-crossuid.sh', '    [[ -x $(readlink -f "$f") ]] || die "missing prerequisite', '    [[ -x $(readlink -f "$f") ]] || echo "missing prerequisite', ['hygiene_selftest_missing_binary']),
     'hy_state_format_bricks': ('daemon.go', '\tif formatErr != nil {\n\t\treturn refuseAll(ctx, cfg, listener, formatErr)', '\tif formatErr != nil {\n\t\treturn formatErr', ['hygiene_identity']),
     'hy_no_forward_migration': ('identity.go', '\t\tif err := steps[v](cfg); err != nil {', '\t\tif err := error(nil); err != nil {', ['go:TestStateFormatMigration']),
+    'hy_record_before_format_check': ('daemon.go', '\t// An older state is migrated before anything reads it.', '\t_ = writeDaemonRecord(cfg)\n\t// An older state is migrated before anything reads it.', ['hygiene_identity']),
+    'hy_refusals_serialised': ('daemon.go', '\t\tgo func() {\n\t\t\tdefer conn.Close()\n\t\t\t_ = conn.SetDeadline', '\t\tfunc() {\n\t\t\tdefer conn.Close()\n\t\t\t_ = conn.SetDeadline', ['hygiene_identity']),
 }
 
 
