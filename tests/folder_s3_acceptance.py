@@ -146,10 +146,16 @@ def main_tests(e):
     mark = os.path.join(e.svc, "filter-ran")  # writable by the service, as whom the engine's git runs
     # (A mutant without protect= lets the host step above remove config, leaving a whiteout device.)
     e.root("sh", "-c", "if [ -c %s/config ]; then rm -f %s/config; fi" % (rec["repo"], rec["repo"]))
-    e.root("sh", "-c", "printf '[filter \"evil\"]\\n\\tclean = touch %s \&\& cat\\n[core]\\n\\thooksPath = %s\\n' >> %s/config && "
-                       "printf '* filter=evil\\n' > %s/info/attributes && mkdir -p %s/hooks && printf '#!/bin/sh\\ntouch %s\\n' > %s/hooks/post-checkout && "
-                       "chmod +x %s/hooks/post-checkout"
-           % (mark, os.path.join(rec["repo"], "hooks"), rec["repo"], rec["repo"], rec["repo"], mark, rec["repo"], rec["repo"]))
+    # Written through stdin, so no shell quoting reaches the file (a `\\&\\&` once made the planted
+    # line malformed: git refused the config instead of running the filter).
+    e.root("tee", "-a", os.path.join(rec["repo"], "config"),
+           inp='[filter "evil"]\n\tclean = touch %s && cat\n[core]\n\thooksPath = %s\n' % (mark, os.path.join(rec["repo"], "hooks")))
+    e.root("tee", os.path.join(rec["repo"], "info", "attributes"), inp="* filter=evil\n")
+    e.root("mkdir", "-p", os.path.join(rec["repo"], "hooks"))
+    e.root("tee", os.path.join(rec["repo"], "hooks", "post-checkout"), inp="#!/bin/sh\ntouch %s\n" % mark)
+    e.root("chmod", "+x", os.path.join(rec["repo"], "hooks", "post-checkout"))
+    planted = e.as_svc("git", "config", "-f", os.path.join(rec["repo"], "config"), "filter.evil.clean", check_rc=False).stdout.strip()
+    check("s3_filter_planted_valid", planted == "touch %s && cat" % mark, repr(planted))
     e.sandbox(fa_, "echo dirty >> src/main.c")
     r = e.bs("folder", "rechain", a, "--base", tip, "--json", check_rc=False)
     ran = e.root("test", "-e", mark, check_rc=False).returncode == 0
