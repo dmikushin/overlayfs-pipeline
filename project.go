@@ -95,6 +95,10 @@ type worktreeSpec struct {
 	// ShadowMaxBytes caps the project's private repository of engine state
 	// (oldest states dropped first, audited); "" : 8 GiB.
 	ShadowMaxBytes string `yaml:"shadow_max_bytes"`
+	// ShadowWorktreeMaxBytes caps one worktree's shadow (R8: its changes and
+	// index in the private repository), "" : 256 MiB; a larger shadow is
+	// refused whole, never truncated.
+	ShadowWorktreeMaxBytes string `yaml:"shadow_worktree_max_bytes"`
 }
 
 type landingSpec struct {
@@ -260,6 +264,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		if w.ShadowMaxBytes != "" {
 			if _, err := parseSize(w.ShadowMaxBytes); err != nil {
 				problems = append(problems, fmt.Sprintf("worktree.shadow_max_bytes: %v", err))
+			}
+		}
+		if w.ShadowWorktreeMaxBytes != "" {
+			if _, err := parseSize(w.ShadowWorktreeMaxBytes); err != nil {
+				problems = append(problems, fmt.Sprintf("worktree.shadow_worktree_max_bytes: %v", err))
 			}
 		}
 		if w.TrashHours < 0 {

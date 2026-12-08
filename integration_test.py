@@ -10735,6 +10735,282 @@ def review_r7_boot_reset(tmp):
     f.d.stop()
 
 
+
+def _private(f):
+    """The project's service-private repository (engine states and shadows)."""
+    return Path(f.chain('info')[0]['private_repo'])
+
+
+def _after_store_loss(f):
+    """A store loss that takes the layers and the uppers; the daemon restarted."""
+    lose_store(f, [f.tmp / 'layers' / f.name, f.uppers])
+    f.d = Daemon(f.p, f.bs)
+    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                  OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+
+
+@scenario
+def shadow_survives_store_loss(tmp):
+    """R8: edits, untracked files and deletions are stored as refs/overlayfs-pipeline/shadow/UID/NAME in the canonical
+    repository (and pushed to its remote); after a store loss `worktree restore` recreates them; a deleted tracked
+    file stays deleted; ignored files are reported as not covered; ls shows the shadow's age and size."""
+    f = WorktreeFixture(tmp)
+    try:
+        remote = f.tmp / 'remote.git'
+        f.git(f.tmp, 'init', '-q', '--bare', str(remote))
+        f.git(f.canonical, 'remote', 'add', 'origin', str(remote))
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'top.txt').write_text('edited\n')
+        (w / 'new').mkdir()
+        (w / 'new/untracked.txt').write_text('untracked\n')
+        (w / 'vendor/lib/x.c').unlink()
+        (w / 'out.o').write_text('build output\n')
+        head = f.git(w, 'rev-parse', 'HEAD')
+        units = f.wt('reaper', 'print').stdout
+        assert 'shadow --all' in units, units
+        r = json.loads(f.wt('shadow', 'a').stdout.splitlines()[-1])
+        assert r['files'] == 2 and r['deleted'] == 1 and r['ignored'] == 1 and r['pushed'], r
+        ref = f'refs/overlayfs-pipeline/shadow/{os.getuid()}/a'
+        private = _private(f)
+        oid = f.git(private, 'rev-parse', ref)
+        assert f.git(remote, 'rev-parse', ref) == oid, 'the shadow ref is not on the remote'
+        assert private.stat().st_mode & 0o777 == 0o700, oct(private.stat().st_mode)
+        assert not f.git(f.canonical, 'for-each-ref', 'refs/overlayfs-pipeline/shadow/'), 'shadow refs in the canonical repository'
+        assert subprocess.run(['git', '-C', str(f.canonical), 'cat-file', '-e', oid], capture_output=True).returncode != 0, \
+            'shadow objects in the canonical repository'
+        st = f.status('a')
+        assert st['shadow_bytes'] == len('edited\n') + len('untracked\n') and 0 <= st['shadow_age_s'] < 60 \
+            and 'ignored' in st['shadow_not_covered'], st
+        _after_store_loss(f)
+        assert not (f.path('a') / 'top.txt').exists()
+        out = f.wt('restore', 'a').stdout
+        res = json.loads(out.splitlines()[-1])
+        assert res['build_outputs_lost'] == 1 and 'ignored' in res['not_covered'], res
+        assert res['restored_from'] == f'shadow {oid[:12]}, taken {res["taken"]}', res
+        assert (w / 'top.txt').read_text() == 'edited\n'
+        assert (w / 'new/untracked.txt').read_text() == 'untracked\n'
+        assert not (w / 'vendor/lib/x.c').exists(), 'the deleted tracked file came back'
+        assert not (w / 'out.o').exists()
+        assert f.git(w, 'rev-parse', 'HEAD') == head
+        porcelain = f.git(w, 'status', '--porcelain')
+        assert sorted(l.strip() for l in porcelain.splitlines()) == ['?? new/', 'D vendor/lib/x.c', 'M top.txt'], porcelain
+        assert f.status('a')['health'] == 'ok'
+        print('PASS: shadow ref stored and pushed; restore brings back edits and untracked files, keeps deletions, '
+              'reports ignored files and build outputs', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def shadow_restore_says_engine_refs(tmp):
+    """`worktree restore` says which source it used: with the upper there and the git registration gone, the
+    engine refs (restored_from names them and their as_of)."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        f.wt('shadow', 'a')
+        shutil.rmtree(_admin_of(f.path('a')))
+        rec = json.loads(f.wt('restore', 'a').stdout.splitlines()[-1])
+        assert rec.get('as_of') and rec.get('restored_from') == f'engine refs, as of {rec["as_of"]}', rec
+        print('PASS: restore over an existing upper uses the engine refs and says so', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def shadow_restore_refused_without_snapshot(tmp):
+    """R8: `worktree restore NAME` without a shadow ref is refused with a message naming the missing ref."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'b')
+        _after_store_loss(f)
+        r = f.wt('restore', 'b', check=False)
+        assert r.returncode != 0 and f'no shadow snapshot refs/overlayfs-pipeline/shadow/{os.getuid()}/b' in r.stderr, \
+            (r.returncode, r.stdout, r.stderr)
+        assert not (f.uppers / 'b').exists()
+        print('PASS: restore without a shadow is refused with a clear message', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def shadow_file_written_during_snapshot(tmp):
+    """R8: a file rewritten while the snapshot copies it is stored either fully old or fully new, never torn."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'c')
+        w = f.path('c')
+        size = 1 << 20
+        (w / 'big.txt').write_bytes(b'A' * size)
+        barrier = f.tmp / 'barrier'
+        barrier.mkdir()
+        p = subprocess.Popen([f.bs, 'worktree', 'shadow', 'c'], env={**f.wenv, 'WT_TEST_REAP_BARRIER': str(barrier)},
+                             cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_for(lambda: (barrier / 'c.shadow-copying.reached').exists(), 'the snapshot copying big.txt')
+        with open(w / 'big.txt', 'r+b') as fh:  # a rewrite in place, as an editor without rename does
+            fh.write(b'B' * size)
+        (barrier / 'c.shadow-copying.release').touch()
+        out, err = p.communicate()
+        assert p.returncode == 0, (out, err)
+        blob = subprocess.run(['git', '-C', str(_private(f)), 'cat-file', 'blob', f'refs/overlayfs-pipeline/shadow/{os.getuid()}/c:big.txt'],
+                              capture_output=True, check=True).stdout
+        assert blob in (b'A' * size, b'B' * size), f'torn snapshot: {blob.count(b"A")} A and {blob.count(b"B")} B'
+        print(f'PASS: the file rewritten during the snapshot is stored whole ({chr(blob[0])})', flush=True)
+    finally:
+        f.finish()
+
+
+def _shadow_ref(f, name):
+    r = subprocess.run(['git', '-C', str(_private(f)), 'rev-parse', '--verify', '-q',
+                        f'refs/overlayfs-pipeline/shadow/{os.getuid()}/{name}'], capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def _shadow_paths(f, name):
+    return set(f.git(_private(f), 'ls-tree', '-r', '--name-only', f'refs/overlayfs-pipeline/shadow/{os.getuid()}/{name}')
+               .splitlines())
+
+
+@scenario
+def shadow_vanished_nested_and_gitlink(tmp):
+    """R8 (review SH-1): a file deleted between the change set and its copy is skipped and recorded, and
+    `shadow --all` goes on to the next worktree; a nested repository's .git and a file inside a gitlink directory
+    are skipped per path, while the rest of the worktree's changes are stored."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        f.wt('create', 'b')
+        wa, wb = f.path('a'), f.path('b')
+        (wa / 'big.txt').write_bytes(b'A' * (1 << 20))
+        (wa / 'zz').mkdir()
+        (wa / 'zz/tmp.txt').write_text('t\n')
+        (wb / 'bwork.txt').write_text('b precious\n')
+        f.git(wb, 'init', '-q', 'dep')
+        (wb / 'dep/f.c').write_text('x\n')
+        (wb / 'third_party/zlib/z.c').write_text('z\n')
+        barrier = f.tmp / 'barrier'
+        barrier.mkdir()
+        (barrier / 'b.shadow-copying.release').touch()
+        p = subprocess.Popen([f.bs, 'worktree', 'shadow', '--all'], env={**f.wenv, 'WT_TEST_REAP_BARRIER': str(barrier)},
+                             cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_for(lambda: (barrier / 'a.shadow-copying.reached').exists(), 'a copying big.txt')
+        (wa / 'zz/tmp.txt').unlink()
+        (barrier / 'a.shadow-copying.release').touch()
+        out, err = p.communicate()
+        assert p.returncode == 0 and 'Traceback' not in err, (p.returncode, out, err)
+        recs = {r['name']: r for r in map(json.loads, out.splitlines())}
+        assert recs['a'].get('vanished') == ['zz/tmp.txt'] and _shadow_paths(f, 'a') >= {'big.txt'} \
+            and 'zz/tmp.txt' not in _shadow_paths(f, 'a'), (recs, err)
+        paths = _shadow_paths(f, 'b')
+        assert {'bwork.txt', 'dep/f.c'} <= paths and not [x for x in paths if '.git/' in x or x.startswith('third_party/zlib/')], paths
+        skipped = recs['b'].get('skipped') or {}
+        assert 'third_party/zlib/z.c' in skipped and any(k.startswith('dep/.git/') for k in skipped), recs['b']
+        print('PASS: a vanished file is skipped and recorded; nested .git and gitlink paths are skipped per path', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def shadow_manifest_confined(tmp):
+    """R8 (review SH-2): the service stores only files inside the caller's staging directory (a manifest entry
+    pointing outside it is refused and nothing is committed); the ref is keyed by uid; a shadow over
+    shadow_max_bytes is refused whole, the previous one kept."""
+    f = WorktreeFixture(tmp, yml_extra='  shadow_worktree_max_bytes: 1000000\n')
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'edit.txt').write_text('mine\n')
+        f.wt('shadow', 'a')
+        before = _shadow_ref(f, 'a')
+        assert before, 'no uid-keyed shadow ref'
+        secret = f.tmp / 'service-secret.txt'
+        secret.write_text('SERVICE SECRET\n')
+        snap = next(f.tmp.rglob('a.snap'))
+        m = json.loads((snap / 'manifest.json').read_text())
+        for bad in (os.path.relpath(secret, snap / 'data'), str(secret)):
+            m['files'] = {'stolen.txt': {'size': len('SERVICE SECRET\n'), 'exec': False, 'mode': 0o644, 'data': bad}}
+            (snap / 'manifest.json').write_text(json.dumps(m))
+            r = subprocess.run([f.bs, 'wtchain', '-project', f.name, '-op', 'shadow', '-name', 'a'], env=f.wenv,
+                               cwd=f.user, capture_output=True, text=True)
+            assert r.returncode != 0 and 'refused' in r.stderr, (bad, r.returncode, r.stderr[-400:])
+            assert _shadow_ref(f, 'a') == before, 'the forged manifest moved the shadow ref'
+        # The cap is charged from what is stored, not from the manifest's sizes (review SH-5), and an entry
+        # without data is refused like any other malformed entry (SH-6).
+        for forged in ({'huge-link': {'link': 'x' * 2000000}},
+                       {'nodata.txt': {'size': 0, 'exec': False, 'mode': 0o644}}):
+            m['files'] = forged
+            (snap / 'manifest.json').write_text(json.dumps(m))
+            r = subprocess.run([f.bs, 'wtchain', '-project', f.name, '-op', 'shadow', '-name', 'a'], env=f.wenv,
+                               cwd=f.user, capture_output=True, text=True)
+            assert r.returncode != 0 and 'refused' in r.stderr, (list(forged), r.returncode, r.stderr[-400:])
+            assert _shadow_ref(f, 'a') == before, f'the forged entry {list(forged)} moved the shadow ref'
+        audit = [json.loads(l) for l in (f.layers / 'shadow-audit.jsonl').read_text().splitlines()]
+        assert len(audit) == 4 and all(e['event'] == 'shadow-refused' for e in audit), audit
+        (w / 'huge.bin').write_bytes(b'h' * 2000000)
+        r = f.wt('shadow', 'a', check=False)
+        assert r.returncode != 0 and 'shadow_worktree_max_bytes' in r.stdout + r.stderr, (r.returncode, r.stdout, r.stderr)
+        assert _shadow_ref(f, 'a') == before
+        print('PASS: a manifest path outside the staging directory is refused; ref keyed by uid; size cap refuses whole', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def shadow_restore_index_and_modes(tmp):
+    """R8 (review SH-3): restore brings back the index (staged vs unstaged) and the files' exact modes."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'new.txt').write_text('n\n')
+        f.git(w, 'add', 'new.txt')
+        (w / 'top.txt').write_text('staged\n')
+        f.git(w, 'add', 'top.txt')
+        (w / 'top.txt').write_text('staged then edited\n')
+        (w / 'priv.txt').write_text('p\n')
+        (w / 'priv.txt').chmod(0o600)
+        before = f.git(w, 'status', '--porcelain')
+        f.wt('shadow', 'a')
+        _after_store_loss(f)
+        f.wt('restore', 'a')
+        after = f.git(w, 'status', '--porcelain')
+        assert after == before, (before, after)
+        assert f.git(w, 'show', ':top.txt') == 'staged' and (w / 'top.txt').read_text() == 'staged then edited\n'
+        assert (w / 'priv.txt').stat().st_mode & 0o7777 == 0o600, oct((w / 'priv.txt').stat().st_mode)
+        print('PASS: restore keeps the index (staged/unstaged) and exact modes', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def shadow_unchanged_no_commit(tmp):
+    """R8 (review SH-4): an unchanged worktree makes no new shadow commit and no push; a changed one is pushed as
+    a fast-forward to a remote that refuses non-fast-forward updates (never a force-push)."""
+    f = WorktreeFixture(tmp)
+    try:
+        remote = f.tmp / 'remote.git'
+        f.git(f.tmp, 'init', '-q', '--bare', str(remote))
+        f.git(remote, 'config', 'receive.denyNonFastForwards', 'true')
+        f.git(f.canonical, 'remote', 'add', 'origin', str(remote))
+        ref = f'refs/overlayfs-pipeline/shadow/{os.getuid()}/a'
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'edit.txt').write_text('one\n')
+        r1 = json.loads(f.wt('shadow', 'a').stdout.splitlines()[-1])
+        time.sleep(1.1)
+        r2 = json.loads(f.wt('shadow', 'a').stdout.splitlines()[-1])
+        assert r2['commit'] == r1['commit'] and r2.get('unchanged') and not r2['pushed'], (r1, r2)
+        (w / 'edit.txt').write_text('two\n')
+        r3 = json.loads(f.wt('shadow', 'a').stdout.splitlines()[-1])
+        assert r3['commit'] != r1['commit'] and r3['pushed'] == ['origin'] and not r3['push_errors'], r3
+        assert f.git(remote, 'rev-parse', ref) == r3['commit']
+        print('PASS: no commit and no push when unchanged; a change is pushed as a fast-forward', flush=True)
+    finally:
+        f.finish()
+
+
 @scenario
 def review_r3_remove_unmounted(tmp):
     """R3 (live defect in a6acc44): remove without --discard of an unmounted worktree whose upper exists refuses and keeps the uncommitted work, with and without a store loss; after the loss of the layers and uppers, remove works and the registration's unsaved HEAD stays reachable (refs/overlayfs-pipeline/lost/<name>)."""

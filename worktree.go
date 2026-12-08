@@ -40,8 +40,8 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event|seen|stale|gitstate|gitread|gitinfo)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale|gitstate|gitread|gitinfo|shadowgc|trashbytes)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event|seen|stale|gitstate|gitread|gitinfo|shadow|shadowinfo|shadowget)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale|gitstate|gitread|gitinfo|shadowgc|trashbytes|shadow|shadowinfo|shadowget)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
@@ -250,6 +250,10 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	if w.ShadowMaxBytes != "" {
 		shadowMax, _ = parseSize(w.ShadowMaxBytes)
 	}
+	shadowWorktreeMax := uint64(0)
+	if w.ShadowWorktreeMaxBytes != "" {
+		shadowWorktreeMax, _ = parseSize(w.ShadowWorktreeMaxBytes)
+	}
 	trashMax := uint64(0)
 	if w.TrashMaxBytes != "" {
 		trashMax, _ = parseSize(w.TrashMaxBytes)
@@ -268,7 +272,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
-	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+cfg.shadowRepo(name), "WTP_SHADOW_MAX_BYTES="+strconv.FormatUint(shadowMax, 10), "WTP_REF="+publishedRef,
+	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+cfg.shadowRepo(name), "WTP_SHADOW_MAX_BYTES="+strconv.FormatUint(shadowMax, 10), "WTP_SHADOW_WORKTREE_MAX_BYTES="+strconv.FormatUint(shadowWorktreeMax, 10), "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10),
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
