@@ -3440,10 +3440,12 @@ def review_p2_caches(tmp):
     file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n'))
     good(f.d.client('up', '-f', str(file)))
     assert cache.is_dir() and cache.stat().st_mode & 0o777 == 0o700, cache
-    f.exec_out(f'echo one >> {cache}/hits')
+    # S4 (design C6, A8): exec and verify run in verification folders, which bind the cache volumes read-only; the
+    # entries a seed (or the operator) wrote outlive snapshots and landings.
+    (cache / 'hits').write_text('one\n')
     good(f.run_land(f.side('src/a.c', 'cached\n', 'cached'), 'src/a.c'))
-    out = f.exec_out(f'echo two >> {cache}/hits; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
-    assert (out / 'hits').read_text() == 'one\ntwo\n', (out / 'hits').read_text()
+    out = f.exec_out(f'{{ echo two >> {cache}/hits && echo wrote || echo denied; }} > "$OVERLAY_LAND_OUT/w" 2>/dev/null; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
+    assert (out / 'hits').read_text() == 'one\n' and (out / 'w').read_text().strip() == 'denied', ((out / 'hits').read_text(), (out / 'w').read_text())
     f.add_project('q')
     out = f.tmp / 'q-view'
     good(f.d.client('exec', '-project', 'q', '-o', str(out), '--', 'sh', '-c',
@@ -3458,7 +3460,7 @@ def review_p2_caches(tmp):
     assert (cache / 'hits').exists(), 'down without -purge removed the cache'
     good(f.p.cli('down', '-project', 'p', '-purge'))
     assert not cache.exists(), 'down -purge left the cache'
-    print('PASS: P2 cache volumes persist across snapshots and landings, are invisible to other projects, validated, removed only by down -purge', flush=True)
+    print('PASS: P2 cache volumes persist across snapshots and landings, are read-only in exec, invisible to other projects, validated, removed only by down -purge', flush=True)
     f.d.stop()
 
 

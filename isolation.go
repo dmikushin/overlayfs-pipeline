@@ -146,8 +146,14 @@ func (c *Config) isolation() *isolation {
 		if dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {
 			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})
 		}
+		// A verification folder (verify, exec) binds the cache volumes
+		// read-only (design C6, A8): code that runs in a verification (the
+		// candidate's build, the client's exec command) cannot write an entry
+		// that a later verdict reads. Only the seed (`up`) writes them.
+		readOnly := os.Getenv("OVERLAY_LAND_CACHES_READONLY") == "1"
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})
+			writable := !readOnly || testHooksBuilt && dir == os.Getenv("OVERLAY_LAND_TEST_IO")
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: writable, Single: true})
 		}
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {
 			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})
