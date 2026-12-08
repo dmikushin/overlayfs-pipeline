@@ -1392,6 +1392,8 @@ class Chain:
                 raise WtError(f'{args.name}: no rechain held')
             self.inuse_drop(args.name + '.rechain')
             self.inuse_set(args.name, new['base'], new['chain'])
+            reg = self.registry()
+            reg.pop(f'{self.uid}/{args.name}.rechain', None)
             reg[f'{self.uid}/{args.name}'] = {**new, 'name': args.name}
             write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
             return [reg[f'{self.uid}/{args.name}']]
