@@ -7684,8 +7684,15 @@ def review_r3_remove_unmounted(tmp):
         f.finish()
 
 
+def _private(f):
+    """The service-private repository of engine refs and shadows (gpt/glm G-3)."""
+    return f.projects / f'{f.name}.shadow.git'
+
+
 def _engine_refs(f, name):
-    out = f.git(f.canonical, 'for-each-ref', '--format=%(refname) %(objectname)',
+    if not _private(f).exists():
+        return {}
+    out = f.git(_private(f), 'for-each-ref', '--format=%(refname) %(objectname)',
                 f'refs/overlayfs-pipeline/worktrees/{name}/HEAD', f'refs/overlayfs-pipeline/worktrees/{name}/branch/',
                 f'refs/overlayfs-pipeline/worktrees/{name}/refs/')
     return dict(l.split() for l in out.splitlines())
@@ -7799,6 +7806,27 @@ def review_gs_unregister_mounted(tmp):
         f.wt('remove', 'a')
         assert not [e for e in f.chain('list') if e['name'] == 'a'], f.chain('list')
         print('PASS: unregister of a mounted worktree is refused (75); remove unregisters', flush=True)
+        # glm G-4: in use where no mount table of this namespace shows it: a
+        # copy of the mount in another mount namespace keeps the daemon alive
+        # after the lazy detach here. The daemon's lockfile says so.
+        f.wt('create', 'b')
+        b = f.path('b')
+        holder = subprocess.Popen(['unshare', '-rm', '--propagation', 'unchanged', 'sh', '-c', f'cd {b} && exec sleep 600'])
+        try:
+            wait_for(lambda: os.path.exists(f'/proc/{holder.pid}/cwd') and
+                     subprocess.run(['readlink', f'/proc/{holder.pid}/cwd'], capture_output=True, text=True).stdout.strip() == str(b),
+                     'the holder did not enter the copy', 15)
+            subprocess.run(['fusermount3', '-u', '-z', b], check=True)
+            assert fuse_pid(b) is not None
+            r = f.d.client('wtchain', '-project', f.name, '-op', 'unregister', '-name', 'b')
+            assert r.returncode == 75 and 'lockfile' in r.stderr, (r.returncode, r.stderr[-300:])
+        finally:
+            holder.kill()
+            holder.wait()
+        wait_for(lambda: fuse_pid(b) is None, 'the daemon did not exit after the last copy went', 30)
+        r = f.d.client('wtchain', '-project', f.name, '-op', 'unregister', '-name', 'b')
+        assert r.returncode == 0, (r.returncode, r.stderr[-300:])
+        print('PASS: a daemon alive only for a copy in another namespace refuses unregister (lockfile); free once it exits', flush=True)
     finally:
         f.finish()
 
@@ -7824,6 +7852,106 @@ def review_gs_engine_ref_names(tmp):
     assert wt.read_engine_refs(str(repo), 'a') == {'HEAD': c, 'refs/worktree/x': c}, wt.read_engine_refs(str(repo), 'a')
     assert wt.read_engine_refs(str(repo), 'a/b') == {'HEAD': c, 'refs/worktree/y': c, 'branch/refs/heads/m': c}
     print('PASS: reserved and invalid names refused; engine refs of a and a/b are disjoint', flush=True)
+
+
+@scenario
+def review_gs_currency(tmp):
+    """glm G-1: git commands between two engine updates were invisible to restore: a branch made and committed on before the first watcher pass came back as a detached base with lost=[]; a commit after `checkout --detach base` (not a descendant of the engine HEAD) was not reported. restore names the time of its state (as_of) and reports branches created or moved after it with the commits it does not reach, refs/worktree/* it cannot know, and every unreachable commit made after it."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        a = f.path('a')
+        f.git(a, 'checkout', '-q', '-b', 'feat')
+        (a / 'one.txt').write_text('one\n')
+        f.git(a, 'add', 'one.txt')
+        f.git(a, 'commit', '-q', '-m', 'one')
+        c1 = f.git(a, 'rev-parse', 'HEAD')
+        f.git(a, 'update-ref', 'refs/worktree/keep', c1)
+        shutil.rmtree(_admin_of(a))
+        rec = json.loads(f.wt('restore', 'a').stdout.splitlines()[-1])
+        assert rec.get('as_of') and 'changes after it are lost' in rec.get('state', ''), rec
+        moved = rec.get('refs_changed_after', {})
+        assert 'refs/heads/feat' in moved and c1 in moved['refs/heads/feat'].get('commits_not_in_restored_head', []), rec
+        assert 'refs/worktree/*' in rec.get('unknown_after', ''), rec
+        print('PASS: a branch made after the last engine update is reported with its commits; restore names as_of', flush=True)
+        f.wt('create', 'b')
+        b = f.path('b')
+        (b / 'one.txt').write_text('one\n')
+        f.git(b, 'add', 'one.txt')
+        f.git(b, 'commit', '-q', '-m', 'one')
+        f.wt('reap', '--mounts-only', '--apply')
+        f.git(b, 'checkout', '-q', '--detach', f.base)
+        (b / 'two.txt').write_text('two\n')
+        f.git(b, 'add', 'two.txt')
+        f.git(b, 'commit', '-q', '-m', 'two')
+        c2 = f.git(b, 'rev-parse', 'HEAD')
+        shutil.rmtree(_admin_of(b))
+        rec = json.loads(f.wt('restore', 'b').stdout.splitlines()[-1])
+        assert c2 in rec['lost'], rec
+        assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{c2[:12]}') == c2
+        print('PASS: a commit after checkout --detach (no descendant of the engine HEAD) is reported lost and kept', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_private_repo(tmp):
+    """glm G-2/G-3: engine refs and the agents' private commits went into the canonical repository (0755, readable by every reader of it), and `wtchain -op gitstate` wrote refs and objects for a name the caller never registered. They live in the service-private <project>.shadow.git (0700); the canonical repository gets neither refs nor objects; gitstate for an unregistered name is refused."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        a = f.path('a')
+        (a / 'secret.txt').write_text('private\n')
+        f.git(a, 'add', 'secret.txt')
+        f.git(a, 'commit', '-q', '-m', 'private')
+        c = f.git(a, 'rev-parse', 'HEAD')
+        f.wt('reap', '--mounts-only', '--apply')
+        assert _engine_refs(f, 'a').get('refs/overlayfs-pipeline/worktrees/a/HEAD') == c, _engine_refs(f, 'a')
+        assert stat.S_IMODE(os.stat(_private(f)).st_mode) == 0o700, oct(os.stat(_private(f)).st_mode)
+        assert f.git(f.canonical, 'for-each-ref', 'refs/overlayfs-pipeline/') == ''
+        assert subprocess.run(['git', '-C', f.canonical, 'cat-file', '-e', c], capture_output=True).returncode != 0
+        pack = subprocess.run(['git', '-C', f.user, 'pack-objects', '--revs', '--stdout', '-q'], input=f'{c}\n'.encode(),
+                              capture_output=True).stdout
+        r = subprocess.run([f.bs, 'wtchain', '-project', f.name, '-op', 'gitstate', '-name', 'never'],
+                           input=json.dumps({'refs': {'HEAD': c}}).encode() + b'\n' + pack, capture_output=True, env=f.wenv, cwd=f.user)
+        assert r.returncode != 0 and _engine_refs(f, 'never') == {}, (r.returncode, r.stderr[-300:])
+        print('PASS: engine refs in the 0700 private repository only; gitstate for an unregistered name refused', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_pointer_untrusted(tmp):
+    """glm G-5: the .git pointer in the agent-writable upper decided where restore wrote: aimed at neighbour b's admin directory, restore of a moved b's aside and rewrote it (b's git status: every file deleted). restore writes only the admin directory the engine recorded for a, refuses when the pointer names anything else, and never touches b's."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        f.wt('create', 'b')
+        a, b = f.path('a'), f.path('b')
+        adm_a, adm_b = _admin_of(a), _admin_of(b)
+        before = (sorted(os.listdir(adm_b)), (adm_b / 'gitdir').read_text(), (adm_b / 'HEAD').read_text())
+        (f.uppers / 'a' / 'upper' / '.git').write_text(f'gitdir: {adm_b}\n')
+        shutil.rmtree(adm_a)
+        r = f.wt('restore', 'a', check=False)
+        assert r.returncode != 0 and 'pointer' in r.stderr, (r.returncode, r.stdout[-300:], r.stderr[-300:])
+        assert (sorted(os.listdir(adm_b)), (adm_b / 'gitdir').read_text(), (adm_b / 'HEAD').read_text()) == before
+        assert f.git(b, 'status', '--porcelain') == '', f.git(b, 'status', '--porcelain')
+        assert not (f.user / '.git' / 'overlayfs-pipeline-damaged').exists()
+        print('PASS: a .git pointer aimed at another worktree\'s admin directory is refused; b is untouched', flush=True)
+        # The recorded id taken meanwhile by a plain `git worktree add` of
+        # another path with the same basename: that directory is not a's.
+        (f.uppers / 'a' / 'upper' / '.git').write_text(f'gitdir: {adm_a}\n')
+        other = f.tmp / 'elsewhere' / a.name
+        other.parent.mkdir()
+        f.git(f.user, 'worktree', 'add', '-q', '--detach', str(other), f.base)
+        assert (adm_a / 'gitdir').read_text().strip() == str(other / '.git'), (adm_a / 'gitdir').read_text()
+        r = f.wt('restore', 'a', check=False)
+        assert r.returncode != 0 and 'not of' in r.stderr, (r.returncode, r.stderr[-300:])
+        assert (adm_a / 'gitdir').read_text().strip() == str(other / '.git')
+        assert f.git(other, 'status', '--porcelain') == ''
+        print('PASS: the recorded admin id reused by another worktree is refused; that worktree is untouched', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario

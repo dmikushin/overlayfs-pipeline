@@ -148,6 +148,29 @@ def engine_leaf_ok(leaf):
         (leaf.startswith('refs/worktree/') and len(leaf) > 14)
 
 
+def mount_lock_path(mountpoint):
+    """The lockfile a worktree mount's FUSE daemon holds (fork option
+    lockfile=): beside the mountpoint, so the service can open it too."""
+    return os.path.join(os.path.dirname(mountpoint), f'.{os.path.basename(mountpoint)}.mountlock')
+
+
+def mount_lock_held(mountpoint):
+    """True while a FUSE daemon serving MOUNTPOINT is alive (it holds the
+    lock until it exits, a crash included); works across uids and mount
+    namespaces. No lockfile: no daemon ever took it."""
+    try:
+        fd = os.open(mount_lock_path(mountpoint), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def fuse_mounts_of(paths):
     """pids of fuse-overlayfs daemons whose command line names any of PATHS
     (or a path below one) and whose mountpoint is still in their own mount
@@ -373,6 +396,7 @@ class Chain:
     def __init__(self, env=os.environ):
         self.project = env['WTP_PROJECT']
         self.repo = env['WTP_REPO']
+        self.private = env.get('WTP_PRIVATE_REPO', '')
         self.ref = env['WTP_REF']
         self.root = env['WTP_LAYERS']
         self.mount_root = env['WTP_ROOT']
@@ -986,89 +1010,133 @@ class Chain:
         fd = self.lock()
         try:
             reg = self.registry()
-            entry = reg.get(f'{self.uid}/{args.name}')
-            if entry and entry.get('dev'):
+            if f'{self.uid}/{args.name}' in reg:
                 # Red team #10: a client-callable unregister of a mounted
                 # worktree made its layers collectable under the mount. The
-                # request runs in its own pid namespace (no view of the fuse
-                # daemon), but its mount table is a slave of the host's: the
-                # worktree's own mount is the one with the device recorded by
-                # `mounted` (another stack at the path, e.g. a legacy one
-                # during unimport, has another device).
+                # request runs in its own pid namespace and cannot see the
+                # FUSE daemon, but the daemon holds flock(LOCK_EX) on the
+                # mount's lockfile until it exits (fork option lockfile=).
                 wt = os.path.join(self.mount_root, self.name_pattern.format(name=args.name))
-                with open('/proc/self/mountinfo') as f:
-                    here = [l.split()[2] for l in f if l.split()[4] == wt]
-                if entry['dev'] in here:
-                    raise Refusal(f'worktree {args.name} of uid {self.uid} is mounted at {wt} (device {entry["dev"]}) on '
-                                  f'chain {entry["chain"]}; unregister refused: `worktree remove {args.name}` unmounts it first')
+                if mount_lock_held(wt):
+                    raise Refusal(f'worktree {args.name} of uid {self.uid} is served by a live FUSE daemon (its lockfile '
+                                  f'{mount_lock_path(wt)} is held); unregister refused: `worktree remove {args.name}` '
+                                  f'unmounts it first')
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
         finally:
             os.close(fd)
         return [{'unregistered': args.name, 'was': gone}]
 
+    def private_repo(self):
+        """The service-private repository of engine refs and shadows
+        (WTP_PRIVATE_REPO, <project>.shadow.git beside the canonical one):
+        mode 0700, its objects borrowing the canonical ones (alternates), so
+        agents' unpublished commits never enter the canonical repository,
+        which every reader of the project can read. Created on first use;
+        the caller holds the chain lock."""
+        path = self.private
+        if not path:
+            raise WtError('no WTP_PRIVATE_REPO: this service has no private repository for engine refs')
+        if not os.path.isdir(path):
+            tmp = f'{path}.tmp-{os.getpid()}'
+            shutil.rmtree(tmp, ignore_errors=True)
+            run_git(os.path.dirname(path), 'init', '-q', '--bare', tmp)
+            with open(os.path.join(tmp, 'objects', 'info', 'alternates'), 'w') as f:
+                f.write(os.path.join(os.path.abspath(self.repo), 'objects') + '\n')
+            os.chmod(tmp, 0o700)
+            os.rename(tmp, path)
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise WtError(f'{path} must be a directory of uid {os.getuid()} with mode 0700; it is '
+                          f'{oct(st.st_mode & 0o7777)} of uid {st.st_uid}: engine refs are not kept there')
+        return path
+
+    def stamp_path(self, name):
+        return os.path.join(self.private_repo(), 'overlayfs-pipeline', 'worktrees', f'{name}.json')
+
+    def registered_here(self, reg, name, what):
+        """Refuse unless the caller (peer uid) has NAME registered and no
+        other uid has: engine refs are per name."""
+        if f'{self.uid}/{name}' not in reg:
+            raise WtError(f'{what}: uid {self.uid} has no registered worktree {name}')
+        others = sorted(e['uid'] for e in reg.values() if e['name'] == name and e['uid'] != self.uid)
+        if others:
+            raise Refusal(f'{what}: the name {name} is registered by uid {others} too; engine refs are per name')
+
     def op_gitstate(self, args):
-        """Write NAME's engine refs (engine_ref_base) in the canonical
+        """Write NAME's engine refs (engine_ref_base) in the private
         repository from the caller's registration. stdin: one JSON line
-        {"refs": {leaf: oid}} (an empty map deletes them), then a pack of
-        the objects the canonical repository may lack."""
+        {"refs": {leaf: oid}, "admin": ID} (an empty map deletes them),
+        then a pack of the objects they need beyond the published line.
+        The caller must have NAME registered. The time of every call is
+        kept with the refs: restore reports its state as of that time."""
         base = engine_ref_base(args.name or '')
         try:
-            refs = json.loads(sys.stdin.buffer.readline())['refs']
-        except (ValueError, KeyError, TypeError) as e:
-            raise WtError(f'gitstate: the request header is not {{"refs": {{...}}}}: {e}')
+            head = json.loads(sys.stdin.buffer.readline())
+            refs, admin = head['refs'], head.get('admin') or ''
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise WtError(f'gitstate: the request header is not {{"refs": {{...}}, "admin": ID}}: {e}')
         for leaf, oid in refs.items():
             if not engine_leaf_ok(leaf) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', oid) or \
                     subprocess.run(['git', 'check-ref-format', f'{base}/{leaf}'], capture_output=True).returncode:
                 raise WtError(f'gitstate: refused entry {leaf!r} -> {oid!r}')
-        if refs and 'HEAD' not in refs:
-            raise WtError('gitstate: a state without HEAD')
+        if refs and ('HEAD' not in refs or not NAME_RE.match(admin)):
+            raise WtError('gitstate: a state needs HEAD and the admin directory id')
         pack = sys.stdin.buffer.read()
         fd = self.lock()
         try:
-            reg = self.registry()
-            # The caller's registration, or none at all (after a store loss
-            # the registry is gone and `remove` still records and deletes).
-            others = sorted(e['uid'] for e in reg.values() if e['name'] == args.name and e['uid'] != self.uid)
-            if others:
-                raise Refusal(f'gitstate: the name {args.name} is registered by uid {others} too; engine refs are '
-                              f'per name, so they are not written')
+            self.registered_here(self.registry(), args.name, 'gitstate')
+            repo = self.private_repo()
             if pack:
-                p = subprocess.run(['git', '-C', self.repo, 'unpack-objects', '-q', '--strict'], input=pack,
-                                   capture_output=True)
+                p = subprocess.run(['git', '-C', repo, 'unpack-objects', '-q', '--strict'], input=pack, capture_output=True)
                 if p.returncode:
-                    raise WtError(f'gitstate: unpack-objects into {self.repo} failed: {p.stderr.decode(errors="replace").strip()}')
-            old = read_engine_refs(self.repo, args.name)
+                    raise WtError(f'gitstate: unpack-objects into {repo} failed: {p.stderr.decode(errors="replace").strip()}')
+            old = read_engine_refs(repo, args.name)
             txn = ''.join(f'update {base}/{leaf} {oid}\n' for leaf, oid in sorted(refs.items()))
             txn += ''.join(f'delete {base}/{leaf}\n' for leaf in sorted(old) if leaf not in refs)
             if txn:
-                self.git('update-ref', '--stdin', input=txn)
+                run_git(repo, 'update-ref', '--stdin', input=txn)
+            stamp = self.stamp_path(args.name)
+            if refs:
+                os.makedirs(os.path.dirname(stamp), exist_ok=True)
+                write_json(stamp, {'name': args.name, 'uid': self.uid, 'admin': admin,
+                                   'checked': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+                                   'checked_ts': time.time()})
+            elif os.path.exists(stamp):
+                os.remove(stamp)
         finally:
             os.close(fd)
         return [{'gitstate': args.name, 'refs': len(refs), 'deleted': sorted(set(old) - set(refs))}]
 
-    def op_mounted(self, args):
-        """Record the device (MAJOR:MINOR) of the caller's worktree NAME's
-        mount, so unregister can tell it is mounted; 0:0 clears it (the
-        client put another stack at the path). A device number is reused
-        after an unmount, so a client that mounts something else at the
-        path before it unregisters clears it first."""
-        if not (args.name and args.dev and re.fullmatch(r'[0-9]+:[0-9]+', args.dev)):
-            raise WtError('mounted requires -name and -dev MAJOR:MINOR')
+    def op_gitread(self, args):
+        """The caller's engine refs of NAME for restore: one JSON line
+        {"refs", "stamp"} on stdout, then a pack of their objects beyond the
+        published line. The caller must have NAME registered."""
+        engine_ref_base(args.name or '')
         fd = self.lock()
         try:
-            reg = self.registry()
-            key = f'{self.uid}/{args.name}'
-            if key not in reg:
-                return [{'mounted': args.name, 'registered': False}]
-            if args.dev == '0:0':
-                reg[key].pop('dev', None)  # the client replaced its stack at the path (unimport, rollback)
-            else:
-                reg[key]['dev'] = args.dev
-            write_json(os.path.join(self.root, 'registry.json'), reg)
+            self.registered_here(self.registry(), args.name, 'gitread')
+            repo = self.private_repo()
+            refs = read_engine_refs(repo, args.name)
+            try:
+                with open(self.stamp_path(args.name)) as f:
+                    stamp = json.load(f)
+            except FileNotFoundError:
+                stamp = {}
+            pack = b''
+            if refs:
+                tip = self.published()
+                revs = ''.join(f'{o}\n' for o in sorted(set(refs.values()))) + (f'^{tip}\n' if tip else '')
+                p = subprocess.run(['git', '-C', repo, 'pack-objects', '--revs', '--stdout', '-q'], input=revs.encode(),
+                                   capture_output=True)
+                if p.returncode:
+                    raise WtError(f'gitread: pack-objects in {repo} failed: {p.stderr.decode(errors="replace").strip()}')
+                pack = p.stdout
         finally:
             os.close(fd)
-        return [{'mounted': args.name, 'dev': args.dev}]
+        sys.stdout.buffer.write(json.dumps({'refs': refs, 'stamp': stamp}).encode() + b'\n' + pack)
+        sys.stdout.buffer.flush()
+        return []
 
     def op_list(self, args):
         chains = self.chains()
@@ -1390,7 +1458,6 @@ def service_main(argv):
     ap.add_argument('--base')
     ap.add_argument('--name')
     ap.add_argument('--chain')
-    ap.add_argument('--dev')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -1492,8 +1559,9 @@ class Client:
         self._held = {}
 
     # -- infrastructure
-    def svc(self, op, stdin=None, **kw):
-        """One service operation; STDIN (bytes) goes to its standard input."""
+    def svc(self, op, stdin=None, raw=False, **kw):
+        """One service operation; STDIN (bytes) goes to its standard input.
+        RAW: its standard output as bytes instead of JSON records."""
         cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op]
         for k, v in kw.items():
             if v:
@@ -1503,6 +1571,8 @@ class Client:
         if p.returncode:
             raise (Refusal if p.returncode == 75 else WtError)(
                 f'service {op} failed ({p.returncode}): {err.strip()}')
+        if raw:
+            return p.stdout
         return [json.loads(l) for l in out.splitlines() if l.startswith('{')]
 
     @property
@@ -1736,15 +1806,8 @@ class Client:
         os.makedirs(f'{upper_dir}/trash', mode=0o700, exist_ok=True)
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
-                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))
-        pre, post = self.info['name'].split('{name}', 1)
-        base = os.path.basename(mountpoint)
-        if os.path.dirname(mountpoint) == self.info['root'] and base.startswith(pre) and base.endswith(post) \
-                and len(base) > len(pre) + len(post):
-            # A worktree's own mount: its device goes to the registry.
-            st = os.stat(mountpoint)
-            self.svc('mounted', name=base[len(pre):len(base) - len(post)],
-                     dev=f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}')
+                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
+                 lockfile=mount_lock_path(mountpoint))
 
     @staticmethod
     def holders(wt):
@@ -1770,8 +1833,12 @@ class Client:
         return found
 
     @staticmethod
-    def holders_any_ns(path):
-        """Processes in ANY mount namespace whose cwd, root or fds lie under PATH."""
+    def holders_any_ns(path, unreadable=None):
+        """Processes in ANY mount namespace whose cwd, root or fds lie under
+        PATH, as far as /proc shows them: a process of another uid (or a
+        non-dumpable one) cannot be read and is skipped; with UNREADABLE (a
+        list) their pids are appended to it. Best effort, never proof that
+        nothing holds PATH."""
         found, prefix = [], path + '/'
         for pid in filter(str.isdigit, os.listdir('/proc')):
             base = f'/proc/{pid}'
@@ -1779,6 +1846,10 @@ class Client:
                 links = [os.readlink(f'{base}/cwd'), os.readlink(f'{base}/root')]
                 links += [os.readlink(f'{base}/fd/{fd}') for fd in os.listdir(f'{base}/fd')]
                 comm = open(f'{base}/comm').read().strip()
+            except PermissionError:
+                if unreadable is not None:
+                    unreadable.append(int(pid))
+                continue
             except OSError:
                 continue
             if any(l == path or l.startswith(prefix) for l in links):
@@ -1893,12 +1964,14 @@ class Client:
 
     def sync_engine_refs(self, name, wt=None, delete=False, strict=False):
         """Copy the registration's git state to NAME's engine refs in the
-        canonical repository (DELETE: remove them). The caller holds NAME's
-        lock and the registration is still locked. No registration: nothing
-        is written (an earlier copy is never wiped by a missing source).
-        A name engine_ref_base refuses has no engine refs: STRICT (create)
-        raises, otherwise (a worktree made before the check) it is said on
-        stderr and nothing is written."""
+        service-private repository (DELETE: remove them), through the
+        service (wtchain -op gitstate; the caller cannot read that
+        repository). The caller holds NAME's lock and the registration is
+        still locked. Called at every check even when nothing changed: the
+        service records the time, which restore reports as "state as of".
+        No registration: nothing is written (an earlier copy is never wiped
+        by a missing source). A name engine_ref_base refuses has no engine
+        refs: STRICT (create) raises, otherwise it is said on stderr."""
         try:
             engine_ref_base(name)
         except WtError as e:
@@ -1906,24 +1979,48 @@ class Client:
                 raise
             print(f'worktree: {e}; its git state has no engine copy', file=sys.stderr)
             return None
-        canonical = self.info['repo']
-        old = read_engine_refs(canonical, name)
-        new = {} if delete else self.engine_state(wt or self.wt_path(name))
-        if new is None or new == old:
-            return new
-        # The objects the canonical repository may lack: what the new state
-        # reaches beyond the published tip and the previous copy.
-        have = [o for o in set(old.values()) | {self.info['published']} if o and
+        sent = os.path.join(self.uppers, f'.{name}.gitstate.json')
+        if delete:
+            try:
+                self.svc('gitstate', name=name, stdin=json.dumps({'refs': {}, 'admin': ''}).encode() + b'\n')
+            except WtError as e:
+                # After a store loss the service has no registration of NAME
+                # any more and refuses; its refs stay until NAME is created again.
+                print(f'worktree: the engine refs of {name} were not deleted: {e}', file=sys.stderr)
+            if os.path.exists(sent):
+                os.remove(sent)
+            return {}
+        wt = wt or self.wt_path(name)
+        new = self.engine_state(wt)
+        if new is None:
+            return None
+        admin, _ = self.registration(wt)
+        # Objects: what the state reaches beyond the published tip and the
+        # previous copy this client sent (its own record; a pack missing an
+        # object is refused by the service and sent again whole).
+        try:
+            with open(sent) as f:
+                before = json.load(f)
+        except (OSError, ValueError):
+            before = {}
+        have = [o for o in set(before.values()) | {self.info['published']} if isinstance(o, str) and o and
                 subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{o}^{{commit}}'], capture_output=True).returncode == 0]
-        revs = ''.join(f'{o}\n' for o in sorted(set(new.values()))) + ''.join(f'^{o}\n' for o in sorted(have))
-        pack = b''
-        if new:
+        header = json.dumps({'refs': new, 'admin': os.path.basename(admin)}).encode() + b'\n'
+        for excluded in (have, [self.info['published']]):
+            revs = ''.join(f'{o}\n' for o in sorted(set(new.values()))) + ''.join(f'^{o}\n' for o in sorted(set(excluded)) if o)
             p = subprocess.run(['git', '-C', self.repo, 'pack-objects', '--revs', '--stdout', '-q'], input=revs.encode(),
                                capture_output=True)
             if p.returncode:
                 raise WtError(f'packing the git state of {name} failed: {p.stderr.decode(errors="replace").strip()}')
-            pack = p.stdout
-        self.svc('gitstate', name=name, stdin=json.dumps({'refs': new}).encode() + b'\n' + pack)
+            try:
+                self.svc('gitstate', name=name, stdin=header + p.stdout)
+                break
+            except Refusal:
+                raise
+            except WtError:
+                if excluded is not have or set(have) <= {self.info['published']}:
+                    raise
+        write_json(sent, new)
         return new
 
     def audit(self, op, **fields):
@@ -2042,7 +2139,6 @@ class Client:
         # path holds no .git file, `git worktree remove` cannot validate it, and
         # `git worktree prune` skips locked entries -- the registration would
         # survive the removal (measured 22:58).
-        self.sync_engine_refs(name, wt)  # the last state, while the registration is locked
         self.git('worktree', 'unlock', wt, check=False)
         if state in ('mounted', 'stale'):
             # Lazy detach: a copy of this mount inside another mount namespace
@@ -2211,7 +2307,8 @@ class Client:
             with open('/proc/self/mountinfo') as f:
                 mounts += [l.split()[4] for l in f if l.split()[4] == path or l.split()[4].startswith(path + '/')
                            or f'={path}/' in l or f'={path},' in l or f':{path}/' in l]
-            held = self.holders_any_ns(path)
+            unreadable = []
+            held = self.holders_any_ns(path, unreadable)
             if mounts or held:
                 raise Refusal(f'orphan {orphan} is in use: mounted by {mounts or "nothing"}, held by '
                               f'{held or "nothing"}; orphan-discard refused until they are gone')
@@ -2219,7 +2316,9 @@ class Client:
             journal = f'{path}.reaping.json'
             if os.path.exists(journal):
                 os.remove(journal)
-            self.audit('orphan-discarded', orphan=orphan)
+            self.audit('orphan-discarded', orphan=orphan,
+                       holder_check=f'/proc scan, best effort: {len(unreadable)} processes of other uids or '
+                                    f'non-dumpable ones could not be read')
         finally:
             self.name_unlock(owner)
 
@@ -2524,7 +2623,6 @@ class Client:
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
             os.kill(os.getpid(), 9)
         self.keep_unsaved_head(name, wt)
-        self.sync_engine_refs(name, wt)  # the last state, while the registration is locked
         self.git('worktree', 'unlock', wt, check=False)
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
@@ -2891,12 +2989,19 @@ class Client:
         """Rebuild the git registration of worktree NAME (its admin directory
         <repo>/.git/worktrees/<id>: gitdir, commondir, HEAD, lock,
         refs/worktree/*, a fresh index) from its engine refs when the admin
-        directory is missing or damaged. Commits made after the last engine
-        update are found as commits descending from the engine's HEAD that no
-        ref reaches (and from the surviving reflog of a damaged admin
-        directory), reported as lost and kept as
-        refs/overlayfs-pipeline/lost/<name>/<oid12>. The staged state of the
-        old index is not recoverable: the new index equals HEAD."""
+        directory is missing or damaged. The state is the one of the last
+        engine check (as_of); what changed after it is reported, never
+        silently dropped: commits no ref reaches that descend from a recorded
+        commit or were made after as_of (kept as
+        refs/overlayfs-pipeline/lost/<name>/<oid12>), and branches whose
+        reflog moved after as_of with the commits the restored HEAD does not
+        reach. Only the admin directory the engine recorded is written; the
+        .git pointer in the upper (agent-writable) must name it.
+        Writes in the user's repository: <common>/worktrees/<recorded id>/,
+        <common>/overlayfs-pipeline-damaged/<id>-<ns> (a damaged directory
+        moved aside), objects (the published line, the engine refs' commits),
+        refs/heads/<branch> when the recorded branch no longer exists, and
+        refs/overlayfs-pipeline/lost/<name>/<oid12>."""
         m = self.meta(name)
         if m is None:
             raise WtError(f'no worktree {name}')
@@ -2905,30 +3010,39 @@ class Client:
         if admin is not None and run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}',
                                          check=False).strip():
             raise WtError(f'the git registration of {wt} ({admin}) is intact; nothing to restore')
-        canonical = self.info['repo']
-        engine = read_engine_refs(canonical, name)
-        if 'HEAD' not in engine:
-            raise WtError(f'{name} has no engine refs ({engine_ref_base(name)}/HEAD in {canonical}); '
-                          'its git state cannot be rebuilt')
+        data = self.svc('gitread', name=name, raw=True)
+        nl = data.index(b'\n')
+        got, pack = json.loads(data[:nl]), data[nl + 1:]
+        engine, stamp = got['refs'], got.get('stamp') or {}
+        if 'HEAD' not in engine or not NAME_RE.match(stamp.get('admin') or ''):
+            raise WtError(f'{name} has no engine state in the service (refs {sorted(engine)}, admin id '
+                          f'{stamp.get("admin")!r}); its git state cannot be rebuilt')
         common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()
         worktrees = os.path.join(common, 'worktrees')
-        # Where the worktree's .git pointer (kept in its upper) sends git.
-        target = None
+        target = os.path.join(worktrees, stamp['admin'])
+        # The .git pointer lives in the upper, which the agent can write:
+        # it must name the recorded directory, never decide it.
         try:
             with open(os.path.join(self.upper_dir(name), 'upper', '.git')) as f:
                 line = f.read().strip()
-            if line.startswith('gitdir:'):
-                target = os.path.normpath(line.split(':', 1)[1].strip())
-        except OSError:
-            pass
-        if target is None:
-            target = os.path.join(worktrees, os.path.basename(wt))
-        if os.path.dirname(target) != worktrees:
-            raise WtError(f'the .git pointer of {name} names {target}, not a directory in {worktrees}; refusing to write there')
-        # A damaged admin directory is kept aside, outside worktrees/ (prune
-        # would delete it there); its reflog still tells what HEAD reached.
+        except OSError as e:
+            raise WtError(f'the .git pointer of {name} cannot be read ({e}); restore refused')
+        named = os.path.normpath(line.split(':', 1)[1].strip()) if line.startswith('gitdir:') else line
+        if named != target:
+            raise WtError(f'the .git pointer of {name} names {named}, but the engine recorded {target}; restore refused '
+                          '(it never writes an admin directory the pointer chooses)')
+        if admin is not None and admin != target:
+            raise WtError(f'{wt} is registered in {admin}, not in the recorded {target}; restore refused')
         survived = []
         if os.path.lexists(target):
+            try:
+                owner = open(os.path.join(target, 'gitdir')).read().strip()
+            except OSError:
+                owner = None
+            if owner not in (None, os.path.join(wt, '.git')):
+                raise WtError(f'{target} is the admin directory of {owner}, not of {wt}; restore refused')
+            # Damaged and ours: kept aside, outside worktrees/ (prune would
+            # delete it there); its reflog still tells what HEAD reached.
             keep = os.path.join(common, 'overlayfs-pipeline-damaged')
             os.makedirs(keep, exist_ok=True)
             aside = os.path.join(keep, f'{os.path.basename(target)}-{time.time_ns()}')
@@ -2936,9 +3050,12 @@ class Client:
             log = os.path.join(aside, 'logs', 'HEAD')
             if os.path.exists(log):
                 survived = [l.split()[1] for l in open(log, errors='replace') if len(l.split()) > 1]
-        base = engine_ref_base(name)
-        self.git('-c', f'safe.directory={canonical}', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', canonical,
-                 *[f'{base}/{leaf}' for leaf in sorted(engine)])
+        self.fetch_published()
+        if pack:
+            p = subprocess.run(['git', '-C', self.repo, 'unpack-objects', '-q'], input=pack, capture_output=True)
+            if p.returncode:
+                raise WtError(f'unpacking the engine state of {name} into {self.repo} failed: '
+                              f'{p.stderr.decode(errors="replace").strip()}')
         head = engine['HEAD']
         branch = next((leaf[len('branch/'):] for leaf in engine if leaf.startswith('branch/')), None)
         os.makedirs(target)
@@ -2965,29 +3082,59 @@ class Client:
             self.recover(name)
         self.git('reset', '-q', cwd=wt)  # a fresh index from HEAD; the files stay as they are
         now = self.git('rev-parse', 'HEAD', cwd=wt).strip()
-        # Lost: commits after the engine's HEAD that nothing reaches now.
+        since = float(stamp.get('checked_ts') or 0)
+        is_anc = lambda a, b: subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', a, b],
+                                             capture_output=True).returncode == 0
+        # Lost: commits nothing reaches now that descend from a recorded
+        # commit or were made after the last check (the surviving reflog of
+        # a damaged directory first).
         cands = list(survived)
         fsck = self.git('fsck', '--unreachable', '--no-reflogs', '--no-progress', check=False)
         cands += [l.split()[2] for l in fsck.splitlines() if l.startswith('unreachable commit ')]
+        recorded = set(engine.values())
         lost = []
         for c in dict.fromkeys(cands):
-            if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', c) or c == head or \
+            if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', c) or c in recorded or \
                     subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode:
                 continue
-            after = subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, c], capture_output=True).returncode == 0
-            reached = subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', c, now], capture_output=True).returncode == 0
-            if after and not reached:
-                lost.append(c)
+            when = int(self.git('log', '-1', '--format=%ct', c).strip() or 0)
+            if is_anc(c, now) or not (c in survived or when >= since - 1 or any(is_anc(r, c) for r in recorded)):
+                continue
+            lost.append(c)
         for c in lost:
             self.git('update-ref', f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}', c)
+        # Branches moved after the last check: from their reflogs (shared by
+        # every worktree of the repository, so another worktree's moves are
+        # listed too: these are candidates, not proven work of NAME).
+        moved = {}
+        logs = os.path.join(common, 'logs', 'refs', 'heads')
+        for dirpath, _, files in os.walk(logs):
+            for fn in files:
+                ref = 'refs/heads/' + os.path.relpath(os.path.join(dirpath, fn), logs)
+                after = []
+                for l in open(os.path.join(dirpath, fn), errors='replace'):
+                    meta_ = l.split('\t', 1)[0].split()
+                    if len(meta_) >= 2 and meta_[-2].isdigit() and int(meta_[-2]) >= since - 1:
+                        after.append(l.split('\t', 1)[1].strip() if '\t' in l else '')
+                tip = self.git('rev-parse', '--verify', '-q', f'{ref}^{{commit}}', check=False).strip()
+                if after and tip:
+                    moved[ref] = {'tip': tip, 'reflog_after': after[-5:],
+                                  'commits_not_in_restored_head': self.git('rev-list', '--max-count=100', tip, f'^{now}').split()}
+        when_text = stamp.get('checked') or 'an unknown time'
         rec = {'name': name, 'restored': RESTORED, 'admin': target, 'head': now, 'engine_head': head, 'branch': branch,
                'branch_note': branch_note, 'worktree_refs': sorted(l for l in engine if l.startswith('refs/worktree/')),
+               'as_of': when_text,
+               'state': f'state as of {when_text} (the last engine check); changes after it are lost except as reported '
+                        'in lost and refs_changed_after',
                'lost': lost, 'lost_refs': [f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}' for c in lost],
-               'lost_detection': 'commits descending from the engine HEAD that no ref reaches (fsck --unreachable '
-                                 '--no-reflogs)' + (' and the surviving reflog' if survived else '') +
-                                 '; a commit git gc already pruned cannot be seen',
+               'refs_changed_after': moved,
+               'unknown_after': f'refs/worktree/* changes, HEAD moves without a new commit, and staged changes after '
+                                f'{when_text} are not recorded anywhere and cannot be reported',
+               'lost_detection': 'commits no ref reaches that descend from a recorded commit or were committed after '
+                                 'as_of (fsck --unreachable --no-reflogs' + (', the surviving reflog' if survived else '') +
+                                 '); a commit git gc already pruned cannot be seen',
                'index': 'rebuilt from HEAD: what was staged and not committed shows as unstaged'}
-        m['restored'] = {k: rec[k] for k in ('engine_head', 'lost', 'branch_note')}
+        m['restored'] = {k: rec[k] for k in ('engine_head', 'lost', 'branch_note', 'as_of')}
         m['restored']['at'] = datetime.datetime.now().isoformat(timespec='seconds')
         self.write_meta(name, m)
         self.sync_engine_refs(name, wt)
@@ -3752,7 +3899,6 @@ class Client:
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
-        self.svc('mounted', name=name, dev='0:0')  # the legacy stack is at the path now
         self.svc('unregister', name=name)
         j['error'] = str(reason)
         self.phase(j, 'rolled-back')
@@ -4089,7 +4235,6 @@ class Client:
             kept = f'{upper_dir}.unimported-{datetime.datetime.now():%Y%m%d-%H%M%S}'
             os.rename(upper_dir, kept)
             j['new_upper_kept'] = kept
-        self.svc('mounted', name=name, dev='0:0')  # the legacy stack is at the path now
         self.svc('unregister', name=name)
         self.phase(j, 'unimported')
         self.audit('unimport', name=name, discard_new=j.get('unimport_discard_new'), changed=len(changed),
@@ -4249,7 +4394,7 @@ class Client:
 
 
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
-             trash_max=None):
+             trash_max=None, lockfile=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -4273,6 +4418,8 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         opts += f',trash={trash}'
     if trash_max:
         opts += f',trash_max={trash_max}'
+    if lockfile:
+        opts += f',lockfile={lockfile}'
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:

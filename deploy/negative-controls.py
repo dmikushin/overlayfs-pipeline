@@ -429,10 +429,18 @@ MUTANTS = {
     'gs_restore_lost_unreported': ('worktree.py', "            if after and not reached:\n                lost.append(c)", "            if False:\n                lost.append(c)", ['review_gs_restore_admin_deleted']),
     'gs_orphan_discard_unchecked': ('worktree.py', "            if mounts or held:\n                raise Refusal(f'orphan {orphan} is in use", "            if False:\n                raise Refusal(f'orphan {orphan} is in use", ['review_gs_orphan_discard_in_use']),
     'gs_orphan_discard_not_held_checked': ('worktree.py', "            held = self.holders_any_ns(path)\n", "            held = []\n", ['review_gs_orphan_discard_in_use']),
-    'gs_unregister_unchecked': ('worktree.py', "                if entry['dev'] in here:", "                if False:", ['review_gs_unregister_mounted']),
-    'gs_mount_dev_not_recorded': ('worktree.py', "            self.svc('mounted', name=base[len(pre):len(base) - len(post)],", "            None if True else self.svc('mounted', name=base[len(pre):len(base) - len(post)],", ['review_gs_unregister_mounted']),
+    'gs_unregister_unchecked': ('worktree.py', "                if mount_lock_held(wt):", "                if False:", ['review_gs_unregister_mounted']),
+    'gs_no_mount_lockfile': ('worktree.py', "                 lockfile=mount_lock_path(mountpoint))", "                 lockfile=None)", ['review_gs_unregister_mounted']),
     'gs_reserved_components_allowed': ('worktree.py', "c.startswith('.') or c in ENGINE_LEAVES for c in name.split('/')", "c.startswith('.') for c in name.split('/')", ['review_gs_engine_ref_names']),
     'gs_reserved_markers_allowed': ('worktree.py', "    elif any(m in name for m in RESERVED_INFIXES) or name.endswith(RESERVED_SUFFIXES):", "    elif False:", ['review_gs_engine_ref_names']),
+    # glm review of slice gitstate (G-1 .. G-5).
+    'gs_lost_not_by_time': ('worktree.py', "c in survived or when >= since - 1 or any(", "c in survived or any(", ['review_gs_currency']),
+    'gs_moved_branches_unreported': ('worktree.py', "                if after and tip:", "                if False:", ['review_gs_currency']),
+    'gs_gitstate_any_name': ('worktree.py', "            self.registered_here(self.registry(), args.name, 'gitstate')\n", "", ['review_gs_private_repo']),
+    'gs_refs_in_canonical': ('worktree.py', "            repo = self.private_repo()\n            if pack:", "            repo = self.repo\n            if pack:", ['review_gs_private_repo']),
+    'gs_pointer_trusted': ('worktree.py', "        if named != target:", "        if False:", ['review_gs_pointer_untrusted']),
+    'gs_foreign_admin_taken': ('worktree.py', "            if owner not in (None, os.path.join(wt, '.git')):", "            if False:", ['review_gs_pointer_untrusted']),
+    'fork_lockfile_ignored': ('third_party/fuse-overlayfs/src/main.rs', "            Ok(fd) => std::mem::forget(fd),", "            Ok(fd) => drop(fd),", ['review_gs_unregister_mounted']),
 }
 
 

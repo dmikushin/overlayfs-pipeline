@@ -38,14 +38,12 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|gitstate|mounted)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|gitstate|mounted)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|gitstate|gitread)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|gitstate|gitread)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
-	// The device of a worktree's mount as /proc/self/mountinfo shows it.
-	mountDev = regexp.MustCompile(`^[0-9]{1,10}:[0-9]{1,10}$`)
 )
 
 func worktreeScript() (string, error) {
@@ -75,7 +73,7 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry, dev string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
@@ -116,7 +114,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		trashMax, _ = parseSize(w.TrashMaxBytes)
 	}
 	args := []string{script, "service", op}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--dev", dev}} {
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}
@@ -125,7 +123,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		args = append(args, "--apply")
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
-	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
+	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+strings.TrimSuffix(p.repo, ".git")+".shadow.git", "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),

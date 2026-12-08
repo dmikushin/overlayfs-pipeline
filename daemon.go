@@ -120,7 +120,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry, "dev": mountDev}, needs: []string{"project", "op"}},
+		"entry": trashEntry}, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
