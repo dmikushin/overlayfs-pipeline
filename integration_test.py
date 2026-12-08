@@ -7794,11 +7794,15 @@ def review_r7_restore_state_persists(tmp):
     print('PASS: up ends the series; its state file is gone', flush=True)
     lose_store(f, warms)
     killed_daemon(f, 'restore-started')
-    assert json.loads(state.read_text())['attempts'] == 1, state.read_text()
+    # Restores run one at a time by project name, and the fixture's project p
+    # restores too (restart policy unless-stopped is the default): the kill
+    # point is reached in p's restore.
+    state_p = f.p.state / 'restore' / 'p.json'
+    assert json.loads(state_p.read_text())['attempts'] == 1, state_p.read_text()
     restart_daemon(f)
-    wait_for(lambda: generation_back(f, 'q'), 'the resumed restore did not complete', 120)
-    assert re.search(r'restoring the project.*attempt=2\b', f.d.err.read_text()), 'the resumed restore was not attempt 2'
-    wait_for(lambda: not state.exists(), 'the restored series left its state file', 30)
+    wait_for(lambda: generation_back(f, 'q') and generation_back(f, 'p'), 'the resumed restore did not complete', 120)
+    assert re.search(r'restoring the project.*project=p .*attempt=2\b', f.d.err.read_text()), 'the resumed restore was not attempt 2'
+    wait_for(lambda: not state.exists() and not state_p.exists(), 'the restored series left its state file', 30)
     print('PASS: killed at restore-started; the next daemon resumed with attempt 2 and restored', flush=True)
     f.d.stop()
 
