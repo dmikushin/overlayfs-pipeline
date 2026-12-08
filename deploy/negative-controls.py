@@ -330,7 +330,7 @@ MUTANTS = {
     'r3_damaged_discarded': ('worktree.py', "            action = 'unregister-empty' if not work else None", "            action = 'unregister-empty'", ['space_reaper']),
     'r3_branch_is_durable': ('worktree.py', "        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):", "        if self.git('branch', '-a', '--contains', head, check=False).strip():\n            return ''\n        for ref in [self.info['ref']] + list(self.info.get('durable_refs') or []):", ['space_reaper']),
     'r3_stash_ignored': ('worktree.py', "                return 'a stash'", "                pass", ['space_reaper']),
-    'r3_not_rechecked_at_deletion': ('worktree.py', "            if not work and kind == 'idle':\n                # Committed files live in the upper too: only git decides.\n                work = self.frozen_unfinished_work(name, aside, m['lowers'])", "            if False:\n                work = ''", ['space_reaper']),
+    'r3_not_rechecked_at_deletion': ('worktree.py', "            if not work and kind in ('idle', 'manual'):\n                # Committed files live in the upper too: only git decides.\n                work = self.frozen_unfinished_work(name, aside, m['lowers'])", "            if False:\n                work = ''", ['space_reaper']),
     'm2_not_frozen': ('worktree.py', "        os.rename(upper_dir, aside)\n        if os.environ.get('WT_TEST_KILL_AT') == 'reaping-frozen':", "        aside = upper_dir\n        if os.environ.get('WT_TEST_KILL_AT') == 'reaping-frozen':", ['space_reaper']),
     'm2_frozen_writes_ignored': ('worktree.py', "            if not work and os.path.isdir(wt) and os.listdir(wt):", "            if False:", ['space_reaper']),
     'trash_not_mounted': ('worktree.py', "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],\n                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))", "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'])", ['trash_undelete_expiry', 'a0_incident_rm_rf']),
@@ -401,7 +401,7 @@ MUTANTS = {
     'r7_lost_not_listed': ('worktree.py', "                for n, path, head, when in c.lost():", "                for n, path, head, when in []:", ['review_r7_lost_worktrees_listed']),
     # glm/gpt on slice R7.
     'r7_1_one_ref_per_name': ('worktree.py', "            ref = f'{lost_ref_dir(name)}/{c[:12]}'", "            ref = lost_ref_dir(name)", ['review_r3_remove_unmounted']),
-    'r7_2_reflog_ignored': ('worktree.py', "        if os.path.exists(log):\n            for line in open(log, errors='replace'):", "        if False:\n            for line in open(log, errors='replace'):", ['review_r3_remove_unmounted']),
+    'r7_2_reflog_ignored': ('worktree.py', "            if log == 'HEAD' or log.startswith(own):", "            if False:", ['review_r3_remove_unmounted']),
     'r7_3_status_not_lost': ('worktree.py', "        if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:", "        if False:", ['review_r7_lost_worktrees_listed']),
     'r7_4_auto_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if limit == 0 && cfg.QuotaBytes > 0 && cfg.UserQuota == \"required\" {", ['review_r7_quota_fails_closed']),
     'r7_5_gate_everything': ('storeloss.go', "	case \"land\", \"exec\", \"generation\":\n		return true", "	case \"land\", \"exec\", \"generation\", \"logs\", \"config\":\n		return true", ['review_r7_restore_lifecycle']),
@@ -596,7 +596,7 @@ MUTANTS = {
     'names_reaper_lock_invalid': ('worktree.py', "        why = name_problem(name)\n        if why:\n            out.append({'name': name, 'action': None,", "        why = None\n        if why:\n            out.append({'name': name, 'action': None,", ['review_names_orphan_discard']),
     'names_remove_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['review_names_commit_loss']),
     # Owner's ruling of 2026-12-08: remove --legacy-name.
-    'names_legacy_no_lost_ref': ('worktree.py', "        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted\n        self.keep_unsaved_head(name, wt)", "        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted\n        if not legacy:\n            self.keep_unsaved_head(name, wt)", ['review_names_commit_loss']),
+    'names_legacy_no_lost_ref': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n", "        refs = [] if name_problem(name) else self.keep_unsaved_head(name, admin)\n", ['review_names_commit_loss']),
     'names_legacy_lost_ref_unsanitized': ('worktree.py', "    part = name if name_problem(name) is None else hashlib.sha256(name.encode()).hexdigest()[:12]", "    part = name", ['review_names_commit_loss']),
     'names_legacy_any_op': ('worktree.go', '\tcase legacy && op != "unregister":', '\tcase false:', ['go:TestWorktreeNameRules']),
     'names_legacy_unaudited': ('worktree.py', "            if legacy:\n                self.audit('legacy-name-remove',", "            if False:\n                self.audit('legacy-name-remove',", ['review_names_commit_loss']),
@@ -623,6 +623,17 @@ MUTANTS = {
     'r5_gc_ignores_unattributed': ('worktree.py', "                          for mp in self.unattributed(inuse or {}, mounts)]", "                          for mp in []]", ['r5_inuse_record_authority']),
     'r5_scan_own_process_only': ('worktree.go', "\t\tif _, err := strconv.Atoi(pid); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", "\t\tif pid != strconv.Itoa(os.Getpid()) {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", ['r5_inuse_record_authority']),
     'r5_reaper_keeps_lost': ('worktree.py', "            out += self.unregister_lost(apply)\n", "", ['r5_stale_registration_unpins']),
+    # Slice removesafe (red-team 3, 4, 5, 7, 11).
+    'rs_global_prune': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n        shutil.rmtree(admin)", "        refs = self.keep_unsaved_head(name, admin)\n        self.git('worktree', 'unlock', wt, check=False)\n        self.git('worktree', 'prune')", ['removesafe_parallel_prune']),
+    'rs_refs_after_unregister': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n        shutil.rmtree(admin)", "        shutil.rmtree(admin)\n        refs = []", ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
+    'rs_no_worktree_refs': ('worktree.py', "        cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()\n", "", ['removesafe_lost_refs_every_path', 'removesafe_lost_refs_reftable']),
+    'rs_trash_not_work': ('worktree.py', "            work = self.trash_work_at(os.path.join(aside, 'trash'))", "            work = ''", ['removesafe_trash_is_work']),
+    'rs_no_freeze': ('worktree.py', "            self.remove_frozen(name, 'manual')\n            return\n", "", ['removesafe_frozen_decision']),
+    'rs_foreign_ns_ignored': ('worktree.py', "            elsewhere = self.holders_any_ns(wt)", "            elsewhere = []", ['removesafe_frozen_decision']),
+    'rs_repo_unchecked': ('worktree.py', "        if recorded and os.path.realpath(recorded) != os.path.realpath(self.repo):", "        if False:", ['removesafe_recorded_repo']),
+    'rs_lock_reason_unchecked': ('worktree.py', "        if meta is None and admin is not None and self.lock_reason(wt) != LOCK_REASON:", "        if False:", ['removesafe_recorded_repo']),
+    'rs_watcher_no_restore': ('worktree.py', "                out += self.restore_reaping()\n            for name in self.names():", "                pass\n            for name in self.names():", ['removesafe_frozen_decision']),
+    'rs_reflog_first_old_ignored': ('worktree.py', "                if logged:\n                    cands += g('rev-parse'", "                if False:\n                    cands += g('rev-parse'", ['removesafe_lost_refs_reftable']),
 }
 
 
