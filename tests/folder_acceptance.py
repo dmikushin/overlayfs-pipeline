@@ -648,13 +648,71 @@ def s4(e):
     check("s4_control_sweep_reclaims_unreferenced", "p.1.git-" + line[1] not in after, "left=%s" % sorted(after))
 
 
+def restart(e):
+    """S4 (design section 3: the restart policy re-seeds the base layer) with an agent folder on that base.
+    (a) The published line moved out of band to M (k+1's tree, parent k+1; no snapshot of M): the generation of the
+    line resolves to the nearest first-parent ancestor with a snapshot (k+1), so nothing is re-seeded; the folder keeps
+    its view and edit; rechain onto M (D1) keeps the edit uncommitted with upstream's line 3.
+    (b) The store lost (daemon and folder unit stopped, backend removed, as a tmpfs reboot): the restart policy re-seeds
+    the published tip; what the folder keeps is recorded (its upper lives in the lost store)."""
+    f = create(e, "--name", "rs")
+    e.sandbox(f, "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c")
+    lowers = record(e, f["id"])["lowers"]
+    e.land("k1")
+    canon = os.path.join(e.svc, "projects", "p.git")
+    tip = published(e)[-1]
+    m = e.as_svc("env", "GIT_AUTHOR_NAME=svc", "GIT_AUTHOR_EMAIL=svc@x", "GIT_COMMITTER_NAME=svc", "GIT_COMMITTER_EMAIL=svc@x",
+                 "git", "-C", canon, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "out of band").stdout.strip()
+    e.as_svc("git", "-C", canon, "update-ref", "refs/heads/published", m, tip)
+    gen = lambda: e.as_svc(os.path.join(e.bin, "bs"), "generation", "-config", e.config, "-project", "p", check_rc=False)
+    e.stop_daemon()
+    e.start_daemon()
+    g = gen()
+    check("rs_a_no_reseed_ancestor_generation", g.returncode == 0 and g.stdout.strip().endswith(tip), g.stdout.strip() + g.stderr[-200:])
+    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    kept = all(e.root("test", "-d", d, check_rc=False).returncode == 0 for d in lowers)
+    check("rs_a_folder_layers_kept", sw.returncode == 0 and kept, "lowers_exist=%s %s" % (kept, sw.stderr[-200:].replace("\n", " ")))
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
+    st = e.sandbox(f, "git status --porcelain --untracked-files=all", check_rc=False).stdout.splitlines()
+    check("rs_a_view_and_edit_kept", lines[:2] == ["#define AGENT 1", "#define UP 0"] and st == [" M src/f.c"], "%r %r" % (lines[:2], st))
+    # A rechain needs the new base's own snapshot (slice S2's rule): onto M it is refused, the folder unchanged; onto
+    # k+1 (the generation the line resolves to) it rebases by D1.
+    r = e.bs("folder", "rechain", f["id"], "--base", m, "--json", check_rc=False)
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
+    check("rs_a_rechain_onto_unseeded_tip_refused", r.returncode == 2 and "has no snapshot" in r.stderr and lines[:2] == ["#define AGENT 1", "#define UP 0"],
+          "rc=%d %r %s" % (r.returncode, lines[:2], r.stderr[-200:].replace("\n", " ")))
+    r = e.bs("folder", "rechain", f["id"], "--base", tip, "--json", check_rc=False)
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
+    st = e.sandbox(f, "git status --porcelain --untracked-files=all", check_rc=False).stdout.splitlines()
+    check("rs_a_rechain_onto_generation", r.returncode == 0 and lines[:2] == ["#define AGENT 1", "#define UP 1"] and st == [" M src/f.c"],
+          "rc=%d %r %r %s" % (r.returncode, lines[:2], st, r.stderr[-300:].replace("\n", " ")))
+    # (b) store loss
+    e.stop_daemon()
+    e.as_svc("systemctl", "--user", "stop", SVC + "-folder@" + f["id"] + ".service", check_rc=False)
+    e.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % e.svc, check_rc=False)
+    e.root("rm", "-rf", os.path.join(e.svc, "backend"))
+    e.start_daemon()
+    for _ in range(300):
+        if gen().returncode == 0:
+            break
+        time.sleep(0.2)
+    g = gen()
+    check("rs_b_reseeded_after_store_loss", g.returncode == 0 and g.stdout.strip().endswith(m), g.stdout.strip() + g.stderr[-300:])
+    rec = e.root("cat", os.path.join(e.svc, "state", "folders", f["id"] + ".json"), check_rc=False)
+    view = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c"), check_rc=False)
+    check("rs_b_folder_keeps_view_and_edit", view.returncode == 0 and view.stdout.split("\n")[:2] == ["#define AGENT 1", "#define UP 1"],
+          "record_exists=%s unit=%s view_rc=%d view=%r err=%s" % (rec.returncode == 0, unit_active(e, f["id"]), view.returncode,
+                                                                   view.stdout[:80], view.stderr[-200:].strip()))
+    e.bs("folder", "release", f["id"], check_rc=False)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart"))
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
@@ -673,6 +731,8 @@ def main():
             kills(e)
         if a.only == "s4":
             s4(e)
+        if a.only == "restart":
+            restart(e)
     finally:
         if not a.keep:
             e.teardown()
