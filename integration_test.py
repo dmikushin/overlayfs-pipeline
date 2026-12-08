@@ -4247,6 +4247,32 @@ def holders_cross_ns(tmp):
         done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
         assert done['hreap'].get('result') == 'removed' and not (f.uppers / 'hreap').exists(), done['hreap']
         print('PASS: reap keeps an idle worktree used from another namespace (naming the pid); removes it once unused', flush=True)
+        # A user that appears after the reaper's plan: the freeze step itself refuses.
+        f.wt('create', 'hreap2')
+        wt = f.path('hreap2')
+        time.sleep(1)
+        barrier = f.tmp / 'barrier-hreap2'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = None
+        while proc.poll() is None:
+            for reached in barrier.glob('*.reached'):
+                key = reached.name[:-len('.reached')]
+                if key == 'hreap2.plan' and late is None:
+                    late = foreign_holder('private', f'cd {wt} && exec sleep 600')
+                    holders.append(late)
+                (barrier / (key + '.release')).touch()
+            time.sleep(0.05)
+        out, _ = proc.communicate()
+        done = {e['name']: e for e in map(json.loads, out.splitlines())}
+        assert late is not None and f'{late.pid}:' in json.dumps(done['hreap2']), done.get('hreap2')
+        assert (f.uppers / 'hreap2' / 'upper').is_dir() and Client_mount_state(wt) == 'mounted', done['hreap2']
+        late.kill()
+        late.wait()
+        holders.remove(late)
+        f.wt('remove', 'hreap2', '--discard')
+        print('PASS: a user appearing after the reaper planned the removal stops it at the freeze (naming the pid)', flush=True)
         # unimport: the same check before the new upper is moved aside.
         cfg, legacy = legacy_fixture(f)
         m1 = legacy_m(f, legacy, 'm1')

@@ -1635,9 +1635,12 @@ class Client:
         pidfd = os.pidfd_open(pid) if pid else None
         try:
             if self.mount_state(wt) != 'absent':
-                p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
+                # Not lazy: every user found above has refused already, so a
+                # busy mount here is a user this scan cannot see (another
+                # uid's process): EBUSY keeps the upper.
+                p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
                 if p.returncode:
-                    raise WtError(f'unmount of {wt} failed: {p.stderr.strip()}')
+                    raise Refusal(f'unmount of {wt} failed: {p.stderr.strip()}; its upper {upper_dir} is kept')
             if pidfd is None:
                 return
             poller = select.poll()
