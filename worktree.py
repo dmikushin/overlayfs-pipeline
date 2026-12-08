@@ -1138,6 +1138,28 @@ class Chain:
                  'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', []))}
                 for _, e in sorted((self.inuse() or {}).items()) if not e.get('discovered')]
 
+    LOST_LIST_DAYS = 30
+
+    def op_lost(self, args):
+        """The caller's worktrees on the project's lost-worktree list
+        (worktrees.lost, appended by build-snapshotter on a worktree-lost
+        event) from the last 30 days, newest per name."""
+        p = os.path.join(self.root, 'worktrees.lost')
+        if not os.path.exists(p):
+            return []
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=self.LOST_LIST_DAYS)
+        newest = {}
+        with open(p) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    when = datetime.datetime.fromisoformat(e['time'].replace('Z', '+00:00'))
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if e.get('uid') == self.uid and when >= cutoff:
+                    newest[e['name']] = e
+        return [newest[n] for n in sorted(newest)]
+
     def op_extend(self, args):
         """One delta layer per published commit since the newest chained one."""
         tip = self.published()
@@ -4359,13 +4381,31 @@ def client_main(argv):
                 only = c.registered_only()
                 for rec in only:
                     print(json.dumps(rec, sort_keys=True))
+                shown = {r['name'] for r in only}
+                listed = {e['name']: e for e in c.svc('lost')}
                 for n, path, head in c.lost():
+                    shown.add(n)
                     if any(r['name'] == n for r in only):
                         continue  # shown above, with its registration
-                    print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
+                    # On the service's lost-worktree list too: its uid and the
+                    # time the loss was recorded from there.
+                    e = listed.get(n)
+                    print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})',
+                                      'worktree': path, 'head': head, **({'uid': e['uid'], 'lost_at': e['time']} if e else {}),
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
                                               f'refs/overlayfs-pipeline/lost/{n}/<oid12>)'}, sort_keys=True))
+                for e in listed.values():
+                    # The service's lost-worktree list (30 days): a worktree
+                    # whose registration its owner ended because its upper was
+                    # gone, or that a store loss took. Once per name, not when
+                    # the name is in use again.
+                    if e['name'] in shown or e['name'] in names:
+                        continue
+                    print(json.dumps({'name': e['name'], 'uid': e['uid'], 'health': f'lost ({e["time"]})',
+                                      'lost_at': e['time'],
+                                      'hint': 'its upper is gone; listed for 30 days after the loss was recorded'},
+                                     sort_keys=True))
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},

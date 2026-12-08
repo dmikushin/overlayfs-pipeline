@@ -40,8 +40,8 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|lost)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|lost)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
@@ -86,6 +86,9 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		uid := os.Getenv(peerUIDEnv)
 		logger.Info("worktree client event", "project", name, "peer_uid", uid, "name", wtName, "event", event,
 			"entry", entry, "bytes", bytes)
+		if event == "worktree-lost" {
+			return recordLostWorktree(cfg, name, uid, wtName)
+		}
 		return nil
 	}
 	p, err := loadProject(cfg, name)
@@ -149,6 +152,35 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
 	return cmd.Run()
+}
+
+// recordLostWorktree appends to the project's lost-worktree list
+// (<worktree_layers>/<project>/worktrees.lost, one JSON object per line):
+// the worktree NAME of UID (the peer the daemon authenticated, so a client
+// cannot record another uid's loss) is lost now. Its owner reports it when it
+// unregisters a registration whose upper is gone (reap --mounts-only) or a
+// worktree a store loss took; `worktree ls` lists the entries for 30 days
+// (worktree.py op_lost).
+func recordLostWorktree(cfg *Config, project, uid, name string) error {
+	p, err := loadProject(cfg, project)
+	if err != nil || p.file.Worktree == nil || cfg.WorktreeLayers == "" {
+		return err
+	}
+	n, err := strconv.Atoi(uid)
+	if err != nil {
+		return fmt.Errorf("worktree-lost: peer uid %q: %w", uid, err)
+	}
+	line, err := json.Marshal(map[string]any{"uid": n, "name": name, "time": time.Now().UTC().Format(time.RFC3339)})
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(cfg.WorktreeLayers, project, "worktrees.lost"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return fmt.Errorf("worktree-lost: record %s of uid %d: %w", name, n, err)
+	}
+	defer f.Close()
+	_, err = f.Write(append(line, '\n'))
+	return err
 }
 
 const mountScanEnv = "WTP_MOUNT_SCAN"
