@@ -4542,6 +4542,7 @@ def r5_stale_registration_unpins(tmp):
         gone_chain = f.status('gone')['chain']
         r5_flat_tip(f)
         f.wt('create', 'live')
+        f.wt('create', 'gone2')  # on the tip's chain; ended by `worktree remove`
         live_chain = f.status('live')['chain']
         only_gone = r5_layers(f, gone_chain) - r5_layers(f, idle_chain) - r5_layers(f, live_chain)
         assert only_gone and len({gone_chain, idle_chain, live_chain}) == 3, only_gone
@@ -4572,15 +4573,23 @@ def r5_stale_registration_unpins(tmp):
             # gone: lost the way a reaper or a reboot loses an upper.
             # idle: unmounted, its mountpoint directory gone (a tmpfs root after
             # a reboot), its upper with work kept: the service cannot tell.
-            for name in ('gone', 'idle'):
+            for name in ('gone', 'idle', 'gone2'):
                 subprocess.run(['fusermount3', '-u', '-z', str(f.path(name))], check=True)
             shutil.rmtree(f.uppers / 'gone')
+            shutil.rmtree(f.uppers / 'gone2')
             os.rmdir(f.path('idle'))
             hold = time.monotonic()
             while time.monotonic() - hold < 40:  # longer than any former window; daemon rounds every 1 s
                 assert not errors, errors
                 assert r5_has_chain(f, idle_chain) and all((f.layers / 'layers' / l).exists() for l in r5_layers(f, idle_chain)), r5_inuse(f)
                 time.sleep(0.5)
+            # The owner sees the registrations its uppers no longer show.
+            ls = {r['name']: r for r in map(json.loads, f.wt('ls').stdout.splitlines()) if 'name' in r}
+            for name in ('gone', 'gone2'):
+                assert ls[name]['health'] == 'unmounted' and ls[name]['upper'] == 'absent' and ls[name]['unmounted_for_s'] >= 30, ls
+            assert ls['gone']['chain'] == gone_chain, ls
+            f.wt('remove', 'gone2')
+            assert f'{os.getuid()}/gone2' not in r5_inuse(f), r5_inuse(f)
             # The owner's reaper pass (its timer runs it every 60 s).
             reaped = f.wt('reap', '--mounts-only', '--apply').stdout
             lost = time.monotonic()
@@ -4603,6 +4612,7 @@ def r5_stale_registration_unpins(tmp):
         events = [e for e in f.p.records() if e.get('msg') == 'worktree client event' and e.get('event') == 'worktree-lost']
         assert {e['name'] for e in events} == {'gone'}, events
         assert f'{os.getuid()}/gone' not in r5_inuse(f) and f'{os.getuid()}/idle' in r5_inuse(f), r5_inuse(f)
+        print('PASS: R5: worktree ls lists registrations without an upper as unmounted with their age; worktree remove ends one', flush=True)
         print(f'PASS: R5: the owner\'s reaper ended the registration of a lost upper; its layers {sorted(only_gone)} were removed {took:.0f} s later, '
               'recorded as worktree-lost; an unmounted worktree without its mountpoint directory kept its chain for 40 s of gc and was remounted with its work; '
               'the live worktree kept its chain under a writer and two gc -apply loops', flush=True)

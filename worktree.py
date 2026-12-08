@@ -1127,7 +1127,7 @@ class Chain:
         """The registrations, from the service's record."""
         chains = self.chains()
         return [{'uid': e['uid'], 'name': e['name'], 'base': e.get('base'), 'chain': e.get('chain'),
-                 'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'depth': len(chains.get(e.get('chain'), {}).get('layers', []))}
+                 'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', []))}
                 for _, e in sorted((self.inuse() or {}).items())]
 
     def op_extend(self, args):
@@ -2025,10 +2025,40 @@ class Client:
             raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
                           'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
 
+    def registered_only(self):
+        """The caller's registrations with the service that no upper of its
+        own carries (R5): the upper is gone, so `ls` cannot show them from
+        the uppers, and only the owner can end them (its reaper, or
+        `worktree remove NAME`). Each pins its chain until then."""
+        names, lost = set(self.names()), {n: head for n, _, head in self.lost()}
+        out = []
+        for e in self.svc('list'):
+            name = e['name'].removesuffix('.rechain')
+            if e['uid'] != os.getuid() or name in names or e['name'] != name:
+                continue
+            wt = self.wt_path(name)
+            state = self.mount_state(wt)
+            seen = e.get('seen')
+            out.append({'name': name, 'health': 'unmounted' if state == 'absent' else f'registered ({state}, no upper)',
+                        'worktree': wt, 'upper': 'absent', 'chain': e.get('chain'),
+                        'unmounted_for_s': int(time.time() - seen) if seen and state == 'absent' else None,
+                        **({'head': lost[name]} if name in lost else {}),
+                        'hint': f'its upper {self.upper_dir(name)} is gone and the service still holds its chain: '
+                                f'`worktree reap --mounts-only --apply` or `worktree remove {name}` unregisters it'})
+        return out
+
     @holding_name_lock(60)
     def remove(self, name, discard=False):
         wt, upper = self.wt_path(name), self.upper_dir(name)
         meta = self.meta(name)
+        if meta is None and not os.path.lexists(wt) and not os.path.lexists(upper):
+            # Only a registration is left (its upper is gone): end it.
+            held = [e for e in self.svc('list') if e['uid'] == os.getuid() and e['name'] in (name, name + '.rechain')]
+            if held:
+                for e in held:
+                    self.svc('unregister', name=e['name'])
+                self.audit('remove', name=name, registration_only=True, chains=[e['chain'] for e in held])
+                return
         if meta is None and not os.path.lexists(wt):
             raise WtError(f'no worktree {name}')
         state = self.mount_state(wt)
@@ -4316,7 +4346,12 @@ def client_main(argv):
                                   'since': ps.get('time', '')}, sort_keys=True))
             if args.cmd == 'ls':
                 when = c.info.get('store_lost_at') or 'an unknown time'
+                only = c.registered_only()
+                for rec in only:
+                    print(json.dumps(rec, sort_keys=True))
                 for n, path, head in c.lost():
+                    if any(r['name'] == n for r in only):
+                        continue  # shown above, with its registration
                     print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '

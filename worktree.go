@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -165,11 +166,15 @@ type fuseMount struct {
 // per namespace, as worktree.py's copies_elsewhere does: a namespace whose
 // ns link is unreadable is told apart by its mountinfo) and returns the FUSE
 // mounts at or below ROOT, with the lowerdir of the fuse-overlayfs serving
-// each path. It must run in the host's PID namespace.
-func scanFuseMounts(root string) ([]fuseMount, error) {
+// each path. It must run in the host's PID namespace. complete is false when
+// some namespace may have been missed: /proc hides other users' processes
+// (hidepid), or a process's mountinfo could not be read for any reason other
+// than the process being gone.
+func scanFuseMounts(root string) (_ []fuseMount, complete bool, _ error) {
+	complete = !procHidesPids()
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	seen := map[string]bool{}
 	type key struct {
@@ -190,7 +195,13 @@ func scanFuseMounts(root string) ([]fuseMount, error) {
 		}
 		text, err := os.ReadFile("/proc/" + pid + "/mountinfo")
 		if err != nil {
-			continue // gone, or a kernel thread
+			// Gone (ENOENT, ESRCH) or a zombie (EINVAL: it holds no
+			// namespace any more, measured); anything else leaves its
+			// namespace unknown.
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EINVAL) {
+				complete = false
+			}
+			continue
 		}
 		ns, err := os.Readlink("/proc/" + pid + "/ns/mnt")
 		if err != nil {
@@ -224,7 +235,32 @@ func scanFuseMounts(root string) ([]fuseMount, error) {
 		out = append(out, fuseMount{Mountpoint: k.mp, UID: k.uid, Lowers: lowers[k.mp]})
 	}
 	slices.SortFunc(out, func(a, b fuseMount) int { return strings.Compare(a.Mountpoint, b.Mountpoint) })
-	return out, nil
+	return out, complete, nil
+}
+
+// procHidesPids reports whether this process's /proc is mounted with hidepid
+// (any value but 0/off): then other users' processes, and the namespaces only
+// they hold, are not listed at all.
+func procHidesPids() bool {
+	text, err := os.ReadFile("/proc/self/mountinfo")
+	return err != nil || hidepidIn(string(text))
+}
+
+// hidepidIn reports whether mountinfo TEXT mounts /proc with hidepid.
+func hidepidIn(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		f := strings.Fields(line)
+		sep := slices.Index(f, "-")
+		if sep < 5 || sep+3 >= len(f) || f[4] != "/proc" || f[sep+1] != "proc" {
+			continue
+		}
+		for _, opt := range strings.Split(f[sep+3], ",") {
+			if v, ok := strings.CutPrefix(opt, "hidepid="); ok && v != "0" && v != "off" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // fuseOverlayfsArgs returns the mountpoint and lowerdir (top first) of a
@@ -269,11 +305,14 @@ func unescapeMountinfo(s string) string {
 // writeMountScan writes the scan of ROOT into DIR (the project's layers,
 // which the service owns) and returns the file's path.
 func writeMountScan(dir, root string) (string, error) {
-	mounts, err := scanFuseMounts(filepath.Clean(root))
+	mounts, complete, err := scanFuseMounts(filepath.Clean(root))
 	if err != nil {
 		return "", fmt.Errorf("scan FUSE mounts under %s: %w", root, err)
 	}
-	data, err := json.Marshal(map[string]any{"complete": true, "mounts": mounts})
+	if !complete {
+		logger.Warn("worktree mount scan incomplete (hidepid on /proc, or a mountinfo unreadable): gc removes no chain", "root", root)
+	}
+	data, err := json.Marshal(map[string]any{"complete": complete, "mounts": mounts})
 	if err != nil {
 		return "", err
 	}

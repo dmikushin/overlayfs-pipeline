@@ -201,3 +201,23 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 		<-done
 	}
 }
+
+// R5: a /proc with hidepid hides other users' namespaces; the mount scan is
+// then incomplete and gc removes nothing.
+func TestHidepidIn(t *testing.T) {
+	line := func(opts string) string {
+		return "26 31 0:24 / /proc rw,nosuid,nodev,noexec,relatime shared:5 - proc proc " + opts + "\n"
+	}
+	for opts, want := range map[string]bool{
+		"rw": false, "rw,hidepid=0": false, "rw,hidepid=off": false,
+		"rw,hidepid=2": true, "rw,hidepid=invisible": true, "rw,gid=10,hidepid=noaccess": true,
+	} {
+		if got := hidepidIn(line(opts)); got != want {
+			t.Errorf("hidepidIn(%q) = %v, want %v", opts, got, want)
+		}
+	}
+	other := "40 26 0:50 / /run/x/proc rw - proc proc rw,hidepid=2\n"
+	if hidepidIn(other + line("rw")) {
+		t.Error("a proc mounted elsewhere than /proc decided it")
+	}
+}
