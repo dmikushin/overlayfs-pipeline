@@ -4296,6 +4296,98 @@ def holders_cross_ns(tmp):
 
 
 @scenario
+def holders_other_uid_mmap(tmp):
+    """finding 3, busy lock: a process of ANOTHER uid holding only an mmap of a worktree file (opened through a private copy of the mount whose namespace is gone: no fd, no cwd, /proc unreadable) refuses remove; the /proc scan alone cannot see it; after munmap remove succeeds and the upper goes."""
+    user = f'overlayfs-pipeline-selftest-{os.getpid() & 0xffff:04x}'
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for a disposable user')
+    f = WorktreeFixture(tmp)
+    sudo_retrying_passwd_lock(['/usr/bin/useradd', '-r', '-M', '-s', '/usr/bin/nologin', user])
+    mapper = None
+    try:
+        f.wt('create', 'om')
+        wt = f.path('om')
+        (wt / 'm.bin').write_bytes(b'0' * 4096)
+        sock_dir = f.tmp / 'mapsock'
+        sock_dir.mkdir()
+        sock_dir.chmod(0o1777)
+        sock = sock_dir / 'sock'
+        here = Path(__file__).resolve().parent
+        mapper = subprocess.Popen(['sudo', '-n', '-u', user, sys.executable, str(here / 'tests/fd_mapper.py'), str(sock)],
+                                  stdin=subprocess.DEVNULL)
+        wait_for(sock.exists, 'the mapper did not listen', 10)
+        # The sender opens the file through its own private copy of the mount and exits: the
+        # mapping is all that keeps that copy (and the daemon) alive.
+        send = ("import os, socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+                "fd = os.open(sys.argv[2], os.O_RDWR); socket.send_fds(s, [b'x'], [fd]); os.close(fd); "
+                "assert s.recv(16) == b'mapped\\n'")
+        r = subprocess.run(['unshare', '-rm', '--propagation', 'private', sys.executable, '-c', send, str(sock), str(wt / 'm.bin')],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-400:]
+        pid = int(subprocess.run(['pgrep', '-u', user, '-f', 'fd_mapper'], capture_output=True, text=True).stdout.split()[0])
+        try:
+            open(f'/proc/{pid}/maps').read()
+            raise AssertionError('the mapper\'s /proc/PID/maps is readable: not another uid')
+        except PermissionError:
+            pass
+        here_mod = str(f.bs.parent)
+        scan = subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {here_mod!r}); import worktree_holders as h; '
+                               f'print(h.holders({str(wt)!r}, {str(f.uppers / "om")!r}))'], capture_output=True, text=True)
+        assert scan.stdout.strip() == '[]', ('control: the /proc scan alone sees the mapper', scan.stdout, scan.stderr)
+        r = f.wt('remove', 'om', '--discard', check=False)
+        assert r.returncode == 75 and '.busy' in r.stderr, (r.returncode, r.stderr[-500:])
+        assert (f.uppers / 'om/upper/m.bin').exists() and Client_mount_state(wt) == 'mounted', 'refused, but not kept'
+        print('PASS: another uid\'s mmap (no fd, no cwd, /proc unreadable, scan control empty) refuses remove by the busy lock', flush=True)
+        subprocess.run(['sudo', '-n', 'kill', str(pid)], check=True)
+        mapper.wait()
+        mapper = None
+        f.wt('remove', 'om', '--discard')
+        assert not (f.uppers / 'om').exists() and not wt.exists()
+        print('PASS: after the mapping is gone remove succeeds', flush=True)
+    finally:
+        if mapper is not None:
+            for pid in subprocess.run(['pgrep', '-u', user], capture_output=True, text=True).stdout.split():
+                subprocess.run(['sudo', '-n', 'kill', pid], check=False)  # the disposable user's own processes, by pid
+            mapper.wait()
+        sudo_retrying_passwd_lock(['/usr/bin/userdel', user], check=False)
+        f.finish()
+
+
+@scenario
+def holders_upper_on_recover(tmp):
+    """finding 3: recover never renames or deletes a held upper: unimport_finish (recover after SIGKILL at unimport-frozen) and rollback (recover after SIGKILL at frozen) refuse, naming the pid, while a process holds the new upper; finish once it is gone."""
+    f = WorktreeFixture(tmp)
+    holder = None
+    try:
+        cfg, legacy = legacy_fixture(f)
+        for n, kill, verb, want in (('uf', 'unimport-frozen', 'unimport', 'unimported'), ('rb', 'frozen', 'import', 'rolled-back')):
+            m = legacy_m(f, legacy, n)
+            if verb == 'unimport':
+                f.wt('import', str(m), '--wt-config', str(cfg))
+                r = f.wt('unimport', n, env={'WT_TEST_KILL_AT': kill}, check=False)
+            else:
+                r = f.wt('import', str(m), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': kill}, check=False)
+            assert r.returncode < 0 and journal_phase(f, n) == kill, (n, r.returncode, journal_phase(f, n))
+            upper = f.uppers / n
+            holder = subprocess.Popen(['sleep', '600'], cwd=upper / 'upper')
+            r = f.wt('recover', n, check=False)
+            assert r.returncode != 0 and f'{holder.pid}:sleep' in r.stdout + r.stderr, (n, r.returncode, r.stdout[-300:], r.stderr[-300:])
+            assert (upper / 'upper').is_dir(), f'{n}: the held upper was renamed or deleted'
+            holder.kill()
+            holder.wait()
+            holder = None
+            r = f.wt('recover', n, check=False)
+            assert r.returncode == 0 and journal_phase(f, n) == want, (n, r.returncode, r.stderr[-300:], journal_phase(f, n))
+            assert not upper.exists(), f'{n}: the upper is still in place after {want}'
+            print(f'PASS: recover after SIGKILL at {kill} keeps a held new upper (naming the pid) and reaches {want} once it is free', flush=True)
+    finally:
+        if holder is not None:
+            holder.kill()
+            holder.wait()
+        f.finish()
+
+
+@scenario
 def worktree_lifecycle(tmp):
     """create/status/commit/share/remove/recover/lock/rm -rf/rename-save (taken over from wt)."""
     f = WorktreeFixture(tmp)
@@ -4882,8 +4974,10 @@ def review2_detach_timeout(tmp):
         before = view_and_git(m1)
         x = f.tmp / 'bindx'
         x.mkdir()
+        # An idle bind copy keeps the old daemon alive; a process USING it would
+        # refuse the import before the detach (finding 3: holders_cross_ns).
         holder = subprocess.Popen(['unshare', '-rm', '--propagation', 'unchanged', 'sh', '-c',
-                                   f'mount --bind {m1}/a {x} && cd {x} && exec sleep 60'])
+                                   f'mount --bind {m1}/a {x} && exec sleep 60'])
         wait_for(lambda: str(x) in open(f'/proc/{holder.pid}/mountinfo').read(), 'the holder did not bind its copy', 10)
         r = f.wt('import', str(m1), '--wt-config', str(cfg), '--detach-timeout', '2', check=False)
         rec = import_recs(r).get('w-m1-src', {})

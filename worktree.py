@@ -38,6 +38,7 @@ import concurrent.futures
 import datetime
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -1579,7 +1580,25 @@ class Client:
         os.makedirs(f'{upper_dir}/trash', mode=0o700, exist_ok=True)
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
-                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))
+                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
+                 lockfile=self.lockfile_of(mountpoint, upper_dir))
+
+    @staticmethod
+    def lockfile_of(mountpoint, upper_dir):
+        """The fork's lockfile=PATH of the mount of UPPER_DIR at MOUNTPOINT:
+        the daemon holds PATH.alive while it lives and PATH.busy while a file
+        or directory of the mount is open or mapped (worktree_holders)."""
+        return os.path.join(upper_dir, f'mount-{hashlib.sha1(mountpoint.encode()).hexdigest()[:12]}.lock')
+
+    def upper_busy(self, upper_dir):
+        """Users of UPPER_DIR through any daemon still serving it (any of its
+        lockfiles), plus processes holding anything under it: required empty
+        before the upper is renamed aside or deleted."""
+        found = worktree_holders.holders(upper_dir, upper_dir)
+        for alive in sorted(glob.glob(os.path.join(glob.escape(upper_dir), 'mount-*.lock.alive'))):
+            if not found:
+                found = worktree_holders.holders(upper_dir, upper_dir, lockfile=alive[:-len('.alive')])
+        return found
 
     @staticmethod
     def copies_elsewhere(wt):
@@ -1618,11 +1637,13 @@ class Client:
         return next((l[2] for l in reversed(lines) if l[4] == wt), None)  # the topmost mount at WT
 
     def in_use(self, wt, upper_dir=None, dev=None):
-        """Processes using the worktree WT (or holding files under UPPER_DIR)
-        in any mount namespace, its FUSE daemon excepted: worktree_holders."""
+        """What uses the worktree WT (or holds files under UPPER_DIR) in any
+        mount namespace, its FUSE daemon excepted: worktree_holders, with the
+        daemon's busy lock when the mount has one (mounted with lockfile)."""
         if dev is None:
             dev = self.mount_of(wt)
-        return worktree_holders.holders(wt, upper_dir, dev, exclude=[self.daemon_of(wt)])
+        return worktree_holders.holders(wt, upper_dir, dev, exclude=[self.daemon_of(wt)],
+                                        lockfile=self.lockfile_of(wt, upper_dir) if upper_dir else None)
 
     def detach_for_delete(self, wt, upper_dir, dev, settle=2, timeout=30):
         """Detach WT and make sure its FUSE daemon is gone before UPPER_DIR is
@@ -1647,7 +1668,7 @@ class Client:
             poller.register(pidfd, select.POLLIN)
             if poller.poll(int(settle * 1000)):
                 return
-            held = worktree_holders.holders(wt, upper_dir, dev, exclude=[pid])
+            held = self.in_use(wt, upper_dir, dev)
             if held:
                 raise Refusal(f'{wt} is detached here, but its daemon {pid} still serves a copy that is in use by '
                               f'{", ".join(held)}; its upper {upper_dir} is kept; run the command again once they '
@@ -3398,6 +3419,10 @@ class Client:
             self.detach_for_delete(mp, self.upper_dir(name), dev)
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
+        held = self.upper_busy(self.upper_dir(name))
+        if held:
+            raise Refusal(f'{name}: the new upper {self.upper_dir(name)} is in use by {", ".join(held)}; it is kept; '
+                          f'run `worktree recover {name}` once they are gone')
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
         self.svc('unregister', name=name)
         j['error'] = str(reason)
@@ -3551,9 +3576,8 @@ class Client:
             # (2) Freeze: no process may hold the worktree (liveness only: a
             # holder the scan cannot see changes nothing below); the
             # registration is locked; detach and wait for the old daemon.
-            # Users at the worktree path only (as before): the import deletes no
-            # upper, and a copy elsewhere is reported by the detach's timeout.
-            held = worktree_holders.holders(wt, None, exclude=[self.daemon_of(wt)])
+            # The legacy mount has no lockfile: decided by the /proc scan.
+            held = self.in_use(wt)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
             if not self.registration(wt)[1]:
@@ -3733,7 +3757,7 @@ class Client:
         imported = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
         if os.path.exists(imported):
             os.rename(imported, os.path.join(os.path.dirname(j['old_upper']), 'meta.json'))
-        held = self.in_use(upper_dir, upper_dir)  # recover reaches here too (finding 3)
+        held = self.upper_busy(upper_dir)  # recover reaches here too (finding 3)
         if held:
             raise Refusal(f'{upper_dir} is in use by {", ".join(held)}; it stays in place; run `worktree recover {name}` '
                           'once they are gone')
@@ -3900,7 +3924,7 @@ class Client:
 
 
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
-             trash_max=None):
+             trash_max=None, lockfile=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -3924,6 +3948,8 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         opts += f',trash={trash}'
     if trash_max:
         opts += f',trash_max={trash_max}'
+    if lockfile:
+        opts += f',lockfile={lockfile}'
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:
