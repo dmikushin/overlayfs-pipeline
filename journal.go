@@ -53,6 +53,7 @@ var journalPoints = []journalPoint{
 	{"compose.go:releaseProjectSnapshots", "down-released-one", "JOURNAL", passRound},
 	{"compose.go:up", "up-journaled", "JOURNAL", passRound},
 	{"compose.go:up", "up-canonical", "JOURNAL", passRound},
+	{"compose.go:up", "up-seeded", "JOURNAL", passRound + " (existing project rolled forward: up, train open, generation restored)"},
 	{"compose.go:up", "up-state-saved", "JOURNAL", passRound + " (train-closed reconciled with the record)"},
 	{"compose.go:claim", "atomic-temp:<project>.claim", "JOURNAL", passRound + " (up journal)"},
 	{"compose.go:createCanonical", "canonical-staged", "JOURNAL", passRound + " (up journal rolls back <project>.git.new)"},
@@ -117,7 +118,7 @@ func printJournalPoints() {
 // project is retried next round), and is idempotent.
 func recoveryPass(ctx context.Context, cfg *Config) {
 	finishPurges(cfg)
-	finishUps(cfg)
+	finishUps(ctx, cfg)
 	finishReleases(ctx, cfg)
 	reconcileTrains(cfg)
 	finishPinCollections(cfg)
@@ -125,6 +126,7 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	scanQueues(cfg)
 	sweepMountPoints(cfg)
 	sweepAtomicTemps(cfg)
+	sweepGitLocks(cfg)
 }
 
 // --- down -purge ---------------------------------------------------------
@@ -210,13 +212,14 @@ func finishPurge(cfg *Config, name string) error {
 	return runPurge(cfg, name)
 }
 
-// --- up of a new project -------------------------------------------------
+// --- up ------------------------------------------------------------------
 
-// upDir holds one journal per `up` of a project that has no record yet. The
-// up process holds the journal's flock for its whole life; a journal whose
-// flock is free belongs to a killed up, and finishUps rolls it back: the
-// claim, the canonical repository and the mirrors it may have created go, so
-// the name is free again (no record was written, so nothing was published).
+// upDir holds one journal per `up` in progress. The up process holds the
+// journal's flock for its whole life; a journal whose flock is free belongs
+// to a killed up. finishUps rolls back the up of a project with no record
+// (its claim, canonical repository and mirrors go, the name is free again:
+// nothing was published) and rolls forward the up of a project with one
+// (finishExistingUp).
 func upDir(cfg *Config) string { return filepath.Join(cfg.State, "ups") }
 
 func upJournalPath(cfg *Config, name string) string { return filepath.Join(upDir(cfg), name+".json") }
@@ -257,7 +260,7 @@ func endUpJournal(file *os.File) {
 	file.Close()
 }
 
-func finishUps(cfg *Config) {
+func finishUps(ctx context.Context, cfg *Config) {
 	entries, _ := os.ReadDir(upDir(cfg))
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
@@ -268,29 +271,139 @@ func finishUps(cfg *Config) {
 		if err != nil || held || file == nil {
 			continue
 		}
+		if _, err := os.Stat(filepath.Join(cfg.Projects, name+".json")); err == nil {
+			// An up of a project with a record: rolled forward.
+			if err := finishExistingUp(ctx, cfg, name); err != nil {
+				logger.Warn("finishing a killed up failed; retried next round", "project", name, "error", err)
+				file.Close()
+				continue
+			}
+			_ = os.Remove(file.Name())
+			file.Close()
+			continue
+		}
 		lock, err := upLock(cfg, name, "rolling back a killed up")
 		if err != nil {
 			file.Close()
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(cfg.Projects, name+".json")); err == nil {
-			// The record was written: the up got past its last journaled
-			// step; what is left is reconciled by reconcileTrains.
-			logger.Warn("interrupted up of a new project had written its record; journal dropped", "project", name)
-		} else {
-			for _, path := range upRollbackPaths(cfg, name) {
-				if err := os.RemoveAll(path); err != nil {
-					logger.Warn("rolling back a killed up failed; retried next round", "project", name, "path", path, "error", err)
-					lock.Close()
-					file.Close()
-					return
-				}
+		for _, path := range upRollbackPaths(cfg, name) {
+			if err := os.RemoveAll(path); err != nil {
+				logger.Warn("rolling back a killed up failed; retried next round", "project", name, "path", path, "error", err)
+				lock.Close()
+				file.Close()
+				return
 			}
-			logger.Warn("interrupted up of a new project rolled back", "project", name)
 		}
+		auditLogger.Info("killed up of a new project rolled back", "project", name)
+		logger.Warn("killed up of a new project rolled back", "project", name)
 		_ = os.Remove(file.Name())
 		file.Close()
 		lock.Close()
+	}
+}
+
+// finishExistingUp rolls forward an up of a project that has a record: the
+// project is marked up (its record's file and epoch: the killed up's upload
+// is gone), its train opened, and its generation restored by the same code
+// as the restart policy's restore. A down after the killed up removed the
+// journal, so a project the operator stopped is not brought back.
+func finishExistingUp(ctx context.Context, cfg *Config, name string) error {
+	lock, err := upLock(cfg, name, "finishing a killed up")
+	if err != nil {
+		return err
+	}
+	p, err := loadProject(cfg, name)
+	if err == nil && p.state.Down {
+		var state *os.File
+		if state, err = stateLock(cfg, name, unix.LOCK_EX); err == nil {
+			p.state.Down = false
+			err = p.saveState()
+			state.Close()
+		}
+	}
+	if err == nil {
+		if rerr := os.Remove(trainClosedPath(cfg, name)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			err = rerr
+		}
+	}
+	lock.Close()
+	if err != nil {
+		return err
+	}
+	if p.file.Landing != nil {
+		if err := restoreProject(ctx, cfg, name); err != nil {
+			return err
+		}
+	}
+	auditLogger.Info("killed up rolled forward: project up", "project", name, "epoch", p.state.Epoch)
+	logger.Warn("killed up rolled forward: project up", "project", name, "epoch", p.state.Epoch)
+	return nil
+}
+
+// dropKilledUp removes the journal of a killed up (flock free); down calls
+// it under the up lock, so the operator's down supersedes the killed up.
+func dropKilledUp(cfg *Config, name string) {
+	held, file, err := probeLease(upJournalPath(cfg, name))
+	if err != nil || held || file == nil {
+		return
+	}
+	_ = os.Remove(file.Name())
+	file.Close()
+}
+
+// --- stale git locks -------------------------------------------------------
+
+// gitLockAge: a git process holds its lock for the length of one ref or
+// config update; a lock this old belongs to a git killed outright (a host
+// reset kills every git), and it would make every later update of that ref
+// fail.
+var gitLockAge = time.Hour
+
+// sweepGitLocks removes *.lock files older than gitLockAge in the canonical
+// repositories and the submodule mirrors: at their top level (packed-refs,
+// HEAD, config, index) and under refs/, logs/ and worktrees/, each audited.
+func sweepGitLocks(cfg *Config) {
+	if cfg.Projects == "" {
+		return
+	}
+	repos, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.git"))
+	mods, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.modules"))
+	for _, dir := range mods {
+		_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() && strings.HasSuffix(path, ".git") {
+				repos = append(repos, path)
+				return filepath.SkipDir
+			}
+			return nil
+		})
+	}
+	remove := func(path string, info os.FileInfo) {
+		if age := timeSince(info.ModTime()); age >= gitLockAge && os.Remove(path) == nil {
+			auditLogger.Info("stale git lock removed", "path", path, "age_s", int(age.Seconds()))
+			logger.Warn("stale git lock removed", "path", path, "age_s", int(age.Seconds()))
+		}
+	}
+	for _, repo := range repos {
+		top, _ := os.ReadDir(repo)
+		for _, e := range top {
+			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".lock") {
+				if info, err := e.Info(); err == nil {
+					remove(filepath.Join(repo, e.Name()), info)
+				}
+			}
+		}
+		for _, sub := range []string{"refs", "logs", "worktrees"} {
+			_ = filepath.WalkDir(filepath.Join(repo, sub), func(path string, d os.DirEntry, err error) error {
+				if err != nil || !d.Type().IsRegular() || !strings.HasSuffix(path, ".lock") {
+					return nil
+				}
+				if info, err := d.Info(); err == nil {
+					remove(path, info)
+				}
+				return nil
+			})
+		}
 	}
 }
 

@@ -7953,6 +7953,72 @@ def review_r4_rejection_and_log_kill_points(tmp):
 
 
 @scenario
+def review_r4_existing_up_kill_points(tmp):
+    """R4: an up of an existing (down) project killed at each exported point is rolled forward by one round of the
+    daemon, with no operator command: the project is up, has a generation, its train is open and a landing publishes;
+    a down issued after the killed up supersedes it (the round leaves the project down)."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    closed = f.p.state / 'locks' / 'train-p.closed'
+    record = lambda: json.loads((f.projects / 'p.json').read_text())
+    for i, point in enumerate(('up-journaled', 'up-seeded', 'up-state-saved')):
+        good(f.d.client('down', 'p'))
+        reached = r4_daemon_killing(f, point)
+        r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+        assert r.returncode != 0 and reached(), (point, r.returncode, r.stderr[-300:])
+        r4_restart(f)
+
+        def done():
+            g = f.p.cli('generation', '-project', 'p')
+            return (not record().get('down') and not closed.exists() and g.returncode == 0 and g.stdout.strip()
+                    and not (f.p.state / 'ups' / 'p.json').exists())
+        wait_for(done, f'{point}: not rolled forward: record={record()} closed={closed.exists()}', 30)
+        good(f.run_land(f.side('src/a.c', f'up {i}\n', f'up {i}'), 'src/a.c'))
+        print(f'PASS: up of an existing project killed at {point}: one round brought it up (generation, open train); a landing publishes', flush=True)
+    f.d.stop()
+    # A down after the killed up supersedes it: rounds only at start here, so the down lands before any round.
+    c = json.loads(Path(f.p.config).read_text())
+    c['reap_interval_seconds'] = 3600
+    Path(f.p.config).write_text(json.dumps(c))
+    restart_daemon(f)
+    good(f.d.client('down', 'p'))
+    reached = r4_daemon_killing(f, 'up-journaled')
+    r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+    assert r.returncode != 0 and reached(), r.stderr[-300:]
+    assert (f.p.state / 'ups' / 'p.json').exists()
+    good(f.d.client('down', 'p'))
+    r4_restart(f)
+    assert record().get('down') and closed.exists() and not (f.p.state / 'ups' / 'p.json').exists(), record()
+    print('PASS: a down after a killed up supersedes it: the round leaves the project down', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r4_stale_git_locks(tmp):
+    """R4: a git lock left by a git killed outright (older than an hour) blocks update-ref until the daemon's round removes
+    it, audited by path; a fresh lock (a live git) is left alone."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    repo = f.projects / 'p.git'
+    tip = f.git(repo, 'rev-parse', 'refs/heads/published')
+    (repo / 'refs' / 'r4test').mkdir()
+    stale, fresh = repo / 'refs' / 'r4test' / 'x.lock', repo / 'refs' / 'r4test' / 'y.lock'
+    stale.write_text('')
+    fresh.write_text('')
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    r = subprocess.run(['git', '-C', str(repo), 'update-ref', 'refs/r4test/x', tip], capture_output=True, text=True)
+    assert r.returncode != 0 and 'lock' in r.stderr, (r.returncode, r.stderr)
+    r4_restart(f)
+    wait_for(lambda: not stale.exists(), 'the round left the stale lock', 10)
+    good(subprocess.run(['git', '-C', str(repo), 'update-ref', 'refs/r4test/x', tip], capture_output=True, text=True))
+    time.sleep(1.5)  # one more round
+    assert fresh.exists(), 'a fresh lock was removed'
+    assert any('stale git lock removed' in l and str(stale) in l for l in f.p.log.read_text().splitlines())
+    print('PASS: a stale git lock is removed by the round (audited by path) and update-ref works; a fresh lock is left', flush=True)
+    fresh.unlink()
+    f.d.stop()
+
+
+@scenario
 def review_r7_quota_fails_closed(tmp):
     """B9: with user_quota=required and a configured quota_bytes, a quota that reads no limit (as a reboot leaves tmpfs) fails closed: admission ends with 75 naming quota_bytes; the daemon still starts."""
     f = project_fixture(tmp, maintenance_every=1000)

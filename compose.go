@@ -46,9 +46,9 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	}
 	// Its directories are claimed before anything is created; a new project
 	// that does not come up gives its claim back.
-	// A new project's up is journaled (R4): killed before its record is
-	// written, it is rolled back by the daemon's recovery pass.
-	if _, rerr := os.Stat(filepath.Join(cfg.Projects, spec.Project+".json")); errors.Is(rerr, os.ErrNotExist) {
+	// Every up is journaled (R4): a killed up of a new project is rolled
+	// back, of an existing one rolled forward, by the daemon's recovery pass.
+	{
 		journal, jerr := beginUpJournal(cfg, spec.Project)
 		if jerr != nil {
 			// Another up holds the journal: its up lock, when held, says
@@ -224,6 +224,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			}
 		}
 		testPause("up-seeded")
+		killPoint("up-seeded")
 		// One lock order: maintenance (shared), then the project's state. A
 		// sweep holds maintenance exclusive from reading the records to its
 		// last removal, so it either runs while the seed is still leased or
@@ -449,6 +450,8 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		return err
 	}
 	defer lock.Close()
+	// The operator's down supersedes an up that was killed before it.
+	dropKilledUp(cfg, name)
 	state, err := stateLock(cfg, name, unix.LOCK_EX)
 	if err != nil {
 		return err

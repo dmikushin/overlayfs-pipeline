@@ -437,6 +437,10 @@ MUTANTS = {
     'r4d_log_rotation_reshifts': ('ops.go', "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < cfg.LogKeep; i++ {", "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < 0; i++ {", ['review_r4_rejection_and_log_kill_points']),
     'r4d_queues_not_scanned': ('journal.go', "\tscanQueues(cfg)\n", "", ['review_r4_store_kill_points']),
     'r4d_mount_points_kept': ('journal.go', "\tsweepMountPoints(cfg)\n", "", ['review_r4_store_kill_points']),
+    'r4d_git_locks_kept': ('journal.go', "\tsweepGitLocks(cfg)\n}", "}", ['review_r4_stale_git_locks']),
+    'r4d_git_lock_age_ignored': ('journal.go', "var gitLockAge = time.Hour", "var gitLockAge = time.Duration(0)", ['review_r4_stale_git_locks']),
+    'r4d_existing_up_not_finished': ('journal.go', "\t\t\tif err := finishExistingUp(ctx, cfg, name); err != nil {", "\t\t\tif err := error(nil); err != nil {", ['review_r4_existing_up_kill_points']),
+    'r4d_down_keeps_killed_up': ('compose.go', "\tdropKilledUp(cfg, name)\n", "", ['review_r4_existing_up_kill_points']),
 }
 
 
