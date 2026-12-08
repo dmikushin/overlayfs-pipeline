@@ -2020,7 +2020,7 @@ class Chain:
         reg = self.registry()
         return [{'uid': e['uid'], 'name': e['name'], 'base': e.get('base'), 'chain': e.get('chain'),
                  'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', [])),
-                 **({'trash_bytes': reg[k]['trash_bytes']} if 'trash_bytes' in reg.get(k, {}) else {})}
+                 **{f: reg[k][f] for f in ('trash_bytes', 'uppers') if f in reg.get(k, {})}}
                 for k, e in sorted((self.inuse() or {}).items()) if not e.get('discovered')]
 
     def op_extend(self, args):
