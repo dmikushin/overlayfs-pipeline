@@ -436,6 +436,9 @@ MUTANTS = {
     'te_inner_supervisor_without_setsid': ('supervisor.go', '\t\t\tSetsid:      true, // kill(0) of the request stays inside it\n', '', ['go:TestSpawnsLeadSessions']),
     'te_wtchain_without_setsid': ('worktree.go', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}', ['go:TestSpawnsLeadSessions']),
     'te_git_inline': ('modules.go', '\t\t\t\tgit := exec.Command("git", args...)\n\t\t\t\tgit.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions\n\t\t\t\tif out, err := git.CombinedOutput(); err != nil {', '\t\t\t\tif out, err := exec.Command("git", args...).CombinedOutput(); err != nil {', ['go:TestSpawnsLeadSessions']),
+    'te_adapter_plain_exec': ('project.go', '\tcmd := sessionCommand(script, args...)', '\tcmd := exec.Command(script, args...)', ['go:TestSpawnsLeadSessions']),
+    'te_session_helper_no_setsid': ('ops.go', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{}', ['go:TestSpawnsLeadSessions']),
+    'te_gate_attr_not_copied': ('main.go', '\tgated.SysProcAttr, gated.Dir, gated.ExtraFiles = cmd.SysProcAttr, cmd.Dir, []*os.File{gateR}', '\tgated.Dir, gated.ExtraFiles = cmd.Dir, []*os.File{gateR}', ['go:TestSpawnsLeadSessions']),
 }
 
 

@@ -395,7 +395,7 @@ func pin(ctx context.Context, cfg *Config, name string, command []string) error 
 		return err
 	}
 	defer lease.Close()
-	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd := sessionCommandContext(ctx, command[0], command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// A cancelled pin passes SIGTERM on, so a pinned `run` removes its active
 	// snapshot itself instead of being SIGKILLed and leaving it to a sweep.

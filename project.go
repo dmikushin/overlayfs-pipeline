@@ -189,7 +189,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			}
 		}
 		for _, ref := range w.DurableRefs {
-			if !strings.HasPrefix(ref, "refs/") || exec.Command("git", "check-ref-format", ref).Run() != nil {
+			if !strings.HasPrefix(ref, "refs/") || sessionCommand("git", "check-ref-format", ref).Run() != nil {
 				problems = append(problems, fmt.Sprintf("worktree.durable_refs: %q is not a full ref name (refs/...)", ref))
 			}
 		}
@@ -394,7 +394,7 @@ func (p *project) adapterCmd(epoch int, args ...string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(script, args...)
+	cmd := sessionCommand(script, args...)
 	cmd.Env, cmd.Dir = env, p.repo
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd, nil
@@ -609,7 +609,7 @@ func clientExecCommit(ctx context.Context, name, rev, out string, command []stri
 	if err != nil {
 		return err
 	}
-	tar := exec.Command("tar", "-x", "-C", out)
+	tar := sessionCommand("tar", "-x", "-C", out)
 	tar.Stdin, tar.Stdout, tar.Stderr = r, os.Stderr, os.Stderr
 	if err := tar.Start(); err != nil {
 		return err
@@ -637,7 +637,7 @@ func clientExecOut(ctx context.Context, name, dir string, command []string) erro
 	if err != nil {
 		return err
 	}
-	tar := exec.Command("tar", "-x", "-C", dir)
+	tar := sessionCommand("tar", "-x", "-C", dir)
 	tar.Stdin, tar.Stdout, tar.Stderr = r, os.Stderr, os.Stderr
 	if err := tar.Start(); err != nil {
 		return err
@@ -675,7 +675,7 @@ func capture(ctx context.Context, argv []string) (string, error) {
 }
 
 func gitOutput(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := sessionCommand("git", args...)
 	cmd.Dir, cmd.Stderr = dir, os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -759,7 +759,7 @@ func packObjects(dir string, revs ...string) (*os.File, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	pack := exec.Command("git", "pack-objects", "--stdout", "--revs", "--thin", "-q")
+	pack := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--thin", "-q")
 	pack.Dir = dir
 	pack.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	pack.Stdout, pack.Stderr = w, os.Stderr
@@ -907,7 +907,7 @@ func receiveObjectsFrom(repo string, objects io.Reader) error {
 	defer os.RemoveAll(quarantine)
 	// --strict: fsck every object, so a tree with "..", ".git" or an absolute
 	// name (which would write outside a worktree layer) never enters.
-	index := exec.Command("git", "-C", repo, "index-pack", "--stdin", "--fix-thin", "--strict")
+	index := sessionCommand("git", "-C", repo, "index-pack", "--stdin", "--fix-thin", "--strict")
 	index.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)
 	var indexErr bytes.Buffer
 	index.Stdin, index.Stdout, index.Stderr = objects, io.Discard, &indexErr
@@ -939,13 +939,13 @@ func receiveObjectsFrom(repo string, objects io.Reader) error {
 // the 256 nearest has.
 func generationOf(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
 	// Bounded by ctx (a sweep's sweep_timeout_seconds): a hung git ends with it.
-	if err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run(); err != nil {
+	if err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		return "", nil // nothing published
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef, "--").Output()
+	out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef, "--").Output()
 	if err != nil {
 		return "", fmt.Errorf("project %s: list the history of %s: %w", p.name, publishedRef, err)
 	}
@@ -1117,7 +1117,7 @@ func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string,
 	if err := receiveObjects(repo, objects); err != nil {
 		return err
 	}
-	if out, err := exec.Command("git", "-C", repo, "update-ref", "refs/pipeline/exec", commit).CombinedOutput(); err != nil {
+	if out, err := sessionCommand("git", "-C", repo, "update-ref", "refs/pipeline/exec", commit).CombinedOutput(); err != nil {
 		return usageError{fmt.Errorf("exec -commit: %s is not a commit the client sent: %v: %s", commit, err, strings.TrimSpace(string(out)))}
 	}
 	// The shared mirrors' objects the candidate borrows stay pinned while it
@@ -1154,10 +1154,10 @@ func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string,
 // initBorrowing creates a bare repository whose object store borrows from
 // objects (an alternate): it holds only what is added to it.
 func initBorrowing(repo, objects string) error {
-	if out, err := exec.Command("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
+	if out, err := sessionCommand("git", "init", "-q", "--bare", repo).CombinedOutput(); err != nil {
 		return fmt.Errorf("init %s: %w: %s", repo, err, out)
 	}
-	if out, err := exec.Command("git", "-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true").CombinedOutput(); err != nil {
+	if out, err := sessionCommand("git", "-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true").CombinedOutput(); err != nil {
 		return fmt.Errorf("configure %s: %w: %s", repo, err, out)
 	}
 	if objects == "" {
@@ -1250,7 +1250,7 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, plain.Path, plain.Args[1:]...)
+	cmd := sessionCommandContext(ctx, plain.Path, plain.Args[1:]...)
 	cmd.Env, cmd.Dir = plain.Env, plain.Dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

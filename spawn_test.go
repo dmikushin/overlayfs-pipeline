@@ -6,15 +6,31 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
-// spawnFiles are the sources whose child processes run on behalf of a
-// client (requests, supervisors, train phases, worktree helpers, git on
-// client data). Every child they start leads a session of its own, so a
+// Every child a source of this package starts leads a session of its own, so a
 // kill(0) by a project's code (or by anything it starts) never reaches the
 // daemon, a supervisor or whoever started them.
-var spawnFiles = []string{"daemon.go", "supervisor.go", "worktree.go", "train.go", "publication.go", "modules.go"}
+// Every non-test Go source of the package is checked (spawnSources).
+func spawnSources(t *testing.T) []string {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, "_test.go") {
+			out = append(out, f)
+		}
+	}
+	if len(out) < 15 {
+		t.Fatalf("only %d sources found (%v); run from the package directory", len(out), out)
+	}
+	return out
+}
 
 // spawnExceptions: "file:function:variable" -> why that child may share its
 // parent's process group. None is expected; each entry needs its reason here.
@@ -27,9 +43,15 @@ var spawnExceptions = map[string]string{}
 //     with Setsid: true in the same function (at least once per command);
 //   - every syscall.SysProcAttr literal sets Setsid: true (no later
 //     assignment can drop it);
-//   - every os.ProcAttr literal sets Sys (so the rule above applies to it).
+//   - every os.ProcAttr literal sets Sys (so the rule above applies to it);
+//   - a SysProcAttr copied from another command (x.SysProcAttr =
+//     y.SysProcAttr) counts only if y's is proven.
 func TestSpawnsLeadSessions(t *testing.T) {
-	for _, problem := range spawnProblems(t, spawnFiles) {
+	t.Logf("allow-list: %d exceptions", len(spawnExceptions))
+	for key, why := range spawnExceptions {
+		t.Logf("allowed without Setsid: %s: %s", key, why)
+	}
+	for _, problem := range spawnProblems(t, spawnSources(t)) {
 		t.Error(problem)
 	}
 }
@@ -61,6 +83,7 @@ func spawnProblems(t *testing.T, files []string) []string {
 			commands := map[string][]token.Pos{} // variable -> exec.Command assignments
 			sessions := map[string]int{}         // variable -> SysProcAttr literals with Setsid
 			assigned := map[ast.Expr]bool{}
+			var copies [][2]string // {to, from} SysProcAttr copies
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				as, ok := n.(*ast.AssignStmt)
 				if !ok {
@@ -79,6 +102,15 @@ func spawnProblems(t *testing.T, files []string) []string {
 					if sel, ok := as.Lhs[i].(*ast.SelectorExpr); ok && sel.Sel.Name == "SysProcAttr" {
 						id, _ := sel.X.(*ast.Ident)
 						lit := literal(rhs)
+						from, copied := rhs.(*ast.SelectorExpr)
+						if copied && from.Sel.Name == "SysProcAttr" && id != nil {
+							// A copy of another command's attributes: proven
+							// if that command's are (resolved below).
+							if src, ok := from.X.(*ast.Ident); ok {
+								copies = append(copies, [2]string{id.Name, src.Name})
+								return true
+							}
+						}
 						switch {
 						case id == nil:
 							problems = append(problems, fmt.Sprintf("%s: SysProcAttr set on a non-variable", fset.Position(sel.Pos())))
@@ -97,6 +129,11 @@ func spawnProblems(t *testing.T, files []string) []string {
 				}
 				return true
 			})
+			for _, c := range copies {
+				if sessions[c[1]] > 0 {
+					sessions[c[0]]++
+				}
+			}
 			for variable, calls := range commands {
 				key := name + ":" + fn.Name.Name + ":" + variable
 				if _, ok := spawnExceptions[key]; ok {
