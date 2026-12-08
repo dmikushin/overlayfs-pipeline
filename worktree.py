@@ -37,6 +37,7 @@ DIR (default <root>/.overlayfs-pipeline-wt-<uid>/<project>), --fuse BINARY
 (default: fuse-overlayfs from PATH; it must pass the rename/unlink self-test).
 """
 import argparse
+import base64
 import collections
 import concurrent.futures
 import datetime
@@ -71,6 +72,44 @@ LOCK_REASON = 'overlay worktree managed by overlayfs-pipeline: remove it with `b
 MAX_DEPTH = 32
 MAX_DELTA_FRACTION = 0.05
 OPAQUE = '.wh..wh..opq'
+# R8: a worktree's shadow (its non-ignored changes and index as git objects in
+# the project's service-private repository, Chain.private_repo()) and the per-uid
+# directory where the client stages it.
+SHADOW_REF = 'refs/overlayfs-pipeline/shadow/'
+SHADOW_TRIES = 5
+SHADOW_GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='overlayfs-pipeline', GIT_AUTHOR_EMAIL='overlayfs-pipeline@localhost',
+                      GIT_COMMITTER_NAME='overlayfs-pipeline', GIT_COMMITTER_EMAIL='overlayfs-pipeline@localhost')
+SHADOW_NOT_COVERED = 'ignored files (e.g. .env) are not in the shadow; build outputs are rebuildable and not kept'
+
+
+def shadow_root(root, uid, project):
+    return os.path.join(root, f'.overlayfs-pipeline-shadow-{uid}', project)
+
+
+def openat2_beneath(dirfd, path, flags):
+    """openat2(2) of PATH relative to DIRFD (None: PATH is absolute, resolved
+    from /) with RESOLVE_NO_SYMLINKS, and RESOLVE_BENEATH for a relative
+    PATH: no symlink component, no '..' out of DIRFD, no absolute path."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    class OpenHow(ctypes.Structure):
+        _fields_ = [('flags', ctypes.c_uint64), ('mode', ctypes.c_uint64), ('resolve', ctypes.c_uint64)]
+    resolve = 0x04 | (0 if dirfd is None else 0x08)  # RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH
+    how = OpenHow(flags, 0, resolve)
+    fd = libc.syscall(437, -100 if dirfd is None else dirfd, os.fsencode(path), ctypes.byref(how),
+                      ctypes.sizeof(how))  # SYS_openat2, AT_FDCWD
+    if fd < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, f'openat2 {path}: {os.strerror(e)} (no symlink component, nothing outside its directory)')
+    return fd
+
+
+def shadow_ref(uid, name):
+    """One namespace per uid: two users' worktrees of one name never share a ref."""
+    return f'{SHADOW_REF}{uid}/{name}'
+
+
 # Every file and directory of a layer carries the committer time of the
 # layer's own commit (as `git archive` does for an export): an import may then
 # serve a file from the chain only if that time is not older than the file's
@@ -762,6 +801,7 @@ class Chain:
         self.repo = env['WTP_REPO']
         self.private = env.get('WTP_PRIVATE_REPO', '')
         self.shadow_max_bytes = int(env.get('WTP_SHADOW_MAX_BYTES') or 0) or (8 << 30)
+        self.shadow_worktree_max_bytes = int(env.get('WTP_SHADOW_WORKTREE_MAX_BYTES') or 0) or (256 << 20)
         self.ref = env['WTP_REF']
         self.root = env['WTP_LAYERS']
         # E for the store's own state files (registry, store-op mark).
@@ -1499,6 +1539,7 @@ class Chain:
                  'store_losses': self.store_losses, 'project_state': self.project_state,
                  'test_free_bytes': self.test_free_bytes, 'worktrees_lost': self.worktrees_lost(),
                  'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes,
+                 'shadow_worktree_max_bytes': self.shadow_worktree_max_bytes,
                  'trash_bytes': self.trash_bytes(), 'discard_hours': self.discard_hours, 'last_sweep': self.last_sweep}]
 
     def worktrees_lost(self):
@@ -2447,6 +2488,285 @@ class Chain:
                 continue  # incomplete: never handed out (chain_for), rebuilt by ensure
             n = self.verify_view(self.lowers(c), c['oid'], recorded=self.top_gitlinks(c))
             out.append({'chain': cid, 'oid': c['oid'], 'depth': len(c['layers']), 'files': n, 'verify': 'ok'})
+        return out
+
+
+    # -- R8: shadows, in the service-private repository
+    def shadow_audit(self, name, event, **fields):
+        """The service's own record of shadow refusals (<layers>/shadow-audit.jsonl)."""
+        with open(os.path.join(self.root, 'shadow-audit.jsonl'), 'a') as f:
+            f.write(json.dumps({'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'uid': self.uid,
+                                'project': self.project, 'name': name, 'event': event, **fields},
+                               sort_keys=True) + '\n')
+
+    def shadow_refuse(self, name, why):
+        self.shadow_audit(name, 'shadow-refused', reason=why)
+        raise WtError(f'shadow of {name} refused: {why}')
+
+    @staticmethod
+    def shadow_tips(repo):
+        """ref -> (commit, Shadow-Bytes) of every shadow in REPO."""
+        out = run_git(repo, 'for-each-ref', '--format=%(refname)%00%(objectname)%00%(contents)%00', SHADOW_REF)
+        tips = {}
+        for rec in out.split('\0\n'):
+            parts = rec.split('\0')
+            if len(parts) < 3 or not parts[0]:
+                continue
+            trailers = dict(l.split(': ', 1) for l in parts[2].splitlines() if l.startswith('Shadow-') and ': ' in l)
+            tips[parts[0]] = (parts[1], int(trailers.get('Shadow-Bytes', 0) or 0))
+        return tips
+
+    def op_shadow(self, args):
+        """R8: store the peer's staged snapshot of worktree NAME
+        (<root>/.overlayfs-pipeline-shadow-<peer uid>/<project>/<name>.snap,
+        written by the client's `worktree shadow`) in the private repository
+        as refs/overlayfs-pipeline/shadow/<peer uid>/<name>, and push that ref
+        to every remote of the canonical repository when it changed.
+
+        The staging directory belongs to the client, so nothing in it is
+        trusted: it must be owned by the peer uid, the manifest must name this
+        uid, project and worktree, every staged file is named by a bare
+        decimal entry name (one component, no '/', opened O_NOFOLLOW relative
+        to the data directory: it cannot resolve outside it) and is copied
+        into a service-owned file before hashing; paths are checked as tree
+        paths. Anything else is refused whole and audited.
+
+        The commit: tree = the worktree's content (base + changes), parents =
+        [base, a commit of the index tree, the previous shadow] -- so a new
+        shadow is a fast-forward of the old one and is pushed without force.
+        Same content, index and metadata as the previous shadow: no commit,
+        no push."""
+        name = args.name or ''
+        if not NAME_RE.match(name):
+            raise WtError(f'shadow: bad name {name!r}')
+        lock = self.private_lock()
+        try:
+            return self.store_shadow(name)
+        finally:
+            os.close(lock)
+
+    def store_shadow(self, name):
+        """op_shadow's work; the caller holds private_lock."""
+        snap = os.path.join(shadow_root(self.mount_root, self.uid, self.project), f'{name}.snap')
+        repo = self.private_repo()
+        ref = shadow_ref(self.uid, name)
+        try:
+            dfd = openat2_beneath(None, snap, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as e:
+            raise WtError(f'shadow: no staged snapshot of {name} at {snap}: {e.strerror}')
+        try:
+            if os.fstat(dfd).st_uid != self.uid:
+                self.shadow_refuse(name, f'{snap} is not owned by the requesting uid {self.uid}')
+            mfd = openat2_beneath(dfd, 'manifest.json', os.O_RDONLY | os.O_CLOEXEC)
+            with os.fdopen(mfd) as fh:
+                m = json.load(fh)
+            if (m.get('uid'), m.get('project'), m.get('name')) != (self.uid, self.project, name):
+                self.shadow_refuse(name, f'the manifest names uid {m.get("uid")} project {m.get("project")} worktree '
+                                         f'{m.get("name")}, the request uid {self.uid} project {self.project} worktree {name}')
+            files, index = m['files'], m['index']
+            staged = list(files.items()) + list(index.items())
+
+            def bad(rel, e, kind):
+                """Why entry E of KIND ('files' or 'index') is not well formed, or None."""
+                if not isinstance(e, dict):
+                    return 'not an object'
+                if kind == 'files' and 'link' in e:
+                    return None if isinstance(e['link'], str) and set(e) <= {'link'} else 'a link entry holds only a string target'
+                if kind == 'index' and e.get('mode') == '0':
+                    return None
+                if kind == 'index' and e.get('mode') == '160000':
+                    return None if re.fullmatch(r'[0-9a-f]{40}', str(e.get('oid'))) else f'gitlink oid {e.get("oid")!r}'
+                if kind == 'index' and e.get('mode') not in ('100644', '100755', '120000'):
+                    return f'mode {e.get("mode")!r}'
+                if kind == 'files' and not isinstance(e.get('mode'), int):
+                    return f'mode {e.get("mode")!r} is not an integer'
+                d, size = e.get('data'), e.get('size')
+                if not (isinstance(d, int) and 0 <= d < 1 << 30):
+                    return f'data {d!r} is not an entry of the staging directory (a bare decimal name)'
+                if not (isinstance(size, int) and size >= 0):
+                    return f'size {size!r}'
+                return None
+
+            for kind, group in (('files', files), ('index', index)):
+                for rel, e in group.items():
+                    check_tree_path(rel)
+                    why = bad(rel, e, kind)
+                    if why:
+                        self.shadow_refuse(name, f'manifest {kind} entry {rel!r}: {why}')
+            total = sum(int(e.get('size') or 0) for _, e in staged)
+            if total > self.shadow_worktree_max_bytes:
+                raise Refusal(f'shadow of {name}: {total} bytes, over shadow_worktree_max_bytes '
+                              f'{self.shadow_worktree_max_bytes}; refused whole (never truncated), the previous shadow '
+                              f'{ref} stays')
+            used = dir_bytes(repo)
+            if used + total > self.shadow_max_bytes:
+                raise Refusal(f'shadow of {name}: {total} bytes, with the private repository {repo} at {used} bytes over '
+                              f'shadow_max_bytes {self.shadow_max_bytes}; refused whole, the previous shadow {ref} stays')
+            tips = self.shadow_tips(repo)
+            base = self.resolve(m['base'])
+            data = openat2_beneath(dfd, 'data', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                with tempfile.TemporaryDirectory(dir=self.root, prefix='.shadow-') as tmp:
+                    copies = {}
+
+                    # The caps are charged from what is really stored: the
+                    # bytes copied for a staged file, the target's bytes for
+                    # a link (a manifest's sizes are the client's word).
+                    budget = min(self.shadow_worktree_max_bytes, self.shadow_max_bytes - used)
+                    charged = [0]
+
+                    def charge(rel, n):
+                        charged[0] += n
+                        if charged[0] > budget:
+                            self.shadow_refuse(name, f'{rel} brings the stored bytes to {charged[0]}, over the remaining budget '
+                                                     f'{budget} (shadow_worktree_max_bytes {self.shadow_worktree_max_bytes}, '
+                                                     f'shadow_max_bytes {self.shadow_max_bytes} with the private repository '
+                                                     f'at {used} bytes); refused '
+                                                     f'whole, the previous shadow {ref} stays')
+
+                    def blob(rel, e):
+                        """The oid of staged entry E, written into the private repository."""
+                        if 'link' in e:
+                            target = e['link'].encode()
+                            charge(rel, len(target))
+                            p = subprocess.run(['git', '-C', repo, 'hash-object', '-w', '--stdin'],
+                                               input=target, capture_output=True)
+                            if p.returncode:
+                                raise WtError(f'shadow: git hash-object of a link target failed: {p.stderr.decode().strip()}')
+                            return p.stdout.decode().strip()
+                        copy = os.path.join(tmp, f'f{len(copies)}')
+                        try:
+                            fd = openat2_beneath(data, str(e['data']), os.O_RDONLY | os.O_CLOEXEC)
+                        except OSError as err:
+                            self.shadow_refuse(name, f'staged {rel}: {err.strerror}')
+                        n = 0
+                        with os.fdopen(fd, 'rb') as src, open(copy, 'wb') as dst:
+                            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                                self.shadow_refuse(name, f'staged {rel} is not a regular file')
+                            while True:
+                                buf = src.read(min(1 << 20, max(1, budget - charged[0] - n + 1)))
+                                if not buf:
+                                    break
+                                dst.write(buf)
+                                n += len(buf)
+                                if charged[0] + n > budget:
+                                    break  # charged below: refused without reading the rest
+                        charge(rel, n)
+                        if n != e['size']:
+                            self.shadow_refuse(name, f'staged {rel} has {n} bytes, the manifest {e["size"]}')
+                        copies[copy] = rel
+                        return run_git(repo, 'hash-object', '-w', '--no-filters', copy).strip()
+
+                    def tree(entries, gone):
+                        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, f'index{len(copies)}-{len(entries)}'))
+                        run_git(repo, 'read-tree', base, env=env)
+                        drop = []
+                        for p in gone:
+                            drop += [x for x in run_git(repo, 'ls-files', '-z', '--', f':(literal){p}', env=env).split('\0') if x]
+                        # Mode 0 in --index-info removes the entry (a bare
+                        # repository refuses --force-remove: it needs a work tree).
+                        info = [f'0 {"0" * 40}\t{p}' for p in drop] + entries
+                        if info:
+                            run_git(repo, 'update-index', '-z', '--add', '--index-info', input='\0'.join(info) + '\0', env=env)
+                        return run_git(repo, 'write-tree', env=env).strip()
+
+                    work = []
+                    for rel, e in sorted(files.items()):
+                        mode = '120000' if 'link' in e else '100755' if int(e['mode']) & 0o111 else '100644'
+                        work.append(f'{mode} {blob(rel, e)}\t{rel}')
+                    wtree = tree(work, list(m['deleted']) + list(m['opaque']))
+                    idx = []
+                    for rel, e in sorted(index.items()):
+                        mode = str(e['mode'])
+                        if mode == '0':
+                            idx.append(f'0 {"0" * 40}\t{rel}')
+                        elif mode == '160000':
+                            if not re.fullmatch(r'[0-9a-f]{40}', str(e.get('oid'))):
+                                self.shadow_refuse(name, f'index gitlink {rel!r}: bad oid {e.get("oid")!r}')
+                            idx.append(f'160000 {e["oid"]}\t{rel}')
+                        elif mode in ('100644', '100755', '120000'):
+                            idx.append(f'{mode} {blob(rel, e)}\t{rel}')
+                        else:
+                            self.shadow_refuse(name, f'index entry {rel!r}: mode {mode!r}')
+                    itree = tree(idx, [])
+                    total = charged[0]  # what is stored, not what the manifest says
+            finally:
+                os.close(data)
+        finally:
+            os.close(dfd)
+        modes = {rel: oct(int(e['mode'])) for rel, e in files.items()
+                 if 'link' not in e and int(e['mode']) & 0o7777 not in (0o644, 0o755)}
+        meta = {'Shadow-Head': m['head'], 'Shadow-Base': base, 'Shadow-Modes': json.dumps(modes, sort_keys=True)}
+        prev = tips.get(ref, (None, 0))[0]
+        rec = {'name': name, 'ref': ref, 'repo': repo, 'base': base, 'bytes': total, 'files': len(files),
+               'deleted': len(m['deleted']), 'ignored': m['ignored'], 'pushed': [], 'push_errors': {}}
+        if prev:
+            old = run_git(repo, 'log', '-1', '--format=%T%n%P%n%B', prev).splitlines()
+            parents = old[1].split()
+            old_meta = dict(l.split(': ', 1) for l in old[2:] if l.startswith('Shadow-') and ': ' in l)
+            same = old[0] == wtree and len(parents) >= 2 and parents[0] == base and \
+                run_git(repo, 'rev-parse', parents[1] + '^{tree}').strip() == itree and \
+                all(old_meta.get(k) == v for k, v in meta.items())
+            if same:
+                rec.update(commit=prev, unchanged=True)
+                return [rec]
+        icommit = run_git(repo, 'commit-tree', itree, '-p', base, input=f'index of worktree {name}\n', env=SHADOW_GIT_ENV).strip()
+        msg = (f'shadow of worktree {name} (uid {self.uid})\n\n' + ''.join(f'{k}: {v}\n' for k, v in meta.items()) +
+               f'Shadow-Bytes: {total}\nShadow-Files: {len(files)}\nShadow-Deleted: {len(m["deleted"])}\n'
+               f'Shadow-Ignored: {m["ignored"]}\nShadow-Taken: {m["taken"]}\n')
+        commit = run_git(repo, 'commit-tree', wtree, '-p', base, '-p', icommit, *(['-p', prev] if prev else []),
+                         input=msg, env=SHADOW_GIT_ENV).strip()
+        run_git(repo, 'update-ref', ref, commit, prev or '0' * 40)
+        rec['commit'] = commit
+        for remote in self.git('remote').split():
+            url = self.git('remote', 'get-url', remote).strip()
+            p = subprocess.run(['git', '-C', repo, 'push', '-q', url, f'{ref}:{ref}'], capture_output=True, text=True)
+            if p.returncode:
+                rec['push_errors'][remote] = p.stderr.strip()
+            else:
+                rec['pushed'].append(remote)
+        return [rec]
+
+    def shadow_commit(self, name):
+        repo = self.private
+        if not os.path.isdir(repo):
+            return repo, None
+        p = subprocess.run(['git', '-C', repo, 'rev-parse', '--verify', '--quiet', shadow_ref(self.uid, name) + '^{commit}'],
+                           capture_output=True, text=True)
+        return repo, (p.stdout.strip() or None)
+
+    def op_shadowinfo(self, args):
+        """The peer's shadow of NAME: commit, age, bytes and trailers (the
+        private repository is the service's: clients ask through here)."""
+        repo, commit = self.shadow_commit(args.name or '')
+        if not commit:
+            return [{'name': args.name, 'ref': shadow_ref(self.uid, args.name), 'repo': repo, 'commit': None}]
+        lines = run_git(repo, 'log', '-1', '--format=%ct%n%B', commit).splitlines()
+        trailers = dict(l.split(': ', 1) for l in lines[1:] if l.startswith('Shadow-') and ': ' in l)
+        return [{'name': args.name, 'ref': shadow_ref(self.uid, args.name), 'repo': repo, 'commit': commit,
+                 'age_s': max(0, int(time.time()) - int(lines[0])), 'trailers': trailers}]
+
+    def op_shadowget(self, args):
+        """The peer's shadow of NAME for `worktree restore`: a header record,
+        then one record per path the worktree's content changes against the
+        base ('work') and per index entry that differs from the base
+        ('index'), blob contents base64-encoded."""
+        info = self.op_shadowinfo(args)[0]
+        commit = info['commit']
+        if not commit:
+            return [info]
+        repo = info['repo']
+        base, icommit = run_git(repo, 'rev-parse', commit + '^1', commit + '^2').split()
+        out = [info]
+        for kind, top in (('work', commit), ('index', icommit)):
+            recs = run_git(repo, 'diff-tree', '-r', '-z', '--no-renames', base, top).split('\0')
+            for i in range(0, len(recs) - 1, 2):
+                _, mode, _, oid, st = recs[i].lstrip(':').split()
+                r = {'kind': kind, 'path': recs[i + 1], 'mode': mode, 'oid': oid, 'status': st}
+                if st != 'D' and mode != '160000':
+                    r['data'] = base64.b64encode(subprocess.run(['git', '-C', repo, 'cat-file', 'blob', oid],
+                                                                capture_output=True, check=True).stdout).decode()
+                out.append(r)
         return out
 
 
@@ -3566,6 +3886,12 @@ class Client:
         write_json(journal, {'name': name, 'worktree': wt, 'discard': discard, 'legacy': legacy, 'pid': os.getpid()})
         kill_at('remove-journaled')
         if state == 'mounted' and not discard:
+            # R8: a last shadow at unmount (checked clean above, so it records
+            # the final state; a failure never blocks the removal).
+            try:
+                self.take_shadow(name)
+            except (WtError, OSError) as e:
+                print(f'worktree: shadow of {name} at unmount failed: {e}', file=sys.stderr)
             test_barrier(name, 'remove-checked')  # test hook: writes after the first check
             # Decided on a frozen copy, as the reaper does: the first check
             # above ran on a live mount (its own record covers its steps).
@@ -3623,6 +3949,302 @@ class Client:
         if os.path.exists(self.op_journal(name, 'undeleting')):
             os.remove(self.op_journal(name, 'undeleting'))  # its worktree is gone
         os.remove(self.op_journal(name, 'removing'))
+
+    # -- R8: shadow snapshots of a worktree's changes
+    def ensure_shadow_dir(self):
+        """The caller's staging area, readable by the service's group (0750)."""
+        d = shadow_root(self.info['root'], os.getuid(), self.project)
+        for x in (os.path.dirname(d), d):
+            try:
+                os.mkdir(x, 0o750)
+            except FileExistsError:
+                pass
+            st = os.lstat(x)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o027:
+                raise WtError(f'{x} must be a directory owned by uid {os.getuid()} without group or other write; '
+                              f'it is mode {oct(st.st_mode & 0o7777)} owned by uid {st.st_uid}; no shadow staged there')
+        return d
+
+    @staticmethod
+    def upper_changes(top):
+        """What an upper changes, read from the upper itself: files and
+        symlinks it holds, paths it whites out, directories it makes opaque
+        (the top-level .git pointer is not a change)."""
+        files, deleted, opaque = [], [], []
+        for dirpath, dirnames, filenames in os.walk(top):
+            rel = os.path.relpath(dirpath, top)
+            rel = '' if rel == '.' else rel
+            try:
+                xattrs = os.listxattr(dirpath, follow_symlinks=False)
+            except OSError:
+                xattrs = []
+            if rel and (OPAQUE in filenames or any(x.endswith('opaque') for x in xattrs)):
+                opaque.append(rel)
+            for n in dirnames + filenames:
+                p = f'{rel}/{n}' if rel else n
+                if n == OPAQUE or p == '.git':
+                    continue
+                if n.startswith('.wh.'):
+                    deleted.append(f'{rel}/{n[4:]}' if rel else n[4:])
+                    continue
+                st = os.lstat(os.path.join(dirpath, n))
+                if stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
+                    deleted.append(p)
+                elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    files.append(p)
+        return files, deleted, opaque
+
+    def stage_file(self, name, full, dst):
+        """Copy FULL to DST whole: its size, mtime, ctime and inode are read
+        before and after the copy, and the copy is repeated until they agree
+        (SHADOW_TRIES), so a file written meanwhile is staged either as it was
+        or as it became, never torn. {'vanished': True} for a file deleted
+        meanwhile; {'link': target} for a symlink."""
+        for _ in range(SHADOW_TRIES):
+            try:
+                st1 = os.lstat(full)
+                key = (st1.st_size, st1.st_mtime_ns, st1.st_ctime_ns, st1.st_ino, st1.st_mode)
+                if stat.S_ISLNK(st1.st_mode):
+                    target = os.readlink(full)
+                    st2 = os.lstat(full)
+                    if key == (st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns, st2.st_ino, st2.st_mode):
+                        return {'link': target}
+                    continue
+                copied = 0
+                with open(os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), 'rb') as src, \
+                        open(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o640), 'wb') as out:
+                    first = True
+                    while True:
+                        buf = src.read(1 << 16)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        copied += len(buf)
+                        if first:
+                            first = False
+                            test_barrier(name, 'shadow-copying')  # test hook: a write during the copy
+                st2 = os.lstat(full)
+            except FileNotFoundError:
+                return {'vanished': True}
+            if key == (st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns, st2.st_ino, st2.st_mode) and copied == st2.st_size:
+                return {'size': copied, 'mode': st2.st_mode & 0o7777}
+        raise Refusal(f'{full} changed during each of {SHADOW_TRIES} copies; no shadow taken now '
+                      '(the previous one stays)')
+
+    @holding_name_lock(60)
+    def shadow(self, name):
+        return self.take_shadow(name)
+
+    def gitlinks(self, wt):
+        """Paths of the worktree's gitlinks (submodules), from its index only."""
+        out = set()
+        for rec in self.git('ls-files', '-s', '-z', cwd=wt).split('\0'):
+            if rec.startswith('160000 '):
+                out.add(rec.split('\t', 1)[1])
+        return out
+
+    def index_changes(self, wt, base, tmp, staged):
+        """The worktree's index where it differs from BASE (`git diff-index
+        --cached`: the index against a tree, no walk of the worktree), each
+        staged blob copied out of the user's repository into TMP/data."""
+        out = {}
+        recs = self.git('diff-index', '--cached', '-z', '--no-renames', base, cwd=wt).split('\0')
+        for i in range(0, len(recs) - 1, 2):
+            _, mode, _, oid, st = recs[i].lstrip(':').split()
+            rel = recs[i + 1]
+            if st == 'D':
+                out[rel] = {'mode': '0'}
+            elif mode == '160000':
+                out[rel] = {'mode': mode, 'oid': oid}
+            else:
+                data = subprocess.run(['git', '-C', wt, 'cat-file', 'blob', oid], capture_output=True, check=True).stdout
+                n = staged[0]
+                staged[0] += 1
+                with open(os.path.join(tmp, 'data', str(n)), 'wb') as fh:
+                    fh.write(data)
+                out[rel] = {'mode': mode, 'size': len(data), 'data': n}
+        return out
+
+    def take_shadow(self, name):
+        """R8: the worktree's non-ignored changed and untracked files and its
+        deletions, taken from its upper (exactly the set of changes), filtered
+        by `git check-ignore --stdin` on those paths only, plus its index
+        where it differs from the base; staged in a temporary directory, then
+        renamed to <name>.snap and stored by the service. A path git cannot
+        store is skipped and reported per path (a nested repository's .git,
+        a file inside a gitlink); a file deleted meanwhile is skipped and
+        reported as vanished."""
+        m = self.meta(name)
+        if m is None:
+            raise WtError(f'no worktree {name}')
+        wt = self.wt_path(name)
+        state = self.mount_state(wt)
+        if state != 'mounted':
+            return {'name': name, 'shadow': None, 'skipped': f'not mounted ({state}): its ignore rules cannot be read'}
+        top = os.path.join(self.upper_dir(name), 'upper')
+        files, deleted, opaque = self.upper_changes(top)
+        links = self.gitlinks(wt)
+        skipped = {}
+
+        def why_not(p):
+            parts = p.split('/')
+            if '.git' in parts:
+                return 'nested repository metadata (.git)'
+            for i in range(1, len(parts)):
+                if '/'.join(parts[:i]) in links:
+                    return f'inside gitlink {"/".join(parts[:i])} (its own repository holds it)'
+            return None
+
+        for group in (files, deleted, opaque):
+            keep = []
+            for p in group:
+                why = why_not(p)
+                if why:
+                    skipped[p] = why
+                else:
+                    keep.append(p)
+            group[:] = keep
+        ignored = set()
+        if files:
+            p = subprocess.run(['git', '-C', wt, 'check-ignore', '--stdin', '-z'], input='\0'.join(files) + '\0',
+                               capture_output=True, text=True)
+            if p.returncode not in (0, 1):
+                raise WtError(f'git check-ignore in {wt} failed ({p.returncode}): {p.stderr.strip()}')
+            ignored = {x for x in p.stdout.split('\0') if x}
+        todo = [x for x in files if x not in ignored]
+        size = 0
+        for rel in todo:
+            try:
+                size += os.lstat(os.path.join(top, rel)).st_size
+            except FileNotFoundError:
+                pass
+        cap = int(self.info.get('shadow_worktree_max_bytes') or 0)
+        if cap and size > cap:
+            raise Refusal(f'shadow of {name}: {size} bytes of changes, over shadow_worktree_max_bytes {cap}; refused whole '
+                          '(never truncated), the previous shadow stays')
+        head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
+        d = self.ensure_shadow_dir()
+        tmp = tempfile.mkdtemp(prefix=f'{name}.tmp-', dir=d)
+        vanished = []
+        try:
+            os.chmod(tmp, 0o750)
+            os.mkdir(os.path.join(tmp, 'data'), 0o750)
+            staged, n = {}, [0]
+            for rel in todo:
+                e = self.stage_file(name, os.path.join(top, rel), os.path.join(tmp, 'data', str(n[0])))
+                if e.get('vanished'):
+                    vanished.append(rel)
+                    continue
+                if 'size' in e:
+                    e['data'] = n[0]
+                    n[0] += 1
+                staged[rel] = e
+            index = self.index_changes(wt, m['base'], tmp, n)
+            write_json(os.path.join(tmp, 'manifest.json'),
+                       {'uid': os.getuid(), 'project': self.project, 'name': name, 'base': m['base'], 'head': head,
+                        'files': staged, 'index': index, 'deleted': sorted(deleted), 'opaque': sorted(opaque),
+                        'ignored': len(ignored), 'taken': datetime.datetime.now().isoformat(timespec='seconds')})
+            os.chmod(os.path.join(tmp, 'manifest.json'), 0o640)
+            final = os.path.join(d, f'{name}.snap')
+            if os.path.lexists(final):
+                shutil.rmtree(final)  # stored already: the service consumed it under this name lock
+            os.rename(tmp, final)
+            fsync_dir(d)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        self.sync_engine_refs(name, wt)
+        rec = self.svc('shadow', name=name)[0]
+        rec.update(vanished=vanished, skipped=skipped)
+        if not rec.get('unchanged'):
+            self.audit('shadow', **rec)
+        return rec
+
+    def shadow_info(self, name):
+        """The caller's shadow of NAME, from the service: None without one."""
+        rec = self.svc('shadowinfo', name=name)[0]
+        return rec if rec.get('commit') else None
+
+    @holding_name_lock(60)
+    def restore_from_shadow(self, name):
+        """R8: recreate worktree NAME, lost with the store, from the canonical
+        chain of its base plus its shadow: the shadow's files are written into
+        the new view with their exact modes and its deletions applied; HEAD is
+        put back to the recorded commit when this repository has it, then the
+        index as it was stored. Ignored files and build outputs are not in the
+        shadow."""
+        recs = self.svc('shadowget', name=name)
+        hdr = recs[0]
+        if not hdr.get('commit'):
+            # The engine refs rebuild a git registration over an existing
+            # upper; with the upper gone they hold no files to rebuild from.
+            raise WtError(f'no shadow snapshot {hdr["ref"]} in {hdr["repo"]}: worktree {name} cannot be restored '
+                          f'(its upper is gone and its changes were never stored; `worktree create {name}` starts it afresh)')
+        if self.meta(name) is not None or os.path.exists(self.upper_dir(name)):
+            raise WtError(f'worktree {name} exists ({self.upper_dir(name)}); restore only recreates a worktree '
+                          'whose upper is gone')
+        for n, path, *_ in self.lost():
+            if n == name:
+                self.git('worktree', 'unlock', path, check=False)
+                self.git('worktree', 'remove', '--force', path, check=False)
+                self.git('worktree', 'prune')
+                if os.path.isdir(path) and not os.path.ismount(path) and not os.listdir(path):
+                    os.rmdir(path)  # the bare mountpoint the loss left
+        info = hdr['trailers']
+        base = info['Shadow-Base']
+        modes = json.loads(info.get('Shadow-Modes') or '{}')
+        wt, _, _ = self.create(name, base)
+        written = removed = 0
+        index = []
+        for r in recs[1:]:
+            path, mode = r['path'], r['mode']
+            check_tree_path(path)
+            if r['kind'] == 'index':
+                if r['status'] == 'D':
+                    index.append(f'0 {"0" * 40}\t{path}')
+                elif mode == '160000':
+                    index.append(f'160000 {r["oid"]}\t{path}')
+                else:
+                    oid = subprocess.run(['git', '-C', wt, 'hash-object', '-w', '--stdin'], input=base64.b64decode(r['data']),
+                                         capture_output=True, check=True).stdout.decode().strip()
+                    index.append(f'{mode} {oid}\t{path}')
+                continue
+            full = os.path.join(wt, path)
+            if r['status'] == 'D':
+                if os.path.lexists(full):
+                    os.unlink(full)
+                removed += 1
+                continue
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            if os.path.lexists(full):
+                os.unlink(full)
+            blob = base64.b64decode(r['data'])
+            if mode == '120000':
+                os.symlink(blob.decode(), full)
+            else:
+                with open(full, 'wb') as fh:
+                    fh.write(blob)
+                os.chmod(full, int(modes[path], 8) if path in modes else 0o755 if mode == '100755' else 0o644)
+            written += 1
+        head = info.get('Shadow-Head', '')
+        head_restored = bool(head) and \
+            subprocess.run(['git', '-C', wt, 'cat-file', '-e', head + '^{commit}'], capture_output=True).returncode == 0
+        if head_restored:
+            self.git('reset', '-q', '--soft', head, cwd=wt)
+        # The index as stored: the base's entries plus the stored differences.
+        self.git('read-tree', base, cwd=wt)
+        if index:
+            self.git('update-index', '-z', '--add', '--index-info', input='\0'.join(index) + '\0', cwd=wt)
+        self.git('update-index', '-q', '--refresh', cwd=wt, check=False)
+        rec = {'name': name, 'worktree': wt, 'shadow': hdr['commit'], 'base': base, 'written': written, 'deleted': removed,
+               'index_entries': len(index), 'head': head if head_restored else base,
+               'head_missing': None if head_restored else f'{head} is not in this repository; HEAD stays at the base',
+               'build_outputs_lost': int(info.get('Shadow-Ignored', 0)), 'taken': info.get('Shadow-Taken'),
+               'not_covered': SHADOW_NOT_COVERED,
+               'restored_from': f'shadow {hdr["commit"][:12]}, taken {info.get("Shadow-Taken")}'}
+        self.audit('restore', **rec)
+        self.sync_engine_refs(name, wt)
+        return rec
 
     def status(self, name):
         m = self.meta(name) or {}
@@ -3700,6 +4322,18 @@ class Client:
             rec['head'] = self.git('rev-parse', '--short=12', 'HEAD', cwd=wt).strip()
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
         rec['trash_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'trash'))
+        try:
+            sh = self.shadow_info(name)
+        except WtError as e:
+            sh, rec['shadow_error'] = None, str(e)
+        rec['shadow_age_s'] = sh['age_s'] if sh else None
+        rec['shadow_bytes'] = int(sh['trailers'].get('Shadow-Bytes', 0)) if sh else None
+        try:
+            snap = os.path.join(shadow_root(self.info['root'], os.getuid(), self.project), f'{name}.snap')
+            rec['shadow_checked_s'] = max(0, int(time.time() - os.lstat(snap).st_mtime))
+        except OSError:
+            rec['shadow_checked_s'] = None
+        rec['shadow_not_covered'] = SHADOW_NOT_COVERED
         rec['engine_state_repo'] = self.info.get('private_repo')
         info = self.engine_info(name)
         if info:
@@ -5215,7 +5849,7 @@ class Client:
                 if action == 'remount':
                     entry['result'] = self.recover(name)
                 elif action == 'restore':
-                    entry['result'] = {k: v for k, v in self.restore(name).items()
+                    entry["result"] = {k: v for k, v in self.restore_from_engine_refs(name).items()
                                        if k in ('as_of', 'head', 'lost', 'refs_changed_after')}
                 elif action == 'rechain':
                     entry['result'] = self.remount(name, rechain=True)
@@ -5297,9 +5931,11 @@ class Client:
                                                                       'OVERLAYFS_PIPELINE_WT_UPPERS') if os.environ.get(k))
         units = []
         for suffix, args, every in (('mounts', 'reap --mounts-only --apply', mounts_interval),
-                                    ('gitstate', 'gitstate --all', gitstate_interval), ('', 'reap --apply', interval)):
+                                    ('gitstate', 'gitstate --all', gitstate_interval),
+                                    ('shadow', 'shadow --all', mounts_interval), ('', 'reap --apply', interval)):
             unit = f'overlayfs-pipeline-reap-{self.project}' + (f'-{suffix}' if suffix else '')
-            what = {'mounts': 'mount watcher', 'gitstate': 'engine git state sync'}.get(suffix, 'worktree reaper')
+            what = {'mounts': 'mount watcher', 'gitstate': 'engine git state sync',
+                    'shadow': 'worktree shadow snapshots'}.get(suffix, 'worktree reaper')
             service = (f'[Unit]\nDescription=overlayfs-pipeline {what} ({self.project})\n\n[Service]\nType=oneshot\n'
                        f'WorkingDirectory={self.repo}\n{env}'
                        f'TimeoutStartSec={"50s" if suffix else "30min"}\n'
@@ -5328,7 +5964,7 @@ class Client:
         if admin is None:
             if self.engine_info(name):
                 # gpt GS-A: the registration is restorable; recover does it.
-                rec = self.restore(name)
+                rec = self.restore_from_engine_refs(name)
                 return f'restored from the engine state as of {rec["as_of"]} (lost: {[c[:12] for c in rec["lost"]]})'
             raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it) and no engine state; '
                           f'nothing to recover: worktree remove --discard {name}')
@@ -5379,6 +6015,18 @@ class Client:
 
     @holding_name_lock(60)
     def restore(self, name, at=None):
+        """`worktree restore NAME`, saying which source it used
+        (restored_from): with the upper gone (a store loss), the worktree is
+        recreated from its shadow (R8; refused without one); with the upper
+        there, its git registration is rebuilt from its engine refs."""
+        if self.meta(name) is None and not os.path.exists(self.upper_dir(name)):
+            return self.restore_from_shadow(name)
+        rec = self.restore_from_engine_refs(name, at=at)
+        rec['restored_from'] = f'engine refs, as of {rec.get("as_of")}'
+        return rec
+
+    @holding_name_lock(60)
+    def restore_from_engine_refs(self, name, at=None):
         """Rebuild the git registration of worktree NAME (its admin directory
         <repo>/.git/worktrees/<id>: gitdir, commondir, HEAD, lock,
         refs/worktree/*, a fresh index) from its engine refs when the admin
@@ -7072,6 +7720,8 @@ def client_main(argv):
                    help='re-create NAME from a parked discard: the one with TIMESTAMP (as worktree ls prints it), '
                         'default the newest')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
+    p = sub.add_parser('shadow', help='store the non-ignored changes and index as refs/overlayfs-pipeline/shadow/UID/NAME')
+    p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
     p.add_argument('--gitstate-interval', default='5min', help='engine git state sync period (default 5min)')
@@ -7244,6 +7894,17 @@ def client_main(argv):
             for rel in c.undelete(args.name, args.paths, orphan=args.orphan, version=args.version):
                 print(rel)
             return 0
+        elif args.cmd == 'shadow':
+            if bool(args.all) == bool(args.name):
+                raise WtError('shadow takes either NAME or --all')
+            failed = 0
+            for n in (c.names() if args.all else [args.name]):
+                try:
+                    print(json.dumps(c.shadow(n), sort_keys=True), flush=True)
+                except (WtError, OSError) as e:  # one worktree never stops --all
+                    failed += 1
+                    print(json.dumps({'name': n, 'error': str(e)}, sort_keys=True), flush=True)
+            return 1 if failed else 0
         elif args.cmd == 'orphan-discard':
             c.discard_orphan(args.orphan)
             print(f'discarded {args.orphan}')

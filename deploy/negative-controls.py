@@ -779,6 +779,29 @@ MUTANTS = {
     'quota_status_silent': ('durable.go', '\tif !enabled {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', '\tif !enabled && false {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', ['review_b9_quota_mount_precondition']),
     'dur_mirror_no_fsync': ('modules.go', '\t\t\t\t{"-C", mirror, "config", "core.fsync", gitFsync},\n', '', ['review_b9_mirror_fsync']),
     'r5_lost_not_recorded': ('worktree.go', "\t\t\tif err := recordWorktreeLost(cfg, name, uid, wtName); err != nil {", "\t\t\tif err := error(nil); err != nil {", ['r5_stale_registration_unpins']),
+    # R8 shadow snapshots.
+    'shadow_no_recheck': ('worktree.py', "            if key == (st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns, st2.st_ino, st2.st_mode) and copied == st2.st_size:", "            if True:", ['shadow_file_written_during_snapshot']),
+    'shadow_no_deletions': ('worktree.py', "info = [f'0 {\"0\" * 40}\\t{p}' for p in drop] + entries", "info = entries", ['shadow_survives_store_loss']),
+    'shadow_keeps_ignored': ('worktree.py', "        todo = [x for x in files if x not in ignored]", "        todo = list(files)", ['shadow_survives_store_loss']),
+    'shadow_no_push': ('worktree.py', "        for remote in self.git('remote').split():", "        for remote in []:", ['shadow_survives_store_loss']),
+    'shadow_not_periodic': ('worktree.py', "\n                                    ('shadow', 'shadow --all', mounts_interval),", "", ['shadow_survives_store_loss']),
+    'restore_no_refusal': ('worktree.py', "        if not hdr.get('commit'):\n            # The engine refs rebuild", "        if False:\n            # The engine refs rebuild", ['shadow_restore_refused_without_snapshot']),
+    'restore_keeps_deleted': ('worktree.py', "                if os.path.lexists(full):\n                    os.unlink(full)\n                removed += 1", "                removed += 1", ['shadow_survives_store_loss']),
+    # R8 review SH-1..SH-4 and the private repository.
+    'shadow_data_unchecked': ('worktree.py', "                if not (isinstance(d, int) and 0 <= d < 1 << 30):\n                    return f'data", "                if False:\n                    return f'data", ['shadow_manifest_confined']),
+    'shadow_vanished_fatal': ('worktree.py', "            except FileNotFoundError:\n                return {'vanished': True}", "            except KeyError:\n                return {'vanished': True}", ['shadow_vanished_nested_and_gitlink']),
+    'shadow_no_gitlink_skip': ('worktree.py', "                if '/'.join(parts[:i]) in links:", "                if False:", ['shadow_vanished_nested_and_gitlink']),
+    'shadow_no_nested_skip': ('worktree.py', "            if '.git' in parts:\n                return 'nested", "            if False:\n                return 'nested", ['shadow_vanished_nested_and_gitlink']),
+    'shadow_index_lost': ('worktree.py', "        if index:\n            self.git('update-index', '-z', '--add', '--index-info'", "        if False:\n            self.git('update-index', '-z', '--add', '--index-info'", ['shadow_restore_index_and_modes']),
+    'shadow_modes_lost': ('worktree.py', "int(modes[path], 8) if path in modes else ", "", ['shadow_restore_index_and_modes']),
+    'shadow_always_commits': ('worktree.py', "            if same:\n                rec.update(commit=prev, unchanged=True)", "            if False:\n                rec.update(commit=prev, unchanged=True)", ['shadow_unchanged_no_commit']),
+    'shadow_not_fast_forward': ('worktree.py', "*(['-p', prev] if prev else [])", "*([])", ['shadow_unchanged_no_commit']),
+    'shadow_in_canonical': ('worktree.py', "        repo = self.private_repo()\n        ref = shadow_ref(self.uid, name)", "        repo = self.repo\n        ref = shadow_ref(self.uid, name)", ['shadow_survives_store_loss']),
+    # R8 re-review SH-5, SH-6.
+    'shadow_link_uncharged': ('worktree.py', "                            charge(rel, len(target))\n", "", ['shadow_manifest_confined']),
+    'shadow_entry_unvalidated': ('worktree.py', "                    if why:\n                        self.shadow_refuse(name, f'manifest {kind} entry", "                    if False:\n                        self.shadow_refuse(name, f'manifest {kind} entry", ['shadow_manifest_confined']),
+    # Ruling 2026-12-08: restore says which source it used.
+    'restore_source_unsaid': ('worktree.py', "        rec['restored_from'] = f'engine refs, as of {rec.get(\"as_of\")}'\n", "", ['shadow_restore_says_engine_refs']),
 }
 
 

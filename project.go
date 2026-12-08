@@ -99,6 +99,10 @@ type worktreeSpec struct {
 	// its trash parked under <uppers>/.discarded (`worktree undelete NAME
 	// --discarded`); unset: 24; 0: kept until removed by hand.
 	DiscardHours *float64 `yaml:"discard_hours"`
+	// ShadowWorktreeMaxBytes caps one worktree's shadow (R8: its changes and
+	// index in the private repository), "" : 256 MiB; a larger shadow is
+	// refused whole, never truncated.
+	ShadowWorktreeMaxBytes string `yaml:"shadow_worktree_max_bytes"`
 }
 
 type landingSpec struct {
@@ -268,6 +272,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		}
 		if w.DiscardHours != nil && *w.DiscardHours < 0 {
 			problems = append(problems, "worktree.discard_hours must not be negative (0: kept forever; unset: 24)")
+		}
+		if w.ShadowWorktreeMaxBytes != "" {
+			if _, err := parseSize(w.ShadowWorktreeMaxBytes); err != nil {
+				problems = append(problems, fmt.Sprintf("worktree.shadow_worktree_max_bytes: %v", err))
+			}
 		}
 		if w.TrashHours < 0 {
 			problems = append(problems, "worktree.trash_hours must not be negative (0: the default, 24)")
