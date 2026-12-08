@@ -605,7 +605,7 @@ func TestSettingsAreDocumented(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	doc, err := os.ReadFile(filepath.Join(root, "skills", "overlayfs-pipeline", "SKILL.md"))
+	doc, err := os.ReadFile(filepath.Join(root, "..", "..", "skills", "overlayfs-pipeline", "SKILL.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
