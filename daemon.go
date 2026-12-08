@@ -321,6 +321,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	startRegistrationWatch(ctx, cfg)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
 	sweepExecDirs(cfg)
@@ -542,17 +543,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	// An up request's declared mounts are checked here, outside any request
 	// namespace, where root's ownership is visible as uid 0 (inside, every
 	// unmapped owner looks the same): the child then reads the same bytes.
-	// `wtchain -op seen` clears a registration's stale-registration report:
-	// only the owner's reaper pass may send it, told apart from the owner's
-	// other processes (same uid) by its cgroup, the root-owned reaper unit's
-	// (reaper.go, reaperPassPeer).
-	if req.Argv[0] == "wtchain" && flagValue(req.Argv[1:], "op") == "seen" {
-		if err := reaperPassPeer(cfg, cred); err != nil {
-			log.Warn("client request refused", "argv", req.Argv, "error", err)
-			reply(controlReply{Exit: exitUsage, Error: err.Error()})
-			return
-		}
-	}
 	if req.Argv[0] == "up" && len(files) > 3 {
 		if err := strictMountOwners(cfg, files); err != nil {
 			log.Warn("client request refused", "argv", req.Argv, "error", err)
@@ -573,7 +563,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	cmd := exec.Command(self, argv...)
 	// The worktree registry records who registered a worktree; the peer's
 	// uid comes from the kernel (SO_PEERCRED), never from the request.
-	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)))
+	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)), peerPIDEnv+"="+strconv.Itoa(int(cred.Pid)))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}

@@ -7,10 +7,8 @@ Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
-import pwd
 import re
 import fcntl
-import itertools
 import json
 import os
 from pathlib import Path
@@ -6288,22 +6286,16 @@ def worktree_reaper_timer(tmp):
     process holds, keeps a clean saved one whose upper changed within idle_reap_hours; registrations no pass
     has seen for 2 periods are listed as stale-registration (worktree ls, status) and nothing removes them;
     idle_reap_hours defaults to 24; a project without a worktree section is skipped.
-    Review of 8c82048e5685: RP-1 only the reaper unit's cgroup may report a pass (`wtchain -op seen`), and a pass
-    the owner blocks (its reaper lock held) marks nothing seen and is shown as `owner pass failed`; RP-2 a pass
-    over one uppers directory does not mark another (deleted) directory's registrations seen; RP-3 an ignored
-    file, a stash or a note inside a checked-out submodule keeps the worktree through a full pass."""
-    tag = f'wtreap{os.getpid()}'
-    me = pwd.getpwuid(os.getuid()).pw_name
-    # The reaper unit's cgroup here: a user scope the pass runs in (systemd-run --user --scope); in production
-    # /system.slice/NAME-reap@{user}.service (deploy/provision.sh).
-    # One scope per pass: a pass that remounts leaves the FUSE daemon in its scope.
-    cgroup = f'/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{tag}-*-{{user}}.scope'
-    passes = itertools.count()
+    Reviews of slice-reaper: staleness is the daemon's own watch (RP-4/RP-5): a registration whose mountpoint
+    is absent and mounted in no namespace for 2 periods is stale-registration whatever any client reports; `seen`
+    from any process is information only (owner-pass line); a pass blocked by the owner's lock reports
+    `failed`; no fsmonitor configured in the repository runs during the pass; RP-3 an ignored file, a stash or
+    a note inside a checked-out submodule keeps the worktree through a full pass."""
     subs = ('subclean', 'subign', 'substash', 'subnote')
     durable = ', '.join(['refs/heads/stashbase'] + [f'refs/heads/sb-{n}' for n in subs])
     # 0.001 h = 3.6 s: each worktree gets its state right after its create, before it is idle.
     f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.001\n  durable_refs: [{durable}]\n',
-                        settings={'worktree_reap_interval': 5, 'reaper_cgroup': cgroup})
+                        settings={'worktree_reap_interval': 5})
     holder = None
     stop = threading.Event()
     touched = []
@@ -6367,12 +6359,12 @@ def worktree_reaper_timer(tmp):
             shutil.rmtree(f.uppers / n / 'trash')  # what git replaced (index, HEAD): only the submodule's state may keep it
             (f.uppers / n / 'trash').mkdir()
         f.wt('create', 'idle')
-        # The timer's environment: no project, no uppers override, cwd /, in the reaper unit's cgroup.
+        # The timer's environment: no project, no uppers override, cwd /; no special cgroup.
         tenv = {k: v for k, v in f.wenv.items() if k not in ('OVERLAYFS_PIPELINE_PROJECT', 'OVERLAYFS_PIPELINE_WT_UPPERS')}
 
         def timer_pass(env=None, ok=True):
-            r = subprocess.run(['systemd-run', '--user', '--scope', '--quiet', f'--unit={tag}-{next(passes)}-{me}', f.bs, 'worktree', 'reap',
-                                '--apply'], env={**tenv, **(env or {})}, cwd='/', text=True, capture_output=True)
+            r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env={**tenv, **(env or {})}, cwd='/', text=True,
+                               capture_output=True)
             if ok:
                 assert r.returncode == 0, (r.returncode, r.stdout[-1500:], r.stderr[-1500:])
             return [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
@@ -6392,7 +6384,7 @@ def worktree_reaper_timer(tmp):
         for n in set(names) - gone:
             assert f.status(n)['health'] == 'ok', (n, f.status(n))
         assert {e['name'] for e in f.chain('list')} == set(names) - gone, f.chain('list')
-        ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') != 'stale-registration'}
+        ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') not in ('stale-registration', 'owner-pass')}
         assert ls['untracked']['idle'].startswith('idle-with-work') and 'untracked' in ls['untracked']['idle'], ls['untracked']
         assert 'stash' in ls['stash']['idle'] and 'durable ref' in ls['unpub']['idle'], (ls['stash'], ls['unpub'])
         why = {n: ls[n].get('idle') or '' for n in subs[1:]}
@@ -6406,47 +6398,77 @@ def worktree_reaper_timer(tmp):
         assert any(a['op'] == 'reap-mounts' and a['name'] == 'lost' for a in audit)
         print('PASS: the timer pass removed the idle clean saved worktree (audited), remounted the lost mount, kept '
               'untracked/stash/unpushed (idle-with-work), held and recently changed ones', flush=True)
-        # Stale registrations: just seen -> none; after 2 periods (2 x 5 s) without a pass -> every one listed.
+        def ls_lines():
+            return [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+
         def stale():
-            return {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') == 'stale-registration'}
+            return {e['name']: e for e in ls_lines() if e.get('health') == 'stale-registration'}
+
+        def owner_pass():
+            return next(e for e in ls_lines() if e.get('owner_pass') and e['uppers'] == str(f.uppers))
+        # A real pass, outside any reaper cgroup: recorded as information; nothing goes stale.
         assert not stale(), stale()
-        # RP-2: a worktree in a second uppers directory that is then deleted.
+        op = owner_pass()
+        assert op['owner_pass'].startswith('last at') and op['names_found'] == len(set(names) - gone) and not op['failed'], op
+        # The pass runs no fsmonitor the repository configures (its control: a plain git status does).
+        marker = f.tmp / 'fsmonitor-ran'
+        hook = f.tmp / 'fsmonitor.sh'
+        hook.write_text(f'#!/bin/sh\necho "$$" >> {marker}\n')
+        hook.chmod(0o755)
+        f.git(f.user, 'config', 'core.fsmonitor', str(hook))
+        f.git(f.user, 'config', 'fsmonitor.allowRemote', 'true')  # a FUSE mount counts as remote
+        r = subprocess.run(['git', '-C', f.path('untracked'), 'status', '--porcelain'], env=f.genv, capture_output=True, text=True)
+        assert marker.exists(), ('control: the fsmonitor probe did not run under plain git status', r.stderr)
+        marker.unlink()
+        timer_pass(ok=False)
+        assert not marker.exists(), f'fsmonitor ran inside the reaper pass: pids {marker.read_text().split()}'
+        f.git(f.user, 'config', '--unset', 'core.fsmonitor')
+        print('PASS: no repository-configured fsmonitor runs inside the pass (it does under plain git status)', flush=True)
+        # A worktree that is gone: its uppers directory deleted, its mountpoint unmounted and removed.
         up2 = f.tmp / 'uppers2'
         f.wt('create', 'other', env={'OVERLAYFS_PIPELINE_WT_UPPERS': str(up2)})
         subprocess.run(['fusermount3', '-u', '-z', str(f.path('other'))], check=True)
+        f.path('other').rmdir()
         shutil.rmtree(up2)
         names = names + ('other',)
-        # RP-1: the owner's other processes cannot report a pass.
-        r = f.d.client('wtchain', '-project', 'wp', '-op', 'seen', '-uppers', str(f.uppers), '-names', 'fresh')
-        assert r.returncode == 2 and "reaper unit's only" in r.stderr, (r.returncode, r.stderr)
-        time.sleep(11)
+        # Forged reports from an unrelated process: accepted as information only.
+        def forge():
+            r = f.d.client('wtchain', '-project', 'wp', '-op', 'seen', '-uppers', str(up2), '-names', 'other')
+            assert r.returncode == 0, (r.returncode, r.stderr)
+        forge()
+        started = time.monotonic()
+        while 'other' not in stale():
+            assert time.monotonic() - started < 30, ('no stale-registration for the gone worktree', ls_lines())
+            forge()
+            timer_pass()
+            time.sleep(1)
+        assert time.monotonic() - started > 10, 'stale before 2 periods'
         st = stale()
-        assert set(st) == set(names) - gone and all(e['age_seconds'] > 10 and e['pinned_bytes'] > 0 for e in st.values()), st
+        assert set(st) == {'other'} and st['other']['pinned_bytes'] > 0 and st['other']['mountpoint'] == str(f.path('other')), st
+        forge()  # the last word on up2 is a forged report: still stale
+        forged = next(e for e in ls_lines() if e.get('owner_pass') and e['uppers'] == str(up2))
+        assert forged['names_found'] == 1 and 'other' in stale(), (forged, stale())
         status = good(f.d.client('status'))
         line = next(l for l in status.splitlines() if l.startswith('stale_registrations='))
-        assert all(f'wp/{os.getuid()}/{n} age=' in line for n in st), line
+        assert f'wp/{os.getuid()}/other age=' in line and line.count('wp/') == 1, line
+        passes = next(l for l in status.splitlines() if l.startswith('owner_passes='))
+        assert f'wp/{os.getuid()} uppers={f.uppers} last=' in passes and f'uppers={up2}' in passes, passes
         assert {e['name'] for e in f.chain('list')} == set(names) - gone, 'a stale registration was removed'
-        out = timer_pass()
-        assert set(stale()) == {'other'}, (stale(), out)
-        print('PASS: RP-2: a pass over one uppers directory leaves the deleted directory\'s registration stale', flush=True)
-        # RP-1: the owner holds its reaper lock: the pass fails, nothing is marked seen, the failure is shown.
+        print('PASS: the gone worktree is stale-registration after 2 periods despite forged seen reports; live ones are '
+              'not; owner passes listed as information (ls, status); nothing removed', flush=True)
+        # A pass blocked by the owner's reaper lock: reported as failed with the holder pid; staleness unchanged.
         lock = os.open(f.uppers / '.reaper.lock', os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            time.sleep(11)
-            out = timer_pass(env={'WT_REAPER_LOCK_WAIT': '1'}, ok=False)
-            st = stale()
-            assert set(st) == set(names) - gone, (st, out)
-            assert all('owner pass failed' in st[n]['pass'] and str(os.getpid()) in st[n]['pass'] for n in set(st) - {'other'}), st
-            line = next(l for l in good(f.d.client('status')).splitlines() if l.startswith('stale_registrations='))
-            assert f'wp/{os.getuid()}/fresh age=' in line and 'owner pass failed' in line, line
+            timer_pass(env={'WT_REAPER_LOCK_WAIT': '1'}, ok=False)
+            op = owner_pass()
+            assert op['failed'] and str(os.getpid()) in op['failed'] and 'failed' in op['owner_pass'], op
+            assert set(stale()) == {'other'}, stale()
         finally:
             os.close(lock)
-        out = timer_pass()
-        assert set(stale()) == {'other'}, (stale(), out)
-        print('PASS: RP-1: `seen` from outside the reaper unit is refused; a pass blocked by the owner\'s lock marks '
-              'nothing seen and is listed as owner pass failed with the holder pid', flush=True)
-        print('PASS: registrations unseen for 2 periods are listed as stale-registration (ls, status), kept, and cleared by a pass', flush=True)
+        timer_pass()
+        assert not owner_pass()['failed'], owner_pass()
+        print('PASS: a pass blocked by the owner\'s lock is listed as failed with the holder pid; the next one clears it', flush=True)
         # Default 24 h; 0 keeps it off.
         (f.tmp / 'wq.yml').write_text(wt_yml('wq', f.root).replace('w-{name}-src', 'q-{name}-src'))
         good(f.d.client('up', '-f', str(f.tmp / 'wq.yml'), '--source', str(f.user)))

@@ -31,14 +31,17 @@ import (
 	"time"
 )
 
-const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
+const (
+	peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
+	peerPIDEnv = "BUILD_SNAPSHOTTER_PEER_PID"
+)
 
 var (
 	worktreeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|seen|stale)$`) // seen: the reaper unit's only (daemon.go)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|seen|stale)$`)
 	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
@@ -158,7 +161,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
 		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
-		"WTP_PEER_UID="+uid)
+		"WTP_PEER_PID="+os.Getenv(peerPIDEnv), "WTP_PEER_UID="+uid)
 	return cmd, nil
 }
 

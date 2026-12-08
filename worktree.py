@@ -323,6 +323,7 @@ class Chain:
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self.store_lost_at = env.get('WTP_STORE_LOST_AT', '')
         self.reap_interval = int(env.get('WTP_REAP_INTERVAL') or 60)
+        self.peer_pid = int(env.get('WTP_PEER_PID') or 0) or None
         try:
             self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
         except ValueError:
@@ -931,71 +932,78 @@ class Chain:
         return [{'unregistered': args.name, 'was': gone}]
 
     def op_seen(self, args):
-        """The caller's reaper pass over --uppers ended (the daemon accepts
-        this only from the reaper unit's cgroup, daemon.go): the caller's
-        registrations named in --names whose recorded uppers is that
-        directory are marked seen now; a registration in that directory the
-        pass did not find stays unseen (its upper is gone). With --failed the
-        pass failed: nothing is marked seen, and the reason is recorded on
-        the caller's registrations of that directory (stale_registrations
-        shows it)."""
+        """A reaper pass of the caller over --uppers ended: recorded as
+        information only (<layers>/owner-passes.json, "uid:uppers" -> time,
+        peer pid, names found, failure), shown as `owner-pass: last at T` by
+        `worktree ls` and `status`. Any caller may send it; it changes no
+        staleness (stale_registrations uses only the daemon's own watch).
+        With --failed the pass did not run to its end."""
         if not args.uppers:
             raise WtError('seen requires -uppers')
-        names = set(filter(None, (args.names or '').split(',')))
+        names = sorted(filter(None, (args.names or '').split(',')))
+        rec = {'uid': self.uid, 'uppers': args.uppers, 'at': time.time(), 'pid': self.peer_pid,
+               'names_found': len(names), 'failed': args.failed or ''}
         fd = self.lock()
         try:
-            reg = self.registry()
-            now = time.time()
-            done = 0
-            for k, e in reg.items():
-                if e.get('uid') != self.uid or k.endswith('.rechain') or (e.get('uppers') or args.uppers) != args.uppers:
-                    continue
-                if args.failed:
-                    e['pass_error'] = args.failed
-                    e['pass_error_at'] = now
-                elif e['name'] in names:
-                    e['seen'] = now
-                    e.pop('pass_error', None)
-                    e.pop('pass_error_at', None)
-                    done += 1
-            write_json(os.path.join(self.root, 'registry.json'), reg)
+            path = os.path.join(self.root, 'owner-passes.json')
+            try:
+                with open(path) as f:
+                    passes = json.load(f)
+            except (OSError, ValueError):
+                passes = {}
+            passes[f'{self.uid}:{args.uppers}'] = rec
+            write_json(path, passes)
         finally:
             os.close(fd)
-        return [{'seen': done, 'uid': self.uid, 'uppers': args.uppers, 'failed': args.failed or ''}]
+        return [rec]
 
     def op_stale(self, args):
-        """The caller's stale registrations (an operator's call: every uid's)."""
+        """The caller's stale registrations and owner passes (an operator's
+        call: every uid's)."""
         everyone = self.uid == os.getuid()
-        return [e for e in self.stale_registrations() if everyone or e['uid'] == self.uid]
+        out = [e for e in self.stale_registrations() if everyone or e['uid'] == self.uid]
+        return out + [p for p in self.owner_passes() if everyone or p['uid'] == self.uid]
+
+    def owner_passes(self):
+        try:
+            with open(os.path.join(self.root, 'owner-passes.json')) as f:
+                passes = json.load(f)
+        except (OSError, ValueError):
+            return []
+        out = []
+        for p in sorted(passes.values(), key=lambda p: (p['uid'], p['uppers'])):
+            when = datetime.datetime.fromtimestamp(p['at']).isoformat(timespec='seconds')
+            out.append({**p, 'name': None, 'health': 'owner-pass',
+                        'owner_pass': f'last at {when}' + (f' (failed: {p["failed"]})' if p['failed'] else '')})
+        return out
 
     def stale_registrations(self):
-        """Registrations no reaper pass of their owner has seen for more than
-        2 reaper periods (worktree_reap_interval_seconds): the owner's timer
-        is not running, or the worktree is gone without unregistering. Only
-        reported (status, worktree ls); the service removes nothing.
+        """Registrations the daemon's registration watch (reaper.go) has
+        found missing for more than 2 periods (worktree_reap_interval_seconds):
+        the mountpoint directory absent and mounted in no mount namespace.
+        Only the daemon's own observation counts, never a client's report.
+        Only reported (status, worktree ls); the service removes nothing.
         pinned_bytes: bytes of the chain's layers (shared layers counted in
         full: a hint, not what removal would free)."""
+        try:
+            with open(os.path.join(self.root, 'missing.json')) as f:
+                missing = json.load(f)
+        except (OSError, ValueError):
+            return []
         out, now = [], time.time()
         chains = self.chains()
-        for key, e in sorted(self.registry().items()):
-            if key.endswith('.rechain'):
-                continue
-            last = e.get('seen')
-            if last is None:
-                try:
-                    last = datetime.datetime.fromisoformat(e['registered']).timestamp()
-                except (KeyError, ValueError):
-                    last = 0
-            age = now - last
-            if age <= 2 * self.reap_interval:
+        reg = self.registry()
+        for key, m in sorted(missing.items()):
+            e = reg.get(key)
+            age = now - m['missing_since']
+            if e is None or age <= 2 * self.reap_interval:
                 continue
             layers = chains.get(e['chain'], {}).get('layers', [])
             pinned = sum((self.layer_record(l) or {}).get('bytes', 0) for l in layers)
-            why = f'owner pass failed: {e["pass_error"]}' if e.get('pass_error') else ''
             out.append({'uid': e['uid'], 'name': e['name'], 'health': 'stale-registration', 'age_seconds': int(age),
-                        'chain': e['chain'], 'layers': len(layers), 'pinned_bytes': pinned, 'pass': why,
-                        'hint': f'not seen by its owner\'s reaper for {int(age)} s (period {self.reap_interval} s): '
-                                f'is {e.get("uppers") or "the owner\'s uppers"} gone or the owner\'s reap timer stopped?'})
+                        'chain': e['chain'], 'layers': len(layers), 'pinned_bytes': pinned, 'mountpoint': m['mountpoint'],
+                        'hint': f'{m["mountpoint"]} absent and mounted in no mount namespace for {int(age)} s '
+                                f'(period {self.reap_interval} s); its owner unregisters it with `worktree remove`'})
         return out
 
     def op_list(self, args):
@@ -4220,6 +4228,20 @@ def dir_bytes(path):
     return total
 
 
+def harden_git_for_reaper():
+    """Every git the reaper pass runs (here and in its children) gets
+    core.fsmonitor=false and core.hooksPath=/dev/null at command-line scope
+    (GIT_CONFIG_COUNT), over anything the worktree's repository configures:
+    no agent-configured fsmonitor or hook runs inside the pass (review
+    RP-5)."""
+    n = int(os.environ.get('GIT_CONFIG_COUNT') or 0)
+    for key, value in (('core.fsmonitor', 'false'), ('core.hooksPath', '/dev/null')):
+        os.environ[f'GIT_CONFIG_KEY_{n}'] = key
+        os.environ[f'GIT_CONFIG_VALUE_{n}'] = value
+        n += 1
+    os.environ['GIT_CONFIG_COUNT'] = str(n)
+
+
 def reap_all(args):
     """`worktree reap [--apply]` without a project: what the reaper timer
     runs (<name>-reap@<user>.timer, deploy/provision.sh), as the owner. For
@@ -4255,8 +4277,8 @@ def reap_all(args):
                 print(json.dumps({'project': project, **entry}, sort_keys=True), flush=True)
             if not args.apply:
                 continue
-            # Seen only after a pass that ran to its end, and only what it
-            # found in this directory (review RP-1, RP-2).
+            # Information only (op_seen): what this pass found, or why it
+            # did not finish; staleness is the daemon's own watch.
             try:
                 if why:
                     base.svc('seen', uppers=uppers, failed=re.sub(r'[^ -~]', '?', why)[:512])
@@ -4314,6 +4336,8 @@ def client_main(argv):
     try:
         if args.cmd == 'import' and args.published is not None and not args.dry_run:
             raise WtError('--published is for --dry-run only (a real import needs the project)')
+        if args.cmd == 'reap':
+            harden_git_for_reaper()
         if args.cmd == 'reap' and not (args.project or os.environ.get('OVERLAYFS_PIPELINE_PROJECT')):
             return reap_all(args)
         c = Client(args)
@@ -4349,7 +4373,7 @@ def client_main(argv):
                     stale = []
                     print(f'worktree: listing stale registrations failed: {e}', file=sys.stderr)
                 for e in stale:
-                    print(json.dumps(e, sort_keys=True))
+                    print(json.dumps(e, sort_keys=True))  # stale-registration lines and owner-pass lines
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 )
@@ -83,7 +84,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	}
 	slices.Sort(held)
 	facts["leases_held"] = strings.Join(held, ",")
-	facts["stale_registrations"] = staleRegistrations(cfg)
+	facts["stale_registrations"], facts["owner_passes"] = staleRegistrations(cfg)
 	h, err := measure(ctx, cfg, sn)
 	if err != nil {
 		facts["space_error"] = err.Error()
@@ -122,15 +123,19 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 }
 
 // staleRegistrations lists, for every project with a worktree section, the
-// registrations no reaper pass of their owner has seen for 2 reaper periods
+// registrations the daemon's registration watch has found missing for 2 periods
 // (worktree.py stale_registrations): "project/uid/name age=Ns layers=N
-// pinned_bytes=B [pass="owner pass failed: ..."]", comma-separated. Reported only; nothing is removed.
-func staleRegistrations(cfg *Config) string {
+// pinned_bytes=B", comma-separated. Reported only; nothing is removed.
+//
+// The second result is the owner passes reported with `wtchain -op seen`
+// (information only): "project/uid uppers=DIR last=T pid=P names=N
+// [failed=...]", comma-separated.
+func staleRegistrations(cfg *Config) (string, string) {
 	names, err := projectNames(cfg)
 	if err != nil || cfg.WorktreeLayers == "" {
-		return ""
+		return "", ""
 	}
-	var out []string
+	var out, passes []string
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
 		if err != nil || p.file.Worktree == nil {
@@ -148,21 +153,33 @@ func staleRegistrations(cfg *Config) string {
 		}
 		for _, line := range strings.Split(string(data), "\n") {
 			var e struct {
-				UID         int    `json:"uid"`
-				Name        string `json:"name"`
-				AgeSeconds  int64  `json:"age_seconds"`
-				Layers      int    `json:"layers"`
-				PinnedBytes int64  `json:"pinned_bytes"`
-				Pass        string `json:"pass"`
+				UID         int     `json:"uid"`
+				Name        string  `json:"name"`
+				AgeSeconds  int64   `json:"age_seconds"`
+				Layers      int     `json:"layers"`
+				PinnedBytes int64   `json:"pinned_bytes"`
+				Uppers      string  `json:"uppers"`
+				At          float64 `json:"at"`
+				PID         int     `json:"pid"`
+				NamesFound  int     `json:"names_found"`
+				Failed      string  `json:"failed"`
+				OwnerPass   string  `json:"owner_pass"`
 			}
-			if json.Unmarshal([]byte(line), &e) == nil && e.Name != "" {
-				entry := fmt.Sprintf("%s/%d/%s age=%ds layers=%d pinned_bytes=%d", name, e.UID, e.Name, e.AgeSeconds, e.Layers, e.PinnedBytes)
-				if e.Pass != "" {
-					entry += fmt.Sprintf(" pass=%q", e.Pass)
+			if json.Unmarshal([]byte(line), &e) != nil {
+				continue
+			}
+			switch {
+			case e.OwnerPass != "":
+				entry := fmt.Sprintf("%s/%d uppers=%s last=%s pid=%d names=%d", name, e.UID, e.Uppers,
+					time.Unix(int64(e.At), 0).UTC().Format(time.RFC3339), e.PID, e.NamesFound)
+				if e.Failed != "" {
+					entry += fmt.Sprintf(" failed=%q", e.Failed)
 				}
-				out = append(out, entry)
+				passes = append(passes, entry)
+			case e.Name != "":
+				out = append(out, fmt.Sprintf("%s/%d/%s age=%ds layers=%d pinned_bytes=%d", name, e.UID, e.Name, e.AgeSeconds, e.Layers, e.PinnedBytes))
 			}
 		}
 	}
-	return strings.Join(out, ",")
+	return strings.Join(out, ","), strings.Join(passes, ",")
 }
