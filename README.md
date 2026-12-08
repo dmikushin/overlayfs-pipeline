@@ -108,8 +108,6 @@ Every command below is a client command: it runs as the member of the service gr
    build-snapshotter ps
    ```
 
-   The two paths must not overlap: the project file reference below requires `worktree.root` to lie under a project path, and with `landing.path` inside it (as with `-w /dev/shm`: `/dev/shm/example-warm` and `/dev/shm`) `up` refuses with `landing.path ... is a symlink or not a directory`, because an ancestor of the build path is a `worktree.root` while the check that creates the path follows no symlink or foreign mount. Give the build its own project path (`-w`, repeatable) and create that path as the service: `up` creates the leaf, not the parents (`sudo install -d -o SERVICE -g SERVICE -m 0700 /dev/shm/example-build-path`).
-
 3. Work in a worktree, commit, land:
 
    ```sh
