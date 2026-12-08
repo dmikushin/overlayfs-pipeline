@@ -53,6 +53,8 @@ type projectFile struct {
 	Project  string        `yaml:"project"`
 	Landing  *landingSpec  `yaml:"landing"`
 	Worktree *worktreeSpec `yaml:"worktree"`
+	// Folder bounds the project's agent folders (folder.go).
+	Folder *folderSpec `yaml:"folder"`
 	// Restart is the restart policy (as compose's restart:): unless-stopped
 	// (default) or no; see storeloss.go.
 	Restart string `yaml:"restart"`
@@ -103,6 +105,14 @@ type worktreeSpec struct {
 	// index in the private repository), "" : 256 MiB; a larger shadow is
 	// refused whole, never truncated.
 	ShadowWorktreeMaxBytes string `yaml:"shadow_worktree_max_bytes"`
+}
+
+// folderSpec: a folder's upper cap (the fork's max_upper_bytes, the trash
+// not counted; "": Q x default_worktree_reservation_bytes) and its trash
+// bound ("": 1 GiB).
+type folderSpec struct {
+	MaxUpperBytes string `yaml:"max_upper_bytes"`
+	TrashMaxBytes string `yaml:"trash_max_bytes"`
 }
 
 type landingSpec struct {
@@ -283,6 +293,15 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		}
 		if w.IdleReapHours != nil && *w.IdleReapHours < 0 {
 			problems = append(problems, "worktree.idle_reap_hours must not be negative (0: never)")
+		}
+	}
+	if f := file.Folder; f != nil {
+		for key, value := range map[string]string{"folder.max_upper_bytes": f.MaxUpperBytes, "folder.trash_max_bytes": f.TrashMaxBytes} {
+			if value != "" {
+				if _, err := parseSize(value); err != nil {
+					problems = append(problems, fmt.Sprintf("%s: %v", key, err))
+				}
+			}
 		}
 	}
 	if l := file.Landing; l != nil {
@@ -625,6 +644,8 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 // client runs a client command through the daemon.
 func client(ctx context.Context, command string, args []string) error {
 	switch command {
+	case "folder":
+		return folderClient(ctx, args)
 	case "land":
 		return clientLand(ctx, args)
 	case "up":

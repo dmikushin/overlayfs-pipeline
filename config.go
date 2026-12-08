@@ -106,6 +106,12 @@ type Config struct {
 	// commits; mode 0700). Empty: beside the store (<dir of root>/shadow)
 	// when the store is on disk, else the projects directory.
 	ShadowRoot string `json:"shadow_root,omitempty"`
+	// Folders is where agent folders are mounted (folder.go); empty:
+	// <directory of control>/folders, /run/<name>/folders under the unit.
+	Folders string `json:"folders,omitempty"`
+	// FuseOverlayfs is the fork's binary the service mounts folders with;
+	// empty: fuse-overlayfs next to the build-snapshotter binary.
+	FuseOverlayfs string `json:"fuse_overlayfs,omitempty"`
 	// MaxClients caps the daemon's open client connections; more are
 	// refused with exit 75 at once.
 	MaxClients int `json:"max_clients"`

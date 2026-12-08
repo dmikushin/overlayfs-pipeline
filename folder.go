@@ -1,0 +1,914 @@
+package main
+
+// Agent working folders (design/one-folder.md, slices S1 and S2).
+//
+// A folder is one fuse-overlayfs mount of the fork made by the SERVICE:
+// lowers are the committed landing snapshots of the published line up to the
+// folder's base, the upper is private to the service (0700), and the mount is
+// presented to the folder's owner (the client's uid, from SO_PEERCRED) with
+// allow_other and squash_to_uid/gid. The owner never sees the lower or upper
+// paths; it binds the folder's parent directory into its sandbox.
+//
+//	<folders>/<id>/               parent: 0700 service, ACL u:<owner>:x; a sandbox binds it
+//	<folders>/<id>/<basename>     mountpoint; basename = basename(landing.path)
+//	<root>/folders/<id>/          service store: upper, work, trash, lock, sent.git, scratch
+//	<state>/folders/<id>.json     the folder's record
+//
+// The request supervisor runs every client request in a mount and user
+// namespace of its own, where neither fusermount3 nor an ACL naming another
+// uid works, and whose processes die with the request. So every filesystem
+// step runs in a unit of the service user's systemd user manager (linger):
+// the mount in <service>-folder@<id>.service (Type=forking: started once the
+// fork has mounted and daemonized), outside the service's cgroup, so a
+// restart of the service does not kill folders (A3); preparation, rechain and
+// removal in <service>-folder-job@<id>.service, run to completion with its
+// output piped back (`folder-job`).
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"golang.org/x/sys/unix"
+)
+
+var (
+	folderID  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	folderOps = regexp.MustCompile(`^(create|release|ls|rechain)$`)
+)
+
+// folderRecord is <state>/folders/<id>.json.
+type folderRecord struct {
+	ID       string `json:"id"`
+	Project  string `json:"project"`
+	OwnerUID int    `json:"owner_uid"`
+	OwnerGID int    `json:"owner_gid"`
+	// Base is the commit the folder stands on; Generation the snapshot of
+	// its nearest first-parent ancestor that has one (GenCommit), whose
+	// chain is Lowers (top first), pinned by the view snapshot View.
+	Base       string   `json:"base"`
+	Generation string   `json:"generation"`
+	GenCommit  string   `json:"gen_commit"`
+	Lowers     []string `json:"lowers"`
+	View       string   `json:"view"`
+	Views      int      `json:"views"`
+	// Head is HEAD as the engine last set it (create, rechain).
+	Head            string   `json:"head"`
+	Materialized    []string `json:"materialized,omitempty"`
+	Conflicts       []string `json:"conflicts,omitempty"`
+	Mount           string   `json:"mount"`
+	Parent          string   `json:"parent"`
+	PathInContainer string   `json:"path_in_container"`
+	Store           string   `json:"store"`
+	SentObjects     string   `json:"sent_objects,omitempty"`
+	MaxUpperBytes   uint64   `json:"max_upper_bytes"`
+	TrashMaxBytes   uint64   `json:"trash_max_bytes"`
+	Created         string   `json:"created"`
+	Rechains        int      `json:"rechains"`
+	// Pending is the operation a job unit runs next (folder-job reads it).
+	Pending *folderPending `json:"pending,omitempty"`
+}
+
+type folderPending struct {
+	Op        string   `json:"op"` // prepare, rechain, remove
+	Base      string   `json:"base,omitempty"`
+	NewLowers []string `json:"new_lowers,omitempty"`
+}
+
+func (r *folderRecord) upper() string   { return filepath.Join(r.Store, "upper") }
+func (r *folderRecord) work() string    { return filepath.Join(r.Store, "work") }
+func (r *folderRecord) trash() string   { return filepath.Join(r.Store, "trash") }
+func (r *folderRecord) lock() string    { return filepath.Join(r.Store, "lock") }
+func (r *folderRecord) scratch() string { return filepath.Join(r.Store, "scratch") }
+
+func (c *Config) foldersDir() string {
+	if c.Folders != "" {
+		return c.Folders
+	}
+	return filepath.Join(filepath.Dir(c.Control), "folders")
+}
+func (c *Config) folderStateDir() string { return filepath.Join(c.State, "folders") }
+func (c *Config) folderStore(id string) string {
+	return filepath.Join(c.Root, "folders", id)
+}
+func folderRecordPath(cfg *Config, id string) string {
+	return filepath.Join(cfg.folderStateDir(), id+".json")
+}
+
+// serviceName names the instance: the directory of its control socket,
+// /run/<name>/control.sock, as the unit's RuntimeDirectory makes it.
+func (c *Config) serviceName() string { return filepath.Base(filepath.Dir(c.Control)) }
+func (c *Config) folderUnit(id string) string {
+	return c.serviceName() + "-folder@" + id + ".service"
+}
+func (c *Config) folderJobUnit(id string) string {
+	return c.serviceName() + "-folder-job@" + id + ".service"
+}
+
+// fuseBinary: the configured fork binary, else fuse-overlayfs next to this
+// binary (the release's).
+func (c *Config) fuseBinary() (string, error) {
+	if c.FuseOverlayfs != "" {
+		return c.FuseOverlayfs, nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(filepath.Dir(self), "fuse-overlayfs")
+	if _, err := os.Stat(path); err != nil {
+		return "", fmt.Errorf("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed next to the binary: %w", err)
+	}
+	return path, nil
+}
+
+func loadFolder(cfg *Config, id string) (*folderRecord, error) {
+	data, err := os.ReadFile(folderRecordPath(cfg, id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, usageError{fmt.Errorf("folder %s does not exist", id)}
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r folderRecord
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("folder %s: parse its record: %w", id, err)
+	}
+	return &r, nil
+}
+
+func saveFolder(cfg *Config, r *folderRecord) error {
+	if err := os.MkdirAll(cfg.folderStateDir(), 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(r, "", " ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(folderRecordPath(cfg, r.ID), append(data, '\n'))
+}
+
+// userManager runs systemctl or systemd-run against the service user's own
+// systemd user manager (provision: loginctl enable-linger <service>).
+func userManager(name string, args ...string) *exec.Cmd {
+	cmd := sessionCommand(name, append([]string{"--user"}, args...)...)
+	run := fmt.Sprintf("/run/user/%d", os.Geteuid())
+	cmd.Env = append(scrubEnv(os.Environ()), "XDG_RUNTIME_DIR="+run, "DBUS_SESSION_BUS_ADDRESS=unix:path="+run+"/bus")
+	cmd.Dir = "/"
+	return cmd
+}
+
+// ---------------------------------------------------------------- client
+
+// folderClientArgv turns `folder create|release|ls|rechain ...` into the
+// request the daemon checks (requestSchemas["folder"]).
+func folderClient(ctx context.Context, args []string) error {
+	if len(args) == 0 || !folderOps.MatchString(args[0]) {
+		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder rechain ID [--base REV] [--json]")}
+	}
+	op := args[0]
+	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
+	project := flags.String("project", "", "project name (create)")
+	name := flags.String("name", "", "folder id (create; default: a generated one)")
+	base := flags.String("base", "", "base commit: a revision of the repository in the current directory (create, rechain)")
+	asJSON := flags.Bool("json", false, "print one JSON object")
+	positional := []string{}
+	rest := args[1:]
+	for len(rest) > 0 {
+		if err := flags.Parse(rest); err != nil {
+			return usageError{err}
+		}
+		rest = flags.Args()
+		if len(rest) > 0 {
+			positional = append(positional, rest[0])
+			rest = rest[1:]
+		}
+	}
+	argv := []string{"folder", "-op", op}
+	if *asJSON {
+		argv = append(argv, "-json")
+	}
+	switch op {
+	case "create":
+		if *project == "" || len(positional) != 0 {
+			return usageError{errors.New("folder create --project P [--name N] [--base REV] [--json]")}
+		}
+		argv = append(argv, "-project", *project)
+		if *name != "" {
+			argv = append(argv, "-id", *name)
+		}
+	case "release", "rechain":
+		if len(positional) != 1 {
+			return usageError{fmt.Errorf("folder %s takes one folder id", op)}
+		}
+		argv = append(argv, "-id", positional[0])
+	case "ls":
+		if len(positional) != 0 {
+			return usageError{errors.New("folder ls takes no arguments")}
+		}
+	}
+	if *base == "" || op == "release" || op == "ls" {
+		return relay(ctx, argv)
+	}
+	if op == "rechain" {
+		// A rechain follows the published line: the base is a commit of it,
+		// named by its full id (the service checks it).
+		commit, err := gitOutput("", "rev-parse", "--verify", *base+"^{commit}")
+		if err != nil {
+			if !oidPattern.MatchString(*base) {
+				return err
+			}
+			commit = *base
+		}
+		return relay(ctx, append(argv, "-base", commit))
+	}
+	// create --base REV: the commit and what it needs beyond the published
+	// line go as a pack (as exec -commit sends them); the service keeps them
+	// in the folder's own object store.
+	commit, objects, modules, err := candidateStreams(ctx, *project, *base)
+	if err != nil {
+		return err
+	}
+	modules.Close()
+	defer objects.Close()
+	return relay(ctx, append(argv, "-base", commit, "-objects-fd", "3"), objects)
+}
+
+// ---------------------------------------------------------------- service
+
+// folderCommand is `folder -config C -op OP ...`, run as the service (by the
+// daemon for a client, or by an operator).
+func folderCommand(ctx context.Context, args []string) (err error) {
+	flags := flag.NewFlagSet("folder", flag.ContinueOnError)
+	configPath := configFlag(flags)
+	op := flags.String("op", "", "create, release, ls or rechain")
+	project := flags.String("project", "", "project (create)")
+	id := flags.String("id", "", "folder id")
+	base := flags.String("base", "", "full commit id")
+	asJSON := flags.Bool("json", false, "print one JSON object")
+	objectsFD := flags.Int("objects-fd", -1, "descriptor carrying a pack with the base's objects (create)")
+	if err := flags.Parse(args); err != nil {
+		return usageError{err}
+	}
+	if !folderOps.MatchString(*op) || flags.NArg() != 0 {
+		return usageError{errors.New("folder -op create|release|ls|rechain [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json]")}
+	}
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	audit := setupLogging(cfg, "folder")
+	defer func() {
+		if err != nil {
+			logger.Error(err.Error(), "exit", exitCode(err))
+		}
+		audit.Close()
+	}()
+	_, uid, _ := caller()
+	switch *op {
+	case "create":
+		var objects *os.File
+		if *objectsFD >= 0 {
+			objects = os.NewFile(uintptr(*objectsFD), "objects")
+		}
+		return folderCreate(ctx, cfg, uid, *project, *id, *base, objects, *asJSON)
+	case "release":
+		return folderRelease(ctx, cfg, uid, *id)
+	case "rechain":
+		return folderRechain(ctx, cfg, uid, *id, *base, *asJSON)
+	}
+	return folderList(cfg, uid, *asJSON)
+}
+
+// operator: the service itself (a direct call with -config) may act on any
+// folder; a client only on its own.
+func folderAllowed(r *folderRecord, uid int) error {
+	if uid == os.Geteuid() || uid == r.OwnerUID {
+		return nil
+	}
+	return usageError{fmt.Errorf("folder %s belongs to uid %d, not to the caller (uid %d)", r.ID, r.OwnerUID, uid)}
+}
+
+func lockFolder(cfg *Config, id string) (*os.File, error) {
+	return lockFile(cfg, "folder-"+id, unix.LOCK_EX, cfg.lockTimeout(), "folder "+id)
+}
+
+// chainLowers resolves the committed snapshot NAME (or its flat- checkpoint)
+// and pins its chain with the view snapshot KEY: the lowers, top first.
+// A view is a non-managed, non-committed snapshot, so a sweep keeps it and
+// its ancestors (gc.go planSweep: "unmanaged ... kept").
+func chainLowers(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, key string) ([]string, error) {
+	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	defer maint.Close()
+	source, _, err := snapshotDepth(ctx, sn, name)
+	if err != nil {
+		return nil, err
+	}
+	mounts, err := sn.View(ctx, key, source)
+	if err != nil {
+		return nil, fmt.Errorf("folder: view of %s: %w", source, err)
+	}
+	lowers, err := mountLowers(mounts)
+	if err != nil {
+		_ = sn.Remove(ctx, key)
+		return nil, err
+	}
+	return lowers, nil
+}
+
+// mountLowers reads the layer directories (top first) of a read-only view.
+func mountLowers(mounts []mount.Mount) ([]string, error) {
+	if len(mounts) != 1 {
+		return nil, fmt.Errorf("folder: a view has %d mounts, expected 1", len(mounts))
+	}
+	m := mounts[0]
+	if m.Type == "bind" {
+		return []string{m.Source}, nil
+	}
+	for _, opt := range m.Options {
+		if v, ok := strings.CutPrefix(opt, "lowerdir="); ok {
+			return strings.Split(v, ":"), nil
+		}
+	}
+	return nil, fmt.Errorf("folder: a view mount of type %s names no lowerdir (%v)", m.Type, m.Options)
+}
+
+// nearestGeneration is the snapshot of the nearest first-parent ancestor of
+// COMMIT (itself first) in the project's current epoch, the rule verify
+// uses; repo is a repository that has COMMIT.
+func nearestGeneration(ctx context.Context, p *project, repo, commit string, records map[string]snapshots.Info) (string, string, error) {
+	out, err := sessionCommandContext(ctx, "git", "-C", repo, "rev-list", "--first-parent", "--max-count=256", commit, "--").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("folder: list the first-parent history of %s: %w", commit, err)
+	}
+	for _, oid := range strings.Fields(string(out)) {
+		name := p.prefix(p.state.Epoch) + oid
+		for _, candidate := range []string{name, "flat-" + name} {
+			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
+				return name, oid, nil
+			}
+		}
+	}
+	return "", "", fmt.Errorf("folder: no snapshot %s<oid> for %s or any of its 256 nearest first-parent ancestors", p.prefix(p.state.Epoch), commit)
+}
+
+func (p *project) folderCaps(cfg *Config) (maxUpper, trashMax uint64) {
+	maxUpper = reservationFactor * cfg.defaultWorktreeReservation()
+	trashMax = 1 << 30
+	if f := p.file.Folder; f != nil {
+		if f.MaxUpperBytes != "" {
+			maxUpper, _ = parseSize(f.MaxUpperBytes)
+		}
+		if f.TrashMaxBytes != "" {
+			trashMax, _ = parseSize(f.TrashMaxBytes)
+		}
+	}
+	return maxUpper, trashMax
+}
+
+func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base string, objects *os.File, asJSON bool) (err error) {
+	if objects != nil {
+		defer objects.Close()
+	}
+	p, err := loadProject(cfg, name)
+	if err != nil {
+		return err
+	}
+	if p.file.Landing == nil {
+		return usageError{fmt.Errorf("project %s declares no landing section: a folder stands on its landing snapshots", name)}
+	}
+	if id == "" {
+		id = name + "-" + newID()[:8]
+	}
+	if !folderID.MatchString(id) {
+		return usageError{fmt.Errorf("folder id %q must match %s", id, folderID)}
+	}
+	lock, err := lockFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if _, err := os.Stat(folderRecordPath(cfg, id)); err == nil {
+		return usageError{fmt.Errorf("folder %s exists", id)}
+	}
+	gid := uid
+	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+		gid, _ = strconv.Atoi(u.Gid)
+	}
+	maxUpper, trashMax := p.folderCaps(cfg)
+	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id),
+		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Landing.Path,
+		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
+	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Landing.Path))
+	if err := os.MkdirAll(filepath.Dir(r.Store), 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(r.Store, 0700); err != nil {
+		return fmt.Errorf("folder %s: create its store %s: %w", id, r.Store, err)
+	}
+	sn, closeSn, err := dial(cfg)
+	if err != nil {
+		os.RemoveAll(r.Store)
+		return err
+	}
+	defer closeSn()
+	created := false
+	defer func() {
+		if err != nil && !created {
+			if r.View != "" {
+				_ = sn.Remove(context.Background(), r.View)
+			}
+			_ = folderJob(cfg, r, &folderPending{Op: "remove"}, nil)
+			os.RemoveAll(r.Store)
+			os.Remove(folderRecordPath(cfg, id))
+		}
+	}()
+	repo := p.repo
+	if base == "" {
+		if base, err = gitOutput(p.repo, "rev-parse", "--verify", publishedRef+"^{commit}"); err != nil {
+			return fmt.Errorf("folder: project %s has no published line: %w", name, err)
+		}
+	} else if objects != nil {
+		// The client's commits go into a repository of the folder's own
+		// (borrowing the canonical objects), never into the canonical one.
+		r.SentObjects = filepath.Join(r.Store, "sent.git")
+		if err := initBorrowing(r.SentObjects, filepath.Join(p.repo, "objects")); err != nil {
+			return err
+		}
+		if err := receiveObjects(r.SentObjects, objects); err != nil {
+			return err
+		}
+		objects = nil
+		repo = r.SentObjects
+	}
+	if _, err := gitOutput(repo, "cat-file", "-e", base+"^{commit}"); err != nil {
+		return usageError{fmt.Errorf("folder: base %s is not a commit the service has (send it with --base from your repository)", base)}
+	}
+	records, err := walkRecords(ctx, sn)
+	if err != nil {
+		return err
+	}
+	r.Base = base
+	if r.Generation, r.GenCommit, err = nearestGeneration(ctx, p, repo, base, records); err != nil {
+		return err
+	}
+	r.Views = 1
+	r.View = fmt.Sprintf("folder-%s-%d", id, r.Views)
+	if r.Lowers, err = chainLowers(ctx, cfg, sn, r.Generation, r.View); err != nil {
+		r.View = ""
+		return err
+	}
+	r.Head = r.GenCommit
+	r.Pending = &folderPending{Op: "prepare", Base: base}
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	var report map[string]any
+	if err := folderJob(cfg, r, r.Pending, &report); err != nil {
+		return err
+	}
+	if r.GenCommit != base {
+		r.Head = base
+		r.Materialized = jsonStrings(report["written"])
+		r.Materialized = append(r.Materialized, jsonStrings(report["deleted"])...)
+	}
+	r.Pending = nil
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	if err := startFolderMount(cfg, r); err != nil {
+		return err
+	}
+	created = true
+	logger.Info("folder created", "folder", id, "project", name, "owner_uid", uid, "base", base, "generation", r.Generation, "lowers", len(r.Lowers))
+	return printFolder(cfg, r, asJSON)
+}
+
+func jsonStrings(v any) []string {
+	var out []string
+	if list, ok := v.([]any); ok {
+		for _, x := range list {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// folderJob runs `folder-job` for R's pending operation in the job unit and
+// waits for it; its JSON report (stdout) goes into REPORT.
+func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map[string]any) error {
+	r.Pending = pending
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := userManager("systemd-run", "--wait", "--pipe", "--quiet", "--collect",
+		"--unit="+cfg.folderJobUnit(r.ID), "-p", "Description=overlayfs-pipeline folder "+r.ID+" "+pending.Op,
+		self, "folder-job", "-config", cfg.path, "-id", r.ID)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("folder %s: the %s job (unit %s) failed: %w: %s", r.ID, pending.Op, cfg.folderJobUnit(r.ID), err, strings.TrimSpace(stderr.String()))
+	}
+	if report != nil {
+		if err := json.Unmarshal(stdout.Bytes(), report); err != nil {
+			return fmt.Errorf("folder %s: the %s job printed no report: %w: %q", r.ID, pending.Op, err, stdout.String())
+		}
+	}
+	return nil
+}
+
+func startFolderMount(cfg *Config, r *folderRecord) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	unit := cfg.folderUnit(r.ID)
+	cmd := userManager("systemd-run", "--quiet", "--collect", "--unit="+unit,
+		"-p", "Description=overlayfs-pipeline folder "+r.ID+" ("+r.Project+")",
+		// The fork daemonizes once it has mounted: the unit is started
+		// exactly when the folder is usable.
+		"-p", "Type=forking", "-p", "Restart=on-failure", "-p", "RestartSec=1",
+		// SIGTERM ends the daemon without an unmount; the mountpoint is
+		// detached after it.
+		"-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z "+r.Mount,
+		self, "folder-mount", "-config", cfg.path, "-id", r.ID)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("folder %s: start unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func stopFolderMount(cfg *Config, r *folderRecord) error {
+	unit := cfg.folderUnit(r.ID)
+	out, err := userManager("systemctl", "stop", unit).CombinedOutput()
+	if err != nil && !strings.Contains(string(out), "not loaded") {
+		return fmt.Errorf("folder %s: stop unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func folderUnitState(cfg *Config, id string) string {
+	out, _ := userManager("systemctl", "is-active", cfg.folderUnit(id)).Output()
+	return strings.TrimSpace(string(out))
+}
+
+func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
+	lock, err := lockFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	if err := folderAllowed(r, uid); err != nil {
+		return err
+	}
+	if err := stopFolderMount(cfg, r); err != nil {
+		return err
+	}
+	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
+		return err
+	}
+	if sn, closeSn, err := dial(cfg); err == nil {
+		if err := sn.Remove(ctx, r.View); err != nil {
+			logger.Warn("folder view not removed", "folder", id, "view", r.View, "error", err)
+		}
+		closeSn()
+	} else {
+		return err
+	}
+	if err := os.Remove(folderRecordPath(cfg, id)); err != nil {
+		return err
+	}
+	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID)
+	fmt.Fprintf(os.Stdout, "released %s\n", id)
+	return nil
+}
+
+func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, asJSON bool) (err error) {
+	lock, err := lockFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	if err := folderAllowed(r, uid); err != nil {
+		return err
+	}
+	p, err := loadProject(cfg, r.Project)
+	if err != nil {
+		return err
+	}
+	sn, closeSn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeSn()
+	records, err := walkRecords(ctx, sn)
+	if err != nil {
+		return err
+	}
+	if base == "" {
+		gen, err := generationOf(ctx, p, records)
+		if err != nil {
+			return err
+		}
+		if gen == "" {
+			return fmt.Errorf("folder: project %s has no generation on its published line", p.name)
+		}
+		base = strings.TrimPrefix(gen, p.prefix(p.state.Epoch))
+	}
+	// A rechain follows the published line forward: the new base is on it,
+	// descends from the folder's base, and has a snapshot of its own.
+	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", base, publishedRef).Run(); err != nil {
+		return usageError{fmt.Errorf("folder rechain: %s is not on the published line of %s", base, p.name)}
+	}
+	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", r.Base, base).Run(); err != nil && r.SentObjects == "" {
+		return usageError{fmt.Errorf("folder rechain: %s does not descend from the folder's base %s", base, r.Base)}
+	}
+	gen := p.prefix(p.state.Epoch) + base
+	if info, ok := records[gen]; !ok || info.Kind != snapshots.KindCommitted {
+		if info, ok := records["flat-"+gen]; !ok || info.Kind != snapshots.KindCommitted {
+			return usageError{fmt.Errorf("folder rechain: %s has no snapshot %s", base, gen)}
+		}
+	}
+	if base == r.Base {
+		return printFolder(cfg, r, asJSON)
+	}
+	view := fmt.Sprintf("folder-%s-%d", id, r.Views+1)
+	newLowers, err := chainLowers(ctx, cfg, sn, gen, view)
+	if err != nil {
+		return err
+	}
+	if err := stopFolderMount(cfg, r); err != nil {
+		_ = sn.Remove(ctx, view)
+		return err
+	}
+	var report map[string]any
+	if err := folderJob(cfg, r, &folderPending{Op: "rechain", Base: base, NewLowers: newLowers}, &report); err != nil {
+		// The old chain is still whole: the folder comes back on it.
+		_ = sn.Remove(ctx, view)
+		r.Pending = nil
+		_ = saveFolder(cfg, r)
+		if serr := startFolderMount(cfg, r); serr != nil {
+			return fmt.Errorf("%w; and the folder could not be mounted again: %v", err, serr)
+		}
+		return err
+	}
+	oldView := r.View
+	r.Views++
+	r.View, r.Lowers, r.Base, r.Generation, r.GenCommit = view, newLowers, base, gen, base
+	r.Head, _ = report["head"].(string)
+	r.Conflicts = jsonStrings(report["conflicts"])
+	r.Rechains++
+	r.Pending = nil
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	if err := sn.Remove(ctx, oldView); err != nil {
+		logger.Warn("folder: old view not removed", "folder", id, "view", oldView, "error", err)
+	}
+	if err := startFolderMount(cfg, r); err != nil {
+		return err
+	}
+	logger.Info("folder rechained", "folder", id, "base", base, "head", r.Head, "conflicts", len(r.Conflicts),
+		"written", len(jsonStrings(report["written"])), "deleted_ignored", len(jsonStrings(report["deleted_ignored"])),
+		"dropped_same", len(jsonStrings(report["dropped_same_as_new_lower"])))
+	if asJSON {
+		out := folderView(cfg, r)
+		out["rechain"] = report
+		return json.NewEncoder(os.Stdout).Encode(out)
+	}
+	return printFolder(cfg, r, false)
+}
+
+func folderView(cfg *Config, r *folderRecord) map[string]any {
+	return map[string]any{
+		"id": r.ID, "project": r.Project, "owner_uid": r.OwnerUID,
+		"mount": r.Mount, "parent": r.Parent, "path_in_container": r.PathInContainer,
+		// The sandbox binds the parent at the build path's directory, so
+		// the folder appears at path_in_container.
+		"bind": map[string]string{"source": r.Parent, "target": filepath.Dir(r.PathInContainer)},
+		"base": r.Base, "head": r.Head, "generation": r.Generation, "materialized": r.Materialized,
+		"conflicts": r.Conflicts, "rechains": r.Rechains, "unit": cfg.folderUnit(r.ID), "state": folderUnitState(cfg, r.ID),
+		"caps":   map[string]uint64{"max_upper_bytes": r.MaxUpperBytes, "trash_max_bytes": r.TrashMaxBytes},
+		"limits": map[string]any{"lockfile": true, "git_refs": "HEAD"},
+		"created": r.Created,
+	}
+}
+
+func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(folderView(cfg, r))
+	}
+	fmt.Fprintf(os.Stdout, "%s\t%s\t%s\tbase=%s\thead=%s\tconflicts=%d\t%s\n", r.ID, r.Project, r.Mount, r.Base, r.Head, len(r.Conflicts), folderUnitState(cfg, r.ID))
+	for _, c := range r.Conflicts {
+		fmt.Fprintf(os.Stdout, "\tconflict\t%s\n", c)
+	}
+	return nil
+}
+
+func folderList(cfg *Config, uid int, asJSON bool) error {
+	files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
+	if err != nil {
+		return err
+	}
+	slices.Sort(files)
+	var all []map[string]any
+	for _, file := range files {
+		r, err := loadFolder(cfg, strings.TrimSuffix(filepath.Base(file), ".json"))
+		if err != nil {
+			return err
+		}
+		if folderAllowed(r, uid) != nil {
+			continue
+		}
+		if asJSON {
+			all = append(all, folderView(cfg, r))
+		} else if err := printFolder(cfg, r, false); err != nil {
+			return err
+		}
+	}
+	if asJSON {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"folders": all})
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- units
+
+// folderUnitCommand: `folder-mount` and `folder-job`, run by the service
+// user's manager in the host's namespaces.
+func folderUnitCommand(command string, args []string) error {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	configPath := configFlag(flags)
+	id := flags.String("id", "", "folder id")
+	if err := flags.Parse(args); err != nil {
+		return usageError{err}
+	}
+	if !folderID.MatchString(*id) {
+		return usageError{fmt.Errorf("%s: -id %q must match %s", command, *id, folderID)}
+	}
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	r, err := loadFolder(cfg, *id)
+	if err != nil {
+		return err
+	}
+	fov, err := cfg.fuseBinary()
+	if err != nil {
+		return err
+	}
+	if command == "folder-mount" {
+		return folderMount(r, fov)
+	}
+	if r.Pending == nil {
+		return fmt.Errorf("folder-job: folder %s has no pending operation", r.ID)
+	}
+	switch r.Pending.Op {
+	case "prepare":
+		return folderPrepare(cfg, r, fov)
+	case "rechain":
+		p, err := loadProject(cfg, r.Project)
+		if err != nil {
+			return err
+		}
+		return runRechainScript(r, fov, "rechain", filepath.Join(p.repo, "objects"), r.Lowers, r.Pending.NewLowers, r.Pending.Base)
+	case "remove":
+		return folderRemove(r)
+	}
+	return fmt.Errorf("folder-job: unknown operation %q", r.Pending.Op)
+}
+
+// emptyDir removes everything below DIR. The fork at 0b11d53a8dab leaves
+// every removed directory in the workdir as work/N and restarts N at each
+// mount, so a mkdir after a remount fails with EEXIST (design D4); a workdir
+// holds nothing between mounts.
+func emptyDir(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func folderMountOptions(r *folderRecord) string {
+	return strings.Join([]string{
+		"lowerdir=" + strings.Join(r.Lowers, ":"), "upperdir=" + r.upper(), "workdir=" + r.work(),
+		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
+		"lockfile=" + r.lock(), "trash=" + r.trash(), "trash_max=" + strconv.FormatUint(r.TrashMaxBytes, 10),
+		"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
+	}, ",")
+}
+
+func folderMount(r *folderRecord, fov string) error {
+	if r.Pending != nil {
+		return fmt.Errorf("folder-mount: folder %s has an unfinished %s; not mounting", r.ID, r.Pending.Op)
+	}
+	if err := emptyDir(r.work()); err != nil {
+		return err
+	}
+	return unix.Exec(fov, []string{fov, "-o", folderMountOptions(r), r.Mount}, os.Environ())
+}
+
+// folderPrepare creates the folder's directories (the parent with an ACL for
+// the owner alone, S4) and, for a base off the published line, materializes
+// the difference to it into the upper.
+func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
+	for _, dir := range []string{r.upper(), r.work(), r.trash()} {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(cfg.foldersDir(), 0711); err != nil {
+		return err
+	}
+	if err := os.Mkdir(r.Parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent).CombinedOutput(); err != nil {
+		return fmt.Errorf("folder-job: setfacl on %s: %w: %s", r.Parent, err, out)
+	}
+	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if r.GenCommit == r.Pending.Base {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"mode": "prepare", "written": []string{}})
+	}
+	p, err := loadProject(cfg, r.Project)
+	if err != nil {
+		return err
+	}
+	return runRechainScript(r, fov, "materialize", filepath.Join(p.repo, "objects"), r.Lowers, r.Lowers, r.Pending.Base)
+}
+
+func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := []string{filepath.Join(filepath.Dir(self), "folder_rechain.py"), "--mode", mode,
+		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
+		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
+		"--scratch", r.scratch(), "--fov", fov}
+	if r.SentObjects != "" {
+		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
+	}
+	cmd := exec.Command("/usr/bin/python3", args...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func folderRemove(r *folderRecord) error {
+	// A mount left behind (a daemon killed without its unit) is detached first.
+	_ = exec.Command("fusermount3", "-u", "-z", r.Mount).Run()
+	_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "view")).Run()
+	_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "mnt")).Run()
+	if err := os.RemoveAll(r.Store); err != nil {
+		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
+	}
+	for _, dir := range []string{r.Mount, r.Parent} {
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("folder-job: remove %s: %w", dir, err)
+		}
+	}
+	return nil
+}

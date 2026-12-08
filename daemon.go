@@ -46,7 +46,7 @@ const (
 // before anything runs. Operator-only (sudo -u the service user, with
 // -config): serve, init, run, pin, train, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain"}
+var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain", "folder"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -131,6 +131,11 @@ var requestSchemas = map[string]requestSchema{
 	"head":   {},
 	// A sweep plan only.
 	"sweep": {positional: onlyNames("root", 0, 64)},
+	// folder: agent folders (folder.go); the owner is the peer's uid. A
+	// create with -base sends the base's objects as a pack on descriptor 3.
+	"folder": {bools: []string{"json"}, values: map[string]*regexp.Regexp{"op": folderOps, "project": projectName,
+		"id": folderID, "base": oidPattern, "objects-fd": fdPattern}, needs: []string{"op"}, extra: []int{0, 1},
+		fdFlags: []string{"objects-fd"}},
 	// wtchain: the service side of worktree mode (worktree.go). gc and
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,

@@ -154,6 +154,10 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return client(ctx, command, args)
 	}
 	switch command {
+	case "folder":
+		return folderCommand(ctx, args)
+	case "folder-mount", "folder-job":
+		return folderUnitCommand(command, args)
 	case "journal-points":
 		return printJournalPoints(os.Stdout)
 	case "worktree":
