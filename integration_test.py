@@ -4498,9 +4498,26 @@ def r5_flat_tip(f, size=1200_000):
     return big
 
 
+def r5_dead_chain(f, tag):
+    """A complete chain of a published commit that no worktree uses and that
+    is not the tip's."""
+    oid = f.publish(lambda u: (u / f'{tag}.txt').write_text(tag), tag)
+    cid = f.chain('ensure', '-base', oid)[0]['chain']
+    f.publish(lambda u: (u / f'{tag}.txt').write_text(tag + ' after'), tag + ' after')
+    return oid, cid
+
+
 def r5_inuse(f):
     p = f.layers / 'chains.inuse'
-    return json.loads(p.read_text()) if p.exists() else None
+    return json.loads(p.read_text())['entries'] if p.exists() else None
+
+
+def r5_has_chain(f, cid):
+    return (f.layers / 'chains' / f'{cid}.json').exists()
+
+
+def r5_layers(f, cid):
+    return set(json.loads((f.layers / 'chains' / f'{cid}.json').read_text())['layers'])
 
 
 def r5_view_ok(f, name):
@@ -4513,17 +4530,21 @@ def r5_view_ok(f, name):
 
 @scenario
 def r5_stale_registration_unpins(tmp):
-    """R5: a registration whose upper is gone (unmounted, upper deleted, registry.json untouched) stops pinning its chain within 60 s and its layers are removed, the drop audited with the reason; a live worktree written to while gc -apply runs in a loop never loses its chain."""
+    """R5: a registered worktree proven gone (not mounted, upper and mountpoint deleted, registry.json untouched) stops pinning within 60 s and its layers are removed, the drop audited with the reason; an unmounted worktree whose upper holds work keeps its chain past that and recovers; a live worktree written to while gc -apply runs in a loop never loses its chain."""
     import threading
     f = WorktreeFixture(tmp, settings={'reap_interval': 1})
     try:
-        f.wt('create', 'gone')
+        f.wt('create', 'idle')
+        (f.path('idle') / 'work.txt').write_text('uncommitted\n')
+        idle_chain = f.status('idle')['chain']
+        mid = f.publish(lambda u: (u / 'mid.txt').write_text('m\n'), 'mid')
+        f.wt('create', 'gone', '--base', mid)
         gone_chain = f.status('gone')['chain']
-        gone_layers = json.loads((f.layers / 'chains' / f'{gone_chain}.json').read_text())['layers']
         r5_flat_tip(f)
         f.wt('create', 'live')
         live_chain = f.status('live')['chain']
-        assert not set(gone_layers) & set(json.loads((f.layers / 'chains' / f'{live_chain}.json').read_text())['layers'])
+        only_gone = r5_layers(f, gone_chain) - r5_layers(f, idle_chain) - r5_layers(f, live_chain)
+        assert only_gone and len({gone_chain, idle_chain, live_chain}) == 3, only_gone
         stop, errors = threading.Event(), []
 
         def writer():
@@ -4547,29 +4568,39 @@ def r5_stale_registration_unpins(tmp):
         threads = [threading.Thread(target=writer)] + [threading.Thread(target=collector) for _ in range(2)]
         for t in threads:
             t.start()
-        # The worktree's upper is lost the way a reaper or a reboot loses it.
-        subprocess.run(['fusermount3', '-u', '-z', str(f.path('gone'))], check=True)
+        # gone: lost the way a reaper or a reboot of its filesystem loses it.
+        # idle: only unmounted (a reboot, a dead daemon): its upper holds work.
+        for name in ('gone', 'idle'):
+            subprocess.run(['fusermount3', '-u', '-z', str(f.path(name))], check=True)
         shutil.rmtree(f.uppers / 'gone')
+        os.rmdir(f.path('gone'))
         lost = time.monotonic()
         try:
-            while (f.layers / 'chains' / f'{gone_chain}.json').exists() or any((f.layers / 'layers' / l).exists() for l in gone_layers):
+            while r5_has_chain(f, gone_chain) or any((f.layers / 'layers' / l).exists() for l in only_gone):
                 assert time.monotonic() - lost < 60, ('the lost worktree still pins its chain after 60 s', r5_inuse(f))
                 assert not errors, errors
                 time.sleep(0.5)
             took = time.monotonic() - lost
-            time.sleep(3)  # gc keeps running against the live worktree
+            while time.monotonic() - lost < 75:  # gc keeps running; idle stays unmounted past every window
+                assert not errors, errors
+                time.sleep(0.5)
         finally:
             stop.set()
             for t in threads:
                 t.join()
         assert not errors, errors
-        assert (f.layers / 'chains' / f'{live_chain}.json').exists()
+        assert r5_has_chain(f, live_chain) and r5_has_chain(f, idle_chain), r5_inuse(f)
+        assert all((f.layers / 'layers' / l).exists() for l in r5_layers(f, idle_chain))
         r5_view_ok(f, 'live')
         assert f.status('live')['lowers'] == 'complete'
+        f.wt('recover', 'idle')
+        r5_view_ok(f, 'idle')
+        assert (f.path('idle') / 'work.txt').read_text() == 'uncommitted\n'
         dropped = [e for e in f.p.records() if e.get('msg') == 'worktree registration dropped']
-        assert any('/gone ' in e['detail'] and gone_chain in e['detail'] and 'not mounted' in e['detail'] for e in dropped), dropped
-        assert not any('/live ' in e['detail'] for e in dropped), dropped
-        print(f'PASS: R5: a lost worktree stopped pinning after {took:.0f} s (layers {gone_layers} removed, drop audited); '
+        assert any('/gone ' in e['detail'] and gone_chain in e['detail'] and 'neither mounted nor present' in e['detail'] for e in dropped), dropped
+        assert not any('/live ' in e['detail'] or '/idle ' in e['detail'] for e in dropped), dropped
+        print(f'PASS: R5: a worktree proven gone stopped pinning after {took:.0f} s (layers {sorted(only_gone)} removed, drop audited); '
+              'one unmounted 75 s with work in its upper kept its chain and recovered; '
               'the live worktree kept its chain under a writer and two gc -apply loops', flush=True)
     finally:
         f.finish()
@@ -4577,14 +4608,13 @@ def r5_stale_registration_unpins(tmp):
 
 @scenario
 def r5_inuse_record_authority(tmp):
-    """R5: the service's in-use record, not registry.json, decides gc roots: a registry.json rewritten to name a dead chain, garbage, or deleted neither frees a mounted worktree's chain nor keeps the dead one; remove frees the chain at the next gc; two clients racing to create one name leave one record entry; a daemon restarted without the record rebuilds it from the mounts before its first gc."""
+    """R5: the service's in-use record, not registry.json, decides gc roots: a registry.json rewritten to name a dead chain, garbage, or deleted neither frees a mounted worktree's chain nor keeps the dead one; another uid's registration of the same name touches nothing of the owner's; remove frees the chain at the next gc; two clients racing on one name leave one entry; a lost record makes gc remove nothing until recover rebuilds it; a mount without a known chain does not stop gc; a daemon restarted without the record rebuilds it before its first gc."""
     f = WorktreeFixture(tmp)
     try:
         uid = os.getuid()
         f.wt('create', 'old')
         old_chain = f.status('old')['chain']
-        dead = f.publish(lambda u: (u / 'dead.txt').write_text('d\n'), 'dead')
-        dead_chain = f.chain('ensure', '-base', dead)[0]['chain']
+        dead, dead_chain = r5_dead_chain(f, 'dead')
         r5_flat_tip(f)
         f.wt('create', 'new')
         new_chain = f.status('new')['chain']
@@ -4598,42 +4628,99 @@ def r5_inuse_record_authority(tmp):
             else:
                 reg.write_text(text)
             f.chain('gc', '-apply')
-            assert (f.layers / 'chains' / f'{old_chain}.json').exists(), edit
-            assert not (f.layers / 'chains' / f'{dead_chain}.json').exists(), edit
+            assert r5_has_chain(f, old_chain), edit
+            assert not r5_has_chain(f, dead_chain), edit
             r5_view_ok(f, 'old')
             assert f.status('old')['lowers'] == 'complete', edit
         print('PASS: R5: registry.json naming a dead chain, garbage or deleted: gc keeps the mounted worktree\'s chain and frees the dead one', flush=True)
+        # Another uid registers the same name on another chain (the socket allows it).
+        other = dict(f.p.env, BUILD_SNAPSHOTTER_PEER_UID=str(uid + 1))
+        r = subprocess.run([str(f.bs), 'wtchain', '-config', str(f.p.config), '-project', f.name, '-op', 'ensure', '-name', 'old',
+                            '-base', f.git(f.user, 'rev-parse', 'HEAD')], env=other, text=True, capture_output=True)
+        assert r.returncode == 0, r.stderr
+        rec = r5_inuse(f)
+        assert rec[f'{uid}/old']['chain'] == old_chain and f'{uid + 1}/old' in rec, rec
+        f.chain('recover')
+        f.chain('gc', '-apply')
+        assert r5_has_chain(f, old_chain)
+        r5_view_ok(f, 'old')
+        r = subprocess.run([str(f.bs), 'wtchain', '-config', str(f.p.config), '-project', f.name, '-op', 'unregister', '-name', 'old'],
+                           env=other, text=True, capture_output=True)
+        assert r.returncode == 0 and r5_inuse(f)[f'{uid}/old']['chain'] == old_chain, (r.stderr, r5_inuse(f))
+        print('PASS: R5: another uid\'s registration and removal of the same name leave the owner\'s entry and chain', flush=True)
         f.wt('create', 'after')  # clients still work with the cache gone
         f.wt('remove', 'old', '--discard')
         f.chain('gc', '-apply')
-        assert not (f.layers / 'chains' / f'{old_chain}.json').exists()
+        assert not r5_has_chain(f, old_chain)
         assert not (f.layers / 'layers' / f'base-{f.base}').exists()
         print('PASS: R5: remove drops the record entry; the next gc frees its chain and layers', flush=True)
         racers = [subprocess.Popen([f.bs, 'worktree', 'create', 'race'], env=f.wenv, cwd=f.user, text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
         codes = [(p.wait(), p.stderr.read()) for p in racers]
-        assert sorted(c for c, _ in codes) [0] == 0 and sum(c == 0 for c, _ in codes) == 1, codes
+        assert sum(c == 0 for c, _ in codes) == 1, codes
         race = [e for e in r5_inuse(f).values() if e['name'] == 'race']
         assert len(race) == 1 and race[0]['chain'] == f.status('race')['chain'], (race, f.status('race'))
         f.chain('gc', '-apply')
         r5_view_ok(f, 'race')
         print('PASS: R5: two clients racing on one name: one wins, one record entry on its chain, gc keeps it', flush=True)
-        # Restart without the record: new's chain is no longer the tip's.
+        # The record is lost: gc removes nothing until recover rebuilds it
+        # (from the cache and the mounts).
         r5_flat_tip(f, 1300_000)
-        f.d.stop()
+        assert r5_layers(f, new_chain) != {l for l in r5_layers(f, f.chain('ensure')[0]['chain'])}
+        _, dead2 = r5_dead_chain(f, 'dead2')
+        (f.layers / 'chains.inuse').unlink()
+        out = f.chain('gc', '-apply')
+        assert r5_has_chain(f, new_chain) and r5_has_chain(f, dead2), out
+        r5_view_ok(f, 'new')
+        f.chain('recover')
+        assert r5_inuse(f)[f'{uid}/new']['chain'] == new_chain, r5_inuse(f)
+        f.chain('gc', '-apply')
+        assert r5_has_chain(f, new_chain) and not r5_has_chain(f, dead2)
+        r5_view_ok(f, 'new')
+        print('PASS: R5: with the record lost gc removed nothing; recover rebuilt it (new on its chain); then gc freed only the dead chain', flush=True)
+        # Record and cache both lost: the mount is found without a chain; it
+        # does not stop gc for other chains. (race is on the tip chain.)
+        tip_chain = f.chain('ensure')[0]['chain']
+        f.wt('remove', 'new', '--discard')
+        f.wt('remove', 'after', '--discard')
+        f.wt('remove', 'race', '--discard')
+        f.wt('create', 'tipwt')
+        assert f.status('tipwt')['chain'] == tip_chain
+        _, dead3 = r5_dead_chain(f, 'dead3')
+        r5_flat_tip(f, 1400_000)
+        tip_chain = f.chain('ensure')[0]['chain']
+        f.wt('create', 'ontip')
         (f.layers / 'chains.inuse').unlink()
         reg.unlink(missing_ok=True)
+        f.wt('remove', 'tipwt', '--discard')  # its unregister rebuilds the record first
+        f.chain('recover')
+        rec = r5_inuse(f)
+        assert rec[f'{uid}/ontip']['chain'] is None and rec[f'{uid}/ontip'].get('discovered'), rec
+        out = f.chain('gc', '-apply')
+        assert not r5_has_chain(f, dead3) and r5_has_chain(f, tip_chain), out
+        assert any(r.get('unresolved') == f'{uid}/ontip' for r in out), out
+        r5_view_ok(f, 'ontip')
+        print('PASS: R5: a mount found without a known chain is reported and does not stop gc of other chains', flush=True)
+        # Restart without the record: the first round rebuilds it before gc.
+        ontip_old = tip_chain
+        f.wt('remove', 'ontip', '--discard')
+        f.wt('create', 'keep')
+        keep_chain = f.status('keep')['chain']
+        r5_flat_tip(f, 1500_000)
+        _, dead4 = r5_dead_chain(f, 'dead4')
+        f.d.stop()
+        (f.layers / 'chains.inuse').unlink()
         f.d = Daemon(f.p, f.bs, env={k: v for k, v in f.genv.items() if k.startswith('GIT_')})
         deadline = time.monotonic() + 30
-        while not (f.layers / 'chains.inuse').exists():
-            assert time.monotonic() < deadline, 'no maintenance round after the restart'
+        while r5_has_chain(f, dead4):
+            assert time.monotonic() < deadline, ('no gc after the restart freed the dead chain', r5_inuse(f))
             time.sleep(0.2)
-        time.sleep(2)  # the round's gc
         rec = r5_inuse(f)
-        assert any(e['mountpoint'] == str(f.path('new')) for e in rec.values()), rec
-        assert (f.layers / 'chains' / f'{new_chain}.json').exists(), ('the restarted daemon freed a mounted worktree\'s chain', rec)
-        r5_view_ok(f, 'new')
-        print('PASS: R5: a daemon restarted without its record rebuilt it from the mounts before its first gc', flush=True)
+        assert rec is not None and rec[f'{uid}/keep']['chain'] == keep_chain, rec
+        assert r5_has_chain(f, keep_chain), ('the restarted daemon freed a mounted worktree\'s chain', rec)
+        r5_view_ok(f, 'keep')
+        assert ontip_old
+        print('PASS: R5: a daemon restarted without its record rebuilt it before its first gc', flush=True)
     finally:
         f.finish()
 

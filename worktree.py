@@ -289,18 +289,17 @@ class Chain:
       chains/<id>.json      {"oid", "layers": [bottom .. top]}: a complete chain
       registry.json         "<uid>/<name>" -> {uid, name, base, chain}: a cache for
                             clients (list, rechain); never a gc root
-      chains.inuse          "<uid>/<name>" -> {uid, name, base, chain, mountpoint, state,
-                            seen}: the service's own record of the chains worktrees
-                            use (R5), the only source of gc roots besides the tip
+      chains.inuse          {"entries": "<uid>/<name>" -> {uid, name, base, chain,
+                            mountpoint, state, seen[, gone_since, discovered]}}: the
+                            service's own record of the chains worktrees use (R5),
+                            the only source of gc roots besides the tip
       .lock                 every change happens under it
     """
 
-    # An entry whose worktree is not mounted stays a gc root this long after
-    # its mount was last seen (or it was registered): the recovery window, P
-    # of ENGINE-GOALS. The service cannot look into a client's 0700 uppers;
-    # a live mount at the worktree's path is the evidence it can verify.
-    # After the window, `worktree recover` builds the chain again.
-    INUSE_GRACE_SECONDS = 30
+    # How long a registered worktree must be seen neither mounted nor with
+    # its mountpoint directory before recover removes its entry (R5): longer
+    # than a create takes from its registration to `git worktree add`.
+    GONE_HOLD_SECONDS = 30
 
     def __init__(self, env=os.environ):
         self.project = env['WTP_PROJECT']
@@ -392,56 +391,87 @@ class Chain:
         """The clients' cache of registrations; when it is missing or not a
         valid object it is derived from the in-use record (R5: an edit of the
         cache never breaks an operation, nor decides a gc root)."""
-        p = os.path.join(self.root, 'registry.json')
-        try:
-            with open(p) as f:
-                reg = json.load(f)
-            if isinstance(reg, dict) and all(isinstance(e, dict) and 'chain' in e for e in reg.values()):
-                return reg
-        except (FileNotFoundError, ValueError):
-            pass
+        reg = self.registry_cache()
+        if reg is not None:
+            return reg
+        entries = self.inuse()
         return {k: {'uid': e['uid'], 'name': e['name'], 'base': e['base'], 'chain': e['chain']}
-                for k, e in self.inuse().items() if e.get('chain')}
+                for k, e in (entries or {}).items() if e.get('chain')}
+
+    def registry_cache(self):
+        """registry.json when it is a valid object of entries, else None."""
+        try:
+            with open(os.path.join(self.root, 'registry.json')) as f:
+                reg = json.load(f)
+        except (FileNotFoundError, ValueError):
+            return None
+        if isinstance(reg, dict) and all(isinstance(e, dict) and isinstance(e.get('chain'), str) for e in reg.values()):
+            return reg
+        return None
 
     # -- the in-use record (R5): written only by this class, under the chain lock
     def inuse_path(self):
         return os.path.join(self.root, 'chains.inuse')
 
     def inuse(self):
-        """The record; a missing one is empty (recover rebuilds what is
-        mounted), an unreadable one is refused (gc must not guess)."""
+        """The record's entries, or None when it is missing or unreadable:
+        then gc removes no chain until recover (or the next registration)
+        rebuilds it."""
         try:
             with open(self.inuse_path()) as f:
                 rec = json.load(f)
-        except FileNotFoundError:
-            return {}
-        except ValueError as e:
-            raise WtError(f'{self.inuse_path()} is not valid JSON ({e}); refusing to decide which chains are in use')
-        if not isinstance(rec, dict):
-            raise WtError(f'{self.inuse_path()} is not an object; refusing to decide which chains are in use')
-        return rec
+        except (FileNotFoundError, ValueError):
+            return None
+        if not (isinstance(rec, dict) and isinstance(rec.get('entries'), dict)):
+            return None
+        return rec['entries']
+
+    def save_inuse(self, entries):
+        write_json(self.inuse_path(), {'entries': entries})
+
+    def inuse_or_rebuilt(self):
+        entries = self.inuse()
+        return self.rebuild_inuse() if entries is None else entries
+
+    def rebuild_inuse(self):
+        """A lost or unreadable record from what remains: the registrations
+        cached in registry.json whose chain still exists (each kept until its
+        worktree is unregistered or proven gone), then the mounts no entry
+        claims (reconcile). Saved; reported on stderr."""
+        chains = self.chains()
+        now = time.time()
+        entries = {}
+        for key, e in (self.registry_cache() or {}).items():
+            try:
+                uid, name = int(e['uid']), e['name']
+            except (KeyError, TypeError, ValueError):
+                continue
+            if key == f'{uid}/{name}' and NAME_RE.match(name.removesuffix('.rechain')) and e['chain'] in chains:
+                entries[key] = {'uid': uid, 'name': name, 'base': e.get('base'), 'chain': e['chain'],
+                                'mountpoint': self.mountpoint_of(name), 'state': 'rebuilt', 'seen': now}
+        self.discover(entries, self.fuse_mounts(), now)
+        self.save_inuse(entries)
+        print(f'worktree service: inuse-rebuilt entries={len(entries)} '
+              f'unresolved={sum(e["chain"] is None for e in entries.values())}', file=sys.stderr)
+        return entries
 
     def inuse_set(self, name, base, chain):
-        rec = self.inuse()
-        mp = self.mountpoint_of(name)
-        for key in [k for k, e in rec.items() if e.get('discovered') and e.get('mountpoint') == mp]:
-            del rec[key]  # a mount found by recover, now claimed by its owner
-        rec[f'{self.uid}/{name}'] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
-                                     'mountpoint': self.mountpoint_of(name), 'state': 'registered',
-                                     'seen': time.time()}
-        write_json(self.inuse_path(), rec)
+        """The caller's own entry (uid, name); no other uid's entry is touched."""
+        entries = self.inuse_or_rebuilt()
+        entries[f'{self.uid}/{name}'] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
+                                         'mountpoint': self.mountpoint_of(name), 'state': 'registered',
+                                         'seen': time.time()}
+        self.save_inuse(entries)
 
     def inuse_drop(self, name):
-        rec = self.inuse()
-        if rec.pop(f'{self.uid}/{name}', None) is not None:
-            write_json(self.inuse_path(), rec)
+        entries = self.inuse_or_rebuilt()
+        if entries.pop(f'{self.uid}/{name}', None) is not None:
+            self.save_inuse(entries)
 
     def mountpoint_of(self, name):
         """Where worktree NAME is mounted; NAME.rechain (a chain held during
         a rechain) is live while NAME's mount is."""
-        if name.endswith('.rechain'):
-            name = name[:-len('.rechain')]
-        return os.path.join(self.mount_root, self.name_pattern.format(name=name))
+        return os.path.join(self.mount_root, self.name_pattern.format(name=name.removesuffix('.rechain')))
 
     def name_at(self, mountpoint):
         pre, post = self.name_pattern.split('{name}')
@@ -453,15 +483,11 @@ class Chain:
 
     @staticmethod
     def fuse_mounts():
-        """mountpoint -> owner uid (None when not readable here: in the
-        request supervisor's user namespace an unmapped uid shows as the
-        overflow uid) of every FUSE mount in this mount namespace."""
-        overflow = None
-        try:
-            overflow = int(open('/proc/sys/kernel/overflowuid').read())
-        except (OSError, ValueError):
-            pass
-        out = {}
+        """{(mountpoint, owner uid)} of every FUSE mount in this mount
+        namespace. user_id is printed in the mount's own user namespace, so it
+        is the owner's real uid even in the request supervisor's namespace
+        (measured with `unshare -U`)."""
+        out = set()
         with open('/proc/self/mountinfo') as f:
             for line in f:
                 fields = line.split()
@@ -469,51 +495,62 @@ class Chain:
                 if not fields[sep + 1].startswith('fuse') or fields[sep + 1] == 'fusectl':
                     continue
                 mp = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
-                uid = None
                 for opt in fields[sep + 3].split(','):
                     if opt.startswith('user_id='):
-                        uid = int(opt[len('user_id='):])
-                out[mp] = None if uid == overflow else uid
+                        out.add((mp, int(opt[len('user_id='):])))
         return out
 
-    def reconcile(self, discover, save):
-        """Bring the record to what is real (R5): an entry whose worktree is
-        mounted is live; one not mounted for longer than the recovery window
-        is dropped and reported with the reason. DISCOVER (recover, so the
-        daemon's start) also adds every mount under the worktree root that
-        no entry claims, with an unknown chain: gc then removes no chain
-        until its owner's next operation names it. Returns (record, dropped)."""
-        rec = self.inuse()
+    def discover(self, entries, mounts, now):
+        """Add an entry for every mount under the worktree root whose owner has
+        none for that name: its chain from the registry cache when that names
+        an existing chain for the same uid and name, else unknown (None: it
+        pins nothing, and the owner's next registration of the name sets it)."""
+        cache, chains = self.registry_cache() or {}, self.chains()
+        for mp, uid in sorted(mounts):
+            name = self.name_at(mp)
+            key = f'{uid}/{name}'
+            if name is None or key in entries:
+                continue
+            hint = cache.get(key) or {}
+            chain = hint.get('chain') if hint.get('chain') in chains and hint.get('name') == name else None
+            entries[key] = {'uid': uid, 'name': name, 'base': hint.get('base') if chain else None, 'chain': chain,
+                            'mountpoint': mp, 'state': 'mounted', 'seen': now, 'discovered': True}
+
+    def reconcile(self):
+        """Recover's pass over the record (R5), under the chain lock: rebuilt
+        when lost, every mount no entry claims added, the state of every entry
+        refreshed. An entry is removed here only when its worktree is proven
+        gone: not mounted and its mountpoint directory absent (the client
+        makes it before it mounts and removes it only with the worktree) for
+        GONE_HOLD_SECONDS. An unmounted worktree whose mountpoint exists keeps
+        its chain: its upper (which the service cannot see) needs it. A dead
+        FUSE endpoint is still listed as mounted: the client's reaper handles
+        it. Each removal is reported with its reason; returns the removals."""
+        entries = self.inuse_or_rebuilt()
         mounts = self.fuse_mounts()
         now = time.time()
+        self.discover(entries, mounts, now)
         dropped = []
-        for key, e in sorted(rec.items()):
+        for key, e in sorted(entries.items()):
             mp = e.get('mountpoint') or self.mountpoint_of(e['name'])
-            owner = mounts.get(mp, 'absent')
-            if owner != 'absent' and (owner is None or str(owner) == str(e['uid'])):
-                e['seen'], e['state'] = now, 'mounted'
-            elif now - float(e.get('seen') or 0) > self.INUSE_GRACE_SECONDS:
-                reason = (f'{mp} not mounted' if owner == 'absent' else f'{mp} is mounted by uid {owner}, not {e["uid"]}')
-                reason += f' for {int(now - float(e.get("seen") or 0))} s (recovery window {self.INUSE_GRACE_SECONDS} s)'
-                dropped.append({'inuse_dropped': key, 'chain': e.get('chain'), 'reason': reason})
-                del rec[key]
-            else:
+            if (mp, e['uid']) in mounts:
+                e.update(seen=now, state='mounted')
+                e.pop('gone_since', None)
+            elif os.path.lexists(mp):
                 e['state'] = 'unmounted'
-        if discover:
-            claimed = {e.get('mountpoint') or self.mountpoint_of(e['name']) for e in rec.values()}
-            for mp, owner in sorted(mounts.items()):
-                name = self.name_at(mp)
-                if name is None or mp in claimed:
-                    continue
-                rec[f'{owner if owner is not None else "?"}/{name}'] = {
-                    'uid': owner if owner is not None else '?', 'name': name, 'base': None, 'chain': None,
-                    'mountpoint': mp, 'state': 'mounted', 'seen': now, 'discovered': True}
-        if save:
-            write_json(self.inuse_path(), rec)
-            for d in dropped:
-                print(f'worktree service: inuse-dropped key={d["inuse_dropped"]} chain={d["chain"]} '
-                      f'reason={d["reason"]}', file=sys.stderr)
-        return rec, dropped
+                e.pop('gone_since', None)
+            else:
+                since = e.setdefault('gone_since', now)
+                e['state'] = 'gone'
+                if now - since >= self.GONE_HOLD_SECONDS:
+                    dropped.append({'inuse_dropped': key, 'chain': e.get('chain'),
+                                    'reason': f'{mp} neither mounted nor present for {int(now - since)} s'})
+                    del entries[key]
+        self.save_inuse(entries)
+        for d in dropped:
+            print(f'worktree service: inuse-dropped key={d["inuse_dropped"]} chain={d["chain"]} '
+                  f'reason={d["reason"]}', file=sys.stderr)
+        return dropped
 
     def layer_record(self, lname):
         p = self.layer_dir(lname) + '.json'
@@ -971,15 +1008,16 @@ class Chain:
         oid = self.resolve(args.base)
         fd = self.lock()
         try:
-            reg = self.registry()
-            current = reg.get(f'{self.uid}/{args.name}')
+            # The service's record, not the cache: an entry recover found
+            # mounted without a known chain is adopted here (switch names it).
+            current = self.inuse_or_rebuilt().get(f'{self.uid}/{args.name}')
             tip = self.published()
             tipchain = self.chain_for(tip) if tip else None
             chains = self.chains()
-            if current is None or tipchain is None or current['chain'] not in chains:
+            if current is None or tipchain is None or (current['chain'] is not None and current['chain'] not in chains):
                 raise WtError(f'{args.name}: no registered chain or no published chain to rechain onto')
             newest = tipchain[1]['layers'][0]
-            if chains[current['chain']]['layers'][0] == newest:
+            if current['chain'] is not None and chains[current['chain']]['layers'][0] == newest:
                 c = chains[current['chain']]
                 return [{'chain': current['chain'], 'changed': False, 'layers': c['layers'], 'lowers': self.lowers(c)}]
             if oid == tip:
@@ -1000,13 +1038,16 @@ class Chain:
         """Move the caller's worktree NAME onto the chain held as NAME.rechain."""
         fd = self.lock()
         try:
-            reg = self.registry()
-            new = reg.pop(f'{self.uid}/{args.name}.rechain', None)
-            if new is None or f'{self.uid}/{args.name}' not in reg:
+            entries = self.inuse_or_rebuilt()
+            new = entries.get(f'{self.uid}/{args.name}.rechain')
+            if new is None or f'{self.uid}/{args.name}' not in entries:
                 raise WtError(f'{args.name}: no rechain held')
-            reg[f'{self.uid}/{args.name}'] = {**new, 'name': args.name}
             self.inuse_drop(args.name + '.rechain')
             self.inuse_set(args.name, new['base'], new['chain'])
+            reg = self.registry()
+            reg.pop(f'{self.uid}/{args.name}.rechain', None)
+            reg[f'{self.uid}/{args.name}'] = {'uid': self.uid, 'name': args.name, 'base': new['base'], 'chain': new['chain'],
+                                              'registered': datetime.datetime.now().isoformat(timespec='seconds')}
             write_json(os.path.join(self.root, 'registry.json'), reg)
             return [reg[f'{self.uid}/{args.name}']]
         finally:
@@ -1096,17 +1137,26 @@ class Chain:
     def op_gc(self, args):
         """Remove chains no live worktree uses (except the published tip's
         newest), then layers no remaining chain uses. The roots come from the
-        service's in-use record, reconciled with the mounts first (R5);
-        registry.json, which clients' requests shape, is never read here."""
+        service's in-use record (R5), which only registrations and recover
+        change; registry.json, which clients' requests shape, is never read
+        here. Without a readable record no chain is removed."""
         fd = self.lock()
         try:
-            inuse, dropped = self.reconcile(discover=False, save=args.apply)
+            inuse = self.inuse()
             chains = self.chains()
-            keep = {e['chain'] for e in inuse.values()}
-            if None in keep:
-                # A mount recover found that no operation has named a chain for
-                # yet: which chain it reads is unknown, so none is removed.
+            unresolved = []
+            if inuse is None:
+                # Lost or unreadable: which chains are mounted is unknown
+                # until recover rebuilds the record.
                 keep = set(chains)
+                print(f'worktree service: gc: the in-use record {self.inuse_path()} is missing or unreadable; '
+                      'no chain is removed until recover rebuilds it', file=sys.stderr)
+            else:
+                keep = {e['chain'] for e in inuse.values() if e.get('chain')}
+                # A mount recover found with no known chain pins nothing (it
+                # would stop gc for every chain); reported, so it is seen.
+                unresolved = [{'unresolved': k, 'mountpoint': e.get('mountpoint')}
+                              for k, e in sorted(inuse.items()) if not e.get('chain')]
             tip = self.published()
             tipchain = self.chain_for(tip) if tip else None
             if tipchain:
@@ -1151,7 +1201,7 @@ class Chain:
                             os.remove(full)
                             self.kill_point('gc-object')
             verb = 'removed' if args.apply else 'would remove'
-            return (dropped + [{'chain': c, 'action': verb} for c in drop_chains]
+            return (unresolved + [{'chain': c, 'action': verb} for c in drop_chains]
                     + [{'layer': l, 'action': verb} for l in drop_layers]
                     + [{'dead_build': e, 'action': verb} for e in dead_tmp]
                     + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
@@ -1192,9 +1242,10 @@ class Chain:
         fd = self.lock()
         try:
             # The in-use record from reality before any gc of this round (the
-            # daemon's first round runs at its start): mounts no entry claims
-            # are added, entries whose worktree is gone are dropped.
-            self.reconcile(discover=True, save=True)
+            # daemon's first round runs at its start): rebuilt when lost, mounts
+            # no entry claims added, entries whose worktree is proven gone
+            # removed (reconcile).
+            self.reconcile()
             mark = os.path.join(self.root, '.store-op.json')
             # A kill inside write_json of the mark itself leaves only its
             # temporary: an operation was starting, so it counts as killed.

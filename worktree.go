@@ -138,7 +138,18 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	// must not hold this command past python's own exit.
 	cmd.WaitDelay = time.Second
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
-	return cmd.Run()
+	err = cmd.Run()
+	// Python's own status decides: a descendant still holding stderr only
+	// cut the wait for its output short (as for the landing adapter).
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {
+		logger.Warn("worktree chain operation: stderr still open after python exited; not waited for",
+			"project", name, "op", op, "exit", cmd.ProcessState.ExitCode())
+		if cmd.ProcessState.Success() {
+			return nil
+		}
+		return &exec.ExitError{ProcessState: cmd.ProcessState}
+	}
+	return err
 }
 
 // flagValue returns the value of -name (or --name) in args, "" when absent.
