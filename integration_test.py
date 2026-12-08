@@ -5509,7 +5509,9 @@ def review2_threads_gitlinks_audit(tmp):
         pid = fuse_pid(f.path('t1'))
         threads = len(os.listdir(f'/proc/{pid}/task'))
         fds = len(os.listdir(f'/proc/{pid}/fd'))
-        assert threads <= 12 and fds <= 24, (threads, fds)
+        # 4 workers (threads=4) plus the daemon's own (measured 7); the fork's
+        # default since d6c5c7f's base is 8 workers (measured 11): <= 8 tells them apart.
+        assert threads <= 8 and fds <= 24, (threads, fds)
         print(f'PASS: a worktree mount runs {threads} threads with {fds} descriptors', flush=True)
         oid = f.publish(lambda u: f.git(u, 'update-index', '--cacheinfo', '160000,' + '3' * 40 + ',third_party/zlib'), 'bump gitlink')
         chain = f.chain('ensure', '-base', oid)[0]
