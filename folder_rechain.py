@@ -84,12 +84,15 @@ def lower_of(lowers, rel):
 
 
 def upper_files(upper):
-    """Files (not directories, not whiteouts) of the raw upper outside the root .git."""
+    """Files (not directories, not whiteouts) of the raw upper outside the root .git (the engine's
+    `gitdir:` file naming the folder's repository, or a directory)."""
     out = []
     for root, dirs, files in os.walk(upper):
         if root == upper and ".git" in dirs:
             dirs.remove(".git")
         for fn in files:
+            if root == upper and fn == ".git":
+                continue
             p = os.path.join(root, fn)
             if is_whiteout(os.lstat(p)) or fn.startswith(".wh."):
                 continue
@@ -133,8 +136,8 @@ def plan(o, alternates, base_env, safe, plan_dir):
     os.makedirs(os.path.join(objs, "info"))
     run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.old_lowers), view])
     try:
-        env = dict(base_env, GIT_DIR=os.path.join(view, ".git"), GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
-                   GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(view, ".git", "objects")] + alternates))
+        env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects")] + alternates))
         g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
         head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
         head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
@@ -142,7 +145,7 @@ def plan(o, alternates, base_env, safe, plan_dir):
         if o.mode == "rechain":
             # I: the agent's index; W: its working tree (index + add -A). Both on top of HEAD.
             idx = os.path.join(o.scratch, "index")
-            src = os.path.join(view, ".git", "index")
+            src = os.path.join(o.git_dir, "index")
             if os.path.exists(src):
                 shutil.copyfile(src, idx)
             ienv = dict(env, GIT_INDEX_FILE=idx)
@@ -198,7 +201,7 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
         shutil.rmtree(q) if os.path.isdir(q) and not os.path.islink(q) else os.unlink(q)
     run([o.fov, "-o", "lowerdir=%s,upperdir=%s,workdir=%s" % (o.new_lowers, o.upper, o.work), mnt])
     try:
-        env = dict(base_env, GIT_DIR=os.path.join(mnt, ".git"), GIT_WORK_TREE=mnt,
+        env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=mnt,
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([objs] + alternates))
         g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
         written, deleted, skipped = [], [], []
@@ -227,8 +230,8 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
                 written.append(path)
             if n == len(p["entries"]) // 2:
                 kill_point(o, "folder-applying")
-        # The new commits and blobs into the folder's own object store (the agent's git needs them).
-        dest = os.path.join(mnt, ".git", "objects")
+        # The new commits and blobs into the folder's own repository (the agent's git needs them).
+        dest = os.path.join(o.git_dir, "objects")
         for srcdir in [objs] + ([o.extra_objects] if o.extra_objects else []):
             for root, _, files in os.walk(srcdir):
                 rel = os.path.relpath(root, srcdir)
@@ -253,10 +256,12 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
                     owner = gl
             groups.setdefault(owner, []).append(q)
         for owner, paths in groups.items():
-            if owner and not os.path.exists(os.path.join(mnt, owner, ".git")):
+            # A submodule's repository is the folder repository's modules/<path>, named directly.
+            mod = os.path.join(o.git_dir, "modules", owner)
+            if owner and not os.path.isdir(mod):
                 continue
-            cenv = env if not owner else base_env
-            cmd = safe + (["-C", os.path.join(mnt, owner)] if owner else []) + ["check-ignore", "--stdin", "-z"]
+            cenv = env if not owner else dict(base_env, GIT_DIR=mod, GIT_WORK_TREE=os.path.join(mnt, owner))
+            cmd = safe + ["check-ignore", "--stdin", "-z"]
             rels = [q[len(owner) + 1:] if owner else q for q in paths]
             ci = run(cmd, env=cenv, inp="\0".join(rels).encode() + b"\0", check=False)
             if ci.returncode not in (0, 1):
@@ -305,6 +310,9 @@ def main():
     a.add_argument("--scratch", required=True, help="private mountpoints; emptied at start")
     a.add_argument("--plan", required=True, help="the durable plan directory: present = steps 1-4 done")
     a.add_argument("--fov", required=True)
+    a.add_argument("--git-dir", required=True, help="the folder's own repository (engine-owned; its config was "
+                   "rewritten from the engine's template just before this run)")
+    a.add_argument("--hooks-dir", required=True, help="the engine's empty hooks directory")
     a.add_argument("--kill-at", default="")
     o = a.parse_args()
     if o.mode == "rechain" and not o.old_base:
@@ -316,12 +324,12 @@ def main():
     shutil.rmtree(o.scratch, ignore_errors=True)
     os.makedirs(o.scratch)
     alternates = [o.store] + ([o.extra_objects] if o.extra_objects else [])
-    base_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
+    base_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
                     GIT_AUTHOR_NAME="overlayfs-pipeline", GIT_AUTHOR_EMAIL="overlayfs-pipeline@localhost",
                     GIT_COMMITTER_NAME="overlayfs-pipeline", GIT_COMMITTER_EMAIL="overlayfs-pipeline@localhost")
-    # Engine-side git never runs the folder's hooks or fsmonitor (design S1: the agent can still
-    # write the folder's .git/config until S3 makes it read-only).
-    safe = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
+    # Engine-side git never runs the folder's hooks or fsmonitor (design S1, D3): the repository is
+    # named directly (--git-dir), never found through the folder's `.git` file.
+    safe = ["git", "-c", "core.hooksPath=" + o.hooks_dir, "-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
     resumed = os.path.exists(os.path.join(o.plan, "plan.json"))
     if resumed:
         with open(os.path.join(o.plan, "plan.json")) as f:

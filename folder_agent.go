@@ -1,0 +1,644 @@
+package main
+
+// The per-folder agent channel (design/one-folder.md section 4, S2; slice
+// S3): <folders>/<id>/agent.sock, a listener of the daemon itself. It is
+// the only way from a folder's sandbox to the engine: the control socket is
+// never bound into a sandbox.
+//
+// The channel is a proxy. It accepts a connection only from the folder's
+// owner (SO_PEERCRED), reads one request in the control socket's format
+// (stdin, stdout and stderr only), translates it into a control request for
+// this folder alone, audits it (both forms, under the request's id), and
+// runs it through the daemon's normal path (runRequest: admission, ledger,
+// request supervisor) as the folder's owner. It accepts only:
+//
+//	land OID [ARG...]       OID's objects come from this folder's repository
+//	measure OID -- CMD...   exec -commit OID, objects from this folder's repository
+//	status                  folder -op status -id ID
+//	ls [-json]              folder -op ls -id ID
+//	explain KEY             a commit of this folder's repository, or a request this channel forwarded
+//	undelete [PATH...]      folder -op undelete -id ID
+//
+// Everything else is refused with a message naming the proxy and the folder.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// agentChannelOps: what the proxy forwards.
+var agentChannelOps = []string{"land", "measure", "status", "ls", "explain", "undelete"}
+
+var agentChannelsPtr atomic.Pointer[agentChannels]
+
+type agentChannels struct {
+	ctx  context.Context
+	cfg  *Config
+	self string
+	adm  *admission
+	mu   sync.Mutex
+	open map[string]*net.UnixListener
+}
+
+func newAgentChannels(ctx context.Context, cfg *Config, self string, adm *admission) *agentChannels {
+	return &agentChannels{ctx: ctx, cfg: cfg, self: self, adm: adm, open: map[string]*net.UnixListener{}}
+}
+
+func agentSocketPath(r *folderRecord) string { return filepath.Join(r.Parent, "agent.sock") }
+
+// sync opens the channel of every folder that has a repository of its own
+// and closes the channels of folders that are gone. A folder whose parent
+// directory does not exist yet (its mount unit creates it) is retried at
+// the next sync (every request that creates or releases a folder, and
+// every reap interval).
+func (a *agentChannels) sync() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	files, _ := filepath.Glob(filepath.Join(a.cfg.folderStateDir(), "*.json"))
+	live := map[string]bool{}
+	for _, f := range files {
+		id := strings.TrimSuffix(filepath.Base(f), ".json")
+		r, err := loadFolder(a.cfg, id)
+		if err != nil || r.Repo == "" || fileExists(folderCreatePath(a.cfg, id)) {
+			continue
+		}
+		live[id] = true
+		if a.open[id] != nil {
+			if _, err := os.Stat(agentSocketPath(r)); err == nil {
+				continue
+			}
+			// The socket file went with its directory (/run emptied): reopen.
+			a.open[id].Close()
+			delete(a.open, id)
+		}
+		ln, err := listenAgent(r)
+		if err != nil {
+			logger.Warn("agent channel not opened; retried at the next sync", "folder", id, "error", err)
+			continue
+		}
+		a.open[id] = ln
+		logger.Info("agent channel open", "folder", id, "socket", agentSocketPath(r), "owner_uid", r.OwnerUID)
+		go a.serve(id, ln)
+	}
+	for id, ln := range a.open {
+		if !live[id] {
+			ln.Close()
+			delete(a.open, id)
+			logger.Info("agent channel closed: the folder is gone", "folder", id)
+		}
+	}
+}
+
+func (a *agentChannels) closeAll() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, ln := range a.open {
+		ln.Close()
+		delete(a.open, id)
+	}
+}
+
+// listenAgent makes the folder's socket: mode 0600 for the service, plus an
+// ACL entry giving the owner (and only the owner) read and write, which
+// connect() needs; the parent directory admits only the owner already.
+func listenAgent(r *folderRecord) (*net.UnixListener, error) {
+	path := agentSocketPath(r)
+	if _, err := os.Stat(r.Parent); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := os.Chmod(path, 0600); err != nil {
+		ln.Close()
+		return nil, err
+	}
+	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:rw", r.OwnerUID), path).CombinedOutput(); err != nil {
+		ln.Close()
+		return nil, fmt.Errorf("setfacl on %s: %w: %s", path, err, out)
+	}
+	return ln, nil
+}
+
+func (a *agentChannels) serve(id string, ln *net.UnixListener) {
+	for {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				logger.Warn("agent channel accept failed; the channel is reopened at the next sync", "folder", id, "error", err)
+				a.mu.Lock()
+				if a.open[id] == ln {
+					delete(a.open, id)
+				}
+				a.mu.Unlock()
+				ln.Close()
+			}
+			return
+		}
+		go a.handle(id, conn)
+	}
+}
+
+// agentRefusal names the proxy and the folder in every refusal.
+func agentRefusal(id, format string, args ...any) error {
+	return fmt.Errorf("agent channel of folder %s (proxy in daemon pid %d): %s", id, os.Getpid(), fmt.Sprintf(format, args...))
+}
+
+func (a *agentChannels) handle(id string, conn *net.UnixConn) {
+	defer conn.Close()
+	cfg := a.cfg
+	request := newID()[:12]
+	cred := peerCred(conn)
+	log := logger.With("agent_channel", id, "request", request, "daemon_pid", os.Getpid())
+	var req controlRequest
+	reply := func(r controlReply) {
+		r.Request = request
+		if r.Error != "" {
+			log.Warn("agent request refused", "argv", req.Argv, "exit", r.Exit, "error", r.Error)
+		}
+		data, _ := json.Marshal(r)
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
+		_, _ = conn.Write(append(data, '\n'))
+	}
+	if cred == nil {
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "no peer credentials").Error()})
+		return
+	}
+	cmdline := peerCmdline(cred.Pid)
+	log = log.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "peer_cmdline", cmdline)
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "%v", err).Error()})
+		return
+	}
+	if int(cred.Uid) != r.OwnerUID {
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "peer uid %d is not the folder's owner (uid %d)", cred.Uid, r.OwnerUID).Error()})
+		return
+	}
+	unread, why := a.adm.connect(cred.Uid)
+	if why != "" {
+		reply(controlReply{Exit: exitTempfail, Error: agentRefusal(id, "%s", why).Error()})
+		return
+	}
+	defer unread()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
+	read, files, err := readRequest(conn)
+	req = read
+	_ = conn.SetReadDeadline(time.Time{})
+	defer func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}()
+	if err != nil {
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "%v", err).Error()})
+		return
+	}
+	if len(files) != 3 {
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "takes stdin, stdout and stderr only, got %d descriptors", len(files)).Error()}) // never the client's objects: they come from the folder's repository
+		return
+	}
+	argv, extra, err := agentTranslate(cfg, r, req.Argv)
+	if err != nil {
+		reply(controlReply{Exit: exitUsage, Error: err.Error()})
+		return
+	}
+	files = append(files, extra...)
+	if err := checkRequest(argv, len(files)-3); err != nil {
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "the translated request is invalid: %v", err).Error()})
+		return
+	}
+	if err := recordAgentRequest(cfg, id, request); err != nil {
+		reply(controlReply{Exit: exitFailure, Error: agentRefusal(id, "record the request: %v", err).Error()})
+		return
+	}
+	log.Info("agent request forwarded", "argv", req.Argv, "forwarded", argv)
+	runRequest(a.ctx, cfg, a.self, conn, cred, cmdline, request, controlRequest{Argv: argv, Quiet: req.Quiet}, files, log, a.adm, unread, reply)
+}
+
+func agentRequestsPath(cfg *Config, id string) string {
+	return filepath.Join(cfg.folderStateDir(), id+".requests")
+}
+
+// recordAgentRequest appends the request id to the folder's list: explain
+// through the channel answers only for these.
+func recordAgentRequest(cfg *Config, id, request string) error {
+	f, err := os.OpenFile(agentRequestsPath(cfg, id), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(request + "\n")
+	return err
+}
+
+func agentRequestKnown(cfg *Config, id, request string) bool {
+	data, err := os.ReadFile(agentRequestsPath(cfg, id))
+	return err == nil && slices.Contains(strings.Split(string(data), "\n"), request)
+}
+
+// agentTranslate turns an agent's request into the control request for its
+// folder, with the descriptors the proxy adds (a pack from the folder's
+// repository for land and measure).
+func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*os.File, error) {
+	id := r.ID
+	if len(argv) == 0 {
+		return nil, nil, agentRefusal(id, "empty request")
+	}
+	op, args := argv[0], argv[1:]
+	if !slices.Contains(agentChannelOps, op) {
+		return nil, nil, agentRefusal(id, "%q is not allowed (allowed: %s); the control socket is not reachable from a folder", clipClient(op), strings.Join(agentChannelOps, " "))
+	}
+	if r.Repo == "" {
+		return nil, nil, agentRefusal(id, "the folder has no repository of its own")
+	}
+	inRepo := func(oid string) error {
+		if !oidPattern.MatchString(oid) {
+			return agentRefusal(id, "%s: %q is not a full commit id", op, clipClient(oid))
+		}
+		if _, err := folderGitOutput(r, "cat-file", "-e", oid+"^{commit}"); err != nil {
+			return agentRefusal(id, "%s: commit %s is not in this folder's repository", op, oid)
+		}
+		return nil
+	}
+	switch op {
+	case "land", "measure":
+		if len(args) == 0 {
+			return nil, nil, agentRefusal(id, "%s needs a full commit id", op)
+		}
+		oid := args[0]
+		if err := inRepo(oid); err != nil {
+			return nil, nil, err
+		}
+		if op == "measure" && (len(args) < 3 || args[1] != "--") {
+			return nil, nil, agentRefusal(id, "measure OID -- COMMAND [ARG...]")
+		}
+		pack, err := folderPack(r, oid)
+		if err != nil {
+			return nil, nil, agentRefusal(id, "%s: pack commit %s from the folder's repository: %v", op, oid, err)
+		}
+		if op == "land" {
+			return append([]string{"land", "-project", r.Project, "-objects-fd", "3", oid}, args[1:]...), []*os.File{pack}, nil
+		}
+		return append([]string{"exec", "-project", r.Project, "-commit", oid, "-objects-fd", "3"}, args[1:]...), []*os.File{pack}, nil
+	case "status":
+		if len(args) != 0 {
+			return nil, nil, agentRefusal(id, "status takes no arguments")
+		}
+		return []string{"folder", "-op", "status", "-id", id}, nil, nil
+	case "ls":
+		if len(args) > 1 || len(args) == 1 && args[0] != "-json" {
+			return nil, nil, agentRefusal(id, "ls takes only -json")
+		}
+		return append([]string{"folder", "-op", "ls", "-id", id}, args...), nil, nil
+	case "explain":
+		if len(args) != 1 {
+			return nil, nil, agentRefusal(id, "explain takes one key")
+		}
+		key := args[0]
+		switch {
+		case oidPattern.MatchString(key):
+			if err := inRepo(key); err != nil {
+				return nil, nil, err
+			}
+		case requestIDPattern.MatchString(key):
+			if !agentRequestKnown(cfg, id, key) {
+				return nil, nil, agentRefusal(id, "explain: request %s did not come through this folder's channel", key)
+			}
+		default:
+			return nil, nil, agentRefusal(id, "explain: a commit of this folder's repository or a request of this channel, not %q", clipClient(key))
+		}
+		return []string{"explain", key}, nil, nil
+	case "undelete":
+		if err := folderPaths(args); err != nil {
+			return nil, nil, agentRefusal(id, "undelete: %v", err)
+		}
+		return append([]string{"folder", "-op", "undelete", "-id", id}, args...), nil, nil
+	}
+	return nil, nil, agentRefusal(id, "%q is not allowed", op)
+}
+
+// folderPack prepares OID's objects from the folder's repository as a thin
+// pack against the published line (what `land` sends), spooled to an
+// unlinked file.
+func folderPack(r *folderRecord, oid string) (*os.File, error) {
+	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+		return nil, err
+	}
+	revs := []string{oid}
+	if tip, err := gitOutput(r.Canonical, "rev-parse", "--verify", "--quiet", publishedRef+"^{commit}"); err == nil && oidPattern.MatchString(tip) {
+		revs = append(revs, "^"+tip)
+	}
+	rd, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd := folderGit(r, "pack-objects", "--stdout", "--revs", "--thin", "-q")
+	cmd.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
+	cmd.Stdout = w
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		rd.Close()
+		w.Close()
+		return nil, err
+	}
+	w.Close()
+	return prepared(rd, func() error {
+		if err := cmd.Wait(); err != nil {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}, "objects")
+}
+
+// folderPaths: undelete's paths, relative, without "." or ".." components.
+var folderPathPattern = regexp.MustCompile(`^[^/\x00-\x1f-][^\x00-\x1f]{0,1023}$`)
+
+func folderPaths(args []string) error {
+	if len(args) > 64 {
+		return fmt.Errorf("at most 64 paths, got %d", len(args))
+	}
+	for _, p := range args {
+		if !folderPathPattern.MatchString(p) {
+			return fmt.Errorf("path %q must be relative and must not start with '-'", clipClient(p))
+		}
+		for _, c := range strings.Split(p, "/") {
+			if c == "" || c == "." || c == ".." {
+				return fmt.Errorf("path %q has an empty, '.' or '..' component", clipClient(p))
+			}
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- service side
+
+func folderStatus(cfg *Config, uid int, id string) error {
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	if err := folderAllowed(r, uid); err != nil {
+		return err
+	}
+	out := folderView(cfg, r)
+	entries, err := trashEntries(r)
+	if err != nil {
+		return err
+	}
+	out["trash"] = entries
+	return json.NewEncoder(os.Stdout).Encode(out)
+}
+
+type folderTrashEntry struct {
+	Stamp string `json:"stamp"`
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+}
+
+// trashEntries lists the folder's trash, newest first: <trash>/<ns>-<seq>/<path>.
+func trashEntries(r *folderRecord) ([]folderTrashEntry, error) {
+	stamps, err := os.ReadDir(r.trash())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []folderTrashEntry
+	for _, s := range stamps {
+		if !s.IsDir() {
+			continue
+		}
+		root := filepath.Join(r.trash(), s.Name())
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			info, _ := d.Info()
+			rel, _ := filepath.Rel(root, path)
+			n := int64(0)
+			if info != nil {
+				n = info.Size()
+			}
+			out = append(out, folderTrashEntry{Stamp: s.Name(), Path: rel, Bytes: n})
+			return nil
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return stampAfter(out[i].Stamp, out[j].Stamp) })
+	return out, nil
+}
+
+// stampAfter orders trash stamps <ns>-<seq> newest first.
+func stampAfter(a, b string) bool {
+	an, as, _ := strings.Cut(a, "-")
+	bn, bs, _ := strings.Cut(b, "-")
+	ai, _ := strconv.ParseUint(an, 10, 64)
+	bi, _ := strconv.ParseUint(bn, 10, 64)
+	if ai != bi {
+		return ai > bi
+	}
+	x, _ := strconv.ParseUint(as, 10, 64)
+	y, _ := strconv.ParseUint(bs, 10, 64)
+	return x > y
+}
+
+// folderUndeleteCommand restores files removed from the folder: the newest
+// kept version of each PATH (every path in the trash when none is given)
+// that the folder does not show now. The tree's mount is stopped, the job
+// writes into the upper, and the mount is started again.
+func folderUndeleteCommand(cfg *Config, uid int, id string, paths []string) error {
+	if err := folderPaths(paths); err != nil {
+		return usageError{fmt.Errorf("folder undelete: %w", err)}
+	}
+	lock, err := lockFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	if err := folderAllowed(r, uid); err != nil {
+		return err
+	}
+	unit := cfg.folderUnit(r.ID)
+	out, err := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemctl", "--user", "stop", unit).CombinedOutput()
+	if err != nil && !strings.Contains(string(out), "not loaded") {
+		return fmt.Errorf("folder %s: stop unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
+	}
+	var report map[string]any
+	jobErr := folderJob(cfg, r, &folderPending{Op: "undelete", Paths: paths}, &report)
+	r.Pending = nil
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	if err := startFolderMount(cfg, r); err != nil {
+		return errors.Join(jobErr, err)
+	}
+	if jobErr != nil {
+		return jobErr
+	}
+	logger.Info("folder undelete", "folder", id, "restored", report["restored"], "not_in_trash", report["not_in_trash"], "exists", report["exists"])
+	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+// folderUndelete is the job's step, on the unmounted upper. A whiteout over
+// a lower file is replaced; a path the folder shows (in the upper or in a
+// lower) is never overwritten.
+func folderUndelete(r *folderRecord) error {
+	entries, err := trashEntries(r)
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, p := range r.Pending.Paths {
+		want[p] = true
+	}
+	restored, exists, seen := []string{}, []string{}, map[string]bool{}
+	for _, e := range entries {
+		if seen[e.Path] || len(want) > 0 && !want[e.Path] || e.Path == ".git" {
+			continue
+		}
+		seen[e.Path] = true
+		dst := filepath.Join(r.upper(), e.Path)
+		if shown(r, e.Path) {
+			exists = append(exists, e.Path)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		removeWhiteout(dst)
+		src := filepath.Join(r.trash(), e.Stamp, e.Path)
+		st, err := os.Lstat(src)
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(src)
+			if err != nil {
+				return err
+			}
+			if err := os.Symlink(target, dst); err != nil {
+				return err
+			}
+		} else {
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst+".undelete", data, st.Mode().Perm()); err != nil {
+				return err
+			}
+			if err := os.Chtimes(dst+".undelete", st.ModTime(), st.ModTime()); err != nil {
+				return err
+			}
+			if err := os.Rename(dst+".undelete", dst); err != nil {
+				return err
+			}
+		}
+		restored = append(restored, e.Path)
+	}
+	missing := []string{}
+	for p := range want {
+		if !seen[p] {
+			missing = append(missing, p)
+		}
+	}
+	sort.Strings(missing)
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"restored": restored, "exists": exists, "not_in_trash": missing})
+}
+
+// shown: whether the folder shows PATH (upper first, then the lowers top
+// first; a whiteout hides what is below).
+func shown(r *folderRecord, rel string) bool {
+	for _, layer := range append([]string{r.upper()}, r.Lowers...) {
+		st, err := os.Lstat(filepath.Join(layer, rel))
+		if err == nil {
+			return !isWhiteout(st)
+		}
+		if _, err := os.Lstat(filepath.Join(layer, filepath.Dir(rel), ".wh."+filepath.Base(rel))); err == nil {
+			return false
+		}
+	}
+	return false
+}
+
+func isWhiteout(st os.FileInfo) bool {
+	if st.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	sys, ok := st.Sys().(*unix.Stat_t)
+	return ok && sys.Rdev == 0
+}
+
+func removeWhiteout(dst string) {
+	if st, err := os.Lstat(dst); err == nil && isWhiteout(st) {
+		_ = os.Remove(dst)
+	}
+	_ = os.Remove(filepath.Join(filepath.Dir(dst), ".wh."+filepath.Base(dst)))
+}
+
+// ---------------------------------------------------------------- client
+
+// agentClient is `agent OP ...`, run inside a folder's sandbox: one request
+// to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT, default
+// /run/agent.sock). A revision of land, measure and explain is resolved in
+// the folder's repository (the current directory) first.
+func agentClient(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("agent", flag.ContinueOnError)
+	if err := flags.Parse(args); err != nil {
+		return usageError{err}
+	}
+	args = flags.Args()
+	if len(args) == 0 {
+		return usageError{errors.New("usage: agent land REV [ARG...] | measure REV -- CMD... | status | ls [-json] | explain KEY | undelete [PATH...]")}
+	}
+	if (args[0] == "land" || args[0] == "measure" || args[0] == "explain") && len(args) > 1 &&
+		!oidPattern.MatchString(args[1]) && !requestIDPattern.MatchString(args[1]) {
+		oid, err := gitOutput("", "rev-parse", "--verify", args[1]+"^{commit}")
+		if err != nil {
+			return err
+		}
+		args = append([]string{args[0], oid}, args[2:]...)
+	}
+	path := os.Getenv(agentEnv)
+	if path == "" {
+		path = "/run/agent.sock"
+	}
+	os.Setenv(controlEnv, path)
+	return relay(ctx, args)
+}
+
+const agentEnv = "BUILD_SNAPSHOTTER_AGENT"
