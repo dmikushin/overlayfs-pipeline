@@ -243,6 +243,37 @@ def check_name(name):
     return name
 
 
+# How long the client waits for one build-snapshotter child (H9/H10 of the
+# slice-hygiene3 review): the daemon answers within its own bounds, so a child
+# that has not ended by then is stuck (a hung filesystem, a stuck daemon).
+BS_WAIT_S = float(os.environ.get('OVERLAYFS_PIPELINE_BS_WAIT_S') or 600)
+
+
+def run_bs(cmd, input=b'', text=False):
+    """Run one build-snapshotter child CMD and wait for it at most BS_WAIT_S.
+    Past the bound the child is killed and not waited for (a process stuck in
+    the kernel dies only when its I/O returns): what it wrote so far is
+    returned with exit 75 and the reason appended to its stderr."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = p.communicate(input, timeout=BS_WAIT_S)
+        code = p.returncode
+    except subprocess.TimeoutExpired as e:
+        p.kill()
+        out, err, code = e.stdout or b'', e.stderr or b'', 75
+        err += (f'\nworktree: {cmd[0]} {" ".join(cmd[1:3])} did not end within {BS_WAIT_S:g} s '
+                f'(OVERLAYFS_PIPELINE_BS_WAIT_S); killed pid {p.pid} and stopped waiting for it\n').encode()
+        for f in (p.stdin, p.stdout, p.stderr):
+            try:
+                f.close()
+            except OSError:
+                pass
+        p.returncode = code  # not reaped: Popen must not wait for it later
+    if text:
+        out, err = out.decode(errors='replace'), err.decode(errors='replace')
+    return subprocess.CompletedProcess(cmd, code, out, err)
+
+
 def run_git(repo, *args, check=True, input=None, env=None):
     p = subprocess.run(['git', '-C', repo, *args], capture_output=True, text=True, input=input, env=env)
     if check and p.returncode:
@@ -2960,7 +2991,7 @@ class Client:
         for k, v in kw.items():
             if v:
                 cmd += [f'-{k}', v]
-        p = subprocess.run(cmd, capture_output=True, input=stdin if stdin is not None else b'')
+        p = run_bs(cmd, input=stdin if stdin is not None else b'')
         out, err = p.stdout.decode(errors='replace'), p.stderr.decode(errors='replace')
         if p.returncode:
             raise (Refusal if p.returncode == 75 else WtError)(
@@ -7713,7 +7744,7 @@ def reap_all(args):
     the service marks the caller's registrations seen (stale_registrations).
     One JSON line per worktree; exit 1 when any action failed."""
     bs = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
-    ps = subprocess.run([bs, 'ps'], capture_output=True, text=True)
+    ps = run_bs([bs, 'ps'], text=True)
     if ps.returncode:
         raise WtError(f'listing projects (`{bs} ps`) failed ({ps.returncode}): {ps.stderr.strip()}')
     projects = [l.split('\t')[0] for l in ps.stdout.splitlines()[1:] if l.strip() and '\tbroken' not in l]
