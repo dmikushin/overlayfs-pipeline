@@ -18,7 +18,11 @@ Two sides, one file (installed next to build-snapshotter):
 
 Client commands (`build-snapshotter worktree ...`):
   create NAME [--base REV]     new worktree at REV (default: the published tip)
-  remove NAME [--discard]      unmount, unregister, delete the upper layer
+  remove NAME [--discard]      unmount, unregister, delete the upper layer (--discard: park it
+                               under <uppers>/.discarded for worktree.discard_hours)
+  undelete NAME [PATH...] [--orphan O]   restore removed files from the trash (or orphan O)
+  undelete NAME --discarded [TIMESTAMP]  re-create a discarded worktree (ls prints the timestamps;
+                               default the newest)
   ls                           every worktree of the caller with state and size
   status [NAME]                health: mount, lowers, registration, lock
   recover [NAME]               remount worktrees whose FUSE daemon died
@@ -777,6 +781,8 @@ class Chain:
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 24)
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
+        self.discard_hours = float(env['WTP_DISCARD_HOURS']) if env.get('WTP_DISCARD_HOURS') else 24.0
+        self.last_sweep = float(env.get('WTP_LAST_SWEEP') or 0)
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self.store_losses = read_loss_times(env.get('WTP_STORE_LOSSES_FILE') or '')
         self.worktrees_lost_file = env.get('WTP_WORKTREES_LOST_FILE') or ''
@@ -1493,7 +1499,7 @@ class Chain:
                  'store_losses': self.store_losses, 'project_state': self.project_state,
                  'test_free_bytes': self.test_free_bytes, 'worktrees_lost': self.worktrees_lost(),
                  'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes,
-                 'trash_bytes': self.trash_bytes()}]
+                 'trash_bytes': self.trash_bytes(), 'discard_hours': self.discard_hours, 'last_sweep': self.last_sweep}]
 
     def worktrees_lost(self):
         """The caller's entries of this project in the service's list of lost
@@ -3325,6 +3331,12 @@ class Client:
         self.settle_name(name)  # a create or remove of this name a crash interrupted
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
+        pending = [e for e in (os.listdir(self.discarded_root) if os.path.isdir(self.discarded_root) else [])
+                   if e.endswith('.undeleting.json') and e.startswith(f'{name}-')
+                   and json.load(open(os.path.join(self.discarded_root, e))).get('name') == name]
+        if pending:
+            raise Refusal(f'an interrupted `worktree undelete {name} --discarded` ({pending[0]}) is pending; '
+                          'the next reaper pass (`worktree reap --mounts-only --apply`) ends it')
         self.recreated = self.clear_lost_registration(name, wt)
         self.ensure_uppers()
         self.admit_space()
@@ -3573,19 +3585,28 @@ class Client:
                 raise
         kill_at('remove-unmounted')
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
-        self.finish_remove(name, legacy)
-        self.audit('remove', name=name, discard=discard, prior_state=state)
+        self.finish_remove(name, legacy, discard, state)
+        if not discard:
+            self.audit('remove', name=name, discard=discard, prior_state=state)
 
-    def finish_remove(self, name, legacy=None):
+    def finish_remove(self, name, legacy=None, discard=None, state=None):
         """The unmounted part of a removal, each step idempotent, the record
-        last: remove and settle both run it. LEGACY None: as the record says."""
+        last: remove and settle both run it. LEGACY, DISCARD None: as the
+        record says. A discard parks the upper instead of deleting it (slice
+        discard: discard_park journals and finishes the park, unregistering)."""
         wt, upper = self.wt_path(name), self.upper_dir(name)
-        if legacy is None:
-            try:
-                with open(self.op_journal(name, 'removing')) as fh:
-                    legacy = bool(json.load(fh).get('legacy'))
-            except (OSError, ValueError):
-                legacy = False
+        try:
+            with open(self.op_journal(name, 'removing')) as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            rec = {}
+        legacy = bool(rec.get('legacy')) if legacy is None else legacy
+        discard = bool(rec.get('discard')) if discard is None else discard
+        if discard and os.path.isdir(upper):
+            # R3, R6: a discard parks the upper and its trash instead of
+            # deleting them (one uid for every agent: any of them can discard
+            # another's worktree); expiry or nothing removes them later.
+            self.discard_park(name, wt, upper, self.meta(name), state or 'settled', legacy)
         self.unregister(name, wt)
         kill_at('remove-pruned')
         shutil.rmtree(upper, ignore_errors=True)
@@ -3793,6 +3814,302 @@ class Client:
         kill_at('orphan-discard-deleted')
         os.remove(journal)
         self.audit('orphan-discarded', orphan=orphan)
+
+    # -- discarded worktrees (R3, R6): parked under <uppers>/.discarded
+    @property
+    def discarded_root(self):
+        return os.path.join(self.uppers, '.discarded')
+
+    def ensure_discarded(self):
+        """<uppers>/.discarded, 0700 and the caller's, as ensure_uppers: a
+        parked upper is readable only by its owner and lies outside every
+        mountpoint and every layer a mount serves."""
+        self.ensure_uppers()
+        d = self.discarded_root
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise WtError(f'{d} must be a directory owned by uid {os.getuid()} with mode 0700 '
+                          f'(it is {oct(st.st_mode & 0o7777)} owned by uid {st.st_uid}); refusing to park a discard there')
+        return d
+
+    def discard_park(self, name, wt, upper, meta, state, legacy=False):
+        """Journal, then finish (discard_finish) the park of NAME's upper."""
+        root = self.ensure_discarded()
+        now = datetime.datetime.now()
+        entry = f'{name}-{now:%Y%m%dT%H%M%S}.{now.microsecond:06d}'
+        admin, _ = self.registration(wt)
+        j = {'name': name, 'entry': entry, 'worktree': wt, 'upper': upper, 'admin': admin,
+             'base': (meta or {}).get('base'), 'created': (meta or {}).get('created'),
+             'parked_at': time.time(), 'prior_state': state, 'legacy': legacy}
+        # R4: journaled before anything moves; a killed discard is finished
+        # by the next automatic pass (restore_discarding).
+        write_json(os.path.join(root, f'{entry}.discarding.json'), j)
+        if os.environ.get('WT_TEST_KILL_AT') == 'discard-journaled':
+            os.kill(os.getpid(), 9)
+        self.discard_finish(j)
+
+    def discard_finish(self, j):
+        """Idempotent: copy the git admin files (index, HEAD, logs) next to
+        the upper, move the upper (with its trash) into <uppers>/.discarded,
+        then unregister; the journal goes last."""
+        name, wt, upper = j['name'], j['worktree'], j['upper']
+        dest = os.path.join(self.discarded_root, j['entry'])
+        keep = os.path.join(upper, 'discard')
+        if not os.path.exists(dest) and os.path.isdir(upper) and \
+                (self.meta(name) or {}).get('created') == j['created']:
+            if j['admin'] and os.path.isdir(j['admin']):
+                shutil.copytree(j['admin'], os.path.join(keep, 'admin'), symlinks=True, dirs_exist_ok=True)
+            os.makedirs(keep, exist_ok=True)
+            write_json(os.path.join(keep, 'record.json'),
+                       {**{k: j[k] for k in ('name', 'entry', 'worktree', 'base', 'created', 'parked_at', 'prior_state')},
+                        'mode': stat.S_IMODE(os.lstat(upper).st_mode)})
+            os.rename(upper, dest)
+        if os.path.isdir(dest):
+            os.chmod(dest, 0o700)  # readable only by its owner while parked
+        if os.environ.get('WT_TEST_KILL_AT') == 'discard-moved':
+            os.kill(os.getpid(), 9)
+        # Exactly this registration, its commits kept (red-team 5, 7: never a
+        # global prune).
+        self.unregister(name, wt)
+        if os.path.isdir(wt) and not os.listdir(wt):
+            os.rmdir(wt)
+        self.svc('unregister', flags=['-legacy-name'] if j.get('legacy') else [], name=name)
+        os.remove(os.path.join(self.discarded_root, f'{j["entry"]}.discarding.json'))
+        self.audit('remove', name=name, discard=True, parked=dest, prior_state=j.get('prior_state'),
+                   bytes=dir_bytes(dest) if os.path.isdir(dest) else 0)
+        self.report_discarded(name, 'discard-parked')
+
+    def restore_discarding(self):
+        """Finish discards a kill interrupted (their journals)."""
+        done = []
+        root = self.discarded_root
+        if not os.path.isdir(root):
+            return done
+        for e in sorted(os.listdir(root)):
+            if not e.endswith('.discarding.json'):
+                continue
+            j = json.load(open(os.path.join(root, e)))
+            try:
+                self.name_lock(j['name'], 0)
+            except Refusal:
+                done.append({'name': j['name'], 'action': None, 'busy': 'an operation on it is running'})
+                continue
+            try:
+                self.discard_finish(j)
+                done.append({'name': j['name'], 'action': 'restore', 'restored': f'discard completed (parked as {j["entry"]})'})
+                self.audit('discard-restored', **done[-1])
+            finally:
+                self.name_unlock(j['name'])
+        return done
+
+    def discarded(self):
+        """Parked discards: [{entry, name, parked_at, base, path}], oldest first."""
+        root = self.discarded_root
+        out = []
+        if not os.path.isdir(root):
+            return out
+        for e in sorted(os.listdir(root)):
+            path = os.path.join(root, e)
+            if e.endswith('.json') or not os.path.isdir(path):
+                continue
+            try:
+                rec = json.load(open(os.path.join(path, 'discard', 'record.json')))
+            except (OSError, ValueError):
+                rec = {'name': e.rsplit('-', 1)[0], 'parked_at': os.lstat(path).st_mtime}
+            out.append({**rec, 'entry': e, 'path': path})
+        return sorted(out, key=lambda r: r['parked_at'])
+
+    def discard_hours(self):
+        h = self.info.get('discard_hours')
+        return 24.0 if h is None else float(h)
+
+    def report_discarded(self, name, event):
+        """The parked bytes of this caller and project, recorded by the
+        service (its status counts them)."""
+        total = sum(dir_bytes(d['path']) for d in self.discarded())
+        try:
+            self.svc('event', name=name, event=event, entry='', bytes=str(total) if total else '0')
+        except WtError as e:
+            print(f'worktree: recording parked bytes in the service failed: {e}', file=sys.stderr)
+
+    def expire_discarded(self):
+        """Remove parked discards older than worktree.discard_hours (0: kept
+        forever), only once the service's maintenance (engine garbage) has
+        run after their expiry. One audit line per expiry."""
+        hours = self.discard_hours()
+        out = []
+        if not hours:
+            return out
+        last_sweep = float(self.info.get('last_sweep') or 0)
+        for d in self.discarded():
+            expiry = d['parked_at'] + hours * 3600
+            if time.time() < expiry:
+                continue
+            entry = {'name': d['name'], 'discarded': d['entry'], 'action': None}
+            if last_sweep <= expiry:
+                entry['kept'] = 'expired, waiting for the service maintenance to collect engine garbage first'
+                out.append(entry)
+                continue
+            try:
+                self.name_lock(d['name'], 0)
+            except Refusal:
+                entry['busy'] = 'an operation on it is running'
+                out.append(entry)
+                continue
+            try:
+                size = dir_bytes(d['path'])
+                shutil.rmtree(d['path'])
+            finally:
+                self.name_unlock(d['name'])
+            entry.update(action='discard-expired', bytes=size,
+                         age_hours=round((time.time() - d['parked_at']) / 3600, 4))
+            self.audit('discard-expired', **entry)
+            self.report_discarded(d['name'], 'discard-expired')
+            out.append(entry)
+        return out
+
+    def discarded_entry(self, name, stamp=None):
+        """The parked discard of NAME with timestamp STAMP (as `ls` prints
+        it; the full entry name is accepted too), or the newest one."""
+        cands = [d for d in self.discarded() if d.get('name') == name and d.get('base')]
+        if stamp:
+            cands = [d for d in cands if d['entry'] in (stamp, f'{name}-{stamp}')]
+        if not cands:
+            raise WtError(f'no discarded worktree {name}' + (f' with timestamp {stamp}' if stamp else '') +
+                          ' (worktree ls lists them)')
+        return cands[-1]
+
+    def undelete_point(self, j, point, phase=None):
+        """Advance the undelete journal (PHASE) and pass kill point POINT."""
+        if phase:
+            j['phase'] = phase
+            write_json(os.path.join(self.discarded_root, f'{j["entry"]}.undeleting.json'), j)
+        if os.environ.get('WT_TEST_KILL_AT') == point:
+            os.kill(os.getpid(), 9)
+
+    @holding_name_lock(60)
+    def undelete_discarded(self, name, stamp=None):
+        """Re-create NAME from a parked discard (STAMP, default the newest):
+        its upper (with the trash) over a chain ensured for its base, its git
+        index, HEAD and logs as they were. Journaled (R4): a kill before the
+        phase `restored` is rolled back by the next automatic pass (the
+        discard stays parked, untouched); from `restored` on it is finished."""
+        d = self.discarded_entry(name, stamp)
+        wt, upper, src = self.wt_path(name), self.upper_dir(name), d['path']
+        if (os.path.lexists(wt) and (not os.path.isdir(wt) or os.listdir(wt))) or os.path.exists(upper):
+            raise WtError(f'{wt} or {upper} exists: the name {name} is in use; remove that worktree first')
+        base = d['base']
+        j = {'name': name, 'entry': d['entry'], 'src': src, 'upper': upper, 'worktree': wt, 'base': base,
+             'mode': d.get('mode', 0o755)}
+        self.undelete_point(j, 'undelete-discarded-journaled', 'restoring')
+        try:
+            chain = self.svc('ensure', base=base, name=name)[0]
+            if os.path.isdir(wt):
+                os.rmdir(wt)
+            self.git('worktree', 'add', '--no-checkout', '--detach', '--lock', '--reason', LOCK_REASON, wt, base)
+            self.undelete_point(j, 'undelete-registered')
+            # The parked .git pointer is kept aside (a rollback puts it back).
+            if os.path.lexists(os.path.join(src, 'upper', '.git')):
+                os.rename(os.path.join(src, 'upper', '.git'), os.path.join(src, 'discard', 'dotgit'))
+            os.rename(src, upper)
+            self.undelete_point(j, 'undelete-moved')
+            os.chmod(upper, j['mode'])
+            os.replace(os.path.join(wt, '.git'), os.path.join(upper, 'upper', '.git'))
+            admin, _ = self.registration(wt)
+            saved = os.path.join(upper, 'discard', 'admin')
+            if admin and os.path.isdir(saved):
+                for e in os.listdir(saved):
+                    if e in ('gitdir', 'commondir', 'locked'):
+                        continue
+                    s, t = os.path.join(saved, e), os.path.join(admin, e)
+                    if os.path.isdir(s) and not os.path.islink(s):
+                        shutil.copytree(s, t, symlinks=True, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(s, t, follow_symlinks=False)
+            self.undelete_point(j, 'undelete-admin')
+            self.mount(wt, chain['lowers'], upper)
+            self.undelete_point(j, 'undelete-mounted')
+            m = self.meta(name) or {}
+            self.write_meta(name, {**m, 'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
+                                   'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
+                                   'created': datetime.datetime.now().isoformat(timespec='seconds'),
+                                   'undeleted_from': d['entry']})
+            self.undelete_point(j, 'undelete-restored', 'restored')
+        except Exception:
+            self.undelete_rollback(j)
+            raise
+        self.undelete_forward(j)
+        return wt
+
+    def undelete_forward(self, j):
+        """Phase `restored`: drop what only the park needed, then the journal."""
+        shutil.rmtree(os.path.join(j['upper'], 'discard'), ignore_errors=True)
+        os.remove(os.path.join(self.discarded_root, f'{j["entry"]}.undeleting.json'))
+        self.audit('undelete-discarded', name=j['name'], discarded=j['entry'], base=j['base'])
+        self.report_discarded(j['name'], 'discard-restored')
+
+    def undelete_rollback(self, j):
+        """Before phase `restored`: put the discard back where and as it was
+        parked, unregister what the undelete registered, then the journal."""
+        name, wt, upper, src = j['name'], j['worktree'], j['upper'], j['src']
+        if self.mount_state(wt) != 'absent':
+            self.detach_and_wait(wt)
+        def ours(d):
+            try:
+                return json.load(open(os.path.join(d, 'discard', 'record.json'))).get('entry') == j['entry']
+            except (OSError, ValueError):
+                return False
+        if not os.path.exists(src) and os.path.isdir(upper) and ours(upper):
+            os.rename(upper, src)
+        if os.path.isdir(src) and ours(src):
+            aside, top = os.path.join(src, 'discard', 'dotgit'), os.path.join(src, 'upper', '.git')
+            if os.path.lexists(aside):
+                if os.path.lexists(top):
+                    os.remove(top)  # the new worktree's pointer
+                os.rename(aside, top)
+            os.chmod(src, 0o700)
+        self.git('worktree', 'unlock', wt, check=False)
+        self.git('worktree', 'remove', '--force', wt, check=False)
+        self.git('worktree', 'prune')
+        if os.path.isdir(wt) and not os.listdir(wt):
+            os.rmdir(wt)
+        if not os.path.exists(upper):
+            self.svc('unregister', name=name)
+        os.remove(os.path.join(self.discarded_root, f'{j["entry"]}.undeleting.json'))
+        self.audit('undelete-discarded-rolled-back', name=name, discarded=j['entry'])
+
+    def restore_undeleting(self):
+        """End undeletes a kill interrupted: rolled back before `restored`,
+        finished from it."""
+        done = []
+        root = self.discarded_root
+        if not os.path.isdir(root):
+            return done
+        for e in sorted(os.listdir(root)):
+            if not e.endswith('.undeleting.json'):
+                continue
+            j = json.load(open(os.path.join(root, e)))
+            try:
+                self.name_lock(j['name'], 0)
+            except Refusal:
+                done.append({'name': j['name'], 'action': None, 'busy': 'an operation on it is running'})
+                continue
+            try:
+                if j.get('phase') == 'restored':
+                    self.undelete_forward(j)
+                    what = 'undelete completed'
+                else:
+                    self.undelete_rollback(j)
+                    what = f'undelete rolled back ({j["entry"]} stays parked)'
+                done.append({'name': j['name'], 'action': 'restore', 'restored': what})
+                self.audit('undelete-restored', **done[-1])
+            finally:
+                self.name_unlock(j['name'])
+        return done
 
     @holding_name_lock(60)
     def undelete(self, name, paths, orphan=None, version=1):
@@ -4669,6 +4986,8 @@ class Client:
         try:
             if apply:
                 out += self.restore_reaping()
+                out += self.restore_discarding()
+                out += self.restore_undeleting()
                 out += self.settle()
             for name in self.names():
                 if only is not None and name not in only:
@@ -4793,6 +5112,8 @@ class Client:
         try:
             if apply:
                 out += self.restore_reaping()
+                out += self.restore_discarding()
+                out += self.restore_undeleting()
                 out += self.settle()
             for name in self.names():
                 if self.report_invalid_name(name, out):
@@ -4817,6 +5138,12 @@ class Client:
                     if apply:
                         self.name_unlock(name)
                 out.append(entry)
+            if apply:
+                # Last in the pass (B4): parked discards only after trash
+                # expiry here and the service's engine garbage collection.
+                out += self.expire_discarded()
+                if os.path.isdir(self.discarded_root):
+                    self.report_discarded(self.discarded()[-1]['name'] if self.discarded() else 'none', 'discard-parked')
         finally:
             if reaper is not None:
                 os.close(reaper)
@@ -6736,6 +7063,9 @@ def client_main(argv):
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p.add_argument('--orphan', help='restore from this parked orphan (worktree ls) instead of the trash')
     p.add_argument('--version', type=int, default=1, help='restore the N-th newest kept version (default 1: the newest)')
+    p.add_argument('--discarded', nargs='?', const='', default=None, metavar='TIMESTAMP',
+                   help='re-create NAME from a parked discard: the one with TIMESTAMP (as worktree ls prints it), '
+                        'default the newest')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
@@ -6821,6 +7151,16 @@ def client_main(argv):
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
                                      sort_keys=True))
+                hours = c.discard_hours()
+                for d in c.discarded():
+                    age = (time.time() - d['parked_at']) / 3600
+                    print(json.dumps({'name': d['entry'], 'worktree_name': d.get('name'), 'health': 'discarded',
+                                      'timestamp': d['entry'][len(d.get('name') or '') + 1:],
+                                      'path': d['path'], 'age_hours': round(age, 4), 'bytes': dir_bytes(d['path']),
+                                      'expires_in_hours': round(hours - age, 4) if hours else None,
+                                      'hint': f'worktree undelete {d.get("name")} --discarded '
+                                              f'{d["entry"][len(d.get("name") or "") + 1:]} re-creates it (with its trash); '
+                                              f'removed after worktree.discard_hours={hours:g} (0: kept)'}, sort_keys=True))
             bad = 0
             for n in names:
                 rec = c.status(n)
@@ -6889,6 +7229,11 @@ def client_main(argv):
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'undelete' and args.discarded is not None:
+            if args.paths or args.orphan:
+                raise WtError('undelete --discarded takes only NAME')
+            print(f'worktree={c.undelete_discarded(args.name, args.discarded or None)}')
+            return 0
         elif args.cmd == 'undelete':
             for rel in c.undelete(args.name, args.paths, orphan=args.orphan, version=args.version):
                 print(rel)

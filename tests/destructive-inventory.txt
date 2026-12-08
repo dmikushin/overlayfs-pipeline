@@ -27,3 +27,15 @@
 #   5. Sign: replace the empty value below with your name and the date.
 #
 # signed-by:
+#
+# PARTIAL, UNSIGNED: the entries below are only the 8 sites slice discard
+# (115ffba6027d) added, recorded in the artefacts template by the integrator
+# (integrate-g4). The full derivation and the signature stay with the reviewer.
+worktree.py:Client.discard_park	write_json	journal
+worktree.py:Client.discard_finish	copytree,write_json,rename,unregister,rmdir,unlink	journal
+worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.reap
+worktree.py:Client.undelete_point	write_json	journal
+worktree.py:Client.undelete_discarded	rmdir,rename,write_meta	journal
+worktree.py:Client.undelete_forward	rmtree,unlink	journal
+worktree.py:Client.undelete_rollback	rename,unlink,rmdir,unregister	journal
+worktree.go:recordDiscarded	writeAtomic	idempotent:worktree.py:Client.reap

@@ -44,7 +44,7 @@ var (
 	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale|gitstate|gitread|gitinfo|shadowgc|trashbytes)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
-	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
+	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes|discard-parked|discard-expired|discard-restored)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
 	// eventEntry: a trash entry, or "unregistered" with worktree-lost (the
 	// owner's pass ended the registration: the service lists it as lost).
@@ -179,6 +179,9 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 				return fmt.Errorf("wtchain: record the lost worktree %s: %w", wtName, err)
 			}
 		}
+		if strings.HasPrefix(event, "discard-") {
+			return recordDiscarded(cfg, name, uid, bytes)
+		}
 		if event != "trash-bytes" {
 			return nil
 		}
@@ -250,6 +253,14 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	if w.ShadowMaxBytes != "" {
 		shadowMax, _ = parseSize(w.ShadowMaxBytes)
 	}
+	discardHours := ""
+	if w.DiscardHours != nil {
+		discardHours = strconv.FormatFloat(*w.DiscardHours, 'f', -1, 64)
+	}
+	lastSweep := ""
+	if info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp")); err == nil {
+		lastSweep = strconv.FormatFloat(float64(info.ModTime().UnixNano())/1e9, 'f', 3, 64)
+	}
 	trashMax := uint64(0)
 	if w.TrashMaxBytes != "" {
 		trashMax, _ = parseSize(w.TrashMaxBytes)
@@ -274,6 +285,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
+		"WTP_DISCARD_HOURS="+discardHours, "WTP_LAST_SWEEP="+lastSweep,
 		"WTP_STORE_LOSSES_FILE="+lossJournalPath(cfg), "WTP_WORKTREES_LOST_FILE="+worktreesLostPath(cfg), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
 		// Test builds only: the free space worktree admission and import
 		// planning see (always empty in a release).
@@ -609,4 +621,43 @@ func jsonList(list []string) string {
 	}
 	data, _ := json.Marshal(list)
 	return string(data)
+}
+
+// discardedDir holds one file per project and client uid: the bytes that
+// uid's parked discards (`worktree remove --discard`) of that project hold,
+// as its client last measured them; `status` sums them.
+func discardedDir(cfg *Config) string { return filepath.Join(cfg.State, "discarded") }
+
+func recordDiscarded(cfg *Config, project, uid, bytes string) error {
+	if _, err := strconv.ParseUint(uid, 10, 32); err != nil {
+		return fmt.Errorf("wtchain event: peer uid %q is not a number", uid)
+	}
+	n, err := strconv.ParseUint(bytes, 10, 64)
+	if err != nil {
+		return usageError{fmt.Errorf("wtchain event discard-*: -bytes %q is not the parked byte count: %v", bytes, err)}
+	}
+	if err := os.MkdirAll(discardedDir(cfg), 0o700); err != nil {
+		return fmt.Errorf("record parked discard bytes: %w", err)
+	}
+	return writeAtomic(filepath.Join(discardedDir(cfg), project+"-"+uid), []byte(strconv.FormatUint(n, 10)+"\n"))
+}
+
+// discardedBytes sums the parked discard bytes recorded for every project
+// and uid.
+func discardedBytes(cfg *Config) (total uint64, records int, err error) {
+	entries, err := os.ReadDir(discardedDir(cfg))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, nil
+	} else if err != nil {
+		return 0, 0, err
+	}
+	for _, e := range entries {
+		n, _, err := atoiFile(filepath.Join(discardedDir(cfg), e.Name()))
+		if err != nil {
+			return 0, 0, err
+		}
+		total += uint64(n)
+		records++
+	}
+	return total, records, nil
 }

@@ -95,6 +95,10 @@ type worktreeSpec struct {
 	// ShadowMaxBytes caps the project's private repository of engine state
 	// (oldest states dropped first, audited); "" : 8 GiB.
 	ShadowMaxBytes string `yaml:"shadow_max_bytes"`
+	// DiscardHours: how long `worktree remove --discard` keeps the upper and
+	// its trash parked under <uppers>/.discarded (`worktree undelete NAME
+	// --discarded`); unset: 24; 0: kept until removed by hand.
+	DiscardHours *float64 `yaml:"discard_hours"`
 }
 
 type landingSpec struct {
@@ -261,6 +265,9 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			if _, err := parseSize(w.ShadowMaxBytes); err != nil {
 				problems = append(problems, fmt.Sprintf("worktree.shadow_max_bytes: %v", err))
 			}
+		}
+		if w.DiscardHours != nil && *w.DiscardHours < 0 {
+			problems = append(problems, "worktree.discard_hours must not be negative (0: kept forever; unset: 24)")
 		}
 		if w.TrashHours < 0 {
 			problems = append(problems, "worktree.trash_hours must not be negative (0: the default, 24)")

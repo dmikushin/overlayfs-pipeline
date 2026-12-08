@@ -89,6 +89,16 @@ func journalPoints() []journalPoint {
 	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
 	add("daemon-rejection", envKill, []string{"train.go:keepRejection"}, "rejection-tmp", "rejection-evicting")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
+	// Slice discard: `worktree remove --discard` parks the upper under
+	// <uppers>/.discarded (journal <entry>.discarding.json, finished by
+	// Client.restore_discarding in every reaper and watcher pass) and
+	// `worktree undelete NAME --discarded` re-creates it (journal
+	// <entry>.undeleting.json, ended by Client.restore_undeleting: rolled
+	// back before phase restored, finished from it).
+	add("discard", envImport, []string{"worktree.py:Client.discard_park"}, "discard-journaled")
+	add("discard", envImport, []string{"worktree.py:Client.discard_finish"}, "discard-moved")
+	add("undelete-discarded", envImport, []string{"worktree.py:Client.undelete_discarded"},
+		"undelete-discarded-journaled", "undelete-registered", "undelete-moved", "undelete-admin", "undelete-mounted", "undelete-restored")
 	// The client lifecycle (worktree.py CLIENT_KILL_POINTS): each family is
 	// one operation; Client.settle, run by every mount-watcher and reaper
 	// pass, finishes or undoes it.
