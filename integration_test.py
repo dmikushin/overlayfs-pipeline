@@ -4663,6 +4663,143 @@ def holders_other_uid_mmap(tmp):
 
 
 @scenario
+def holders_lockfile_service_owned(tmp):
+    """finding 3, review: the busy test is an F_OFD_GETLK query on <layers>/<project>/locks/<uid>-<name>.lock.busy: an unrelated flock on that file neither makes opens fail (EBUSY) nor gives a false free or busy; lock files planted or deleted in the agent-writable upper change nothing; the lockfile is the service's (directory 2710, files 0660 in the store's group), and a client of another uid opens its own but can neither remove, rename nor plant one; a uid outside the group cannot open it."""
+    user = f'overlayfs-pipeline-selftest-{os.getpid() & 0xffff:04x}'
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for a disposable user')
+    f = WorktreeFixture(tmp)
+    try:
+        # A client is in the store's group (worktree_layers is setgid in it).
+        sudo_retrying_passwd_lock(['/usr/bin/useradd', '-r', '-M', '-s', '/usr/bin/nologin', '-G',
+                                   str(f.layers.parent.stat().st_gid), user])
+        sys.path.insert(0, str(f.bs.parent))
+        import worktree_holders as wh
+        f.wt('create', 'lk')
+        wt = f.path('lk')
+        locks = f.layers / 'locks'
+        lock = locks / f'{os.getuid()}-lk.lock'
+        assert (Path(str(lock) + '.alive')).exists() and (Path(str(lock) + '.busy')).exists(), sorted(os.listdir(locks))
+        assert f'lockfile={lock}' in open(f'/proc/{fuse_pid(wt)}/cmdline').read().replace('\0', ' ')
+        assert not any('.lock' in n for n in os.listdir(f.uppers / 'lk')), os.listdir(f.uppers / 'lk')
+        # An unrelated process holds flock(LOCK_EX) on .busy all along.
+        squatter = subprocess.Popen(['flock', '-x', str(lock) + '.busy', 'sleep', '600'])
+        wait_for(lambda: subprocess.run(['flock', '-n', '-x', str(lock) + '.busy', 'true']).returncode != 0, 'squatter lock', 10)
+        try:
+            assert wh._busy(str(lock)) is False, 'idle worktree reported busy because of an unrelated flock'
+            fds, errors = [], 0
+            for i in range(300):  # opens never fail because of the file (the flock probe made them EBUSY)
+                try:
+                    fds.append(os.open(wt / 'top.txt', os.O_RDONLY))
+                except OSError:
+                    errors += 1
+                os.close(fds.pop()) if len(fds) > 1 else None
+            assert errors == 0, f'{errors} of 300 opens failed'
+            assert wh._busy(str(lock)) is True, 'a worktree with an open file reported free'
+            # Lock files planted or deleted in the upper change nothing.
+            for n in ('mount-0.lock.alive', 'mount-0.lock.busy', 'lk.lock.busy'):
+                (f.uppers / 'lk' / n).write_text('')
+            for n in os.listdir(f.uppers / 'lk'):
+                if '.lock' in n:
+                    os.remove(f.uppers / 'lk' / n)
+            assert wh._busy(str(lock)) is True
+            r = f.wt('remove', 'lk', '--discard', check=False)
+            assert r.returncode == 75, (r.returncode, r.stderr[-300:])
+            for fd in fds:
+                os.close(fd)
+            assert wh._busy(str(lock)) is False, 'free after the last close, with the unrelated flock still held'
+        finally:
+            squatter.kill()
+            squatter.wait()
+        print('PASS: the OFD query: busy while a file is open and free after the last close despite an unrelated flock; 300 opens without EBUSY; lock files in the upper change nothing', flush=True)
+        # Service-owned, per-uid access: a client of another uid gets its own lockfile it can open but not remove.
+        st = os.stat(locks)
+        assert st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o2710, oct(st.st_mode)
+        f.tmp.chmod(f.tmp.stat().st_mode | 0o011)
+        # The disposable user is a client: it reaches the control socket, as clients of the service group do.
+        f.d.control.parent.chmod(f.d.control.parent.stat().st_mode | 0o011)
+        f.d.control.chmod(0o777)
+        env = ['/usr/bin/env', f'BUILD_SNAPSHOTTER_CONTROL={f.d.control}']
+        r = subprocess.run(['sudo', '-n', '-u', user] + env + [str(f.bs), 'wtchain', '-project', 'wp', '-op', 'ensure', '-name', 'theirs'],
+                           capture_output=True, text=True, cwd='/')
+        assert r.returncode == 0, (r.stdout[-300:], r.stderr[-500:])
+        uid = int(subprocess.run(['id', '-u', user], capture_output=True, text=True).stdout)
+        theirs = locks / f'{uid}-theirs.lock.busy'
+        assert theirs.exists() and theirs.stat().st_uid == os.getuid() and stat.S_IMODE(theirs.stat().st_mode) == 0o660
+        as_user = lambda code: subprocess.run(['sudo', '-n', '-u', user, sys.executable, '-c', code], capture_output=True, text=True, cwd='/')
+        r = as_user(f'import os; os.close(os.open({str(theirs)!r}, os.O_RDWR)); print("opened")')
+        assert r.stdout.strip() == 'opened', ('the client cannot open its own lockfile', r.stderr[-300:])
+        for code in (f'import os; os.remove({str(theirs)!r})', f'import os; os.rename({str(theirs)!r}, {str(theirs)!r} + ".x")',
+                     f'import os; open({str(locks)!r} + "/{uid}-planted.lock.busy", "w")'):
+            r = as_user(code)
+            assert r.returncode != 0 and 'PermissionError' in r.stderr, ('the client changed the lock directory', code, r.stderr[-300:])
+        r = subprocess.run(['sudo', '-n', '-u', 'nobody', sys.executable, '-c', f'import os; os.open({str(theirs)!r}, os.O_RDONLY)'],
+                           capture_output=True, text=True, cwd='/')
+        assert r.returncode != 0 and 'PermissionError' in r.stderr, ('a third uid opened the lockfile', r.stderr[-300:])
+        r = subprocess.run(['sudo', '-n', '-u', user] + env + [str(f.bs), 'wtchain', '-project', 'wp', '-op', 'unregister', '-name', 'theirs'],
+                           capture_output=True, text=True, cwd='/')
+        assert r.returncode == 0 and not theirs.exists(), (r.stdout[-300:], r.stderr[-300:])
+        print('PASS: lockfiles live in the service-owned store (2710, files 0660 in its group): the client opens its own, cannot remove, rename or plant one; a uid outside the group cannot open it; unregister removes it', flush=True)
+        f.wt('remove', 'lk', '--discard')
+        assert not Path(str(lock) + '.busy').exists(), 'the lockfile outlived its worktree'
+    finally:
+        sudo_retrying_passwd_lock(['/usr/bin/userdel', user], check=False)
+        f.finish()
+
+
+@scenario
+def worktree_git_refs_branch_switch(tmp):
+    """Every worktree mount passes git_refs=HEAD plus the durable refs and the published ref that exist: on a worktree whose two branches are durable refs, 20 branch switches with deletions keep the trash under trash_max_bytes with no refusal; with HEAD alone (control: neither branch durable) the trash fills and a switch fails."""
+    results = {}
+    for durable in (True, False):
+        sub = Path(tmp) / ('durable' if durable else 'head-only')
+        sub.mkdir()
+        refs = '[refs/heads/A, refs/heads/B]' if durable else '[]'
+        f = WorktreeFixture(sub, yml_extra=f'  trash_max_bytes: 1000000\n  durable_refs: {refs}\n')
+        try:
+            f.wt('create', 'gs')
+            w = f.path('gs')
+            g = lambda *a, check=True: f.git(w, '-c', 'user.name=x', '-c', 'user.email=x', *a, check=check)
+            g('checkout', '-qb', 'A')
+            (w / 'data.bin').write_bytes(os.urandom(100000))
+            (w / 'only-a.txt').write_text('a\n')
+            g('add', '-A')
+            g('commit', '-qm', 'a')
+            g('checkout', '-qb', 'B')
+            (w / 'data.bin').write_bytes(os.urandom(100000))
+            g('rm', '-q', 'only-a.txt')
+            (w / 'only-b.bin').write_bytes(os.urandom(50000))
+            g('add', '-A')
+            g('commit', '-qm', 'b')
+            g('checkout', '-q', 'A')
+            # git_refs= is decided at mount: remount (daemon gone, recover) now that A and B exist.
+            os.kill(fuse_pid(w), 9)
+            wait_for(lambda: f.status('gs')['mount'] == 'stale', 'the daemon did not die', 10)
+            f.wt('recover', 'gs')
+            cmd = open(f'/proc/{fuse_pid(w)}/cmdline').read().replace('\0', ' ')
+            failed_at = None
+            for n in range(1, 21):
+                b = 'B' if n % 2 else 'A'
+                r = subprocess.run(['git', '-C', str(w), 'checkout', '-q', b], capture_output=True, text=True)
+                if r.returncode or r.stderr.strip() or g('status', '--porcelain'):
+                    failed_at = (n, r.stderr.strip()[:200])
+                    break
+            trash = sum(p.stat().st_size for p in (f.uppers / 'gs/trash').rglob('*') if p.is_file())
+            refused = '"refused"' in ((f.uppers / 'gs/trash.log').read_text() if (f.uppers / 'gs/trash.log').exists() else '')
+            results[durable] = (failed_at, trash, refused, cmd)
+        finally:
+            f.finish()
+    failed_at, trash, refused, cmd = results[True]
+    assert failed_at is None and trash <= 1000000 and not refused, ('durable branches', results[True][:3], cmd[-200:])
+    # refs/heads/published is not a ref of the user's repository here (fetched by oid): it counts for nothing.
+    assert 'git_refs=HEAD:refs/heads/A:refs/heads/B,' in cmd and 'git_refs=HEAD,' in results[False][3], (cmd[-200:], results[False][3][-200:])
+    print(f'PASS: both branches durable (git_refs=HEAD:refs/heads/A:refs/heads/B): 20 switches, trash {trash} bytes <= 1000000, no refusal', flush=True)
+    failed_at, trash, refused, cmd = results[False]
+    assert failed_at is not None or refused, ('control: with HEAD alone the trash did not fill', results[False][:3], cmd[-200:])
+    print(f'PASS: control, git_refs=HEAD alone: the trash fills (switch {failed_at}, refused={refused})', flush=True)
+
+
+@scenario
 def holders_upper_on_recover(tmp):
     """finding 3: recover never renames or deletes a held upper: unimport_finish (recover after SIGKILL at unimport-frozen) and rollback (recover after SIGKILL at frozen) refuse, naming the pid, while a process holds the new upper; finish once it is gone."""
     f = WorktreeFixture(tmp)
@@ -5890,7 +6027,9 @@ def review2_threads_gitlinks_audit(tmp):
         pid = fuse_pid(f.path('t1'))
         threads = len(os.listdir(f'/proc/{pid}/task'))
         fds = len(os.listdir(f'/proc/{pid}/fd'))
-        assert threads <= 12 and fds <= 24, (threads, fds)
+        # 4 workers (threads=4) plus the daemon's own (measured 7); the fork's
+        # default since d6c5c7f's base is 8 workers (measured 11): <= 8 tells them apart.
+        assert threads <= 8 and fds <= 24, (threads, fds)
         print(f'PASS: a worktree mount runs {threads} threads with {fds} descriptors', flush=True)
         oid = f.publish(lambda u: f.git(u, 'update-index', '--cacheinfo', '160000,' + '3' * 40 + ',third_party/zlib'), 'bump gitlink')
         chain = f.chain('ensure', '-base', oid)[0]
