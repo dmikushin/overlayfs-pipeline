@@ -227,6 +227,12 @@ func (a *auditFile) Write(p []byte) (int, error) {
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
 	}
+	if errors.Is(err, os.ErrClosed) {
+		// A record logged after this process closed its audit log (its
+		// exit path) is not one the filesystem refused: nothing to count,
+		// and nothing is written into the state.
+		return n, err
+	}
 	if err != nil {
 		if start >= 0 {
 			_ = a.file.Truncate(start)
