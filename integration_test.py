@@ -7094,11 +7094,11 @@ def review_trash_f_classification(tmp):
         head = f.git(w, 'rev-parse', 'HEAD')
         f.git(w, 'update-index', '--add', '--cacheinfo', f'160000,{head},sub')
         (w / 'sub').mkdir()
-        (w / 'sub/x').write_bytes(b'x' * 1000)
+        (w / 'sub/x').write_bytes(b'x' * (3 << 20))  # the largest: evicted first if it were evictable
         os.remove(w / 'sub/x')
         (w / 'u2.dat').write_bytes(b'u' * (2 << 20))
         os.remove(w / 'u2.dat')  # untracked, 2 MiB: fits
-        (w / 'v.dat').write_bytes(b'v' * (7 << 20))
+        (w / 'v.dat').write_bytes(b'v' * (3 << 20))
         assert not enospc(w / 'v.dat'), 'one unclassifiable path blocked the eviction of the others'
         assert trash_files(trash, 'x') and not trash_files(trash, 'u2.dat'), sorted(p.name for p in trash.rglob('*'))
         print('PASS: TR-1: a path under a gitlink is kept as tracked; the untracked entries stay evictable', flush=True)
