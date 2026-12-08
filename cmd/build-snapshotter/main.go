@@ -80,6 +80,9 @@ Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low
 space, lock timeout); a failing build command keeps its own status.
 `
 
+// serviceUmask is the unit's UMask (deploy/overlayfs-pipeline.service).
+const serviceUmask = 0o027
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -152,6 +155,13 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	if slices.Contains(clientCommands, command) && !flagBefore(args, "config") && os.Getenv(configEnv) == "" {
 		setupLogging(nil, command)
 		return client(ctx, command, args)
+	}
+	if command == "daemon" || command == "serve" || command == "init" {
+		// The unit's UMask=0027 (and for init, which makes the service's
+		// directories), also when started directly: the modes of
+		// what the service creates (0640 logs, 0750 directories) do not
+		// depend on the caller's umask.
+		unix.Umask(serviceUmask)
 	}
 	switch command {
 	case "journal-points":

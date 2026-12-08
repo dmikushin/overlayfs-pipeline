@@ -29,13 +29,12 @@ import socket
 import traceback
 import types
 
-# File modes the scenarios assert (0640 logs, 0660 lockfiles, ...) are the
-# service's under its unit's UMask=0022; the daemons and clients the harness
-# starts inherit the harness's umask, so a caller's umask 0077 made
-# explain_refused_landing, verify_log_kept_for_rejection and
-# holders_lockfile_service_owned fail on modes. The harness fixes it here, and
-# the runner resets it before each scenario (one that changes it leaks nothing).
-HARNESS_UMASK = 0o022
+# The harness runs with the unit's umask (deploy/overlayfs-pipeline.service
+# UMask=0027), set here and again before each scenario, so a caller's umask
+# (0077 after a host reset) does not change what the clients and fixtures the
+# harness starts create. The daemon sets 0027 itself (main.go serviceUmask);
+# what other uids must reach (release_dir) gets its mode explicitly.
+HARNESS_UMASK = 0o027
 os.umask(HARNESS_UMASK)
 
 binary = Path(sys.argv[1]).resolve(strict=True)
@@ -719,6 +718,7 @@ def release_dir(tmp):
     """A release-like directory: the binary and its scripts side by side, as install.sh lays them out."""
     release = Path(tmp) / 'release'
     release.mkdir()
+    release.chmod(0o755)  # other uids run the release's files (holders_lockfile_service_owned)
     here = Path(__file__).resolve().parent
     for src in (binary, here / 'overlay-land.sh', here / 'worktree.py', here / 'worktree_holders.py'):
         (release / src.name).write_bytes(src.read_bytes())
