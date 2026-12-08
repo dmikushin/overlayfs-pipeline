@@ -331,10 +331,10 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	}
 	r.Base = tip
 	r.Head, _ = report["head"].(string)
+	res.Head = r.Head
 	r.Conflicts = res.Conflicts
 	r.Materialized = nil
 	r.Pending = nil
-	r.Restored = res
 	r.Rechains++
 	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
@@ -343,6 +343,11 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 		return nil, err
 	}
 	if err := startFolderMount(cfg, r); err != nil {
+		return nil, err
+	}
+	// Reported restored once it is mounted again.
+	r.Restored = res
+	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
 	}
 	logger.Warn("folder restored after a store loss", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID, "store", why,
