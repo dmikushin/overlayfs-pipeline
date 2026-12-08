@@ -443,7 +443,7 @@ MUTANTS = {
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     # Hygiene slice: no test hooks in a release, a verified release at start, loud selftest prerequisites.
     'hy_env_not_stripped': ('hooks_release.go', '\t\tif !strings.Contains(name, "_TEST_") {', '\t\tif name != "" || true {', ['go:TestScrubEnvStripsTestVariables']),
-    'hy_checksum_check_removed': ('deploy/overlayfs-pipeline.service', "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS ||", "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && true ||", ['hygiene_unit_verifies_release']),
+    'hy_checksum_check_removed': ('deploy/overlayfs-pipeline.service', "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS &&", "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && true &&", ['hygiene_unit_verifies_release']),
     'hy_selftest_ignores_missing_binary': ('tests/selftest-worktree-crossuid.sh', '    [[ -x $(readlink -f "$f") ]] || die "missing prerequisite', '    [[ -x $(readlink -f "$f") ]] || echo "missing prerequisite', ['hygiene_selftest_missing_binary']),
     'hy_state_format_bricks': ('daemon.go', '\tif formatErr != nil {\n\t\treturn refuseAll(ctx, cfg, listener, formatErr)', '\tif formatErr != nil {\n\t\treturn formatErr', ['hygiene_identity']),
     'hy_no_forward_migration': ('identity.go', '\t\tif err := steps[v](cfg); err != nil {', '\t\tif err := error(nil); err != nil {', ['go:TestStateFormatMigration']),
