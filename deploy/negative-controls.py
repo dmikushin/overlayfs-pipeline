@@ -890,7 +890,8 @@ MUTANTS = {
     'msg2_git_stderr_not_quoted': ('project.go', 'return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("client: git %s in %s failed: %w; git said: %s", strings.Join(args, " "), where, err, strings.TrimSpace(errbuf.String()))', 'return "", "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)', ['messages_client_git_stderr']),
     # Slice messages, item 3 (I2): "already contained" says whether the
     # containing commit is the published tip or only a train candidate.
-    'msg3_contained_kind_unsaid': ('overlay-land.sh', 'the published tip; nothing to land"\n            else\n                say "overlay-land: prepare: already contained: the diff of $commit against its parent $parent is already contained in $base, a train candidate only, not the published tip; nothing to land', 'the published tip; nothing to land"\n            else\n                say "overlay-land: prepare: already contained: the diff of $commit against its parent $parent is already contained in $base; nothing to land', ['messages_candidate_only']),
+    'msg3_contained_kind_unsaid': ('overlay-land.sh', 'already contained in $base, the published tip; nothing to land', 'already contained in $base; nothing to land', ['messages_candidate_only']),
+    'msg3_candidate_kind_unsaid': ('overlay-land.sh', 'already contained in $base, a train candidate only, not the published tip; nothing to land', 'already contained in $base; nothing to land', ['messages_candidate_only']),
 }
 
 
