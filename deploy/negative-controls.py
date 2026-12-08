@@ -420,6 +420,9 @@ MUTANTS = {
     'r5_gc_trusts_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = {e['chain'] for e in self.registry().values()}", ['r5_inuse_record_authority']),
     'r5_inuse_kept_on_remove': ('worktree.py', "            self.inuse_drop(args.name)\n", "", ['r5_inuse_record_authority']),
     'r5_inuse_not_rebuilt_at_start': ('worktree.py', "            self.reconcile()\n", "", ['r5_inuse_record_authority']),
+    'r5_gc_ignores_unattributed': ('worktree.py', "                          for mp in self.unattributed(inuse or {}, mounts)]", "                          for mp in []]", ['r5_inuse_record_authority']),
+    'r5_scan_own_process_only': ('worktree.go', "\t\tif _, err := strconv.Atoi(pid); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", "\t\tif pid != strconv.Itoa(os.Getpid()) {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", ['r5_inuse_record_authority']),
+    'r5_reaper_keeps_lost': ('worktree.py', "            out += self.unregister_lost(apply)\n", "", ['r5_stale_registration_unpins']),
 }
 
 

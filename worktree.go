@@ -15,7 +15,6 @@ package main
 //	               service: `worktree.py service ...` with the project's
 //	               settings in the environment
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,25 +131,165 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.IdleReapHours, 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
 		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)))
-	audit := &droppedAudit{project: name, op: op, out: os.Stderr}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, audit
-	defer audit.flush()
-	// The audit is a pipe: a descendant that outlives python (a hung git)
-	// must not hold this command past python's own exit.
-	cmd.WaitDelay = time.Second
-	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
-	err = cmd.Run()
-	// Python's own status decides: a descendant still holding stderr only
-	// cut the wait for its output short (as for the landing adapter).
-	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {
-		logger.Warn("worktree chain operation: stderr still open after python exited; not waited for",
-			"project", name, "op", op, "exit", cmd.ProcessState.ExitCode())
-		if cmd.ProcessState.Success() {
-			return nil
+	// R5: the FUSE mounts under the worktree root in every mount namespace.
+	// The daemon's maintenance scans before it enters the request
+	// supervisor (whose /proc shows only its own PID namespace) and passes
+	// the file; an operator's direct call scans here. A client's request
+	// gets none: worktree.py then knows only its own namespace's mounts and
+	// treats that as incomplete.
+	if os.Getenv(mountScanEnv) == "" && os.Getenv(peerUIDEnv) == "" {
+		path, err := writeMountScan(filepath.Join(cfg.WorktreeLayers, name), w.Root)
+		if err != nil {
+			return err
 		}
-		return &exec.ExitError{ProcessState: cmd.ProcessState}
+		defer os.Remove(path)
+		cmd.Env = append(cmd.Env, mountScanEnv+"="+path)
 	}
-	return err
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
+	return cmd.Run()
+}
+
+const mountScanEnv = "WTP_MOUNT_SCAN"
+
+// fuseMount is one FUSE mount under a worktree root as some mount namespace
+// shows it; Lowers is the lowerdir of the fuse-overlayfs process serving that
+// path, when one is found.
+type fuseMount struct {
+	Mountpoint string   `json:"mountpoint"`
+	UID        int      `json:"uid"`
+	Lowers     []string `json:"lowers,omitempty"`
+}
+
+// scanFuseMounts reads the mountinfo of every mount namespace (one process
+// per namespace, as worktree.py's copies_elsewhere does: a namespace whose
+// ns link is unreadable is told apart by its mountinfo) and returns the FUSE
+// mounts at or below ROOT, with the lowerdir of the fuse-overlayfs serving
+// each path. It must run in the host's PID namespace.
+func scanFuseMounts(root string) ([]fuseMount, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	type key struct {
+		mp  string
+		uid int
+	}
+	found := map[key]bool{}
+	lowers := map[string][]string{}
+	for _, e := range entries {
+		pid := e.Name()
+		if _, err := strconv.Atoi(pid); err != nil {
+			continue
+		}
+		if cmdline, err := os.ReadFile("/proc/" + pid + "/cmdline"); err == nil {
+			if mp, l := fuseOverlayfsArgs(cmdline); mp != "" {
+				lowers[filepath.Clean(mp)] = l
+			}
+		}
+		text, err := os.ReadFile("/proc/" + pid + "/mountinfo")
+		if err != nil {
+			continue // gone, or a kernel thread
+		}
+		ns, err := os.Readlink("/proc/" + pid + "/ns/mnt")
+		if err != nil {
+			ns = string(text)
+		}
+		if seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		for _, line := range strings.Split(string(text), "\n") {
+			f := strings.Fields(line)
+			sep := slices.Index(f, "-")
+			if sep < 5 || sep+3 >= len(f) || !strings.HasPrefix(f[sep+1], "fuse") || f[sep+1] == "fusectl" {
+				continue
+			}
+			mp := unescapeMountinfo(f[4])
+			if mp != root && !strings.HasPrefix(mp, root+"/") {
+				continue
+			}
+			uid := -1
+			for _, opt := range strings.Split(f[sep+3], ",") {
+				if v, ok := strings.CutPrefix(opt, "user_id="); ok {
+					uid, _ = strconv.Atoi(v)
+				}
+			}
+			found[key{mp, uid}] = true
+		}
+	}
+	out := []fuseMount{}
+	for k := range found {
+		out = append(out, fuseMount{Mountpoint: k.mp, UID: k.uid, Lowers: lowers[k.mp]})
+	}
+	slices.SortFunc(out, func(a, b fuseMount) int { return strings.Compare(a.Mountpoint, b.Mountpoint) })
+	return out, nil
+}
+
+// fuseOverlayfsArgs returns the mountpoint and lowerdir (top first) of a
+// fuse-overlayfs command line, or "" when it is not one.
+func fuseOverlayfsArgs(cmdline []byte) (string, []string) {
+	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	if len(args) < 2 || !strings.HasPrefix(filepath.Base(args[0]), "fuse-overlayfs") {
+		return "", nil
+	}
+	var lowers []string
+	mp := ""
+	for i := 1; i < len(args); i++ {
+		if args[i] == "-o" && i+1 < len(args) {
+			i++
+			for _, opt := range strings.Split(args[i], ",") {
+				if v, ok := strings.CutPrefix(opt, "lowerdir="); ok {
+					lowers = strings.Split(v, ":")
+				}
+			}
+		} else if !strings.HasPrefix(args[i], "-") {
+			mp = args[i]
+		}
+	}
+	return mp, lowers
+}
+
+func unescapeMountinfo(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// writeMountScan writes the scan of ROOT into DIR (the project's layers,
+// which the service owns) and returns the file's path.
+func writeMountScan(dir, root string) (string, error) {
+	mounts, err := scanFuseMounts(filepath.Clean(root))
+	if err != nil {
+		return "", fmt.Errorf("scan FUSE mounts under %s: %w", root, err)
+	}
+	data, err := json.Marshal(map[string]any{"complete": true, "mounts": mounts})
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, ".mount-scan-*.json")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 // flagValue returns the value of -name (or --name) in args, "" when absent.
@@ -252,6 +392,16 @@ func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op 
 		self, "wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)
 	cmd := exec.CommandContext(cctx, self, argv...)
 	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
+	// The mounts of every namespace, scanned here: inside the supervisor
+	// /proc shows only the step's own PID namespace (R5).
+	if p, err := loadProject(cfg, name); err == nil && p.file.Worktree != nil {
+		scan, err := writeMountScan(filepath.Join(cfg.WorktreeLayers, name), p.file.Worktree.Root)
+		if err != nil {
+			return nil, err, false
+		}
+		defer os.Remove(scan)
+		cmd.Env = append(cmd.Env, mountScanEnv+"="+scan)
+	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = cfg.cleanupTimeout() + 5*time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
@@ -303,39 +453,4 @@ func jsonList(list []string) string {
 	}
 	data, _ := json.Marshal(list)
 	return string(data)
-}
-
-// droppedAudit passes a wtchain step's stderr on and records in the service's
-// log every registration the in-use record dropped (R5: recover or gc found
-// its worktree gone), with the reason worktree.py gives.
-type droppedAudit struct {
-	project, op string
-	out         *os.File
-	partial     []byte
-}
-
-func (a *droppedAudit) Write(p []byte) (int, error) {
-	a.partial = append(a.partial, p...)
-	for {
-		i := bytes.IndexByte(a.partial, '\n')
-		if i < 0 {
-			break
-		}
-		a.line(string(a.partial[:i]))
-		a.partial = a.partial[i+1:]
-	}
-	return a.out.Write(p)
-}
-
-func (a *droppedAudit) line(line string) {
-	if detail, ok := strings.CutPrefix(line, "worktree service: inuse-dropped "); ok {
-		logger.Warn("worktree registration dropped", "project", a.project, "op", a.op, "detail", detail)
-	}
-}
-
-func (a *droppedAudit) flush() {
-	if len(a.partial) > 0 {
-		a.line(string(a.partial))
-		a.partial = nil
-	}
 }

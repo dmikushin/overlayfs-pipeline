@@ -4530,7 +4530,7 @@ def r5_view_ok(f, name):
 
 @scenario
 def r5_stale_registration_unpins(tmp):
-    """R5: a registered worktree proven gone (not mounted, upper and mountpoint deleted, registry.json untouched) stops pinning within 60 s and its layers are removed, the drop audited with the reason; an unmounted worktree whose upper holds work keeps its chain past that and recovers; a live worktree written to while gc -apply runs in a loop never loses its chain."""
+    """R5: a registration whose upper is gone (unmounted, upper deleted, registry.json untouched) is ended by its owner's reaper (the only party that can see the 0700 upper) and its layers are removed within 60 s of that pass, recorded in the service's log; a worktree unmounted with its mountpoint directory gone but its upper (with work) kept holds its chain for as long as gc runs and is remounted by the reaper; a live worktree written to while gc -apply runs in a loop never loses its chain."""
     import threading
     f = WorktreeFixture(tmp, settings={'reap_interval': 1})
     try:
@@ -4568,39 +4568,43 @@ def r5_stale_registration_unpins(tmp):
         threads = [threading.Thread(target=writer)] + [threading.Thread(target=collector) for _ in range(2)]
         for t in threads:
             t.start()
-        # gone: lost the way a reaper or a reboot of its filesystem loses it.
-        # idle: only unmounted (a reboot, a dead daemon): its upper holds work.
-        for name in ('gone', 'idle'):
-            subprocess.run(['fusermount3', '-u', '-z', str(f.path(name))], check=True)
-        shutil.rmtree(f.uppers / 'gone')
-        os.rmdir(f.path('gone'))
-        lost = time.monotonic()
         try:
+            # gone: lost the way a reaper or a reboot loses an upper.
+            # idle: unmounted, its mountpoint directory gone (a tmpfs root after
+            # a reboot), its upper with work kept: the service cannot tell.
+            for name in ('gone', 'idle'):
+                subprocess.run(['fusermount3', '-u', '-z', str(f.path(name))], check=True)
+            shutil.rmtree(f.uppers / 'gone')
+            os.rmdir(f.path('idle'))
+            hold = time.monotonic()
+            while time.monotonic() - hold < 40:  # longer than any former window; daemon rounds every 1 s
+                assert not errors, errors
+                assert r5_has_chain(f, idle_chain) and all((f.layers / 'layers' / l).exists() for l in r5_layers(f, idle_chain)), r5_inuse(f)
+                time.sleep(0.5)
+            # The owner's reaper pass (its timer runs it every 60 s).
+            reaped = f.wt('reap', '--mounts-only', '--apply').stdout
+            lost = time.monotonic()
             while r5_has_chain(f, gone_chain) or any((f.layers / 'layers' / l).exists() for l in only_gone):
-                assert time.monotonic() - lost < 60, ('the lost worktree still pins its chain after 60 s', r5_inuse(f))
+                assert time.monotonic() - lost < 60, ('the lost worktree still pins its chain 60 s after its owner\'s reaper', reaped, r5_inuse(f))
                 assert not errors, errors
                 time.sleep(0.5)
             took = time.monotonic() - lost
-            while time.monotonic() - lost < 75:  # gc keeps running; idle stays unmounted past every window
-                assert not errors, errors
-                time.sleep(0.5)
+            time.sleep(3)
         finally:
             stop.set()
             for t in threads:
                 t.join()
         assert not errors, errors
         assert r5_has_chain(f, live_chain) and r5_has_chain(f, idle_chain), r5_inuse(f)
-        assert all((f.layers / 'layers' / l).exists() for l in r5_layers(f, idle_chain))
         r5_view_ok(f, 'live')
         assert f.status('live')['lowers'] == 'complete'
-        f.wt('recover', 'idle')
-        r5_view_ok(f, 'idle')
+        r5_view_ok(f, 'idle')  # the reaper remounted it
         assert (f.path('idle') / 'work.txt').read_text() == 'uncommitted\n'
-        dropped = [e for e in f.p.records() if e.get('msg') == 'worktree registration dropped']
-        assert any('/gone ' in e['detail'] and gone_chain in e['detail'] and 'neither mounted nor present' in e['detail'] for e in dropped), dropped
-        assert not any('/live ' in e['detail'] or '/idle ' in e['detail'] for e in dropped), dropped
-        print(f'PASS: R5: a worktree proven gone stopped pinning after {took:.0f} s (layers {sorted(only_gone)} removed, drop audited); '
-              'one unmounted 75 s with work in its upper kept its chain and recovered; '
+        events = [e for e in f.p.records() if e.get('msg') == 'worktree client event' and e.get('event') == 'worktree-lost']
+        assert {e['name'] for e in events} == {'gone'}, events
+        assert f'{os.getuid()}/gone' not in r5_inuse(f) and f'{os.getuid()}/idle' in r5_inuse(f), r5_inuse(f)
+        print(f'PASS: R5: the owner\'s reaper ended the registration of a lost upper; its layers {sorted(only_gone)} were removed {took:.0f} s later, '
+              'recorded as worktree-lost; an unmounted worktree without its mountpoint directory kept its chain for 40 s of gc and was remounted with its work; '
               'the live worktree kept its chain under a writer and two gc -apply loops', flush=True)
     finally:
         f.finish()
@@ -4608,7 +4612,7 @@ def r5_stale_registration_unpins(tmp):
 
 @scenario
 def r5_inuse_record_authority(tmp):
-    """R5: the service's in-use record, not registry.json, decides gc roots: a registry.json rewritten to name a dead chain, garbage, or deleted neither frees a mounted worktree's chain nor keeps the dead one; another uid's registration of the same name touches nothing of the owner's; remove frees the chain at the next gc; two clients racing on one name leave one entry; a lost record makes gc remove nothing until recover rebuilds it; a mount without a known chain does not stop gc; a daemon restarted without the record rebuilds it before its first gc."""
+    """R5: the service's in-use record, not registry.json, decides gc roots: a registry.json rewritten to name a dead chain, garbage, or deleted neither frees a mounted worktree's chain nor keeps the dead one; another uid's registration of the same name touches nothing of the owner's; remove frees the chain at the next gc; two clients racing on one name leave one entry; a lost record makes gc remove nothing until recover rebuilds it; an emptied record still counts the mounts; with record and cache lost gc removes nothing and names the mount; a mount in another mount namespace counts; a daemon restarted without the record rebuilds it before its first gc."""
     f = WorktreeFixture(tmp)
     try:
         uid = os.getuid()
@@ -4664,7 +4668,10 @@ def r5_inuse_record_authority(tmp):
         r5_view_ok(f, 'race')
         print('PASS: R5: two clients racing on one name: one wins, one record entry on its chain, gc keeps it', flush=True)
         # The record is lost: gc removes nothing until recover rebuilds it
-        # (from the cache and the mounts).
+        # (from the cache and the mounts). The daemon is stopped from here to
+        # the end of L2: its periodic round (recover, gc) would race each
+        # step; every call below is the operator's.
+        f.d.stop()
         r5_flat_tip(f, 1300_000)
         assert r5_layers(f, new_chain) != {l for l in r5_layers(f, f.chain('ensure')[0]['chain'])}
         _, dead2 = r5_dead_chain(f, 'dead2')
@@ -4678,32 +4685,59 @@ def r5_inuse_record_authority(tmp):
         assert r5_has_chain(f, new_chain) and not r5_has_chain(f, dead2)
         r5_view_ok(f, 'new')
         print('PASS: R5: with the record lost gc removed nothing; recover rebuilt it (new on its chain); then gc freed only the dead chain', flush=True)
-        # Record and cache both lost: the mount is found without a chain; it
-        # does not stop gc for other chains. (race is on the tip chain.)
-        tip_chain = f.chain('ensure')[0]['chain']
-        f.wt('remove', 'new', '--discard')
-        f.wt('remove', 'after', '--discard')
-        f.wt('remove', 'race', '--discard')
-        f.wt('create', 'tipwt')
-        assert f.status('tipwt')['chain'] == tip_chain
+        # C-2b: an emptied record (the file present): gc counts the mount by
+        # its lowerdir and keeps its chain.
         _, dead3 = r5_dead_chain(f, 'dead3')
-        r5_flat_tip(f, 1400_000)
-        tip_chain = f.chain('ensure')[0]['chain']
-        f.wt('create', 'ontip')
+        (f.layers / 'chains.inuse').write_text('{"entries": {}}')
+        f.chain('gc', '-apply')
+        assert r5_has_chain(f, new_chain) and not r5_has_chain(f, dead3)
+        r5_view_ok(f, 'new')
+        f.chain('recover')
+        assert r5_inuse(f)[f'{uid}/new']['chain'] == new_chain, r5_inuse(f)
+        print('PASS: R5: with the record emptied gc counted the mount by its lowerdir: new kept, the dead chain freed', flush=True)
+        # L1: record and cache both lost, a mounted worktree on a non-tip chain:
+        # gc removes nothing and names the mount; recover attributes it.
+        _, dead4 = r5_dead_chain(f, 'dead4')
         (f.layers / 'chains.inuse').unlink()
         reg.unlink(missing_ok=True)
-        f.wt('remove', 'tipwt', '--discard')  # its unregister rebuilds the record first
+        r = f.p.cli('wtchain', '-project', f.name, '-op', 'gc', '-apply')
+        assert r.returncode == 0, r.stderr
+        assert f'unattributed mount at {f.path("new")}: run worktree recover' in r.stderr + r.stdout, (r.stdout, r.stderr)
+        assert r5_has_chain(f, new_chain) and r5_has_chain(f, dead4)
+        r5_view_ok(f, 'new')
         f.chain('recover')
-        rec = r5_inuse(f)
-        assert rec[f'{uid}/ontip']['chain'] is None and rec[f'{uid}/ontip'].get('discovered'), rec
-        out = f.chain('gc', '-apply')
-        assert not r5_has_chain(f, dead3) and r5_has_chain(f, tip_chain), out
-        assert any(r.get('unresolved') == f'{uid}/ontip' for r in out), out
-        r5_view_ok(f, 'ontip')
-        print('PASS: R5: a mount found without a known chain is reported and does not stop gc of other chains', flush=True)
+        assert r5_inuse(f)[f'{uid}/new']['chain'] == new_chain, r5_inuse(f)
+        f.chain('gc', '-apply')
+        assert r5_has_chain(f, new_chain) and not r5_has_chain(f, dead4)
+        r5_view_ok(f, 'new')
+        print('PASS: R5: record and cache lost: gc removed nothing and named the mount; after recover gc worked again', flush=True)
+        # L2: a worktree-named mount held only in another mount namespace, over
+        # a chain nobody registered: it counts.
+        _, dead5 = r5_dead_chain(f, 'dead5')
+        ghost = f.path('ghost')
+        ghost.mkdir()
+        lowers = ':'.join(f.chain('ensure', '-base', json.loads((f.layers / 'chains' / f'{dead5}.json').read_text())['oid'])[0]['lowers'])
+        ns = subprocess.Popen(['unshare', '-Urm', '--propagation', 'private', WT_FUSE, '-f', '-o', f'lowerdir={lowers}', str(ghost)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 10
+            while not any(str(ghost) in open(f'/proc/{ns.pid}/mountinfo').read().split() for _ in [0]):
+                assert ns.poll() is None and time.monotonic() < deadline, ns.stderr.read() if ns.poll() is not None else 'no mount'
+                time.sleep(0.05)
+            assert str(ghost) not in open('/proc/self/mountinfo').read()
+            f.chain('gc', '-apply')
+            assert r5_has_chain(f, dead5), 'gc freed the chain a mount in another namespace reads'
+        finally:
+            ns.terminate()
+            ns.wait()
+        f.chain('recover')
+        f.chain('gc', '-apply')
+        assert not r5_has_chain(f, dead5)
+        f.d = Daemon(f.p, f.bs, env={k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wt('recover', 'new')  # the owner registers its mount again (L1)
+        assert not r5_inuse(f)[f'{uid}/new'].get('discovered'), r5_inuse(f)
+        print('PASS: R5: a mount in another mount namespace counted; its chain was freed once the namespace ended', flush=True)
         # Restart without the record: the first round rebuilds it before gc.
-        ontip_old = tip_chain
-        f.wt('remove', 'ontip', '--discard')
         f.wt('create', 'keep')
         keep_chain = f.status('keep')['chain']
         r5_flat_tip(f, 1500_000)
@@ -4719,7 +4753,6 @@ def r5_inuse_record_authority(tmp):
         assert rec is not None and rec[f'{uid}/keep']['chain'] == keep_chain, rec
         assert r5_has_chain(f, keep_chain), ('the restarted daemon freed a mounted worktree\'s chain', rec)
         r5_view_ok(f, 'keep')
-        assert ontip_old
         print('PASS: R5: a daemon restarted without its record rebuilt it before its first gc', flush=True)
     finally:
         f.finish()
