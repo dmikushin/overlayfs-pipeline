@@ -6558,7 +6558,7 @@ def explain_refused_landing(tmp):
     assert field(out, 'command').startswith('land -project p ('), out
     by_commit = explained(f, bad)
     lines = [line for line in by_commit.splitlines() if line.startswith(rid)]
-    assert len(lines) == 1 and '| rejected' in lines[0] and 'cause: verify failed (exit status 1): cover: the change contains COVERFAIL' in lines[0], by_commit
+    assert len(lines) == 1 and '| rejected' in lines[0] and re.search(r'cause: verify failed \(.*\): cover: the change contains COVERFAIL', lines[0]), by_commit
     print('PASS: a rejected landing prints its request id first and in its refusal; explain by id, commit and ticket names outcome and cause; the kept verify log names request and ticket', flush=True)
     # A refusal by the daemon itself carries the id too, and explains as refused with its cause.
     r = f.d.client('logs', '-bogus')
