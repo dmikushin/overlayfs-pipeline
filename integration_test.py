@@ -1889,7 +1889,7 @@ def install_ships_fork_fuse(tmp):
         subprocess.run(['sudo', '-n', 'ln', '-sfn', f'releases/{old.name}', prefix / 'current'], check=True)
         subprocess.run(['fusermount3', '-u', wt], check=True)
         r = subprocess.run([prefix / 'current' / 'build-snapshotter', 'worktree', 'reap', '--mounts-only', '--apply'],
-                           env=env, text=True, capture_output=True, cwd='/')
+                           env=env, text=True, capture_output=True, cwd=f.user)
         done = [json.loads(l) for l in r.stdout.splitlines()]
         assert r.returncode == 0 and any(e['name'] == 'inst' and 'result' in e and 'error' not in e for e in done), (r.returncode, r.stdout, r.stderr[-500:])
         assert os.readlink(f'/proc/{fuse_pid(wt)}/exe') == str(stable)
