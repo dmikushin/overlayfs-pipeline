@@ -98,6 +98,32 @@ def run_git(repo, *args, check=True, input=None, env=None):
 STORE_KILL_POINTS = ('store-op-mark', 'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link',
                      'gc-record', 'gc-object')
 
+# R4 for the client lifecycle: the points where a worktree operation can be
+# killed with WT_TEST_KILL_AT=<point>.  Each operation writes its record
+# (uppers/<name>.<op>.json, or the import journal) before its first
+# destructive step, and Client.settle -- run first by every mount-watcher and
+# reaper pass, and by create/remove of the same name -- finishes or undoes
+# it.  Exported by `build-snapshotter journal-points` (family client-*); the
+# scenario review_r4_client_kill_points kills at every one of them.
+CLIENT_KILL_POINTS = {
+    'create': ('create-journaled', 'create-ensured', 'create-registered', 'create-mounted', 'create-meta'),
+    'remove': ('remove-journaled', 'remove-unmounted', 'remove-pruned', 'remove-upper-gone', 'remove-unregistered'),
+    'rechain': ('rechain-journaled', 'rechain-reserved', 'rechain-remounted', 'rechain-switched'),
+    'rollback': ('rollback-legacy-mounted', 'rollback-upper-gone'),
+    'commit': ('commit-lower-kept', 'commit-meta-moved'),
+    'unimport': ('unimport-kept',),
+    'reclaim': ('reclaim-marked', 'reclaim-partial'),
+    'reap': ('reaping-view',),
+    'undelete': ('undelete-journaled', 'undelete-partial', 'undelete-written'),
+    'trash': ('trash-expiring',),
+}
+
+
+def kill_at(point):
+    """Test hook: SIGKILL this process at POINT (CLIENT_KILL_POINTS)."""
+    if os.environ.get('WT_TEST_KILL_AT') == point:
+        os.kill(os.getpid(), 9)
+
 
 def proc_start(pid):
     """Start time of process PID (clock ticks since boot), or None if gone."""
@@ -1724,16 +1750,26 @@ class Client:
         if not NAME_RE.match(name):
             raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')
         wt, upper = self.wt_path(name), self.upper_dir(name)
+        self.settle_name(name)  # a create or remove of this name a crash interrupted
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
         self.ensure_uppers()
         self.admit_space()
         tip = self.fetch_published()
         base = self.git('rev-parse', '--verify', f'{base_rev or tip}^{{commit}}').strip()
-        chain = self.svc('ensure', base=base, name=name)[0]
-        os.makedirs(os.path.join(upper, 'upper'))
-        os.makedirs(os.path.join(upper, 'work'))
-        registered = mounted = False
+        # R4: recorded before the registration; until the record goes (after
+        # meta.json) a crash leaves a create that settle undoes entirely.
+        journal = self.op_journal(name, 'creating')
+        write_json(journal, {'name': name, 'worktree': wt, 'pid': os.getpid()})
+        kill_at('create-journaled')
+        try:
+            chain = self.svc('ensure', base=base, name=name)[0]
+            kill_at('create-ensured')
+            os.makedirs(os.path.join(upper, 'upper'))
+            os.makedirs(os.path.join(upper, 'work'))
+        except Exception:
+            self.undo_create(name)
+            raise
         try:
             # git refuses a non-empty target, so register the worktree on the
             # still-empty directory, keep its .git pointer in the upper layer,
@@ -1743,10 +1779,10 @@ class Client:
             # no .git, and a concurrent `git worktree prune` (any remove) would
             # drop an unlocked registration (review2_concurrency under load).
             self.git('worktree', 'add', '--no-checkout', '--detach', '--lock', '--reason', LOCK_REASON, wt, base)
-            registered = True
+            kill_at('create-registered')
             os.rename(os.path.join(wt, '.git'), os.path.join(upper, 'upper', '.git'))
             self.mount(wt, chain['lowers'], upper)
-            mounted = True
+            kill_at('create-mounted')
             self.git('reset', '-q', cwd=wt)
             dirty = self.git('status', '--porcelain', '--untracked-files=no', cwd=wt)
             if dirty:
@@ -1754,20 +1790,38 @@ class Client:
             self.write_meta(name, {'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
                                    'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
                                    'created': datetime.datetime.now().isoformat(timespec='seconds')})
+            kill_at('create-meta')
         except Exception:
-            if mounted:
-                subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
-            if registered:
-                self.git('worktree', 'unlock', wt, check=False)
-                self.git('worktree', 'remove', '--force', wt, check=False)
-                self.git('worktree', 'prune', check=False)
-            shutil.rmtree(upper, ignore_errors=True)
-            if os.path.isdir(wt) and not os.listdir(wt):
-                os.rmdir(wt)
-            self.svc('unregister', name=name)
+            self.undo_create(name)
             raise
+        os.remove(journal)
         self.audit('create', name=name, base=base, chain=chain['chain'], worktree=wt)
         return wt, base, chain
+
+    def op_journal(self, name, op):
+        """The record of operation OP ('creating', 'removing', 'rechaining',
+        'undeleting') on worktree NAME, beside the uppers."""
+        return os.path.join(self.uppers, f'{name}.{op}.json')
+
+    def undo_create(self, name):
+        """Undo a create that did not finish (its own failure, or a crash that
+        settle finds): nothing of it stays -- mount, git registration, upper,
+        mountpoint, service registration, then the record.  Each step is
+        idempotent.  The create never returned, so nobody was given the path."""
+        wt, upper = self.wt_path(name), self.upper_dir(name)
+        if self.mount_state(wt) != 'absent':
+            subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
+        if self.registration(wt)[0] is not None:
+            self.git('worktree', 'unlock', wt, check=False)
+            self.git('worktree', 'remove', '--force', wt, check=False)
+        self.git('worktree', 'prune', check=False)
+        shutil.rmtree(upper, ignore_errors=True)
+        if os.path.isdir(wt) and not os.listdir(wt):
+            os.rmdir(wt)
+        self.svc('unregister', name=name)
+        journal = self.op_journal(name, 'creating')
+        if os.path.exists(journal):
+            os.remove(journal)
 
     def admit_space(self):
         """Refuse a new worktree (exit 75) while the worktree root's file
@@ -1785,8 +1839,11 @@ class Client:
     @holding_name_lock(60)
     def remove(self, name, discard=False):
         wt, upper = self.wt_path(name), self.upper_dir(name)
+        settled = self.settle_name(name)
         meta = self.meta(name)
         if meta is None and not os.path.lexists(wt):
+            if settled:
+                return  # a removal a crash interrupted was what this asked for
             raise WtError(f'no worktree {name}')
         state = self.mount_state(wt)
         if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):
@@ -1813,6 +1870,12 @@ class Client:
         # path holds no .git file, `git worktree remove` cannot validate it, and
         # `git worktree prune` skips locked entries -- the registration would
         # survive the removal (measured 22:58).
+        # R4: the decision is recorded before the first destructive step;
+        # settle completes a removal a crash interrupted (after re-checking
+        # for work while the mount still stands).
+        journal = self.op_journal(name, 'removing')
+        write_json(journal, {'name': name, 'worktree': wt, 'discard': discard, 'pid': os.getpid()})
+        kill_at('remove-journaled')
         self.git('worktree', 'unlock', wt, check=False)
         if state in ('mounted', 'stale'):
             # Lazy detach: a copy of this mount inside another mount namespace
@@ -1821,16 +1884,31 @@ class Client:
             # with EBUSY although no process of this namespace holds it.
             p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
             if p.returncode:
+                os.remove(journal)
                 raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
+        kill_at('remove-unmounted')
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
+        self.finish_remove(name)
+        self.audit('remove', name=name, discard=discard, prior_state=state)
+
+    def finish_remove(self, name):
+        """The unmounted part of a removal, each step idempotent, the record
+        last: remove and settle both run it."""
+        wt, upper = self.wt_path(name), self.upper_dir(name)
         self.keep_unsaved_head(name, wt)
+        self.git('worktree', 'unlock', wt, check=False)
         self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune')
+        kill_at('remove-pruned')
         shutil.rmtree(upper, ignore_errors=True)
+        kill_at('remove-upper-gone')
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', name=name)
-        self.audit('remove', name=name, discard=discard, prior_state=state)
+        kill_at('remove-unregistered')
+        if os.path.exists(self.op_journal(name, 'undeleting')):
+            os.remove(self.op_journal(name, 'undeleting'))  # its worktree is gone
+        os.remove(self.op_journal(name, 'removing'))
 
     def status(self, name):
         m = self.meta(name) or {}
@@ -2008,11 +2086,19 @@ class Client:
                 if os.path.islink(full):
                     os.symlink(os.readlink(full), base, dir_fd=d)
                 else:
+                    # R4: recorded before the file is created; a copy a
+                    # crash cut short is completed by settle (appended from
+                    # its length: no truncation, which the trash would keep).
                     st = os.lstat(full)
+                    write_json(self.op_journal(name, 'undeleting'),
+                               {'name': name, 'rel': rel, 'src': full, 'size': st.st_size, 'mode': stat.S_IMODE(st.st_mode),
+                                'atime_ns': st.st_atime_ns, 'mtime_ns': st.st_mtime_ns})
+                    kill_at('undelete-journaled')
                     out = os.open(base, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, stat.S_IMODE(st.st_mode), dir_fd=d)
-                    with open(full, 'rb') as src, os.fdopen(out, 'wb') as dst:
-                        shutil.copyfileobj(src, dst)
+                    self.copy_rest(full, out, 0)
                     os.utime(base, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=d)
+                    kill_at('undelete-written')
+                    os.remove(self.op_journal(name, 'undeleting'))
             finally:
                 os.close(d)
             done.append(rel)
@@ -2024,6 +2110,74 @@ class Client:
         if missing:
             raise WtError(f'not in the trash of {name}: {missing}; restored {len(done)}')
         return done
+
+    @staticmethod
+    def copy_rest(src_path, out, offset):
+        """Copy SRC_PATH from OFFSET to the end into the open fd OUT (at
+        OFFSET), then close OUT."""
+        chunk = 1 << 20
+        with open(src_path, 'rb') as src, os.fdopen(out, 'wb') as dst:
+            src.seek(offset)
+            dst.seek(offset)
+            first = True
+            while True:
+                b = src.read(chunk)
+                if not b:
+                    break
+                dst.write(b)
+                if first:
+                    dst.flush()
+                    kill_at('undelete-partial')
+                    first = False
+
+    def settle_undelete(self, name, j):
+        """An undelete a crash cut short in one file: the file it created is
+        completed from the trash copy when what it holds is a prefix of that
+        copy (nobody wrote it since); created fresh when it is missing; left
+        alone otherwise.  Needs the worktree mounted (the watcher remounts it
+        in the same pass)."""
+        wt = self.wt_path(name)
+        if self.mount_state(wt) != 'mounted':
+            return f'{j["rel"]}: waits for {wt} to be mounted again'
+        rel = j['rel']
+        parent, base = (rel.rsplit('/', 1) if '/' in rel else ('', rel))
+        root_fd = os.open(wt, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            d = beneath(root_fd, parent)
+        finally:
+            os.close(root_fd)
+        try:
+            if not os.path.exists(j['src']):
+                result = f'{rel}: the trash copy is gone; nothing to complete'
+            else:
+                try:
+                    have = os.lstat(base, dir_fd=d)
+                except FileNotFoundError:
+                    have = None
+                if have is None:
+                    out = os.open(base, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, j['mode'], dir_fd=d)
+                    offset = 0
+                elif stat.S_ISREG(have.st_mode) and have.st_size <= j['size']:
+                    out = os.open(base, os.O_RDWR | os.O_NOFOLLOW, dir_fd=d)
+                    with open(j['src'], 'rb') as src:
+                        same = os.pread(out, have.st_size, 0) == src.read(have.st_size)
+                    if not same:
+                        os.close(out)
+                        out = None
+                    offset = have.st_size
+                else:
+                    out = None
+                if out is None:
+                    result = f'{rel}: changed since the crash; left as it is'
+                else:
+                    self.copy_rest(j['src'], out, offset)
+                    os.utime(base, ns=(j['atime_ns'], j['mtime_ns']), dir_fd=d)
+                    result = f'{rel}: undelete completed from byte {offset}'
+        finally:
+            os.close(d)
+        os.remove(self.op_journal(name, 'undeleting'))
+        self.audit('undelete', name=name, restored=[rel], settled=result)
+        return result
 
     def expire_trash(self, name, hours):
         """Remove trash older than HOURS (audited); returns the removed
@@ -2040,6 +2194,7 @@ class Client:
                                       for d, _, fs in os.walk(os.path.join(top, stamp)) for n in fs]:
                     gone.append(rel)
                 shutil.rmtree(os.path.join(top, stamp), ignore_errors=True)
+                kill_at('trash-expiring')
         if gone:
             self.audit('trash-expired', name=name, paths=gone[:50], count=len(gone))
         return gone
@@ -2291,6 +2446,7 @@ class Client:
         os.makedirs(at, exist_ok=True)
         run_fuse(self.fuse_selftest(), [os.path.join(aside, 'upper')] + lowers, None, None, at,
                  os.path.join(aside, 'frozen.log'), threads=FUSE_THREADS)
+        kill_at('reaping-view')
         try:
             # Only uncommitted-state checks read the worktree; work done.
             return self.unfinished_work(at)
@@ -2321,7 +2477,166 @@ class Client:
                 self.name_unlock(name)
         return done
 
+    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting')
+
+    def unsettled(self):
+        """Names with a record of an operation a crash may have interrupted:
+        a create, remove, rechain or undelete record, or an import journal
+        not in a final phase (or a confirmed import whose reclaim started)."""
+        names = set()
+        if not os.path.isdir(self.uppers):
+            return []
+        for e in os.listdir(self.uppers):
+            for op in self.SETTLED_OPS:
+                if e.endswith(f'.{op}.json') and NAME_RE.match(e[:-len(op) - 6]):
+                    names.add(e[:-len(op) - 6])
+        for name in self.import_names():
+            try:
+                j = self.journal(name)
+            except (OSError, ValueError):
+                continue
+            if j and (j['phase'] not in ('committed', 'rolled-back', 'unimported') or
+                      (j.get('reclaiming') and not j.get('reclaimed'))):
+                names.add(name)
+        return sorted(names)
+
+    def settle(self):
+        """R4: finish or undo every client operation a crash interrupted.  Run
+        first by every mount-watcher and reaper pass (under the reaper lock);
+        an operation whose name lock is held is still running and is left for
+        the next pass.  Returns what it did."""
+        done = []
+        for name in self.unsettled():
+            try:
+                self.name_lock(name, 0)
+            except Refusal:
+                done.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
+                continue
+            try:
+                entry = {'name': name, 'action': 'settle', 'settled': self.settle_name(name)}
+            except Exception as e:  # one worktree never stops the pass
+                entry = {'name': name, 'action': 'settle', 'error': f'{type(e).__name__}: {e}'}
+            finally:
+                self.name_unlock(name)
+            self.audit('settle', **entry)
+            done.append(entry)
+        return done
+
+    def settle_name(self, name):
+        """Finish or undo what a crash left of operations on NAME, from their
+        records (the caller holds NAME's lock, or takes it here).  Returns
+        what was done ([] when nothing was recorded)."""
+        out = []
+        self.name_lock(name, 60)
+        try:
+            j = self.read_op(name, 'creating')
+            if j is not None:
+                self.undo_create(name)
+                out.append('create undone')
+            j = self.read_op(name, 'removing')
+            if j is not None:
+                out.append(self.settle_remove(name, j))
+            j = self.read_op(name, 'rechaining')
+            if j is not None:
+                out.append(self.settle_rechain(name, j))
+            j = self.read_op(name, 'undeleting')
+            if j is not None:
+                out.append(self.settle_undelete(name, j))
+            if os.path.exists(self.journal_path(name)):
+                j = self.journal(name)
+                if j['phase'] not in ('committed', 'rolled-back', 'unimported'):
+                    out.append(self.recover_import(name))
+                    j = self.journal(name)
+                if j['phase'] == 'committed' and j.get('reclaiming') and not j.get('reclaimed'):
+                    out.append(self.reclaim(name))
+        finally:
+            self.name_unlock(name)
+        return out
+
+    def read_op(self, name, op):
+        p = self.op_journal(name, op)
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            # write_json renames a complete file into place: never partial.
+            raise WtError(f'{p} is not JSON; inspect it')
+
+    def settle_remove(self, name, j):
+        """A removal a crash interrupted.  Its checks passed before the record
+        was written; while the mount still stands they are run again (work may
+        have appeared since), and with work, or a holder, the removal is
+        abandoned and the worktree stays usable.  Otherwise it is completed."""
+        wt = self.wt_path(name)
+        state = self.mount_state(wt)
+        if state == 'mounted':
+            work = self.holders(wt)
+            if not work and not j.get('discard'):
+                work = self.git('status', '--porcelain', cwd=wt, check=False) or self.unfinished_work(wt)
+            if work:
+                admin, locked = self.registration(wt)
+                if admin is not None and not locked:
+                    self.lock_worktree(wt)
+                os.remove(self.op_journal(name, 'removing'))
+                return f'remove abandoned (work appeared: {str(work)[:200]})'
+        self.git('worktree', 'unlock', wt, check=False)
+        if state != 'absent':
+            p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
+            if p.returncode:
+                raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
+        self.finish_remove(name)
+        self.audit('remove', name=name, discard=j.get('discard'), settled=True)
+        return 'remove completed'
+
+    def settle_rechain(self, name, j):
+        """A rechain a crash interrupted.  From 'switching' on (git state
+        verified on the new chain) it goes forward: the switch, then meta on
+        the new chain.  Before that it goes back: the held NAME.rechain is
+        released and a mount on the new lowers is replaced by the old ones."""
+        wt, upper_dir = self.wt_path(name), self.upper_dir(name)
+        m = self.meta(name)
+        mine = {e['name']: e for e in self.svc('list') if e['uid'] == os.getuid()}
+        if m is not None and j['phase'] == 'switching':
+            if f'{name}.rechain' in mine:
+                self.svc('switch', name=name)
+            m.update(chain=j['chain'], lowers=j['lowers'])
+            self.write_meta(name, m)
+            os.remove(self.op_journal(name, 'rechaining'))
+            return f'rechain completed onto {j["chain"]}'
+        if m is not None and j.get('lowers') and self.mount_state(wt) != 'absent' and \
+                self.mounted_lowers(wt) != m['lowers']:
+            self.detach_and_wait(wt)
+            self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
+            self.mount(wt, m['lowers'], upper_dir)
+        if f'{name}.rechain' in mine:
+            self.svc('unregister', name=name + '.rechain')
+        os.remove(self.op_journal(name, 'rechaining'))
+        return f'rechain rolled back (was {j["phase"]}); stays on {m and m["chain"]}'
+
+    @staticmethod
+    def mounted_lowers(wt):
+        """The lowers the daemon serving WT was started with (its lowerdir=
+        option), or None."""
+        pid = Client.daemon_of(wt)
+        try:
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().decode(errors='replace') if pid else ''
+        except OSError:
+            return None
+        for opt in re.split(r'[\0,]', cmd):
+            if opt.startswith('lowerdir='):
+                return opt[len('lowerdir='):].split(':')
+        return None
+
     def restore_one(self, j, e, name, aside, upper_dir, done):
+        view = f'{aside}.view'
+        if self.mount_state(view) != 'absent':
+            # A reaper killed while it checked the frozen copy (reaping-view):
+            # its private read-only view of the aside still stands.
+            self.detach_and_wait(view)
+        if os.path.isdir(view) and not os.listdir(view):
+            os.rmdir(view)
         if j['phase'] == 'parked':
             # The journal stays with its orphan until `worktree orphan-discard`.
             # A park a crash interrupted (journal written, upper not moved
@@ -2417,6 +2732,7 @@ class Client:
         try:
             if apply:
                 out += self.restore_reaping()
+                out += self.settle()
             for name in self.names():
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
@@ -2474,6 +2790,7 @@ class Client:
         try:
             if apply:
                 out += self.restore_reaping()
+                out += self.settle()
             for name in self.names():
                 if apply:
                     # Under the worktree's lock (W1): a worktree something else
@@ -2623,8 +2940,17 @@ class Client:
         the same file, kind, mode and mtime in the new chain (with the blob
         store an unchanged file is the same object, the same inode); else the
         new chain is released and the worktree stays."""
+        # R4: recorded before the new chain is held as NAME.rechain; settle
+        # rolls back (releases it, the old chain mounted) until the switch,
+        # and forward (meta on the new chain) after it.
+        journal = self.op_journal(name, 'rechaining')
+        rec = {'name': name, 'phase': 'reserving', 'old_chain': m['chain'], 'old_lowers': m['lowers']}
+        write_json(journal, rec)
+        kill_at('rechain-journaled')
         got = self.svc('rechain', name=name, base=m['base'])[0]
+        kill_at('rechain-reserved')
         if not got['changed']:
+            os.remove(journal)
             return 'already on the newest base'
         upper = os.path.join(self.upper_dir(name), 'upper')
         served = lambda lowers: {p: v for p, v in merged_view([upper] + lowers).items()
@@ -2640,24 +2966,33 @@ class Client:
                         if p not in old or p not in new or (old[p][0] != 'd' and ident(old[p][1]) != ident(new[p][1])))
         if differ:
             self.svc('unregister', name=name + '.rechain')
+            os.remove(journal)
             self.audit('rechain-refused', name=name, differences=differ[:20])
             raise WtError(f'{wt}: the chain over the newest base would change {len(differ)} served paths '
                           f'(e.g. {differ[:3]}); it stays on its chain')
         before = self.snapshot(wt, self.git)
+        rec.update(phase='remounting', chain=got['chain'], lowers=got['lowers'])
+        write_json(journal, rec)
         self.detach_and_wait(wt)
         self.mount(wt, got['lowers'], self.upper_dir(name))
+        kill_at('rechain-remounted')
         after = self.snapshot(wt, self.git)
         bad = [k for k in before if before[k] != after[k]]
         if bad:
             self.detach_and_wait(wt)
             self.mount(wt, m['lowers'], self.upper_dir(name))
             self.svc('unregister', name=name + '.rechain')
+            os.remove(journal)
             raise WtError(f'{wt}: git state differs on the new chain: {bad} '
                           f'(e.g. {bad[0]} before {before[bad[0]][:300]!r}, after {after[bad[0]][:300]!r}); '
                           'the old chain is mounted again')
+        rec['phase'] = 'switching'
+        write_json(journal, rec)
         self.svc('switch', name=name)
+        kill_at('rechain-switched')
         m.update(chain=got['chain'], lowers=got['lowers'])
         self.write_meta(name, m)
+        os.remove(journal)
         self.audit('rechain', name=name, old_chain=got.get('old_chain'), chain=got['chain'])
         return f'rechained onto {got["chain"]} (was {got.get("old_chain")})'
 
@@ -3367,6 +3702,7 @@ class Client:
             if self.mount_state(wt) == 'absent':
                 self.clear_mountpoint(j, wt)
                 self.mount_legacy(j, wt)
+        kill_at('rollback-legacy-mounted')
         for d in ('.verify', '.frozen', '.final'):
             mp = self.upper_dir(name) + d
             if self.mount_state(mp) != 'absent':
@@ -3374,6 +3710,7 @@ class Client:
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
+        kill_at('rollback-upper-gone')
         self.svc('unregister', name=name)
         j['error'] = str(reason)
         self.phase(j, 'rolled-back')
@@ -3403,9 +3740,11 @@ class Client:
         takes over."""
         j['old_lower_kept'] = self.keep_old_lower(j)
         write_json(self.journal_path(j['name']), j)
+        kill_at('commit-lower-kept')
         legacy_meta = os.path.join(os.path.dirname(j['old_upper']), 'meta.json')
         if os.path.exists(legacy_meta):
             os.rename(legacy_meta, os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json'))
+        kill_at('commit-meta-moved')
         self.write_meta(j['name'], {'name': j['name'], 'project': self.project, 'base': j['base'],
                                     'chain': j['chain'], 'lowers': j['lowers'], 'worktree': j['worktree'],
                                     'repo': self.repo, 'created': j.get('created'), 'imported': j['started'],
@@ -3689,7 +4028,12 @@ class Client:
 
     def unimport_finish(self, j):
         wt, name, upper_dir = j['worktree'], j['name'], self.upper_dir(j['name'])
-        changed = self.new_upper_changed(j)
+        if j['phase'] == 'unimport-mounting':
+            # Decided before a crash: the new upper may already be moved
+            # aside (unimport-kept), so it is not compared again.
+            changed = j.get('unimport_changed') or []
+        else:
+            changed = self.new_upper_changed(j)
         if changed and not j.get('unimport_discard_new'):
             # Keep the agent's work: the new stack goes back.
             self.clear_mountpoint(j, wt, into_upper=os.path.join(upper_dir, 'upper'))
@@ -3697,6 +4041,7 @@ class Client:
             self.phase(j, 'committed')
             raise WtError(f'{wt} changed since the import ({len(changed)} entries of its upper, e.g. {changed[:3]}); '
                           'the new stack is mounted again; commit and push them, or pass --discard-new')
+        j['unimport_changed'] = changed
         self.phase(j, 'unimport-mounting')
         if not self.serving(wt, os.path.dirname(j['old_upper'])):
             if self.mount_state(wt) != 'absent':
@@ -3708,8 +4053,10 @@ class Client:
             os.rename(imported, os.path.join(os.path.dirname(j['old_upper']), 'meta.json'))
         if os.path.isdir(upper_dir):
             kept = f'{upper_dir}.unimported-{datetime.datetime.now():%Y%m%d-%H%M%S}'
-            os.rename(upper_dir, kept)
             j['new_upper_kept'] = kept
+            write_json(self.journal_path(name), j)
+            os.rename(upper_dir, kept)
+        kill_at('unimport-kept')
         self.svc('unregister', name=name)
         self.phase(j, 'unimported')
         self.audit('unimport', name=name, discard_new=j.get('unimport_discard_new'), changed=len(changed),
@@ -3775,6 +4122,11 @@ class Client:
                 raise WtError(f'{name}: the import is not confirmed (phase {j and j["phase"]}); '
                               '`worktree import PATH --confirm` first')
             gone = []
+            if not j.get('reclaiming'):
+                # R4: recorded first; settle reruns a reclaim a crash cut short.
+                j['reclaiming'] = datetime.datetime.now().isoformat(timespec='seconds')
+                write_json(self.journal_path(name), j)
+            kill_at('reclaim-marked')
             for d in (os.path.dirname(j['old_upper']), j.get('old_lower_kept')):
                 if d and os.path.isdir(d):
                     for dirpath, dirnames, _ in os.walk(d):  # overlay work dirs can be 000
@@ -3785,6 +4137,7 @@ class Client:
                                 pass
                     shutil.rmtree(d)
                     gone.append(d)
+                    kill_at('reclaim-partial')
             j['reclaimed'] = datetime.datetime.now().isoformat(timespec='seconds')
             write_json(self.journal_path(name), j)
             self.audit('reclaim', name=name, removed=gone)

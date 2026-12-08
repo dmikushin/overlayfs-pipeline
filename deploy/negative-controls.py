@@ -420,6 +420,20 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # R4 client lifecycle (slice r4-client): each automatic recovery of a killed create, remove,
+    # rechain, undelete, reaper view, import, unimport and reclaim, and the journal-points export.
+    'r4c_no_settle': ('worktree.py', '        for name in self.unsettled():\n', '        for name in []:\n', ['review_r4_client_kill_points', 'review_r4_import_kill_points']),
+    'r4c_create_not_undone': ('worktree.py', "                self.undo_create(name)\n                out.append('create undone')", "                out.append('create undone')", ['review_r4_client_kill_points']),
+    'r4c_remove_not_completed': ('worktree.py', "        self.finish_remove(name)\n        self.audit('remove', name=name, discard=j.get('discard'), settled=True)", "        self.audit('remove', name=name, discard=j.get('discard'), settled=True)", ['review_r4_client_kill_points']),
+    'r4c_remove_ignores_late_work': ('worktree.py', '            if work:\n                admin, locked = self.registration(wt)', '            if False:\n                admin, locked = self.registration(wt)', ['review_r4_client_kill_points']),
+    'r4c_rechain_no_forward': ('worktree.py', "        if m is not None and j['phase'] == 'switching':", '        if False:', ['review_r4_client_kill_points']),
+    'r4c_rechain_keeps_new_mount': ('worktree.py', "                self.mounted_lowers(wt) != m['lowers']:", '                False:', ['review_r4_client_kill_points']),
+    'r4c_undelete_not_completed': ('worktree.py', "                    self.copy_rest(j['src'], out, offset)\n", '                    os.close(out)\n', ['review_r4_client_kill_points']),
+    'r4c_reap_view_kept': ('worktree.py', '            # its private read-only view of the aside still stands.\n            self.detach_and_wait(view)', '            pass', ['review_r4_client_kill_points']),
+    'r4c_import_not_settled': ('worktree.py', '                    out.append(self.recover_import(name))\n', '                    pass\n', ['review_r4_import_kill_points']),
+    'r4c_unimport_rechecks_moved_upper': ('worktree.py', "        if j['phase'] == 'unimport-mounting':\n", '        if False:\n', ['review_r4_import_kill_points']),
+    'r4c_reclaim_not_marked': ('worktree.py', "            if not j.get('reclaiming'):\n", '            if False:\n', ['review_r4_import_kill_points']),
+    'r4c_points_not_exported': ('journalpoints.go', '\t{"trash", []string{"worktree.py:Client.expire_trash"}, []string{"trash-expiring"}},\n', '', ['review_r4_client_kill_points']),
 }
 
 
