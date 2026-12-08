@@ -84,7 +84,7 @@ MUTANTS = {
     'backoff_not_interruptible': ('train.go', '\t\t\t\tif err := l.pause(backoff); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}', '\t\t\t\ttime.Sleep(backoff)', ['review_r12_4_backoff_interruptible']),
     'transient_update_final': ('overlay-land.sh', '                exit 78\n', '                exit 1\n', ['review_r12_5_transient_publish_failure']),
     # Round 13.
-    'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)', ['review_p4_daemon_signals']),
+    'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
     'caches_not_created': ('compose.go', '\t\tfor _, dir := range spec.Landing.Caches {\n\t\t\tif err := preparePath(dir); err != nil {', '\t\tfor _, dir := range []string{} {\n\t\t\tif err := preparePath(dir); err != nil {', ['review_p2_caches']),
     'purge_keeps_caches': ('compose.go', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\tpaths = append(paths, dir)', '\t\t\tfor _, dir := range p.file.Landing.Caches {\n\t\t\t\t_ = dir', ['review_p2_caches']),
@@ -477,6 +477,21 @@ MUTANTS = {
     # Review G-2: hung filesystem calls are bounded and coalesced per operation.
     'fs_call_unbounded': ('fsguard.go', '\tcase <-time.After(time.Until(c.started.Add(timeout))):\n', '\tcase <-make(chan time.Time):\n', ['go:TestBoundedFSHung']),
     'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
+    # I1: release activation hands the sockets over.
+    'ho_no_sigusr2': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)',
+                      'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)', ['handover_activation']),
+    'ho_install_no_handover': ('install.sh', '    "${sudo[@]}" "$release/build-snapshotter" handover "$prefix" ||', '    true ||', ['handover_activation']),
+    'ho_old_cuts_requests': ('daemon.go', '\t\t\t\tstopBackground()\n\t\t\t\trunning.Wait()', '\t\t\t\tcancel()\n\t\t\t\trunning.Wait()', ['handover_activation']),
+    'ho_listener_file_blocking': ('handover.go', '\treturn os.NewFile(uintptr(fd), name), nil', '\tunix.Close(fd)\n\treturn l.File()', ['handover_activation']),
+    'ho_socket_unlinked': ('daemon.go', '\t\t// server\'s socket is made by the first start attempt.\n\t\tlistener.SetUnlinkOnClose(false)\n', '', ['handover_activation']),
+    'ho_store_opened_after_stop': ('main.go', '\tcase <-ctx.Done():\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {',
+                                   '\tcase <-make(chan struct{}):\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {', ['handover_activation']),
+    'ho_no_mainpid': ('daemon.go', '\t\tstate = fmt.Sprintf("MAINPID=%d\\nREADY=1", os.Getpid())', '\t\t_ = fmt.Sprintf', ['handover_activation']),
+    'ho_broken_release_taken': ('handover.go', '\t\tif s == "ready" {', '\t\tif s == "ready" || true {', ['handover_activation']),
+    'ho_no_follow_draining': ('handover.go', '\t\tserving = rec.NewPID\n', '\t\tbreak\n', ['handover_activation']),
+    'ho_release_sums_unchecked': ('handover.go', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want && false {', ['handover_activation']),
+    'ho_no_handover_probe': ('handover.go', '\tif !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {', '\tif len(out) < 0 {', ['handover_activation']),
+    'ho_record_after_close': ('daemon.go', "\t\t\tif err := writeAtomic(control+\".handover\", append(data, '\\n')); err != nil {", "\t\t\tif err := func() error {\n\t\t\t\tif rec.Outcome == \"handed over\" {\n\t\t\t\t\thandedOver.Store(true)\n\t\t\t\t\tlistener.Close()\n\t\t\t\t\ttime.Sleep(200 * time.Millisecond)\n\t\t\t\t}\n\t\t\t\treturn writeAtomic(control+\".handover\", append(data, '\\n'))\n\t\t\t}(); err != nil {", ['handover_activation']),
 }
 
 

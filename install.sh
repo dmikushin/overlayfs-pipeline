@@ -5,7 +5,10 @@
 # optional tool named (`--tool nmcensus`: nmcensus.sh and nmcensus.py, a
 # link census of a project's build tree; not part of the engine);
 # --activate then verifies the release against its SHA256SUMS and points
-# PREFIX/current at it (atomic rename of a symlink).
+# PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
+# every daemon running PREFIX/current/build-snapshotter over to it
+# (`build-snapshotter handover PREFIX`: requests in flight finish on the old
+# daemon, new ones go to the new; nothing is cut).
 #
 # A service must run a release, never this working tree: an edit here would
 # otherwise reach live landings before it is tested or committed. The release
@@ -98,6 +101,12 @@ if [[ -n $activate ]]; then
     "${sudo[@]}" ln -sfn "releases/$commit" "$prefix/.current.$$"
     "${sudo[@]}" mv -T "$prefix/.current.$$" "$prefix/current"
     say "activated $commit: $prefix/current -> releases/$commit"
+    # Running daemons of this PREFIX hand their sockets over to the new
+    # release: they finish their requests in flight and exit; nothing is cut.
+    # `handover` prints what happened per daemon; a daemon from before
+    # socket handover is named and left running (only a restart moves it).
+    "${sudo[@]}" "$release/build-snapshotter" handover "$prefix" ||
+        { say "the handover of a running daemon failed (above); $prefix/current names $commit already"; exit 1; }
 fi
 printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh"
 [[ ! -e $release/nmcensus.sh ]] || printf '%s\n' "$release/nmcensus.sh"

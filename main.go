@@ -160,6 +160,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return superviseRequest(args)
 	case "init":
 		return initPipeline(args)
+	case "handover":
+		setupLogging(nil, command)
+		return handoverCommand(args)
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
@@ -555,52 +558,105 @@ func checkMetadata(root string) error {
 }
 
 func serve(ctx context.Context, cfg *Config) error {
+	lock, listener, err := pluginListen(cfg)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return serveOn(ctx, cfg, listener)
+}
+
+// pluginListen takes the plugin server's lock and listens on its socket.
+func pluginListen(cfg *Config) (*os.File, *net.UnixListener, error) {
 	socketDir := filepath.Dir(cfg.Socket)
 	dir, err := os.Stat(socketDir)
 	if err != nil {
-		return fmt.Errorf("serve: inspect socket directory: %w", err)
+		return nil, nil, fmt.Errorf("serve: inspect socket directory: %w", err)
 	}
 	if !dir.IsDir() || dir.Mode().Perm()&0077 != 0 || int(dir.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
-		return fmt.Errorf("serve: socket directory %s must be private (0700) and owned by uid %d", socketDir, os.Geteuid())
+		return nil, nil, fmt.Errorf("serve: socket directory %s must be private (0700) and owned by uid %d", socketDir, os.Geteuid())
 	}
 	// One server per socket. Holding this lock proves a leftover socket file
 	// is stale, so it can be replaced after a crash.
 	lock, err := os.OpenFile(cfg.Socket+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return fmt.Errorf("serve: open server lock: %w", err)
+		return nil, nil, fmt.Errorf("serve: open server lock: %w", err)
 	}
-	defer lock.Close()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fmt.Errorf("serve: another server holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
+		holders := lockHolders(lock)
+		lock.Close()
+		return nil, nil, fmt.Errorf("serve: another server holds %s (pids %s): %w", lock.Name(), holders, err)
 	}
 	if _, err := os.Lstat(cfg.Socket); err == nil {
 		logger.Warn("replacing stale socket left by a dead server", "socket", cfg.Socket)
 		if err := os.Remove(cfg.Socket); err != nil {
-			return fmt.Errorf("serve: remove stale socket: %w", err)
+			lock.Close()
+			return nil, nil, fmt.Errorf("serve: remove stale socket: %w", err)
 		}
 	}
-	listener, err := net.Listen("unix", cfg.Socket)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: cfg.Socket, Net: "unix"})
 	if err != nil {
-		return fmt.Errorf("serve: listen on plugin socket: %w", err)
+		lock.Close()
+		return nil, nil, fmt.Errorf("serve: listen on plugin socket: %w", err)
 	}
+	return lock, listener, nil
+}
+
+// serveOn serves the plugin on listener until ctx ends (graceful: running
+// calls finish). The metadata store is opened before the first accept; a
+// daemon that took the socket over waits there until its predecessor has
+// closed the store (bolt's file lock).
+func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error {
 	defer listener.Close()
 	if err := checkMetadata(cfg.Root); err != nil {
 		return err
 	}
-	upstream, err := overlay.NewSnapshotter(cfg.Root)
-	if err != nil {
-		return fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)
+	// Opening waits for the metadata store's file lock, which a predecessor
+	// daemon holds until it exits; a server stopped meanwhile (this daemon
+	// handed over too) returns without opening it, so it never takes the
+	// store from a successor and then waits for that successor.
+	type opened struct {
+		sn  backend
+		err error
 	}
-	defer upstream.Close()
-	sn := backend{upstream, cfg.Root}
-	// Reclaim directories orphaned before this server started.
-	if err := sn.Cleanup(ctx); err != nil {
-		logger.Warn("startup cleanup failed", "error", err)
+	open := make(chan opened, 1)
+	go func() {
+		upstream, err := overlay.NewSnapshotter(cfg.Root)
+		if err != nil {
+			open <- opened{err: fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)}
+			return
+		}
+		sn := backend{upstream, cfg.Root}
+		// Reclaim directories orphaned before this server started.
+		if err := sn.Cleanup(context.WithoutCancel(ctx)); err != nil {
+			logger.Warn("startup cleanup failed", "error", err)
+		}
+		open <- opened{sn: sn}
+	}()
+	var sn backend
+	select {
+	case o := <-open:
+		if o.err != nil {
+			return o.err
+		}
+		sn = o.sn
+	case <-ctx.Done():
+		go func() {
+			if o := <-open; o.err == nil {
+				o.sn.Close()
+			}
+		}()
+		logger.Info("plugin server stopped before it opened the metadata store", "pid", os.Getpid())
+		return nil
+	}
+	defer sn.Close()
+	if ctx.Err() != nil {
+		return nil
 	}
 	server := grpc.NewServer()
 	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
 	go func() { <-ctx.Done(); server.GracefulStop() }()
-	logger.Info("serving", "root", cfg.Root, "socket", cfg.Socket)
+	logger.Info("serving", "root", cfg.Root, "socket", cfg.Socket, "pid", os.Getpid())
 	return server.Serve(listener)
 }
 
