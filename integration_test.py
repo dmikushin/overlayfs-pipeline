@@ -8491,7 +8491,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-orphan-discard': 'review_r4_client_settle_kills',
                 'client-fuse-selftest': 'review_r4_client_settle_kills',
                 'client-stray': 'review_r4_client_settle_kills',
-                'client-recover': 'review_r4_client_settle_kills'}
+                'client-recover': 'review_r4_client_settle_kills',
+                'folder-rechain': 'folder_rechain_kill_points'}
 
 
 def journal_points():
@@ -8575,6 +8576,13 @@ def source_kill_hooks():
             elif left == 'self._kill_at':
                 add('WTP_TEST_KILL_AT', point, site)
     _py_sites(HERE / 'worktree.py', visit)
+
+    def visit_rechain(node, site):
+        # folder_rechain.py: kill_point(o, POINT); Go passes the point from BUILD_SNAPSHOTTER_TEST_KILL_AT.
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'kill_point' \
+                and len(node.args) == 2 and isinstance(node.args[1], ast.Constant):
+            add('BUILD_SNAPSHOTTER_TEST_KILL_AT', node.args[1].value, site)
+    _py_sites(HERE / 'folder_rechain.py', visit_rechain)
     for site, m in _go_sites(r'storeKillPoint\("([\w-]+)"\)'):
         add('BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT', m.group(1), site)
     # killPoint (slice r4-daemon); "atomic-temp:" + base is one hook, exported as atomic-temp:<base>.
@@ -11218,6 +11226,27 @@ def review_r4_store_kill_points(tmp):
     assert not (live / 'landing-dead').exists()
     print('PASS: pin collection killed after dropping a dead landing marker: dropped', flush=True)
     f.d.stop()
+
+
+@scenario
+def folder_rechain_kill_points(tmp):
+    """R4 for agent folders: a rechain SIGKILLed at each exported point of family folder-rechain ends, after the next
+    daemon start, rolled back (before the job's plan) or rolled forward (from it), with the agent's commit, staged and
+    unstaged change in the same shape, one view and the mount up. Runs tests/folder_acceptance.py --only kill, which
+    needs sudo for the disposable users overlayfs-pipeline-exp (lingering) and overlayfs-pipeline-exp-agent, the fork's
+    binary ($FOLDER_FUSE) and the bubblewrap Python module ($FOLDER_BWRAP: bwrap.so and libbwrap.so.0)."""
+    points = kill_points('folder-rechain')
+    fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
+    assert fuse and bwrap, 'folder_rechain_kill_points needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
+    tree = release_dir(tmp).parent
+    if not (tree / 'bs').exists():
+        (tree / 'bs').symlink_to(binary.name)
+    r = subprocess.run([sys.executable, str(HERE / 'tests/folder_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
+                        '--bwrap', bwrap, '--only', 'kill', '--root', '/dev/shm/slice-folder/acc-it'], capture_output=True, text=True)
+    passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
+    missing = [p for p in points if 'kill_' + p not in passed]
+    assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
+    print(f'PASS: folder rechain killed at {len(points)} points, each rolled back or forward by the next daemon start', flush=True)
 
 
 @scenario
