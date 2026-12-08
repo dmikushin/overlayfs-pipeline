@@ -6324,7 +6324,7 @@ DENY = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc', 'nmcensus', 'cmake', 'ninja',
 def tracked_documents(here):
     """Every tracked Markdown document outside the fuse fork (the fork has its own upstream docs)."""
     out = subprocess.run(['git', '-C', here, 'ls-files', '-z', '--', '*.md'], text=True, capture_output=True, check=True).stdout
-    return sorted(here / n for n in out.split('\0') if n and not n.startswith('third_party/'))
+    return sorted(here / n for n in out.split('\0') if n and not n.startswith('third_party/') and (here / n).is_file())
 
 
 def deny_hits(paths):
