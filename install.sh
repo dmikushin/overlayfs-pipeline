@@ -29,15 +29,17 @@
 # re-points PREFIX/current to RELEASE (a <commit12> under PREFIX/releases;
 # default: PREFIX/previous) without any source tree. Refused: an unknown
 # release, one that fails its SHA256SUMS, and one whose `build-snapshotter
-# check-state -config FILE` (default /var/lib/overlayfs-pipeline/config.json)
-# does not accept the state on disk. Then PREFIX/previous names the release
+# check-state -config FILE` (default /var/lib/<unit>/config.json; when
+# PREFIX needs root, --config is refused and check-state runs as the unit's
+# user) does not accept the state on disk, or that predates check-state. Then PREFIX/previous names the release
 # rolled back from, and the unit (default overlayfs-pipeline) is restarted:
-# there is no socket handover, so requests in flight are cut. `--unit none`
-# leaves the restart to the operator.
+# there is no socket handover, so requests in flight are cut; a failed
+# restart switches current and previous back. `--unit none` leaves the
+# restart to the operator.
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
-activate="" tools=() rollback="" target="" config=/var/lib/overlayfs-pipeline/config.json unit=overlayfs-pipeline
+activate="" tools=() rollback="" target="" config="" unit=overlayfs-pipeline
 while (( $# > 1 )); do
     case $1 in
         --activate) activate=1; shift ;;
@@ -78,46 +80,84 @@ verify() {
 # Point PREFIX/current at releases/$1 (atomic rename), recording the release
 # it replaces as PREFIX/previous.
 point_current() {
-    local old
-    old=$(readlink "$prefix/current" 2>/dev/null || true)
-    if [[ -n $old && $old != "releases/$1" ]]; then
-        "${sudo[@]}" ln -sfn "$old" "$prefix/.previous.$$"
+    replaced=$(readlink "$prefix/current" 2>/dev/null || true)
+    if [[ -n $replaced && $replaced != "releases/$1" ]]; then
+        "${sudo[@]}" ln -sfn "$replaced" "$prefix/.previous.$$"
         "${sudo[@]}" mv -T "$prefix/.previous.$$" "$prefix/previous"
     fi
     "${sudo[@]}" ln -sfn "releases/$1" "$prefix/.current.$$"
     "${sudo[@]}" mv -T "$prefix/.current.$$" "$prefix/current"
+    replaced=${replaced#releases/}
 }
 
 if [[ -n $rollback ]]; then
     [[ -z $activate && ${#tools[@]} == 0 ]] || { say "--rollback takes no --activate or --tool"; exit 2; }
+    [[ $unit == none || $unit =~ ^[a-z][a-z0-9-]*$ ]] || { say "rollback: --unit '$unit' is not a unit name"; exit 2; }
     root_if_needed
-    from=$(readlink "$prefix/current" 2>/dev/null || true) from=${from#releases/}
+    as_service=()
+    if (( ${#sudo[@]} )); then
+        # Root never runs a caller-chosen config: the instance's own config,
+        # read by its own user (check-state only reads; nothing it touches
+        # becomes root's).
+        [[ -z $config ]] || { say "rollback: --config is refused when PREFIX needs root; the config is /var/lib/<unit>/config.json"; exit 2; }
+        [[ $unit != none ]] || { say "rollback: --unit none is refused when PREFIX needs root; name the instance's unit"; exit 2; }
+        as_service=(/usr/bin/sudo -n -u "$unit" /usr/bin/env -i PATH=/usr/bin:/bin)
+    fi
+    if [[ -z $config ]]; then
+        [[ $unit != none ]] || { say "rollback: --unit none needs --config FILE"; exit 2; }
+        config=/var/lib/$unit/config.json
+    fi
+    known=$(ls "$prefix/releases" | tr '\n' ' ')
+    current=$(readlink "$prefix/current" 2>/dev/null || true) current=${current#releases/}
     if [[ -z $target ]]; then
-        target=$(readlink "$prefix/previous" 2>/dev/null || true) target=${target#releases/}
-        [[ -n $target ]] || { say "rollback: $prefix/previous does not exist (no activation recorded one); name the release: --rollback RELEASE (known: $(ls "$prefix/releases" | tr '\n' ' '))"; exit 1; }
+        target=$(readlink "$prefix/previous" 2>/dev/null || true)
+        [[ -n $target ]] || { say "rollback: $prefix/previous does not exist (no activation recorded one); name the release: --rollback RELEASE (known: $known)"; exit 1; }
+        [[ $target == releases/* ]] || { say "rollback: $prefix/previous -> $target is not a release under releases/; name the release (known: $known)"; exit 1; }
+        target=${target#releases/}
     fi
     [[ $target =~ ^[0-9a-f]{12}$ && -d $prefix/releases/$target ]] ||
-        { say "rollback: unknown release '$target' (known: $(ls "$prefix/releases" | tr '\n' ' ')); refusing it"; exit 1; }
-    [[ $target != "$from" ]] || { say "rollback: $target is already current; nothing changed"; exit 1; }
+        { say "rollback: unknown release '$target' (known: $known); refusing it"; exit 1; }
+    [[ $target != "$current" ]] || { say "rollback: $target is already current; nothing changed"; exit 1; }
     release=$prefix/releases/$target
     verify
     # The target release must read the state the current one left on disk.
-    check=$("${sudo[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1) ||
-        { printf '%s\n' "$check" >&2; say "rollback: release $target does not accept the state of $config (above); current stays ${from:-unset}"; exit 1; }
+    if ! check=$("${as_service[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1); then
+        if [[ $check == *'unknown command \"check-state\"'* || $check == *'unknown command "check-state"'* ]]; then
+            say "rollback: release $target predates check-state, so it cannot confirm it reads the state of $config; refusing it (current stays ${current:-unset})"
+        else
+            printf '%s\n' "$check" >&2
+            say "rollback: release $target does not accept the state of $config (above); current stays ${current:-unset}"
+        fi
+        exit 1
+    fi
     say "$check"
-    point_current "$target"
-    say "rolled back: $prefix/current ${from:-unset} -> $target; $prefix/previous -> ${from:-unchanged}"
+    oldprev=$(readlink "$prefix/previous" 2>/dev/null || true)
+    point_current "$target"   # sets $replaced: what current really pointed at when switched
+    from=${replaced:-unset}
+    say "rolled back: $prefix/current $from -> $target; $prefix/previous -> ${replaced:-${oldprev:-unset}}"
     if [[ $unit == none ]]; then
-        say "next: restart the service (systemctl restart <unit>) to run $target; it cuts requests in flight (no socket handover); undo with --rollback ${from:-RELEASE}"
+        say "next: restart the service to run $target; the restart cuts requests in flight (no socket handover); undo with --rollback ${replaced:-RELEASE}"
     else
         say "restarting $unit: requests in flight are cut (no socket handover)"
-        /usr/bin/sudo -n /usr/bin/systemctl restart "$unit" ||
-            { say "restart of $unit failed: current already points at $target; fix and run systemctl restart $unit"; exit 1; }
-        say "next: check the service (systemctl status $unit; build-snapshotter status); undo with --rollback ${from:-RELEASE}"
+        if ! /usr/bin/sudo -n /usr/bin/systemctl restart "$unit"; then
+            if [[ -n $replaced ]]; then
+                "${sudo[@]}" ln -sfn "releases/$replaced" "$prefix/.current.$$"
+                "${sudo[@]}" mv -T "$prefix/.current.$$" "$prefix/current"
+                if [[ -n $oldprev ]]; then
+                    "${sudo[@]}" ln -sfn "$oldprev" "$prefix/.previous.$$"
+                    "${sudo[@]}" mv -T "$prefix/.previous.$$" "$prefix/previous"
+                fi
+                say "restart of $unit failed: switched back, current -> $replaced, previous unchanged; the unit's state is whatever systemctl status $unit says"
+            else
+                say "restart of $unit failed and there was no release before; current stays $target"
+            fi
+            exit 1
+        fi
+        say "next: check the service (systemctl status $unit; build-snapshotter status); undo with --rollback ${replaced:-RELEASE}"
     fi
     exit 0
 fi
-[[ $config == /var/lib/overlayfs-pipeline/config.json && $unit == overlayfs-pipeline ]] ||
+[[ -z $config && $unit == overlayfs-pipeline ]] ||
     { say "--config and --unit belong to --rollback"; exit 2; }
 
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)

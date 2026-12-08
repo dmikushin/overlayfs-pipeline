@@ -207,7 +207,11 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 // format, refuses a newer format and a corrupt marker; stampState records
 // its format and refuses newer state without overwriting it.
 func TestCheckState(t *testing.T) {
-	cfg := &Config{State: t.TempDir()}
+	cfg := &Config{State: filepath.Join(t.TempDir(), "absent")}
+	if _, err := checkState(cfg); err == nil || !strings.Contains(err.Error(), "no state found") {
+		t.Fatalf("missing state directory accepted: %v", err)
+	}
+	cfg.State = t.TempDir()
 	if v, err := checkState(cfg); err != nil || v != 0 {
 		t.Fatalf("no marker: %d %v", v, err)
 	}

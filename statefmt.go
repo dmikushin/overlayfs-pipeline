@@ -19,9 +19,14 @@ const stateFormatVersion = 1
 
 func stateFormatFile(cfg *Config) string { return filepath.Join(cfg.State, "format") }
 
-// checkState reports whether this release accepts the state on disk.
-// Missing state or a missing marker (state older than the marker) is accepted.
+// checkState reports whether this release accepts the state on disk. A
+// missing marker in an existing state directory (state older than the
+// marker) is format 0 and accepted; a missing state directory is an error,
+// never format 0: nothing on disk was checked. It only reads.
 func checkState(cfg *Config) (onDisk int, err error) {
+	if info, err := os.Stat(cfg.State); err != nil || !info.IsDir() {
+		return 0, fmt.Errorf("check-state: no state found at %s (config %s): nothing to check", cfg.State, cfg.path)
+	}
 	data, err := os.ReadFile(stateFormatFile(cfg))
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
@@ -42,6 +47,9 @@ func checkState(cfg *Config) (onDisk int, err error) {
 // stampState checks the state and records this release's format in it
 // (atomic replace), so an older release later refuses it.
 func stampState(cfg *Config) error {
+	if _, err := os.Stat(cfg.State); errors.Is(err, fs.ErrNotExist) {
+		return nil // nothing to stamp; the daemon reports a missing state directory where it uses it
+	}
 	onDisk, err := checkState(cfg)
 	if err != nil || onDisk == stateFormatVersion {
 		return err

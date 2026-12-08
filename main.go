@@ -230,7 +230,13 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	audit := setupLogging(cfg, command)
+	logCfg := cfg
+	if command == "check-state" {
+		// Read-only: run as root by install.sh --rollback, it must not create
+		// the audit log or its lock (root-owned files the service cannot open).
+		logCfg = nil
+	}
+	audit := setupLogging(logCfg, command)
 	defer func() {
 		// The final error goes to the audit log before it is closed: refusals
 		// (exit 75) and failures were otherwise visible only on the caller's
