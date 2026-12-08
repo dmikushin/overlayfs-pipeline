@@ -6957,6 +6957,9 @@ def trash_bounds_and_safety(tmp):
             assert any(e['name'] == n and expect in e.get('restored', '') for e in done), done
             assert not (f.uppers / f'{n}.reaping.json').exists()
             if phase == 'reaping-frozen':
+                # The put-back is remounted in the same pass; its record carries no error.
+                again = [e for e in done if e['name'] == n and e.get('action') == 'remount']
+                assert again and all('error' not in e for e in again), done
                 assert f.status(n)['health'] == 'ok', f.status(n)
                 f.wt('remove', n, '--discard')
             else:
@@ -7028,6 +7031,99 @@ def review_trash_e_bytes_reported(tmp):
         on_disk = sum(p.lstat().st_size for p in trash.rglob('*') if p.is_file())
         assert {e['name']: e for e in f.chain('list')}['e']['trash_bytes'] == on_disk == 1000 + 2 * (3 << 20) + 12345
         print(f'PASS: the reaper reports trash_bytes={on_disk}, equal to the trash directory; info and list return it per worktree', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_f_classification(tmp):
+    """Trash review TR-1/TR-2/TR-3: the class of an entry is decided when it enters the trash and kept (a later `git rm --cached` does not make a changed tracked file evictable, also after a remount); a path git cannot classify (under a gitlink: check-ignore exits 128) is kept as tracked without blocking the others; a git that hangs delays a removal by at most its 2 s bound."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n')
+    try:
+        f.wt('create', 'f')
+        w = f.path('f')
+        trash = f.uppers / 'f/trash'
+        def enospc(path):
+            try:
+                os.remove(path)
+            except OSError as e:
+                assert e.errno == errno.ENOSPC, e
+                return True
+            return False
+        # TR-3: tracked changed file removed, then dropped from the index.
+        (w / 'src.c').write_text('committed\n')
+        f.git(w, 'add', 'src.c')
+        f.git(w, 'commit', '-qm', 'src')
+        (w / 'src.c').write_bytes(b's' * (12 << 20))
+        os.remove(w / 'src.c')
+        f.git(w, 'rm', '-q', '--cached', 'src.c')
+        (w / 'u.dat').write_bytes(b'u' * (10 << 20))
+        assert enospc(w / 'u.dat'), 'the tracked entry became evictable after git rm --cached'
+        assert trash_files(trash, 'src.c'), 'the tracked entry was evicted'
+        f.wt('remount', 'f')
+        assert enospc(w / 'u.dat'), 'after a remount the tracked entry became evictable'
+        assert trash_files(trash, 'src.c')
+        print('PASS: TR-3: the class is decided at removal (tracked stays unevictable after git rm --cached and a remount)', flush=True)
+        # TR-2: a hanging git (a wrapper first in the mount's PATH) is bounded.
+        slow = f.tmp / 'slowgit'
+        slow.mkdir()
+        real = shutil.which('git')
+        (slow / 'git').write_text(f'#!/bin/sh\ncase "$GIT_WORK_TREE" in */trash|*.gitview-*) [ -e {slow}/on ] && sleep 30;; esac\nexec {real} "$@"\n')
+        (slow / 'git').chmod(0o755)
+        f.wt('remount', 'f', env={'PATH': f'{slow}:{os.environ["PATH"]}'})
+        (w / 'h.txt').write_text('h\n')
+        f.git(w, 'add', '-N', 'h.txt')  # the index changes: the mount lists it again (with git hanging)
+        (slow / 'on').touch()
+        t0 = time.monotonic()
+        os.remove(w / 'h.txt')
+        took = time.monotonic() - t0
+        (slow / 'on').unlink()
+        assert took < 4, f'a hanging git stalled the removal {took:.1f} s'
+        assert trash_files(trash, 'h.txt')
+        print(f'PASS: TR-2: a hanging git delayed the removal {took:.1f} s (bound 2 s); the file is kept', flush=True)
+        # TR-1: a path under a gitlink, among untracked entries.
+        head = f.git(w, 'rev-parse', 'HEAD')
+        f.git(w, 'update-index', '--add', '--cacheinfo', f'160000,{head},sub')
+        (w / 'sub').mkdir()
+        (w / 'sub/x').write_bytes(b'x' * 1000)
+        os.remove(w / 'sub/x')
+        (w / 'u2.dat').write_bytes(b'u' * (2 << 20))
+        os.remove(w / 'u2.dat')  # untracked, 2 MiB: fits
+        (w / 'v.dat').write_bytes(b'v' * (7 << 20))
+        assert not enospc(w / 'v.dat'), 'one unclassifiable path blocked the eviction of the others'
+        assert trash_files(trash, 'x') and not trash_files(trash, 'u2.dat'), sorted(p.name for p in trash.rglob('*'))
+        print('PASS: TR-1: a path under a gitlink is kept as tracked; the untracked entries stay evictable', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_g_order_and_seen(tmp):
+    """Trash review (b) and TR-4: versions are ordered by the entry's sequence, not its wall-clock stamp; `wtchain -op seen` refuses a negative byte count or one larger than the filesystem."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'g')
+        w = f.path('g')
+        (w / 'f.txt').write_text('old\n')
+        os.remove(w / 'f.txt')
+        (w / 'f.txt').write_text('new\n')
+        os.remove(w / 'f.txt')
+        trash = f.uppers / 'g/trash'
+        stamps = sorted((p for p in trash.iterdir()), key=lambda p: int(p.name.split('-')[1]))
+        assert len(stamps) == 2, stamps
+        # A clock stepped backwards: the newer entry's wall-clock part is the smaller one.
+        older_ns = int(stamps[0].name.split('-')[0])
+        stamps[1].rename(trash / f'{older_ns - 10**9:020d}-{stamps[1].name.split("-")[1]}')
+        f.wt('undelete', 'g', 'f.txt')
+        assert (w / 'f.txt').read_text() == 'new\n', (w / 'f.txt').read_text()
+        print('PASS: (b) undelete orders versions by sequence: a backwards clock step does not reorder them', flush=True)
+        for bad in ('-5', str(1 << 62)):
+            r = f.p.cli('wtchain', '-project', f.name, '-op', 'seen', '-name', 'g', '-bytes', bad)
+            assert r.returncode != 0 and 'bytes' in r.stderr, (bad, r.returncode, r.stderr)
+        assert 'trash_bytes' not in {e['name']: e for e in f.chain('list')}['g'] or \
+            {e['name']: e for e in f.chain('list')}['g']['trash_bytes'] >= 0
+        print('PASS: TR-4: seen refuses a negative byte count and one larger than the filesystem', flush=True)
     finally:
         f.finish()
 

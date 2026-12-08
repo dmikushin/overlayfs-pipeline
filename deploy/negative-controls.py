@@ -428,6 +428,13 @@ MUTANTS = {
     'trash_expiry_not_reported': ('worktree.py', "                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\\n')", "                    pass", ['review_trash_c_expiry_accounted']),
     'trash_version_ignored': ('worktree.py', "            if older[rel] < version:", "            if False:", ['review_trash_d_undelete_version']),
     'trash_bytes_not_reported': ('worktree.py', "                if apply:\n                    self.report_trash(name)\n", "", ['review_trash_e_bytes_reported']),
+    # Trash review round 2 (TR-1..TR-4, (b)).
+    'tr3_class_at_eviction': ('third_party/fuse-overlayfs/src/overlay.rs', "                let class = if max > 0 {\n                    match self.index_tracked(", "                let class = if false {\n                    match self.index_tracked(", ['review_trash_f_classification']),
+    'tr3_class_not_persisted': ('third_party/fuse-overlayfs/src/overlay.rs', "                let class = trash_load_class(&e.path());", "                let class = None;", ['review_trash_f_classification']),
+    'tr1_batch_failure_evictable': ('third_party/fuse-overlayfs/src/overlay.rs', "            Err(Some(_)) => rels\n                .iter()\n                .map(|r| match ask(std::slice::from_ref(r)) {", "            Err(Some(_)) if false => rels\n                .iter()\n                .map(|r| match ask(std::slice::from_ref(r)) {", ['review_trash_f_classification']),
+    'tr2_git_unbounded': ('third_party/fuse-overlayfs/src/overlay.rs', "            match git_run(&gitdir, trash, &[\"ls-files\", \"-z\", \"--cached\"], b\"\", std::time::Instant::now() + GIT_LIMIT) {", "            match git_run(&gitdir, trash, &[\"ls-files\", \"-z\", \"--cached\"], b\"\", std::time::Instant::now() + std::time::Duration::from_secs(60)) {", ['review_trash_f_classification']),
+    'b_order_by_clock': ('worktree.py', "            tail = stamp.split('-', 1)[1] if '-' in stamp else ''", "            tail = stamp.split('-', 1)[0]", ['review_trash_g_order_and_seen']),
+    'tr4_seen_unvalidated': ('worktree.py', "        if not 0 <= n <= fs.f_blocks * fs.f_frsize:", "        if False:", ['review_trash_g_order_and_seen']),
 }
 
 

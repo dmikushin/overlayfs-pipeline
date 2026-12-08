@@ -824,6 +824,10 @@ class Chain:
             n = int(args.bytes)
         except (TypeError, ValueError):
             raise WtError(f'seen: -bytes {args.bytes!r} is not a byte count')
+        fs = os.statvfs(self.mount_root)
+        if not 0 <= n <= fs.f_blocks * fs.f_frsize:
+            raise WtError(f'seen: -bytes {n} is not a byte count of a trash on {self.mount_root} '
+                          f'(0 .. {fs.f_blocks * fs.f_frsize}, the filesystem size)')
         fd = self.lock()
         try:
             reg = self.registry()
@@ -1951,14 +1955,17 @@ class Client:
         return (time.time() - newest) / 3600
 
     def trash_entries(self, name):
-        """(removal time ns, path, file) of every file kept in the trash,
-        newest first."""
+        """(sequence, path, file) of every file kept in the trash, newest
+        first. The mount numbers its entries <ns>-<seq> with a sequence
+        that only grows (across remounts too); the wall-clock ns part could
+        step backwards, so it does not order versions."""
         top = os.path.join(self.upper_dir(name), 'trash')
         out = []
         if not os.path.isdir(top):
             return out
         for stamp in os.listdir(top):
-            ns = int(stamp.split('-', 1)[0]) if stamp.split('-', 1)[0].isdigit() else 0
+            tail = stamp.split('-', 1)[1] if '-' in stamp else ''
+            ns = int(tail) if tail.isdigit() else -1
             base = os.path.join(top, stamp)
             for dirpath, _, filenames in os.walk(base):
                 for n in filenames:
@@ -2079,8 +2086,14 @@ class Client:
                 # The mount owns the trash accounting (trash_max): it consumes
                 # the bytes reported here at its next keep, so expired entries
                 # stop counting and are not "evicted" again.
-                with open(f'{top}.expired', 'a') as fh:
+                # One report per file, written whole and renamed into
+                # place: the mount never reads half a report or loses one.
+                reports = f'{top}.expired.d'
+                os.makedirs(reports, mode=0o700, exist_ok=True)
+                part = os.path.join(reports, f'.{stamp}.part')
+                with open(part, 'w') as fh:
                     fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\n')
+                os.rename(part, os.path.join(reports, stamp))
         if gone:
             self.audit('trash-expired', name=name, paths=gone[:50], count=len(gone))
         return gone
