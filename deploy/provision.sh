@@ -213,14 +213,35 @@ if [[ -n $layers ]]; then
     done
 fi
 if [[ -n $start ]]; then
-    "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2; exit 1; }
+    "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2 || true; say "systemctl enable --now $name.service failed (status above)"; exit 1; }
     # The unit's ExecStartPost waits for the control socket; it is checked
     # here too (with Type=simple alone a client 8 ms early found no socket).
+    # Wait for the control socket, but also watch the unit's own state: with
+    # StartLimitIntervalSec=0 a failing unit stays "activating" and restarts
+    # forever, so the socket wait alone would burn its full 30 s. A unit that
+    # has already failed a start attempt (Result != success while activating)
+    # will not listen; fail fast with its status.
+    # Wait for the control socket, but bound the wait by the unit's own start
+    # attempts: with StartLimitIntervalSec=0 a failing unit stays
+    # "activating" and restarts every RestartSec forever, so the socket wait
+    # alone would burn its full 30 s. N consecutive observed failed attempts
+    # (Result=exit-code while activating) mean the unit will not listen.
+    fails=0
     for _ in $(seq 1 300); do
         "${S[@]}" test -S "/run/$name/control.sock" && break
+        st=$("${S[@]}" systemctl is-active "$name.service" || true)
+        if [[ $st != active && $st != activating && $st != reloading ]]; then
+            break
+        fi
+        res=$("${S[@]}" systemctl show "$name.service" -p Result --value 2>/dev/null || true)
+        if [[ $res == exit-code || $res == signal || $res == core-dump ]]; then
+            fails=$((fails + 1))
+            [[ $fails -ge 3 ]] && break
+        else
+            fails=0
+        fi
         sleep 0.1
     done
-    "${S[@]}" test -S "/run/$name/control.sock" || { "${S[@]}" journalctl -u "$name.service" --no-pager -n 20 >&2; say "the daemon did not listen within 30 s"; exit 1; }
     # "enabled and started" is a claim about the unit's real state:
     # `systemctl enable --now` returning 0 does not imply the unit is active
     # (Type=simple with a failing ExecStartPre/restart loop reports success
@@ -231,6 +252,11 @@ if [[ -n $start ]]; then
         "${S[@]}" systemctl status --no-pager "$name.service" >&2 || true
         "${S[@]}" journalctl -u "$name.service" --no-pager -n 20 >&2 || true
         say "unit $name.service is $state, not active (status above); not reporting it started"
+        exit 1
+    fi
+    if ! "${S[@]}" test -S "/run/$name/control.sock"; then
+        "${S[@]}" journalctl -u "$name.service" --no-pager -n 20 >&2 || true
+        say "the daemon did not listen within 30 s"
         exit 1
     fi
     say "unit $name.service enabled and started (active)"
