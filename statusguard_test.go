@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,5 +92,100 @@ func TestRuntimeGateHungProjectLoad(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the runtime gate did not answer within 5 s with the project load hung (bound 1 s)")
+	}
+}
+
+// Every read status makes goes through the fsguard: with the reads of one
+// group hung (fsCallHook blocks them), status answers within about one bound
+// (shared deadline) and reports each field of the group as unavailable with
+// the fsguard message.
+func TestStatusHungReadGroups(t *testing.T) {
+	groups := []struct {
+		name string
+		ops  map[string][]string // op prefix -> fields it feeds
+	}{
+		{"state files", map[string][]string{
+			"read the daemon record":                 {"daemon_pid"},
+			"read the pause flag":                    {"paused"},
+			"read the admissions counter":            {"admissions_counter"},
+			"stat the maintenance stamps":            {"last_sweep"},
+			"read the discard records":               {"discarded_bytes", "discarded_records"},
+			"read the space ledger":                  {"space"},
+			"read the dropped audit records counter": {"audit_records_dropped"},
+		}},
+		{"directories and queues", map[string][]string{
+			"list the backend directories":           {"backend_dirs"},
+			"read leases in":                         {"leases_held", "lease_files"},
+			"count tickets of the publication queue": {"publication_queue_depth"},
+			"count tickets of the train queues":      {"train_queue_depth"},
+		}},
+		{"projects", map[string][]string{
+			"list stale registrations":      {"stale_registrations", "owner_passes"},
+			"read the reserve pools":        {"reserves"},
+			"measure the space breakdown":   {"space_breakdown"},
+			"read core.fsync of the engine": {"repos_without_fsync"},
+		}},
+		{"quota", map[string][]string{
+			"read the quota state": {"quota"},
+		}},
+	}
+	for _, g := range groups {
+		t.Run(g.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := &Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
+				LockTimeoutSeconds: 3, RequestTimeoutSeconds: 1}
+			for _, d := range []string{cfg.Root, cfg.State, cfg.View} {
+				if err := os.MkdirAll(d, 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release := make(chan struct{})
+			fsCalls.Lock()
+			fsCallHook = func(op string) {
+				for prefix := range g.ops {
+					if strings.HasPrefix(op, prefix) {
+						<-release
+					}
+				}
+			}
+			fsCalls.Unlock()
+			defer func() {
+				fsCalls.Lock()
+				fsCallHook = nil
+				fsCalls.Unlock()
+				close(release)
+				for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+					fsCalls.Lock()
+					n := len(fsCalls.inFlight)
+					fsCalls.Unlock()
+					if n == 0 || time.Now().After(deadline) {
+						break
+					}
+				}
+			}()
+			saved := clientStdout
+			clientStdout = &lockedBuffer{}
+			defer func() { clientStdout = saved }()
+			start := time.Now()
+			if err := status(context.Background(), cfg, walkOnly{}, true); err != nil {
+				t.Fatalf("status: %v", err)
+			}
+			// one bound plus the floor of each further hung read, and slack
+			if took, limit := time.Since(start), time.Second+time.Duration(len(g.ops))*fsDeadlineFloor+time.Second; took > limit {
+				t.Fatalf("status took %s with %d reads hung; limit %s", took, len(g.ops), limit)
+			}
+			var facts map[string]any
+			if err := json.Unmarshal(clientStdout.buf.Bytes(), &facts); err != nil {
+				t.Fatalf("status output: %v: %s", err, clientStdout.buf.String())
+			}
+			for prefix, fields := range g.ops {
+				for _, field := range fields {
+					v, _ := facts[field].(string)
+					if !strings.HasPrefix(v, "unavailable: filesystem unresponsive: "+prefix) {
+						t.Errorf("field %s = %v; want unavailable with the fsguard message of %q", field, facts[field], prefix)
+					}
+				}
+			}
+		})
 	}
 }
