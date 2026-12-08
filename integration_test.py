@@ -1817,6 +1817,118 @@ def review_r9_release_manifest(tmp):
     print('PASS: nmcensus is installed only with --tool nmcensus', flush=True)
 
 
+def fake_releases(tmp, *ids):
+    """PREFIX/releases/<id> for each id: the binary under test and its scripts with a SHA256SUMS, as install.sh lays them out."""
+    prefix = Path(tmp) / 'prefix'
+    src = release_dir(Path(tmp) / 'src')
+    for rid in ids:
+        rel = prefix / 'releases' / rid
+        shutil.copytree(src.parent, rel)
+        (rel / src.name).rename(rel / 'build-snapshotter')
+        names = sorted(f.name for f in rel.iterdir())
+        sums = subprocess.run(['sha256sum', '--', *names], cwd=rel, text=True, capture_output=True, check=True).stdout
+        (rel / 'SHA256SUMS').write_text(sums)
+    return prefix
+
+
+@scenario
+def review_o7_rollback(tmp):
+    """O7: install.sh --rollback re-points current to the previous (or named) release without a source tree, after the target accepted the state on disk; an unknown release and state of a newer format are refused, current unchanged."""
+    install = Path(__file__).resolve().parent / 'install.sh'
+    A, B = 'aaaaaaaaaaaa', 'bbbbbbbbbbbb'
+    Path(tmp, 'src').mkdir()
+    prefix = fake_releases(tmp, A, B)
+    (prefix / 'current').symlink_to(f'releases/{A}')
+    p = Pipeline(Path(tmp) / 'p')
+
+    def rollback(*args):
+        return subprocess.run([install, '--rollback', *args, '--config', p.config, '--unit', 'none', prefix], text=True, capture_output=True)
+
+    # A runs and writes state: the daemon records its state format, a publication moves the head.
+    d = Daemon(p, prefix / 'current' / 'build-snapshotter')
+    good(p.build('echo one > f', '-publish'))
+    head = p.head()
+    d.stop()
+    assert (p.state / 'format_version').read_text().strip() == '1', list(p.state.iterdir())
+
+    r = rollback(B)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    assert os.readlink(prefix / 'current') == f'releases/{B}' and os.readlink(prefix / 'previous') == f'releases/{A}', r.stderr
+    assert f'{A} -> {B}' in r.stderr and 'restart' in r.stderr and 'in flight' in r.stderr, r.stderr
+    d = Daemon(p, prefix / 'current' / 'build-snapshotter')
+    r2 = d.client('ps')
+    assert r2.returncode == 0, (r2.returncode, r2.stderr)
+    assert p.head() == head, (p.head(), head)
+    d.stop()
+    print('PASS: O7 --rollback B: current A -> B, previous -> A, says restart and cut requests; B serves and reads the state A wrote', flush=True)
+
+    # Unknown releases: refused, nothing moves.
+    for bad in ('0123456789ab', '../releases', 'cccccccccccc'):
+        r = rollback(bad)
+        assert r.returncode != 0 and 'unknown release' in r.stderr, (bad, r.returncode, r.stderr)
+        assert os.readlink(prefix / 'current') == f'releases/{B}' and os.readlink(prefix / 'previous') == f'releases/{A}', bad
+    print('PASS: O7 --rollback to an unknown release is refused; current and previous unchanged', flush=True)
+
+    # State of a newer format (written by a release newer than A): the rollback is refused.
+    (p.state / 'format_version').write_text('2\n')
+    r = rollback()
+    assert r.returncode != 0 and 'format 2' in r.stderr and 'does not accept the state' in r.stderr, (r.returncode, r.stderr)
+    assert os.readlink(prefix / 'current') == f'releases/{B}', 'an incompatible rollback moved current'
+    print('PASS: O7 --rollback onto state of a newer format is refused naming both versions; current unchanged', flush=True)
+
+    (p.state / 'format_version').write_text('1\n')
+    # A state directory that does not exist is no answer: refused, never read as format 0.
+    cfg = json.loads(Path(p.config).read_text())
+    absent = Path(tmp) / 'absent.json'
+    absent.write_text(json.dumps(dict(cfg, state=str(Path(tmp) / 'no-state'))))
+    r = subprocess.run([install, '--rollback', A, '--config', absent, '--unit', 'none', prefix], text=True, capture_output=True)
+    assert r.returncode != 0 and 'no state found' in r.stderr, (r.returncode, r.stderr)
+    assert os.readlink(prefix / 'current') == f'releases/{B}'
+    print('PASS: O7 --rollback with no state directory is refused (no state found), not read as format 0', flush=True)
+
+    # check-state only reads: it creates no audit log and no lock (as root those would lock the service out).
+    fresh = Path(tmp) / 'freshlog'
+    quiet = Path(tmp) / 'quiet.json'
+    quiet.write_text(json.dumps(dict(cfg, log_file=str(fresh / 'audit.jsonl'))))
+    r = subprocess.run([prefix / 'current' / 'build-snapshotter', 'check-state', '-config', quiet], text=True, capture_output=True)
+    assert r.returncode == 0 and not fresh.exists(), (r.returncode, r.stderr, fresh.exists() and list(fresh.iterdir()))
+    print('PASS: O7 check-state creates nothing (no audit log, no lock)', flush=True)
+
+    # A release from before check-state: refused in one sentence naming that.
+    C = 'cccccccccccc'
+    shutil.copytree(prefix / 'releases' / B, prefix / 'releases' / C)
+    old = prefix / 'releases' / C / 'build-snapshotter'
+    old.chmod(0o755)
+    old.write_text('#!/bin/sh\necho \'time=x level=ERROR msg="unknown command \\"check-state\\"" component=build-snapshotter exit=2\' >&2\nexit 2\n')
+    sums = subprocess.run(['sha256sum', '--', *sorted(f.name for f in old.parent.iterdir() if f.name != 'SHA256SUMS')],
+                          cwd=old.parent, text=True, capture_output=True, check=True).stdout
+    (old.parent / 'SHA256SUMS').chmod(0o644)
+    (old.parent / 'SHA256SUMS').write_text(sums)
+    r = rollback(C)
+    assert r.returncode != 0 and 'predates check-state' in r.stderr and 'does not accept' not in r.stderr, (r.returncode, r.stderr)
+    assert os.readlink(prefix / 'current') == f'releases/{B}'
+    print('PASS: O7 --rollback to a release from before check-state is refused naming that', flush=True)
+
+    # A failed restart switches current and previous back.
+    r = subprocess.run([install, '--rollback', A, '--config', p.config, '--unit', 'overlayfs-pipeline-selftest-nonexistent', prefix],
+                       text=True, capture_output=True)
+    assert r.returncode != 0 and 'switched back' in r.stderr and 'in flight' in r.stderr, (r.returncode, r.stderr)
+    assert os.readlink(prefix / 'current') == f'releases/{B}' and os.readlink(prefix / 'previous') == f'releases/{A}', r.stderr
+    print('PASS: O7 a failed restart switches current and previous back and says so', flush=True)
+
+    # No argument: back to previous; previous then names the release rolled back from.
+    r = rollback()
+    assert r.returncode == 0 and f'{B} -> {A}' in r.stderr, (r.returncode, r.stderr)
+    assert os.readlink(prefix / 'current') == f'releases/{A}' and os.readlink(prefix / 'previous') == f'releases/{B}'
+    print('PASS: O7 --rollback without a release returns to previous and records the one left', flush=True)
+
+    # Every activation records previous.
+    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
+    good(r)
+    assert os.readlink(prefix / 'previous') == f'releases/{A}' and os.readlink(prefix / 'current') != f'releases/{A}', r.stderr
+    print('PASS: O7 --activate records the release it replaces as previous', flush=True)
+
+
 @scenario
 def review_s1_prepare_cancelled_early(tmp):
     """S1: a build cancelled while the server is still creating its active snapshot leaves no snapshot behind."""

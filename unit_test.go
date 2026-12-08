@@ -272,3 +272,43 @@ func TestBoundedFSHung(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestCheckState: a release accepts state without a format record (format
+// 1) and of its own format, refuses a newer format and a corrupt record and a
+// missing state directory; the daemon's migrateState records its format and
+// refuses newer state without overwriting it.
+func TestCheckState(t *testing.T) {
+	cfg := &Config{State: filepath.Join(t.TempDir(), "absent")}
+	if _, err := checkState(cfg); err == nil || !strings.Contains(err.Error(), "no state found") {
+		t.Fatalf("missing state directory accepted: %v", err)
+	}
+	cfg.State = t.TempDir()
+	if v, err := checkState(cfg); err != nil || v != 1 {
+		t.Fatalf("no record: %d %v", v, err)
+	}
+	if err := migrateState(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := checkState(cfg); err != nil || v != stateFormatVersion {
+		t.Fatalf("recorded: %d %v", v, err)
+	}
+	newer := []byte(strconv.Itoa(stateFormatVersion+1) + "\n")
+	if err := os.WriteFile(formatVersionPath(cfg), newer, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkState(cfg); err == nil || !strings.Contains(err.Error(), "state format "+strconv.Itoa(stateFormatVersion+1)+" is not supported") {
+		t.Fatalf("newer format accepted: %v", err)
+	}
+	if err := migrateState(cfg); err == nil {
+		t.Fatal("migrateState accepted newer state")
+	}
+	if got, _ := os.ReadFile(formatVersionPath(cfg)); string(got) != string(newer) {
+		t.Fatalf("record changed: %q", got)
+	}
+	if err := os.WriteFile(formatVersionPath(cfg), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkState(cfg); err == nil {
+		t.Fatal("corrupt record accepted")
+	}
+}

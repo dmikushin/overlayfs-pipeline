@@ -51,6 +51,7 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
   daemon    run the plugin and serve clients on the config's control socket
+  check-state  exit 0 if this release accepts the state format on disk (its own or an older one), non-zero naming both formats if not
 
 Projects (declared by overlayfs-pipeline.yml in the project's repository):
   up        converge a project to its file: up [-f FILE] [--source REPO] (--source: first published commit of a new project)
@@ -173,7 +174,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
-	case "daemon":
+	case "daemon", "check-state":
 	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
@@ -243,10 +244,17 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	audit := setupLogging(cfg, command)
+	logCfg := cfg
+	if command == "check-state" {
+		// Read-only: run as root by install.sh --rollback, it must not create
+		// the audit log or its lock (root-owned files the service cannot open).
+		logCfg = nil
+	}
+	audit := setupLogging(logCfg, command)
 	// The daemon migrates an older state at its start, or serves refusals;
-	// every other command needs the state in this release's format.
-	if command != "daemon" {
+	// check-state reports whether this release accepts the state; every
+	// other command needs the state in this release's format.
+	if command != "daemon" && command != "check-state" {
 		if found, ferr := checkStateFormat(cfg); ferr != nil {
 			if command == "status" {
 				commit, _ := releaseID()
@@ -282,6 +290,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return serve(ctx, cfg)
 	case "daemon":
 		return daemon(ctx, cfg, cfg.Control)
+	case "check-state":
+		return printCheckState(cfg)
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
