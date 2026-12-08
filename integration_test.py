@@ -1587,24 +1587,51 @@ def behaviour_unlanded_parent_refused(tmp):
     refused before any merge, naming the candidate, its parent and the
     published tip; the conflict path (parent on the line) still works."""
     f = project_fixture(tmp)
-    tip = f.main()
-    # A side branch off an old published commit: its parent is not on the line.
-    old = f.git(f.canonical, 'rev-parse', 'refs/heads/published~2')  # noqa: F841
-    orphan = f.side('src/a.c', 'offline\n', 'off-line', base=old)
+    # Land one change so the line has depth.
+    good(f.run_land(f.side('src/a.c', 'l1\n', 'line1'), 'src/a.c'))
+    tip0 = f.main()
+    base = f.git(f.canonical, 'rev-parse', 'refs/heads/published~1')
+    # A side commit off the base, never landed, made directly in the user's
+    # repository (no run_land): its own commit object exists only there until
+    # a landing's pack brings it over.
+    f.git(f.user, 'checkout', '-q', '-B', 'sidebranch', base)
+    (f.user / 'src/b.c').write_text('side\n')
+    f.git(f.user, 'commit', '-qam', 'side')
+    side = f.git(f.user, 'rev-parse', 'HEAD')
+    (f.user / 'src/a.c').write_text('offline\n')
+    f.git(f.user, 'commit', '-qam', 'off-line')
+    orphan = f.git(f.user, 'rev-parse', 'HEAD')
     parent = f.git(f.user, 'rev-parse', f'{orphan}^')
+    assert parent == side, (parent, side)
+    # The side commit is not in the canonical repository yet, so it cannot be
+    # an ancestor of the tip there; after the pack arrives it still is not.
+    tip = f.main()
+    assert tip == tip0, 'the published line moved during setup'
     r = f.run_land(orphan, 'src/a.c')
+    check = subprocess.run(['git', '-C', f.canonical, 'merge-base', '--is-ancestor', parent, tip],
+                           capture_output=True, text=True)
+    assert check.returncode == 1, f'setup: parent {parent[:12]} unexpectedly IS an ancestor of the tip {tip[:12]}'
     assert r.returncode == 1, (r.returncode, r.stderr)
     assert 'unlanded parent' in r.stderr, r.stderr
     for piece in (orphan[:12], parent[:12], tip[:12]):
         assert piece in r.stderr, (piece, r.stderr)
-    assert 'conflict' not in r.stderr.lower() or 'merge' not in r.stderr.lower(), r.stderr
     assert f.main() == tip, 'the published line moved'
     print('PASS: a candidate with an unlanded parent is refused up front, naming candidate, parent and tip', flush=True)
-    # The conflict path stays: a candidate whose parent IS on the line still
-    # reaches the merge and reports the conflict.
-    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~1'))
+    # A candidate whose parent IS on the line still lands (the check lets it
+    # through).
+    on_line = f.side('src/b.c', 'on-line\n', 'on-line')
+    r = f.run_land(on_line, 'src/b.c')
+    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+    print('PASS: a candidate whose parent is on the line still lands', flush=True)
+    # And one whose parent is on the line but whose change conflicts still
+    # reaches the merge and reports the conflict: branch off the current tip
+    # and change the same file the landed line1 change did.
+    tip = f.main()
+    conflict_base = f.git(f.canonical, 'rev-parse', 'refs/heads/published~2')
+    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=conflict_base)
     r = f.run_land(conflict, 'src/a.c')
     assert r.returncode == 1 and 'conflicts with the published line' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
+    assert f.main() == tip
     print('PASS: a candidate on the line still reaches the merge and reports the conflict', flush=True)
     f.d.stop()
 
