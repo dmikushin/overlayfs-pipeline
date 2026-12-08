@@ -3422,6 +3422,8 @@ class Client:
         for d in ('.verify', '.frozen', '.final'):
             mp = self.upper_dir(name) + d
             dev = self.mount_of(mp)
+            # Every daemon that served the new upper (its lockfile) and every
+            # process under the upper: nothing may use it when it is deleted.
             held = self.in_use(mp, self.upper_dir(name), dev)
             if held:
                 raise Refusal(f'{name}: the new upper {self.upper_dir(name)} is in use by {", ".join(held)}; '
@@ -3429,10 +3431,6 @@ class Client:
             self.detach_for_delete(mp, self.upper_dir(name), dev)
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
-        held = self.upper_busy(self.upper_dir(name))
-        if held:
-            raise Refusal(f'{name}: the new upper {self.upper_dir(name)} is in use by {", ".join(held)}; it is kept; '
-                          f'run `worktree recover {name}` once they are gone')
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
         self.svc('unregister', name=name)
         j['error'] = str(reason)
