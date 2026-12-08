@@ -462,6 +462,21 @@ MUTANTS = {
     'te_adapter_plain_exec': ('project.go', '\tcmd := sessionCommand(script, args...)', '\tcmd := exec.Command(script, args...)', ['go:TestSpawnsLeadSessions']),
     'te_session_helper_no_setsid': ('ops.go', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{}', ['go:TestSpawnsLeadSessions']),
     'te_gate_attr_not_copied': ('main.go', '\tgated.SysProcAttr, gated.Dir, gated.ExtraFiles = cmd.SysProcAttr, cmd.Dir, []*os.File{gateR}', '\tgated.Dir, gated.ExtraFiles = cmd.Dir, []*os.File{gateR}', ['go:TestSpawnsLeadSessions']),
+    # Finding 8: the runtime gate is bounded, cancelled by a hang-up, and names a timed-out step.
+    'gate_no_deadline': ('daemon.go', 'gateCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)', 'gateCtx, cancel := context.WithCancel(ctx)',
+                         ['review_gate_plugin_hang', 'review_gate_many_waiters']),
+    'gate_ignores_hangup': ('daemon.go', '\t\tcase <-hangup:\n\t\t\tcancel()\n\t\t\tlog.Warn("client hung up during its runtime gate", "argv", req.Argv, "project", name)\n\t\t\treturn\n', '',
+                            ['review_gate_hangup_frees_slot']),
+    'gate_timeout_unnamed': ('storeloss.go', '\tif err != nil && ctx.Err() != nil {\n\t\treturn fmt.Sprintf("runtime gate of project %s: %v; it did not finish within %ds (request_timeout_seconds); nothing was built", name, err, cfg.RequestTimeoutSeconds)\n\t}\n', '',
+                             ['review_gate_plugin_hang']),
+    'gate_walk_unnamed': ('storeloss.go', 'fmt.Errorf("walk the plugin\'s snapshot records (%s): %w", p.cfg.Socket, err)', 'err', ['review_gate_plugin_hang']),
+    'readonly_no_plugin_deadline': ('main.go', '\tctx, cancel := context.WithTimeout(ctx, r.timeout)\n', '\tctx, cancel := context.WithCancel(ctx)\n', ['review_readonly_plugin_hang']),
+    'readonly_timeout_not_configurable': ('config.go', '\treturn time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second\n', '\treturn 10 * time.Second\n', ['review_readonly_plugin_hang']),
+    # Review G-1: a restore the gate starts runs on the daemon's lifetime, not the request's.
+    'gate_restore_on_request_ctx': ('storeloss.go', '\t\tstartRestore(daemonCtx, cfg, name, missing)\n', '\t\tstartRestore(ctx, cfg, name, missing)\n', ['review_gate_restore_survives']),
+    # Review G-2: hung filesystem calls are bounded and coalesced per operation.
+    'fs_call_unbounded': ('fsguard.go', '\tcase <-time.After(time.Until(c.started.Add(timeout))):\n', '\tcase <-make(chan time.Time):\n', ['go:TestBoundedFSHung']),
+    'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
 }
 
 

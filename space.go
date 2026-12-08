@@ -60,21 +60,25 @@ func (h headroom) shortfall(cfg *Config, extra uint64) string {
 // cannot be read fails closed with an error naming the check.
 func measure(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) (headroom, error) {
 	var h headroom
-	var fs unix.Statfs_t
-	if err := unix.Statfs(cfg.Root, &fs); err != nil {
+	fs, err := boundedStatfs(cfg, cfg.Root)
+	if err != nil {
 		return h, fmt.Errorf("space check: statfs %s: %w", cfg.Root, err)
 	}
 	h.FsAvail = fs.Bavail * uint64(fs.Bsize)
 	check := cfg.UserQuota == "required"
 	if cfg.UserQuota == "auto" {
-		enabled, err := mountHasQuota(cfg.Root)
+		enabled, err := boundedFS("read mount options of "+cfg.Root, cfg.fsTimeout(), func() (bool, error) { return mountHasQuota(cfg.Root) })
 		if err != nil {
 			return h, fmt.Errorf("space check: inspect mount options of %s: %w", cfg.Root, err)
 		}
 		check = enabled
 	}
 	if check {
-		limit, used, err := userQuota(cfg.Root)
+		q, err := boundedFS("read user quota on "+cfg.Root, cfg.fsTimeout(), func() ([2]uint64, error) {
+			limit, used, err := userQuota(cfg.Root)
+			return [2]uint64{limit, used}, err
+		})
+		limit, used := q[0], q[1]
 		if err != nil {
 			return h, fmt.Errorf("space check: read user quota of uid %d on %s (user_quota=%s): %w", os.Getuid(), cfg.Root, cfg.UserQuota, err)
 		}

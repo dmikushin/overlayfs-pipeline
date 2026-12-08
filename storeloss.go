@@ -449,13 +449,13 @@ func (p *project) missingRuntime(ctx context.Context) (missing string, generatio
 		return "", false, nil
 	}
 	var parts []string
-	if _, err := os.Stat(p.file.Landing.Path); errors.Is(err, os.ErrNotExist) {
+	if _, err := boundedStat(p.cfg, p.file.Landing.Path); errors.Is(err, os.ErrNotExist) {
 		parts = append(parts, "its landing path "+p.file.Landing.Path)
 	} else if err != nil {
 		return "", false, fmt.Errorf("stat landing path %s: %w", p.file.Landing.Path, err)
 	}
 	for name, dir := range p.file.Landing.Caches {
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		if _, err := boundedStat(p.cfg, dir); errors.Is(err, os.ErrNotExist) {
 			parts = append(parts, fmt.Sprintf("its cache %s (%s)", name, dir))
 		} else if err != nil {
 			return "", false, fmt.Errorf("stat cache %s: %w", dir, err)
@@ -468,11 +468,11 @@ func (p *project) missingRuntime(ctx context.Context) (missing string, generatio
 	records, err := walkRecords(ctx, sn)
 	closeConn()
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("walk the plugin's snapshot records (%s): %w", p.cfg.Socket, err)
 	}
 	generation, err := generationOf(ctx, p, records)
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("git: find the generation of %s in %s: %w", publishedRef, p.repo, err)
 	}
 	if generation == "" {
 		parts = append(parts, fmt.Sprintf("the snapshot of its published line (epoch %d)", p.state.Epoch))
@@ -799,8 +799,10 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 // project's runtime lacks is restored under its restart policy (landing path
 // and caches at once; the generation by a restore, refused with 75 while it
 // runs) or the request is refused with the cause (restart: no). Returns the
-// refusal, or "".
-func runtimeGate(ctx context.Context, cfg *Config, name string) string {
+// refusal, or "". ctx bounds the gate's own checks (the request's deadline,
+// cancelled when the request ends); daemonCtx is the daemon's lifetime: a
+// restore the gate starts runs on it and outlives the request.
+func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) string {
 	if reason := gateReason(name); reason != "" {
 		return reason
 	}
@@ -809,6 +811,9 @@ func runtimeGate(ctx context.Context, cfg *Config, name string) string {
 		return "" // the request itself reports these
 	}
 	missing, generationMissing, err := p.missingRuntime(ctx)
+	if err != nil && ctx.Err() != nil {
+		return fmt.Sprintf("runtime gate of project %s: %v; it did not finish within %ds (request_timeout_seconds); nothing was built", name, err, cfg.RequestTimeoutSeconds)
+	}
 	switch {
 	case err != nil:
 		showRuntime(cfg, name, "state unknown", err.Error())
@@ -821,7 +826,7 @@ func runtimeGate(ctx context.Context, cfg *Config, name string) string {
 	case !generationMissing:
 		lock, err := upLock(cfg, name, "restoring")
 		if err != nil {
-			return err.Error()
+			return fmt.Sprintf("project %s: its runtime lacks %s and its up lock is held (an up or a restore of it runs): %v; retry when it is done", name, missing, err)
 		}
 		defer lock.Close()
 		for _, dir := range append([]string{p.file.Landing.Path}, mapValues(p.file.Landing.Caches)...) {
@@ -832,7 +837,7 @@ func runtimeGate(ctx context.Context, cfg *Config, name string) string {
 		logger.Warn("project runtime directories recreated (restart policy)", "project", name, "missing", missing)
 		return ""
 	default:
-		startRestore(ctx, cfg, name, missing)
+		startRestore(daemonCtx, cfg, name, missing)
 		return gateReason(name)
 	}
 }

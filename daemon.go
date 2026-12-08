@@ -724,12 +724,39 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	// The client sends nothing after its request: any read result is the
+	// client going away. Watched from here on, so a hang-up also ends a
+	// request still in its runtime gate.
+	hangup := make(chan struct{})
+	go func() {
+		var one [1]byte
+		for {
+			if _, err := conn.Read(one[:]); err != nil {
+				close(hangup)
+				return
+			}
+		}
+	}()
 	// R7: while a project's lost store is being re-seeded (or its re-seed
 	// failed), every request to it is refused here, before anything of it
 	// runs: no landing enters the train, no verify runs, no rejection log.
 	// `up` stays allowed: it is the operator's remedy.
 	if name := flagValue(req.Argv[1:], "project"); name != "" && gatedRequest(req.Argv) {
-		if reason := runtimeGate(ctx, cfg, name); reason != "" {
+		// The gate runs within gate_timeout (request_timeout_seconds) and
+		// ends with the client: a gated request holds its slot no longer.
+		gateCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)
+		verdict := make(chan string, 1)
+		go func() { verdict <- runtimeGate(ctx, gateCtx, cfg, name) }()
+		var reason string
+		select {
+		case reason = <-verdict:
+		case <-hangup:
+			cancel()
+			log.Warn("client hung up during its runtime gate", "argv", req.Argv, "project", name)
+			return
+		}
+		cancel()
+		if reason != "" {
 			log.Warn("client request refused: store lost", "argv", req.Argv, "project", name)
 			reply(controlReply{Exit: exitTempfail, Error: reason})
 			return
@@ -781,18 +808,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 	files = nil
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
-	// The client sends nothing after its request: any read result is the
-	// client going away.
-	hangup := make(chan struct{})
-	go func() {
-		var one [1]byte
-		for {
-			if _, err := conn.Read(one[:]); err != nil {
-				close(hangup)
-				return
-			}
-		}
-	}()
 	select {
 	case <-done:
 	case <-hangup:
