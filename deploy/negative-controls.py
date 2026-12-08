@@ -420,6 +420,11 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # R4 daemon slice: kill points of writeStoreID, down -purge, writeAtomic finished by the automatic passes.
+    'r4d_store_id_unfinished': ('storeloss.go', "\tif err := finishStoreID(cfg); err != nil {\n\t\treturn err\n\t}\n", "", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_journaled': ('compose.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil {", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_finished_at_start': ('daemon.go', "\tsweepExecDirs(cfg)\n\tfinishPurges(cfg)\n", "\tsweepExecDirs(cfg)\n", ['review_r4_daemon_kill_points']),
+    'r4d_atomic_temps_kept': ('daemon.go', "\tfinishPurges(cfg)\n\tsweepAtomicTemps(cfg)\n\tgo func() {", "\tfinishPurges(cfg)\n\tgo func() {", ['review_r4_daemon_kill_points']),
 }
 
 

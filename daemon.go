@@ -323,7 +323,11 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	startWorktreeMaintenance(ctx, cfg, self)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
+	// Journals of destructive actions killed midway (R4) and writeAtomic
+	// temporaries: finished or swept at start and every reap interval.
 	sweepExecDirs(cfg)
+	finishPurges(cfg)
+	sweepAtomicTemps(cfg)
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
 		defer ticker.Stop()
@@ -333,6 +337,8 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 				return
 			case <-ticker.C:
 				sweepExecDirs(cfg)
+				finishPurges(cfg)
+				sweepAtomicTemps(cfg)
 			}
 		}
 	}()

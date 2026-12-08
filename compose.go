@@ -46,6 +46,16 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	}
 	// Its directories are claimed before anything is created; a new project
 	// that does not come up gives its claim back.
+	// A purge of this name killed midway is finished first (R4).
+	if lock, err := upLock(cfg, spec.Project, "finishing a purge"); err != nil {
+		return err
+	} else {
+		err = runPurge(cfg, spec.Project)
+		lock.Close()
+		if err != nil {
+			return err
+		}
+	}
 	if err := claim(cfg, spec); err != nil {
 		return err
 	}
@@ -470,10 +480,14 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 				paths = append(paths, dir)
 			}
 		}
-		for _, path := range paths {
-			if err := os.RemoveAll(path); err != nil {
-				return err
-			}
+		// Journaled before the first removal: a kill midway is rolled
+		// forward by the daemon (finishPurges) or by the next up.
+		if err := writePurgeJournal(cfg, name, paths); err != nil {
+			return err
+		}
+		killPoint("purge-journaled")
+		if err := runPurge(cfg, name); err != nil {
+			return err
 		}
 	}
 	fmt.Fprintf(clientStdout, "project %s is down: train closed, %d snapshots released%s\n", name, removed, map[bool]string{true: ", canonical repository purged"}[purge])

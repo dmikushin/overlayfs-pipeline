@@ -7557,6 +7557,54 @@ def review_r7_recovery_kill_points(tmp):
 
 
 @scenario
+def review_r4_daemon_kill_points(tmp):
+    """R4: the daemon's own kill points (journal-points) cover the store id write and down -purge; a SIGKILL at each ends, after a restart of the daemon alone (no manual command), in one terminal state: the store id recorded with no store loss taken; the project fully purged and up-able again; writeAtomic temporaries swept."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    points = good(f.p.cli('journal-points', config=False)).split('\n')
+    named = {l.split('\t')[1] for l in points if l}
+    assert {'storeid-pending', 'storeid-store', 'purge-journaled', 'purge-removing', 'atomic-temp'} <= named, named
+    projects = Path(json.loads(Path(f.p.config).read_text())['projects'])
+    for point in ('storeid-pending', 'storeid-store'):
+        f.d.stop()
+        (f.p.state / 'admissions').write_text('7\n')  # a store loss would remove it
+        (f.p.state / 'store-id').unlink()
+        (f.p.backend / '.store-id').unlink()
+        proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_KILL_AT=point),
+                              capture_output=True, text=True, timeout=60)
+        assert proc.returncode == -9, (point, proc.returncode, proc.stderr[-300:])
+        restart_daemon(f)
+        assert not (f.p.state / 'store-lost-at').exists(), f'{point}: a killed store id write was taken for a store loss'
+        assert (f.p.state / 'admissions').read_text() == '7\n', f'{point}: state reset as for a store loss'
+        assert (f.p.state / 'store-id').read_text() == (f.p.backend / '.store-id').read_text() != '', point
+        assert not (f.p.state / 'store-id.pending').exists(), point
+        print(f'PASS: store id write killed at {point}: the next start finished it, no store loss taken', flush=True)
+    for point in ('purge-journaled', 'purge-removing'):
+        good(f.d.client('down', 'p'))
+        r = subprocess.run([f.bs, 'down', '-config', f.p.config, '-project', 'p', '-purge'], env=dict(f.p.env, BUILD_SNAPSHOTTER_TEST_KILL_AT=point),
+                           capture_output=True, text=True)
+        assert r.returncode == -9, (point, r.returncode, r.stderr[-300:])
+        assert (f.p.state / 'purges' / 'p.json').exists(), point
+        f.d.stop()
+        restart_daemon(f)
+        left = [x for x in (projects / 'p.git', projects / 'p.json', projects / 'p.claim', projects / 'p.modules', f.p.state / 'purges' / 'p.json') if x.exists()]
+        assert not left, (point, left)
+        good(f.d.client('up', '-f', str(f.tmp / 'p.yml'), '--source', str(f.tmp / 'src-p')))
+        print(f'PASS: down -purge killed at {point}: the daemon start rolled it forward, up works again', flush=True)
+    f.d.stop()
+    proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_KILL_AT='atomic-temp'),
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == -9, (proc.returncode, proc.stderr[-300:])
+    temps = [x for d in (f.p.state, projects) for x in d.rglob('.*-*') if x.is_file() and re.fullmatch(r'\..+-\d+', x.name)]
+    assert temps, 'the kill at atomic-temp left no temporary'
+    for x in temps:
+        os.utime(x, (time.time() - 120, time.time() - 120))
+    restart_daemon(f)
+    assert not [x for x in temps if x.exists()], [x for x in temps if x.exists()]
+    print(f'PASS: writeAtomic killed before its rename: {len(temps)} temporaries swept at the next start', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_r7_quota_fails_closed(tmp):
     """B9: with user_quota=required and a configured quota_bytes, a quota that reads no limit (as a reboot leaves tmpfs) fails closed: admission ends with 75 naming quota_bytes; the daemon still starts."""
     f = project_fixture(tmp, maintenance_every=1000)

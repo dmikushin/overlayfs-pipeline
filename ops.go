@@ -289,6 +289,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := errors.Join(werr, file.Close()); err != nil {
 		return err
 	}
+	killPoint("atomic-temp")
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}

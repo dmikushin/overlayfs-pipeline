@@ -137,6 +137,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return client(ctx, command, args)
 	}
 	switch command {
+	case "journal-points":
+		printJournalPoints()
+		return nil
 	case "worktree":
 		return worktreeClient(args)
 	case "mount-worker":

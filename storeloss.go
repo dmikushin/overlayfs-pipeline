@@ -57,13 +57,42 @@ func writeStoreID(cfg *Config) error {
 	if err := os.MkdirAll(cfg.Root, 0700); err != nil {
 		return err
 	}
+	// The new id is journaled in the state first: a kill between the two
+	// writes below leaves store == pending != recorded, which
+	// finishStoreID completes instead of taking it for a store loss.
+	if err := writeAtomic(pendingIDPath(cfg), []byte(id+"\n")); err != nil {
+		return fmt.Errorf("journal store id: %w", err)
+	}
+	killPoint("storeid-pending")
 	if err := writeAtomic(storeIDPath(cfg), []byte(id+"\n")); err != nil {
 		return fmt.Errorf("write store id: %w", err)
 	}
+	killPoint("storeid-store")
 	if err := writeAtomic(recordedIDPath(cfg), []byte(id+"\n")); err != nil {
 		return fmt.Errorf("record store id: %w", err)
 	}
-	return nil
+	return os.Remove(pendingIDPath(cfg))
+}
+
+func pendingIDPath(cfg *Config) string { return filepath.Join(cfg.State, "store-id.pending") }
+
+// finishStoreID resolves a writeStoreID that was killed: if the store
+// already carries the pending id, the state records it (roll forward);
+// otherwise the store was not touched and the journal is dropped (roll back).
+// A store cleared after the store write (current empty) is a real loss.
+func finishStoreID(cfg *Config) error {
+	pending := readTrim(pendingIDPath(cfg))
+	if pending == "" {
+		_ = os.Remove(pendingIDPath(cfg))
+		return nil
+	}
+	if readTrim(storeIDPath(cfg)) == pending && readTrim(recordedIDPath(cfg)) != pending {
+		if err := writeAtomic(recordedIDPath(cfg), []byte(pending+"\n")); err != nil {
+			return fmt.Errorf("record store id: %w", err)
+		}
+		logger.Warn("store id write interrupted earlier; finished", "store_id", pending)
+	}
+	return os.Remove(pendingIDPath(cfg))
 }
 
 func readTrim(path string) string {
@@ -80,6 +109,7 @@ func storeKillPoint(step string) {
 	if os.Getenv("BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT") == step {
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 	}
+	killPoint("store-" + step)
 }
 
 // StoreRecoverySteps are the steps of recoverStore, in order (kill points).
@@ -88,6 +118,9 @@ var StoreRecoverySteps = []string{"record", "reset", "quota", "id"}
 // recoverStore runs before the daemon listens. What the projects need back
 // is decided afterwards by the runtime checks, under each project's policy.
 func recoverStore(cfg *Config) error {
+	if err := finishStoreID(cfg); err != nil {
+		return err
+	}
 	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
 	if recorded == "" && current == "" {
 		// A pipeline from before store ids, or a fresh one: the store is
