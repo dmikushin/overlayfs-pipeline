@@ -68,7 +68,7 @@ var journalPoints = []journalPoint{
 	{"modules.go:collectPins", "pins-written", "JOURNAL", passRound},
 	{"modules.go:liveCommits", "live-marker-removed", "IDEMPOTENT", passRound + " (pin collection)"},
 	{"ops.go:writeAtomic", "atomic-temp", "GARBAGE", passRound},
-	{"ops.go:openRotating", "log-rotating", "JOURNAL", "openRotating at the next process start"},
+	{"ops.go:openRotating", "log-rotating", "IDEMPOTENT", "openRotating at the next process start resumes from the free slot"},
 	{"publication.go:countAdmission", "atomic-temp:admissions", "IDEMPOTENT", passRound},
 	{"publication.go:publishHead", "atomic-temp:head", "IDEMPOTENT", passRound},
 	{"publication.go:runBuild", "build-lease-left", "GARBAGE", passLease},

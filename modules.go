@@ -544,16 +544,7 @@ func (p *project) collectPins() (dropped int, err error) {
 		var drop []string
 		for _, oid := range strings.Fields(refs) {
 			live[oid] = true
-			if used[modPath][oid] {
-				if _, ok := pins[oid]; !ok {
-					// Pinned now: every ref has its pin, so a ref
-					// without one is the trace of a killed receive.
-					pins[oid] = time.Now().Unix()
-					changed = true
-				}
-				continue
-			}
-			if time.Since(time.Unix(pins[oid], 0)) < retention {
+			if used[modPath][oid] || time.Since(time.Unix(pins[oid], 0)) < retention {
 				continue
 			}
 			drop = append(drop, oid)

@@ -98,27 +98,11 @@ func openRotating(cfg *Config) (*os.File, error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return nil, err
 	}
-	// A rotation is journaled by <log>.rotating (R4): one killed midway is
-	// resumed here by the next process, from the gap its renames left,
-	// instead of shifting the kept files a second time.
-	rotating := cfg.LogFile + ".rotating"
-	_, rerr := os.Stat(rotating)
-	resume := rerr == nil
-	if resume {
-		if _, err := os.Stat(cfg.LogFile); errors.Is(err, os.ErrNotExist) {
-			// Killed after the current log moved to .1: done.
-			_ = os.Remove(rotating)
-			resume = false
-		}
-	}
-	if info, err := os.Stat(cfg.LogFile); resume || err == nil && info.Size() >= cfg.LogMaxBytes {
-		if !resume {
-			if err := os.WriteFile(rotating, nil, 0600); err != nil {
-				return nil, err
-			}
-		}
-		// The lowest free slot is where the shift stopped (or none: the
-		// oldest kept file is overwritten, as intended).
+	if info, err := os.Stat(cfg.LogFile); err == nil && info.Size() >= cfg.LogMaxBytes {
+		// The shift starts at the lowest free slot (none: the oldest kept
+		// file is overwritten, as intended). A rotation killed after some
+		// renames left that slot free, so the next process resumes it
+		// instead of shifting the kept files again and losing one (R4).
 		gap := cfg.LogKeep
 		for i := 1; i < cfg.LogKeep; i++ {
 			if _, err := os.Stat(fmt.Sprintf("%s.%d", cfg.LogFile, i)); errors.Is(err, os.ErrNotExist) {
@@ -136,7 +120,6 @@ func openRotating(cfg *Config) (*os.File, error) {
 			return nil, err
 		}
 		_ = os.Remove(fmt.Sprintf("%s.%d", cfg.LogFile, cfg.LogKeep+1))
-		_ = os.Remove(rotating)
 	}
 	return os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 }

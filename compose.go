@@ -51,6 +51,13 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	if _, rerr := os.Stat(filepath.Join(cfg.Projects, spec.Project+".json")); errors.Is(rerr, os.ErrNotExist) {
 		journal, jerr := beginUpJournal(cfg, spec.Project)
 		if jerr != nil {
+			// Another up holds the journal: its up lock, when held, says
+			// what it is doing and since when.
+			if probe, perr := upLock(cfg, spec.Project, "bringing up"); perr != nil {
+				return perr
+			} else {
+				probe.Close()
+			}
 			return jerr
 		}
 		defer endUpJournal(journal)

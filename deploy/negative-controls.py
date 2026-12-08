@@ -433,9 +433,8 @@ MUTANTS = {
     'r4d_train_not_reconciled': ('journal.go', "\treconcileTrains(cfg)\n", "", ['review_r4_project_kill_points']),
     'r4d_pins_not_finished': ('journal.go', "\tfinishPinCollections(cfg)\n", "", ['review_r4_pins_kill_points']),
     'r4d_pins_marker_ignored': ('modules.go', "\t\tchanged := merr == nil\n", "\t\tchanged := merr == nil && false\n", ['review_r4_pins_kill_points']),
-    'r4d_used_refs_unpinned': ('modules.go', "\t\t\t\t\tpins[oid] = time.Now().Unix()\n\t\t\t\t\tchanged = true\n", "", ['review_r4_pins_kill_points']),
     'r4d_rejections_kept': ('journal.go', "\tsweepRejections(cfg)\n", "", ['review_r4_rejection_and_log_kill_points']),
-    'r4d_log_rotation_unjournaled': ('ops.go', "\tresume := rerr == nil\n", "\tresume := rerr == nil && false\n", ['review_r4_rejection_and_log_kill_points']),
+    'r4d_log_rotation_reshifts': ('ops.go', "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < cfg.LogKeep; i++ {", "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < 0; i++ {", ['review_r4_rejection_and_log_kill_points']),
     'r4d_queues_not_scanned': ('journal.go', "\tscanQueues(cfg)\n", "", ['review_r4_store_kill_points']),
     'r4d_mount_points_kept': ('journal.go', "\tsweepMountPoints(cfg)\n", "", ['review_r4_store_kill_points']),
 }

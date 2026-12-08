@@ -7949,7 +7949,6 @@ def review_r4_rejection_and_log_kill_points(tmp):
     good(p.cli('resume'))
     got = [Path(f'{log}.{i}').read_text().splitlines()[0] for i in (1, 2, 3)]
     assert got == ['CURRENT', 'ONE', 'TWO'], got
-    assert not Path(f'{log}.rotating').exists()
     print('PASS: audit-log rotation killed after its shifts: the next process finishes it without shifting again', flush=True)
 
 
