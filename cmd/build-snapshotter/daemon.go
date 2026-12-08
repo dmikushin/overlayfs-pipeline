@@ -333,7 +333,13 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// release cannot read (newer, damaged, a failed step) is left untouched
 	// and the daemon stays up answering every request with 75 and the
 	// reason, instead of exiting into a restart loop.
-	formatErr := migrateState(cfg)
+	// The format is first read within request_timeout_seconds: a state
+	// whose format does not answer (a hung filesystem) is refused like an
+	// unreadable one, never a daemon that hangs before it listens.
+	_, _, formatErr := readStateFormatBounded(cfg)
+	if formatErr == nil {
+		formatErr = migrateState(cfg)
+	}
 	if formatErr != nil {
 		// Nothing more is written into a state this release cannot read.
 		logger.Error("daemon: state not usable by this release; every request is refused", "error", formatErr)
@@ -1177,6 +1183,18 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 			cancel()
 			log.Warn("client hung up during its runtime gate", "argv", req.Argv, "project", name)
 			return
+		case <-gateCtx.Done():
+			// The gate did not finish (a step stuck on the filesystem): the
+			// client is answered and the slot released; the gate's
+			// goroutine is abandoned (its steps are bounded and coalesced).
+			// A gate that ends at its own deadline names the step; it is
+			// given gateGrace to say so.
+			select {
+			case reason = <-verdict:
+			case <-time.After(gateGrace):
+				reason = fmt.Sprintf("runtime gate of project %s did not finish within %ds (request_timeout_seconds); nothing was built", name, cfg.RequestTimeoutSeconds)
+				log.Warn("runtime gate abandoned at its deadline", "argv", req.Argv, "project", name)
+			}
 		}
 		cancel()
 		if reason != "" {
@@ -1275,7 +1293,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		cmd.Env = append(cmd.Env, requestQuietEnv+"=1")
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
-	cmd.ExtraFiles = files[3:]
+	// The supervisor reports the command's exit status on its own pipe as
+	// soon as the command has ended (supervisor.go): the daemon answers
+	// the client then, without waiting for leftovers stuck in the kernel.
+	reportR, reportW, err := os.Pipe()
+	if err != nil {
+		reply(controlReply{Exit: exitFailure, Error: err.Error()})
+		return
+	}
+	defer reportR.Close()
+	cmd.ExtraFiles = append(append([]*os.File{}, files[3:]...), reportW)
+	cmd.Env = append(cmd.Env, supervisorReportEnv+"="+strconv.Itoa(3+len(files)-3))
 	// A session of its own (and so a process group of its own): a signal a
 	// project's code sends to its group (kill(0)) never reaches the daemon.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
@@ -1299,10 +1327,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := cmd.Start(); err != nil {
+		reportW.Close()
 		log.Error("client request failed to start", "argv", req.Argv, "error", err)
 		reply(controlReply{Exit: exitFailure, Error: err.Error()})
 		return
 	}
+	reportW.Close()
 	log.Info("client request started", "argv", req.Argv, "child", cmd.Process.Pid)
 	for _, f := range files {
 		f.Close()
@@ -1310,20 +1340,48 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	files = nil
 	done := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(done) }()
+	reported := make(chan int, 1)
+	go func() {
+		var buf [16]byte
+		n, _ := io.ReadFull(reportR, buf[:])
+		if code, err := strconv.Atoi(strings.TrimSpace(string(buf[:n]))); err == nil && n > 0 {
+			reported <- code
+		}
+	}()
+	// H9: the supervisor's own exit is waited for at most
+	// request_timeout_seconds after the command's status is known (or after
+	// a termination): a leftover stuck in uninterruptible I/O keeps the
+	// supervisor (the init of the request's PID namespace) from exiting,
+	// and the client is answered and the slot released without it; the
+	// supervisor is reaped whenever it ends.
+	abandoned, code := false, 0
 	select {
 	case <-done:
 	case <-hangup:
 		log.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)
-		terminate(cfg, cmd, done)
+		abandoned = !terminate(cfg, cmd, done)
+		code = 128 + int(syscall.SIGKILL)
 	case <-ctx.Done():
 		log.Warn("daemon stopping; terminating client command", "argv", req.Argv, "child", cmd.Process.Pid)
-		terminate(cfg, cmd, done)
+		abandoned = !terminate(cfg, cmd, done)
+		code = 128 + int(syscall.SIGKILL)
+	case code = <-reported:
+		select {
+		case <-done:
+		case <-time.After(cfg.fsTimeout()):
+			abandoned = true
+		}
 	}
-	code := cmd.ProcessState.ExitCode()
 	signaled := ""
-	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-		code = 128 + int(status.Signal())
-		signaled = status.Signal().String()
+	if abandoned {
+		log.Warn("request supervisor has not exited; answering the client without it (a leftover stuck in the kernel?)",
+			"argv", req.Argv, "child", cmd.Process.Pid, "exit", code, "bound_s", cfg.RequestTimeoutSeconds)
+	} else {
+		code = cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			code = 128 + int(status.Signal())
+			signaled = status.Signal().String()
+		}
 	}
 	limit := uint64(0)
 	if jobCg != nil {
@@ -1370,14 +1428,28 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 // active snapshot, the train discards its candidate) and kills what is left
 // after cleanup_timeout_seconds. Should the supervisor itself not finish in
 // that time plus a margin, it is killed.
-func terminate(cfg *Config, cmd *exec.Cmd, done chan struct{}) {
+// gateGrace is how long past its deadline a runtime gate may take to report
+// which of its steps did not finish, before the daemon answers without it.
+const gateGrace = 500 * time.Millisecond
+
+// terminate ends a request's supervisor: SIGTERM, then SIGKILL after the
+// cleanup timeout, then at most request_timeout_seconds more. It reports
+// whether the supervisor exited; one that did not (stuck in the kernel) is
+// abandoned and reaped whenever it ends.
+func terminate(cfg *Config, cmd *exec.Cmd, done chan struct{}) bool {
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case <-done:
+		return true
 	case <-time.After(cfg.cleanupTimeout() + 5*time.Second):
 		logger.Error("request supervisor did not finish; killing it", "supervisor", cmd.Process.Pid)
 		_ = cmd.Process.Kill()
-		<-done
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(cfg.fsTimeout()):
+		return false
 	}
 }
 

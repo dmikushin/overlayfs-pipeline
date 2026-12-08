@@ -970,30 +970,60 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 	if err != nil && ctx.Err() != nil {
 		return fmt.Sprintf("runtime gate of project %s: %v; it did not finish within %ds (request_timeout_seconds); nothing was built", name, err, cfg.RequestTimeoutSeconds)
 	}
+	// Every step that writes the state or the project's directories is
+	// bounded too (one in-flight call per project and step); the daemon
+	// also stops waiting for the gate at its deadline (daemon.go).
+	show := func(state, detail string) (string, error) {
+		return boundedFS("record the runtime state of project "+name+" in "+cfg.State, cfg.fsTimeout(), func() (string, error) {
+			return showRuntime(cfg, name, state, detail), nil
+		})
+	}
+	hung := func(err error) string {
+		return fmt.Sprintf("runtime gate of project %s: %v; nothing was built", name, err)
+	}
 	switch {
 	case err != nil:
-		showRuntime(cfg, name, "state unknown", err.Error())
+		if _, serr := show("state unknown", err.Error()); errors.Is(serr, errFSUnresponsive) {
+			return hung(serr)
+		}
 		return fmt.Sprintf("project %s: its runtime cannot be checked (%v); nothing was built", name, err)
 	case missing == "":
 		return ""
 	case !p.restarts():
-		since := showRuntime(cfg, name, "down (runtime missing)", missing+"; restart policy is no")
+		since, serr := show("down (runtime missing)", missing+"; restart policy is no")
+		if errors.Is(serr, errFSUnresponsive) {
+			return hung(serr)
+		}
 		return fmt.Sprintf("project %s is down: %s missing since %s; the service recorded it", name, missing, since)
 	case !generationMissing:
-		lock, err := upLock(cfg, name, "restoring")
-		if err != nil {
-			return fmt.Sprintf("project %s: its runtime lacks %s and its up lock is held (an up or a restore of it runs): %v; retry when it is done", name, missing, err)
-		}
-		defer lock.Close()
-		for _, dir := range append([]string{p.file.Landing.Path}, mapValues(p.file.Landing.Caches)...) {
-			if err := preparePath(dir); err != nil {
-				return fmt.Sprintf("project %s: recreating %s: %v", name, dir, err)
+		why, err := boundedFS("recreate the runtime directories of project "+name, cfg.fsTimeout(), func() (string, error) {
+			lock, err := upLock(cfg, name, "restoring")
+			if err != nil {
+				return fmt.Sprintf("project %s: its runtime lacks %s and its up lock is held (an up or a restore of it runs): %v; retry when it is done", name, missing, err), nil
 			}
+			defer lock.Close()
+			for _, dir := range append([]string{p.file.Landing.Path}, mapValues(p.file.Landing.Caches)...) {
+				if err := preparePath(dir); err != nil {
+					return fmt.Sprintf("project %s: recreating %s: %v", name, dir, err), nil
+				}
+			}
+			return "", nil
+		})
+		if err != nil {
+			return hung(err)
+		}
+		if why != "" {
+			return why
 		}
 		logger.Warn("project runtime directories recreated (restart policy)", "project", name, "missing", missing)
 		return ""
 	default:
-		startRestore(daemonCtx, cfg, name, missing)
+		if _, err := boundedFS("start the restore of project "+name, cfg.fsTimeout(), func() (struct{}, error) {
+			startRestore(daemonCtx, cfg, name, missing)
+			return struct{}{}, nil
+		}); err != nil {
+			return hung(err)
+		}
 		return gateReason(name)
 	}
 }

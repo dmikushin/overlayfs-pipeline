@@ -219,3 +219,21 @@ func daemonFacts(cfg *Config, facts map[string]any) {
 		facts["daemon_uptime_seconds"] = int(time.Since(t).Seconds())
 	}
 }
+
+// readStateFormatBounded reads the state format within the fsguard's bound; a read that
+// does not answer is a refusal naming the hang (the daemon then refuses
+// every request with it).
+func readStateFormatBounded(cfg *Config) (int, bool, error) {
+	type format struct {
+		v        int
+		recorded bool
+	}
+	f, err := boundedFS("read the state format "+formatVersionPath(cfg), cfg.fsTimeout(), func() (format, error) {
+		v, recorded, err := readStateFormat(cfg)
+		return format{v, recorded}, err
+	})
+	if errors.Is(err, errFSUnresponsive) {
+		return 0, false, refusal{fmt.Errorf("state format: %w", err)}
+	}
+	return f.v, f.recorded, nil // other errors: migrateState reports them
+}

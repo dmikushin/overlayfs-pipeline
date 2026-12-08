@@ -56,6 +56,11 @@ func superviseRequest(args []string) error {
 		inner := exec.Command(self, append([]string{"request-supervisor"}, args...)...)
 		inner.Stdin, inner.Stdout, inner.Stderr = os.Stdin, os.Stdout, os.Stderr
 		inner.ExtraFiles = files
+		if report := supervisorReport(extra); report != nil {
+			// The report pipe reaches the inner supervisor at the same
+			// descriptor; this process keeps no copy.
+			inner.ExtraFiles = append(append([]*os.File{}, files...), report)
+		}
 		inner.Env = append(os.Environ(), supervisorInitEnv+"=1")
 		uid, gid := os.Getuid(), os.Getgid()
 		// A mount namespace too, with CAP_SYS_ADMIN kept across exec only so
@@ -77,7 +82,7 @@ func superviseRequest(args []string) error {
 		if err := inner.Start(); err != nil {
 			return fmt.Errorf("request-supervisor: start the request's namespace: %w", err)
 		}
-		for _, f := range files {
+		for _, f := range inner.ExtraFiles {
 			f.Close()
 		}
 		done := make(chan struct{})
@@ -119,6 +124,8 @@ func superviseRequest(args []string) error {
 	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
 		return fmt.Errorf("request-supervisor: clear ambient capabilities: %w", err)
 	}
+	report := supervisorReport(extra)
+	os.Unsetenv(supervisorReportEnv)
 	// The command in a session of its own: its kill(0) cannot reach this init.
 	command, err := os.StartProcess(lookPath(args[2]), args[2:], &os.ProcAttr{Files: append([]*os.File{os.Stdin, os.Stdout, os.Stderr}, files...),
 		Sys: &syscall.SysProcAttr{Setsid: true}})
@@ -163,8 +170,31 @@ func superviseRequest(args []string) error {
 	// namespace's init); kill it first so nothing outlives the reply.
 	_ = unix.Kill(-1, unix.SIGKILL)
 	flushClient()
+	// The status goes to the daemon before this init exits: its exit waits
+	// for every process of the namespace to die, and one stuck in
+	// uninterruptible I/O dies only when its I/O returns (H9).
+	if report != nil {
+		fmt.Fprintf(report, "%d\n", code)
+		report.Close()
+	}
 	os.Exit(code)
 	return nil
+}
+
+// supervisorReportEnv names the descriptor on which the inner supervisor
+// writes the command's exit status for the daemon ("3+EXTRA", after the
+// request's extra descriptors).
+const supervisorReportEnv = "BUILD_SNAPSHOTTER_SUPERVISOR_REPORT_FD"
+
+// supervisorReport is the report pipe, nil when the daemon gave none. It is
+// unset in the environment so the command does not see it.
+func supervisorReport(extra int) *os.File {
+	fd, err := strconv.Atoi(os.Getenv(supervisorReportEnv))
+	if err != nil || fd != 3+extra {
+		return nil
+	}
+	unix.CloseOnExec(fd)
+	return os.NewFile(uintptr(fd), "supervisor-report")
 }
 
 // supervisorInitEnv marks the inner supervisor started by the outer one.
