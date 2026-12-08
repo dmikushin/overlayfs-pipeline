@@ -7044,6 +7044,14 @@ def review_trash_f_classification(tmp):
         f.wt('create', 'f')
         w = f.path('f')
         trash = f.uppers / 'f/trash'
+        def restart(env=None):
+            # A new mount process (`remount` keeps one served by the same binary).
+            pid = fuse_pid(w)
+            os.kill(pid, 9)
+            wait_for(lambda: not os.path.exists(f'/proc/{pid}'), f'fuse-overlayfs {pid} did not exit', 10)
+            assert 'remounted' in f.wt('recover', 'f', env=env).stdout
+            assert fuse_pid(w) not in (None, pid)
+
         def enospc(path):
             try:
                 os.remove(path)
@@ -7061,7 +7069,7 @@ def review_trash_f_classification(tmp):
         (w / 'u.dat').write_bytes(b'u' * (10 << 20))
         assert enospc(w / 'u.dat'), 'the tracked entry became evictable after git rm --cached'
         assert trash_files(trash, 'src.c'), 'the tracked entry was evicted'
-        f.wt('remount', 'f')
+        restart()
         assert enospc(w / 'u.dat'), 'after a remount the tracked entry became evictable'
         assert trash_files(trash, 'src.c')
         print('PASS: TR-3: the class is decided at removal (tracked stays unevictable after git rm --cached and a remount)', flush=True)
@@ -7071,7 +7079,7 @@ def review_trash_f_classification(tmp):
         real = shutil.which('git')
         (slow / 'git').write_text(f'#!/bin/sh\ncase "$GIT_WORK_TREE" in */trash|*.gitview-*) [ -e {slow}/on ] && sleep 30;; esac\nexec {real} "$@"\n')
         (slow / 'git').chmod(0o755)
-        f.wt('remount', 'f', env={'PATH': f'{slow}:{os.environ["PATH"]}'})
+        restart(env={'PATH': f'{slow}:{os.environ["PATH"]}'})
         (w / 'h.txt').write_text('h\n')
         f.git(w, 'add', '-N', 'h.txt')  # the index changes: the mount lists it again (with git hanging)
         (slow / 'on').touch()
