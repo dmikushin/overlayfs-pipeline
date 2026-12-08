@@ -26,13 +26,22 @@ MUTANTS = {
     "no_acl": ("folder.go", 'exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent)',
                'exec.Command("chmod", "0755", r.Parent)', ["--only", "s1"], "s1_parent_owner_only"),
     "release_keeps_store": ("folder.go", "if err := os.RemoveAll(r.Store); err != nil {", "if err := error(nil); err != nil {", ["--only", "s1"], "s1_release"),
-    "head_is_w": ("folder_rechain.py", 'm = g("commit-tree", new_tree, "-p", head, "-p", o.new_base,',
-                  'm = g("commit-tree", t_tree, "-p", w, "-p", o.new_base,', ["--only", "s2"], "s2_rechain1_edit_uncommitted"),
-    "keep_lower_identical": ("folder_rechain.py", "if q is not None and same_file(os.path.join(o.upper, p), q):", "if False:",
+    "head_tree_is_base": ("folder_rechain.py", "m_tree, head_conflicts = merge(g, o.old_base, head, o.new_base)",
+                          'm_tree, head_conflicts = g("rev-parse", o.new_base + "^{tree}").stdout.decode().strip(), []',
+                          ["--only", "s2"], "s2_shape_content"),
+    "index_is_t": ("folder_rechain.py", 'g("read-tree", p["index_tree"])', 'g("read-tree", p["T_tree"])',
+                   ["--only", "s2"], "s2_shape_status_kept"),
+    "ledger_not_dropped": ("daemon.go", "theLedger.dropFolder(flags[\"id\"])", "_ = flags",
+                           ["--only", "s1"], "s1_cap_unbooked_at_release"),
+    "no_recovery": ("journal.go", "\trecoverFolders(ctx, cfg)\n", "", ["--only", "kill"], "kill_folder-planned"),
+    "no_rollback": ("folder.go", "	cause := fmt.Errorf(\"folder %s: rechain onto %s interrupted before its plan\", id, j.Base)\n",
+                    "	return nil\n	cause := fmt.Errorf(\"folder %s: rechain onto %s interrupted before its plan\", id, j.Base)\n",
+                    ["--only", "kill"], "kill_folder-stopped"),
+    "keep_lower_identical": ("folder_rechain.py", "if low is not None and same_file(os.path.join(o.upper, q), low):", "if False:",
                              ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
-    "keep_ignored": ("folder_rechain.py", "        for p in ignored:\n            os.unlink(os.path.join(o.upper, p))",
-                     "        for p in []:\n            pass", ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
-    "no_touch": ("folder_rechain.py", "        os.utime(os.path.join(o.upper, p), (now, now), follow_symlinks=False)", "        pass",
+    "keep_ignored": ("folder_rechain.py", "        for q in ignored:\n            os.unlink(os.path.join(o.upper, q))",
+                     "        for q in []:\n            pass", ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
+    "no_touch": ("folder_rechain.py", "        os.utime(os.path.join(o.upper, q), (now, now), follow_symlinks=False)", "        pass",
                  ["--only", "s2"], "s2_rechain2_outputs_equal_clean_build"),
     "no_materialize": ("folder.go", "if r.GenCommit == r.Pending.Base {", "if true {", ["--only", "s2"], "s2_offline_view_equals_ls_tree"),
     "conflicts_not_listed": ("folder.go", 'r.Conflicts = jsonStrings(report["conflicts"])', "r.Conflicts = nil",
@@ -66,6 +75,8 @@ def main():
         src = os.path.join(WORK, name)
         tree(src, edits)
         env = dict(os.environ, FOLDER_SRC=src, FOLDER_TREE=os.path.join(WORK, name + "-bin"))
+        if args[-1] == "kill":
+            env["FOLDER_TAGS"] = "testhooks"  # the kill hooks exist only in a test build
         p = subprocess.run([runner, "mutant-" + name] + args, env=env, capture_output=True, text=True)
         lines = [l for l in p.stdout.splitlines() if l.startswith(("PASS " + target + ":", "FAIL " + target + ":"))]
         ok = len(lines) == 1 and lines[0].startswith("FAIL")
