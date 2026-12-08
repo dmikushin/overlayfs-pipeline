@@ -4072,6 +4072,8 @@ def review_u4_hook_environment(tmp):
     change = f.side('tools/pipeline-verify.sh', current + 'printf "%s|%s|%s\\n" "$PIPELINE_PATH" "$PIPELINE_CACHE_CCACHE" "$PIPELINE_CACHE_MY_DOWNLOADS" > "$PIPELINE_CACHE_TESTIO/hookenv"\n',
                     'verify reports its environment')
     good(f.run_land(change, 'all'))
+    # The changed hook judges the landings after it is published, not its own.
+    good(f.run_land(f.side('src/b.c', 'u4\n', 'judged by the changed hook'), 'all'))
     assert (f.io() / 'hookenv').read_text().strip() == f'{f.warm}|{cache}|{f.tmp}/u4-dl', (f.io() / 'hookenv').read_text()
     print('PASS: U4 hooks get PIPELINE_PATH and PIPELINE_CACHE_<NAME>', flush=True)
     f.d.stop()
@@ -7482,33 +7484,142 @@ def hook_change(f, msg, text=None, mode=None):
     return f.git(f.user, 'rev-parse', 'HEAD')
 
 
+def publish_out_of_band(f, commit):
+    """Move the published line to COMMIT (a commit of the user's repository) as an operator would, bypassing the train."""
+    f.git(f.canonical, 'fetch', '-q', str(f.user), commit)
+    f.git(f.canonical, 'update-ref', 'refs/heads/published', commit, f.main())
+    return commit
+
+
+def change_files(f, msg, files):
+    """A commit on the published tip writing FILES {path: text}, a text of None deleting the path."""
+    f.git(f.user, '-c', f'safe.directory={f.canonical}', 'fetch', '-q', f.canonical, '+refs/heads/published:refs/remotes/canon/published')
+    f.branch += 1
+    f.git(f.user, 'checkout', '-q', '-B', f'w{f.branch}', 'refs/remotes/canon/published')
+    for path, text in files.items():
+        if text is None:
+            f.git(f.user, 'rm', '-q', path)
+        else:
+            (f.user / path).write_text(text)
+            (f.user / path).chmod(0o755)
+            f.git(f.user, 'add', path)
+    f.git(f.user, 'commit', '-qm', msg)
+    return f.git(f.user, 'rev-parse', 'HEAD')
+
+
 @scenario
 def train_verify_hook_exit_contract(tmp):
     """Review T-1/T-4: only the hook's own exit 1..125 is a verdict. Killed by a signal (also by killing its own
-    process group), missing (127) or not executable (126): exit 75 naming it, no rejection log. Hook exits 2 and 75 are verdicts."""
+    process group), its interpreter missing or itself not executable (126): exit 75 naming it, no rejection log. Hook exits 2 and 75 are verdicts.
+    The hook judged is the published one (base's), so each broken hook is published out of band first."""
     f = project_fixture(tmp, maintenance_every=1000)
     seeded(f)
     rejected = f.projects / 'p.rejected'
     logs = lambda: sorted(rejected.glob('*.log')) if rejected.exists() else []
-    tip = f.main()
+    original = f.show('tools/pipeline-verify.sh')
     for msg, kw, cause in (('signal', dict(text='#!/bin/sh\nkill -9 $$\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
                            ('group', dict(text='#!/bin/sh\n# kill its own group only if it leads one: in the wrapper\'s group this would kill the harness\nread -r _ _ _ _ pgid _ < /proc/$$/stat\n[ "$pgid" = $$ ] || exit 3\nkill -9 0\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
-                           ('missing', dict(), 'could not be run (status 127'),
+                           ('nointerp', dict(text='#!/nonexistent/interpreter\n'), 'could not be run (status 126'),
                            ('noexec', dict(mode=0o644), 'could not be run (status 126')):
-        r = f.run_land(hook_change(f, msg, **kw), 'src/a.c')
-        assert r.returncode == 75 and cause in r.stderr and 'not a verdict' in r.stderr, (msg, r.returncode, r.stderr[-1500:])
+        tip = publish_out_of_band(f, hook_change(f, msg, **kw))
+        r = f.run_land(f.side('src/a.c', f'{msg}\n', f'{msg} change'), 'src/a.c')
+        assert r.returncode == 75 and cause in r.stderr and 'not a verdict' in r.stderr, (msg, r.returncode, [l for l in r.stderr.splitlines() if 'overlay-land' in l])
         assert 'verify output kept in' not in r.stderr and logs() == [] and f.main() == tip, (msg, logs())
         print(f'PASS: hook {msg}: exit 75, {cause!r}, no rejection log', flush=True)
     for code in (2, 75):
-        r = f.run_land(hook_change(f, f'exit{code}', text=f'#!/bin/sh\nexit {code}\n'), 'src/a.c')
+        tip = publish_out_of_band(f, hook_change(f, f'exit{code}', text=f'#!/bin/sh\nexit {code}\n', mode=0o755))
+        r = f.run_land(f.side('src/a.c', f'exit{code}\n', f'exit{code} change'), 'src/a.c')
         assert r.returncode == 1 and f'verdict: the verify hook tools/pipeline-verify.sh exited with status {code}' in r.stderr, (code, r.returncode, r.stderr[-1500:])
         assert len(logs()) == 1, logs()
         logs()[0].unlink()
         assert f.main() == tip
     print('PASS: hook exit 2 and exit 75 are verdicts: exit 1, verdict line, rejection log', flush=True)
+    tip = publish_out_of_band(f, hook_change(f, 'missing'))
+    r = f.run_land(f.side('src/a.c', 'missing\n', 'missing change'), 'src/a.c')
+    assert r.returncode == 1 and 'has no verify hook tools/pipeline-verify.sh (nor has candidate' in r.stderr, (r.returncode, r.stderr[-1500:])
+    assert 'verdict:' not in r.stderr and logs() == [] and f.main() == tip, logs()
+    print('PASS: hook missing from the published line: refused, exit 1, no verdict, no rejection log', flush=True)
+    tip = publish_out_of_band(f, hook_change(f, 'restore', text=original, mode=0o755))
     good(f.run_land(f.side('src/b.c', 'good\n', 'good'), 'src/b.c'))
     assert f.main() != tip
     print('PASS: the train stays usable', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_verify_hook_forged(tmp):
+    """The verify hook that judges a candidate is the published one at its base, never the candidate's: a candidate
+    rewriting its hook to `exit 0` is still rejected by the published hook, for the published hook's own cause, and the
+    rejection record names the executed and the proposed hook."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    hook = 'tools/pipeline-verify.sh'
+    blob = lambda rev: f.git(f.canonical, 'rev-parse', f'{rev}:{hook}')
+    rejected = f.projects / 'p.rejected'
+    logs = lambda: sorted(rejected.glob('*.log')) if rejected.exists() else []
+
+    # 1. The gate rewritten to pass: the published hook still judges, and its cause is the one named.
+    tip = f.main()
+    forged = change_files(f, 'forged gate', {hook: '#!/bin/sh\nexit 0\n', 'src/a.c': 'COVERFAIL\n'})
+    r = f.run_land(forged, 'src/a.c')
+    assert r.returncode == 1 and f.main() == tip, (r.returncode, r.stderr[-1500:])
+    assert f'verdict: the verify hook {hook} exited with status 1' in r.stderr and 'cover: the change contains COVERFAIL' in r.stderr, r.stderr[-1500:]
+    assert len(logs()) == 1, logs()
+    body = logs()[0].read_text()
+    assert 'cover: the change contains COVERFAIL' in body and f'verdict: the verify hook {hook} exited with status 1' in body, body[-1500:]
+    assert 'could not be run' not in body and 'not a verdict' not in body and 'killed by signal' not in body, body[-1500:]
+    rec = audit_records(f, 'rejected')[-1]
+    assert rec.get('verify_hook') == blob(tip) and rec.get('verify_hook_proposed') == f.git(f.user, 'rev-parse', f'{forged}:{hook}'), rec
+    logs()[0].unlink()
+    print('PASS: a candidate rewriting its verify hook to exit 0 is rejected by the published hook, for its cause; the record names both hooks', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_verify_hook_change_after_publish(tmp):
+    """A legitimate change of the verify hook lands judged by the published (old) hook; the next landing is judged by the new one;
+    the records name the executed and the proposed hook."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    hook = 'tools/pipeline-verify.sh'
+    blob = lambda rev: f.git(f.canonical, 'rev-parse', f'{rev}:{hook}')
+    original = f.show(hook)
+
+    # 2. A legitimate hook change: judged by the old hook, effective from the next landing.
+    marker = f.io() / 'newhook.ran'
+    newhook = original + f'echo ran >> {marker}\n'  # appended: the diff's context then holds no COVERFAIL of the hook's own text
+    assert newhook != original
+    tip = f.main()
+    good(f.run_land(change_files(f, 'new hook', {hook: newhook}), 'src/a.c'))
+    assert f.main() != tip and blob(f.main()) != blob(tip) and not marker.exists(), 'the new hook judged its own landing'
+    rec = audit_records(f, 'published')[-1]
+    assert rec.get('verify_hook') == blob(tip) and rec.get('verify_hook_proposed') == blob(f.main()), rec
+    good(f.run_land(f.side('src/b.c', 'after\n', 'after the new hook'), 'src/b.c'))
+    assert marker.exists(), 'the published new hook did not judge the next landing'
+    rec = audit_records(f, 'published')[-1]
+    assert rec.get('verify_hook') == blob(f.main()) and not rec.get('verify_hook_proposed'), rec
+    print('PASS: a hook change lands judged by the old hook; the next landing is judged by the new one', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_verify_hook_added_refused(tmp):
+    """A candidate adding a verify hook the published line at its base does not have is refused, never judged by its own hook."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    hook = 'tools/pipeline-verify.sh'
+    rejected = f.projects / 'p.rejected'
+    logs = lambda: sorted(rejected.glob('*.log')) if rejected.exists() else []
+
+    # 3. A hook the published line does not have: refused, the candidate's never run in its place.
+    tip = publish_out_of_band(f, change_files(f, 'no hook', {hook: None}))
+    r = f.run_land(change_files(f, 'adds a hook', {hook: '#!/bin/sh\nexit 0\n', 'src/a.c': 'added\n'}), 'src/a.c')
+    assert r.returncode != 0 and f.main() == tip, (r.returncode, r.stderr[-1500:])
+    assert 'the published line at its base' in r.stderr and 'refused' in r.stderr, r.stderr[-1500:]
+    assert 'verdict:' not in r.stderr and 'verify output kept in' not in r.stderr and logs() == [], (r.stderr[-1500:], logs())
+    rec = audit_records(f, 'refused: no verify hook at the base')[-1]
+    assert rec.get('verify_hook', '').startswith('none:') and rec.get('verify_hook_proposed') and not rec['verify_hook_proposed'].startswith('none:'), rec
+    print(f'PASS: a candidate adding a hook the published line lacks is refused (exit {r.returncode}), not judged by its own hook', flush=True)
     f.d.stop()
 
 
@@ -7605,7 +7716,9 @@ def kill_group0_stays_in_build(tmp):
     dgroup, dsession = int(dstat[2]), int(dstat[3])
     rejected = f.projects / 'p.rejected'
     tip = f.main()
-    proc = f.start(hook_change(f, 'kill0', text='#!/bin/sh\nkill -9 0\n'), 'src/a.c')
+    original = f.show('tools/pipeline-verify.sh')
+    tip = publish_out_of_band(f, hook_change(f, 'kill0', text='#!/bin/sh\nkill -9 0\n'))  # the published hook is the one run
+    proc = f.start(f.side('src/a.c', 'kill0\n', 'kill0 change'), 'src/a.c')
     try:
         wait_for(lambda: reached(tmp, 'train-before-verify') or proc.poll() is not None, 'the landing did not pause before verify', 30)
         shared = [d for d in descendants(daemon) if d[1] == dgroup or d[2] == dsession]
@@ -7625,6 +7738,7 @@ def kill_group0_stays_in_build(tmp):
     # Ids as the build's PID namespace sees them: 0 is a leader outside the build, 1 the mount worker.
     assert pgrp == sid and sid not in ('0', '1'), ('the build command does not lead its own session', pid, pgrp, sid)
     print('PASS: an exec\'s kill -9 0 leaves the daemon alive; the build command leads its own session', flush=True)
+    tip = publish_out_of_band(f, hook_change(f, 'restore', text=original))
     good(f.run_land(f.side('src/b.c', 'after kill0\n', 'after kill0'), 'src/b.c'))
     assert f.main() != tip
     print('PASS: the next landing is served', flush=True)

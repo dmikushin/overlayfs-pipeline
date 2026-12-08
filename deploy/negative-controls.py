@@ -150,7 +150,7 @@ MUTANTS = {
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(closed); err == nil {\n\t\treturn trainClosed(name)', '\tif _, err := os.Stat(closed); err == nil && false {\n\t\treturn trainClosed(name)', ['compose_project_file']),
     'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
                           '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
-    'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),
+    'verify_args_dropped': ('overlay-land.sh', '"./$run" "$@"', '"./$run"', ['compose_land']),
     'land_prints_nothing': ('overlay-land.sh', '\ngit -C "$repo" rev-parse --verify "$ref"\n', '\ntrue\n', ['compose_land']),
     # Round 6: one project record, its locks, exec under down, build path, names.
     'publish_ignores_epoch': ('overlay-land.sh', '[[ $active == "$OVERLAY_LAND_EPOCH" ]] || {', '[[ -n x ]] || {', ['review_w1a_epoch_switch']),
@@ -502,7 +502,7 @@ MUTANTS = {
     'h_no_hooks_event': ('compose.go', '\t\tif hooksChanged {\n\t\t\tpid, uid, cmdline := caller()', '\t\tif false {\n\t\t\tpid, uid, cmdline := caller()', ['review_h2_up_hooks_epoch']),
     'h_event_names_daemon': ('compose.go', 'pid, uid, cmdline := caller()', 'pid, uid, cmdline := os.Getpid(), os.Getuid(), ""', ['review_h2_up_hooks_epoch']),
     'h_request_cmdline_unaudited': ('daemon.go', '"peer_pid", cred.Pid, "peer_cmdline", cmdline,', '"peer_pid", cred.Pid,', ['review_h2_up_hooks_epoch']),
-    'h_landing_no_verify_hook': ('train.go', '"attempts", attempt, "verify_hook", verifyHook(candidate))', '"attempts", attempt)', ['review_h2_up_hooks_epoch']),
+    'h_landing_no_verify_hook': ('train.go', '"attempts", attempt, "verify_hook", executed, "verify_hook_proposed", proposed)', '"attempts", attempt, "verify_hook_proposed", proposed)', ['review_h2_up_hooks_epoch']),
     # Self-balancing (B1-B4, B8; slice spaceloop).
     'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
     'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
@@ -702,6 +702,10 @@ MUTANTS = {
     'trash_lone_oversize_refused': ('third_party/fuse-overlayfs/src/overlay.rs', "|k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;", "|k: &TrashHolding| k.fixed_bytes() + plan.size <= max;", ['review_e1_trash']),
     'trash_expiry_not_consumed': ('third_party/fuse-overlayfs/src/overlay.rs', "            trash_consume_expired(trash, entries);\n", "", ['review_trash_c_expiry_accounted']),
     'trash_refusal_forwarded_as_eviction': ('worktree.py', "            if 'evicted' not in ev:\n", "            if False:\n", ['review_e1_trash']),
+    # Verify hook from the published line at the base, never from the candidate's tree.
+    'vh_hook_from_candidate': ('overlay-land.sh', 'PIPELINE_CANDIDATE=$candidate "./$run" "$@" &', 'PIPELINE_CANDIDATE=$candidate "./$verify" "$@" &', ['train_verify_hook_forged', 'train_verify_hook_change_after_publish']),
+    'vh_executed_hash_not_audited': ('train.go', '"verify_last_line", l.verifyLastLine(), "verify_hook", executed, "verify_hook_proposed", proposed)', '"verify_last_line", l.verifyLastLine(), "verify_hook_proposed", proposed)', ['train_verify_hook_forged']),
+    'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),
 }
 
 

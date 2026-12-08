@@ -238,7 +238,24 @@ if [[ ${1:-} == --phase ]]; then
             say "no snapshot ${snap}<oid> for any of the 256 first-parent ancestors of $candidate: the project's generation is missing; the service recorded it"
             exit 75
         fi
-        say "verifying candidate=$candidate on snapshot ${snap}$gen"
+        # The verify hook that judges a candidate is the one the published line
+        # has at the candidate's base, read from the canonical repository:
+        # never the candidate's own, which would let a change rewrite the gate
+        # that judges it. A hook a candidate changes takes effect for the
+        # landings whose base contains it, that is, once it is published. A
+        # base without the hook judges nothing: exit 80, never a fallback to
+        # the candidate's.
+        hook_entry=$(git -C "$repo" ls-tree "$base" -- "$OVERLAY_LAND_VERIFY")
+        if [[ -z $hook_entry ]]; then
+            if [[ -n $(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY") ]]; then
+                say "refused: candidate $candidate has the verify hook $OVERLAY_LAND_VERIFY, the published line at its base $base does not; a hook is run only once published, so land it in a change judged by a hook the published line has"
+            else
+                say "refused: the published line at $base has no verify hook $OVERLAY_LAND_VERIFY (nor has candidate $candidate); nothing can judge the change"
+            fi
+            exit 80
+        fi
+        read -r hook_mode _ hook_oid _ <<<"$hook_entry"
+        say "verifying candidate=$candidate on snapshot ${snap}$gen with the verify hook $OVERLAY_LAND_VERIFY $hook_oid of base $base"
         # Exit status of this phase (train.go): 0 verified; 79 the project's
         # verify hook ran to its end and rejected the candidate (a verdict,
         # the only one); anything else is a failure of the pipeline around
@@ -253,8 +270,8 @@ if [[ ${1:-} == --phase ]]; then
         # snapshot. The build's output goes to stderr: stdout carries only
         # the published OID.
         "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
-            path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6 rejected=$7
-            shift 7
+            path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6 rejected=$7 hook_mode=$8 hook_oid=$9
+            shift 9
             # Check out the submodules of the tree in the current directory from
             # the service mirrors only (no network, no credentials): each
             # submodule URL is set to its mirror, recursively.
@@ -284,20 +301,34 @@ if [[ ${1:-} == --phase ]]; then
             git checkout -q --detach "$candidate"
             modules . ""
             test -z "$(git status --porcelain --ignore-submodules=none)"
+            # The published hook, outside the work tree (inside .git, so the
+            # tree stays the candidate'"'"'s), with its mode in the base: a hook
+            # not executable there is not run (126), as from the tree.
+            hooks=.git/overlay-land-hook
+            rm -rf "$hooks"
+            mkdir -p "$hooks/$(dirname "$verify")"
+            run=$hooks/$verify
+            if [ "$hook_mode" = 120000 ]; then
+                ln -s "$(git cat-file blob "$hook_oid")" "$run"
+            else
+                git cat-file blob "$hook_oid" > "$run"
+                [ "$hook_mode" != 100755 ] || chmod 755 "$run"
+            fi
             # The hook runs in a process group of its own (job control), so
             # a hook that kills its group does not take this wrapper along.
             set -m
-            PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$verify" "$@" &
+            PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$run" "$@" &
             hook=$!
             set +m
             status=0
             wait "$hook" || status=$?
+            rm -rf "$hooks"
             if [ "$status" -ge 1 ] && [ "$status" -le 125 ]; then
                 printf "overlay-land: verdict: the verify hook %s exited with status %d; candidate %s rejected\n" "$verify" "$status" "$candidate" >&2
                 exit "$rejected"
             elif [ "$status" -eq 126 ] || [ "$status" -eq 127 ]; then
                 printf "overlay-land: the verify hook %s could not be run (status %d: %s); not a verdict\n" "$verify" "$status" \
-                    "$([ "$status" -eq 127 ] && echo "missing from the tree, or its interpreter missing from the build" || echo "not executable, or its interpreter not executable")" >&2
+                    "$([ "$status" -eq 127 ] && echo "its interpreter missing from the build" || echo "not executable, or its interpreter missing or not executable")" >&2
                 exit 69
             elif [ "$status" -gt 128 ]; then
                 printf "overlay-land: the verify hook %s was killed by signal %d (SIG%s) and did not complete; not a verdict\n" \
@@ -313,7 +344,7 @@ if [[ ${1:-} == --phase ]]; then
                 printf "overlay-land: verdict: the verify hook %s left the tree dirty; candidate %s rejected\n" "$verify" "$candidate" >&2
                 exit "$rejected"
             }
-        ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" 79 "$@" &
+        ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" 79 "$hook_mode" "$hook_oid" "$@" &
         child=$!
         trap 'kill -TERM "$child" 2>/dev/null || true' TERM
         status=0
