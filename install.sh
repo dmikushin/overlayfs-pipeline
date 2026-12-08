@@ -183,9 +183,9 @@ else
         # checksum database, root's own build cache.
         "${sudo[@]}" GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             GOMODCACHE="$prefix/.gomodcache" GOCACHE="$prefix/.gocache" \
-            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o build-snapshotter .' build "$stage" "$ldflags"
+            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o build-snapshotter ./cmd/build-snapshotter' build "$stage" "$ldflags"
     else
-        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter . )
+        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter ./cmd/build-snapshotter )
     fi
     "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$stage/release"
     for file in "${files[@]}"; do

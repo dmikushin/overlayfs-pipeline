@@ -14,7 +14,7 @@ import (
 // none of the hook variable names is in the binary, and -version says so.
 func TestReleaseBinaryHasNoTestHooks(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "build-snapshotter")
-	build := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, "build-snapshotter/cmd/build-snapshotter")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("release build failed: %v\n%s", err, out)
 	}

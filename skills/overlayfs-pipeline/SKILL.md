@@ -24,8 +24,8 @@ The two share the canonical repository (`projects/<p>.git`), the control socket,
 ## Build and test
 
 ```sh
-GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter .   # OUT: any directory outside the checkout; test build for integration_test.py; install.sh builds the release without hooks
-GO111MODULE=on go test -count=1 .                                       # unit: mountinfo, dqblk, config nesting, lease retry
+GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter ./cmd/build-snapshotter   # OUT: any directory outside the checkout; test build for integration_test.py; install.sh builds the release without hooks
+GO111MODULE=on go test -count=1 ./...                                                                # unit: mountinfo, dqblk, config nesting, lease retry
 python3 integration_test.py OUT/build-snapshotter                     # every scenario: compose_* project files, review_* landing-side review regressions (review_w1 needs sudo for an /opt/overlayfs-pipeline-selftest-* prefix), worktree_* and review2_*..review5_* worktree mode with real FUSE mounts; about 10 min
 python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
 python3 integration_test.py BINARY -k land_adapter                      # one scenario
