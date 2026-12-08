@@ -450,14 +450,18 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			continue
 		}
 		if unprepared != nil {
-			l.log.Warn("prepare failed; not a verdict", "base", base, "error", unprepared)
 			// The refusal carries the adapter's own words (its conflict
 			// text and paths) after the confirmed cause, so the client reads
-			// what the change did not apply to, not a bare exit status.
+			// what the change did not apply to, not a bare exit status. The
+			// adapter's words go to the log record too, not only to the
+			// returned error: the request's process may end before the client
+			// reads its stderr (the transcript's delivery races the end), and
+			// the refusal must be in the audit log whatever happened (I2).
 			msg := fmt.Errorf("%w; the change was not verified (not a verdict of the project's verify check)", unprepared)
 			if prepareErr != "" {
 				msg = fmt.Errorf("%w; adapter overlay-land.sh phase prepare refused: %s", msg, prepareErr)
 			}
+			l.log.Warn("prepare failed; not a verdict", "base", base, "error", unprepared, "adapter", prepareErr)
 			return msg
 		}
 		if nohook != nil {
