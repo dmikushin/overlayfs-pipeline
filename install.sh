@@ -193,12 +193,18 @@ else
     cargo=$(PATH=$HOME/.cargo/bin:$PATH command -v cargo) ||
         { say "no cargo for user $(id -un) (looked in $HOME/.cargo/bin and PATH): $fork cannot be built; install a Rust toolchain (rustup) for this user"; exit 1; }
     forkbuild=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}/install-build/fuse-overlayfs-${fork_commit:0:12}
-    rm -rf "$forkbuild/src"
-    mkdir -p "$forkbuild/src"
-    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forkbuild/src"
-    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
-        { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
-    forkbin=$forkbuild/target/release/fuse-overlayfs
+    # Sources per invocation (concurrent installs of one commit must not
+    # delete each other's); the target directory is shared (cargo locks it)
+    # and the binary is copied out right after this invocation's build.
+    forksrc=$forkbuild/src.$$
+    rm -rf "$forksrc"
+    mkdir -p "$forksrc"
+    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forksrc"
+    ( cd "$forksrc" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
+        { rm -rf "$forksrc"; say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
+    rm -rf "$forksrc"
+    forkbin=$forkbuild/fuse-overlayfs.$$
+    cp -- "$forkbuild/target/release/fuse-overlayfs" "$forkbin"
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     trap '"${sudo[@]}" rm -rf "$stage"' EXIT
@@ -222,6 +228,7 @@ else
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$file" "$stage/release/$file"
     done
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
+    rm -f -- "$forkbin"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"
     "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"
