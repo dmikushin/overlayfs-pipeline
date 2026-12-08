@@ -432,9 +432,9 @@ MUTANTS = {
     # Third review of slice explain (owner's ruling A): no argv in the readable log, targets checked, decoded redaction.
     'x2_argv_inline': ('argv.go', '			return slog.Attr{Key: a.Key, Value: redactedArgv(list, ref, a.Key == "argv")}', '			return a', ['explain_redaction_and_history', 'go:TestRedactingHandler']),
     'x3_targets_unchecked': ('overlay-land.sh', '    [[ $target =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]{0,63}$ ]] && continue', '    continue', ['explain_redaction_and_history', 'compose_land']),
-    'x4_raw_text_redaction': ('explain.go', '		redactValue(r.fields, hide)\n', '', ['go:TestRequestSecrets', 'explain_redaction_and_history']),
-    'x4_project_mangled': ('argv.go', ' && a != project {', ' {', ['explain_redaction_and_history']),
-    'x5_utf8_cut_by_bytes': ('argv.go', '	for n > 0 && !utf8.RuneStart(s[n]) {\n		n--\n	}\n', '', ['explain_redaction_and_history', 'go:TestCommandRedaction']),
+    'x4_raw_text_redaction': ('explain.go', '		redactValue(r.fields, hide)\n', '		_ = hide\n', ['go:TestRequestSecrets', 'explain_redaction_and_history']),
+    'x4_project_mangled': ('argv.go', ' && a != project {', ' && (a != project || true) {', ['explain_redaction_and_history']),
+    'x5_utf8_cut_by_bytes': ('argv.go', '	for n > 0 && !utf8.RuneStart(s[n]) {', '	for n > 0 && false && !utf8.RuneStart(s[n]) {', ['explain_redaction_and_history', 'go:TestCommandRedaction']),
 }
 
 
