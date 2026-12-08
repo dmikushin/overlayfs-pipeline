@@ -57,4 +57,16 @@ elif mode == 'prune_after_add':
             subprocess.run(['git', '-C', self.repo, 'worktree', 'prune'], check=True)
         return orig(self, mp, lowers, upper)
     w.Client.mount = mount
+elif mode == 'prune_after_undelete_add':
+    # Same race for `undelete --discarded`: a prune right after its
+    # `git worktree add` (before the mount) must not drop the registration;
+    # the undelete's add must be locked (as create's is).
+    import subprocess
+    orig_add = w.Client.git
+    def git(self, *args, **kw):
+        r = orig_add(self, *args, **kw)
+        if args[:3] == ('worktree', 'add', '--no-checkout') and args[3] == '--detach':
+            subprocess.run(['git', '-C', self.repo, 'worktree', 'prune'], check=True)
+        return r
+    w.Client.git = git
 sys.exit(w.client_main(sys.argv[1:]))

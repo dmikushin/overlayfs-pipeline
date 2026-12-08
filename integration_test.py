@@ -10368,18 +10368,33 @@ def review_discard_undelete(tmp):
         assert len(_parked(f, 'd')) == 1
         r = f.wt('undelete', 'd', '--discarded')
         assert r.stdout.strip() == f'worktree={w}', r.stdout
-        assert f.status('d')['health'] == 'ok', f.status('d')
+        assert f.status('d')['health'] == 'ok' and f.status('d')['locked'] is True, f.status('d')  # locked from the add: no prune can take it
+        listing = f.git(f.user, 'worktree', 'list', '--porcelain')
+        block = next(b for b in listing.split('\n\n') if f'worktree {w}' in b)
+        assert 'locked' in block and 'overlay worktree managed by overlayfs-pipeline' in block, block
+        # The race itself: a prune right after the undelete's `git worktree add` leaves the registration.
+        w2 = _discard_setup(f, 'd2')
+        f.wt('remove', 'd2', '--discard')
+        r = wt_wrapped(f, 'prune_after_undelete_add', 'undelete', 'd2', '--discarded')
+        assert r.returncode == 0, (r.stdout[-300:], r.stderr[-400:])
+        assert f.status('d2')['health'] == 'ok' and f.status('d2')['locked'] is True, f.status('d2')
+        assert str(f.path('d2')) in f.git(f.user, 'worktree', 'list', '--porcelain')
+        print('PASS: a prune right after the undelete\'s `worktree add` leaves the registration (added locked)', flush=True)
         after = f.git(w, 'status', '--porcelain')
         assert after == before and 'A  staged.txt' in after and ' M top.txt' in after and '?? untracked.txt' in after, (before, after)
         assert f.git(w, 'rev-parse', 'HEAD') == head and (w / 'untracked.txt').read_text() == 'work of d\n'
         assert f.wt('undelete', 'd', 'gone.txt').stdout.split() == ['gone.txt'] and (w / 'gone.txt').read_text() == 'trash me\n'
         assert not _parked(f, 'd') and not (f.uppers / 'd/discard').exists(), list((f.uppers / 'd').iterdir())
-        assert not [l for l in f.wt('ls').stdout.splitlines() if '"discarded"' in l]
         assert f.p.status()['discarded_bytes'] == 0
         print('PASS: undelete --discarded: uncommitted files, index state (staged/unstaged/untracked), HEAD and trash restored', flush=True)
         r = f.wt('undelete', 'd', '--discarded', check=False)
         assert r.returncode != 0 and 'no discarded worktree d' in r.stderr, r.stderr
         f.wt('remove', 'd', '--discard')
+        f.wt('remove', 'd2', '--discard')
+        # A parked discard is reaped only after discard_hours and a maintenance sweep
+        # (review_discard_expiry): it is listed and counted, not silently gone.
+        assert [json.loads(l) for l in f.wt('ls').stdout.splitlines() if '"discarded"' in l]
+        assert f.p.status()['discarded_bytes'] > 0
     finally:
         f.finish()
 
