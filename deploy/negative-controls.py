@@ -885,6 +885,9 @@ MUTANTS = {
     # Slice messages, item 1 (I2): a prepare conflict must carry the adapter's
     # own conflict text and paths to the client, not a bare exit status.
     'msg1_prepare_stderr_dropped': ('train.go', '\t\t\t\tmsg = fmt.Errorf("%w; adapter overlay-land.sh phase prepare refused: %s", msg, prepareErr)', '\t\t\t\t_ = prepareErr', ['messages_prepare_conflict_paths']),
+    # Slice messages, item 2 (I2): a client-side git failure names the directory
+    # it ran in and quotes git's own stderr.
+    'msg2_git_stderr_not_quoted': ('project.go', 'return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("client: git %s in %s failed: %w; git said: %s", strings.Join(args, " "), where, err, strings.TrimSpace(errbuf.String()))', 'return "", "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)', ['messages_client_git_stderr']),
 }
 
 

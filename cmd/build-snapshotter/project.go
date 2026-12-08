@@ -758,6 +758,29 @@ func capture(ctx context.Context, argv []string) (string, error) {
 	return out.String(), err
 }
 
+// gitOutputStderr is gitOutput with git's own stderr captured: a client-side
+// failure names the operation, the directory it ran in and what git said (I2),
+// instead of git's words going to the client's stderr unattributed.
+func gitOutputStderr(dir string, args ...string) (string, string, error) {
+	cmd := sessionCommand("git", args...)
+	cmd.Dir = dir
+	var errbuf bytes.Buffer
+	cmd.Stderr = &errbuf
+	out, err := cmd.Output()
+	if err != nil {
+		cwd, cerr := os.Getwd()
+		if cerr != nil {
+			cwd = "unreadable: " + cerr.Error()
+		}
+		where := dir
+		if where == "" {
+			where = cwd
+		}
+		return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("client: git %s in %s failed: %w; git said: %s", strings.Join(args, " "), where, err, strings.TrimSpace(errbuf.String()))
+	}
+	return strings.TrimSpace(string(out)), strings.TrimSpace(errbuf.String()), nil
+}
+
 func gitOutput(dir string, args ...string) (string, error) {
 	cmd := sessionCommand("git", args...)
 	cmd.Dir, cmd.Stderr = dir, os.Stderr
@@ -871,7 +894,7 @@ func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, 
 	if info["repo"] == "" || info["ref"] == "" {
 		return "", nil, nil, fmt.Errorf("client: project %s did not name its repository and ref (got %q)", name, text)
 	}
-	commit, err := gitOutput("", "rev-parse", "--verify", rev+"^{commit}")
+	commit, _, err := gitOutputStderr("", "rev-parse", "--verify", rev+"^{commit}")
 	if err != nil {
 		return "", nil, nil, err
 	}

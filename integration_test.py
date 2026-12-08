@@ -14960,7 +14960,7 @@ def messages_client_git_stderr(tmp):
     (elsewhere / 'not-a-repository').mkdir(parents=True)
     r = f.run_land(f.main(), 'src/a.c', cwd=elsewhere / 'not-a-repository')
     assert r.returncode != 0, r.stderr
-    assert f'client worktree.py: resolving the commit to land in {elsewhere / "not-a-repository"}' in r.stderr, r.stderr[-800:]
+    assert f'client: git rev-parse --verify {f.main()}^{{commit}} in {elsewhere / "not-a-repository"}' in r.stderr, r.stderr[-800:]
     assert 'not a git repository' in r.stderr, ('git\'s own stderr is not in the refusal', r.stderr[-800:])
     print('PASS: a client failure before its request names the operation, the directory it ran in and git\'s own stderr', flush=True)
     f.d.stop()
