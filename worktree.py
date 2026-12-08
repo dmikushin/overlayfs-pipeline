@@ -4200,11 +4200,11 @@ class Client:
                 if only is not None and name not in only:
                     continue  # another repository's (reap_owner)
                 wt = self.wt_path(name)
-                if self.report_invalid_name(name, out):
-                    continue
-                if apply:
-                    self.report_trash(name)
+                if apply and not name_problem(name):
+                    self.report_trash(name)  # a legacy name is refused by the service
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
+                    continue
+                if self.report_invalid_name(name, out):
                     continue
                 try:
                     self.name_lock(name, 0)
@@ -4256,6 +4256,8 @@ class Client:
             # A mounted worktree the service does not hold on its chain (its
             # record was lost or rebuilt from the mounts alone): registered
             # again, so no mount stays unattributed past one reaper pass.
+            if name_problem(name):
+                continue  # a legacy name (names): the service refuses it; reported by report_invalid_name
             m = self.meta(name)
             e = mine.get(name)
             if (m is None or (e is not None and e.get('chain') == m.get('chain'))
