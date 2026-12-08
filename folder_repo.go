@@ -261,7 +261,7 @@ func linkSubmodules(r *folderRecord) error {
 		// sandbox and in the engine's views alike (measured: an absolute
 		// <path_in_container>/<path> made the engine's `git add -A` fail
 		// in its view, "must be run in a work tree").
-		cmd := exec.Command("git", "config", "-f", filepath.Join(gd, "config"), "--unset-all", "core.worktree")
+		cmd := sessionCommand("git", "config", "-f", filepath.Join(gd, "config"), "--unset-all", "core.worktree")
 		cmd.Env = folderGitEnv(r.Repo)
 		if out, err := cmd.CombinedOutput(); err != nil && cmd.ProcessState.ExitCode() != 5 {
 			return fmt.Errorf("folder repository: unset core.worktree of module %s: %w: %s", rel, err, out)

@@ -77,7 +77,7 @@ func (c *Config) forkMounts(mounts []mount.Mount) ([]mount.Mount, error) {
 // mountFork runs the fork, which mounts at TARGET and daemonizes once the
 // mount is usable; its exit status is the mount's.
 func mountFork(m mount.Mount, target string) error {
-	cmd := exec.Command(m.Source, "-o", strings.Join(m.Options, ","), target)
+	cmd := sessionCommand(m.Source, "-o", strings.Join(m.Options, ","), target)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Dir = "/"
 	if err := cmd.Run(); err != nil {
@@ -153,7 +153,7 @@ func (f *forkFiles) mount(target string) error {
 		return fmt.Errorf("mount worker: make %s shared for the verification folder: %w", target, err)
 	}
 	cmd := exec.Command(workerBinary, "fork-mount-helper", target, strings.Join(f.options, ","))
-	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS, Setsid: true}
 	cmd.Stdout, cmd.Stderr, cmd.Dir = os.Stderr, os.Stderr, "/"
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("mount worker: the fork did not mount the verification folder at %s: %w", target, err)

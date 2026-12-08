@@ -29,7 +29,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -140,7 +139,7 @@ func listenAgent(r *folderRecord) (*net.UnixListener, error) {
 		ln.Close()
 		return nil, err
 	}
-	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:rw", r.OwnerUID), path).CombinedOutput(); err != nil {
+	if out, err := sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:rw", r.OwnerUID), path).CombinedOutput(); err != nil {
 		ln.Close()
 		return nil, fmt.Errorf("setfacl on %s: %w: %s", path, err, out)
 	}

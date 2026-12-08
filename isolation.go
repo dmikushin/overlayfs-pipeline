@@ -158,7 +158,7 @@ func (c *Config) isolation() *isolation {
 		}
 		// A verification folder (verify, exec) gets each cache volume as a
 		// read-only lower with a private upper (design C6, A8): the build
-		// writes its cache as usual (ccache works), and nothing that code in
+		// writes its caches as usual and reads its own writes back, and nothing that code in
 		// a verification writes (the candidate's build, the client's exec
 		// command) reaches the shared directory a later verdict reads. Only
 		// the seed (`up`) writes the shared cache volumes.

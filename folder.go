@@ -1214,7 +1214,7 @@ func folderUnitCommand(command string, args []string) error {
 	case "settle":
 		// A rollback: the private mounts and scratch of a killed job go.
 		for _, m := range []string{"view", "mnt"} {
-			_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), m)).Run()
+			_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), m)).Run()
 		}
 		for _, dir := range []string{r.scratch(), r.planDir() + ".tmp", r.planDir()} {
 			if err := os.RemoveAll(dir); err != nil {
@@ -1265,7 +1265,7 @@ func folderDirs(r *folderRecord) error {
 	if err := os.Mkdir(r.Parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent).CombinedOutput(); err != nil {
+	if out, err := sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent).CombinedOutput(); err != nil {
 		return fmt.Errorf("folder: setfacl on %s: %w: %s", r.Parent, err, out)
 	}
 	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
@@ -1279,7 +1279,7 @@ func folderDirs(r *folderRecord) error {
 	if err := os.Mkdir(r.RepoParent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.RepoParent).CombinedOutput(); err != nil {
+	if out, err := sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.RepoParent).CombinedOutput(); err != nil {
 		return fmt.Errorf("folder: setfacl on %s: %w: %s", r.RepoParent, err, out)
 	}
 	if err := os.Mkdir(r.RepoMount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
@@ -1393,7 +1393,7 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	if r.SentObjects != "" {
 		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
 	}
-	cmd := exec.Command("/usr/bin/python3", args...)
+	cmd := sessionCommand("/usr/bin/python3", args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }
@@ -1418,11 +1418,11 @@ func killOnceClaim(point string) bool {
 
 func folderRemove(r *folderRecord) error {
 	// A mount left behind (a daemon killed without its unit) is detached first.
-	_ = exec.Command("fusermount3", "-u", "-z", r.Mount).Run()
-	_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "view")).Run()
-	_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "mnt")).Run()
+	_ = sessionCommand("fusermount3", "-u", "-z", r.Mount).Run()
+	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "view")).Run()
+	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "mnt")).Run()
 	if r.RepoMount != "" {
-		_ = exec.Command("fusermount3", "-u", "-z", r.RepoMount).Run()
+		_ = sessionCommand("fusermount3", "-u", "-z", r.RepoMount).Run()
 	}
 	if err := os.RemoveAll(r.Store); err != nil {
 		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
