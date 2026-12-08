@@ -7684,6 +7684,148 @@ def review_r3_remove_unmounted(tmp):
         f.finish()
 
 
+def _engine_refs(f, name):
+    out = f.git(f.canonical, 'for-each-ref', '--format=%(refname) %(objectname)',
+                f'refs/overlayfs-pipeline/worktrees/{name}/HEAD', f'refs/overlayfs-pipeline/worktrees/{name}/branch/',
+                f'refs/overlayfs-pipeline/worktrees/{name}/refs/')
+    return dict(l.split() for l in out.splitlines())
+
+
+def _admin_of(wt):
+    return Path((Path(wt) / '.git').read_text().split('gitdir:', 1)[1].strip())
+
+
+@scenario
+def review_gs_restore_admin_deleted(tmp):
+    """Red team #8: the git state of a worktree (HEAD, index, reflog, refs/worktree/*) lives in the deletable admin directory <repo>/.git/worktrees/<id>. The engine keeps refs/overlayfs-pipeline/worktrees/<name>/{HEAD,branch/*,refs/worktree/*} in the canonical repository (create, remove, recover, the 60 s mount watcher); after the admin directory is deleted by hand `worktree restore NAME` rebuilds it: HEAD, branch and refs/worktree/* are back, the worktree is usable and listed as restored-from-engine-refs, and a commit made after the last engine update is reported as lost."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        a = f.path('a')
+        assert _engine_refs(f, 'a').get('refs/overlayfs-pipeline/worktrees/a/HEAD') == f.base, _engine_refs(f, 'a')
+        f.git(a, 'checkout', '-q', '-b', 'feat')
+        (a / 'one.txt').write_text('one\n')
+        f.git(a, 'add', 'one.txt')
+        f.git(a, 'commit', '-q', '-m', 'one')
+        c1 = f.git(a, 'rev-parse', 'HEAD')
+        f.git(a, 'update-ref', 'refs/worktree/keep', c1)
+        f.wt('reap', '--mounts-only', '--apply')  # the periodic moment
+        refs = _engine_refs(f, 'a')
+        assert refs.get('refs/overlayfs-pipeline/worktrees/a/HEAD') == c1 and \
+            refs.get('refs/overlayfs-pipeline/worktrees/a/refs/worktree/keep') == c1 and \
+            refs.get('refs/overlayfs-pipeline/worktrees/a/branch/refs/heads/feat') == c1, refs
+        (a / 'wip.txt').write_text('uncommitted\n')
+        shutil.rmtree(_admin_of(a))
+        assert subprocess.run(['git', '-C', a, 'status'], capture_output=True).returncode != 0
+        r = f.wt('restore', 'a')
+        rec = json.loads(r.stdout.splitlines()[-1])
+        assert f.git(a, 'rev-parse', 'HEAD') == c1 and f.git(a, 'symbolic-ref', 'HEAD') == 'refs/heads/feat' and \
+            f.git(a, 'rev-parse', 'refs/worktree/keep') == c1, (rec, f.git(a, 'rev-parse', 'HEAD'))
+        assert f.git(a, 'status', '--porcelain') == '?? wip.txt', f.git(a, 'status', '--porcelain')
+        assert rec['lost'] == [], rec
+        f.git(a, 'add', 'wip.txt')
+        f.git(a, 'commit', '-q', '-m', 'after restore')
+        st = f.status('a')
+        assert st['health'] == 'restored-from-engine-refs', st
+        print('PASS: admin dir deleted -> restore brings back HEAD, branch, refs/worktree/*; usable; listed restored-from-engine-refs', flush=True)
+        # Detached HEAD: a commit after the last engine update is only in the
+        # deleted admin directory -> reported as lost (and kept by a lost ref).
+        f.wt('create', 'b')
+        b = f.path('b')
+        (b / 'two.txt').write_text('two\n')
+        f.git(b, 'add', 'two.txt')
+        f.git(b, 'commit', '-q', '-m', 'two')
+        c2 = f.git(b, 'rev-parse', 'HEAD')
+        f.wt('reap', '--mounts-only', '--apply')
+        assert _engine_refs(f, 'b').get('refs/overlayfs-pipeline/worktrees/b/HEAD') == c2, _engine_refs(f, 'b')
+        (b / 'three.txt').write_text('three\n')
+        f.git(b, 'add', 'three.txt')
+        f.git(b, 'commit', '-q', '-m', 'three')
+        c3 = f.git(b, 'rev-parse', 'HEAD')
+        shutil.rmtree(_admin_of(b))
+        rec = json.loads(f.wt('restore', 'b').stdout.splitlines()[-1])
+        assert f.git(b, 'rev-parse', 'HEAD') == c2, rec
+        assert c3 in rec['lost'], rec
+        assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{c3[:12]}') == c3
+        f.wt('remove', 'a', '--discard')
+        assert _engine_refs(f, 'a') == {}, _engine_refs(f, 'a')
+        print('PASS: a commit made after the last engine update is reported lost and kept as refs/overlayfs-pipeline/lost/b/<oid12>', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_orphan_discard_in_use(tmp):
+    """Red team #2/#6: orphan-discard took no lock and checked nothing: a parked orphan that is mounted (as upperdir) or held by a process is deleted under it. It is refused (75) while mounted or held, and discarded once free."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        orphan = f.uppers / 'z.orphan-1'
+        (orphan / 'upper').mkdir(parents=True)
+        (orphan / 'work').mkdir()
+        (orphan / 'upper' / 'work.txt').write_text('precious\n')
+        (orphan / 'meta.json').write_text(json.dumps({'name': 'z'}))
+        low, mp = f.tmp / 'olow', f.tmp / 'omp'
+        low.mkdir()
+        mp.mkdir()
+        subprocess.run([WT_FUSE, '-o', f'lowerdir={low},upperdir={orphan / "upper"},workdir={orphan / "work"}', mp], check=True)
+        r = f.wt('orphan-discard', 'z.orphan-1', check=False)
+        assert r.returncode == 75 and (orphan / 'upper' / 'work.txt').exists(), (r.returncode, r.stderr[-300:])
+        subprocess.run(['fusermount3', '-u', mp], check=True)
+        wait_for(lambda: fuse_pid(mp) is None, 'orphan mount daemon did not exit', 30)
+        holder = subprocess.Popen(['sleep', '600'], cwd=orphan / 'upper')
+        try:
+            r = f.wt('orphan-discard', 'z.orphan-1', check=False)
+            assert r.returncode == 75 and (orphan / 'upper' / 'work.txt').exists(), (r.returncode, r.stderr[-300:])
+        finally:
+            holder.kill()
+            holder.wait()
+        f.wt('orphan-discard', 'z.orphan-1')
+        assert not orphan.exists()
+        print('PASS: orphan-discard refuses (75) while the orphan is mounted or held, discards it once free', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_unregister_mounted(tmp):
+    """Red team #10: `wtchain -op unregister` through the socket dropped a mounted worktree from the registry (its layers then become collectable). It is refused (75) while the worktree is mounted on its chain; `worktree remove` still unregisters."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        r = f.d.client('wtchain', '-project', f.name, '-op', 'unregister', '-name', 'a')
+        assert r.returncode == 75, (r.returncode, r.stderr[-300:])
+        assert [e for e in f.chain('list') if e['name'] == 'a'], f.chain('list')
+        f.wt('remove', 'a')
+        assert not [e for e in f.chain('list') if e['name'] == 'a'], f.chain('list')
+        print('PASS: unregister of a mounted worktree is refused (75); remove unregisters', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_engine_ref_names(tmp):
+    """Engine refs refs/overlayfs-pipeline/worktrees/<name>/... never collide: names with a dot-prefixed or reserved component, a reserved suffix or an invalid ref name are refused, and the refs read for `a` never include those of `a/b`."""
+    wt = _wtmod()
+    for bad in ('.a', 'a/.b', 'a/HEAD', 'a/refs', 'a/branch', 'z.orphan-1', 'z.reaping-3', 'z.rechain', 'a..b', 'a.lock', 'a//b', 'a b'):
+        try:
+            wt.engine_ref_base(bad)
+        except wt.WtError:
+            continue
+        raise AssertionError(f'{bad!r} accepted')
+    assert wt.engine_ref_base('a') == 'refs/overlayfs-pipeline/worktrees/a'
+    repo = Path(tmp) / 'r.git'
+    subprocess.run(['git', 'init', '-q', '--bare', repo], check=True)
+    env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
+    tree = subprocess.run(['git', '-C', repo, 'mktree'], input='', capture_output=True, text=True, check=True).stdout.strip()
+    c = subprocess.run(['git', '-C', repo, 'commit-tree', tree, '-m', 'x'], capture_output=True, text=True, check=True, env=env).stdout.strip()
+    for n, leaf in (('a', 'HEAD'), ('a', 'refs/worktree/x'), ('a/b', 'HEAD'), ('a/b', 'refs/worktree/y'), ('a/b', 'branch/refs/heads/m')):
+        subprocess.run(['git', '-C', repo, 'update-ref', f'{wt.engine_ref_base(n)}/{leaf}', c], check=True)
+    assert wt.read_engine_refs(str(repo), 'a') == {'HEAD': c, 'refs/worktree/x': c}, wt.read_engine_refs(str(repo), 'a')
+    assert wt.read_engine_refs(str(repo), 'a/b') == {'HEAD': c, 'refs/worktree/y': c, 'branch/refs/heads/m': c}
+    print('PASS: reserved and invalid names refused; engine refs of a and a/b are disjoint', flush=True)
+
+
 @scenario
 def review_p1_refused_build_unmarked(tmp):
     """gpt P1: a layer build refused by its space admission is no killed operation: it leaves no store-op mark, so the next recover verifies nothing (it re-verified every chain under the lock after each refused extend)."""
