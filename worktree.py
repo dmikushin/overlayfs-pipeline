@@ -1706,18 +1706,25 @@ class Client:
         return None
 
     def detach_and_wait(self, wt, timeout=30, journaled=None):
-        """Lazy detach, then wait on the daemon's pidfd: a fuse daemon unmounts
+        """Unmount, then wait on the daemon's pidfd: a fuse daemon unmounts
         its mountpoint BY PATH when it exits, so a new mount made at the same
         path before the old daemon is gone is torn down by it (measured
-        2026-12-03 23:34).  The detach propagates to peer copies in other
-        namespaces; only a busy copy keeps the daemon alive."""
+        2026-12-03 23:34).  The unmount propagates to peer copies in other
+        namespaces; a private copy keeps the daemon alive.
+        Not lazy (-z): every caller refused the users it found, and an idle
+        copy elsewhere never makes a plain unmount fail (measured 2026-12-08
+        10:29), so EBUSY is a user that arrived after that check or one it
+        cannot see: refused, the mount stays (holders_cross_ns, remount at
+        `remount-checked`; mutant wt_no_lazy_detach)."""
         pid = self.daemon_of(wt)
         pidfd = os.pidfd_open(pid) if pid else None
-        p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
+        p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
         if p.returncode:
             if pidfd is not None:
                 os.close(pidfd)
-            raise WtError(f'unmount of {wt} failed: {p.stderr.strip()}')
+            held = self.in_use(wt)
+            raise Refusal(f'{wt} is in use{" by " + ", ".join(held) if held else ""} (unmount: {p.stderr.strip()}); '
+                          'it stays mounted')
         if pidfd is not None:
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
@@ -2716,7 +2723,7 @@ class Client:
     @holding_name_lock(60)
     def remount(self, name, rechain=False):
         """Serve a mounted worktree with the configured fuse-overlayfs (wt's
-        remount): detach lazily, wait for the old daemon's exit, mount again over
+        remount): unmount, wait for the old daemon's exit, mount again over
         the same layers, and prove that git sees the same state."""
         m = self.meta(name)
         if m is None:
@@ -2737,6 +2744,7 @@ class Client:
         if old_exe and os.path.realpath(old_exe) == os.path.realpath(exe):
             return f'already served by {exe}'
         before = self.snapshot(wt, self.git)
+        test_barrier(name, 'remount-checked')  # test hook: a user arriving after the check
         self.detach_and_wait(wt)
         self.mount(wt, m['lowers'], self.upper_dir(name))
         after = self.snapshot(wt, self.git)

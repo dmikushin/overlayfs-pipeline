@@ -4254,6 +4254,37 @@ def holders_cross_ns(tmp):
         holders.remove(late)
         f.wt('remove', 'hrace', '--discard')
         print('PASS: a user arriving after the holder check: the plain unmount refuses, mount, lock and upper stay', flush=True)
+        # The same at remount (detach_and_wait): a user arriving after remount's
+        # check keeps the old mount; a lazy detach would take it from under it.
+        f.wt('create', 'hrem')
+        wt = f.path('hrem')
+        other = f.tmp / 'fuse-copy-hrem' / 'fuse-overlayfs'
+        other.parent.mkdir()
+        shutil.copy2(os.path.realpath(WT_FUSE), other)
+        barrier = f.tmp / 'barrier-hrem'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'remount', 'hrem'],
+                                env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier), OVERLAYFS_PIPELINE_FUSE=str(other)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = None
+        old_daemon = fuse_pid(wt)
+        while proc.poll() is None:
+            for reached in barrier.glob('*.reached'):
+                key = reached.name[:-len('.reached')]
+                if key == 'hrem.remount-checked' and late is None:
+                    late = foreign_holder('unchanged', f'cd {wt} && exec sleep 600')
+                    holders.append(late)
+                (barrier / (key + '.release')).touch()
+            time.sleep(0.05)
+        out, err = proc.communicate()
+        assert late is not None and proc.returncode == 1 and f'{late.pid}:' in out and 'stays mounted' in out, (proc.returncode, out[-400:], err[-200:])
+        assert Client_mount_state(wt) == 'mounted' and fuse_pid(wt) == old_daemon, 'a refused remount took the mount away'
+        assert foreign_write(late, f'{wt}/still.txt').returncode == 0 and (f.uppers / 'hrem/upper/still.txt').exists()
+        late.kill()
+        late.wait()
+        holders.remove(late)
+        f.wt('remove', 'hrem', '--discard')
+        print('PASS: a user arriving after remount\'s check: the plain unmount refuses, the old mount keeps serving it', flush=True)
         f.wt('create', 'hplain')
         f.wt('remove', 'hplain')
         assert not os.path.exists(f.path('hplain')) and not (f.uppers / 'hplain').exists()
