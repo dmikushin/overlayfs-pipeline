@@ -628,6 +628,8 @@ func TestSettingsAreDocumented(t *testing.T) {
 	slices.Sort(problems)
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
 
 // flagValue reads name/value pairs: a flag's value is never read as a flag
 // name, booleans take no value, and parsing stops at the first non-flag.

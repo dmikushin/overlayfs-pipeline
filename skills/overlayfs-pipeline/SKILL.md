@@ -57,15 +57,6 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 `user_quota=auto` reads the caller's quota with `quotactl_fd(2)` on the backend filesystem when its mount has a quota option (per-mount or super options), `required` always reads it; both fail closed if the read fails or is meaningless. The effective limit is the smaller non-zero of the soft and hard block limits. A reply with no limit and no accounted space is treated as meaningless, not unlimited: bcachefs without quota answers success with an all-zero dqblk (measured). `max_backend_bytes` caps the snapshotter's own usage accounting (0 disables it); it scans active uppers on every admission, measured at about 0.85 s for an active build holding 200,000 files (4 µs per file), so keep it off on hosts whose quota already bounds the backend.
 
-Settings with a default when absent or 0 (`config.go`, `project.go`):
-
-- `default_reservation_bytes` (default 1 GiB): the space reservation of a landing or exec whose kind was never measured for its project, when the warm tree is smaller or unknown (B3); the job's cgroup `memory.max` is Q times its reservation. A measurement never lowers a reservation below it.
-- `default_worktree_reservation_bytes` (default 256 MiB): the same for a worktree never measured for its project; a worktree stays booked from its create until it is unregistered, so this is per registered worktree.
-- `maintenance_interval_seconds` (default 300; negative is rejected): the cadence of the serving process's background sweep (`maintenance.go`), besides the admission-driven sweeps of `maintenance_every`.
-- `max_clients_per_uid` (default min(64, `max_clients`); larger values are capped at `max_clients`; negative is rejected): how many unread connections and how many running requests one peer uid holds at once; beyond it that uid is refused with 75 "busy", so one client cannot make the service answer "busy" to every other.
-- `read_only_clients` (default 16; negative is rejected): a pool kept beside `max_clients` for the read-only commands (`status ps logs config list head project`), so they answer while every other slot is taken.
-- `worktree.shadow_worktree_max_bytes` (project file, a size such as `256M`; default 256 MiB): the cap of one worktree's shadow (R8: its changes and index in the private repository); a larger shadow is refused whole, never truncated.
-
 ## Commands
 
 | Command | Purpose |
