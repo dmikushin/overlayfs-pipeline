@@ -628,7 +628,7 @@ MUTANTS = {
     'rs_refs_after_unregister': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            shutil.rmtree(admin)', '        if admin is not None:\n            shutil.rmtree(admin)\n        refs = []\n        if False:\n            pass', ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
     'rs_no_worktree_refs': ('worktree.py', "        cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()\n", "", ['removesafe_lost_refs_every_path', 'removesafe_lost_refs_reftable']),
     'rs_trash_not_work': ('worktree.py', "            work = self.trash_work_at(os.path.join(aside, 'trash'))", "            work = ''", ['removesafe_trash_is_work']),
-    'rs_no_freeze': ('worktree.py', "            self.remove_frozen(name, 'manual')\n            return\n", "", ['removesafe_frozen_decision']),
+    'rs_no_freeze': ('worktree.py', "            try:\n                self.remove_frozen(name, 'manual')\n            finally:\n                os.remove(journal)\n            return\n", "", ['removesafe_frozen_decision']),
     # Integration: removesafe's holders_any_ns is replaced by holders' in_use (one check, any namespace).
     'rs_foreign_ns_ignored': ('worktree.py', '            held = self.in_use(wt, upper, dev)\n            if held:', '            held = []\n            if held:', ['removesafe_frozen_decision']),
     'rs_repo_unchecked': ('worktree.py', "        if recorded and os.path.realpath(recorded) != os.path.realpath(self.repo):", "        if False:", ['removesafe_recorded_repo']),
@@ -744,6 +744,12 @@ MUTANTS = {
     'r4c_orphan_listed_while_discarding': ('worktree.py', '                      and not self.discarding(os.path.join(self.uppers, n)))', '                      )', ['review_r4_client_settle_kills']),
     'r4c_selftest_not_swept': ('worktree.py', '        done = self.sweep_selftests()\n', '        done = []\n', ['review_r4_client_settle_kills']),
     'r4c_stray_rollback_not_settled': ('worktree.py', '                    out.append(self.recover_import(name))\n', '                    pass\n', ['review_r4_client_settle_kills']),
+    # Restores per project, supervised, bounded, cancelled by up (slice restore).
+    'rst_restores_serial': ('storeloss.go', "		err := superviseRestore(rctx, cfg, name)", "		for blocked := true; blocked; time.Sleep(50 * time.Millisecond) {\n			restorer.Lock()\n			blocked = false\n			for n, o := range restorer.state {\n				blocked = blocked || (n < name && o.running)\n			}\n			restorer.Unlock()\n		}\n		err := superviseRestore(rctx, cfg, name)", ['review_r7_restore_independent', 'review_r7_restore_lifecycle']),
+    'rst_no_deadline': ('storeloss.go', "	tctx, cancel := context.WithTimeout(ctx, cfg.restoreTimeout())", "	tctx, cancel := context.WithCancel(ctx)", ['review_r7_restore_independent']),
+    'rst_outlives_daemon': ('storeloss.go', "	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}", "	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}", ['review_r7_restore_independent']),
+    'rst_seed_not_stopped': ('storeloss.go', "	case <-ctx.Done():\n		_ = cmd.Process.Kill()", "	case <-make(chan struct{}):\n		_ = cmd.Process.Kill()", ['review_r7_restore_independent']),
+    'rst_up_no_takeover': ('daemon.go', "			takeOverRestore(name)\n", "", ['review_r7_restore_independent']),
 }
 
 

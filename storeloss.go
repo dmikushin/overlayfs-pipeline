@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"slices"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -523,6 +526,10 @@ type restoreState struct {
 	failed   string    // the last restore's own error
 	attempts int       // restores started in this series
 	next     time.Time // a failed restore is retried from then on
+	// While it runs: cancel ends it (an operator's up takes over), done
+	// closes when it has ended and its supervisor is gone.
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type restoreRecord struct {
@@ -594,8 +601,36 @@ func forgetRestore(cfg *Config, name string) {
 var restorer = struct {
 	sync.Mutex
 	state map[string]*restoreState
-	self  string
-}{state: map[string]*restoreState{}}
+	// takenOver: an operator's up runs for the project after cancelling
+	// its restore; no restore starts until it has ended.
+	takenOver map[string]bool
+	self      string
+}{state: map[string]*restoreState{}, takenOver: map[string]bool{}}
+
+// takeOverRestore is an operator's up for the project: a restore of it that
+// runs is cancelled (its supervisor's whole PID namespace ends) and waited
+// for, so the up gets the up lock; no restore of it starts until
+// releaseTakeOver. Other projects are not touched.
+func takeOverRestore(name string) {
+	restorer.Lock()
+	restorer.takenOver[name] = true
+	s := restorer.state[name]
+	if s == nil || !s.running {
+		restorer.Unlock()
+		return
+	}
+	cancel, done := s.cancel, s.done
+	restorer.Unlock()
+	logger.Warn("up takes over the project's restore; cancelling it", "project", name)
+	cancel()
+	<-done
+}
+
+func releaseTakeOver(name string) {
+	restorer.Lock()
+	delete(restorer.takenOver, name)
+	restorer.Unlock()
+}
 
 // gateReason is why a gated request to the project is refused now ("" when
 // it is not): a restore running or failed.
@@ -716,11 +751,13 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		s = &restoreState{since: time.Now()}
 		restorer.state[name] = s
 	}
-	if s.running {
+	if s.running || restorer.takenOver[name] {
 		restorer.Unlock()
 		return
 	}
-	s.running = true
+	rctx, cancel := context.WithCancel(ctx)
+	s.running, s.cancel, s.done = true, cancel, make(chan struct{})
+	done := s.done
 	s.attempts++
 	_ = persistRestore(cfg, name, s)
 	attempt := s.attempts
@@ -729,15 +766,15 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 	showRuntime(cfg, name, "restoring", missing)
 	logger.Warn("restoring the project's runtime (restart policy)", "project", name, "missing", missing, "attempt", attempt)
 	go func() {
-		// One restore at a time (after a whole store loss every project
-		// needs one; they would compete for space and CPU). The seed itself
-		// runs the adapter's build, which goes through admission like any.
-		restoreSlot <- struct{}{}
-		err := restoreProject(ctx, cfg, name)
-		<-restoreSlot
+		// Each project's restore on its own: a stuck one gates only its
+		// project. The seed runs the adapter's build, which goes through
+		// admission like any.
+		defer close(done)
+		defer cancel()
+		err := superviseRestore(rctx, cfg, name)
 		restorer.Lock()
-		s.running = false
-		if errors.Is(err, errUpBusy) {
+		s.running, s.cancel = false, nil
+		if errors.Is(err, errUpBusy) || ctx.Err() != nil {
 			delete(restorer.state, name)
 			restorer.Unlock()
 			return
@@ -764,8 +801,74 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 
 var errUpBusy = errors.New("an up, down or restore holds the project")
 
-// restoreSlot lets one restore run at a time.
-var restoreSlot = make(chan struct{}, 1)
+// restoreBusyLine is what `restore-runtime` prints (exit 75) when an up,
+// down or restore holds the project.
+const restoreBusyLine = "restore-runtime: the project's up lock is held"
+
+// superviseRestore runs the project's restore (`restore-runtime`) under a
+// request supervisor, as a client request runs: the seed and everything it
+// starts live in the supervisor's PID namespace. The supervisor gets
+// SIGKILL when this daemon thread dies (parent-death signal), so a daemon
+// killed outright leaves no seed and no up lock behind; at
+// restore_timeout_seconds, or when ctx ends (an up takes over, the daemon
+// stops), it gets SIGTERM and kills the namespace after
+// cleanup_timeout_seconds. Returns the restore's own error.
+func superviseRestore(ctx context.Context, cfg *Config, name string) error {
+	tctx, cancel := context.WithTimeout(ctx, cfg.restoreTimeout())
+	defer cancel()
+	cmd := exec.CommandContext(tctx, restorer.self, "request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), "0",
+		restorer.self, "restore-runtime", "-config", cfg.path, "-project", name)
+	cmd.Env = append(scrubEnv(os.Environ()), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = cfg.cleanupTimeout() + 5*time.Second
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL} // see TestSpawnsLeadSessions
+	// Pdeathsig fires when the creating OS thread exits; keep it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	err := cmd.Run()
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	last := lines[len(lines)-1]
+	if text := strings.TrimSpace(errOut.String()); text != "" {
+		logger.Info("restore output", "project", name, "stderr", tail(text, 2000))
+	}
+	switch {
+	case tctx.Err() == context.DeadlineExceeded && ctx.Err() == nil:
+		return fmt.Errorf("the restore of %s did not end within restore_timeout_seconds=%d and was killed: %s",
+			name, cfg.RestoreTimeoutSeconds, tail(strings.TrimSpace(out.String()+"\n"+errOut.String()), 400))
+	case err == nil:
+		return nil
+	case last == restoreBusyLine:
+		return errUpBusy
+	case last != "":
+		return errors.New(last)
+	}
+	return fmt.Errorf("the restore of %s failed (%v): %s", name, err, tail(strings.TrimSpace(errOut.String()), 400))
+}
+
+func tail(text string, n int) string {
+	if len(text) > n {
+		return text[len(text)-n:]
+	}
+	return text
+}
+
+// restoreRuntime is `restore-runtime -project NAME`, run by the daemon
+// under a request supervisor: the project's restore, its error printed as
+// the last line of stdout.
+func restoreRuntime(ctx context.Context, cfg *Config, name string) error {
+	err := restoreProject(ctx, cfg, name)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errUpBusy):
+		fmt.Println(restoreBusyLine)
+		return exitStatus(exitTempfail)
+	}
+	fmt.Println(strings.ReplaceAll(err.Error(), "\n", " "))
+	return exitStatus(exitFailure)
+}
 
 // restoreProject recreates what the project's runtime lacks, under its up
 // lock (an operator's up waits): the landing path and cache directories, and
@@ -818,12 +921,24 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 	}
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
-		tail := strings.TrimSpace(out.String())
-		if len(tail) > 400 {
-			tail = tail[len(tail)-400:]
-		}
-		return fmt.Errorf("the seed of %s at %s failed (%v): %s", name, current[:12], err, tail)
+	// Stopped (SIGTERM from the supervisor: deadline, an up taking over, the
+	// daemon stopping): the seed is killed; what it started dies with the
+	// supervisor's PID namespace when this process exits.
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	select {
+	case err = <-waited:
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		<-waited
+		return fmt.Errorf("the seed of %s at %s was stopped (%v): %s", name, current[:12], ctx.Err(), tail(strings.TrimSpace(out.String()), 400))
+	}
+	if err != nil {
+		return fmt.Errorf("the seed of %s at %s failed (%v): %s", name, current[:12], err, tail(strings.TrimSpace(out.String()), 400))
 	}
 	return nil
 }

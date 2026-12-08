@@ -181,7 +181,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "daemon", "check-state":
 	case "explain":
 		flags.BoolVar(&fullArgv, "full-argv", false, "print the requests' full command lines (audited); default: command, project and argument count")
-	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
+	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain", "restore-runtime":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
 		case "logs":
@@ -321,6 +321,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			return usageError{errors.New("down requires -project P")}
 		}
 		return down(ctx, cfg, projectFlag, purge)
+	case "restore-runtime":
+		if projectFlag == "" {
+			return usageError{errors.New("restore-runtime: -project is required")}
+		}
+		return restoreRuntime(ctx, cfg, projectFlag)
 	case "ps":
 		return ps(ctx, cfg)
 	case "config":

@@ -1121,7 +1121,8 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	// namespace, where root's ownership is visible as uid 0 (inside, every
 	// unmapped owner looks the same): the child then reads the same bytes.
 	if req.Argv[0] == "up" && len(files) > 3 {
-		if err := strictMountOwners(cfg, files); err != nil {
+		name, err := strictMountOwners(cfg, files)
+		if err != nil {
 			code := exitUsage
 			var later refusal
 			if errors.As(err, &later) {
@@ -1129,6 +1130,13 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 			}
 			reply(controlReply{Exit: code, Error: err.Error()})
 			return
+		}
+		// R7: an operator's up takes over the project's restore: a running
+		// restore of that project (only) is cancelled and waited for, and
+		// none starts until the up has ended.
+		if name != "" {
+			takeOverRestore(name)
+			defer releaseTakeOver(name)
 		}
 	}
 	// A client's report of its worktree's trash and upper bytes (it alone can
@@ -1371,36 +1379,39 @@ func statusError(code int) error {
 // extra descriptor), refuses it when a declared mount or any of its ancestors
 // is not owned by root, and replaces the descriptor with a memory file
 // holding the same bytes for the command.
-func strictMountOwners(cfg *Config, files []*os.File) error {
+func strictMountOwners(cfg *Config, files []*os.File) (string, error) {
 	data, err := readClientFile(cfg, files[3])
 	if err != nil {
-		return err
+		return "", err
 	}
 	fd, err := unix.MemfdCreate("project-file", unix.MFD_CLOEXEC)
 	if err != nil {
-		return err
+		return "", err
 	}
 	copied := os.NewFile(uintptr(fd), "project-file")
 	if _, err := copied.Write(data); err != nil {
 		copied.Close()
-		return err
+		return "", err
 	}
 	if _, err := copied.Seek(0, io.SeekStart); err != nil {
 		copied.Close()
-		return err
+		return "", err
 	}
 	files[3].Close()
 	files[3] = copied
 	spec, err := parseProjectFile(cfg, data)
-	if err != nil || spec.Landing == nil {
-		return nil // the command reports what is wrong with the file
+	if err != nil {
+		return "", nil // the command reports what is wrong with the file
+	}
+	if spec.Landing == nil {
+		return spec.Project, nil
 	}
 	for _, dir := range spec.Landing.Mounts {
 		if err := rootOnly(dir); err != nil {
-			return fmt.Errorf("up: landing.mounts %s: %v", dir, err)
+			return "", fmt.Errorf("up: landing.mounts %s: %v", dir, err)
 		}
 	}
-	return nil
+	return spec.Project, nil
 }
 
 // readClientFile reads a client's project file like every client stream

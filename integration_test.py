@@ -10182,7 +10182,7 @@ def review_r7_runtime_dirs_lost(tmp):
 
 @scenario
 def review_r7_restore_lifecycle(tmp):
-    """R7 restore: restores run one at a time; while one runs, land and exec end with 75 "restoring since T", read-only requests work, down and up end with 75 at once naming the restore (red team 2: never a wait on the up lock); a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
+    """R7 restore: restores run per project, independently; while one runs, land and exec end with 75 "restoring since T", read-only requests work, down ends with 75 at once naming the restore (red team 2: never a wait on the up lock; up takes over, see review_r7_restore_independent); a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=2)
     hold, fail = f.io('q') / 'restore-hold', f.io('q') / 'restore-fail'
     qfile = policy_project(f, 'q', 'unless-stopped', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
@@ -10200,7 +10200,7 @@ def review_r7_restore_lifecycle(tmp):
     for argv in (('logs', 'q'), ('config', 'q'), ('status',)):
         good(f.d.client(*argv))
     took = {}
-    for argv in (('down', 'q'), ('up', '-f', str(qfile))):
+    for argv in (('down', 'q'),):
         t0 = time.monotonic()
         proc = f.d.client(*argv, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -10213,13 +10213,11 @@ def review_r7_restore_lifecycle(tmp):
         assert proc.returncode == 75 and 'restoring since' in err and 'pid' in err, (argv[0], proc.returncode, err[-300:])
     assert 'restoring, pid' in good(f.d.client('ps'))
     assert rejection_logs(f, 'q') == [] and f.git(f.projects / 'q.git', 'rev-parse', 'refs/heads/published') == published
-    # One restore at a time: u waits behind q's (held) restore.
-    time.sleep(2)
-    assert not generation_back(f, 'u'), 'u was restored while q\'s restore ran'
+    # Per project: u is restored while q's (held) restore runs.
+    wait_for(lambda: generation_back(f, 'u'), 'u was not restored while q\'s restore ran', 120)
     hold.unlink()
     wait_for(lambda: generation_back(f, 'q'), 'q was not restored', 120)
-    wait_for(lambda: generation_back(f, 'u'), 'u was not restored after q', 120)
-    print(f'PASS: restoring: land and exec 75 "restoring since T"; read-only requests work; down and up 75 at once ({took}), ps shows the restore', flush=True)
+    print(f'PASS: restoring: land and exec 75 "restoring since T"; read-only requests work; down 75 at once ({took}), ps shows the restore; u restored meanwhile', flush=True)
     # Failed, retried, up as the way out.
     fail.touch()
     lose_store(f, warms)
@@ -10285,6 +10283,89 @@ class HungPlugin:
 
 def gated_exec(f, name, stderr=subprocess.PIPE):
     return f.d.client('exec', '-project', name, '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=stderr, text=True)
+
+
+@scenario
+def review_r7_restore_independent(tmp):
+    """R7 restores are per project (independent review: a hung seed of one project gated every other project and survived the daemon): while q's seed hangs, project u (landing and worktree) lands, execs, creates a worktree, goes down and comes up; q's restore is killed at restore_timeout_seconds and q stays gated with that error; a SIGKILL of the daemon during the restore leaves no seed process and the next start begins exactly one restore; an up during the restore cancels it and brings q up."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=2, restore_timeout=20, worktree_layers=Path(tmp) / 'layers')
+    hold, starts = f.io('q') / 'restore-hold', f.io('q') / 'seed-starts'
+    # The seed's waiting process carries a marker in its command line: the
+    # seed runs in a PID namespace, so the test finds it in the host's /proc.
+    marker = f'seedhold\0{hold}'
+    qfile = policy_project(f, 'q', 'unless-stopped', seed_extra=f'echo x >> {starts}; sh -c \'while [ -e "$1" ]; do sleep 0.05; done\' seedhold {hold}')
+    wtroot = f.tmp / 'wt'
+    wtroot.mkdir()
+    f.io('u').mkdir(parents=True, exist_ok=True)
+    usrc = f.source('u')
+    ufile, _ = f.yml('u')
+    ufile.write_text(ufile.read_text() + f'worktree:\n  root: {wtroot}\n  name: w-{{name}}-src\n')
+    good(f.d.client('up', '-f', str(ufile), '--source', str(usrc)))
+    wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT='u', OVERLAYFS_PIPELINE_FUSE=WT_FUSE, OVERLAYFS_PIPELINE_WT_UPPERS=str(f.tmp / 'uppers'))
+    warms = [f.tmp / 'warm-q', f.tmp / 'warm-u', f.warm, f.tmp / 'layers' / 'u', f.tmp / 'uppers']
+    seeds = lambda: starts.read_text().split() if starts.exists() else []
+    held = lambda: processes_mentioning(marker)
+    try:
+        # q's seed hangs; u serves.
+        hold.touch()
+        lose_store(f, warms)
+        before = len(seeds())
+        restart_daemon(f)
+        wenv.update(f.d.env)
+        wait_for(lambda: len(seeds()) > before, 'q\'s restore did not start', 30)
+        started = time.monotonic()
+        wait_for(lambda: len(held()) == 1, 'q\'s seed is not waiting', 30)
+        stuck = held()[0]
+        wait_for(lambda: generation_back(f, 'u'), 'u was not restored while q\'s seed hung', 60)
+        good(land_on(f, 'u', 'src/a.c', 'u while q hangs\n', 'u-during'))
+        good(f.d.client('exec', '-project', 'u', '--', 'true'))
+        r = subprocess.run([f.bs, 'worktree', 'create', 'a'], env=wenv, cwd=usrc, text=True, capture_output=True)
+        assert r.returncode == 0, ('worktree create', r.returncode, r.stderr[-400:])
+        r = f.d.client('exec', '-project', 'q', '--', 'true')
+        assert r.returncode == 75 and 'restoring' in r.stderr, (r.returncode, r.stderr[-300:])
+        good(f.d.client('down', 'u'))
+        good(f.d.client('up', '-f', str(ufile)))
+        good(f.d.client('exec', '-project', 'u', '--', 'true'))
+        assert held() == [stuck], 'q\'s seed ended before its deadline'
+        print(f'PASS: while q\'s seed hangs, u lands, execs, creates a worktree, goes down and up ({time.monotonic() - started:.1f} s)', flush=True)
+        # The deadline.
+        wait_for(lambda: 'restore_timeout_seconds=20' in f.d.client('exec', '-project', 'q', '--', 'true').stderr, 'q\'s restore was not ended at its deadline', 90)
+        took = time.monotonic() - started
+        assert 19 <= took < 40, f'q\'s restore ended after {took:.1f} s, not at its deadline (20 s)'
+        wait_for(lambda: stuck not in held(), 'the seed outlived its restore\'s deadline', 15)
+        r = f.d.client('exec', '-project', 'q', '--', 'true')
+        assert r.returncode == 75 and 'restoring-failed' in r.stderr and 'restore_timeout_seconds=20' in r.stderr, (r.returncode, r.stderr[-400:])
+        assert not generation_back(f, 'q')
+        print(f'PASS: q\'s restore killed at its deadline ({took:.1f} s), its seed gone, q gated with the reason', flush=True)
+        # SIGKILL of the daemon during a restore.
+        wait_for(lambda: len(held()) == 1, 'q\'s restore was not retried', 60)
+        f.d.proc.kill()
+        f.d.proc.wait()
+        wait_for(lambda: not held(), 'a seed outlived the daemon\'s SIGKILL', 10)
+        before = len(seeds())
+        restart_daemon(f)
+        wait_for(lambda: len(seeds()) > before, 'the next start began no restore', 30)
+        time.sleep(3)
+        alive = held()
+        assert len(seeds()) == before + 1 and len(alive) == 1, (len(seeds()) - before, alive)
+        print('PASS: SIGKILL of the daemon leaves no seed; the next start begins exactly one restore', flush=True)
+        # up during the restore takes over.
+        restoring = alive[0]
+        up = f.d.client('up', '-f', str(qfile), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: restoring not in held() or up.poll() is not None, 'up did not cancel the restore', 30)
+        assert up.poll() is None, ('up ended while the restore ran', up.returncode, up.stderr.read()[-300:])
+        wait_for(lambda: len(seeds()) == before + 2, 'up did not seed', 30)
+        hold.unlink()
+        out, err = up.communicate(timeout=120)
+        assert up.returncode == 0, (up.returncode, err[-400:])
+        assert generation_back(f, 'q')
+        good(f.d.client('exec', '-project', 'q', '--', 'true'))
+        print('PASS: up during the restore cancels it and brings q up', flush=True)
+    finally:
+        for mp in [l.split()[4] for l in open('/proc/self/mountinfo') if l.split()[4].startswith(str(f.tmp) + '/')]:
+            subprocess.run(['fusermount3', '-u', '-z', mp], capture_output=True)
+        if f.d.proc.poll() is None:
+            f.d.stop()
 
 
 @scenario

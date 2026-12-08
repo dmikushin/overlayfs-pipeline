@@ -138,6 +138,10 @@ type Config struct {
 	// naming the operation. 0 (a config written before the key existed)
 	// means 10; a large store whose Walk takes longer raises it.
 	ReadonlyPluginTimeoutSeconds int `json:"readonly_plugin_timeout_seconds"`
+	// RestoreTimeoutSeconds bounds one project's restore after a store loss
+	// (its seed): past it the restore is killed, the project stays gated
+	// with that error, and the next maintenance round retries it.
+	RestoreTimeoutSeconds int `json:"restore_timeout_seconds"`
 	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
 	// in front was rejected); past it the landing exits 75.
 	MaxAttempts int `json:"max_attempts"`
@@ -167,6 +171,10 @@ func (c *Config) readonlyPluginTimeout() time.Duration {
 		return 10 * time.Second
 	}
 	return time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second
+}
+
+func (c *Config) restoreTimeout() time.Duration {
+	return time.Duration(c.RestoreTimeoutSeconds) * time.Second
 }
 
 func (c *Config) cleanupTimeout() time.Duration {
@@ -381,6 +389,9 @@ func (c *Config) validate() error {
 	if c.SweepTimeoutSeconds < 1 {
 		problems = append(problems, "sweep_timeout_seconds must be at least 1")
 	}
+	if c.RestoreTimeoutSeconds < 1 {
+		problems = append(problems, "restore_timeout_seconds must be at least 1")
+	}
 	if c.ReapIntervalSeconds < 1 {
 		problems = append(problems, "reap_interval_seconds must be at least 1")
 	}
@@ -444,6 +455,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.ReadonlyPluginTimeoutSeconds, "readonly-plugin-timeout", 10, "seconds each plugin call of status, list and ps may take before it fails naming the operation")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
+	flags.IntVar(&cfg.RestoreTimeoutSeconds, "restore-timeout", 1800, "seconds one project's restore (its seed) may run after a store loss before it is killed and retried later")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "period of the clients' reaper timers and of the daemon's registration watch (stale-registration after 2 periods without mountpoint)")
 	var protect, projectPaths, allowedMounts stringList
