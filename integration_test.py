@@ -6403,6 +6403,12 @@ def explain_redaction_and_history(tmp):
     out = explained(f, rid)
     logs = good(f.d.client('logs', rid))
     assert field(out, 'command').startswith('exec -project explainproj (') and '<arg#' not in logs and 'explainproj' in logs, (out, logs[-800:])
+    # A refusal message naming the project (free text) keeps the name when an exec argument equals it.
+    good(f.d.client('down', 'explainproj'))
+    r = f.d.client('exec', '-project', 'explainproj', '--', 'sh', '-c', 'true', 'explainproj')
+    assert r.returncode == 75, r.stderr[-500:]
+    out = explained(f, request_id(r.stderr))
+    assert 'explainproj' in field(out, 'cause') and '<arg#' not in field(out, 'cause'), out
     print('PASS: the project name stays intact in explain and logs', flush=True)
     # An exec argument equal to a word of the engine's own fields (component, op, snapshot) leaves them intact (X-3).
     r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', 'echo build snapshotter >&2; exit 4', 'build', 'snapshotter')
