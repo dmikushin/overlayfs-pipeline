@@ -2315,6 +2315,44 @@ def plugin_slow_store_open(tmp):
 
 
 @scenario
+def fuse_build_identity(tmp):
+    """A FUSE daemon is the same build as a binary only by the content behind /proc/PID/exe: after the binary at its
+    path was replaced (its exe reads "(deleted)"), remount serves with the new build. A missing FUSE binary makes the
+    mount watcher report the worktree remount-needed with the reason, without failing the pass; with the binary back
+    it remounts."""
+    f = WorktreeFixture(tmp)
+    try:
+        fz = Path(tmp) / 'fz'
+        fz.mkdir()
+        binary = fz / 'fuse-overlayfs'
+        shutil.copy2(WT_FUSE, binary)
+        env = {'OVERLAYFS_PIPELINE_FUSE': str(binary)}
+        f.wt('create', 'idn', env=env)
+        wt = f.path('idn')
+        old = fuse_pid(wt)
+        r = f.wt('remount', 'idn', env=env)
+        assert 'already served by' in r.stdout and fuse_pid(wt) == old, r.stdout
+        shutil.copy2(WT_FUSE, fz / '.new')
+        (fz / '.new').rename(binary)  # same content, another file: the running daemon's exe is now "(deleted)"
+        assert os.readlink(f'/proc/{old}/exe').endswith(' (deleted)')
+        r = f.wt('remount', 'idn', env=env)
+        assert 'remounted with' in r.stdout and fuse_pid(wt) != old, r.stdout
+        print('PASS: a daemon whose binary was replaced ("(deleted)") is another build: remount serves with the new one', flush=True)
+        subprocess.run(['fusermount3', '-u', wt], check=True)
+        gone = {'OVERLAYFS_PIPELINE_FUSE': str(fz / 'absent')}
+        r = f.wt('reap', '--mounts-only', '--apply', env=gone, check=False)
+        entries = [json.loads(l) for l in r.stdout.splitlines()]
+        assert r.returncode == 0 and any(e['name'] == 'idn' and e.get('action') == 'remount-needed' and 'is missing' in e.get('reason', '')
+                                         for e in entries), (r.returncode, r.stdout, r.stderr[-500:])
+        r = f.wt('reap', '--mounts-only', '--apply', env=env)
+        assert fuse_pid(wt) and (wt / 'top.txt').read_text() == 'top\n', r.stdout
+        print('PASS: a missing FUSE binary: the mount watcher reports remount-needed with the reason; with the binary back it remounts', flush=True)
+        f.wt('remove', 'idn', '--discard', env=env)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)

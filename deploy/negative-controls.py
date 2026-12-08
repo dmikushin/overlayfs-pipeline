@@ -845,6 +845,10 @@ MUTANTS = {
     'notify_no_barrier': ('handover.go', '\terr = unix.Sendmsg(fd, []byte("BARRIER=1"), unix.UnixRights(pipe[1]), addr, 0)', '\terr = nil', ['handover_activation']),
     # A readiness timeout stops the attempt's plugin server before the attempt fails (re-review item 2).
     'slow_open_server_not_stopped': ('daemon.go', '\t\tstopServe()\n\t\t<-ended\n', '', ['plugin_slow_store_open']),
+    # Re-review items 3, 4: FUSE build identity and the clients' stable FUSE path.
+    'same_fuse_ignores_deleted': ('worktree.py', "        if os.readlink(f'/proc/{pid}/exe').endswith(' (deleted)'):\n            return False\n", '', ['fuse_build_identity']),
+    'remount_needed_not_reported': ('worktree.py', "                    if not os.path.isfile(fuse):\n", "                    if False:\n", ['fuse_build_identity']),
+    'stable_fuse_unchecked': ('install.sh', '        "${sudo[@]}" cmp -s "$release/bin/fuse-overlayfs" "$stable" ||', '        true ||', ['install_ships_fork_fuse']),
     # flagValue reads name/value pairs: a value is never read as a flag name.
     'flag_value_not_skipped': ('worktree.go', '\t\t\tout[name] = args[i+1]\n\t\t\ti++\n', '\t\t\tout[name] = args[i+1]\n', ['go:TestFlagValuePairs']),
     'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),
