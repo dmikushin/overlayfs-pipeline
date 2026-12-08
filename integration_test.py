@@ -2589,6 +2589,31 @@ def admission_bounded_during_sweep(tmp):
     p.stop()
 
 
+@scenario
+def sweep_deferred_under_lock(tmp):
+    """Review B-2: a background sweep that cannot take the maintenance lock (builds hold it) is deferred, logged as such, shown by status as deferred, retried with backoff, and the maintenance loop keeps running."""
+    p = Pipeline(tmp, maintenance_every=1000, lock_timeout=1)
+    p.start()
+    (p.state / 'admissions').write_text('1\n')
+    good(p.build('true', '-publish'))
+    good(p.build('echo x > f', '-generation', p.head(), '-commit', 'old0'))
+    lock = open(p.state / 'locks' / 'maintenance.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_SH)  # a holder that never lets go, as a stream of builds would
+    try:
+        (p.state / 'maintenance.request').touch()
+        wait_for(lambda: 'sweep deferred: builds hold the lock' in p.serve_err.read_text(), 'no deferred sweep was logged', 10)
+        last = p.status()['last_sweep']
+        assert last.startswith('deferred at '), last
+        print(f'PASS: the sweep is deferred and status says {last!r}', flush=True)
+    finally:
+        lock.close()
+    wait_for(lambda: '"msg":"sweep finished"' in p.log.read_text(), 'the deferred sweep was not retried', 15)
+    assert 'old0' not in p.names() and not p.status()['last_sweep'].startswith('deferred'), (p.names(), p.status()['last_sweep'])
+    assert p.plugin.poll() is None
+    print('PASS: once the lock is free the deferred sweep is retried and finishes; the serving process lives on', flush=True)
+    p.stop()
+
+
 def locked_workdirs(backend):
     """work/work directories in the backend without owner access (left by an OverlayFS mount)."""
     found = []
@@ -6888,6 +6913,94 @@ out['audit_tail'] = [json.loads(l) for l in open(log).read().splitlines()[-3:]]
 out['status_after'] = run('status').stdout[-300:]
 print(json.dumps(out))
 '''
+
+
+INTEGRITY_DRIVER = r'''
+import json, os, subprocess, sys, time
+bs, small, n = sys.argv[1], sys.argv[2], sys.argv[3]
+res = os.path.join(small, 'uppers', '.reserve')
+log = os.path.join(small, 'uppers', 'audit.jsonl')
+def run(*a, env=None):
+    return subprocess.run([bs, 'worktree', *a], text=True, capture_output=True, env=dict(os.environ, **(env or {})))
+def status():
+    return json.loads(run('status', n).stdout or '{}')
+def fill():
+    fd = os.open(os.path.join(small, 'filler-%d' % time.monotonic_ns()), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        while True:
+            os.write(fd, b'f' * 4096)
+    except OSError:
+        pass
+    os.close(fd)
+out = {}
+out['create'] = run('create', n).returncode
+time.sleep(0.5)
+out['s_ok'] = status()['reserve']
+# Damage the pool, then take the freed space before anything can refill it.
+os.remove(os.path.join(res, 'spare-0'))
+os.truncate(os.path.join(res, 'spare-1'), 0)
+fill()
+out['s_damaged'] = status()['reserve']
+# Pool gone entirely (counter too), filesystem full again; the audit log
+# ends 10 bytes before a page boundary, so a record is cut short.
+for e in os.listdir(res):
+    os.remove(os.path.join(res, e))
+size = os.path.getsize(log)
+pad = (-size - len('{"pad": ""}\n') - 10) % 4096
+with open(log, 'a') as fh:
+    fh.write(json.dumps({'pad': 'p' * pad}) + '\n')
+fill()
+r = run('undelete', n, 'no-such-file')
+out['undelete_err'] = r.stderr[-400:]
+s = status()
+out['s_gone'] = s.get('reserve')
+out['dropped_gone'] = s.get('audit_records_dropped')
+r = run('reap', '--apply')
+out['reap'] = (r.returncode, r.stdout[-600:], r.stderr[-300:])
+bad = []
+for line in open(log, 'rb').read().split(b'\n'):
+    if line:
+        try:
+            json.loads(line)
+        except ValueError:
+            bad.append(line[-80:].decode(errors='replace'))
+out['broken_lines'] = bad
+for e in os.listdir(small):
+    if e.startswith('filler-'):
+        os.remove(os.path.join(small, e))
+out['s_back'] = status()['reserve']
+print(json.dumps(out))
+'''
+
+
+@scenario
+def e_reserve_integrity(tmp):
+    """E integrity (review B-1): status shows the reserve pool and flags missing or short spares; they are recreated when there is space; a reaper without spares at 0 bytes fails naming the reserve; with the counter gone drops read as unknown; an audit record cut by ENOSPC leaves no broken line."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        small = f.root
+        driver = f.tmp / 'integrity-driver.py'
+        driver.write_text(INTEGRITY_DRIVER)
+        env = dict(f.wenv, OVERLAYFS_PIPELINE_WT_UPPERS=str(small / 'uppers'))
+        script = f'mount -t tmpfs -o size=8m none {small} && exec {sys.executable} {driver} {f.bs} {small} z'
+        r = subprocess.run(['unshare', '-Um', '--map-current-user', '--keep-caps', 'sh', '-c', script], env=env, cwd=f.user, text=True, capture_output=True)
+        assert r.returncode == 0, (r.returncode, r.stdout[-500:], r.stderr[-1500:])
+        out = json.loads(r.stdout.splitlines()[-1])
+        assert out['create'] == 0 and out['s_ok']['ok'] and out['s_ok']['spares'] == '4/4', out
+        d = out['s_damaged']
+            # spare-0 is recreated empty (an inode, no blocks) and listed as short.
+        assert not d['ok'] and all(f'spare-{i}' in d['missing'] or any(x.startswith(f'spare-{i}:') for x in d['short']) for i in (0, 1)), d
+        print(f'PASS: status flags the damaged pool: {d["spares"]} missing={d["missing"]} short={d["short"]}', flush=True)
+        assert out['dropped_gone'] == 'unknown (counter missing)' and 'counter of the reserve is missing' in out['undelete_err'], out
+        print('PASS: with the drop counter gone, status says audit drops: unknown (counter missing)', flush=True)
+        assert 'reserve' in out['reap'][1] + out['reap'][2] and 'no usable spare' in out['reap'][1] + out['reap'][2], out['reap']
+        print('PASS: a reaper without spares at 0 bytes fails naming the reserve', flush=True)
+        assert out['broken_lines'] == [], out['broken_lines']
+        print('PASS: an audit record cut short by ENOSPC leaves no broken line', flush=True)
+        assert out['s_back']['ok'] and out['s_back']['spares'] == '4/4' and out['s_back']['counter'], out['s_back']
+        print('PASS: with space back the pool is recreated (4/4, counter present)', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario

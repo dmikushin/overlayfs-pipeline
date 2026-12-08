@@ -140,13 +140,45 @@ class Reserve:
         except FileNotFoundError:
             return []
 
+    def wanted(self):
+        return [(f'spare-{i}', self.SPARE_BYTES) for i in range(self.SPARES)] + [(self.COUNTER, 4096)]
+
+    def state(self):
+        """The pool as it is: spares present with their allocated bytes,
+        what is missing or short, the bytes available to journals, and
+        whether the drop counter exists. ok is False when anything is
+        missing or short."""
+        present, missing, short, free = {}, [], [], 0
+        for name, size in self.wanted():
+            try:
+                got = os.lstat(os.path.join(self.dir, name)).st_blocks * 512
+            except OSError:
+                missing.append(name)
+                continue
+            present[name] = got
+            if got < size:
+                short.append(f'{name}:{got}/{size}')
+            if name != self.COUNTER:
+                free += got
+        spares = sum(1 for n, size in self.wanted() if n != self.COUNTER and present.get(n, 0) >= size)  # full ones only
+        return {'dir': self.dir, 'spares': f'{spares}/{self.SPARES}', 'free_bytes': free,
+                'missing': missing, 'short': short, 'counter': self.COUNTER in present,
+                'ok': not missing and not short}
+
+    def describe(self):
+        st = self.state()
+        return (f'reserve {st["dir"]}: spares {st["spares"]}, {st["free_bytes"]} bytes'
+                + (f', missing {",".join(st["missing"])}' if st['missing'] else '')
+                + (f', short {",".join(st["short"])}' if st['short'] else ''))
+
     def fill(self):
         """Create or regrow the spares and the counter; never raises on a
-        full filesystem (that is when the pool is used, not refilled)."""
+        full filesystem (that is when the pool is used, not refilled).
+        Returns what is still missing or short afterwards (Reserve.state)."""
         try:
             os.makedirs(self.dir, mode=0o700, exist_ok=True)
         except OSError:
-            return
+            return self.state()
         want = [(f'spare-{i}', self.SPARE_BYTES) for i in range(self.SPARES)] + [(self.COUNTER, 4096)]
         for name, size in want:
             path = os.path.join(self.dir, name)
@@ -168,6 +200,7 @@ class Reserve:
                 pass
             finally:
                 os.close(fd)
+        return self.state()
 
     def write(self, path, data):
         """Replace PATH with DATA through a spare; False when no spare fits
@@ -202,9 +235,11 @@ class Reserve:
         return got[0] if got else 0
 
     def dropped(self):
+        """The drops not yet reported, or None when the counter is missing
+        (then drops cannot be counted: status says unknown)."""
         got = []
         self._counter(lambda n: got.append(n) or n)
-        return got[0] if got else 0
+        return got[0] if got else None
 
     def _counter(self, update):
         try:
@@ -212,6 +247,8 @@ class Reserve:
         except OSError:
             return None
         try:
+            if os.fstat(fd).st_blocks * 512 < 4096:
+                return None  # recreated without its block (full filesystem): it cannot count
             fcntl.flock(fd, fcntl.LOCK_EX)
             raw = os.pread(fd, 32, 0).split(b'\n', 1)[0].strip(b'\0 ')
             n = int(raw) if raw.isdigit() else 0
@@ -234,10 +271,20 @@ def write_json(path, obj, kill_at=False, reserve=None):
     tmp = reserve.write(path, data) if reserve else None
     if tmp is None:
         tmp = f'{path}.tmp-{os.getpid()}'
-        with open(tmp, 'wb') as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            if reserve is None:
+                raise
+            raise OSError(e.errno, f'{e.strerror}: writing {path} without the reserve, which has no usable spare '
+                                   f'({reserve.describe()})') from e
     if kill_at:
         os.kill(os.getpid(), 9)
     os.rename(tmp, path)
@@ -1511,7 +1558,12 @@ class Client:
                 raise WtError(f'{d} must be a directory owned by uid {os.getuid()} with mode 0700; it is '
                               f'{"a symlink" if stat.S_ISLNK(st.st_mode) else "not a directory" if not stat.S_ISDIR(st.st_mode) else oct(st.st_mode & 0o7777)} '
                               f'owned by uid {st.st_uid}; refusing to keep worktree uppers there')
-        self.reserve.fill()
+        st = self.reserve.fill()
+        if not st['ok'] and not getattr(self, '_reserve_reported', False):
+            # Recreated when there is space; when there is not, said so once
+            # per command (the audit record itself may be a counted drop).
+            self._reserve_reported = True
+            self.audit('reserve-short', reserve=st['dir'], spares=st['spares'], missing=st['missing'], short=st['short'])
         return self.uppers
 
     @property
@@ -1864,8 +1916,16 @@ class Client:
             line = (json.dumps(record, sort_keys=True, default=str) + '\n').encode()
             fd = os.open(os.path.join(self.uppers, 'audit.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
             try:
-                if os.write(fd, line) != len(line):
-                    raise OSError(errno.ENOSPC, 'short write to the audit log')
+                # Whole lines only: under the file's lock a refused or short
+                # write is cut back to where the record began.
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                start = os.fstat(fd).st_size
+                try:
+                    if os.write(fd, line) != len(line):
+                        raise OSError(errno.ENOSPC, 'short write to the audit log')
+                except OSError:
+                    os.ftruncate(fd, start)
+                    raise
             finally:
                 os.close(fd)
             if dropped:
@@ -1876,7 +1936,7 @@ class Client:
             except Exception:
                 counted = None
             print(f'worktree: audit log: record {op!r} dropped: {e} ('
-                  + (f'dropped records not yet reported: {counted})' if counted is not None else 'the drop could not be counted: no reserve)'),
+                  + (f'dropped records not yet reported: {counted})' if counted is not None else 'the drop is not counted: the drop counter of the reserve is missing)'),
                   file=sys.stderr)
 
     def write_meta(self, name, meta):
@@ -2000,7 +2060,11 @@ class Client:
         m = self.meta(name) or {}
         wt = self.wt_path(name)
         rec = {'name': name, 'base': m.get('base'), 'chain': m.get('chain'), 'worktree': wt,
-               'mount': self.mount_state(wt), 'audit_records_dropped': self.reserve.dropped()}
+               'mount': self.mount_state(wt),
+               # Recreated here when there is space; what is still missing or short is shown.
+               'reserve': self.reserve.fill() if os.path.isdir(self.uppers) else self.reserve.state()}
+        dropped = self.reserve.dropped()
+        rec['audit_records_dropped'] = 'unknown (counter missing)' if dropped is None else dropped
         lowers = m.get('lowers') or []
         rec['lowers'] = 'complete' if lowers and all(os.path.exists(l + '.json') for l in lowers) else 'missing'
         rec['depth'] = len(lowers)

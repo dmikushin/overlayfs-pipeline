@@ -165,7 +165,19 @@ func lockHolders(file *os.File) string {
 // maintenance is the backend-wide lock: sweep and remove hold it exclusively;
 // builds hold it shared only around name resolution + Prepare and around
 // Commit + publication, never during the build command.
+// lockMaintenance takes the maintenance lock. flock has no writer
+// preference: overlapping shared holders (builds around Prepare and Commit)
+// can keep an exclusive waiter (a sweep) out indefinitely. So every taker
+// first passes maintenance.gate, in the same mode, and leaves it once it
+// holds the maintenance lock: a sweep holding the gate exclusively while it
+// waits lets no new shared holder in, so it gets the lock as soon as the
+// current holders are done.
 func lockMaintenance(cfg *Config, how int) (*os.File, error) {
+	gate, err := lockFile(cfg, "maintenance.gate", how, cfg.lockTimeout(), "maintenance gate")
+	if err != nil {
+		return nil, err
+	}
+	defer gate.Close()
 	return lockFile(cfg, filepath.Base(cfg.maintLock()), how, cfg.lockTimeout(), "maintenance")
 }
 

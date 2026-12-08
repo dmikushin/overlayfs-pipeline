@@ -69,13 +69,22 @@ func (c *Config) maintenanceInterval() time.Duration {
 	return 300 * time.Second
 }
 
-// startMaintenance runs the background loop until CTX ends.
+func maintenanceDeferredPath(cfg *Config) string {
+	return filepath.Join(cfg.State, "maintenance.deferred")
+}
+
+// startMaintenance runs the background loop until CTX ends. A sweep that
+// cannot take the maintenance lock within lock_timeout_seconds (builds hold
+// it) is deferred, not dropped: it is logged as such, recorded for status
+// (state/maintenance.deferred) and retried with a growing pause (1 s
+// doubling, at most the interval); the loop never ends on it.
 func startMaintenance(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) {
 	go func() {
 		lastAttempt := time.Now()
 		if info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp")); err == nil {
 			lastAttempt = info.ModTime()
 		}
+		pending, retryAt, backoff := "", time.Time{}, time.Second
 		ticker := time.NewTicker(maintenancePoll)
 		defer ticker.Stop()
 		for {
@@ -84,23 +93,30 @@ func startMaintenance(ctx context.Context, cfg *Config, sn snapshots.Snapshotter
 				return
 			case <-ticker.C:
 			}
-			reason := ""
 			if _, err := os.Stat(maintenanceRequestPath(cfg)); err == nil {
-				reason = "requested by admission"
+				pending = "requested by admission"
 				_ = os.Remove(maintenanceRequestPath(cfg))
-			} else if time.Since(lastAttempt) >= cfg.maintenanceInterval() {
-				reason = "periodic"
+			} else if pending == "" && time.Since(lastAttempt) >= cfg.maintenanceInterval() {
+				pending = "periodic"
 			}
-			if reason == "" {
+			if pending == "" || time.Now().Before(retryAt) {
 				continue
 			}
+			reason := pending
 			lastAttempt = time.Now()
 			logger.Info("background maintenance", "reason", reason)
-			if _, err := sweep(ctx, cfg, sn, nil, true, false, nil); err != nil {
-				msg := err.Error()
-				if !strings.Contains(msg, "sweep stopped after") {
-					logger.Warn("automatic maintenance failed; the next round retries", "error", err)
-				}
+			_, err := sweep(ctx, cfg, sn, nil, true, false, nil)
+			switch {
+			case err != nil && strings.Contains(err.Error(), "not acquired within"):
+				logger.Warn("sweep deferred: builds hold the lock", "reason", reason, "retry_in_s", backoff.Seconds(), "error", err)
+				_ = touch(maintenanceDeferredPath(cfg))
+				retryAt = time.Now().Add(backoff)
+				backoff = min(2*backoff, cfg.maintenanceInterval())
+			case err != nil && !strings.Contains(err.Error(), "sweep stopped after"):
+				logger.Warn("automatic maintenance failed; the next round retries", "error", err)
+				pending, backoff = "", time.Second
+			default:
+				pending, backoff = "", time.Second
 			}
 			if err := touch(maintenanceRanPath(cfg)); err != nil {
 				logger.Warn("background maintenance: record the finished attempt", "error", err)

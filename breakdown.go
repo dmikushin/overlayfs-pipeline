@@ -35,14 +35,17 @@ type spaceItem struct {
 }
 
 type spaceConsumer struct {
-	Consumer   string      `json:"consumer"`
-	Project    string      `json:"project,omitempty"`
-	Paths      []string    `json:"paths"`
-	Bytes      uint64      `json:"bytes"`
-	Inodes     uint64      `json:"inodes"`
-	Unreadable int         `json:"unreadable,omitempty"`
-	Reclaim    string      `json:"reclaim"`
-	Top        []spaceItem `json:"top,omitempty"`
+	Consumer   string   `json:"consumer"`
+	Project    string   `json:"project,omitempty"`
+	Paths      []string `json:"paths"`
+	Bytes      uint64   `json:"bytes"`
+	Inodes     uint64   `json:"inodes"`
+	Unreadable int      `json:"unreadable,omitempty"`
+	// UnreadableDirs names what this caller could not read, as
+	// "uid <owner>: <path>": only that user (or root) sees inside.
+	UnreadableDirs []string    `json:"unreadable_dirs,omitempty"`
+	Reclaim        string      `json:"reclaim"`
+	Top            []spaceItem `json:"top,omitempty"`
 }
 
 type spaceFS struct {
@@ -114,7 +117,7 @@ func (w *spaceWalker) add(c *spaceConsumer, path string, skip map[string]bool) (
 	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, fs.ErrPermission) {
-				c.Unreadable++
+				c.unreadable(p)
 			}
 			if d != nil && d.IsDir() {
 				return fs.SkipDir
@@ -147,6 +150,18 @@ func (w *spaceWalker) add(c *spaceConsumer, path string, skip map[string]bool) (
 	c.Inodes += inodes
 	c.Paths = append(c.Paths, path)
 	return bytes, inodes
+}
+
+// unreadable records PATH as not readable by this caller, named with its
+// owner's uid.
+func (c *spaceConsumer) unreadable(path string) {
+	c.Unreadable++
+	owner := "unknown"
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) == nil {
+		owner = fmt.Sprint(st.Uid)
+	}
+	c.UnreadableDirs = append(c.UnreadableDirs, fmt.Sprintf("uid %s: %s", owner, path))
 }
 
 func exists(path string) bool {
@@ -262,7 +277,8 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 			b, i = b+c.Bytes, i+c.Inodes
 		}
 		f.OutsideB, f.OutsideI = int64(f.UsedBytes)-int64(b), int64(f.UsedInodes)-int64(i)
-		f.OutsideHint = "not written by the engine (or unreadable to this caller, see unreadable=): find the owner with `du -x " + f.Mount + "`"
+		f.OutsideHint = "not written by the engine, plus engine directories this caller cannot read (listed as unreadable_dirs); " +
+			"find the owner with `du -x " + f.Mount + "` run as root (as another user du cannot read private directories either)"
 		out = append(out, f)
 	}
 	return out
@@ -289,7 +305,7 @@ func (w *spaceWalker) uppers(project, root string) {
 	for _, parent := range parents {
 		if _, err := os.ReadDir(parent); err != nil {
 			if c := w.consumer(parent, "worktree.uppers", project, upperHint); c != nil {
-				c.Unreadable++
+				c.unreadable(parent)
 				c.Paths = append(c.Paths, parent)
 			}
 		}
@@ -303,7 +319,7 @@ func (w *spaceWalker) uppers(project, root string) {
 			continue
 		}
 		if err != nil {
-			uc.Unreadable++
+			uc.unreadable(dir)
 			uc.Paths = append(uc.Paths, dir)
 			continue
 		}
@@ -354,10 +370,15 @@ func printSpace(fss []*spaceFS) {
 			}
 			unreadable := ""
 			if c.Unreadable > 0 {
-				unreadable = fmt.Sprintf(" unreadable=%d", c.Unreadable)
+				unreadable = fmt.Sprintf(" unreadable=%d unreadable_dirs=%q", c.Unreadable, strings.Join(c.UnreadableDirs, "; "))
+			}
+			reclaim := c.Reclaim
+			if c.Unreadable > 0 {
+				reclaim += fmt.Sprintf("; %d directories are private to their owners (unreadable_dirs), their bytes are counted in outside_engine: "+
+					"run `build-snapshotter worktree ls` (or this status) as that uid, or as root, to see their breakdown", c.Unreadable)
 			}
 			fmt.Fprintf(clientStdout, "space fs=%s consumer=%s%s bytes=%d inodes=%d%s reclaim=%q\n",
-				f.Mount, c.Consumer, project, c.Bytes, c.Inodes, unreadable, c.Reclaim)
+				f.Mount, c.Consumer, project, c.Bytes, c.Inodes, unreadable, reclaim)
 			for n, item := range c.Top {
 				fmt.Fprintf(clientStdout, "space fs=%s consumer=%s%s top%d=%s bytes=%d inodes=%d\n",
 					f.Mount, c.Consumer, project, n+1, item.Name, item.Bytes, item.Inodes)

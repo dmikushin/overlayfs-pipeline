@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const breakdownTmpfsEnv = "BS_TEST_BREAKDOWN_TMPFS"
@@ -132,4 +135,83 @@ func TestSpaceBreakdownSums(t *testing.T) {
 		t.Errorf("consumers %d + foreign %d differ from used %d by %d, more than E=%d", sum, 120*k, got.UsedBytes, diff, reserveBytes)
 	}
 	t.Logf("used=%d consumers=%d outside=%d inodes used=%d outside=%d", got.UsedBytes, sum, got.OutsideB, got.UsedInodes, got.OutsideI)
+}
+
+// TestMaintenanceLockNoStarvation: shared holders that overlap without a
+// gap (builds around Prepare and Commit) must not keep an exclusive taker (a
+// sweep) out; review B-2 measured 5 s of starvation without the gate.
+func TestMaintenanceLockNoStarvation(t *testing.T) {
+	cfg := &Config{State: t.TempDir(), LockTimeoutSeconds: 3}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	for i := range 4 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			time.Sleep(time.Duration(i) * 7 * time.Millisecond) // staggered: always one holder
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				lock, err := lockMaintenance(cfg, unix.LOCK_SH)
+				if err != nil {
+					continue
+				}
+				time.Sleep(30 * time.Millisecond)
+				lock.Close()
+			}
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	started := time.Now()
+	lock, err := lockMaintenance(cfg, unix.LOCK_EX)
+	took := time.Since(started)
+	close(stop)
+	if err == nil {
+		lock.Close()
+	}
+	for range 4 {
+		<-done
+	}
+	if err != nil || took > time.Second {
+		t.Fatalf("exclusive maintenance lock under overlapping shared holders: took %s, error %v", took, err)
+	}
+	t.Logf("exclusive lock taken after %s", took)
+}
+
+// TestSpaceUnreadableNamed: uppers the caller cannot read (an agent's 0700
+// directory seen by the service) are named with their owner's uid, and the
+// line says who can see inside (review B-3).
+func TestSpaceUnreadableNamed(t *testing.T) {
+	root := t.TempDir()
+	private := filepath.Join(root, fmt.Sprintf(".overlayfs-pipeline-wt-%d", os.Getuid()), "p")
+	if err := os.MkdirAll(filepath.Join(private, "w"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(private, 0700)
+	if _, err := os.ReadDir(private); err == nil {
+		t.Skip("this caller reads a mode-0 directory (CAP_DAC_OVERRIDE): nothing is unreadable")
+	}
+	w := newSpaceWalker()
+	w.uppers("p", root)
+	clientStdout.mu.Lock()
+	clientStdout.buf.Reset()
+	clientStdout.mu.Unlock()
+	var fss []*spaceFS
+	for _, dev := range w.devs {
+		fss = append(fss, w.fss[dev])
+	}
+	printSpace(fss)
+	clientStdout.mu.Lock()
+	out := clientStdout.buf.String()
+	clientStdout.buf.Reset()
+	clientStdout.mu.Unlock()
+	want := fmt.Sprintf("uid %d: %s", os.Getuid(), private)
+	if !strings.Contains(out, "unreadable=1 ") || !strings.Contains(out, want) || !strings.Contains(out, "as that uid, or as root") {
+		t.Fatalf("unreadable uppers not named (want %q):\n%s", want, out)
+	}
 }

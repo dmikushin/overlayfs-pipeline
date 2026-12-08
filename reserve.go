@@ -110,6 +110,13 @@ func (d auditDrops) update(change func(int) int) (int, error) {
 		return 0, err
 	}
 	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return 0, err
+	}
+	if st.Blocks*512 < 4096 {
+		return 0, fmt.Errorf("audit drop counter %s has no allocated block (recreated on a full filesystem)", d.path)
+	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
 		return 0, err
 	}
@@ -129,9 +136,62 @@ func (d auditDrops) update(change func(int) int) (int, error) {
 	return now, nil
 }
 
-func (d auditDrops) count() int {
-	n, _ := d.update(func(n int) int { return n })
-	return n
+// count is the drops not yet reported; ok is false when the counter is
+// missing (drops cannot be counted then).
+func (d auditDrops) count() (int, bool) {
+	n, err := d.update(func(n int) int { return n })
+	return n, err == nil
+}
+
+// reserveState describes one pool (Go's in the state directory, or
+// worktree.py's in a layer store or an uppers directory, same layout).
+type reserveState struct {
+	Dir       string   `json:"dir"`
+	Spares    int      `json:"spares"`
+	Want      int      `json:"want"`
+	FreeBytes int64    `json:"free_bytes"`
+	Missing   []string `json:"missing,omitempty"`
+	Short     []string `json:"short,omitempty"`
+	Counter   bool     `json:"counter"`
+	OK        bool     `json:"ok"`
+}
+
+func readReserve(dir string) reserveState {
+	st := reserveState{Dir: dir, Want: reserveSpares}
+	check := func(name string, size int64) int64 {
+		var s unix.Stat_t
+		if unix.Lstat(filepath.Join(dir, name), &s) != nil {
+			st.Missing = append(st.Missing, name)
+			return -1
+		}
+		got := s.Blocks * 512
+		if got < size {
+			st.Short = append(st.Short, fmt.Sprintf("%s:%d/%d", name, got, size))
+		}
+		return got
+	}
+	for i := range reserveSpares {
+		if got := check(fmt.Sprintf("spare-%d", i), reserveSpareBytes); got >= 0 {
+			st.FreeBytes += got
+			if got >= reserveSpareBytes {
+				st.Spares++ // full ones only
+			}
+		}
+	}
+	st.Counter = check(reserveCounter, 4096) >= 0
+	st.OK = len(st.Missing) == 0 && len(st.Short) == 0
+	return st
+}
+
+func (r reserveState) String() string {
+	text := fmt.Sprintf("reserve dir=%s spares=%d/%d free_bytes=%d ok=%t", r.Dir, r.Spares, r.Want, r.FreeBytes, r.OK)
+	if len(r.Missing) > 0 {
+		text += " missing=" + strings.Join(r.Missing, ",")
+	}
+	if len(r.Short) > 0 {
+		text += " short=" + strings.Join(r.Short, ",")
+	}
+	return text
 }
 
 // auditFile is the audit log writer: a record the filesystem refuses is
@@ -146,7 +206,12 @@ type auditFile struct {
 func (a *auditFile) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	lost := a.drops.count()
+	// Whole records only: under the file's lock a refused or short write is
+	// cut back to where it began, so no reader meets a broken line.
+	if err := unix.Flock(int(a.file.Fd()), unix.LOCK_EX); err == nil {
+		defer unix.Flock(int(a.file.Fd()), unix.LOCK_UN)
+	}
+	lost, _ := a.drops.count()
 	if lost > 0 {
 		note := fmt.Sprintf(`{"time":%q,"level":"WARN","msg":"audit records dropped","component":%q,"audit_dropped_before":%d,"pid":%d}`+"\n",
 			time.Now().Format(time.RFC3339Nano), componentName, lost, os.Getpid())
@@ -154,11 +219,18 @@ func (a *auditFile) Write(p []byte) (int, error) {
 			_, _ = a.drops.update(func(n int) int { return n - lost })
 		}
 	}
+	var start int64 = -1
+	if info, err := a.file.Stat(); err == nil {
+		start = info.Size()
+	}
 	n, err := a.file.Write(p)
 	if err == nil && n < len(p) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		if start >= 0 {
+			_ = a.file.Truncate(start)
+		}
 		if _, cerr := a.drops.update(func(n int) int { return n + 1 }); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("count the dropped audit record: %w", cerr))
 		}
