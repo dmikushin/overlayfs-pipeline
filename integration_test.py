@@ -14927,14 +14927,10 @@ def messages_prepare_conflict_paths(tmp):
     conflict text and every conflicting path, line by line, and the train's refusal keeps all of it."""
     f = project_fixture(tmp)
     published = f.main()
-    # Two changes to the same file on top of the same base: landing either one
-    # moves the line, so the other then conflicts with it.
-    a = f.side('src/a.c', 'change a\n', 'change a', base=published)
+    # Land a change to src/a.c, then land a different change to the same file
+    # from the old base: the line has moved, so the second conflicts.
+    good(f.run_land(f.side('src/a.c', 'change a\n', 'change a', base=published), 'src/a.c'))
     b = f.side('src/a.c', 'change b\n', 'change b', base=published)
-    good(f.run_land(a, 'src/a.c'))
-    # Land a change in another file first, so the line moves away from the
-    # base in a way that makes the second change to src/a.c conflict.
-    good(f.run_land(f.side('src/b.c', 'line b\n', 'line b', base=published), 'src/b.c'))
     r = f.run_land(b, 'src/a.c')
     conflict, published_after = b, f.main()
     assert r.returncode == 1, (r.returncode, r.stderr[-600:])
