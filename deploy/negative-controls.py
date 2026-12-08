@@ -977,6 +977,12 @@ MUTANTS = {
     'r4ch_lock_inode_unchecked': ('ops.go', "unix.Stat(path, &current) == nil && held.Ino == current.Ino {\n\t\t\treturn file, nil", "unix.Stat(path, &current) == nil && held.Ino == current.Ino || true {\n\t\t\treturn file, nil", ['go:TestPruneFlatLocks']),
     'r4ch_b6_every_upper_live': ('integration_test.py', "parts[0] == 'uppers' and parts[1] in live:", "parts[0] == 'uppers':", ['b6_lifecycle_table']),
     'r4ch_lock_kept_for_discarded': ('worktree.py', "                        or any(x == name or x.startswith(name + '.') for x in discarded):", "                        or False:", ['b6_uppers_sweep']),
+    # slice r4-chain re-derivation against main: client write_json temporaries, gitstate records.
+    'r4c_client_temps_kept': ('worktree.py', "        for t in stale_temps(dirs):\n            os.remove(t)\n", "        for t in []:\n            os.remove(t)\n", ['b6_uppers_sweep']),
+    'r4c_temps_no_age': ('worktree.py', "            if stat.S_ISREG(st.st_mode) and now - st.st_mtime >= age:", "            if stat.S_ISREG(st.st_mode):", ['b6_uppers_sweep']),
+    'r4c_gitstate_kept': ('worktree.py', "                if suffix == '.gitstate.json':\n", "                if suffix == '.gitstate.json' and False:\n", ['b6_uppers_sweep']),
+    'r4c_mount_scan_kept': ('journal.go', "				if os.Remove(filepath.Join(cfg.WorktreeLayers, n)) == nil {", "				if false {", ['go:TestSweepAtomicTempsR4Chain']),
+    'r4c_restore_temps_kept': ('journal.go', '		filepath.Join(cfg.State, "restore"), discardedDir(cfg),\n', '', ['go:TestSweepAtomicTempsR4Chain']),
 }
 
 

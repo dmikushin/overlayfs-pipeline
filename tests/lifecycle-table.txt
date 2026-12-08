@@ -11,7 +11,7 @@
 #   [r4-chain] B6-T1 resolved: b6_lifecycle_table rewrites uppers/<X>/... to uppers/<registered>/... only when <X> is a
 #   registered worktree (meta.json names it and the service registry holds it), so a leaked upper matches no row.
 #
-# signed-by: Dario agent (reviewer, a94bc19d64b2d82c2 subagent) 2026-12-08 f9d9e240d2ff
+# signed-by: Dario agent (reviewer, a94bc19d64b2d82c2 subagent) 2026-12-08 f9d9e240d2ff -- covers ONLY the rows above the first [r4-chain] marker; rows after it are unsigned (implementer of slice r4-chain)
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
 backend/.store-id	storeloss.go:writeStoreID	pipeline lifetime, replaced on store loss	writeAtomic overwrite (one file)
 backend/metadata.db	containerd overlay snapshotter (main.go:serve)	pipeline lifetime	single file; records removed by gc.go:sweep, reaper.go:reap
@@ -119,3 +119,33 @@ state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	
 layers/*/layers/*.json.tmp-*	worktree.py:write_json (Chain.add_layer)	one record write	Chain.op_gc (under the chain lock, every maintenance round)
 layers/*/chains/*.json.tmp-*	worktree.py:write_json (Chain.save_chain)	one record write	Chain.op_gc
 layers/*/registry.json.tmp-*	worktree.py:write_json (Chain.register, op_switch, op_unregister, op_rechain)	one registry write	Chain.op_gc
+#
+# [r4-chain re-derivation against main 1baf2cd] Rows below were derived by the IMPLEMENTER of slice r4-chain from a
+# b6_lifecycle_table run on branch slice-r4-chain (331 paths outside the table before) and from reading the owner
+# and the reclaim function named; NOT reviewer-signed (the signature above is of f9d9e240d2ff).
+log/requests	explain.go:requestsDir	pipeline lifetime	directory
+log/requests/*.log	explain.go (one transcript per request)	log_max_bytes x log_keep total, at most maxTranscripts	explain.go:pruneTranscripts at every request
+log/audit-argv.jsonl	ops.go:openRotatingPath (argv.go argvFile)	pipeline lifetime	rotated by ops.go:openRotatingPath
+log/audit-argv.jsonl.[0-9]*	ops.go:openRotatingPath	log_keep rotations	ops.go:openRotatingPath
+log/audit-argv.jsonl.lock	ops.go:openRotatingPath	pipeline lifetime	fixed name
+state/ups	journal.go:upDir	pipeline lifetime	directory
+state/ups/*.json	journal.go:beginUp	one up	journal.go:endUpJournal; journal.go:finishUps (recoveryPass)
+state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
+state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
+state/daemon.json	identity.go:writeDaemonRecord	pipeline lifetime	overwrite (one file)
+state/boot-id	storeloss.go:resetBoot	pipeline lifetime	overwrite (one file)
+state/.reserve	reserve.go:reserveDir	pipeline lifetime	directory of fixed size
+state/.reserve/spare-*	reserve.go	pipeline lifetime	fixed count (refilled, never grows)
+state/.reserve/audit-dropped	reserve.go:reserveCounter	pipeline lifetime	fixed name
+state/discarded	worktree.go:discardedDir	pipeline lifetime	directory
+state/discarded/*	worktree.go:recordDiscarded	project and uid lifetime	overwrite (one per project and uid)
+run-control/control.sock.pid	daemon.go:daemon	daemon lifetime	overwritten at every daemon start (fixed name)
+projects/*.shadow.git.lock	worktree.py:Chain.private_lock	project lifetime	fixed name per project
+uppers/.client.json	worktree.py:Client.record_client	pipeline lifetime	overwrite (one file)
+uppers/.discarded	worktree.py:Client.discarded_root	pipeline lifetime	directory
+uppers/.discarded/*	worktree.py:Client (remove --discard parks the upper)	worktree.discard_hours (default 24; 0 keeps forever)	worktree.py:Client.expire_discarded (full reaper)
+uppers/.reserve	worktree.py:Client (Reserve on the uppers' filesystem)	pipeline lifetime	directory of fixed size
+uppers/.reserve/spare-*	worktree.py:Reserve	pipeline lifetime	fixed count (Reserve.SPARES)
+uppers/.reserve/audit-dropped	worktree.py:Reserve.COUNTER	pipeline lifetime	fixed name
+uppers/.*.gitstate.json	worktree.py:Client.sync_engine_refs	while the name has a worktree	Client.sweep_uppers (every reaper and watcher pass) when the name has no worktree and its lock is free [r4-chain]
+uppers/.lost-reported.json	worktree.py:Client.report_lost_once	pipeline lifetime	overwrite (one file; one key per worktree name ever reported lost, never pruned: grows with distinct lost names)

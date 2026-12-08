@@ -545,6 +545,7 @@ func sweepMountPoints(cfg *Config) {
 // a live writer renames its temporary within that time.
 func sweepAtomicTemps(cfg *Config) {
 	dirs := []string{cfg.State, cfg.lockDir(), purgeDir(cfg), releaseDir(cfg), filepath.Join(cfg.State, "runtime"),
+		filepath.Join(cfg.State, "restore"), discardedDir(cfg),
 		filepath.Join(cfg.lockDir(), "publication.queue"), cfg.Root}
 	if cfg.Projects != "" {
 		dirs = append(dirs, cfg.Projects)
@@ -554,6 +555,23 @@ func sweepAtomicTemps(cfg *Config) {
 	names, _ := projectNames(cfg)
 	for _, name := range names {
 		dirs = append(dirs, trainQueue(cfg, name).dir)
+	}
+	// worktree.go:writeMountScan's ".mount-scan-<project>-<digits>.json"
+	// beside the projects' layer stores: removed by its caller's defer, which
+	// a kill skips (slice r4-chain).
+	if cfg.WorktreeLayers != "" {
+		entries, _ := os.ReadDir(cfg.WorktreeLayers)
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasPrefix(n, ".mount-scan-") || !strings.HasSuffix(n, ".json") || !e.Type().IsRegular() {
+				continue
+			}
+			if info, err := e.Info(); err == nil && timeSince(info.ModTime()) >= atomicTempAge {
+				if os.Remove(filepath.Join(cfg.WorktreeLayers, n)) == nil {
+					logger.Info("stale mount scan removed", "path", filepath.Join(cfg.WorktreeLayers, n))
+				}
+			}
+		}
 	}
 	for _, dir := range dirs {
 		entries, _ := os.ReadDir(dir)

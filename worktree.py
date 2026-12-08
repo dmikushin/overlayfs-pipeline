@@ -2344,6 +2344,20 @@ class Chain:
                 for t in temps:
                     os.remove(t)
                     self.kill_point('gc-temp')
+                # Temporaries of writers that do not hold this lock (trash-bytes,
+                # owner passes, git-state stamps) and a killed creation of the
+                # private repository: only once unchanged for TEMP_AGE_SECONDS.
+                aged = [self.root, os.path.join(self.root, 'trash-bytes')]  # root: chains.inuse, owner-passes.json
+                if self.private:
+                    aged.append(os.path.join(self.private, 'overlayfs-pipeline', 'worktrees'))
+                for t in stale_temps(aged):
+                    os.remove(t)
+                if self.private and os.path.isdir(os.path.dirname(self.private)):
+                    base = os.path.basename(self.private) + '.tmp-'
+                    for e in os.listdir(os.path.dirname(self.private)):
+                        full = os.path.join(os.path.dirname(self.private), e)
+                        if e.startswith(base) and time.time() - os.lstat(full).st_mtime >= TEMP_AGE_SECONDS:
+                            shutil.rmtree(full, ignore_errors=True)
                 for e in dead_tmp:
                     shutil.rmtree(self.layer_dir(e))
                 for cid in drop_chains:
@@ -5673,10 +5687,27 @@ class Client:
             key = None
         for e in sorted(entries):
             full = os.path.join(self.uppers, e)
-            if e.startswith('.') and e.endswith('.lock') and e != '.reaper.lock':
-                name = e[1:-len('.lock')]
+            # .<name>.gitstate.json (sync_engine_refs' record of its last send)
+            # goes with the lock under the same rule: without it the next sync
+            # of a re-created NAME sends everything, which is correct.
+            suffix = '.lock' if e.endswith('.lock') else '.gitstate.json' if e.endswith('.gitstate.json') else None
+            if e.startswith('.') and suffix and e != '.reaper.lock':
+                name = e[1:-len(suffix)]
                 if name in live or name in self._held or any(x == name or x.startswith(name + '.') for x in entries) \
                         or any(x == name or x.startswith(name + '.') for x in discarded):
+                    continue
+                if suffix == '.gitstate.json':
+                    try:
+                        self.name_lock(name, 0)  # no operation on NAME is running
+                    except Refusal:
+                        continue
+                    try:
+                        if not os.path.lexists(os.path.join(self.uppers, name)):
+                            os.remove(full)
+                            done.append({'name': name, 'action': 'sweep', 'swept': e,
+                                         'why': 'gitstate record of a name without a worktree, its lock free'})
+                    finally:
+                        self.name_unlock(name)
                     continue
                 try:
                     fd = os.open(full, os.O_RDWR | os.O_CLOEXEC)
@@ -5696,6 +5727,14 @@ class Client:
             elif e.startswith('.fuse-selftest-') and key and e != f'.fuse-selftest-{key}':
                 os.remove(full)
                 done.append({'name': None, 'action': 'sweep', 'swept': e, 'why': 'self-test marker of a binary no longer configured'})
+        # write_json temporaries a killed client left beside the uppers, in a
+        # worktree's directory, its import directory and the discarded root.
+        dirs = [self.uppers, self.discarded_root] + [os.path.join(self.uppers, e) for e in entries
+                                                     if os.path.isdir(os.path.join(self.uppers, e)) and not e.startswith('.')]
+        for t in stale_temps(dirs):
+            os.remove(t)
+            done.append({'name': None, 'action': 'sweep', 'swept': os.path.relpath(t, self.uppers),
+                         'why': f'write_json temporary of a killed writer (unchanged for {TEMP_AGE_SECONDS} s)'})
         for name in live:
             cap_log(os.path.join(self.upper_dir(name), 'fuse.log'), FUSE_LOG_MAX_BYTES)
         for d in done:
@@ -7993,6 +8032,36 @@ def rotate_log(fd, path, cap):
         return True
     os.replace(path, path + '.1')
     return True
+
+
+TEMP_AGE_SECONDS = 60
+TEMP_RE = re.compile(r'\.tmp-\d+$')
+
+
+def stale_temps(dirs, age=TEMP_AGE_SECONDS, now=None):
+    """Temporaries of write_json/write_json_text (<file>.tmp-<pid>, a plain
+    file) in DIRS not modified for AGE seconds: a live writer renames its
+    temporary within milliseconds, so one this old was left by a killed writer
+    (its file is the old version or absent). Pids are no identity across the
+    requests' PID namespaces, hence the age (as journal.go:sweepAtomicTemps)."""
+    now = time.time() if now is None else now
+    out = []
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            full = os.path.join(d, n)
+            if not TEMP_RE.search(n):
+                continue
+            try:
+                st = os.lstat(full)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode) and now - st.st_mtime >= age:
+                out.append(full)
+    return sorted(out)
 
 
 def cap_log(path, cap):

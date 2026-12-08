@@ -14060,6 +14060,14 @@ def b6_uppers_sweep(tmp):
         # the B6 swarm were such), and a held one.
         for n in ('gone1', 'gone2', 'gone3'):
             (f.uppers / f'.{n}.lock').write_text('')
+        (f.uppers / '.gone1.gitstate.json').write_text('{}\n')
+        # write_json temporaries of killed writers (unchanged for 2 minutes)
+        # and a fresh one a live writer could still rename.
+        old = time.time() - 120
+        for t in ('s0/meta.json.tmp-424242', '.gone2.undeleting.json.tmp-424243', 'audit.json.tmp-1'):
+            (f.uppers / t).write_text('{}\n')
+            os.utime(f.uppers / t, (old, old))
+        (f.uppers / 's0/meta.json.tmp-525252').write_text('{}\n')
         held = os.open(f.uppers / '.busy.lock', os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(held, fcntl.LOCK_EX)
         discarded = sorted(p.name for p in (f.uppers / '.discarded').iterdir()) if (f.uppers / '.discarded').exists() else []
@@ -14067,7 +14075,13 @@ def b6_uppers_sweep(tmp):
             fh.write('x' * 20000 + '\n')
         f.wt('reap', '--mounts-only', '--apply', env=caps)
         names = {p.name for p in f.uppers.iterdir()}
-        assert {'.gone1.lock', '.gone2.lock', '.gone3.lock'}.isdisjoint(names), sorted(names)
+        assert {'.gone1.lock', '.gone2.lock', '.gone3.lock', '.gone1.gitstate.json'}.isdisjoint(names), sorted(names)
+        for n in ('s1', 's3'):
+            kept = any(d == n or d.startswith(n + '.') for d in discarded)
+            assert (f'.{n}.gitstate.json' in names) == (kept and (f.uppers / f'.{n}.gitstate.json').exists()), (n, sorted(names))
+        assert not [t for t in ('s0/meta.json.tmp-424242', '.gone2.undeleting.json.tmp-424243', 'audit.json.tmp-1')
+                    if (f.uppers / t).exists()], 'stale write_json temporaries kept'
+        assert (f.uppers / 's0/meta.json.tmp-525252').exists(), 'a fresh temporary (a live writer) was removed'
         assert {'.s0.lock', '.s2.lock'} <= names, 'a live worktree lost its lock file'
         for n in ('s1', 's3', 'o'):
             kept = any(d == n or d.startswith(n + '.') for d in discarded)

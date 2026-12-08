@@ -1,41 +1,170 @@
-# TEMPLATE -- NOT SIGNED. Spec ENGINE-GOALS.md R4: this list is derived from the
-# source and signed by a reviewer; the engine's own export (`build-snapshotter
-# journal-points`) is never its source. Until it is filled and signed, the
-# scenario r4_destructive_inventory fails.
-#
-# How to derive it:
-#   1. Read every engine source file (*.go except *_test.go, worktree.py) and
-#      list every function that unlinks or removes a file or directory
-#      (os.unlink/remove/rmdir, os.Remove), removes a tree (shutil.rmtree,
-#      os.RemoveAll), renames something aside (os.rename/replace, os.Rename),
-#      collects garbage (gc, snapshot Remove), unregisters (svc('unregister'),
-#      op_unregister), or overwrites config or metadata (write_json, write_meta,
-#      writeAtomic, os.WriteFile). Name it FILE:Class.method (Python) or
-#      FILE:func (Go), exactly as the scenario prints it.
-#   2. `integration_test.py BINARY -k r4_destructive_inventory` prints the list
-#      its own scan derives; a site the scan finds and this list lacks fails.
-#      The scan is a lower bound: add what it misses.
-#   3. For each function decide the guard, and check it in the code:
-#        journal                  -- journaled before acting; a kill point of
-#                                    `journal-points` names this function
-#        idempotent:FILE:FUNC     -- idempotent, with FILE:FUNC the recovery
-#                                    pass run at daemon start and every reaper
-#                                    period (R4)
-#   4. One entry per line, three TAB-separated fields:
-#        SITE<TAB>KINDS<TAB>GUARD
-#      e.g. worktree.py:Client.rollback<TAB>rmtree,unregister<TAB>journal
-#   5. Sign: replace the empty value below with your name and the date.
+# R4 destructive inventory (ENGINE-GOALS.md R4): SITE<TAB>KINDS<TAB>GUARD, one row per destructive function.
+# Derivation: the scenario's own scan (integration_test.py source_destructive_sites) on branch slice-r4-chain
+# (main 1baf2cd + slice r4-chain), 157 functions; reviewer's classes from
+# ~/scratch/overlayfs-pipeline/reviews/artefacts/destructive-inventory.txt (f9d9e240d2ff) carried over where the function is unchanged.
+# GUARD: `journal` = a kill point of `journal-points` names the function (55);
+#        `idempotent:<pass>` = the automatic pass that reruns or sweeps it;
+#        `none:<why>` = NO automatic recovery found: these rows fail r4_destructive_inventory on purpose.
+# Classified by the IMPLEMENTER of slice r4-chain (Dario agent, subagent of a94bc19d64b2d82c2), mostly from reading;
+# per-row evidence and what was only read: ~/scratch/overlayfs-pipeline/slices/r4-chain/REPORT.md.
+# The reviewer of f9d9e240d2ff refused to sign this list in the guard form; it is NOT reviewer-signed.
 #
 # signed-by:
 #
-# PARTIAL, UNSIGNED: the entries below are only the 8 sites slice discard
-# (115ffba6027d) added, recorded in the artefacts template by the integrator
-# (integrate-g4). The full derivation and the signature stay with the reviewer.
-worktree.py:Client.discard_park	write_json	journal
-worktree.py:Client.discard_finish	copytree,write_json,rename,unregister,rmdir,unlink	journal
-worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.reap
-worktree.py:Client.undelete_point	write_json	journal
-worktree.py:Client.undelete_discarded	rmdir,rename,write_meta	journal
-worktree.py:Client.undelete_forward	rmtree,unlink	journal
-worktree.py:Client.undelete_rollback	rename,unlink,rmdir,unregister	journal
-worktree.go:recordDiscarded	writeAtomic	idempotent:worktree.py:Client.reap
+archive.go:archiveSnapshot	unlink	none:kill leaves <output>.partial-<id> in the caller-chosen output directory; no engine pass removes it
+compose.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
+compose.go:createCanonical	rename,rmtree	journal
+compose.go:down	overwrite,unlink	journal
+compose.go:releaseProjectSnapshots	gc	journal
+compose.go:testMark	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
+compose.go:testPause	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
+compose.go:testStep	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
+compose.go:up	unlink	journal
+daemon.go:daemon	overwrite,unlink	journal
+explain.go:pruneTranscripts	unlink	idempotent:explain.go:pruneTranscripts (a bounding pass; rerun at the next request)
+gc.go:pruneFlatLocks	unlink	idempotent:gc.go:sweep
+gc.go:pruneLeases	unlink	journal
+gc.go:safeRemove	gc,unlink	journal
+gc.go:sweep	gc	journal
+identity.go:migrateStateTo	overwrite	idempotent:identity.go:migrateStateTo (journalFormat started/done; rerun at daemon start) + journal.go:sweepAtomicTemps
+identity.go:writeDaemonRecord	overwrite	idempotent:journal.go:sweepAtomicTemps
+isolation.go:pivot	overwrite,unlink	idempotent:namespace-private (worker mount namespace; nothing persists)
+jobcgroup.go:create	overwrite	idempotent:kernel-state (cgroup control files rewritten at every job)
+jobcgroup.go:killableByOOM	overwrite	idempotent:kernel-state (own oom_score_adj)
+jobcgroup.go:setupJobCgroups	overwrite	idempotent:kernel-state (cgroup control files, rewritten at daemon start)
+journal.go:beginRelease	overwrite	idempotent:journal.go:sweepAtomicTemps
+journal.go:dropKilledUp	unlink	idempotent:journal.go:finishUps
+journal.go:endUpJournal	unlink	idempotent:journal.go:finishUps
+journal.go:finishExistingUp	unlink	idempotent:journal.go:finishUps
+journal.go:finishReleases	unlink	idempotent:journal.go:recoveryPass
+journal.go:finishUps	rmtree,unlink	idempotent:journal.go:recoveryPass
+journal.go:reconcileTrains	overwrite	idempotent:journal.go:recoveryPass
+journal.go:runPurge	rmtree,unlink	journal
+journal.go:sweepAtomicTemps	unlink	idempotent:journal.go:recoveryPass
+journal.go:sweepGitLocks	unlink	idempotent:journal.go:recoveryPass
+journal.go:sweepMountPoints	unlink	idempotent:journal.go:recoveryPass
+journal.go:sweepRejections	unlink	idempotent:journal.go:recoveryPass
+journal.go:writePurgeJournal	overwrite	idempotent:journal.go:sweepAtomicTemps
+main.go:Remove	gc	idempotent:gc.go:sweep
+main.go:dispatch	gc,overwrite,unlink	idempotent:journal.go:sweepAtomicTemps (pause), gc.go:sweep (rm)
+main.go:pluginListen	unlink	idempotent:main.go:pluginListen (removes the stale socket at every start)
+maintenance.go:startStoreMaintenance	unlink	idempotent:maintenance.go:startStoreMaintenance (request marker consumed by the periodic loop)
+modules.go:collectPins	overwrite,unlink	journal
+modules.go:liveCommits	unlink	journal
+modules.go:spool	unlink	none:kill between CreateTemp and Remove leaves a file in projects/.incoming; no pass found (not verified)
+modules.go:touchPin	overwrite	idempotent:journal.go:sweepAtomicTemps
+ops.go:openRotatingPath	rename,unlink	journal
+ops.go:writeAtomic	overwrite,rename,unlink	journal
+project.go:Close	unlink	idempotent:project.go:upLock (marker overwritten at the next up; one per project)
+project.go:execCandidate	rmtree,unlink	idempotent:project.go:sweepExecDirs
+project.go:initBorrowing	overwrite	none:non-atomic os.WriteFile of objects/info/alternates; recovery not established
+project.go:prepared	unlink	none:kill between CreateTemp and Remove leaves a spool file in os.TempDir(); no pass
+project.go:receiveObjectsFrom	rename,rmtree	none:kill leaves objects/incoming-* quarantine (reviewer f9d9e240d2ff, G); no pass
+project.go:saveState	overwrite	idempotent:journal.go:sweepAtomicTemps
+project.go:sweepExecDirs	rmtree,unlink	idempotent:project.go:sweepExecDirs (daemon start, reap interval)
+project.go:upLock	overwrite	idempotent:journal.go:sweepAtomicTemps
+publication.go:close	unlink	journal
+publication.go:countAdmission	overwrite	idempotent:journal.go:sweepAtomicTemps
+publication.go:publishHead	overwrite	idempotent:journal.go:sweepAtomicTemps
+publication.go:runBuild	unlink	journal
+reaper.go:reap	gc,unlink	idempotent:reaper.go:reap (periodic)
+reaper.go:watchRegistrations	overwrite,rename	idempotent:reaper.go:watchRegistrations (fixed-name temp rewritten every pass)
+reservation.go:enqueue	overwrite,unlink	journal
+reservation.go:release	unlink	journal
+reservation.go:scan	unlink	journal
+reserve.go:writeReserved	overwrite,rename,unlink	journal
+spaceloop.go:publish	overwrite	idempotent:journal.go:sweepAtomicTemps
+spaceloop.go:trimCache	unlink	idempotent:spaceloop.go:trimCache (periodic reclaim)
+storeloss.go:appendLoss	overwrite	idempotent:journal.go:sweepAtomicTemps
+storeloss.go:checkAdoption	unlink	journal
+storeloss.go:dropStaleLeases	unlink	idempotent:storeloss.go:dropStaleLeases
+storeloss.go:finishStoreID	overwrite,unlink	idempotent:storeloss.go:finishStoreID (daemon start)
+storeloss.go:persistRestore	overwrite,unlink	idempotent:journal.go:sweepAtomicTemps
+storeloss.go:recordWorktreeLost	overwrite	idempotent:journal.go:sweepAtomicTemps
+storeloss.go:recoverStore	overwrite,unlink	journal
+storeloss.go:resetBoot	overwrite,unlink	journal
+storeloss.go:showRuntime	overwrite	idempotent:journal.go:sweepAtomicTemps
+storeloss.go:writeStoreID	overwrite,unlink	journal
+train.go:keepRejection	overwrite,rename,unlink	journal
+worktree.go:recordDiscarded	overwrite	idempotent:journal.go:sweepAtomicTemps
+worktree.go:runMaintenanceStep	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
+worktree.go:writeMountScan	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
+worktree.go:wtchain	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
+worktree.py:Chain.add_layer	overwrite,rename,rmtree	journal
+worktree.py:Chain.build_layer	rmtree	journal
+worktree.py:Chain.drop_lockfile	unlink	none:kill leaves locks/<uid>-<name>.lock; no sweep of layers/*/locks found
+worktree.py:Chain.op_dedup	rename	journal
+worktree.py:Chain.op_finished	unlink	idempotent:worktree.py:Chain.op_recover
+worktree.py:Chain.op_gc	rmtree,unlink	journal
+worktree.py:Chain.op_gitstate	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.op_recover	unlink	idempotent:worktree.py:Chain.op_recover (first step of every maintenance round)
+worktree.py:Chain.op_release	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.op_seen	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.op_started	overwrite	journal
+worktree.py:Chain.op_switch	overwrite	journal
+worktree.py:Chain.op_trashbytes	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.op_unregister	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.op_verify	unlink	idempotent:worktree.py:Chain.pinned
+worktree.py:Chain.pinned	unlink	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.private_repo	rename,rmtree	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.register	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.save_chain	overwrite	journal
+worktree.py:Chain.save_inuse	overwrite	idempotent:worktree.py:Chain.op_gc
+worktree.py:Chain.store_object	rename	journal
+worktree.py:Chain.sweep_relink	unlink	idempotent:worktree.py:Chain.op_gc
+worktree.py:Client.clear_lost_registration	unregister	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.commit	overwrite,rename	journal
+worktree.py:Client.confirm	overwrite	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Client.create	overwrite,rename,unlink	journal
+worktree.py:Client.discard_finish	overwrite,rename,unlink,unregister	journal
+worktree.py:Client.discard_orphan_locked	overwrite,rmtree,unlink	journal
+worktree.py:Client.discard_park	overwrite	journal
+worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
+worktree.py:Client.expire_trash	rename,rmtree	journal
+worktree.py:Client.finish_remove	rmtree,unlink,unregister	journal
+worktree.py:Client.forward_evictions	unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss)
+worktree.py:Client.frozen_unfinished_work	unlink	journal
+worktree.py:Client.fuse_selftest	rename,rmtree,unlink	journal
+worktree.py:Client.import_txn	overwrite,rmtree,unlink	journal
+worktree.py:Client.keep_old_lower	rename,rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.mount_legacy	overwrite,rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.move_stray	overwrite,rename,rmtree,unlink	idempotent:worktree.py:Client.settle_stray
+worktree.py:Client.new_upper_changed	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.phase	overwrite	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Client.rechain	overwrite,unlink	journal
+worktree.py:Client.reclaim	overwrite,rmtree	journal
+worktree.py:Client.record_client	overwrite	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Client.recover	overwrite,unregister	journal
+worktree.py:Client.remove_frozen	overwrite,rename,rmtree,unlink,unregister	journal
+worktree.py:Client.remove_locked	overwrite,unlink,unregister	journal
+worktree.py:Client.report_lost_once	overwrite	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Client.restore_from_engine_refs	overwrite,rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.restore_from_shadow	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.restore_one	overwrite,rename,rmtree,unlink,unregister	journal
+worktree.py:Client.rollback	rmtree,unlink,unregister	journal
+worktree.py:Client.settle_rechain	overwrite,unlink	journal
+worktree.py:Client.settle_remove	unlink	journal
+worktree.py:Client.settle_stray	rename,rmtree,unlink	idempotent:worktree.py:Client.settle_name
+worktree.py:Client.settle_undelete	unlink	idempotent:worktree.py:Client.settle_name
+worktree.py:Client.stage_and_verify	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.sweep_selftests	rmtree	idempotent:worktree.py:Client.sweep_selftests (every reaper and watcher pass)
+worktree.py:Client.sweep_uppers	unlink	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass)
+worktree.py:Client.sync_engine_refs	overwrite,unlink	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Client.take_shadow	overwrite,rename,rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.undelete	overwrite,unlink	journal
+worktree.py:Client.undelete_discarded	overwrite,rename,unlink	journal
+worktree.py:Client.undelete_forward	rmtree,unlink	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)
+worktree.py:Client.undelete_point	overwrite	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Client.undelete_rollback	rename,unlink,unregister	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)
+worktree.py:Client.undo_create	rmtree,unlink,unregister	journal
+worktree.py:Client.unimport_finish	overwrite,rename,unregister	journal
+worktree.py:Client.unregister	rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.unregister_lost	unregister	idempotent:worktree.py:Client.unregister_lost (full reaper)
+worktree.py:Client.write_layer	rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.write_meta	overwrite	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:Reserve.write	rename	idempotent:worktree.py:Chain.op_gc
+worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:client_main	overwrite	none:writes systemd unit files (reaper-units); temps not swept
+worktree.py:rotate_log	rename	idempotent:worktree.py:rotate_log (atomic replace; rerun at the next audit line)
+worktree.py:write_json	rename,unlink	idempotent:worktree.py:Chain.op_gc (service), worktree.py:Client.sweep_uppers (client)
+worktree.py:write_json_text	rename	none:systemd unit temps in ~/.config/systemd/user; no pass

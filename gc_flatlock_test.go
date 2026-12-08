@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -54,5 +55,38 @@ func TestPruneFlatLocks(t *testing.T) {
 	var a, b unix.Stat_t
 	if unix.Fstat(int(file.Fd()), &a) != nil || unix.Stat(racy, &b) != nil || a.Ino != b.Ino {
 		t.Fatal("the lock is held on an inode that is not at the path")
+	}
+}
+
+// B6 (slice r4-chain): sweepAtomicTemps removes a stale .mount-scan-*.json
+// beside the layer stores and stale writeAtomic temporaries in state/restore
+// and state/discarded; fresh ones (a live writer) stay.
+func TestSweepAtomicTempsR4Chain(t *testing.T) {
+	cfg := &Config{State: t.TempDir(), WorktreeLayers: t.TempDir()}
+	old := time.Now().Add(-2 * time.Hour)
+	stale := []string{filepath.Join(cfg.WorktreeLayers, ".mount-scan-wp-123.json"),
+		filepath.Join(cfg.State, "restore", ".wp.json-456"), filepath.Join(discardedDir(cfg), ".wp-1000-789")}
+	fresh := filepath.Join(cfg.WorktreeLayers, ".mount-scan-wp-124.json")
+	for _, p := range append(stale, fresh) {
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range stale {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweepAtomicTemps(cfg)
+	for _, p := range stale {
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("stale %s kept", p)
+		}
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh %s removed", fresh)
 	}
 }
