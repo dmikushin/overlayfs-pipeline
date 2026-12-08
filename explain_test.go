@@ -3,10 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func records(t *testing.T, lines ...string) []auditRecord {
@@ -29,7 +31,7 @@ func TestSummarizeRejected(t *testing.T) {
 		`{"time":"t2","msg":"attempt","op":"train","invocation":"i1","train":"p","ticket":3,"n":1,"base":"b"}`,
 		`{"time":"t3","level":"WARN","msg":"rejected","op":"train","invocation":"i1","train":"p","ticket":3,"base":"b","candidate":"c","error":"exit status 1","verify_last_line":"cover: no"}`,
 		`{"time":"t4","level":"ERROR","msg":"exit status 1","op":"land","invocation":"i2"}`,
-		`{"time":"t5","msg":"client request finished","op":"daemon","request":"abcdefabcdef","exit":1}`))
+		`{"time":"t5","msg":"client request finished","op":"daemon","request":"abcdefabcdef","exit":1}`), nil)
 	if s.outcome != "rejected (exit 1)" || s.cause != "verify failed (exit status 1): cover: no" || s.ticket != "p:3" ||
 		s.candidate != "c" || s.who != "uid 1000 pid 7" || s.phase != "verify" {
 		t.Fatalf("%+v", s)
@@ -41,50 +43,81 @@ func TestSummarizeClientGone(t *testing.T) {
 	s := summarize("abcdefabcdef", records(t,
 		`{"time":"t1","msg":"client request started","op":"daemon","argv":["land","-project","p"]}`,
 		`{"time":"t2","msg":"client hung up; terminating its command","event":"client_gone","op":"daemon"}`,
-		`{"time":"t3","msg":"client request finished","op":"daemon","exit":1}`))
+		`{"time":"t3","msg":"client request finished","op":"daemon","exit":1}`), nil)
 	if s.outcome != "cancelled: client gone (exit 1)" || !strings.Contains(s.cause, "client went away") {
 		t.Fatalf("%+v", s)
 	}
 	s = summarize("abcdefabcdef", records(t,
 		`{"time":"t1","msg":"build cancelled (base invalidated by the landing in front)","op":"train"}`,
-		`{"time":"t2","msg":"client hung up; terminating its command","event":"client_gone","op":"daemon"}`))
+		`{"time":"t2","msg":"client hung up; terminating its command","event":"client_gone","op":"daemon"}`), nil)
 	if s.outcome != "cancelled: client gone during rebuild" {
 		t.Fatalf("%+v", s)
 	}
 }
 
-// Command lines are redacted unless -full-argv; long arguments truncated (review E-2).
+// Command lines are summarized unless -full-argv; -full-argv cuts long
+// arguments on rune boundaries (valid UTF-8).
 func TestCommandRedaction(t *testing.T) {
 	argv := []string{"exec", "-project", "p", "--", "curl", "-H", "token=SECRET"}
-	if got := command(argv, false); strings.Contains(got, "SECRET") || !strings.HasPrefix(got, "exec -project p (4 more arguments") {
+	if got := command(argv, false); strings.Contains(got, "SECRET") || !strings.HasPrefix(got, "exec -project p (6 arguments") {
 		t.Fatal(got)
 	}
-	long := strings.Repeat("x", 300)
-	if got := command([]string{"exec", long}, true); !strings.Contains(got, "...(100 more bytes)") || len(got) > 260 {
+	long := strings.Repeat("é", 150) // 300 bytes of 2-byte runes
+	got := command([]string{"exec", "x" + long}, true)
+	if !utf8.ValidString(got) || !strings.Contains(got, "more bytes)") || strings.Contains(got, long) {
 		t.Fatal(got)
 	}
 	r := records(t, `{"msg":"m","argv":["exec","--","SECRET"],"args":["--exec","SECRET"]}`)[0]
-	if got := redactRecord(r, false); strings.Contains(got, "SECRET") {
+	if got := redactRecord(r, false, nil); strings.Contains(got, "SECRET") {
 		t.Fatal(got)
 	}
 }
 
-// Long request arguments become <arg#N> anywhere in a shown line; -full-argv
-// records cut each argument as explain does (re-review E-2).
-func TestArgRedactor(t *testing.T) {
-	r := argRedactor([]string{"land", "-project", "p", "VTOKEN=SECRETV", "short"})
-	if got := r.Replace(`msg="x" args="[--land VTOKEN=SECRETV short]"`); strings.Contains(got, "SECRETV") || !strings.Contains(got, "<arg#3>") || !strings.Contains(got, "short") {
+// exec's positional arguments of 4+ bytes (not flags) are secrets; 1-3 byte
+// ones, flags, exec's own flag values and a land's targets are not.
+func TestRequestSecrets(t *testing.T) {
+	got := requestSecrets([]string{"exec", "-project", "myproject", "--", "sh", "-c", "echo s3cr", "abc", "tok\"en"})
+	want := map[int]string{6: "echo s3cr", 8: "tok\"en"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatal(got)
 	}
-	long := strings.Repeat("y", 300)
-	rec := records(t, `{"msg":"m","argv":["exec","`+long+`"]}`)[0]
-	if got := redactRecord(rec, true); !strings.Contains(got, "...(100 more bytes)") || strings.Contains(got, long) {
+	if got := requestSecrets([]string{"land", "-project", "p", strings.Repeat("a", 40), "src/a.c"}); len(got) != 0 {
 		t.Fatal(got)
+	}
+	// Redaction works on decoded text: a quote inside an argument matches.
+	rec := records(t, `{"msg":"failed: tok\"en","n":["tok\"en"]}`)[0]
+	redactValue(rec.fields, argRedactor([]string{"exec", "--", "tok\"en"}))
+	if data, _ := json.Marshal(rec.fields); strings.Contains(string(data), "tok") {
+		t.Fatal(string(data))
+	}
+}
+
+// The redacting handler writes only the summary into the audit log and the
+// full argv into the service-only sink, under one ref.
+func TestRedactingHandler(t *testing.T) {
+	dir := t.TempDir()
+	var audit strings.Builder
+	side, err := os.Create(filepath.Join(dir, "argv.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &redactingHandler{inner: slog.NewJSONHandler(&audit, nil), sink: &argvSink{file: side}}
+	slog.New(h).With("argv", []string{"exec", "-project", "p", "--", "printf", "SECRET9"}).Info("started")
+	side.Close()
+	if strings.Contains(audit.String(), "SECRET9") || !strings.Contains(audit.String(), `"command":"exec"`) {
+		t.Fatal(audit.String())
+	}
+	cfg := &Config{LogFile: filepath.Join(dir, "audit.jsonl"), LogKeep: 1}
+	os.Rename(filepath.Join(dir, "argv.jsonl"), argvFile(cfg))
+	full, err := fullArgv(cfg)
+	rec := records(t, strings.TrimSpace(audit.String()))[0]
+	if words, _ := recordArgv(rec, "argv", full); err != nil || len(words) != 6 || words[5] != "SECRET9" {
+		t.Fatal(words, err)
 	}
 }
 
 func TestSummarizeUnfinished(t *testing.T) {
-	s := summarize("abcdefabcdef", records(t, `{"time":"t1","msg":"client request started","op":"daemon"}`))
+	s := summarize("abcdefabcdef", records(t, `{"time":"t1","msg":"client request started","op":"daemon"}`), nil)
 	if !strings.HasPrefix(s.outcome, "unfinished") {
 		t.Fatalf("%+v", s)
 	}

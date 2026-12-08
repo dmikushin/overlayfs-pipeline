@@ -614,6 +614,11 @@ func mentionsProject(line, name string) bool {
 	if record["project"] == name || record["train"] == name {
 		return true
 	}
+	// The audit log holds a command line as {command, project, args, ref}
+	// (argv.go); an old record holds the list.
+	if obj, ok := record["argv"].(map[string]any); ok && obj["project"] == name {
+		return true
+	}
 	argv, _ := record["argv"].([]any)
 	for i := 0; i+1 < len(argv); i++ {
 		if argv[i] == "-project" && argv[i+1] == name {

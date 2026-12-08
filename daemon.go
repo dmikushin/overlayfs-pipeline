@@ -142,7 +142,7 @@ func checkRequest(argv []string, extra int) error {
 	}
 	schema, ok := requestSchemas[argv[0]]
 	if !ok {
-		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user with -config", argv[0], strings.Join(clientCommands, " "))
+		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user with -config", clipClient(argv[0]), strings.Join(clientCommands, " "))
 	}
 	if allowed := append([]int{}, schema.extra...); !slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {
 		return fmt.Errorf("%s through the control socket takes %v descriptors after stdio, got %d (not allowed)", argv[0], allowed, extra)
@@ -169,7 +169,7 @@ func checkRequest(argv []string, extra int) error {
 			}
 			args = args[1:]
 		default:
-			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)
+			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], clipClient(arg))
 		}
 		if seen[name] {
 			return fmt.Errorf("%s: -%s given twice (not allowed)", argv[0], name)
@@ -522,7 +522,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		r.Request = request
 		if r.Error != "" {
 			// Every refusal is in the audit log once, under the request's id.
-			log.Warn("client request refused", "argv", req.Argv, "exit", r.Exit, "error", r.Error)
+			log.Warn("client request refused", "argv", req.Argv, "exit", r.Exit, "error", argRedactor(req.Argv).Replace(r.Error))
 		}
 		data, _ := json.Marshal(r)
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))

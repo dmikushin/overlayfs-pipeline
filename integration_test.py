@@ -1088,11 +1088,18 @@ def compose_land(tmp):
     assert (out / 'a').read_text() == 'a2\n'
     print('PASS: land prints the published OID; the project verify built the landed source\'s output in the snapshot', flush=True)
 
-    args = ['src/b.c', 'with space', '--weird', '-x=1', '']
+    # Targets are checked before the build (owner's ruling on slice explain, option A): a file of the tree, such a path
+    # without its extension or a bare target name; anything else is refused and verify never runs.
+    before = (f.io() / 'verify.args').read_bytes()
+    for bad in ('with space', '--weird', '-x=1', '', 'NAME=VALUE', 'user@host', 'a:b'):
+        r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), 'src/b.c', bad)
+        assert r.returncode == 2 and 'refused: a target is neither' in r.stderr, (bad, r.returncode, r.stderr[-400:])
+    assert (f.io() / 'verify.args').read_bytes() == before, 'verify ran for a refused target'
+    args = ['src/b.c', 'src/a', 'gate-like.target']
     r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), *args)
-    assert r.returncode != 0  # the build does not know '--weird'
+    assert r.returncode != 0  # the build does not know src/a
     assert (f.io() / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.io() / 'verify.args').read_bytes()
-    print('PASS: verify receives the landing\'s arguments verbatim and its exit code decides', flush=True)
+    print('PASS: targets that are not files, stems or bare names are refused before the build; accepted ones reach verify verbatim and its exit code decides', flush=True)
 
     tip = f.main()
     r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad'), 'src/b.c')
@@ -1482,7 +1489,9 @@ def review_r1_adapter_mode(tmp):
     for args in (['--exec', '-o', str(planted), '--', 'true'], ['--mirror', str(f.tmp), 'refs/heads/published'], ['--sweep', '-apply', '-everything']):
         r = f.run_land(change, *args)
         assert r.returncode != 0 and not planted.exists() and f.main() == tip, (args, r.returncode, r.stderr[-300:])
-    assert (f.io() / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
+    # Mode-like arguments are refused as targets before the build (never a mode; target check, owner's ruling A).
+    r = f.run_land(change, '--sweep', '-apply')
+    assert r.returncode == 2 and 'refused: a target is neither' in r.stderr and not planted.exists(), r.stderr[-400:]
     for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
@@ -1490,7 +1499,7 @@ def review_r1_adapter_mode(tmp):
     r = subprocess.run([f.bs, 'land', '-config', f.p.config, '-project', 'p', '--', '--exec', '--', 'touch', str(planted)],
                        env=f.p.env, text=True, capture_output=True)
     assert r.returncode != 0 and not planted.exists(), ('land ran --exec from its arguments', r.stderr[-500:])
-    print('PASS: R1 land refuses non-OID commits and option-like flags; mode-like arguments reach verify as arguments; exec has no service-side -o', flush=True)
+    print('PASS: R1 land refuses non-OID commits and option-like flags; mode-like arguments are refused as targets, never a mode; exec has no service-side -o', flush=True)
 
 @scenario
 def review_r2_locked_covers(tmp):
@@ -6345,19 +6354,56 @@ def explain_redaction_and_history(tmp):
     assert field(out, 'outcome').startswith('cancelled: client gone') and 'client went away' in field(out, 'cause'), out
     print('PASS: a client killed mid-landing explains as client gone, with the cause', flush=True)
     f.open_gate('gate')
-    # A secret passed as a landing argument (it reaches verify) is shown nowhere by logs, records or transcript.
-    secret = 'VTOKEN=SECRETV-e2b'
-    r = f.run_land(f.side('src/b.c', 'b3\n', 'secret arg'), 'src/b.c', secret)
+    # A land target that is not a file, a path without extension or a bare target name is refused before the build.
+    r = f.run_land(f.side('src/b.c', 'b3\n', 'secret target'), 'src/b.c', 'VTOKEN=SECRETV')
+    assert r.returncode == 2 and 'refused: a target is neither' in r.stderr and 'SECRETV' not in r.stderr, r.stderr[-800:]
     rid = request_id(r.stderr)
-    logs = good(f.d.client('logs', rid))
-    assert 'SECRETV-e2b' not in logs and 'running landing adapter' not in logs.split('# transcript', 1)[-1], logs[-1500:]
+    assert not any(x.get('request') == rid and x.get('msg') == 'attempt' for x in f.p.records()), 'the train ran'
+    print('PASS: a land target VTOKEN=... is refused before the build, without echoing it', flush=True)
+    # exec arguments: a 6-byte secret and one with a quote appear in no shown line and not in the group-readable audit log.
+    six, quoted = 'zq7wk2', 'tok"en9x'
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', f'echo {six} failed >&2; exit 3', 'x', quoted)
+    assert r.returncode == 3, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    audit = f.p.log.read_text()
+    # Defense in depth, on decoded text: a record that quotes the argument (here planted, as a build tool's error
+    # could carry it) is shown redacted although the JSON line stores the quote escaped.
+    with open(f.p.log, 'a') as log:
+        log.write(json.dumps({'time': 'z', 'level': 'ERROR', 'msg': f'tool failed on {quoted}', 'op': 'exec', 'request': rid}) + '\n')
+    for text in (good(f.d.client('logs', rid)), good(f.d.client('explain', rid))):
+        assert six not in text and 'tok"en' not in text and 'tok\\"en' not in text, text[-1500:]
+    for secret in (six, 'tok\\"en9x', 'token=SECRET-e2', 'arg0'):
+        assert secret not in audit, f'{secret} in the group-readable audit log'
+    side = f.p.log.parent / 'audit-argv.jsonl'
+    assert stat.S_IMODE(side.stat().st_mode) == 0o600 and six in side.read_text(), oct(side.stat().st_mode)
     full = good(f.d.client('logs', '-full-argv', rid))
-    assert secret in full, full[-800:]
-    long = 'L' * 300
-    r = f.d.client('exec', '-project', 'p', '--', 'true', long)
-    full = good(f.d.client('logs', '-full-argv', request_id(r.stderr)))
-    assert long not in full and 'L' * 200 + '...(100 more bytes)' in full, full[-800:]
-    print('PASS: logs replaces request arguments in every line and omits the adapter argv line; -full-argv cuts long arguments', flush=True)
+    assert six in full and quoted in full.replace('\\"', '"'), full[-800:]
+    assert sum(x.get('event') == 'full_argv' and x.get('subject') == rid for x in f.p.records()) == 1, 'no audit event'
+    print('PASS: exec arguments (a 6-byte one, one with a quote) are in no shown line and not in the 0640 audit log; '
+          'the 0600 argv file has them; -full-argv shows them and is audited', flush=True)
+    # A missing command (exit 127): its name, an exec argument, is in no shown line and not in the audit log.
+    r = f.d.client('exec', '-project', 'p', '--', 'nosuchcmd-zq7wk3')
+    assert r.returncode != 0, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    logs = good(f.d.client('logs', rid))
+    assert 'zq7wk3' not in out and 'zq7wk3' not in logs and 'zq7wk3' not in f.p.log.read_text(), (out, logs[-1200:])
+    print('PASS: a failed exec of a missing command shows its name nowhere (explain, logs, audit log)', flush=True)
+    # -full-argv cuts on rune boundaries.
+    long = '\u00e9' * 150
+    r = f.d.client('exec', '-project', 'p', '--', 'true', 'x' + long)
+    out = subprocess.run([f.d.bs, 'logs', '-full-argv', request_id(r.stderr)], env=f.d.env, capture_output=True)
+    text = out.stdout.decode('utf-8')  # strict: invalid UTF-8 raises
+    assert out.returncode == 0 and 'more bytes)' in text and long not in text, text[-600:]
+    print('PASS: -full-argv cuts a long argument on a rune boundary (valid UTF-8)', flush=True)
+    # The project name is not mangled, even when an exec argument equals it.
+    f.add_project('explainproj')
+    r = f.d.client('exec', '-project', 'explainproj', '--', 'sh', '-c', 'true', 'explainproj')
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    logs = good(f.d.client('logs', rid))
+    assert field(out, 'command').startswith('exec -project explainproj (') and '<arg#' not in logs and 'explainproj' in logs, (out, logs[-800:])
+    print('PASS: the project name stays intact in explain and logs', flush=True)
     # An unreadable file at previous_log_file is skipped with a note.
     old.chmod(0)
     if os.access(old, os.R_OK):

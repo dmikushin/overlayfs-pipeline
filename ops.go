@@ -101,8 +101,21 @@ func setupLogging(cfg *Config, op string) io.Closer {
 			// Synchronous by design: every record reaches the audit log before
 			// the caller goes on. A stalled audit filesystem therefore stalls
 			// callers, lock holders included.
-			audit := slog.NewJSONHandler(file, nil)
-			handler = slog.NewMultiHandler(stderr, audit)
+			// Command lines reach the audit log (and stderr) only redacted;
+			// the full ones go to the service-only argv file (argv.go).
+			sink := &argvSink{}
+			if side, err := openRotatingPath(cfg, argvFile(cfg), argvFileMode); err == nil {
+				sink.file = side
+			} else {
+				slog.New(stderr).Warn("argv file unavailable; full command lines are not kept", "component", componentName, "op", op, "error", err)
+			}
+			var hide *strings.Replacer
+			if topOfRequest {
+				hide = argRedactor(ownRequestArgv())
+			}
+			jsonl := slog.NewJSONHandler(file, nil)
+			audit := &redactingHandler{inner: jsonl, sink: sink, hide: hide}
+			handler = &redactingHandler{inner: slog.NewMultiHandler(stderr, jsonl), sink: sink, hide: hide}
 			auditLogger = slog.New(audit).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 			closer = file
 		}
@@ -115,10 +128,16 @@ func setupLogging(cfg *Config, op string) io.Closer {
 // time under a lock, so the file is bounded by log_max_bytes plus the output
 // of the invocations that opened it before it crossed the limit.
 func openRotating(cfg *Config) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0750); err != nil {
+	return openRotatingPath(cfg, cfg.LogFile, auditLogMode)
+}
+
+// openRotatingPath opens path for appending with the audit log's rotation
+// (log_max_bytes, log_keep) and keeps it at mode.
+func openRotatingPath(cfg *Config, path string, mode os.FileMode) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(cfg.LogFile+".lock", os.O_CREATE|os.O_RDWR, 0640)
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0640)
 	if err != nil {
 		return nil, err
 	}
@@ -126,24 +145,24 @@ func openRotating(cfg *Config) (*os.File, error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return nil, err
 	}
-	if info, err := os.Stat(cfg.LogFile); err == nil && info.Size() >= cfg.LogMaxBytes {
+	if info, err := os.Stat(path); err == nil && info.Size() >= cfg.LogMaxBytes {
 		for i := cfg.LogKeep - 1; i >= 1; i-- {
-			_ = os.Rename(fmt.Sprintf("%s.%d", cfg.LogFile, i), fmt.Sprintf("%s.%d", cfg.LogFile, i+1))
+			_ = os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
 		}
-		if err := os.Rename(cfg.LogFile, cfg.LogFile+".1"); err != nil {
+		if err := os.Rename(path, path+".1"); err != nil {
 			return nil, err
 		}
-		_ = os.Remove(fmt.Sprintf("%s.%d", cfg.LogFile, cfg.LogKeep+1))
+		_ = os.Remove(fmt.Sprintf("%s.%d", path, cfg.LogKeep+1))
 	}
-	file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, auditLogMode)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, mode)
 	if err != nil {
 		return nil, err
 	}
 	// The audit log is the group's (the project's clients) to read:
 	// explain and logs answer from it, and an operator reads it without
 	// sudo. A log created by an older release (0600) is opened up here.
-	if info, err := file.Stat(); err == nil && info.Mode().Perm() != auditLogMode {
-		_ = file.Chmod(auditLogMode)
+	if info, err := file.Stat(); err == nil && info.Mode().Perm() != mode {
+		_ = file.Chmod(mode)
 	}
 	return file, nil
 }

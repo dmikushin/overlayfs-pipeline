@@ -414,7 +414,8 @@ func (p *project) adapter(ctx context.Context, args ...string) error {
 	// hang-up its train and build may still hold the pipes; they end with the
 	// request's PID namespace when this process exits.
 	cmd.WaitDelay = time.Second
-	logger.Info("running landing adapter", "project", p.name, "args", args)
+	// The arguments are not logged: the audit log is the group's to read.
+	logger.Info("running landing adapter", "project", p.name, "arguments", len(args))
 	if err := cmd.Start(); err != nil {
 		return err
 	}

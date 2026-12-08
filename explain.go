@@ -192,15 +192,28 @@ func (r auditRecord) mentions(s string) bool {
 			if strings.Contains(v, s) {
 				return true
 			}
-		case []any:
-			for _, e := range v {
-				if e, ok := e.(string); ok && strings.Contains(e, s) {
-					return true
-				}
+		case []any, map[string]any:
+			if (auditRecord{fields: asMap(v)}).mentions(s) {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+// asMap makes a list or object of a decoded record searchable by mentions.
+func asMap(v any) map[string]any {
+	switch v := v.(type) {
+	case map[string]any:
+		return v
+	case []any:
+		m := map[string]any{}
+		for i, e := range v {
+			m[fmt.Sprint(i)] = e
+		}
+		return m
+	}
+	return nil
 }
 
 // readAudit calls fn for every record of the audit log, the oldest rotated
@@ -259,14 +272,15 @@ func readAudit(cfg *Config, fn func(auditRecord)) (notes []string, err error) {
 // requestSummary is what explain reports about one request.
 type requestSummary struct {
 	id, who, start, end, phase, outcome, cause   string
-	argv                                         []string
+	words                                        []string
+	argvObj                                      map[string]any
 	ticket, candidate, base, snapshot, verifyLog string
 	exit                                         string
 	invocations                                  []string
 	records                                      int
 }
 
-func summarize(id string, records []auditRecord) requestSummary {
+func summarize(id string, records []auditRecord, fullArgs map[string][]string) requestSummary {
 	s := requestSummary{id: id, records: len(records)}
 	var lastError, rejected, refusedWhy, clientGone string
 	published, finished := false, false
@@ -282,11 +296,8 @@ func summarize(id string, records []auditRecord) requestSummary {
 		if uid := r.str("peer_uid"); uid != "" && s.who == "" {
 			s.who = "uid " + uid + " pid " + r.str("peer_pid")
 		}
-		if argv, ok := r.fields["argv"].([]any); ok && s.argv == nil {
-			s.argv = []string{}
-			for _, a := range argv {
-				s.argv = append(s.argv, fmt.Sprint(a))
-			}
+		if s.words == nil && s.argvObj == nil {
+			s.words, s.argvObj = recordArgv(r, "argv", fullArgs)
 		}
 		if t := r.str("ticket"); t != "" && r.str("train") != "" {
 			s.ticket = r.str("train") + ":" + t
@@ -376,42 +387,14 @@ func explainKey(s string) bool {
 // argvLimit bounds each argument shown by -full-argv.
 const argvLimit = 200
 
+// truncateArg cuts an argument at argvLimit bytes on a rune boundary.
 func truncateArg(a string) string {
 	if len(a) > argvLimit {
-		return fmt.Sprintf("%s...(%d more bytes)", a[:argvLimit], len(a)-argvLimit)
+		kept := cutUTF8(a, argvLimit)
+		return fmt.Sprintf("%s...(%d more bytes)", kept, len(a)-len(kept))
 	}
-	return a
+	return strings.ToValidUTF8(a, "\uFFFD")
 }
-
-// secretMinLen: request arguments at least this long are replaced by
-// <arg#N> wherever they appear in a shown log line (shorter ones are common
-// words and would mangle the text).
-const secretMinLen = 9
-
-// argRedactor replaces every occurrence of each long request argument by
-// <arg#N> (N: its index in the request's argv), longest first.
-func argRedactor(argv []string) *strings.Replacer {
-	type arg struct {
-		text string
-		n    int
-	}
-	var args []arg
-	for i, a := range argv {
-		if i > 0 && len(a) >= secretMinLen {
-			args = append(args, arg{a, i})
-		}
-	}
-	sort.SliceStable(args, func(i, j int) bool { return len(args[i].text) > len(args[j].text) })
-	var pairs []string
-	for _, a := range args {
-		pairs = append(pairs, a.text, fmt.Sprintf("<arg#%d>", a.n))
-	}
-	return strings.NewReplacer(pairs...)
-}
-
-// adapterArgsLine marks the line that echoes the landing adapter's argv; it
-// is never shown.
-const adapterArgsLine = "running landing adapter"
 
 // command shows a request's command line. By default only the command, its
 // project and the number of further arguments: an argument may be a secret
@@ -429,40 +412,30 @@ func command(argv []string, full bool) string {
 		return strings.Join(words, " ")
 	}
 	out := argv[0]
-	rest := len(argv) - 1
 	if p := flagValue(argv[1:], "project"); p != "" {
 		out += " -project " + p
-		rest -= 2
 	}
-	return fmt.Sprintf("%s (%d more arguments; -full-argv shows them)", out, rest)
+	return fmt.Sprintf("%s (%d arguments; -full-argv shows them)", out, len(argv)-1)
 }
 
-// redactRecord replaces the command lines in a raw record (argv, args) by
-// their counts unless full; with full each argument is cut at argvLimit
-// bytes, as explain shows them.
-func redactRecord(r auditRecord, full bool) string {
-	_, hasArgv := r.fields["argv"]
-	_, hasArgs := r.fields["args"]
-	if !hasArgv && !hasArgs {
-		return r.raw
-	}
+// redactRecord returns a record for display. Without full its argv/args are
+// the redacted objects the audit log holds (an old record's inline list
+// becomes the same summary); with full they are the full lists from the
+// service-only file, each argument cut at argvLimit.
+func redactRecord(r auditRecord, full bool, fullArgs map[string][]string) string {
 	for _, key := range []string{"argv", "args"} {
-		if list, ok := r.fields[key].([]any); ok {
-			var words []string
-			for _, a := range list {
-				words = append(words, fmt.Sprint(a))
+		words, obj := recordArgv(r, key, fullArgs)
+		switch {
+		case full && words != nil:
+			cutWords := make([]string, len(words))
+			for i, w := range words {
+				cutWords[i] = truncateArg(w)
 			}
-			switch {
-			case full:
-				for i, w := range words {
-					words[i] = truncateArg(w)
-				}
-				r.fields[key] = words
-			case key == "argv":
-				r.fields[key] = command(words, false)
-			default:
-				r.fields[key] = fmt.Sprintf("(%d arguments; -full-argv shows them)", len(words))
-			}
+			r.fields[key] = cutWords
+		case words != nil && obj == nil && key == "argv":
+			r.fields[key] = command(words, false)
+		case words != nil && obj == nil:
+			r.fields[key] = fmt.Sprintf("(%d arguments; -full-argv shows them)", len(words))
 		}
 	}
 	data, err := json.Marshal(r.fields)
@@ -470,6 +443,26 @@ func redactRecord(r auditRecord, full bool) string {
 		return `{"error":"record not re-encoded"}`
 	}
 	return string(data)
+}
+
+// requestArgv returns the full command line of a request's records, if
+// known (the service-only file, or an old record's inline list).
+func requestArgv(records []auditRecord, fullArgs map[string][]string) []string {
+	for _, r := range records {
+		if words, _ := recordArgv(r, "argv", fullArgs); words != nil {
+			return words
+		}
+	}
+	return nil
+}
+
+// hideSecrets replaces the request's secret arguments in every string of its
+// decoded records (requestSecrets; defense in depth).
+func hideSecrets(records []auditRecord, fullArgs map[string][]string) {
+	hide := argRedactor(requestArgv(records, fullArgs))
+	for _, r := range records {
+		redactValue(r.fields, hide)
+	}
 }
 
 // explain prints what happened to one request (by its id), or one line per
@@ -482,6 +475,12 @@ func explain(cfg *Config, args []string, full bool) error {
 	if full {
 		// Who saw which command lines is itself on record.
 		auditLogger.Warn("full argv disclosed", "event", "full_argv", "subject", key)
+	}
+	// The full command lines: shown only with full, and used without it to
+	// hide an exec's arguments wherever a record quotes them.
+	fullArgs, ferr := fullArgv(cfg)
+	if ferr != nil && full {
+		return fmt.Errorf("explain -full-argv: %w", ferr)
 	}
 	ticket := ticketPattern.FindStringSubmatch(key)
 	byID := map[string][]auditRecord{}
@@ -517,7 +516,10 @@ func explain(cfg *Config, args []string, full bool) error {
 		if len(records) == 0 {
 			return fmt.Errorf("explain: no audit record of request %s in %s (rotated files included)", key, cfg.LogFile)
 		}
-		s := summarize(key, records)
+		if !full {
+			hideSecrets(records, fullArgs)
+		}
+		s := summarize(key, records, fullArgs)
 		line := func(k, v string) {
 			if v != "" {
 				fmt.Fprintf(out, "%-11s %s\n", k, v)
@@ -526,7 +528,7 @@ func explain(cfg *Config, args []string, full bool) error {
 		line("request", s.id)
 		line("who", s.who)
 		line("when", s.start+" .. "+s.end)
-		line("command", command(s.argv, full))
+		line("command", shownCommand(s.words, s.argvObj, full))
 		line("phase", s.phase)
 		line("outcome", s.outcome)
 		line("cause", s.cause)
@@ -554,8 +556,11 @@ func explain(cfg *Config, args []string, full bool) error {
 		fmt.Fprintf(out, "%s %s: %d requests\n", what, key, len(carried))
 	}
 	for _, id := range carried {
-		s := summarize(id, byID[id])
-		fmt.Fprintf(out, "%s %s %s | %s | %s", id, s.start, s.who, command(s.argv, full), s.outcome)
+		if !full {
+			hideSecrets(byID[id], fullArgs)
+		}
+		s := summarize(id, byID[id], fullArgs)
+		fmt.Fprintf(out, "%s %s %s | %s | %s", id, s.start, s.who, shownCommand(s.words, s.argvObj, full), s.outcome)
 		if s.cause != "" {
 			fmt.Fprintf(out, " | cause: %s", s.cause)
 		}
@@ -577,16 +582,14 @@ func logsOfRequest(cfg *Config, id string, full bool) error {
 	if full {
 		auditLogger.Warn("full argv disclosed", "event", "full_argv", "subject", id)
 	}
+	fullArgs, ferr := fullArgv(cfg)
+	if ferr != nil && full {
+		return fmt.Errorf("logs -full-argv: %w", ferr)
+	}
 	var records []auditRecord
-	var argv []string
 	notes, err := readAudit(cfg, func(r auditRecord) {
 		if r.str("request") == id {
 			records = append(records, r)
-			if list, ok := r.fields["argv"].([]any); ok && argv == nil {
-				for _, a := range list {
-					argv = append(argv, fmt.Sprint(a))
-				}
-			}
 		}
 	})
 	if err != nil {
@@ -595,22 +598,24 @@ func logsOfRequest(cfg *Config, id string, full bool) error {
 	for _, n := range notes {
 		fmt.Fprintf(clientStdout, "# note: %s\n", n)
 	}
-	// Unless full, an argument of the request is shown nowhere: not in the
-	// argv fields (redactRecord) and not inside any other text (errors, the
-	// transcript), where long ones become <arg#N>.
-	redact := func(line string) string { return line }
-	if !full {
-		redact = argRedactor(argv).Replace
-	}
-	found := len(records)
-	for _, r := range records {
-		// The adapter's own record keeps its args field, redacted like argv.
-		fmt.Fprintln(clientStdout, redact(redactRecord(r, full)))
+	argv := requestArgv(records, fullArgs)
+	hide := argRedactor(argv)
+	if full {
+		hide = strings.NewReplacer()
+	} else {
+		hideSecrets(records, fullArgs)
 	}
 	first := ""
-	if len(argv) > 0 {
+	for _, r := range records {
+		if _, obj := recordArgv(r, "argv", nil); obj != nil && first == "" {
+			first, _ = obj["command"].(string)
+		}
+		fmt.Fprintln(clientStdout, redactRecord(r, full, fullArgs))
+	}
+	if first == "" && len(argv) > 0 {
 		first = argv[0]
 	}
+	found := len(records)
 	if first == "exec" {
 		// exec's command writes to the client's own descriptors directly.
 		fmt.Fprintln(clientStdout, "# the command's output went to the client and is not retained")
@@ -622,20 +627,10 @@ func logsOfRequest(cfg *Config, id string, full bool) error {
 		fmt.Fprintf(clientStdout, "# transcript %s\n", path)
 		scanner := bufio.NewScanner(file)
 		scanner.Buffer(make([]byte, 1<<20), 1<<20)
-		omitted := 0
 		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.Contains(line, adapterArgsLine) {
-				// The adapter's argv as text: no field to redact.
-				omitted++
-				continue
-			}
-			fmt.Fprintln(clientStdout, redact(line))
+			fmt.Fprintln(clientStdout, hide.Replace(scanner.Text()))
 		}
 		terr = scanner.Err()
-		if omitted > 0 {
-			fmt.Fprintf(clientStdout, "# %d line(s) echoing the landing adapter's arguments omitted\n", omitted)
-		}
 	}
 	if found == 0 && terr != nil {
 		return fmt.Errorf("logs: no audit record of request %s in %s and no transcript (%v)", id, cfg.LogFile, terr)
