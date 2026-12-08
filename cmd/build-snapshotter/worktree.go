@@ -148,7 +148,8 @@ func worktreeClient(args []string) error {
 	if err != nil {
 		return err
 	}
-	env := append(scrubEnv(os.Environ()), "BUILD_SNAPSHOTTER="+self)
+	commit, _ := releaseID()
+	env := append(scrubEnv(os.Environ()), "BUILD_SNAPSHOTTER="+self, "OVERLAYFS_PIPELINE_RELEASE="+commit)
 	return syscall.Exec("/usr/bin/python3", append([]string{"python3", script, "client"}, args...), env)
 }
 

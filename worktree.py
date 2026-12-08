@@ -119,10 +119,44 @@ XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'se
 # FUSE worker threads per worktree mount (fuse-overlayfs defaults to one per
 # CPU: 91 threads and 96 descriptors per mount on an 88-CPU host).
 FUSE_THREADS = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_THREADS', '4'))
-# The default FUSE binary: the fork install.sh builds into the release beside
-# this file (bin/fuse-overlayfs, the submodule's recorded commit); a distro
-# fuse-overlayfs lacks lockfile= and fails the self-test (rehearsal B5).
-RELEASE_FUSE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'bin', 'fuse-overlayfs')
+# The default FUSE binary is the fork install.sh builds (the submodule's
+# recorded commit, with bin/FORK_COMMIT beside it); a distro fuse-overlayfs
+# lacks lockfile= and fails the self-test (rehearsal B5). Run from a release
+# (PREFIX/releases/<commit>/worktree.py): PREFIX/current/bin/fuse-overlayfs, a
+# path no activation invalidates. Run from elsewhere (a checkout): USER_FUSE,
+# which `install.sh --user-fuse` installs.
+USER_FUSE = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
+                         'overlayfs-pipeline', 'bin', 'fuse-overlayfs')
+
+
+def default_fuse(script=__file__):
+    release = os.path.dirname(os.path.realpath(script))
+    if os.path.basename(os.path.dirname(release)) == 'releases':
+        return os.path.join(os.path.dirname(os.path.dirname(release)), 'current', 'bin', 'fuse-overlayfs')
+    return USER_FUSE
+
+
+def fuse_commit(exe):
+    """The fork commit a FUSE binary was built from (FORK_COMMIT beside it,
+    written by install.sh), None for a binary without one."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.realpath(exe)), 'FORK_COMMIT')) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def same_fuse(a, b):
+    """Whether binaries A and B are the same FUSE build: by fork commit when
+    both record one (the same build in another release is the same binary),
+    else the same file."""
+    ca, cb = fuse_commit(a), fuse_commit(b)
+    if ca and cb:
+        return ca == cb
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def read_loss_times(path):
@@ -2884,7 +2918,7 @@ class Client:
             common = run_git(args.repo or os.getcwd(), 'rev-parse', '--path-format=absolute',
                              '--git-common-dir').strip()
             self.repo = os.path.dirname(common) if os.path.basename(common) == '.git' else common
-        self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', RELEASE_FUSE)
+        self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE') or default_fuse()
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
         if self.owner_pass and not args.fuse and self._uppers:
             # The FUSE binary the owner mounts with, recorded by its client.
@@ -2935,7 +2969,10 @@ class Client:
         """<uppers>/.client.json: what the owner's reaper pass (reap_all), running this
         user's reap, needs besides the uppers (the FUSE binary). The
         reaper's journal reserve is created here too."""
-        rec = {'fuse': shutil.which(self.fuse) or self.fuse}
+        # The configured path (the default survives activations) and the
+        # commits that identify the client and the FUSE build.
+        exe = shutil.which(self.fuse) or self.fuse
+        rec = {'fuse': exe, 'fork': fuse_commit(exe), 'release': os.environ.get('OVERLAYFS_PIPELINE_RELEASE') or None}
         path = os.path.join(self.ensure_uppers(), CLIENT_RECORD)
         try:
             with open(path) as f:
@@ -3249,7 +3286,7 @@ class Client:
         else 'any' (it may be an older fork that flocks .busy)."""
         try:
             exe = os.readlink(f'/proc/{daemon}/exe') if daemon else None
-            return 'ofd' if exe and os.path.samefile(exe, self.fuse_selftest()) else 'any'
+            return 'ofd' if exe and same_fuse(exe, self.fuse_selftest()) else 'any'
         except OSError:
             return 'any'
 
@@ -6257,7 +6294,7 @@ class Client:
         exe = self.fuse_selftest()
         pid = self.daemon_of(wt)
         old_exe = os.readlink(f'/proc/{pid}/exe') if pid else None
-        if old_exe and os.path.realpath(old_exe) == os.path.realpath(exe):
+        if old_exe and same_fuse(old_exe, exe):
             return f'already served by {exe}'
         before = self.snapshot(wt, self.git)
         test_barrier(name, 'remount-checked')  # test hook: a user arriving after the check

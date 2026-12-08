@@ -16,6 +16,9 @@
 # the install fails: no other fuse-overlayfs is shipped. Its sum is in
 # bin/SHA256SUMS (the top-level manifest's names have no "/": a running
 # daemon of an older release checks it before a handover and refuses one).
+# bin/FORK_COMMIT names the fork commit (worktree clients compare FUSE
+# builds by it). install.sh --user-fuse installs the same build for clients
+# run outside a release (see below).
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
 # every daemon running PREFIX/current/build-snapshotter over to it
@@ -54,6 +57,59 @@
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
+# The fork submodule must be at the commit HEAD records, with no local changes.
+fork_checks() {
+    fork=third_party/fuse-overlayfs
+    fork_commit=$(git -C "$src" ls-tree HEAD "$fork" | awk '$2 == "commit" {print $3}')
+    [[ -n $fork_commit ]] || { say "HEAD $commit records no commit for $fork"; exit 1; }
+    git -C "$src/$fork" cat-file -e "$fork_commit^{commit}" 2>/dev/null ||
+        { say "$src/$fork lacks commit $fork_commit (HEAD's record); run git submodule update --init $fork"; exit 1; }
+    [[ $(git -C "$src/$fork" rev-parse HEAD) == "$fork_commit" ]] ||
+        { say "$src/$fork is not at the recorded commit $fork_commit (HEAD of the checkout: $(git -C "$src/$fork" rev-parse HEAD)); run git submodule update $fork"; exit 1; }
+    [[ -z $(git -C "$src/$fork" status --porcelain) ]] ||
+        { say "$src/$fork has local changes (git -C $src/$fork status); the fork is built only from a clean checkout of the recorded commit"; exit 1; }
+}
+
+# Build the fork as the invoking user in a fresh private directory
+# ($forkbuild, removed at exit); the binary is $forkbuild/target/release/fuse-overlayfs.
+build_fork() {
+    # The fork at the recorded commit (git archive leaves submodules out),
+    # built as the invoking user before anything runs as root, in a private
+    # directory of this install only.
+    cargo=$(PATH=$HOME/.cargo/bin:$PATH command -v cargo) ||
+        { say "no cargo for user $(id -un) (looked in $HOME/.cargo/bin and PATH): $fork cannot be built; install a Rust toolchain (rustup) for this user"; exit 1; }
+    scratchroot=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}
+    mkdir -p "$scratchroot"
+    forkbuild=$(mktemp -d "$scratchroot/install-build.XXXXXXXX")
+    chmod 0700 "$forkbuild"
+    mkdir "$forkbuild/src"
+    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forkbuild/src"
+    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
+        { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
+}
+cleanup() { [[ -z ${forkbuild:-} ]] || rm -rf -- "$forkbuild"; [[ -z ${stage:-} ]] || "${sudo[@]}" rm -rf "$stage"; }
+trap cleanup EXIT
+
+# install.sh --user-fuse: the fork for worktree clients run outside a release
+# (a checkout), at worktree.py's USER_FUSE: ${XDG_DATA_HOME:-~/.local/share}/
+# overlayfs-pipeline/bin/{fuse-overlayfs,FORK_COMMIT}, replaced atomically.
+if [[ ${1:-} == --user-fuse ]]; then
+    (( $# == 1 )) || { say "usage: install.sh --user-fuse"; exit 2; }
+    src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
+    commit=$(git -C "$src" rev-parse --short=12 HEAD)
+    sudo=()
+    fork_checks
+    build_fork
+    dest=${XDG_DATA_HOME:-$HOME/.local/share}/overlayfs-pipeline/bin
+    mkdir -p "$dest"
+    install -m 0555 "$forkbuild/target/release/fuse-overlayfs" "$dest/.fuse-overlayfs.$$"
+    printf '%s\n' "$fork_commit" > "$dest/.FORK_COMMIT.$$"
+    mv -f "$dest/.FORK_COMMIT.$$" "$dest/FORK_COMMIT"
+    mv -f "$dest/.fuse-overlayfs.$$" "$dest/fuse-overlayfs"
+    say "installed $dest/fuse-overlayfs (fork $fork_commit)"
+    printf '%s\n' "$dest/fuse-overlayfs"
+    exit 0
+fi
 activate="" rollback="" target="" config="" unit=overlayfs-pipeline
 while (( $# > 1 )); do
     case $1 in
@@ -66,7 +122,7 @@ while (( $# > 1 )); do
         *) break ;;
     esac
 done
-(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] PREFIX | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
+(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] PREFIX | --user-fuse | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
 prefix=$1
 
 # Root for a PREFIX the caller cannot write (see above).
@@ -177,15 +233,7 @@ src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
 files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py)
-fork=third_party/fuse-overlayfs
-fork_commit=$(git -C "$src" ls-tree HEAD "$fork" | awk '$2 == "commit" {print $3}')
-[[ -n $fork_commit ]] || { say "HEAD $commit records no commit for $fork"; exit 1; }
-git -C "$src/$fork" cat-file -e "$fork_commit^{commit}" 2>/dev/null ||
-    { say "$src/$fork lacks commit $fork_commit (HEAD's record); run git submodule update --init $fork"; exit 1; }
-[[ $(git -C "$src/$fork" rev-parse HEAD) == "$fork_commit" ]] ||
-    { say "$src/$fork is not at the recorded commit $fork_commit (HEAD of the checkout: $(git -C "$src/$fork" rev-parse HEAD)); run git submodule update $fork"; exit 1; }
-[[ -z $(git -C "$src/$fork" status --porcelain) ]] ||
-    { say "$src/$fork has local changes (git -C $src/$fork status); the fork is built only from a clean checkout of the recorded commit"; exit 1; }
+fork_checks
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 
@@ -196,21 +244,7 @@ if [[ -e $release ]]; then
     say "$release already exists; a release is immutable"
     [[ -n $activate ]] || exit 1
 else
-    # The fork at the recorded commit (git archive leaves submodules out),
-    # built as the invoking user before anything runs as root, in a private
-    # directory of this install only.
-    cargo=$(PATH=$HOME/.cargo/bin:$PATH command -v cargo) ||
-        { say "no cargo for user $(id -un) (looked in $HOME/.cargo/bin and PATH): $fork cannot be built; install a Rust toolchain (rustup) for this user"; exit 1; }
-    scratchroot=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}
-    mkdir -p "$scratchroot"
-    forkbuild=$(mktemp -d "$scratchroot/install-build.XXXXXXXX")
-    chmod 0700 "$forkbuild"
-    cleanup() { rm -rf -- "$forkbuild"; [[ -z ${stage:-} ]] || "${sudo[@]}" rm -rf "$stage"; }
-    trap cleanup EXIT
-    mkdir "$forkbuild/src"
-    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forkbuild/src"
-    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
-        { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
+    build_fork
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
@@ -234,7 +268,8 @@ else
     done
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbuild/target/release/fuse-overlayfs" "$stage/release/bin/fuse-overlayfs"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"
-    "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
+    printf '%s\n' "$fork_commit" | "${sudo[@]}" sh -c 'cat > "$1" && chmod 0444 "$1"' fork-commit "$stage/release/bin/FORK_COMMIT"
+    "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs FORK_COMMIT > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"
     say "installed $commit"
 fi
