@@ -14942,7 +14942,7 @@ def messages_prepare_conflict_paths(tmp):
     # carriers joined together.
     joined = '\n'.join(l.replace('\\n', '\n') for l in lines)
     # The train's error on the client's stderr is the refusal's carrier: it
-    # quotes the adapter's whole stderr after the exit status.
+    # quotes the adapter's whole captured stderr after the exit status.
     logged = joined
     assert 'conflicting paths: src/a.c' in logged, ('the refusal does not name the conflicting path', err[-900:])
     assert 'CONFLICT (content): Merge conflict in src/a.c' in logged, ('merge-tree\'s own conflict text is missing', err[-900:])
