@@ -7797,6 +7797,143 @@ def trash_alias_copy(tmp):
     finally:
         f.finish()
 
+
+@scenario
+def labels_down(tmp):
+    """I2: down reports what it did: down, how many landings it cancelled, and whether the train drained, with a matching exit status."""
+    pause = Path(tmp) / 'pause'
+    pause.mkdir(parents=True)
+    f = project_fixture(tmp, daemon_env={'BUILD_SNAPSHOTTER_TEST_PAUSE': f'train-before-publish:{pause}'}, publication_wait=3)
+    r = f.d.client('down', 'p')
+    assert r.returncode == 0 and 'project p is down; 0 landings were cancelled' in r.stdout, (r.returncode, r.stdout, r.stderr)
+    good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
+    print('PASS: down of an empty train exits 0 and reports 0 cancelled landings', flush=True)
+
+    lander = f.start(f.side('src/b.c', 'down\n', 'during down'), 'gate')
+    f.wait_started('gate', lander)
+    r = f.d.client('down', 'p')
+    code, err = finish(lander)
+    assert code == 75 and 'project is down' in err, (code, err[-500:])
+    assert r.returncode == 0 and 'project p is down; 1 landings were cancelled' in r.stdout, (r.returncode, r.stdout, r.stderr)
+    good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
+    print('PASS: down with a landing in flight cancels it, exits 0 and reports 1 cancelled landing', flush=True)
+
+    # A landing held before its publication (a test pause point) keeps its ticket past publication_wait.
+    stuck = f.start(f.side('src/a.c', 'stuck\n', 'held before publish'), 'src/a.c')
+    wait_for(lambda: (pause / 'train-before-publish.reached').exists(), 'the landing did not reach its publication', 30)
+    try:
+        r = f.d.client('down', 'p')
+        assert r.returncode not in (0, 75), (r.returncode, r.stdout, r.stderr)
+        assert 'project p is down' in r.stderr and '1 landings of project p are still in the train' in r.stderr, r.stderr
+        assert re.search(r'^p\tdown\t', good(f.d.client('ps')), re.M)
+    finally:
+        (pause / 'train-before-publish.release').touch()
+    finish(stuck)
+    r = f.d.client('down', 'p')
+    assert r.returncode == 0 and 'project p is down; 0 landings were cancelled' in r.stdout, (r.returncode, r.stdout, r.stderr)
+    print('PASS: down whose train does not drain in time says the project is down and what is left, exit 1 (not 75 retry)', flush=True)
+    f.d.stop()
+
+
+@scenario
+def labels_exec_record(tmp):
+    """I2: an exec that cannot read its project record reports the read failure with its cause, not "down"."""
+    f = project_fixture(tmp)
+    proc = f.d.client('exec', '-project', 'p', '--', 'tools/build.sh', 'gate', background=True, cwd=f.user, text=True,
+                      start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    servers.append(proc)
+    f.wait_started('gate', proc)
+    record = f.projects / 'p.json'
+    saved = record.read_bytes()
+    record.write_text('{not json')
+    try:
+        code, err = finish(proc)
+    finally:
+        record.write_bytes(saved)
+    assert code != 0 and 'is down' not in err and 'read the record of project p' in err, (code, err[-800:])
+    print('PASS: exec reports an unreadable project record as a read failure with its cause', flush=True)
+    f.d.stop()
+
+
+def _pending_reply(sock, seconds):
+    sock.settimeout(seconds)
+    try:
+        return sock.recv(4096)
+    except OSError:
+        return None
+
+
+@scenario
+def labels_slots(tmp):
+    """I2: 300 requests from one uid are capped per uid; status keeps a reserved slot; a hung-up client frees its slot."""
+    f = project_fixture(tmp, max_clients=8, max_clients_per_uid=6, read_only_clients=2)
+    null = open(os.devnull, 'r+b')
+    argv = ['exec', '-project', 'p', '--', 'sleep', '120']
+    socks = []
+    try:
+        for _ in range(300):
+            socks.append(f.d.raw_fds(argv, [null.fileno()] * 3))
+        time.sleep(1)
+        admitted, refused = [], 0
+        for s in socks:
+            data = _pending_reply(s, 0.01)
+            if data is None:
+                admitted.append(s)
+            else:
+                assert b'"exit":75' in data and b'per uid' in data, data
+                refused += 1
+                s.close()
+        assert len(admitted) == 6 and refused == 294, (len(admitted), refused)
+        r = f.d.client('status')
+        assert r.returncode == 0, (r.returncode, r.stderr)
+        print('PASS: 300 requests from one uid: 6 admitted (max_clients_per_uid), 294 refused naming the per-uid cap; status answers', flush=True)
+
+        admitted[0].close()
+        def one_more():
+            s = f.d.raw_fds(argv, [null.fileno()] * 3)
+            if _pending_reply(s, 0.5) is None:
+                admitted.append(s)
+                return True
+            s.close()
+            return False
+        wait_for(one_more, 'the slot of a hung-up client was not freed', 10)
+        admitted.pop(0)
+        s = f.d.raw_fds(argv, [null.fileno()] * 3)
+        data = _pending_reply(s, 2)
+        s.close()
+        assert data is not None and b'per uid' in data, data
+        print('PASS: a hung-up client frees its slot: one more request of the same uid is admitted, the next is refused', flush=True)
+    finally:
+        for s in socks:
+            s.close()
+        null.close()
+    f.d.stop()
+
+
+@scenario
+def labels_reserved(tmp):
+    """I2: with every general slot taken, status, ps and logs still answer from the reserved pool."""
+    f = project_fixture(tmp, max_clients=4, max_clients_per_uid=4, read_only_clients=2)
+    null = open(os.devnull, 'r+b')
+    socks = [f.d.raw_fds(['exec', '-project', 'p', '--', 'sleep', '120'], [null.fileno()] * 3) for _ in range(4)]
+    try:
+        time.sleep(1)
+        assert all(_pending_reply(s, 0.01) is None for s in socks)
+        s = f.d.raw_fds(['exec', '-project', 'p', '--', 'sleep', '120'], [null.fileno()] * 3)
+        data = _pending_reply(s, 2)
+        s.close()
+        assert data is not None and b'"exit":75' in data, data
+        for cmd in (['status'], ['ps'], ['logs', 'p']):
+            r = f.d.client(*cmd)
+            assert r.returncode == 0, (cmd, r.returncode, r.stderr)
+        print('PASS: with all general slots taken, a 5th exec is refused and status, ps, logs answer', flush=True)
+    finally:
+        for s in socks:
+            s.close()
+        null.close()
+    f.d.stop()
+
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
 import fixture_guard  # noqa: E402
 
@@ -7864,7 +8001,7 @@ failed = []
 leaked_total = 0
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
-    tmp = tempfile.mkdtemp(prefix='bs-', dir='/dev/shm')
+    tmp = tempfile.mkdtemp(prefix='bs-', dir=os.environ.get('INTEGRATION_TMP', '/dev/shm'))
     with open(os.path.join(tmp, '.owner'), 'w') as fh:
         json.dump({'pid': os.getpid(), 'start': fixture_guard.start_time(os.getpid()),
                    'suite': os.environ.get('BS_SUITE_ID', '')}, fh)

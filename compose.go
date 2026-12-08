@@ -412,6 +412,13 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	if err != nil {
 		return err
 	}
+	// Landings that leave the train from here on because it is closed are
+	// counted afresh for this down.
+	cancelled := trainCancelledDir(cfg, name)
+	if err := os.RemoveAll(cancelled); err != nil {
+		state.Close()
+		return err
+	}
 	p, err := loadProject(cfg, name)
 	if err == nil {
 		p.state.Down = true
@@ -424,18 +431,27 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	if err != nil {
 		return err
 	}
+	// From here the project is down: every later failure says so, with
+	// exit 1, never 75 (retry), which is for requests that changed nothing.
+	countCancelled := func() int {
+		entries, _ := os.ReadDir(cancelled)
+		return len(entries)
+	}
+	unfinished := func(what string, err error) error {
+		return fmt.Errorf("project %s is down (train closed); %d landings were cancelled; but %s, so its snapshots were not released (run down again): %w", name, countCancelled(), what, err)
+	}
 	q := trainQueue(cfg, name)
 	deadline := time.Now().Add(cfg.publicationWait())
 	for {
 		depth, err := q.depth(cfg)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return unfinished("the train could not be read", err)
 		}
 		if depth == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			return refusal{fmt.Errorf("down: %d landings of project %s are still in the train after %s", depth, name, cfg.publicationWait())}
+			return unfinished("the train did not drain", fmt.Errorf("%d landings of project %s are still in the train after %s (publication_wait_seconds)", depth, name, cfg.publicationWait()))
 		}
 		time.Sleep(trainPoll)
 	}
@@ -443,12 +459,12 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	// exec lock shared until they are gone.
 	execs, err := execLock(cfg, name, unix.LOCK_EX, cfg.publicationWait())
 	if err != nil {
-		return refusal{fmt.Errorf("down: execs of project %s are still running: %w", name, err)}
+		return unfinished("execs are still running", err)
 	}
 	execs.Close()
 	removed, err := releaseProjectSnapshots(ctx, cfg, name)
 	if err != nil {
-		return err
+		return unfinished("releasing its snapshots failed", err)
 	}
 	if purge {
 		mods, err := modulesLock(cfg, name, unix.LOCK_EX)
@@ -468,8 +484,9 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			}
 		}
 	}
-	fmt.Fprintf(clientStdout, "project %s is down: train closed, %d snapshots released%s\n", name, removed, map[bool]string{true: ", canonical repository purged"}[purge])
-	logger.Info("project down", "project", name, "released", removed, "purge", purge)
+	n := countCancelled()
+	fmt.Fprintf(clientStdout, "project %s is down; %d landings were cancelled; train closed, %d snapshots released%s\n", name, n, removed, map[bool]string{true: ", canonical repository purged"}[purge])
+	logger.Info("project down", "project", name, "cancelled", n, "released", removed, "purge", purge)
 	return nil
 }
 

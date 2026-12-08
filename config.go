@@ -87,6 +87,14 @@ type Config struct {
 	// MaxClients caps the daemon's open client connections; more are
 	// refused with exit 75 at once.
 	MaxClients int `json:"max_clients"`
+	// MaxClientsPerUID caps how many of the max_clients connections one
+	// peer uid holds at once (0: min(64, max_clients)), so one client
+	// cannot make the service answer "busy" to every other.
+	MaxClientsPerUID int `json:"max_clients_per_uid,omitempty"`
+	// ReadOnlyClients is a pool kept beside max_clients for the read-only
+	// commands (status, ps, logs, config, list, head, project), so they
+	// answer while every other slot is taken (0: 16).
+	ReadOnlyClients int `json:"read_only_clients,omitempty"`
 	// RequestTimeoutSeconds bounds how long a client may take to send its
 	// request line.
 	RequestTimeoutSeconds int `json:"request_timeout_seconds"`
@@ -123,6 +131,20 @@ func (c *Config) publicationWait() time.Duration {
 
 func (c *Config) cleanupTimeout() time.Duration {
 	return time.Duration(c.CleanupTimeoutSeconds) * time.Second
+}
+
+func (c *Config) maxClientsPerUID() int {
+	if c.MaxClientsPerUID > 0 {
+		return min(c.MaxClientsPerUID, c.MaxClients)
+	}
+	return min(64, c.MaxClients)
+}
+
+func (c *Config) readOnlyClients() int {
+	if c.ReadOnlyClients > 0 {
+		return c.ReadOnlyClients
+	}
+	return 16
 }
 
 func (c *Config) leaseDir() string { return filepath.Join(c.State, "leases") }
@@ -260,6 +282,9 @@ func (c *Config) validate() error {
 	if c.MaxClients < 1 {
 		problems = append(problems, "max_clients must be at least 1")
 	}
+	if c.MaxClientsPerUID < 0 || c.ReadOnlyClients < 0 {
+		problems = append(problems, "max_clients_per_uid and read_only_clients must not be negative")
+	}
 	if c.ModulePinRetentionSeconds < 1 {
 		problems = append(problems, "module_pin_retention_seconds must be at least 1")
 	}
@@ -318,6 +343,8 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.SpeculationDepth, "speculation-depth", 8, "landings at the front of a train verified at once, stacked")
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
+	flags.IntVar(&cfg.MaxClientsPerUID, "max-clients-per-uid", 0, "of max_clients, connections one peer uid holds at once (0: min(64, max_clients))")
+	flags.IntVar(&cfg.ReadOnlyClients, "read-only-clients", 0, "connections kept beside max_clients for read-only commands (0: 16)")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
 	flags.IntVar(&cfg.ModulePinRetentionSeconds, "module-pin-retention", 7*24*3600, "seconds a submodule commit the published tip does not use stays pinned")
 	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")

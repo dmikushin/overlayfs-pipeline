@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,9 +104,22 @@ type lander struct {
 	verifyOutput *tailBuffer
 }
 
-// errTrainClosed is the refusal of a closed train (exit 75).
+// trainClosedError is why a landing ends when `down` closed its train.
+type trainClosedError struct{ name string }
+
+func (e trainClosedError) Error() string {
+	return fmt.Sprintf("train %s is closed: the project is down (run up)", e.name)
+}
+
+// trainClosed is the refusal of a closed train (exit 75).
 func trainClosed(name string) error {
-	return refusal{fmt.Errorf("train %s is closed: the project is down (run up)", name)}
+	return refusal{trainClosedError{name}}
+}
+
+// trainCancelledDir holds one file per landing that was in the train and
+// left it because `down` closed the train; down counts them.
+func trainCancelledDir(cfg *Config, name string) string {
+	return filepath.Join(cfg.lockDir(), trainPrefix+name+".cancelled")
 }
 
 func (l *lander) observe() (position, error) {
@@ -283,7 +297,7 @@ func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 
 // land runs one change through the train. The final status is the status of
 // the decisive phase: prepare or verify on a valid base, or publish.
-func land(ctx context.Context, cfg *Config, name string, command []string) error {
+func land(ctx context.Context, cfg *Config, name string, command []string) (err error) {
 	closed := filepath.Join(cfg.lockDir(), trainPrefix+name+".closed")
 	if _, err := os.Stat(closed); err == nil {
 		return trainClosed(name)
@@ -294,6 +308,22 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		return err
 	}
 	defer t.release()
+	// A landing that held a ticket and leaves because down closed the train
+	// is recorded as cancelled (before its ticket is released), for down's
+	// report.
+	defer func() {
+		var closedErr trainClosedError
+		if errors.As(err, &closedErr) {
+			dir := trainCancelledDir(cfg, name)
+			merr := os.MkdirAll(dir, 0700)
+			if merr == nil {
+				merr = os.WriteFile(filepath.Join(dir, strconv.FormatUint(t.seq, 10)), nil, 0600)
+			}
+			if merr != nil {
+				logger.Warn("could not record the landing as cancelled by down; down under-counts it", "train", name, "ticket", t.seq, "error", merr)
+			}
+		}
+	}()
 	l := &lander{ctx: ctx, cfg: cfg, q: q, t: t, command: command, log: logger.With("train", name, "ticket", t.seq), closed: closed, name: name}
 
 	// The candidate snapshot of the current attempt, its pin, and whether it
