@@ -835,6 +835,11 @@ MUTANTS = {
     'vh_executed_hash_not_audited': ('train.go', '\t\t\texecuted, proposed := verifyHooks(base, candidate)\n\t\t\tl.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), "verify_hook", executed, ', '\t\t\t_, proposed := verifyHooks(base, candidate)\n\t\t\tl.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), ', ['train_verify_hook_forged']),
     # B1 of the activation rehearsal: a config without restore_timeout_seconds (or 0) means 1800, not a refusal.
     'restore_timeout_zero_rejected': ('config.go', '\tif c.RestoreTimeoutSeconds < 0 {', '\tif c.RestoreTimeoutSeconds < 1 {', ['config_restore_timeout_default', 'go:TestRestoreTimeoutDefault']),
+    # Review F4: the fork's FUSE binary in releases (bin/SHA256SUMS, the default FUSE path).
+    'bin_unverified_install': ('install.sh', '    [[ ! -e $release/bin ]] ||\n', '    true ||\n', ['install_ships_fork_fuse']),
+    'bin_unverified_handover': ('handover.go', '\t\tif _, err := verifyManifest(filepath.Join(dir, "bin")); err != nil {', '\t\tif _, err := verifyManifest(dir); err != nil {', ['handover_activation']),
+    'bin_unverified_unit': ('deploy/overlayfs-pipeline.service', 'test ! -e bin ||', 'true ||', ['hygiene_unit_verifies_release']),
+    'default_fuse_ignored': ('worktree.py', "os.environ.get('OVERLAYFS_PIPELINE_FUSE') or default_fuse()", "os.environ.get('OVERLAYFS_PIPELINE_FUSE') or 'fuse-overlayfs'", ['install_ships_fork_fuse']),
     # flagValue reads name/value pairs: a value is never read as a flag name.
     'flag_value_not_skipped': ('worktree.go', '\t\t\tout[name] = args[i+1]\n\t\t\ti++\n', '\t\t\tout[name] = args[i+1]\n', ['go:TestFlagValuePairs']),
     'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),
