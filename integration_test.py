@@ -5618,7 +5618,9 @@ def unmount_after_commit(tmp):
     enabled here: every unmount the engine performs retries EBUSY for a bounded
     short time, so 20 removes in a row right after a commit all succeed and the
     worktree is gone with its registration; the same for the reaper's freeze."""
-    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    # A durable ref for the commits made inside the worktrees, so a clean
+    # committed worktree is removable (R3) without --discard.
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n  durable_refs: [refs/heads/keep]\n')
     try:
         for i in range(20):
             name = f'u{i:02d}'
@@ -5629,7 +5631,7 @@ def unmount_after_commit(tmp):
             (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
             f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
-            f.git(wt, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/published-{name}')
+            f.git(wt, 'push', '-q', '-f', str(f.canonical), f'HEAD:refs/heads/keep')
             r = f.wt('remove', name, check=False)
             assert r.returncode == 0, (i, r.returncode, r.stdout[-400:], r.stderr[-400:])
             assert not os.path.exists(wt), (i, 'worktree path still there')
@@ -5646,7 +5648,7 @@ def unmount_after_commit(tmp):
             (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
             f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
-            f.git(wt, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/published-{name}')
+            f.git(wt, 'push', '-q', '-f', str(f.canonical), f'HEAD:refs/heads/keep')
             time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
             done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
             assert done[name].get('result') == 'removed', (i, done.get(name))
