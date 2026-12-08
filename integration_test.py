@@ -7396,9 +7396,14 @@ def generation_back(f, name):
 
 @scenario
 def review_r7_restart_policy(tmp):
-    """R7 restart policy (the docker model): projects with restart no (and no key), unless-stopped and always, after a whole store loss, a partial loss (the id kept) and an adopted store (no id on either side). unless-stopped and always are restored by the daemon (generation, landing path): no ref moves, the epoch and the record stay; no and no-key are not restored: land and exec end with 75 naming the cause and up, no rejection log, nothing in the train."""
+    """R7 restart policy (the docker model; decided: unless-stopped by default, no as the opt-out): projects with restart no, unless-stopped and no key, after a whole store loss, a partial loss (the id kept) and an adopted store (no id on either side). unless-stopped and the default are restored by the daemon (generation, landing path): no ref moves, the epoch and the record stay; no is not restored: land and exec end with 75 naming what is missing and since when, never an operator command, no rejection log, nothing in the train. restart: always is refused."""
     f = project_fixture(tmp, maintenance_every=1000)
-    policies = {'pn': None, 'po': 'no', 'pu': 'unless-stopped', 'pa': 'always'}
+    src = f.source('pal')
+    file, _ = f.yml('pal')
+    file.write_text(file.read_text() + 'restart: always\n')
+    r = f.d.client('up', '-f', str(file), '--source', str(src))
+    assert r.returncode != 0 and 'restart must be no or unless-stopped' in r.stderr, (r.returncode, r.stderr[-300:])
+    policies = {'pn': 'no', 'pu': 'unless-stopped', 'pa': None}
     files = {n: policy_project(f, n, pol) for n, pol in policies.items()}
     warms = [f.tmp / f'warm-{n}' for n in policies] + [f.warm]
     for cause in ('store lost', 'partial loss', 'adopted store'):
@@ -7418,16 +7423,18 @@ def review_r7_restart_policy(tmp):
             assert f.git(f.projects / f'{n}.git', 'rev-parse', 'refs/heads/published') == ref
             assert (f.projects / f'{n}.json').read_text() == record, f'{cause}: the restore rewrote the record of {n}'
             good(land_on(f, n, 'src/a.c', f'{n} {cause}\n', f'{n}-{cause.split()[0]}'))
-        for n in ('pn', 'po'):
+        for n in ('pn',):
             logs = rejection_logs(f, n)
             r = land_on(f, n, 'src/a.c', f'{n} {cause}\n', f'{n}-{cause.split()[0]}')
-            assert r.returncode == 75 and 'restart policy is no' in r.stderr and f'up -f {n}.yml' in r.stderr, (cause, n, r.returncode, r.stderr[-400:])
+            assert r.returncode == 75 and 'missing since' in r.stderr and 'the service recorded it' in r.stderr, (cause, n, r.returncode, r.stderr[-400:])
             r2 = f.d.client('exec', '-project', n, '--', 'true')
-            assert r2.returncode == 75 and 'restart policy is no' in r2.stderr, (cause, n, r2.returncode, r2.stderr[-300:])
+            assert r2.returncode == 75 and 'missing since' in r2.stderr, (cause, n, r2.returncode, r2.stderr[-300:])
+            for text in (r.stderr, r2.stderr):  # red team (1): never an operator command to an agent
+                assert 'up -f' not in text and 'run up' not in text, text[-300:]
             assert rejection_logs(f, n) == logs and not generation_back(f, n)
             good(f.d.client('up', '-f', str(files[n])))  # the operator's manual up brings it back
             assert generation_back(f, n)
-        print(f'PASS: {cause}: unless-stopped and always restored (refs, epoch, record unchanged; landing works); no and no-key refused with 75 naming up, no rejection log, back after up', flush=True)
+        print(f'PASS: {cause}: unless-stopped and the default restored (refs, epoch, record unchanged; landing works); no refused with 75 naming what and since when (no operator command), no rejection log, back after the operator\'s up', flush=True)
     f.d.stop()
 
 
@@ -7436,13 +7443,13 @@ def review_r7_runtime_dirs_lost(tmp):
     """glm S1: only the landing path is lost (the generation intact), while the daemon runs: with unless-stopped it is recreated and the landing publishes; with no, land ends with 75 naming the cause before the train; never a rejection log."""
     f = project_fixture(tmp, maintenance_every=1000)
     policy_project(f, 'pu', 'unless-stopped')
-    policy_project(f, 'pn', None)
+    policy_project(f, 'pn', 'no')
     for n in ('pu', 'pn'):
         subprocess.run(['rm', '-rf', str(f.tmp / f'warm-{n}')], check=True)
     logs = rejection_logs(f, 'pu') + rejection_logs(f, 'pn')
     good(land_on(f, 'pu', 'src/a.c', 'u2\n', 'u2'))
     r = land_on(f, 'pn', 'src/a.c', 'n2\n', 'n2')
-    assert r.returncode == 75 and 'landing path' in r.stderr and 'restart policy is no' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert r.returncode == 75 and 'landing path' in r.stderr and 'missing since' in r.stderr and 'up -f' not in r.stderr, (r.returncode, r.stderr[-400:])
     assert rejection_logs(f, 'pu') + rejection_logs(f, 'pn') == logs
     # The same check without the daemon (an operator's direct -config run).
     r = f.p.cli('exec', '-project', 'pn', '--', 'true')
@@ -7453,7 +7460,7 @@ def review_r7_runtime_dirs_lost(tmp):
 
 @scenario
 def review_r7_restore_lifecycle(tmp):
-    """R7 restore: while it runs, land and exec end with 75 "restoring since T", read-only requests work, down ends with 75 at once and up waits for it; a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
+    """R7 restore: while it runs, land and exec end with 75 "restoring since T", read-only requests work, down and up end with 75 at once naming the restore (red team 2: never a wait on the up lock); a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=2)
     hold, fail = f.io('q') / 'restore-hold', f.io('q') / 'restore-fail'
     qfile = policy_project(f, 'q', 'unless-stopped', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
@@ -7470,18 +7477,23 @@ def review_r7_restore_lifecycle(tmp):
     assert r.returncode == 75 and 'restoring since' in r.stderr, (r.returncode, r.stderr[-300:])
     for argv in (('logs', 'q'), ('config', 'q'), ('status',)):
         good(f.d.client(*argv))
-    t0 = time.monotonic()
-    r = f.d.client('down', 'q')
-    took = time.monotonic() - t0
-    assert r.returncode == 75 and 'restoring since' in r.stderr and took < 10, (r.returncode, took, r.stderr[-300:])
-    up = f.d.client('up', '-f', str(qfile), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    time.sleep(1)
-    assert up.poll() is None, 'up did not wait for the restore'
+    took = {}
+    for argv in (('down', 'q'), ('up', '-f', str(qfile))):
+        t0 = time.monotonic()
+        proc = f.d.client(*argv, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError(f'{argv[0]} waited for the restore')
+        took[argv[0]] = time.monotonic() - t0
+        assert proc.returncode == 75 and 'restoring since' in err and 'pid' in err, (argv[0], proc.returncode, err[-300:])
+    assert 'restoring, pid' in good(f.d.client('ps'))
     assert rejection_logs(f, 'q') == [] and f.git(f.projects / 'q.git', 'rev-parse', 'refs/heads/published') == published
     hold.unlink()
-    assert up.wait(120) == 0, up.stderr.read()[-300:]
     wait_for(lambda: generation_back(f, 'q'), 'q was not restored', 120)
-    print(f'PASS: restoring: land and exec 75 "restoring since T"; read-only requests work; down 75 in {took:.1f} s; up waited for it', flush=True)
+    print(f'PASS: restoring: land and exec 75 "restoring since T"; read-only requests work; down and up 75 at once ({took}), ps shows the restore', flush=True)
     # Failed, retried, up as the way out.
     fail.touch()
     lose_store(f, warms)
@@ -7498,6 +7510,40 @@ def review_r7_restore_lifecycle(tmp):
     good(f.d.client('up', '-f', str(qfile)))
     good(f.d.client('exec', '-project', 'q', '--', 'true'))
     print('PASS: a failed restore keeps the gate with the seed\'s error, shows restoring-failed, is retried; the other project is restored and lands; up brings it back', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_up_exclusive(tmp):
+    """Red team (2): a second up of a project being brought up ends with 75 at once naming the holder's pid and start, before its upload is copied; ps shows "bringing up, pid, since"; down during the up ends with 75; a lease nobody holds whose snapshot no longer exists is dropped by the next maintenance round and audited."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    hold = f.io('s') / 'seed-hold'
+    f.io('s').mkdir(parents=True, exist_ok=True)
+    hold.touch()
+    src = f.source('s', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done')
+    file, _ = f.yml('s')
+    first = f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: (f.p.state / 'runtime' / 's.up.json').exists(), 'the first up did not start', 30)
+    for argv in (('up', '-f', str(file), '--source', str(src)), ('down', 's')):
+        proc = f.d.client(*argv, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError(f'{argv[0]} waited for the first up')
+        assert proc.returncode == 75 and 'bringing up since' in err and 'pid' in err, (argv[0], proc.returncode, err[-300:])
+    assert 'bringing up, pid' in good(f.d.client('ps'))
+    hold.unlink()
+    out, err = first.communicate(timeout=120)
+    assert first.returncode == 0, err[-300:]
+    print('PASS: a second up and a down during an up end with 75 at once naming pid and start; ps shows "bringing up, pid, since"', flush=True)
+    ghost = f.p.state / 'leases' / 'ghost-0123.lease'
+    ghost.write_text('')
+    os.utime(ghost, (time.time() - 120, time.time() - 120))
+    wait_for(lambda: not ghost.exists(), 'the stale lease was not dropped', 30)
+    assert any('stale lease dropped' in l and 'ghost-0123' in l for l in f.p.log.read_text().splitlines())
+    print('PASS: a lease nobody holds whose snapshot is gone is dropped by maintenance and audited', flush=True)
     f.d.stop()
 
 

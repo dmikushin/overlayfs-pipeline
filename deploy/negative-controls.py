@@ -412,10 +412,13 @@ MUTANTS = {
     'rp_policy_ignored': ('storeloss.go', "	return p.file.Restart == \"unless-stopped\" || p.file.Restart == \"always\"", "	return true", ['review_r7_restart_policy']),
     'rp_no_restore_at_start': ('storeloss.go', "		case p.restarts():\n			startRestore(ctx, cfg, name, missing)\n", "		case p.restarts():\n", ['review_r7_restart_policy', 'review_r7_restore_lifecycle']),
     'rp_gate_off': ('storeloss.go', "	if reason := gateReason(name); reason != \"\" {\n		return reason\n	}\n	p, err := loadProject(cfg, name)", "	p, err := loadProject(cfg, name)", ['review_r7_restore_lifecycle']),
-    'rp_down_waits': ('daemon.go', "		if reason := reseedingReason(name); reason != \"\" {\n			reply(controlReply{Exit: exitTempfail, Error: reason})\n			return\n		}", "		_ = reseedingReason", ['review_r7_restore_lifecycle']),
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
+    'rpx_up_waits': ('project.go', "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, 0, \"project \"+name)", "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, cfg.publicationWait(), \"project \"+name)", ['review_r7_up_exclusive', 'review_r7_restore_lifecycle']),
+    'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
+    'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
+    'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
 }
 
 

@@ -54,7 +54,14 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			_ = os.Remove(claimPath(cfg, spec.Project))
 		}
 	}()
-	// The client's streams are read completely before any lock is taken.
+	// The up lock first, without waiting: a second up of a project being
+	// brought up ends at once (75), before its upload is copied.
+	lock, err := upLock(cfg, spec.Project, "bringing up")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	// The client's streams are read completely before any other lock.
 	var objects, modules *os.File
 	if objectsFD >= 0 {
 		if objects, err = spool(cfg, objectsFD, "objects"); err != nil {
@@ -67,11 +74,6 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			return err
 		}
 	}
-	lock, err := upLock(cfg, spec.Project)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
 	p := &project{name: spec.Project, repo: filepath.Join(cfg.Projects, spec.Project+".git"), cfg: cfg, file: spec}
 	if spec.Landing != nil {
 		if err := preparePath(spec.Landing.Path); err != nil {
@@ -403,7 +405,7 @@ func trainClosedPath(cfg *Config, name string) string {
 // every snapshot of the project; the canonical repository and the stored
 // file stay, so up reopens it. purge (operator only) deletes them too.
 func down(ctx context.Context, cfg *Config, name string, purge bool) error {
-	lock, err := upLock(cfg, name)
+	lock, err := upLock(cfg, name, "going down")
 	if err != nil {
 		return err
 	}
@@ -547,10 +549,29 @@ func ps(ctx context.Context, cfg *Config) error {
 		if p.state.Down {
 			state = "down"
 		}
+		if activity := upActivity(cfg, name); activity != "" {
+			state += " (" + activity + ")"
+		} else if data, err := os.ReadFile(runtimeStatePath(cfg, name)); err == nil {
+			var rt map[string]string
+			if json.Unmarshal(data, &rt) == nil && rt["state"] != "" && rt["state"] != "up" {
+				state += " (" + rt["state"] + " since " + rt["time"] + ": " + rt["detail"] + ")"
+			}
+		}
 		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		generation, _ := generationOf(ctx, p, records)
 		depth, _ := trainQueue(cfg, name).depth(cfg)
 		fmt.Fprintf(clientStdout, "%s\t%s\t%d\t%s\t%s\t%d\n", name, state, p.state.Epoch, published, generation, depth)
+	}
+	// A new project being brought up has no record yet: shown by its marker.
+	markers, _ := filepath.Glob(filepath.Join(cfg.State, "runtime", "*.up.json"))
+	for _, m := range markers {
+		name := strings.TrimSuffix(filepath.Base(m), ".up.json")
+		if slices.Contains(names, name) {
+			continue
+		}
+		if activity := upActivity(cfg, name); activity != "" {
+			fmt.Fprintf(clientStdout, "%s\tnew (%s)\t-\t-\t-\t0\n", name, activity)
+		}
 	}
 	return nil
 }

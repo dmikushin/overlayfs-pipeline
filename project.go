@@ -53,8 +53,8 @@ type projectFile struct {
 	Project  string        `yaml:"project"`
 	Landing  *landingSpec  `yaml:"landing"`
 	Worktree *worktreeSpec `yaml:"worktree"`
-	// Restart is the restart policy (as compose's restart:): no (default),
-	// unless-stopped or always; see storeloss.go.
+	// Restart is the restart policy (as compose's restart:): unless-stopped
+	// (default) or no; see storeloss.go.
 	Restart string `yaml:"restart"`
 }
 
@@ -146,10 +146,10 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 	}
 	switch file.Restart {
 	case "":
-		file.Restart = "no"
-	case "no", "unless-stopped", "always":
+		file.Restart = "unless-stopped"
+	case "no", "unless-stopped":
 	default:
-		problems = append(problems, fmt.Sprintf("restart must be no, unless-stopped or always, got %q", file.Restart))
+		problems = append(problems, fmt.Sprintf("restart must be no or unless-stopped, got %q", file.Restart))
 	}
 	if !projectName.MatchString(file.Project) {
 		problems = append(problems, fmt.Sprintf("project %q must match %s", file.Project, projectName))
@@ -309,7 +309,7 @@ func loadProject(cfg *Config, name string) (*project, error) {
 	p := &project{name: name, repo: filepath.Join(dir, name+".git"), cfg: cfg}
 	data, err := os.ReadFile(p.recordPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("project %s does not exist (run up)", name)
+		return nil, fmt.Errorf("project %s does not exist on this service", name)
 	}
 	if err != nil {
 		return nil, err
@@ -1029,7 +1029,7 @@ func printGeneration(ctx context.Context, cfg *Config, name string) error {
 		return err
 	}
 	if generation == "" {
-		return fmt.Errorf("project %s: no snapshot of its published line in epoch %d (run up)", name, p.state.Epoch)
+		return fmt.Errorf("project %s: no snapshot of its published line in epoch %d; the service recorded it", name, p.state.Epoch)
 	}
 	fmt.Fprintln(clientStdout, generation)
 	return nil
@@ -1041,9 +1041,72 @@ func stateLock(cfg *Config, name string, how int) (*os.File, error) {
 	return lockFile(cfg, "project-"+name+".lock", how, cfg.lockTimeout(), "project "+name+" state")
 }
 
-// upLock serializes up and down of one project as a whole.
-func upLock(cfg *Config, name string) (*os.File, error) {
-	return lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, cfg.publicationWait(), "project "+name)
+// upLock serializes up, down and the restore of one project as a whole. It
+// never waits: while one holds it, another ends at once with 75 naming the
+// holder's operation, pid and start (a second up used to wait up to
+// publication_wait_seconds, and nine concurrent ups queued on 2026-12-08).
+// WHAT is shown to others while this one holds it (status, ps).
+type heldUpLock struct {
+	file   *os.File
+	marker string
+}
+
+func (h *heldUpLock) Close() error {
+	_ = os.Remove(h.marker)
+	return h.file.Close()
+}
+
+func upMarkerPath(cfg *Config, name string) string {
+	return filepath.Join(cfg.State, "runtime", name+".up.json")
+}
+
+// upActivity is what holds the project's up lock now ("bringing up, pid N,
+// since T"), or "" (a marker left by a killed holder is not shown).
+func upActivity(cfg *Config, name string) string {
+	data, err := os.ReadFile(upMarkerPath(cfg, name))
+	if err != nil {
+		return ""
+	}
+	var held struct {
+		What  string `json:"what"`
+		PID   int    `json:"pid"`
+		Since string `json:"since"`
+	}
+	if json.Unmarshal(data, &held) != nil {
+		return ""
+	}
+	file, err := os.OpenFile(filepath.Join(cfg.lockDir(), "project-"+name+".up.lock"), os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	if unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+		return "" // nobody holds it: a stale marker
+	}
+	return fmt.Sprintf("%s, pid %d, since %s", held.What, held.PID, held.Since)
+}
+
+func upLock(cfg *Config, name, what string) (*heldUpLock, error) {
+	file, err := lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, 0, "project "+name)
+	if err != nil {
+		var held struct {
+			What  string `json:"what"`
+			PID   int    `json:"pid"`
+			Since string `json:"since"`
+		}
+		if data, rerr := os.ReadFile(upMarkerPath(cfg, name)); rerr == nil && json.Unmarshal(data, &held) == nil {
+			return nil, refusal{fmt.Errorf("project %s: %s since %s (pid %d); retry when it is done", name, held.What, held.Since, held.PID)}
+		}
+		return nil, refusal{fmt.Errorf("project %s: another up, down or restore is running (%v); retry when it is done", name, err)}
+	}
+	marker := upMarkerPath(cfg, name)
+	_ = os.MkdirAll(filepath.Dir(marker), 0700)
+	data, _ := json.Marshal(map[string]any{"what": what, "pid": os.Getpid(), "since": time.Now().UTC().Format(time.RFC3339)})
+	if err := writeAtomic(marker, append(data, '\n')); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return &heldUpLock{file: file, marker: marker}, nil
 }
 
 // execDir holds the private directories of `exec -commit` requests of
@@ -1272,7 +1335,7 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	err = cmd.Wait()
 	select {
 	case <-wentDown:
-		return refusal{fmt.Errorf("project %s is down (run up); exec cancelled", p.name)}
+		return refusal{fmt.Errorf("project %s went down; exec cancelled", p.name)}
 	default:
 	}
 	return err

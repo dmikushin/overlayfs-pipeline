@@ -105,7 +105,7 @@ type lander struct {
 
 // errTrainClosed is the refusal of a closed train (exit 75).
 func trainClosed(name string) error {
-	return refusal{fmt.Errorf("train %s is closed: the project is down (run up)", name)}
+	return refusal{fmt.Errorf("train %s is closed: the project is down", name)}
 }
 
 func (l *lander) observe() (position, error) {

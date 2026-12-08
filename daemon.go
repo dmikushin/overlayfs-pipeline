@@ -524,14 +524,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	// failed), every request to it is refused here, before anything of it
 	// runs: no landing enters the train, no verify runs, no rejection log.
 	// `up` stays allowed: it is the operator's remedy.
-	if name := flagValue(req.Argv[1:], "project"); name != "" && req.Argv[0] == "down" {
-		// down would wait for the up lock the re-seed holds (up to
-		// publication_wait_seconds): refused at once instead.
-		if reason := reseedingReason(name); reason != "" {
-			reply(controlReply{Exit: exitTempfail, Error: reason})
-			return
-		}
-	}
 	if name := flagValue(req.Argv[1:], "project"); name != "" && gatedRequest(req.Argv) {
 		if reason := runtimeGate(ctx, cfg, name); reason != "" {
 			log.Warn("client request refused: store lost", "argv", req.Argv, "project", name)

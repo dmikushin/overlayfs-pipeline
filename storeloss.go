@@ -27,14 +27,15 @@ import (
 //
 // Restart policy (the docker model). `up` stays the operator's manual action
 // and `down` means "not running, do not bring back". A project file may say
-// `restart: unless-stopped` or `restart: always`; for such a project that is
+// `restart: unless-stopped` (the default) or `restart: no`; for a project that is
 // recorded up, the daemon restores what its runtime needs whenever it is
 // missing (at start, every maintenance period, and when a request finds it
 // missing): its landing path and cache directories, and the generation of its
 // published tip. That is the container's start, not `up`: no ref moves, the
-// epoch and the project record do not change. With `restart: no` (the
-// default) nothing is restored: the project's land and exec refuse with 75
-// naming the missing part and `up`. No environment fault reaches the train:
+// epoch and the project record do not change. With `restart: no` nothing
+// is restored: the project's land and exec refuse with 75 naming the
+// missing part and its time; the service records it (status, logs). No
+// refusal to a client names an operator command. No environment fault reaches the train:
 // no rejection log ever blames a candidate for it.
 
 func storeIDPath(cfg *Config) string    { return filepath.Join(cfg.Root, ".store-id") }
@@ -130,11 +131,11 @@ func recoverStore(cfg *Config) error {
 	return nil
 }
 
-// restarts reports the restart policy: unless-stopped and always restore a
-// project that is up. A project that is down (the operator's down) is never
-// brought back: in this engine down is the stop, so the two act alike.
+// restarts reports the restart policy: unless-stopped (the default)
+// restores a project that is up; no does not. A project that is down (the
+// operator's down) is never brought back.
 func (p *project) restarts() bool {
-	return p.file.Restart == "unless-stopped" || p.file.Restart == "always"
+	return p.file.Restart == "unless-stopped"
 }
 
 // missingRuntime names what of the project's runtime is missing ("" when
@@ -204,27 +205,24 @@ func gateReason(name string) string {
 		return fmt.Sprintf("project %s: restoring since %s (its runtime was missing; restart policy); retry when it is done",
 			name, s.since.UTC().Format(time.RFC3339))
 	case s.failed != "":
-		return fmt.Sprintf("project %s: restoring-failed since %s: %s; the daemon retries from %s; `up -f %s.yml` is the manual way",
-			name, s.since.UTC().Format(time.RFC3339), s.failed, s.next.UTC().Format(time.RFC3339), name)
+		return fmt.Sprintf("project %s: restoring-failed since %s: %s; the daemon retries from %s; the service recorded it",
+			name, s.since.UTC().Format(time.RFC3339), s.failed, s.next.UTC().Format(time.RFC3339))
 	}
 	return ""
 }
 
-// reseedingReason refuses down while a restore runs (down would wait for the
-// restore's up lock).
-func reseedingReason(name string) string {
-	restorer.Lock()
-	defer restorer.Unlock()
-	if s := restorer.state[name]; s != nil && s.running {
-		return fmt.Sprintf("project %s: restoring since %s; down is refused until it ends", name, s.since.UTC().Format(time.RFC3339))
-	}
-	return ""
-}
-
-func showRuntime(cfg *Config, name, state, detail string) {
+// showRuntime records the project's runtime state for display (status,
+// worktree ls); the time is when this state was first seen. Returns it.
+func showRuntime(cfg *Config, name, state, detail string) string {
 	_ = os.MkdirAll(filepath.Dir(runtimeStatePath(cfg, name)), 0700)
-	data, _ := json.Marshal(map[string]string{"state": state, "detail": detail, "time": time.Now().UTC().Format(time.RFC3339)})
+	since := time.Now().UTC().Format(time.RFC3339)
+	var old map[string]string
+	if data, err := os.ReadFile(runtimeStatePath(cfg, name)); err == nil && json.Unmarshal(data, &old) == nil && old["state"] == state && old["time"] != "" {
+		since = old["time"]
+	}
+	data, _ := json.Marshal(map[string]string{"state": state, "detail": detail, "time": since})
 	_ = writeAtomic(runtimeStatePath(cfg, name), append(data, '\n'))
+	return since
 }
 
 // checkRuntimes runs at daemon start and every maintenance period: for each
@@ -232,6 +230,7 @@ func showRuntime(cfg *Config, name, state, detail string) {
 // policy, or shown (restart: no). A check that fails is logged and shown as
 // `state unknown`, and runs again next period.
 func checkRuntimes(ctx context.Context, cfg *Config) {
+	dropStaleLeases(ctx, cfg)
 	names, err := projectNames(cfg)
 	if err != nil {
 		logger.Error("runtime check: list projects", "error", err)
@@ -267,7 +266,7 @@ func checkRuntimes(ctx context.Context, cfg *Config) {
 		case p.restarts():
 			startRestore(ctx, cfg, name, missing)
 		default:
-			showRuntime(cfg, name, "down (runtime missing)", missing+"; restart policy is no: `up -f "+name+".yml` brings it back")
+			showRuntime(cfg, name, "down (runtime missing)", missing+"; restart policy is no")
 		}
 	}
 }
@@ -319,6 +318,11 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		err := restoreProject(ctx, cfg, name)
 		restorer.Lock()
 		s.running = false
+		if errors.Is(err, errUpBusy) {
+			delete(restorer.state, name)
+			restorer.Unlock()
+			return
+		}
 		if err != nil {
 			s.attempts++
 			s.failed = err.Error()
@@ -338,13 +342,19 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 	}()
 }
 
+var errUpBusy = errors.New("an up, down or restore holds the project")
+
 // restoreProject recreates what the project's runtime lacks, under its up
 // lock (an operator's up waits): the landing path and cache directories, and
 // the generation of its published tip, seeded as up seeds it. No ref moves;
 // the epoch and the project record do not change.
 func restoreProject(ctx context.Context, cfg *Config, name string) error {
-	lock, err := upLock(cfg, name)
+	lock, err := upLock(cfg, name, "restoring")
 	if err != nil {
+		var busy refusal
+		if errors.As(err, &busy) {
+			return errUpBusy // an up or down runs: the next period looks again
+		}
 		return err
 	}
 	defer lock.Close()
@@ -417,10 +427,10 @@ func runtimeGate(ctx context.Context, cfg *Config, name string) string {
 	case missing == "":
 		return ""
 	case !p.restarts():
-		showRuntime(cfg, name, "down (runtime missing)", missing)
-		return fmt.Sprintf("project %s is down (runtime missing): %s; its restart policy is no, so it is not restored: run `up -f %s.yml`", name, missing, name)
+		since := showRuntime(cfg, name, "down (runtime missing)", missing+"; restart policy is no")
+		return fmt.Sprintf("project %s is down: %s missing since %s; the service recorded it", name, missing, since)
 	case !generationMissing:
-		lock, err := upLock(cfg, name)
+		lock, err := upLock(cfg, name, "restoring")
 		if err != nil {
 			return err.Error()
 		}
@@ -456,8 +466,8 @@ func (p *project) requireRuntime(ctx context.Context) error {
 		return refusal{fmt.Errorf("project %s: its runtime cannot be checked (%v); nothing was built and no landing entered the train", p.name, err)}
 	}
 	if missing != "" {
-		return refusal{fmt.Errorf("project %s: %s is missing; nothing was built and no landing entered the train: "+
-			"its restart policy restores it, or run `up -f %s.yml`", p.name, missing, p.name)}
+		return refusal{fmt.Errorf("project %s is down: %s missing; nothing was built and no landing entered the train; the service recorded it",
+			p.name, missing)}
 	}
 	return nil
 }
@@ -477,4 +487,52 @@ func gatedRequest(argv []string) bool {
 		}
 	}
 	return false
+}
+
+// dropStaleLeases removes, at every maintenance period, a lease file that
+// nobody holds and whose snapshot no longer exists (a store loss leaves them
+// pointing at nothing), audited.
+func dropStaleLeases(ctx context.Context, cfg *Config) {
+	entries, err := os.ReadDir(cfg.leaseDir())
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		logger.Error("stale lease check: dial", "error", err)
+		return
+	}
+	records, err := walkRecords(ctx, sn)
+	closeConn()
+	if err != nil {
+		logger.Error("stale lease check: records", "error", err)
+		return
+	}
+	keys := map[string]bool{}
+	for name := range records {
+		keys[leaseKey(name)] = true
+	}
+	for _, e := range entries {
+		key, ok := strings.CutSuffix(e.Name(), ".lease")
+		if !ok || keys[key] {
+			continue
+		}
+		path := filepath.Join(cfg.leaseDir(), e.Name())
+		// A lease is created and then flocked: one younger than a minute
+		// may be on its way to being held.
+		if info, err := e.Info(); err != nil || time.Since(info.ModTime()) < time.Minute {
+			continue
+		}
+		file, err := os.OpenFile(path, os.O_RDWR|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		if unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+			if err := os.Remove(path); err == nil {
+				auditLogger.Info("stale lease dropped: its snapshot no longer exists", "lease", key)
+				logger.Info("stale lease dropped: its snapshot no longer exists", "lease", key)
+			}
+		}
+		file.Close()
+	}
 }

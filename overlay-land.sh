@@ -233,8 +233,10 @@ if [[ ${1:-} == --phase ]]; then
             if has_generation "$oid"; then gen=$oid; break; fi
         done < <(git -C "$repo" rev-list --first-parent --max-count=256 "$candidate^")
         if [[ -z $gen ]]; then
-            say "no snapshot ${snap}<oid> for any of the 256 first-parent ancestors of $candidate; run up to seed the project"
-            exit 1
+            # The project's generation is missing: an environment fault,
+            # never the candidate's (no rejection): exit 75.
+            say "no snapshot ${snap}<oid> for any of the 256 first-parent ancestors of $candidate: the project's generation is missing; the service recorded it"
+            exit 75
         fi
         say "verifying candidate=$candidate on snapshot ${snap}$gen"
         # exec: the train cancels this phase with SIGTERM, which `pin` passes
@@ -380,7 +382,7 @@ if (( status == 76 )); then
     exit 75
 fi
 if (( status == 77 )); then
-    say "the project is down (run up); not published"
+    say "the project is down; not published"
     exit 75
 fi
 (( status == 0 )) || exit "$status"
