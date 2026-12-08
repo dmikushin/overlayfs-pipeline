@@ -7685,17 +7685,22 @@ def review_r3_remove_unmounted(tmp):
 
 
 def _private(f):
-    """The service-private repository of engine refs and shadows (gpt/glm G-3)."""
+    """The service-private repository of engine state (glm G-3); the store
+    of the fixture is tmpfs, so shadow_root defaults to the projects dir."""
     return f.projects / f'{f.name}.shadow.git'
 
 
 def _engine_refs(f, name):
+    """The newest engine state of NAME as full names
+    refs/overlayfs-pipeline/worktrees/<name>/<leaf> -> oid."""
     if not _private(f).exists():
         return {}
-    out = f.git(_private(f), 'for-each-ref', '--format=%(refname) %(objectname)',
-                f'refs/overlayfs-pipeline/worktrees/{name}/HEAD', f'refs/overlayfs-pipeline/worktrees/{name}/branch/',
-                f'refs/overlayfs-pipeline/worktrees/{name}/refs/')
-    return dict(l.split() for l in out.splitlines())
+    refs = _wtmod().read_engine_refs(str(_private(f)), name)
+    return {f'refs/overlayfs-pipeline/worktrees/{name}/{k}': v for k, v in refs.items()}
+
+
+def _engine_states(f, name):
+    return _wtmod().engine_states(str(_private(f)), name) if _private(f).exists() else []
 
 
 def _admin_of(wt):
@@ -7716,7 +7721,7 @@ def review_gs_restore_admin_deleted(tmp):
         f.git(a, 'commit', '-q', '-m', 'one')
         c1 = f.git(a, 'rev-parse', 'HEAD')
         f.git(a, 'update-ref', 'refs/worktree/keep', c1)
-        f.wt('reap', '--mounts-only', '--apply')  # the periodic moment
+        f.wt('gitstate', '--all')  # the periodic moment
         refs = _engine_refs(f, 'a')
         assert refs.get('refs/overlayfs-pipeline/worktrees/a/HEAD') == c1 and \
             refs.get('refs/overlayfs-pipeline/worktrees/a/refs/worktree/keep') == c1 and \
@@ -7743,20 +7748,22 @@ def review_gs_restore_admin_deleted(tmp):
         f.git(b, 'add', 'two.txt')
         f.git(b, 'commit', '-q', '-m', 'two')
         c2 = f.git(b, 'rev-parse', 'HEAD')
-        f.wt('reap', '--mounts-only', '--apply')
+        f.wt('gitstate', '--all')
         assert _engine_refs(f, 'b').get('refs/overlayfs-pipeline/worktrees/b/HEAD') == c2, _engine_refs(f, 'b')
         (b / 'three.txt').write_text('three\n')
         f.git(b, 'add', 'three.txt')
         f.git(b, 'commit', '-q', '-m', 'three')
         c3 = f.git(b, 'rev-parse', 'HEAD')
-        shutil.rmtree(_admin_of(b))
+        # Damaged, not deleted: HEAD gone, its reflog left (it names c3).
+        (_admin_of(b) / 'HEAD').unlink()
         rec = json.loads(f.wt('restore', 'b').stdout.splitlines()[-1])
         assert f.git(b, 'rev-parse', 'HEAD') == c2, rec
         assert c3 in rec['lost'], rec
         assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{c3[:12]}') == c3
+        print('PASS: a commit after the last engine update that the surviving reflog names is reported lost and kept', flush=True)
         f.wt('remove', 'a', '--discard')
-        assert _engine_refs(f, 'a') == {}, _engine_refs(f, 'a')
-        print('PASS: a commit made after the last engine update is reported lost and kept as refs/overlayfs-pipeline/lost/b/<oid12>', flush=True)
+        assert _engine_refs(f, 'a'), 'remove deleted the engine state (it is append-only)'
+        print('PASS: remove keeps the engine state (append-only; only the size cap drops states)', flush=True)
     finally:
         f.finish()
 
@@ -7835,7 +7842,7 @@ def review_gs_unregister_mounted(tmp):
 def review_gs_engine_ref_names(tmp):
     """Engine refs refs/overlayfs-pipeline/worktrees/<name>/... never collide: names with a dot-prefixed or reserved component, a reserved suffix or an invalid ref name are refused, and the refs read for `a` never include those of `a/b`."""
     wt = _wtmod()
-    for bad in ('.a', 'a/.b', 'a/HEAD', 'a/refs', 'a/branch', 'z.orphan-1', 'z.reaping-3', 'z.rechain', 'a..b', 'a.lock', 'a//b', 'a b'):
+    for bad in ('.a', 'a/.b', 'a/HEAD', 'a/refs', 'a/branch', 'a/states', 'z.orphan-1', 'z.reaping-3', 'z.rechain', 'a..b', 'a.lock', 'a//b', 'a b'):
         try:
             wt.engine_ref_base(bad)
         except wt.WtError:
@@ -7847,8 +7854,10 @@ def review_gs_engine_ref_names(tmp):
     env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
     tree = subprocess.run(['git', '-C', repo, 'mktree'], input='', capture_output=True, text=True, check=True).stdout.strip()
     c = subprocess.run(['git', '-C', repo, 'commit-tree', tree, '-m', 'x'], capture_output=True, text=True, check=True, env=env).stdout.strip()
-    for n, leaf in (('a', 'HEAD'), ('a', 'refs/worktree/x'), ('a/b', 'HEAD'), ('a/b', 'refs/worktree/y'), ('a/b', 'branch/refs/heads/m')):
-        subprocess.run(['git', '-C', repo, 'update-ref', f'{wt.engine_ref_base(n)}/{leaf}', c], check=True)
+    for n, refs in (('a', {'HEAD': c, 'refs/worktree/x': c}), ('a/b', {'HEAD': c, 'refs/worktree/y': c, 'branch/refs/heads/m': c})):
+        st = subprocess.run(['git', '-C', repo, 'commit-tree', tree, '-p', c], input=json.dumps({'refs': refs}),
+                            capture_output=True, text=True, check=True, env=env).stdout.strip()
+        subprocess.run(['git', '-C', repo, 'update-ref', f'{wt.engine_ref_base(n)}/states/000000000001', st], check=True)
     assert wt.read_engine_refs(str(repo), 'a') == {'HEAD': c, 'refs/worktree/x': c}, wt.read_engine_refs(str(repo), 'a')
     assert wt.read_engine_refs(str(repo), 'a/b') == {'HEAD': c, 'refs/worktree/y': c, 'branch/refs/heads/m': c}
     print('PASS: reserved and invalid names refused; engine refs of a and a/b are disjoint', flush=True)
@@ -7856,7 +7865,7 @@ def review_gs_engine_ref_names(tmp):
 
 @scenario
 def review_gs_currency(tmp):
-    """glm G-1: git commands between two engine updates were invisible to restore: a branch made and committed on before the first watcher pass came back as a detached base with lost=[]; a commit after `checkout --detach base` (not a descendant of the engine HEAD) was not reported. restore names the time of its state (as_of) and reports branches created or moved after it with the commits it does not reach, refs/worktree/* it cannot know, and every unreachable commit made after it."""
+    """glm G-1 / gpt GS-B: git commands between two engine updates were invisible to restore (a branch made before the first sync came back as a detached base with lost=[]), and the lost scan took any unreachable commit of the shared repository (another worktree's pre-amend commit was pinned as this one's). restore names the time of its state (as_of), reports branches moved after it with the commits it does not reach, and pins as lost only commits this registration reached as recorded (engine HEAD, refs/worktree/*, HEAD reflog): a commit reset away after the sync is found; another worktree's amended commit and an unrecorded commit after as_of are not, and it says so."""
     f = WorktreeFixture(tmp)
     try:
         f.wt('create', 'a')
@@ -7875,21 +7884,30 @@ def review_gs_currency(tmp):
         assert 'refs/worktree/*' in rec.get('unknown_after', ''), rec
         print('PASS: a branch made after the last engine update is reported with its commits; restore names as_of', flush=True)
         f.wt('create', 'b')
-        b = f.path('b')
+        f.wt('create', 'c')
+        b, c = f.path('b'), f.path('c')
         (b / 'one.txt').write_text('one\n')
         f.git(b, 'add', 'one.txt')
         f.git(b, 'commit', '-q', '-m', 'one')
-        f.wt('reap', '--mounts-only', '--apply')
-        f.git(b, 'checkout', '-q', '--detach', f.base)
+        r1 = f.git(b, 'rev-parse', 'HEAD')
+        f.git(b, 'reset', '-q', '--hard', f.base)  # r1 only in b's reflog
+        f.wt('gitstate', '--all')
         (b / 'two.txt').write_text('two\n')
         f.git(b, 'add', 'two.txt')
         f.git(b, 'commit', '-q', '-m', 'two')
-        c2 = f.git(b, 'rev-parse', 'HEAD')
+        c2 = f.git(b, 'rev-parse', 'HEAD')  # after the sync, recorded nowhere
+        # Another worktree's commit, amended away (unreachable, after as_of).
+        (c / 'x.txt').write_text('x\n')
+        f.git(c, 'add', 'x.txt')
+        f.git(c, 'commit', '-q', '-m', 'x')
+        pre = f.git(c, 'rev-parse', 'HEAD')
+        f.git(c, 'commit', '-q', '--amend', '-m', 'x2')
         shutil.rmtree(_admin_of(b))
         rec = json.loads(f.wt('restore', 'b').stdout.splitlines()[-1])
-        assert c2 in rec['lost'], rec
-        assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{c2[:12]}') == c2
-        print('PASS: a commit after checkout --detach (no descendant of the engine HEAD) is reported lost and kept', flush=True)
+        assert r1 in rec['lost'] and f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{r1[:12]}') == r1, rec
+        assert pre not in rec['lost'] and c2 not in rec['lost'], rec
+        assert 'commits' in rec['unknown_after'] and 'no reflog' in rec['unknown_after'], rec
+        print('PASS: lost = what b recorded (a reset-away commit); another worktree\'s amended commit is not pinned; unrecorded commits after as_of are said unknown', flush=True)
     finally:
         f.finish()
 
@@ -7905,7 +7923,7 @@ def review_gs_private_repo(tmp):
         f.git(a, 'add', 'secret.txt')
         f.git(a, 'commit', '-q', '-m', 'private')
         c = f.git(a, 'rev-parse', 'HEAD')
-        f.wt('reap', '--mounts-only', '--apply')
+        f.wt('gitstate', 'a')
         assert _engine_refs(f, 'a').get('refs/overlayfs-pipeline/worktrees/a/HEAD') == c, _engine_refs(f, 'a')
         assert stat.S_IMODE(os.stat(_private(f)).st_mode) == 0o700, oct(os.stat(_private(f)).st_mode)
         assert f.git(f.canonical, 'for-each-ref', 'refs/overlayfs-pipeline/') == ''
@@ -7916,6 +7934,32 @@ def review_gs_private_repo(tmp):
                            input=json.dumps({'refs': {'HEAD': c}, 'admin': 'w-never-src'}).encode() + b'\n' + pack, capture_output=True, env=f.wenv, cwd=f.user)
         assert r.returncode != 0 and b'no registered worktree never' in r.stderr and _engine_refs(f, 'never') == {}, (r.returncode, r.stderr[-300:])
         print('PASS: engine refs in the 0700 private repository only; gitstate for an unregistered name refused', flush=True)
+        # gpt GS-A: append-only. A request may not delete (empty refs), and a
+        # request that moves HEAD adds a state: the earlier one stays.
+        send = lambda refs: subprocess.run([f.bs, 'wtchain', '-project', f.name, '-op', 'gitstate', '-name', 'a'],
+                                           input=json.dumps({'refs': refs, 'admin': 'w-a-src'}).encode() + b'\n',
+                                           capture_output=True, env=f.wenv, cwd=f.user)
+        r = send({})
+        assert r.returncode != 0 and _engine_refs(f, 'a').get('refs/overlayfs-pipeline/worktrees/a/HEAD') == c, r.stderr[-300:]
+        before = [st['refs']['HEAD'] for st in _engine_states(f, 'a')]
+        r = send({'HEAD': f.base})
+        after = [st['refs']['HEAD'] for st in _engine_states(f, 'a')]
+        assert r.returncode == 0 and after[1:] == before and after[0] == f.base and c in after, (before, after)
+        print('PASS: a client cannot delete engine state; a moving request adds a state and the earlier ones stay', flush=True)
+        # gpt GS-E: the registration is checked before the pack is read.
+        big = subprocess.Popen([f.bs, 'wtchain', '-project', f.name, '-op', 'gitstate', '-name', 'never'],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=f.wenv, cwd=f.user)
+        big.stdin.write(json.dumps({'refs': {'HEAD': c}, 'admin': 'w-never-src'}).encode() + b'\n')
+        big.stdin.flush()
+        try:
+            # stdin stays open: a service that read the pack first would wait here.
+            wait_for(lambda: big.poll() is not None, 'gitstate read stdin before checking the registration', 15)
+        finally:
+            if big.poll() is None:
+                big.kill()
+            out, err = big.communicate()
+        assert big.returncode != 0 and b'no registered worktree never' in err, err[-300:]
+        print('PASS: an unregistered name is refused before any pack is read', flush=True)
     finally:
         f.finish()
 
@@ -7950,6 +7994,144 @@ def review_gs_pointer_untrusted(tmp):
         assert (adm_a / 'gitdir').read_text().strip() == str(other / '.git')
         assert f.git(other, 'status', '--porcelain') == ''
         print('PASS: the recorded admin id reused by another worktree is refused; that worktree is untouched', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_admin_gone_advice(tmp):
+    """gpt GS-A (independent review F1): with the admin directory deleted, status, recover and reap all advised `worktree remove --discard`, which then dropped the engine copy and left the unpublished commit in no ref. With an engine state, status says restorable, recover restores it, the reaper restores it, and a discard keeps the engine's commits as lost refs."""
+    f = WorktreeFixture(tmp)
+    try:
+        for n in ('a', 'b', 'c'):
+            f.wt('create', n)
+            w = f.path(n)
+            (w / f'{n}.txt').write_text(f'{n}\n')
+            f.git(w, 'add', f'{n}.txt')
+            f.git(w, 'commit', '-q', '-m', n)
+        heads = {n: f.git(f.path(n), 'rev-parse', 'HEAD') for n in ('a', 'b', 'c')}
+        f.wt('gitstate', '--all')
+        for n in ('a', 'b', 'c'):
+            shutil.rmtree(_admin_of(f.path(n)))
+        st = f.status('a')
+        assert st['health'].startswith('restorable') and 'worktree restore a' in st['health'] and '--discard' not in st['health'], st
+        r = f.wt('recover', 'a')
+        assert 'restored' in r.stdout and f.git(f.path('a'), 'rev-parse', 'HEAD') == heads['a'], r.stdout
+        out = [json.loads(l) for l in f.wt('reap', '--apply', check=False).stdout.splitlines()]
+        entry = next(e for e in out if e.get('name') == 'b')
+        assert entry['action'] == 'restore' and f.git(f.path('b'), 'rev-parse', 'HEAD') == heads['b'], entry
+        print('PASS: status says restorable; recover and the reaper restore the registration', flush=True)
+        f.wt('remove', 'c', '--discard')
+        assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/c/{heads["c"][:12]}') == heads['c']
+        print('PASS: remove --discard of a worktree without registration keeps its engine-recorded commit as a lost ref', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_lock_robust(tmp):
+    """gpt GS-C (independent review F4, F5): a deleted .alive lockfile made unregister of a mounted worktree succeed (gc then removed its chain), and a FIFO in its place hung the service in open() under the chain lock. A missing or non-regular lockfile falls back to the mount tables; the check never blocks."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        a = f.path('a')
+        alive = f.root / '.w-a-src.mountlock.alive'
+        alive.unlink()
+        r = f.d.client('wtchain', '-project', f.name, '-op', 'unregister', '-name', 'a')
+        assert r.returncode == 75 and [e for e in f.chain('list') if e['name'] == 'a'], (r.returncode, r.stderr[-300:])
+        print('PASS: with .alive deleted, unregister of the mounted worktree is still refused (mount table)', flush=True)
+        os.kill(fuse_pid(a), 9)
+        wait_for(lambda: fuse_pid(a) is None, 'daemon did not die', 15)
+        subprocess.run(['fusermount3', '-u', '-z', a], capture_output=True)
+        os.mkfifo(alive)
+        p = subprocess.Popen([f.bs, 'wtchain', '-project', f.name, '-op', 'unregister', '-name', 'a'], env=f.d.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_for(lambda: p.poll() is not None, 'unregister blocked on a FIFO lockfile', 15)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            out, err = p.communicate()
+        assert p.returncode == 0 and not [e for e in f.chain('list') if e['name'] == 'a'], (p.returncode, err[-300:])
+        print('PASS: a FIFO in place of .alive never blocks; with the daemon gone and nothing mounted, unregister proceeds', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_watcher_cheap(tmp):
+    """gpt GS-D (independent review F7): the 60 s mount watcher synced every worktree's engine state through the service under the chain lock (21.6 s for 4 worktrees with the chain lock held). The watcher makes no gitstate call and does not wait for the chain lock; the sync is `worktree gitstate`, which takes no chain lock either."""
+    f = WorktreeFixture(tmp)
+    try:
+        for n in ('a', 'b', 'c', 'd'):
+            f.wt('create', n)
+        held = open(f.layers / '.lock', 'a')
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            t = time.monotonic()
+            f.wt('reap', '--mounts-only', '--apply')
+            took = time.monotonic() - t
+            assert took < 5, f'the watcher took {took:.1f} s with the chain lock held'
+            states = len(_engine_states(f, 'a'))
+            w = f.path('a')
+            (w / 'n.txt').write_text('n\n')
+            f.git(w, 'add', 'n.txt')
+            f.git(w, 'commit', '-q', '-m', 'n')
+            t = time.monotonic()
+            f.wt('gitstate', '--all')
+            took = time.monotonic() - t
+            assert took < 10 and len(_engine_states(f, 'a')) == states + 1, (took, states)
+        finally:
+            held.close()
+        audit = (f.uppers / 'audit.jsonl').read_text()
+        print(f'PASS: watcher and gitstate both run with the chain lock held (gitstate --all {took:.1f} s for 4)', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_shadow_bounded(tmp):
+    """gpt GS-E/GS-F (independent review F8, F9): the private repository grew without bound (64 MiB kept after the commit was dropped and the worktree discarded), nothing gc'd it, down -purge left it. The maintenance round's shadowgc drops the oldest states past worktree.shadow_max_bytes (audited) and prunes; down -purge removes it; status shows its path."""
+    f = WorktreeFixture(tmp, yml_extra='  shadow_max_bytes: 2M\n')
+    try:
+        f.wt('create', 'a')
+        a = f.path('a')
+        st = f.status('a')
+        assert st.get('engine_state_repo') == str(_private(f)), st
+        for i in range(3):
+            (a / f'big{i}.bin').write_bytes(os.urandom(3 << 19))
+            f.git(a, 'add', f'big{i}.bin')
+            f.git(a, 'commit', '-q', '-m', f'big{i}')
+            f.wt('gitstate', 'a')
+        before = sum(p.stat().st_size for p in _private(f).rglob('*') if p.is_file())
+        assert before > (2 << 20), before
+        f.chain('shadowgc')
+        after = sum(p.stat().st_size for p in _private(f).rglob('*') if p.is_file())
+        audit = (_private(f) / 'overlayfs-pipeline' / 'audit.jsonl').read_text()
+        assert after < before and 'engine-state-dropped' in audit, (before, after)
+        print(f'PASS: shadowgc dropped the oldest states past shadow_max_bytes ({before} -> {after} bytes), audited', flush=True)
+        f.wt('remove', 'a', '--discard')
+        good(f.p.cli('down', '-project', f.name, '-purge'))
+        assert not _private(f).exists()
+        print('PASS: down -purge removes the private repository', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_gs_create_sync_fails(tmp):
+    """gpt GS-G (independent review F10, F11): a failed engine sync failed `create` and rolled it back. The create succeeds with the sync pending; the next `worktree gitstate` sends it whole."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        os.chmod(_private(f), 0o755)  # the service refuses a private repository open to others
+        r = f.wt('create', 'b')
+        assert 'not recorded yet' in r.stderr and f.status('b')['health'] == 'ok', (r.stderr[-300:], f.status('b'))
+        assert not _engine_refs(f, 'b')
+        os.chmod(_private(f), 0o700)
+        f.wt('gitstate', 'b')
+        assert _engine_refs(f, 'b').get('refs/overlayfs-pipeline/worktrees/b/HEAD') == f.git(f.path('b'), 'rev-parse', 'HEAD')
+        print('PASS: create succeeds with the engine sync pending; the next gitstate sends it', flush=True)
     finally:
         f.finish()
 

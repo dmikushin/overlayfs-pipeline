@@ -464,7 +464,8 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			return err
 		}
 		defer mods.Close()
-		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name)}
+		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
+			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock"}
 		if p.file.Landing != nil {
 			for _, dir := range p.file.Landing.Caches {
 				paths = append(paths, dir)

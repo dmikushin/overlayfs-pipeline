@@ -91,21 +91,27 @@ def run_git(repo, *args, check=True, input=None, env=None):
 
 
 # Engine-owned git state of a worktree (red team #8): the registration's HEAD,
-# its branch and refs/worktree/* live in <repo>/.git/worktrees/<id>, which any
-# agent can delete; the engine keeps a copy in the canonical repository as
-#   refs/overlayfs-pipeline/worktrees/<name>/HEAD
-#   refs/overlayfs-pipeline/worktrees/<name>/branch/<refs/heads/...>
-#   refs/overlayfs-pipeline/worktrees/<name>/refs/worktree/*
-# A name component may never be one of ENGINE_LEAVES nor start with '.', so
-# the refs of `a` and of `a/b` never overlap.
+# its branch, refs/worktree/* and its HEAD reflog live in
+# <repo>/.git/worktrees/<id>, which any agent can delete. The service keeps
+# them, append-only, in its private repository (WTP_PRIVATE_REPO, never the
+# canonical one): every changed state is a new commit
+#   refs/overlayfs-pipeline/worktrees/<name>/states/<seq, 12 digits>
+# whose parents are the recorded commits (so they stay reachable) and whose
+# message is the state as JSON. A client can add states, never delete or move
+# one; only the service's size cap drops the oldest (audited). A name
+# component may never be one of ENGINE_LEAVES nor start with '.', so the refs
+# of `a` and of `a/b` never overlap.
 ENGINE_REFS = 'refs/overlayfs-pipeline/worktrees'
-ENGINE_LEAVES = ('HEAD', 'branch', 'refs')
+ENGINE_LEAVES = ('HEAD', 'branch', 'refs', 'states')
+# Entries of the HEAD reflog kept per state (newest).
+ENGINE_REFLOG_MAX = 200
 # `worktree ls` health of a worktree whose registration `worktree restore` rebuilt.
 RESTORED = 'restored-from-engine-refs'
 # Directories next to an upper that carry a worktree's name plus a marker
 # (reaper, import, rechain, lock files): a name containing one is reserved.
 RESERVED_INFIXES = ('.reaping-', '.orphan-', '.unimported-')
 RESERVED_SUFFIXES = ('.reaping.json', '.rechain', '.view', '.verify', '.frozen', '.final', '.lock', '.damaged')
+OID_RE = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
 
 
 def engine_ref_base(name):
@@ -125,22 +131,45 @@ def engine_ref_base(name):
     return f'{ENGINE_REFS}/{name}'
 
 
-def read_engine_refs(gitdir, name):
-    """{leaf: oid} of NAME's engine refs in GITDIR (leaf: HEAD,
-    branch/refs/heads/..., refs/worktree/...)."""
+def engine_states(gitdir, name, limit=0):
+    """NAME's states in GITDIR, newest first: dicts with seq, ref, commit and
+    the JSON of the commit message (refs, reflog, admin, uid, time). An entry
+    whose message does not parse or carries no valid HEAD is skipped (the
+    newest VALID state wins)."""
     base = engine_ref_base(name)
-    out = subprocess.run(['git', '-c', f'safe.directory={gitdir}', '--git-dir', gitdir, 'for-each-ref',
-                          '--format=%(refname) %(objectname)', f'{base}/HEAD', f'{base}/branch/', f'{base}/refs/'],
-                         capture_output=True, text=True)
+    out = subprocess.run(['git', '-c', f'safe.directory={gitdir}', '--git-dir', gitdir, 'for-each-ref', '--sort=-refname',
+                          '--format=%(refname) %(objectname)', f'{base}/states/'], capture_output=True, text=True)
     if out.returncode:
-        raise WtError(f'reading the engine refs of {name} in {gitdir} failed: {out.stderr.strip()}')
-    refs = {}
+        raise WtError(f'reading the engine states of {name} in {gitdir} failed: {out.stderr.strip()}')
+    states = []
     for line in out.stdout.splitlines():
-        ref, oid = line.split()
-        leaf = ref[len(base) + 1:]
-        if leaf == 'HEAD' or leaf.startswith(('branch/', 'refs/')):
-            refs[leaf] = oid
-    return refs
+        ref, commit = line.split()
+        seq = ref.rsplit('/', 1)[1]
+        if ref != f'{base}/states/{seq}' or not seq.isdigit():
+            continue
+        msg = subprocess.run(['git', '-c', f'safe.directory={gitdir}', '--git-dir', gitdir, 'log', '-1', '--format=%B', commit],
+                             capture_output=True, text=True).stdout
+        try:
+            st = json.loads(msg)
+            refs = st['refs']
+            ok = isinstance(refs, dict) and OID_RE.match(refs.get('HEAD', '')) and \
+                all(engine_leaf_ok(k) and OID_RE.match(v) for k, v in refs.items())
+        except (ValueError, KeyError, TypeError, AttributeError):
+            ok = False
+        if not ok:
+            continue
+        st.update(seq=int(seq), ref=ref, commit=commit)
+        states.append(st)
+        if limit and len(states) >= limit:
+            break
+    return states
+
+
+def read_engine_refs(gitdir, name):
+    """{leaf: oid} of NAME's newest valid state in GITDIR (leaf: HEAD,
+    branch/refs/heads/..., refs/worktree/...); {} without one."""
+    st = engine_states(gitdir, name, limit=1)
+    return dict(st[0]['refs']) if st else {}
 
 
 def engine_leaf_ok(leaf):
@@ -156,14 +185,56 @@ def mount_lock_path(mountpoint):
     return os.path.join(os.path.dirname(mountpoint), f'.{os.path.basename(mountpoint)}.mountlock')
 
 
-def mount_lock_held(mountpoint):
-    """True while a FUSE daemon serving MOUNTPOINT is alive (it holds the
-    lock until it exits, a crash included); works across uids and mount
-    namespaces. No lockfile: no daemon ever took it."""
+def open_lockfile(path, create=False, mode=0o644):
+    """An fd of the regular file PATH, never blocking (O_NONBLOCK: a FIFO in
+    its place returns at once) and never following a symlink; None when it
+    does not exist; WtError when it is anything but a regular file."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    if create:
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
-        fd = os.open(mount_lock_path(mountpoint) + '.alive', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, flags, mode)
     except FileNotFoundError:
-        return False
+        return None
+    except OSError as e:
+        raise WtError(f'lockfile {path}: {e.strerror}')
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise WtError(f'lockfile {path} is not a regular file')
+    return fd
+
+
+def mounted_anywhere(mountpoint):
+    """Pids whose mount table (any namespace this process can read) lists
+    MOUNTPOINT; 0 stands for this process's own table."""
+    seen, found = set(), []
+    for pid in ['self'] + list(filter(str.isdigit, os.listdir('/proc'))):
+        try:
+            with open(f'/proc/{pid}/mountinfo') as f:
+                text = f.read()
+        except OSError:
+            continue
+        key = hashlib.sha1(text.encode()).hexdigest()
+        if key in seen:
+            continue
+        seen.add(key)
+        if any(l.split()[4] == mountpoint for l in text.splitlines()):
+            found.append(0 if pid == 'self' else int(pid))
+    return found
+
+
+def mount_lock_held(mountpoint):
+    """Whether a FUSE daemon may still serve MOUNTPOINT: its PATH.alive lock
+    is held (the daemon holds it until it exits, a crash included; across
+    uids and mount namespaces), or, when the lockfile is missing or not a
+    regular file (a client can delete or replace it), whenever any mount
+    table this process can read still lists the mountpoint. Never blocks."""
+    try:
+        fd = open_lockfile(mount_lock_path(mountpoint) + '.alive')
+    except WtError:
+        fd = None
+    if fd is None:
+        return bool(mounted_anywhere(mountpoint))
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         return False
@@ -412,6 +483,7 @@ class Chain:
         self.project = env['WTP_PROJECT']
         self.repo = env['WTP_REPO']
         self.private = env.get('WTP_PRIVATE_REPO', '')
+        self.shadow_max_bytes = int(env.get('WTP_SHADOW_MAX_BYTES') or 0) or (8 << 30)
         self.ref = env['WTP_REF']
         self.root = env['WTP_LAYERS']
         self.mount_root = env['WTP_ROOT']
@@ -931,7 +1003,8 @@ class Chain:
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
-                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state}]
+                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state,
+                 'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1022,39 +1095,59 @@ class Chain:
         return reg[key]
 
     def op_unregister(self, args):
+        # Red team #10: a client-callable unregister of a mounted worktree
+        # made its layers collectable under the mount. Checked before the
+        # chain lock (the check never blocks, and nothing a client puts at
+        # the lockfile's path can hold the lock): the FUSE daemon holds the
+        # mount's PATH.alive until it exits; a missing or replaced lockfile
+        # falls back to every readable mount table.
+        wt = os.path.join(self.mount_root, self.name_pattern.format(name=args.name))
+        if f'{self.uid}/{args.name}' in self.registry() and mount_lock_held(wt):
+            raise Refusal(f'worktree {args.name} of uid {self.uid} is served by a live FUSE daemon (its lockfile '
+                          f'{mount_lock_path(wt)}.alive is held, or a mount table lists {wt}); unregister refused: '
+                          f'`worktree remove {args.name}` unmounts it first')
         fd = self.lock()
         try:
             reg = self.registry()
-            if f'{self.uid}/{args.name}' in reg:
-                # Red team #10: a client-callable unregister of a mounted
-                # worktree made its layers collectable under the mount. The
-                # request runs in its own pid namespace and cannot see the
-                # FUSE daemon, but the daemon holds flock(LOCK_EX) on the
-                # mount's lockfile until it exits (fork option lockfile=).
-                wt = os.path.join(self.mount_root, self.name_pattern.format(name=args.name))
-                if mount_lock_held(wt):
-                    raise Refusal(f'worktree {args.name} of uid {self.uid} is served by a live FUSE daemon (its lockfile '
-                                  f'{mount_lock_path(wt)}.alive is held); unregister refused: `worktree remove {args.name}` '
-                                  f'unmounts it first')
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
         finally:
             os.close(fd)
         return [{'unregistered': args.name, 'was': gone}]
 
+    def private_lock(self, wait=30):
+        """The private repository's own lock (never the chain lock: engine
+        state syncs and its gc must not stall chain operations, nor wait for
+        them). WAIT seconds, then refused (75)."""
+        path = f'{self.private}.lock'
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise Refusal(f'project {self.project}: the engine state lock {path} is held by pids '
+                                  f'{lock_holders(path)} for more than {wait} s; refused for now')
+                time.sleep(0.05)
+
     def private_repo(self):
-        """The service-private repository of engine refs and shadows
-        (WTP_PRIVATE_REPO, <project>.shadow.git beside the canonical one):
-        mode 0700, its objects borrowing the canonical ones (alternates), so
-        agents' unpublished commits never enter the canonical repository,
-        which every reader of the project can read. Created on first use;
-        the caller holds the chain lock."""
+        """The service-private repository of engine states and shadows
+        (WTP_PRIVATE_REPO; its root is projects.shadow_root): mode 0700, its
+        objects borrowing the canonical ones (alternates), so agents'
+        unpublished commits never enter the canonical repository, which every
+        reader of the project can read. Created on first use; the caller
+        holds private_lock."""
         path = self.private
         if not path:
-            raise WtError('no WTP_PRIVATE_REPO: this service has no private repository for engine refs')
+            raise WtError('no WTP_PRIVATE_REPO: this service has no private repository for engine state')
         if not os.path.isdir(path):
             tmp = f'{path}.tmp-{os.getpid()}'
             shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             run_git(os.path.dirname(path), 'init', '-q', '--bare', tmp)
             with open(os.path.join(tmp, 'objects', 'info', 'alternates'), 'w') as f:
                 f.write(os.path.join(os.path.abspath(self.repo), 'objects') + '\n')
@@ -1063,85 +1156,139 @@ class Chain:
         st = os.lstat(path)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
             raise WtError(f'{path} must be a directory of uid {os.getuid()} with mode 0700; it is '
-                          f'{oct(st.st_mode & 0o7777)} of uid {st.st_uid}: engine refs are not kept there')
+                          f'{oct(st.st_mode & 0o7777)} of uid {st.st_uid}: engine state is not kept there')
         return path
 
     def stamp_path(self, name):
         return os.path.join(self.private_repo(), 'overlayfs-pipeline', 'worktrees', f'{name}.json')
 
-    def registered_here(self, reg, name, what):
+    def registered_here(self, name, what):
         """Refuse unless the caller (peer uid) has NAME registered and no
-        other uid has: engine refs are per name."""
+        other uid has: engine state is per name. Reads registry.json without
+        the chain lock (it is replaced atomically)."""
+        reg = self.registry()
         if f'{self.uid}/{name}' not in reg:
             raise WtError(f'{what}: uid {self.uid} has no registered worktree {name}')
         others = sorted(e['uid'] for e in reg.values() if e['name'] == name and e['uid'] != self.uid)
         if others:
-            raise Refusal(f'{what}: the name {name} is registered by uid {others} too; engine refs are per name')
+            raise Refusal(f'{what}: the name {name} is registered by uid {others} too; engine state is per name')
+
+    def read_bounded(self, stream, limit, what):
+        """All of STREAM, refused (WtError) past LIMIT bytes."""
+        chunks, total = [], 0
+        while True:
+            b = stream.read(1 << 20)
+            if not b:
+                return b''.join(chunks)
+            total += len(b)
+            if total > limit:
+                raise WtError(f'{what}: more than {limit} bytes (shadow_max_bytes); refused')
+            chunks.append(b)
 
     def op_gitstate(self, args):
-        """Write NAME's engine refs (engine_ref_base) in the private
-        repository from the caller's registration. stdin: one JSON line
-        {"refs": {leaf: oid}, "admin": ID} (an empty map deletes them),
-        then a pack of the objects they need beyond the published line.
-        The caller must have NAME registered. The time of every call is
-        kept with the refs: restore reports its state as of that time."""
+        """Add a state of the caller's worktree NAME to its engine states.
+        stdin: one JSON line {"refs": {leaf: oid}, "reflog": [oid...],
+        "admin": ID} (at most 1 MiB), then a pack of the objects they need
+        beyond the published line (at most shadow_max_bytes). The caller's
+        registration of NAME is checked before the pack is read. A state
+        equal to the newest one only refreshes the time it was last
+        checked. Nothing is ever deleted or moved: a new state is a new ref
+        (append-only), created with `update-ref` against the all-zero old
+        value."""
         base = engine_ref_base(args.name or '')
+        line = sys.stdin.buffer.readline(1 << 20)
         try:
-            head = json.loads(sys.stdin.buffer.readline())
+            head = json.loads(line)
             refs, admin = head['refs'], head.get('admin') or ''
+            reflog = [o for o in head.get('reflog') or [] if isinstance(o, str)][-ENGINE_REFLOG_MAX:]
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            raise WtError(f'gitstate: the request header is not {{"refs": {{...}}, "admin": ID}}: {e}')
+            raise WtError(f'gitstate: the request header is not {{"refs": {{...}}, "reflog": [...], "admin": ID}}: {e}')
+        if not isinstance(refs, dict) or not refs:
+            raise WtError('gitstate: a state without refs is refused (engine states are never deleted by a client)')
         for leaf, oid in refs.items():
-            if not engine_leaf_ok(leaf) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', oid) or \
+            if not engine_leaf_ok(leaf) or not isinstance(oid, str) or not OID_RE.match(oid) or \
                     subprocess.run(['git', 'check-ref-format', f'{base}/{leaf}'], capture_output=True).returncode:
                 raise WtError(f'gitstate: refused entry {leaf!r} -> {oid!r}')
-        if refs and ('HEAD' not in refs or not NAME_RE.match(admin)):
-            raise WtError('gitstate: a state needs HEAD and the admin directory id')
-        pack = sys.stdin.buffer.read()
-        fd = self.lock()
+        if 'HEAD' not in refs or not NAME_RE.match(admin) or not all(OID_RE.match(o) for o in reflog):
+            raise WtError('gitstate: a state needs HEAD, valid reflog ids and the admin directory id')
+        self.registered_here(args.name, 'gitstate')
+        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')
+        fd = self.private_lock()
         try:
-            self.registered_here(self.registry(), args.name, 'gitstate')
             repo = self.private_repo()
             if pack:
                 p = subprocess.run(['git', '-C', repo, 'unpack-objects', '-q', '--strict'], input=pack, capture_output=True)
                 if p.returncode:
                     raise WtError(f'gitstate: unpack-objects into {repo} failed: {p.stderr.decode(errors="replace").strip()}')
-            old = read_engine_refs(repo, args.name)
-            txn = ''.join(f'update {base}/{leaf} {oid}\n' for leaf, oid in sorted(refs.items()))
-            txn += ''.join(f'delete {base}/{leaf}\n' for leaf in sorted(old) if leaf not in refs)
-            if txn:
-                run_git(repo, 'update-ref', '--stdin', input=txn)
+            have = lambda o: subprocess.run(['git', '-C', repo, 'cat-file', '-e', f'{o}^{{commit}}'],
+                                            capture_output=True).returncode == 0
+            missing = sorted(o for o in set(refs.values()) if not have(o))
+            if missing:
+                raise WtError(f'gitstate: {repo} lacks commits {[o[:12] for o in missing]}; send them in the pack')
+            reflog = [o for o in reflog if have(o)]
+            newest = engine_states(repo, args.name, limit=1)
+            now = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+            added = None
+            if not newest or newest[0]['refs'] != refs or newest[0].get('admin') != admin or \
+                    set(newest[0].get('reflog') or []) != set(reflog):
+                seq = (newest[0]['seq'] + 1) if newest else 1
+                empty = run_git(repo, 'hash-object', '-t', 'tree', '-w', '--stdin', input='').strip()
+                parents = []
+                for o in list(dict.fromkeys(list(refs.values()) + reflog)):
+                    parents += ['-p', o]
+                msg = json.dumps({'name': args.name, 'uid': self.uid, 'refs': refs, 'reflog': reflog, 'admin': admin,
+                                  'time': now}, sort_keys=True)
+                env = dict(os.environ, GIT_AUTHOR_NAME='overlayfs-pipeline', GIT_AUTHOR_EMAIL='overlayfs-pipeline@localhost',
+                           GIT_COMMITTER_NAME='overlayfs-pipeline', GIT_COMMITTER_EMAIL='overlayfs-pipeline@localhost')
+                commit = run_git(repo, 'commit-tree', empty, *parents, input=msg, env=env).strip()
+                added = f'{base}/states/{seq:012d}'
+                run_git(repo, 'update-ref', added, commit, '0' * len(commit))
             stamp = self.stamp_path(args.name)
-            if refs:
-                os.makedirs(os.path.dirname(stamp), exist_ok=True)
-                write_json(stamp, {'name': args.name, 'uid': self.uid, 'admin': admin,
-                                   'checked': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
-                                   'checked_ts': time.time()})
-            elif os.path.exists(stamp):
-                os.remove(stamp)
+            os.makedirs(os.path.dirname(stamp), exist_ok=True)
+            write_json(stamp, {'name': args.name, 'uid': self.uid, 'checked': now, 'checked_ts': time.time()})
         finally:
             os.close(fd)
-        return [{'gitstate': args.name, 'refs': len(refs), 'deleted': sorted(set(old) - set(refs))}]
+        return [{'gitstate': args.name, 'added': added, 'checked': now}]
+
+    def engine_summary(self, name):
+        """(repo, newest states (up to 5), stamp) of NAME; the caller holds
+        private_lock."""
+        repo = self.private_repo()
+        states = engine_states(repo, name, limit=5)
+        try:
+            with open(self.stamp_path(name)) as f:
+                stamp = json.load(f)
+        except (FileNotFoundError, ValueError):
+            stamp = {}
+        return repo, states, stamp
+
+    def op_gitinfo(self, args):
+        """Whether the caller's worktree NAME has an engine state: its newest
+        state and when it was last checked (no objects)."""
+        engine_ref_base(args.name or '')
+        self.registered_here(args.name, 'gitinfo')
+        fd = self.private_lock()
+        try:
+            _, states, stamp = self.engine_summary(args.name)
+        finally:
+            os.close(fd)
+        return [{'name': args.name, 'state': states[0] if states else None, 'states': len(states),
+                 'checked': stamp.get('checked')}]
 
     def op_gitread(self, args):
-        """The caller's engine refs of NAME for restore: one JSON line
-        {"refs", "stamp"} on stdout, then a pack of their objects beyond the
-        published line. The caller must have NAME registered."""
+        """The caller's engine state of NAME for restore: one JSON line
+        {"state", "history", "stamp"} on stdout, then a pack of the
+        recorded commits beyond the published line."""
         engine_ref_base(args.name or '')
-        fd = self.lock()
+        self.registered_here(args.name, 'gitread')
+        fd = self.private_lock()
         try:
-            self.registered_here(self.registry(), args.name, 'gitread')
-            repo = self.private_repo()
-            refs = read_engine_refs(repo, args.name)
-            try:
-                with open(self.stamp_path(args.name)) as f:
-                    stamp = json.load(f)
-            except FileNotFoundError:
-                stamp = {}
+            repo, states, stamp = self.engine_summary(args.name)
             pack = b''
-            if refs:
+            if states:
                 tip = self.published()
-                revs = ''.join(f'{o}\n' for o in sorted(set(refs.values()))) + (f'^{tip}\n' if tip else '')
+                oids = set(states[0]['refs'].values()) | set(states[0].get('reflog') or [])
+                revs = ''.join(f'{o}\n' for o in sorted(oids)) + (f'^{tip}\n' if tip else '')
                 p = subprocess.run(['git', '-C', repo, 'pack-objects', '--revs', '--stdout', '-q'], input=revs.encode(),
                                    capture_output=True)
                 if p.returncode:
@@ -1149,9 +1296,59 @@ class Chain:
                 pack = p.stdout
         finally:
             os.close(fd)
-        sys.stdout.buffer.write(json.dumps({'refs': refs, 'stamp': stamp}).encode() + b'\n' + pack)
+        hist = [{k: st.get(k) for k in ('seq', 'time', 'refs')} for st in states]
+        sys.stdout.buffer.write(json.dumps({'state': states[0] if states else None, 'history': hist,
+                                            'stamp': stamp}).encode() + b'\n' + pack)
         sys.stdout.buffer.flush()
         return []
+
+    def op_shadowgc(self, args):
+        """Maintenance of the private repository (the daemon, every round):
+        while it is larger than shadow_max_bytes, the oldest engine states
+        go first (one audit line each in <repo>/overlayfs-pipeline/audit.jsonl,
+        the newest state of a name last); then gc packs and prunes what no
+        state reaches."""
+        if not self.private or not os.path.isdir(self.private):
+            return []
+        fd = self.private_lock()
+        try:
+            repo = self.private_repo()
+            audit = os.path.join(repo, 'overlayfs-pipeline', 'audit.jsonl')
+            os.makedirs(os.path.dirname(audit), exist_ok=True)
+            dropped = []
+            run_git(repo, 'gc', '-q', '--prune=now')
+            size = dir_bytes(repo)
+            while size > self.shadow_max_bytes:
+                out = run_git(repo, 'for-each-ref', '--format=%(refname) %(objectname) %(committerdate:unix)',
+                              f'{ENGINE_REFS}/')
+                states = []
+                for l in out.splitlines():
+                    ref, commit, when = l.split()
+                    name, seq = ref[len(ENGINE_REFS) + 1:].rsplit('/states/', 1)
+                    states.append((ref, commit, int(when), name, int(seq)))
+                if not states:
+                    break
+                newest = {}
+                for st in states:
+                    newest[st[3]] = max(newest.get(st[3], 0), st[4])
+                # Oldest first; a name's newest state only after every older one.
+                order = sorted(states, key=lambda st: (st[4] == newest[st[3]], st[2], st[4]))
+                batch = order[:max(1, len(order) // 4)]
+                for ref, commit, when, name, seq in batch:
+                    run_git(repo, 'update-ref', '-d', ref, commit)
+                    rec = {'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'event': 'engine-state-dropped',
+                           'name': name, 'ref': ref, 'commit': commit, 'size_bytes': size,
+                           'shadow_max_bytes': self.shadow_max_bytes}
+                    with open(audit, 'a') as f:
+                        f.write(json.dumps(rec, sort_keys=True) + '\n')
+                    print(f'worktree service: engine state {ref} dropped: {repo} holds {size} bytes, over '
+                          f'shadow_max_bytes {self.shadow_max_bytes}', file=sys.stderr)
+                    dropped.append(ref)
+                run_git(repo, 'gc', '-q', '--prune=now')
+                size = dir_bytes(repo)
+        finally:
+            os.close(fd)
+        return [{'shadowgc': repo, 'bytes': size, 'dropped': dropped}]
 
     def op_list(self, args):
         chains = self.chains()
@@ -1822,7 +2019,7 @@ class Client:
         # The lockfiles exist before the daemon starts (created here, by the
         # mount's owner): PATH.alive readable by the service, PATH.busy not.
         for ext, mode in (('.alive', 0o644), ('.busy', 0o600)):
-            os.close(os.open(mount_lock_path(mountpoint) + ext, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, mode))
+            os.close(open_lockfile(mount_lock_path(mountpoint) + ext, create=True, mode=mode))
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
@@ -1962,8 +2159,9 @@ class Client:
         self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)
 
     def engine_state(self, wt):
-        """{leaf: oid} of the registration of WT as engine refs keep it
-        (HEAD, branch/<ref HEAD points to>, refs/worktree/*), or None when
+        """(refs, reflog) of the registration of WT as engine states keep it:
+        refs {HEAD, branch/<ref HEAD points to>, refs/worktree/*} and the
+        commits of its HEAD reflog (newest ENGINE_REFLOG_MAX), or None when
         there is no readable registration."""
         admin, _ = self.registration(wt)
         if admin is None:
@@ -1979,18 +2177,37 @@ class Client:
         for line in run_git(self.repo, *gd, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/worktree/').splitlines():
             ref, oid = line.split()
             state[ref] = oid
-        return state
+        return state, self.reflog_commits(os.path.join(admin, 'logs', 'HEAD'))
 
-    def sync_engine_refs(self, name, wt=None, delete=False, strict=False):
-        """Copy the registration's git state to NAME's engine refs in the
-        service-private repository (DELETE: remove them), through the
-        service (wtchain -op gitstate; the caller cannot read that
-        repository). The caller holds NAME's lock and the registration is
-        still locked. Called at every check even when nothing changed: the
-        service records the time, which restore reports as "state as of".
-        No registration: nothing is written (an earlier copy is never wiped
-        by a missing source). A name engine_ref_base refuses has no engine
-        refs: STRICT (create) raises, otherwise it is said on stderr."""
+    def reflog_commits(self, log):
+        """Commits a HEAD reflog file names (newest ENGINE_REFLOG_MAX) that
+        this repository has."""
+        out = []
+        try:
+            with open(log, errors='replace') as f:
+                for line in f:
+                    out += [o for o in line.split()[:2] if OID_RE.match(o) and o.strip('0')]
+        except OSError:
+            return []
+        out = list(dict.fromkeys(reversed(out)))[:ENGINE_REFLOG_MAX]
+        if not out:
+            return []
+        p = subprocess.run(['git', '-C', self.repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)'],
+                           input='\n'.join(out) + '\n', capture_output=True, text=True)
+        return [l.split()[0] for l in p.stdout.splitlines() if l.endswith(' commit')]
+
+    def sync_engine_refs(self, name, wt=None, strict=False):
+        """Add the registration's git state to NAME's engine states in the
+        service-private repository, through the service (wtchain -op
+        gitstate; the caller cannot read that repository). The caller holds
+        NAME's lock and the registration is still locked. Every call
+        refreshes the time the service last checked the state ("as of" in
+        restore); objects are sent only when the state changed since this
+        client's record of its last accepted send (<uppers>/.<name>.gitstate.json);
+        a send the service refuses for a missing object is repeated whole.
+        No registration: nothing is sent. A name engine_ref_base refuses has
+        no engine state: STRICT (create) raises, otherwise it is said on
+        stderr."""
         try:
             engine_ref_base(name)
         except WtError as e:
@@ -1999,48 +2216,98 @@ class Client:
             print(f'worktree: {e}; its git state has no engine copy', file=sys.stderr)
             return None
         sent = os.path.join(self.uppers, f'.{name}.gitstate.json')
-        if delete:
-            try:
-                self.svc('gitstate', name=name, stdin=json.dumps({'refs': {}, 'admin': ''}).encode() + b'\n')
-            except WtError as e:
-                # After a store loss the service has no registration of NAME
-                # any more and refuses; its refs stay until NAME is created again.
-                print(f'worktree: the engine refs of {name} were not deleted: {e}', file=sys.stderr)
-            if os.path.exists(sent):
-                os.remove(sent)
-            return {}
         wt = wt or self.wt_path(name)
-        new = self.engine_state(wt)
-        if new is None:
+        got = self.engine_state(wt)
+        if got is None:
             return None
+        refs, reflog = got
         admin, _ = self.registration(wt)
-        # Objects: what the state reaches beyond the published tip and the
-        # previous copy this client sent (its own record; a pack missing an
-        # object is refused by the service and sent again whole).
         try:
             with open(sent) as f:
                 before = json.load(f)
         except (OSError, ValueError):
             before = {}
-        have = [o for o in set(before.values()) | {self.info['published']} if isinstance(o, str) and o and
-                subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{o}^{{commit}}'], capture_output=True).returncode == 0]
-        header = json.dumps({'refs': new, 'admin': os.path.basename(admin)}).encode() + b'\n'
-        for excluded in (have, [self.info['published']]):
-            revs = ''.join(f'{o}\n' for o in sorted(set(new.values()))) + ''.join(f'^{o}\n' for o in sorted(set(excluded)) if o)
-            p = subprocess.run(['git', '-C', self.repo, 'pack-objects', '--revs', '--stdout', '-q'], input=revs.encode(),
-                               capture_output=True)
-            if p.returncode:
-                raise WtError(f'packing the git state of {name} failed: {p.stderr.decode(errors="replace").strip()}')
+        header = json.dumps({'refs': refs, 'reflog': reflog, 'admin': os.path.basename(admin)}).encode() + b'\n'
+        published = self.info['published']
+        oids = sorted(set(refs.values()) | set(reflog))
+        prev = [o for o in set((before.get('refs') or {}).values()) | set(before.get('reflog') or [])
+                if isinstance(o, str) and OID_RE.match(o)]
+        if before.get('refs') == refs and set(before.get('reflog') or []) == set(reflog):
+            attempts = [None, [published]]  # unchanged: no objects, unless the service lacks them
+        else:
+            attempts = [prev + [published], [published]]
+        for i, excluded in enumerate(attempts):
+            pack = b''
+            if excluded is not None:
+                revs = ''.join(f'{o}\n' for o in oids) + ''.join(f'^{o}\n' for o in sorted(set(excluded)) if o)
+                p = subprocess.run(['git', '-C', self.repo, 'pack-objects', '--revs', '--stdout', '-q'], input=revs.encode(),
+                                   capture_output=True)
+                if p.returncode:
+                    raise WtError(f'packing the git state of {name} failed: {p.stderr.decode(errors="replace").strip()}')
+                pack = p.stdout
             try:
-                self.svc('gitstate', name=name, stdin=header + p.stdout)
+                self.svc('gitstate', name=name, stdin=header + pack)
                 break
             except Refusal:
                 raise
-            except WtError:
-                if excluded is not have or set(have) <= {self.info['published']}:
+            except WtError as e:
+                if i == len(attempts) - 1 or 'lacks commits' not in str(e):
+                    if os.path.exists(sent):
+                        os.remove(sent)  # pending: the next sync sends everything
                     raise
-        write_json(sent, new)
-        return new
+        write_json(sent, {'refs': refs, 'reflog': reflog})
+        return refs
+
+    def try_sync(self, name, wt=None):
+        """sync_engine_refs that never fails the caller's operation: a
+        failure is said on stderr and stays pending for the next sync."""
+        try:
+            return self.sync_engine_refs(name, wt)
+        except WtError as e:
+            print(f'worktree: engine state of {name} not recorded now ({e}); pending', file=sys.stderr)
+            return None
+
+    @holding_name_lock(10)
+    def gitstate(self, name):
+        """`worktree gitstate NAME`: the periodic engine state sync (its own
+        timer, default every 5 min; never the mount watcher's)."""
+        if self.meta(name) is None:
+            raise WtError(f'no worktree {name}')
+        wt = self.wt_path(name)
+        if self.mount_state(wt) != 'mounted':
+            return {'name': name, 'gitstate': None, 'skipped': 'not mounted'}
+        refs = self.sync_engine_refs(name, wt)
+        return {'name': name, 'gitstate': 'checked' if refs else None,
+                'skipped': None if refs else 'no readable registration'}
+
+    def engine_read(self, name, strict=False):
+        """(newest state, history, stamp) of NAME from the service (gitread),
+        its commits unpacked into the user's repository; (None, [], {}) when
+        there is none or (not STRICT) the service cannot say."""
+        try:
+            data = self.svc('gitread', name=name, raw=True)
+        except WtError:
+            if strict:
+                raise
+            return None, [], {}
+        nl = data.index(b'\n')
+        got, pack = json.loads(data[:nl]), data[nl + 1:]
+        if got.get('state') and pack:
+            self.fetch_published()
+            p = subprocess.run(['git', '-C', self.repo, 'unpack-objects', '-q'], input=pack, capture_output=True)
+            if p.returncode:
+                raise WtError(f'unpacking the engine state of {name} into {self.repo} failed: '
+                              f'{p.stderr.decode(errors="replace").strip()}')
+        return got.get('state'), got.get('history') or [], got.get('stamp') or {}
+
+    def engine_info(self, name):
+        """The service's record of NAME's engine state (gitinfo), or None
+        when the service has none or cannot say."""
+        try:
+            got = self.svc('gitinfo', name=name)[0]
+        except WtError:
+            return None
+        return got if got.get('state') else None
 
     def audit(self, op, **fields):
         """One JSON line per worktree operation in the caller's audit log
@@ -2091,7 +2358,7 @@ class Client:
             dirty = self.git('status', '--porcelain', '--untracked-files=no', cwd=wt)
             if dirty:
                 raise WtError(f'fresh worktree is not clean: {dirty.splitlines()[:3]}')
-            self.sync_engine_refs(name, wt, strict=True)
+            engine_ref_base(name)
             self.write_meta(name, {'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
                                    'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
                                    'created': datetime.datetime.now().isoformat(timespec='seconds')})
@@ -2106,12 +2373,15 @@ class Client:
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
             drop_mount_locks(wt)
-            try:
-                self.sync_engine_refs(name, delete=True)
-            except WtError as e:
-                print(f'worktree: deleting the engine refs of {name}: {e}', file=sys.stderr)
             self.svc('unregister', name=name)
             raise
+        try:
+            self.sync_engine_refs(name, wt)
+        except WtError as e:
+            # Never fails the create (gpt GS-G): the sync is pending (no
+            # record of an accepted send) and the next one sends it whole.
+            print(f'worktree: engine state of {name} not recorded yet ({e}); the next `worktree gitstate` sends it',
+                  file=sys.stderr)
         self.audit('create', name=name, base=base, chain=chain['chain'], worktree=wt)
         return wt, base, chain
 
@@ -2176,7 +2446,6 @@ class Client:
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         drop_mount_locks(wt)
-        self.sync_engine_refs(name, delete=True)
         self.svc('unregister', name=name)
         self.audit('remove', name=name, discard=discard, prior_state=state)
 
@@ -2198,9 +2467,17 @@ class Client:
             return rec
         if admin is None and rec['mount'] != 'absent':
             # The registration was deleted behind our back (git worktree
-            # remove/prune); nothing can be recovered, only discarded.
+            # remove/prune, rm of its admin directory). With an engine state
+            # it is restorable (gpt GS-A); `remove --discard` would drop the
+            # only working registration of its commits.
             rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
-            rec['health'] = f'orphaned: git registration gone; run `worktree remove --discard {name}`'
+            info = self.engine_info(name)
+            if info:
+                rec['engine_state'] = {'head': info['state']['refs']['HEAD'], 'checked': info.get('checked')}
+                rec['health'] = (f'restorable: git registration gone; `worktree restore {name}` (or `worktree recover '
+                                 f'{name}`) rebuilds it from the engine state of {info.get("checked")}')
+            else:
+                rec['health'] = f'orphaned: git registration gone and no engine state; run `worktree remove --discard {name}`'
             return rec
         top = os.path.join(self.upper_dir(name), 'upper')
         if rec['mount'] == 'absent' and admin is not None and os.path.isdir(top) and \
@@ -2243,6 +2520,7 @@ class Client:
             rec['head'] = self.git('rev-parse', '--short=12', 'HEAD', cwd=wt).strip()
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
         rec['trash_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'trash'))
+        rec['engine_state_repo'] = self.info.get('private_repo')
         healthy = rec['mount'] == 'mounted' and rec['lowers'] == 'complete' and admin is not None
         rec['health'] = (RESTORED if m.get('restored') else 'ok') if healthy else 'needs-recover'
         if m.get('restored'):
@@ -2566,19 +2844,24 @@ class Client:
         HEAD and logs/HEAD, on disk) is the only record of those commits.
         Returns the refs written."""
         admin, _ = self.registration(wt)
-        if admin is None:
-            return []
         cands = []
-        head = subprocess.run(['git', '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD'],
-                              capture_output=True, text=True).stdout.strip()
-        if head:
-            cands.append(head)
-        log = os.path.join(admin, 'logs', 'HEAD')
-        if os.path.exists(log):
-            for line in open(log, errors='replace'):
-                for oid in line.split()[:2]:
-                    if len(oid) == 40 and oid.strip('0'):
-                        cands.append(oid)
+        if admin is None:
+            # The registration is gone (its admin directory deleted): the
+            # engine state is then the only record of its commits (gpt GS-A).
+            state, _, _ = self.engine_read(name)
+            if state:
+                cands = list(state['refs'].values()) + list(state.get('reflog') or [])
+        else:
+            head = subprocess.run(['git', '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD'],
+                                  capture_output=True, text=True).stdout.strip()
+            if head:
+                cands.append(head)
+            log = os.path.join(admin, 'logs', 'HEAD')
+            if os.path.exists(log):
+                for line in open(log, errors='replace'):
+                    for oid in line.split()[:2]:
+                        if len(oid) == 40 and oid.strip('0'):
+                            cands.append(oid)
         cands = [c for c in dict.fromkeys(cands)
                  if subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode == 0]
         if not cands:
@@ -2651,7 +2934,6 @@ class Client:
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         drop_mount_locks(wt)
-        self.sync_engine_refs(name, delete=True)
         self.svc('unregister', name=name)
         os.remove(journal)
         self.audit('remove', name=name, discard=True, reaped=kind)
@@ -2794,19 +3076,6 @@ class Client:
             for name in self.names():
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
-                    if apply:
-                        # The periodic moment: the registration's git state
-                        # into its engine refs, under the worktree's lock.
-                        try:
-                            self.name_lock(name, 0)
-                        except Refusal:
-                            continue
-                        try:
-                            self.sync_engine_refs(name, wt)
-                        except Exception as e:  # one worktree never stops the pass
-                            out.append({'name': name, 'action': 'gitstate', 'error': str(e)})
-                        finally:
-                            self.name_unlock(name)
                     continue
                 try:
                     self.name_lock(name, 0)
@@ -2894,7 +3163,9 @@ class Client:
         rec = self.status(name)
         wt, health = rec['worktree'], rec['health']
         action = None
-        if health.startswith('broken') or health.startswith('orphaned'):
+        if health.startswith('restorable'):
+            action = 'restore'
+        elif health.startswith('broken') or health.startswith('orphaned'):
             # Damaged (R5): its upper is kept (R3) unless it provably holds
             # no work: no file but the .git pointer and whiteouts.
             work = self.upper_work(name)
@@ -2916,6 +3187,9 @@ class Client:
             try:
                 if action == 'remount':
                     entry['result'] = self.recover(name)
+                elif action == 'restore':
+                    entry['result'] = {k: v for k, v in self.restore(name).items()
+                                       if k in ('as_of', 'head', 'lost', 'refs_changed_after')}
                 elif action == 'rechain':
                     entry['result'] = self.remount(name, rechain=True)
                 elif action == 'remove-idle':
@@ -2930,18 +3204,21 @@ class Client:
             self.audit('reap', **entry)
         return entry
 
-    def reaper_units(self, interval, mounts_interval='60s'):
+    def reaper_units(self, interval, mounts_interval='60s', gitstate_interval='5min'):
         """systemd user units for this project, as the caller: a cheap one
         (`reap --mounts-only --apply`, every MOUNTS_INTERVAL) that remounts
-        gone or dead mounts, and the full reaper (`reap --apply`, every
-        INTERVAL: idle worktrees, trash expiry, rechain)."""
+        gone or dead mounts, the engine state sync (`gitstate --all`, every
+        GITSTATE_INTERVAL; its own timer so the watcher stays cheap), and the
+        full reaper (`reap --apply`, every INTERVAL: idle worktrees, trash
+        expiry, rechain)."""
         exe = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
         env = ''.join(f'Environment={k}={os.environ[k]}\n' for k in ('BUILD_SNAPSHOTTER_CONTROL', 'OVERLAYFS_PIPELINE_FUSE',
                                                                       'OVERLAYFS_PIPELINE_WT_UPPERS') if os.environ.get(k))
         units = []
-        for suffix, args, every in (('mounts', 'reap --mounts-only --apply', mounts_interval), ('', 'reap --apply', interval)):
+        for suffix, args, every in (('mounts', 'reap --mounts-only --apply', mounts_interval),
+                                    ('gitstate', 'gitstate --all', gitstate_interval), ('', 'reap --apply', interval)):
             unit = f'overlayfs-pipeline-reap-{self.project}' + (f'-{suffix}' if suffix else '')
-            what = 'mount watcher' if suffix else 'worktree reaper'
+            what = {'mounts': 'mount watcher', 'gitstate': 'engine git state sync'}.get(suffix, 'worktree reaper')
             service = (f'[Unit]\nDescription=overlayfs-pipeline {what} ({self.project})\n\n[Service]\nType=oneshot\n'
                        f'WorkingDirectory={self.repo}\n{env}'
                        f'TimeoutStartSec={"50s" if suffix else "30min"}\n'
@@ -2968,13 +3245,17 @@ class Client:
         state = self.mount_state(wt)
         admin, locked = self.registration(wt)
         if admin is None:
-            raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it); '
+            if self.engine_info(name):
+                # gpt GS-A: the registration is restorable; recover does it.
+                rec = self.restore(name)
+                return f'restored from the engine state as of {rec["as_of"]} (lost: {[c[:12] for c in rec["lost"]]})'
+            raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it) and no engine state; '
                           f'nothing to recover: worktree remove --discard {name}')
         if not locked:
             # Worktrees made before the lock existed.
             self.lock_worktree(wt)
         if state == 'mounted':
-            self.sync_engine_refs(name, wt)
+            self.try_sync(name, wt)
             return 'already-mounted' + ('' if locked else ', locked')
         if state == 'stale':
             # Before any unregister: the dead mount is still in the mount
@@ -3004,7 +3285,7 @@ class Client:
         self.audit('recover', name=name, prior_state=state, problems=problems)
         if problems:
             raise WtError(f'{wt} remounted (was {state}) but: {"; ".join(problems)}')
-        self.sync_engine_refs(name, wt)
+        self.try_sync(name, wt)
         return f'remounted (was {state})'
 
     @holding_name_lock(60)
@@ -3033,16 +3314,13 @@ class Client:
         if admin is not None and run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}',
                                          check=False).strip():
             raise WtError(f'the git registration of {wt} ({admin}) is intact; nothing to restore')
-        data = self.svc('gitread', name=name, raw=True)
-        nl = data.index(b'\n')
-        got, pack = json.loads(data[:nl]), data[nl + 1:]
-        engine, stamp = got['refs'], got.get('stamp') or {}
-        if 'HEAD' not in engine or not NAME_RE.match(stamp.get('admin') or ''):
-            raise WtError(f'{name} has no engine state in the service (refs {sorted(engine)}, admin id '
-                          f'{stamp.get("admin")!r}); its git state cannot be rebuilt')
+        state, history, stamp = self.engine_read(name, strict=True)
+        if not state or not NAME_RE.match(state.get('admin') or ''):
+            raise WtError(f'{name} has no engine state in the service; its git state cannot be rebuilt')
+        engine = state['refs']
         common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()
         worktrees = os.path.join(common, 'worktrees')
-        target = os.path.join(worktrees, stamp['admin'])
+        target = os.path.join(worktrees, state['admin'])
         # The .git pointer lives in the upper, which the agent can write:
         # it must name the recorded directory, never decide it.
         try:
@@ -3070,15 +3348,7 @@ class Client:
             os.makedirs(keep, exist_ok=True)
             aside = os.path.join(keep, f'{os.path.basename(target)}-{time.time_ns()}')
             os.rename(target, aside)
-            log = os.path.join(aside, 'logs', 'HEAD')
-            if os.path.exists(log):
-                survived = [l.split()[1] for l in open(log, errors='replace') if len(l.split()) > 1]
-        self.fetch_published()
-        if pack:
-            p = subprocess.run(['git', '-C', self.repo, 'unpack-objects', '-q'], input=pack, capture_output=True)
-            if p.returncode:
-                raise WtError(f'unpacking the engine state of {name} into {self.repo} failed: '
-                              f'{p.stderr.decode(errors="replace").strip()}')
+            survived = self.reflog_commits(os.path.join(aside, 'logs', 'HEAD'))
         head = engine['HEAD']
         branch = next((leaf[len('branch/'):] for leaf in engine if leaf.startswith('branch/')), None)
         os.makedirs(target)
@@ -3106,24 +3376,20 @@ class Client:
         self.git('reset', '-q', cwd=wt)  # a fresh index from HEAD; the files stay as they are
         now = self.git('rev-parse', 'HEAD', cwd=wt).strip()
         since = float(stamp.get('checked_ts') or 0)
-        is_anc = lambda a, b: subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', a, b],
-                                             capture_output=True).returncode == 0
-        # Lost: commits nothing reaches now that descend from a recorded
-        # commit or were made after the last check (the surviving reflog of
-        # a damaged directory first).
-        cands = list(survived)
-        fsck = self.git('fsck', '--unreachable', '--no-reflogs', '--no-progress', check=False)
-        cands += [l.split()[2] for l in fsck.splitlines() if l.startswith('unreachable commit ')]
-        recorded = set(engine.values())
+        # Lost (gpt GS-B): only commits THIS registration reached, as the
+        # engine recorded them (HEAD, refs/worktree/*, its HEAD reflog) or
+        # as the surviving reflog of its damaged admin directory shows them,
+        # that no ref and no worktree HEAD reaches now. Commits of other
+        # worktrees of the shared repository are never candidates; a commit
+        # made after the last check and recorded nowhere cannot be seen.
+        cands = [c for c in dict.fromkeys(list(engine.values()) + list(state.get('reflog') or []) + survived)
+                 if OID_RE.match(c)]
         lost = []
-        for c in dict.fromkeys(cands):
-            if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', c) or c in recorded or \
-                    subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode:
-                continue
-            when = int(self.git('log', '-1', '--format=%ct', c).strip() or 0)
-            if is_anc(c, now) or not (c in survived or when >= since - 1 or any(is_anc(r, c) for r in recorded)):
-                continue
-            lost.append(c)
+        if cands:
+            p = subprocess.run(['git', '-C', self.repo, 'rev-list', '--stdin', '--not', '--all'],
+                               input=''.join(f'{c}\n' for c in cands), capture_output=True, text=True)
+            unreached = set(p.stdout.split()) if p.returncode == 0 else set()
+            lost = [c for c in cands if c in unreached]
         for c in lost:
             self.git('update-ref', f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}', c)
         # Branches moved after the last check: from their reflogs (shared by
@@ -3149,18 +3415,20 @@ class Client:
                'as_of': when_text,
                'state': f'state as of {when_text} (the last engine check); changes after it are lost except as reported '
                         'in lost and refs_changed_after',
+               'history': history,
                'lost': lost, 'lost_refs': [f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}' for c in lost],
                'refs_changed_after': moved,
-               'unknown_after': f'refs/worktree/* changes, HEAD moves without a new commit, and staged changes after '
-                                f'{when_text} are not recorded anywhere and cannot be reported',
-               'lost_detection': 'commits no ref reaches that descend from a recorded commit or were committed after '
-                                 'as_of (fsck --unreachable --no-reflogs' + (', the surviving reflog' if survived else '') +
-                                 '); a commit git gc already pruned cannot be seen',
+               'unknown_after': f'commits, refs/worktree/* changes, HEAD moves and staged changes after {when_text} '
+                                f'are recorded nowhere' + ('' if survived else ' (the admin directory left no reflog)') +
+                                ' and cannot be reported',
+               'lost_detection': 'commits this registration reached as the engine recorded them (HEAD, refs/worktree/*, '
+                                 'HEAD reflog)' + (' and the surviving reflog' if survived else '') +
+                                 ' that no ref or worktree HEAD reaches now',
                'index': 'rebuilt from HEAD: what was staged and not committed shows as unstaged'}
         m['restored'] = {k: rec[k] for k in ('engine_head', 'lost', 'branch_note', 'as_of')}
         m['restored']['at'] = datetime.datetime.now().isoformat(timespec='seconds')
         self.write_meta(name, m)
-        self.sync_engine_refs(name, wt)
+        self.try_sync(name, wt)
         self.audit('restore', **rec)
         return rec
 
@@ -4511,6 +4779,8 @@ def client_main(argv):
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
     p = sub.add_parser('restore'); p.add_argument('name')
+    p = sub.add_parser('gitstate', help='record the git state of NAME (or --all) as an engine state (its own timer)')
+    p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('remount'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p.add_argument('--rechain', action='store_true', help='move onto a chain over the newest base when the view stays the same')
     p = sub.add_parser('unimport'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
@@ -4523,6 +4793,7 @@ def client_main(argv):
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
+    p.add_argument('--gitstate-interval', default='5min', help='engine git state sync period (default 5min)')
     p = sub.add_parser('import')
     p.add_argument('path', nargs='?')
     p.add_argument('--all', action='store_true')
@@ -4583,6 +4854,17 @@ def client_main(argv):
             return 1 if bad and args.cmd == 'status' else 0
         elif args.cmd == 'restore':
             print(json.dumps(c.restore(args.name), sort_keys=True))
+        elif args.cmd == 'gitstate':
+            if bool(args.all) == bool(args.name):
+                raise WtError('gitstate takes either NAME or --all')
+            failed = 0
+            for n in (c.names() if args.all else [args.name]):
+                try:
+                    print(json.dumps(c.gitstate(n), sort_keys=True), flush=True)
+                except WtError as e:
+                    failed += 1
+                    print(json.dumps({'name': n, 'error': str(e)}, sort_keys=True), flush=True)
+            return 1 if failed else 0
         elif args.cmd == 'recover':
             for n in ([args.name] if args.name else sorted(set(c.names()) | set(c.import_names()))):
                 print(f'{n}: {c.recover(n)}')
@@ -4645,7 +4927,7 @@ def client_main(argv):
                 print(json.dumps(entry, sort_keys=True), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'reaper':
-            units = c.reaper_units(args.interval)
+            units = c.reaper_units(args.interval, gitstate_interval=args.gitstate_interval)
             if args.what == 'print':
                 for unit, service, timer in units:
                     print(f'# {unit}.service\n{service}\n# {unit}.timer\n{timer}')

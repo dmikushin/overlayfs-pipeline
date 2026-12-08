@@ -38,8 +38,8 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|gitstate|gitread)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|gitstate|gitread)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|gitstate|gitread|gitinfo)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|gitstate|gitread|gitinfo|shadowgc)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
@@ -109,6 +109,10 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	if w.Quota != "" {
 		quota, _ = parseSize(w.Quota)
 	}
+	shadowMax := uint64(0)
+	if w.ShadowMaxBytes != "" {
+		shadowMax, _ = parseSize(w.ShadowMaxBytes)
+	}
 	trashMax := uint64(0)
 	if w.TrashMaxBytes != "" {
 		trashMax, _ = parseSize(w.TrashMaxBytes)
@@ -123,7 +127,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		args = append(args, "--apply")
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
-	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+strings.TrimSuffix(p.repo, ".git")+".shadow.git", "WTP_REF="+publishedRef,
+	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+cfg.shadowRepo(name), "WTP_SHADOW_MAX_BYTES="+strconv.FormatUint(shadowMax, 10), "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
@@ -195,7 +199,7 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 	// or gc left (R4, without a journal: each is idempotent and this pass is
 	// the automatic rerun). gc -apply removes only chains and layers no
 	// registered worktree uses.
-	for _, op := range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}} {
+	for _, op := range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}, {"shadowgc"}} {
 		if ctx.Err() != nil {
 			return
 		}
