@@ -1511,17 +1511,23 @@ def review_r4_seed_sandbox(tmp):
     gate = f.io('slow') / 'cfggate'
     src = f.source('slow', seed_extra=f'mktemp {f.io("slow")}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
     file, path = f.yml('slow')
-    ups = [f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-           for _ in range(2)]
+    up = lambda: f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    # The refusal meant here is the up lock's (compose.go upLock "bringing up"): it names what holds the project, since
+    # when and its pid (red team 2). The second up is started once the first is seeding, i.e. holds that lock. Started
+    # at the same moment, the second could instead meet the first between its journal and its up lock and get the
+    # journal's refusal ("another up is running (journal ...)", journal.go beginUpJournal), also 75 at once: which of
+    # the two it got was a race (failed 3/3 on slice-folder-s4, 2/3 on its base).
+    winner = up()
     try:
-        # One up seeds; the other ends with 75 at once naming it (red team 2).
-        wait_for(lambda: any(u.poll() is not None for u in ups), 'the second up waited', 30)
-        refused = [u for u in ups if u.poll() is not None]
-        assert len(refused) == 1 and refused[0].returncode == 75 and 'bringing up since' in refused[0].stderr.read(), [u.returncode for u in refused]
-        wait_for(lambda: list(f.io('slow').glob('cfg.*')), 'no up started its seed', 30)
+        wait_for(lambda: list(f.io('slow').glob('cfg.*')) or winner.poll() is not None, 'no up started its seed', 30)
+        assert winner.poll() is None, winner.stderr.read()
+        second = up()
+        # One up seeds; the other ends with 75 at once naming it.
+        wait_for(lambda: second.poll() is not None, 'the second up waited', 30)
+        err = second.stderr.read()
+        assert second.returncode == 75 and 'bringing up since' in err and 'pid' in err and winner.poll() is None, (second.returncode, err[-600:])
     finally:
         gate.touch()
-    winner = [u for u in ups if u not in refused][0]
     assert winner.wait(60) == 0, winner.stderr.read()
     assert len(list(f.io('slow').glob('cfg.*'))) == 1
     print('PASS: R4 the seed runs in the sandbox (state invisible); of two concurrent ups of one project one seeds, the other ends with 75 naming it', flush=True)
