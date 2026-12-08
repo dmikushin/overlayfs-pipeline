@@ -189,9 +189,8 @@ type restoreState struct {
 	next     time.Time // a failed restore is retried from then on
 	// While it runs: cancel ends it (an operator's up takes over), done
 	// closes when it has ended and its supervisor is gone.
-	cancel    context.CancelFunc
-	done      chan struct{}
-	cancelled bool
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 var restorer = struct {
@@ -215,7 +214,6 @@ func takeOverRestore(name string) {
 		restorer.Unlock()
 		return
 	}
-	s.cancelled = true
 	cancel, done := s.cancel, s.done
 	restorer.Unlock()
 	logger.Warn("up takes over the project's restore; cancelling it", "project", name)
@@ -348,7 +346,7 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		return
 	}
 	rctx, cancel := context.WithCancel(ctx)
-	s.running, s.cancelled, s.cancel, s.done = true, false, cancel, make(chan struct{})
+	s.running, s.cancel, s.done = true, cancel, make(chan struct{})
 	done := s.done
 	restorer.Unlock()
 	showRuntime(cfg, name, "restoring", missing)
@@ -362,7 +360,7 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		err := superviseRestore(rctx, cfg, name)
 		restorer.Lock()
 		s.running, s.cancel = false, nil
-		if errors.Is(err, errUpBusy) || s.cancelled || ctx.Err() != nil {
+		if errors.Is(err, errUpBusy) || ctx.Err() != nil {
 			delete(restorer.state, name)
 			restorer.Unlock()
 			return
