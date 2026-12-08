@@ -76,7 +76,9 @@ root_if_needed() {
 verify() {
     "${sudo[@]}" sh -c 'cd "$1" && sha256sum --quiet --strict -c SHA256SUMS' verify "$release" >&2 ||
         { say "$release does not match its SHA256SUMS (files listed above); refusing it"; exit 1; }
-    "${sudo[@]}" sh -c 'cd "$1/bin" && sha256sum --quiet --strict -c SHA256SUMS' verify "$release" >&2 ||
+    # A release from before the fork was shipped has no bin/ (rollback targets).
+    [[ ! -e $release/bin ]] ||
+        "${sudo[@]}" sh -c 'cd "$1/bin" && sha256sum --quiet --strict -c SHA256SUMS' verify "$release" >&2 ||
         { say "$release/bin does not match its SHA256SUMS (files listed above); refusing it"; exit 1; }
 }
 
