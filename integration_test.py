@@ -4166,6 +4166,45 @@ def worktree_project_file(tmp):
 
 
 @scenario
+def holders_cross_ns(tmp):
+    """redteam-concurrency finding 3: remove refuses, naming the pid, while another mount namespace holds a copy of the worktree's mount (busy peer, or a private copy the detach cannot reach); succeeds once it is gone; a plain remove still works."""
+    f = WorktreeFixture(tmp)
+    holder = None
+    try:
+        for kind, prop, script in (('busy-peer', 'unchanged', 'cd {wt} && exec sleep 600'),
+                                   ('private-copy', 'private', 'exec sleep 600')):
+            name = 'h' + kind.replace('-', '')
+            f.wt('create', name)
+            wt = f.path(name)
+            holder = subprocess.Popen(['unshare', '-rm', '--propagation', prop, 'sh', '-c', script.format(wt=wt)])
+            wait_for(lambda: str(wt) in open(f'/proc/{holder.pid}/mountinfo').read()
+                     and os.readlink(f'/proc/{holder.pid}/exe').endswith('sleep'), 'the holder did not start', 10)
+            r = f.wt('remove', name, '--discard', check=False)
+            assert r.returncode == 75 and str(holder.pid) in r.stderr, (kind, r.returncode, r.stderr[-500:])
+            assert (f.uppers / name / 'upper').is_dir(), f'{kind}: the upper was deleted although refused'
+            assert Client_mount_state(wt) == 'mounted', f'{kind}: a refused remove left {wt} unmounted'
+            # The foreign copy writes through the live daemon into the kept upper.
+            w = subprocess.run(['nsenter', '-t', str(holder.pid), '-U', '-m', '--preserve-credentials', 'sh', '-c',
+                                f'echo x > {wt}/held.txt'], capture_output=True, text=True)
+            assert w.returncode == 0 and (f.uppers / name / 'upper/held.txt').exists(), (kind, w.stderr)
+            holder.kill()
+            holder.wait()
+            holder = None
+            f.wt('remove', name, '--discard')
+            assert not os.path.exists(wt) and not (f.uppers / name).exists(), f'{kind}: not removed after the holder left'
+            print(f'PASS: {kind}: remove refused naming the holder pid, upper kept; removed once it was gone', flush=True)
+        f.wt('create', 'hplain')
+        f.wt('remove', 'hplain')
+        assert not os.path.exists(f.path('hplain')) and not (f.uppers / 'hplain').exists()
+        print('PASS: a single-namespace remove still removes', flush=True)
+    finally:
+        if holder is not None:
+            holder.kill()
+            holder.wait()
+        f.finish()
+
+
+@scenario
 def worktree_lifecycle(tmp):
     """create/status/commit/share/remove/recover/lock/rm -rf/rename-save (taken over from wt)."""
     f = WorktreeFixture(tmp)
@@ -4228,11 +4267,13 @@ def worktree_lifecycle(tmp):
         try:
             plain = subprocess.run(['fusermount3', '-u', str(b)], capture_output=True, text=True)
             assert plain.returncode != 0 and 'busy' in plain.stderr.lower(), f'control did not reproduce EBUSY: {plain.stderr}'
-            f.wt('remove', 'beta', '--discard')
-            assert not os.path.exists(b), 'worktree still present after remove'
+            r = f.wt('remove', 'beta', '--discard', check=False)
+            assert r.returncode == 75 and str(holder.pid) in r.stderr, (r.returncode, r.stderr[-400:])
         finally:
             holder.wait()
-        print('PASS: a busy copy in another mount namespace does not block remove (EBUSY control reproduced)', flush=True)
+        f.wt('remove', 'beta', '--discard')
+        assert not os.path.exists(b), 'worktree still present after remove'
+        print('PASS: a busy copy in another mount namespace refuses remove until it is gone (EBUSY control reproduced)', flush=True)
 
         # Recover after the daemon's death.
         f.wt('create', 'eps')

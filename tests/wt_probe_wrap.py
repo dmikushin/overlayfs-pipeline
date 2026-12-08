@@ -11,12 +11,12 @@ mode = os.environ['PROBE_MODE']
 # verified on .final before the worktree path is exposed).
 PRIVATE = ('.verify', '.final', '.frozen')
 if mode == 'unimport_race':
-    orig = w.Client.holders_any_ns
-    def holders(path):
+    orig = w.Client.ns_holders
+    def holders(self, path, *args):
         with open(os.path.join(path, 'race_write.txt'), 'w') as f:
             f.write('agent work after the check\n')
-        return orig(path)
-    w.Client.holders_any_ns = staticmethod(holders)
+        return orig(self, path, *args)
+    w.Client.ns_holders = holders
 elif mode == 'kill_after_mount':
     orig = w.Client.mount
     def mount(self, mp, lowers, upper):
