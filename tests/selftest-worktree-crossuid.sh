@@ -57,7 +57,7 @@ trap cleanup EXIT
 "${R[@]}" useradd --system --user-group -M -s /usr/bin/nologin -G "$G" "$S" || die "useradd $S failed"
 "${R[@]}" useradd --system -M -s /usr/bin/nologin -g "$G" "$C" || die "useradd $C failed"
 "${R[@]}" install -d -m 0755 "$X" "$X/bin" || die "install -d $X failed"
-"${R[@]}" install -m 0755 "$TREE/bs" "$TREE/worktree.py" "$X/bin/" || die "installing bs and worktree.py into $X/bin failed"
+"${R[@]}" install -m 0755 "$TREE/bs" "$TREE/worktree.py" "$TREE/worktree_holders.py" "$X/bin/" || die "installing bs, worktree.py and worktree_holders.py into $X/bin failed"
 "${R[@]}" install -m 0755 "$(readlink -f "$FUSE")" "$X/bin/fuse-overlayfs" || die "installing $FUSE into $X/bin failed"
 "${R[@]}" install -d -m 0755 -o "$S" "$X/svc" || die "install -d $X/svc failed"
 
