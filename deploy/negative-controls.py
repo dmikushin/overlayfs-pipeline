@@ -419,6 +419,14 @@ MUTANTS = {
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
+    # Finding 8: the runtime gate is bounded, cancelled by a hang-up, and names a timed-out step.
+    'gate_no_deadline': ('daemon.go', 'gateCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)', 'gateCtx, cancel := context.WithCancel(ctx)',
+                         ['review_gate_plugin_hang', 'review_gate_many_waiters']),
+    'gate_ignores_hangup': ('daemon.go', '\t\tcase <-hangup:\n\t\t\tcancel()\n\t\t\tlog.Warn("client hung up during its runtime gate", "argv", req.Argv, "project", name)\n\t\t\treturn\n', '',
+                            ['review_gate_hangup_frees_slot']),
+    'gate_timeout_unnamed': ('storeloss.go', '\tif err != nil && ctx.Err() != nil {\n\t\treturn fmt.Sprintf("runtime gate of project %s: %v; it did not finish within %ds (request_timeout_seconds); nothing was built", name, err, cfg.RequestTimeoutSeconds)\n\t}\n', '',
+                             ['review_gate_plugin_hang']),
+    'gate_walk_unnamed': ('storeloss.go', 'fmt.Errorf("walk the plugin\'s snapshot records (%s): %w", p.cfg.Socket, err)', 'err', ['review_gate_plugin_hang']),
 }
 
 

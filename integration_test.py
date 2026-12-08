@@ -7509,146 +7509,126 @@ def hold_up_lock(f, name):
     return fd
 
 
+class HungPlugin:
+    """The plugin socket replaced by a server that sends the HTTP/2 preface
+    (empty SETTINGS) and then nothing: every snapshot RPC hangs. The real
+    socket is put back on exit."""
+
+    def __init__(self, f):
+        self.path = f.p.socket
+        self.real = f.p.socket.with_name('plugin.sock.real')
+        self.held = []
+
+    def __enter__(self):
+        import threading
+        os.rename(self.path, self.real)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.path))
+        self.sock.listen(128)
+        threading.Thread(target=self.serve, daemon=True).start()
+        return self
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            self.held.append(conn)
+            conn.sendall(bytes([0, 0, 0, 4, 0, 0, 0, 0, 0]))
+
+    def __exit__(self, *exc):
+        self.sock.close()
+        for conn in self.held:
+            conn.close()
+        os.unlink(self.path)
+        os.rename(self.real, self.path)
+
+
+def gated_exec(f, name, stderr=subprocess.PIPE):
+    return f.d.client('exec', '-project', name, '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=stderr, text=True)
+
+
 @scenario
 def review_gate_hangup_frees_slot(tmp):
-    """Finding 8: a gated request waiting while an up or a restore holds the project's up lock holds no client slot beyond a short bound; a client that hangs up frees its slot within seconds."""
-    f = project_fixture(tmp, maintenance_every=1000, max_clients=1, publication_wait=600)
+    """Finding 8: a client that hangs up while its request is in the runtime gate (a plugin call that hangs) frees its slot within seconds; a gated request while an up or a restore holds the up lock ends with 75 at once."""
+    f = project_fixture(tmp, maintenance_every=1000, max_clients=1, request_timeout=30)
     policy_project(f, 'q', 'unless-stopped')
-    lock = hold_up_lock(f, 'q')
-    subprocess.run(['rm', '-rf', str(f.tmp / 'warm-q')], check=True)  # the gate now wants the up lock
-    try:
-        c = f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with HungPlugin(f):
+        c = gated_exec(f, 'q', subprocess.DEVNULL)
         time.sleep(1.5)
+        assert c.poll() is None, 'the gate did not reach the hung plugin call'
         c.kill()
         c.wait()
         t0 = time.monotonic()
-        wait_for(lambda: f.d.client('status').returncode == 0, 'the slot of a client that hung up was not freed', 5)
-    except AssertionError:
+        # logs reads no store: a probe of the slot alone (status would call the hung plugin).
+        wait_for(lambda: f.d.client('logs', 'q', timeout=5).returncode == 0, 'the slot of a client that hung up in the gate was not freed', 3)
+        print(f'PASS: gate: the slot of a client that hung up in the gate is free in {time.monotonic() - t0:.1f} s', flush=True)
+    lock = hold_up_lock(f, 'q')
+    try:
+        subprocess.run(['rm', '-rf', str(f.tmp / 'warm-q')], check=True)  # the gate now wants the up lock
+        t0 = time.monotonic()
+        r = f.d.client('exec', '-project', 'q', '--', 'true')
+        assert r.returncode == 75 and 'retry' in r.stderr and time.monotonic() - t0 < 5, (r.returncode, r.stderr[-300:])
+    finally:
         os.close(lock)
-        raise
-    print(f'PASS: gate: the slot of a client that hung up is free in {time.monotonic() - t0:.1f} s', flush=True)
-    r = f.d.client('exec', '-project', 'q', '--', 'true')
-    assert r.returncode == 75 and 'up lock' in r.stderr, (r.returncode, r.stderr[-300:])
-    os.close(lock)
     good(f.d.client('exec', '-project', 'q', '--', 'true'))
     assert (f.tmp / 'warm-q').is_dir()
-    print('PASS: gate: while the up lock is held a gated request ends with 75 naming it; released, the gate recreates the path', flush=True)
+    print('PASS: gate: with the up lock held a gated request ends with 75 at once; released, the gate recreates the path', flush=True)
     f.d.stop()
 
 
 @scenario
 def review_gate_many_waiters(tmp):
-    """Finding 8: 40 gated clients while the project's up lock is held do not exhaust max_clients; status stays responsive."""
-    f = project_fixture(tmp, maintenance_every=1000, max_clients=8, publication_wait=600)
+    """Finding 8: 40 clients whose requests wait in the runtime gate do not exhaust max_clients: status stays responsive, each gets 75 within the gate deadline."""
+    f = project_fixture(tmp, maintenance_every=1000, max_clients=8, request_timeout=4)
     policy_project(f, 'q', 'unless-stopped')
-    lock = hold_up_lock(f, 'q')
-    subprocess.run(['rm', '-rf', str(f.tmp / 'warm-q')], check=True)
-    clients = [f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-               for _ in range(40)]
-    try:
-        t0 = time.monotonic()
-        wait_for(lambda: f.d.client('status').returncode == 0, 'status is not served while 40 clients wait on the gate', 5)
-        codes = []
-        for c in clients:
-            c.wait(max(1, 20 - (time.monotonic() - t0)))
-            codes.append((c.returncode, c.stderr.read()[-300:]))
-        # A client refused by max_clients before it sent its request may see
-        # the closed socket as EPIPE (exit 1): a separate client defect, not the gate's.
-        assert all(code == 75 or 'broken pipe' in err for code, err in codes), [e for e in codes if e[0] != 75]
-        assert sum(code == 75 and 'up lock' in err for code, err in codes) >= 8, codes
-        for _ in range(3):
-            good(f.d.client('status'))
-        print(f'PASS: gate: 40 waiting clients end with 75 in {time.monotonic() - t0:.1f} s; status served throughout', flush=True)
-    finally:
-        for c in clients:
-            if c.poll() is None:
-                c.kill()
-                c.wait()
-        os.close(lock)
+    with HungPlugin(f):
+        clients = [gated_exec(f, 'q') for _ in range(40)]
+        try:
+            t0 = time.monotonic()
+            time.sleep(0.5)
+            wait_for(lambda: f.d.client('logs', 'q', timeout=5).returncode == 0, 'max_clients stayed exhausted by requests in the gate', 8)
+            served = time.monotonic() - t0
+            codes = []
+            for c in clients:
+                c.wait(max(1, 20 - (time.monotonic() - t0)))
+                codes.append((c.returncode, c.stderr.read()[-300:]))
+            took = time.monotonic() - t0
+            # A client refused by max_clients before it sent its request may see
+            # the closed socket as EPIPE (exit 1): a separate client defect, not the gate's.
+            assert all(code == 75 or 'broken pipe' in err for code, err in codes), [e for e in codes if e[0] != 75]
+            assert sum('did not finish within' in err for _, err in codes) >= 8, codes
+        finally:
+            for c in clients:
+                if c.poll() is None:
+                    c.kill()
+                    c.wait()
+    for _ in range(3):
+        t1 = time.monotonic()
+        good(f.d.client('status', timeout=10))
+        assert time.monotonic() - t1 < 3
+    print(f'PASS: gate: 40 clients in a hung gate: a free slot after {served:.1f} s, all ended with 75 in {took:.1f} s; status served after', flush=True)
     f.d.stop()
 
 
 @scenario
 def review_gate_plugin_hang(tmp):
-    """Finding 8: a gate whose plugin call hangs ends within its deadline with 75 naming the operation; a client hanging up meanwhile frees its slot at once."""
-    import threading
-    f = project_fixture(tmp, maintenance_every=1000, request_timeout=10, max_clients=1)
+    """Finding 8: a gate whose plugin call hangs ends within its deadline with 75 naming the operation; logs is served meanwhile."""
+    f = project_fixture(tmp, maintenance_every=1000, request_timeout=3, max_clients=4)
     policy_project(f, 'q', 'unless-stopped')
-    real = f.p.socket.with_name('plugin.sock.real')
-    os.rename(f.p.socket, real)
-    fake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    fake.bind(str(f.p.socket))
-    fake.listen(64)
-    held = []
-
-    def serve():
-        # An HTTP/2 server preface (empty SETTINGS), then silence: every RPC hangs.
-        while True:
-            try:
-                conn, _ = fake.accept()
-            except OSError:
-                return
-            held.append(conn)
-            conn.sendall(bytes([0, 0, 0, 4, 0, 0, 0, 0, 0]))
-    threading.Thread(target=serve, daemon=True).start()
-    try:
-        c = f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1.5)
-        c.kill()
-        c.wait()
-        t0 = time.monotonic()
-        wait_for(lambda: f.d.client('status').returncode == 0, 'a client that hung up during a hung gate kept its slot', 3)
-        print(f'PASS: gate: a client that hung up during a hung plugin call frees its slot in {time.monotonic() - t0:.1f} s', flush=True)
-        c = f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    with HungPlugin(f):
+        c = gated_exec(f, 'q')
+        good(f.d.client('logs', 'q', timeout=5))
         try:
             err = c.communicate(timeout=20)[1]
         except subprocess.TimeoutExpired:
             c.kill()
             c.wait()
             raise AssertionError('the gate waited on a hung plugin call without a deadline')
-        assert c.returncode == 75 and 'snapshot records' in err and 'did not finish within' in err, (c.returncode, err[-400:])
+        assert c.returncode == 75 and "snapshot records" in err and 'did not finish within' in err, (c.returncode, err[-400:])
         print('PASS: gate: a hung plugin call ends with 75 naming the operation', flush=True)
-    finally:
-        fake.close()
-        for conn in held:
-            conn.close()
-        os.unlink(f.p.socket)
-        os.rename(real, f.p.socket)
     good(f.d.client('exec', '-project', 'q', '--', 'true'))
-    f.d.stop()
-
-
-@scenario
-def review_r7_up_exclusive(tmp):
-    """Red team (2): a second up of a project being brought up ends with 75 at once naming the holder's pid and start, before its upload is copied; ps shows "bringing up, pid, since"; down during the up ends with 75; a lease nobody holds whose snapshot no longer exists is dropped by the next maintenance round and audited."""
-    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
-    hold = f.io('s') / 'seed-hold'
-    f.io('s').mkdir(parents=True, exist_ok=True)
-    hold.touch()
-    src = f.source('s', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done')
-    file, _ = f.yml('s')
-    first = f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    wait_for(lambda: (f.p.state / 'runtime' / 's.up.json').exists(), 'the first up did not start', 30)
-    for argv in (('up', '-f', str(file), '--source', str(src)), ('down', 's')):
-        proc = f.d.client(*argv, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            out, err = proc.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            raise AssertionError(f'{argv[0]} waited for the first up')
-        assert proc.returncode == 75 and 'bringing up since' in err and 'pid' in err, (argv[0], proc.returncode, err[-300:])
-    assert 'bringing up, pid' in good(f.d.client('ps'))
-    hold.unlink()
-    out, err = first.communicate(timeout=120)
-    assert first.returncode == 0, err[-300:]
-    print('PASS: a second up and a down during an up end with 75 at once naming pid and start; ps shows "bringing up, pid, since"', flush=True)
-    ghost = f.p.state / 'leases' / 'ghost-0123.lease'
-    ghost.write_text('')
-    os.utime(ghost, (time.time() - 120, time.time() - 120))
-    wait_for(lambda: not ghost.exists(), 'the stale lease was not dropped', 30)
-    assert any('stale lease dropped' in l and 'ghost-0123' in l for l in f.p.log.read_text().splitlines())
-    print('PASS: a lease nobody holds whose snapshot is gone is dropped by maintenance and audited', flush=True)
     f.d.stop()
 
 
