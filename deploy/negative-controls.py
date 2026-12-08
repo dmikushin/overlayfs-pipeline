@@ -425,6 +425,12 @@ MUTANTS = {
     'e3_exec_no_note': ('explain.go', '	if first == "exec" {', '	if false {', ['explain_redaction_and_history']),
     'e4_previous_log_ignored': ('explain.go', '		bases = []string{cfg.PreviousLogFile, cfg.LogFile}', '		bases = []string{cfg.LogFile}', ['explain_redaction_and_history']),
     'e5_client_gone_unrecorded': ('daemon.go', '"event", "client_gone", ', '', ['explain_redaction_and_history']),
+    # Re-review of slice explain: E-2 in log text, -full-argv cut, unreadable legacy log, client gone phase.
+    'e2b_text_not_redacted': ('explain.go', '		redact = argRedactor(argv).Replace\n', '', ['explain_redaction_and_history']),
+    'e2b_adapter_line_shown': ('explain.go', '			if strings.Contains(line, adapterArgsLine) {', '			if false {', ['explain_redaction_and_history']),
+    'e2b_full_not_cut': ('explain.go', '				for i, w := range words {\n					words[i] = truncateArg(w)\n				}\n', '', ['explain_redaction_and_history']),
+    'e4b_legacy_unreadable_fatal': ('explain.go', '		if err != nil && legacy[path] {', '		if false {', ['explain_redaction_and_history']),
+    'e5b_gone_phase_dropped': ('explain.go', '		if s.phase != "" {\n			s.outcome += " during " + s.phase\n		}\n', '', ['go:TestSummarizeClientGone']),
 }
 
 

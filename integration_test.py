@@ -6345,6 +6345,27 @@ def explain_redaction_and_history(tmp):
     assert field(out, 'outcome').startswith('cancelled: client gone') and 'client went away' in field(out, 'cause'), out
     print('PASS: a client killed mid-landing explains as client gone, with the cause', flush=True)
     f.open_gate('gate')
+    # A secret passed as a landing argument (it reaches verify) is shown nowhere by logs, records or transcript.
+    secret = 'VTOKEN=SECRETV-e2b'
+    r = f.run_land(f.side('src/b.c', 'b3\n', 'secret arg'), 'src/b.c', secret)
+    rid = request_id(r.stderr)
+    logs = good(f.d.client('logs', rid))
+    assert 'SECRETV-e2b' not in logs and 'running landing adapter' not in logs.split('# transcript', 1)[-1], logs[-1500:]
+    full = good(f.d.client('logs', '-full-argv', rid))
+    assert secret in full, full[-800:]
+    long = 'L' * 300
+    r = f.d.client('exec', '-project', 'p', '--', 'true', long)
+    full = good(f.d.client('logs', '-full-argv', request_id(r.stderr)))
+    assert long not in full and 'L' * 200 + '...(100 more bytes)' in full, full[-800:]
+    print('PASS: logs replaces request arguments in every line and omits the adapter argv line; -full-argv cuts long arguments', flush=True)
+    # An unreadable file at previous_log_file is skipped with a note.
+    old.chmod(0)
+    if os.access(old, os.R_OK):
+        print('SKIP: running as root, an unreadable legacy log cannot be made', flush=True)
+    else:
+        out = good(f.d.client('explain', rid))
+        assert f'note: previous audit log {old} skipped' in out and field(out, 'request') == rid, out
+        print('PASS: an unreadable previous audit log is skipped with a note', flush=True)
     f.d.stop()
 
 

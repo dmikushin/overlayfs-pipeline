@@ -42,7 +42,13 @@ func TestSummarizeClientGone(t *testing.T) {
 		`{"time":"t1","msg":"client request started","op":"daemon","argv":["land","-project","p"]}`,
 		`{"time":"t2","msg":"client hung up; terminating its command","event":"client_gone","op":"daemon"}`,
 		`{"time":"t3","msg":"client request finished","op":"daemon","exit":1}`))
-	if !strings.HasPrefix(s.outcome, "cancelled: client gone") || !strings.Contains(s.cause, "client went away") {
+	if s.outcome != "cancelled: client gone (exit 1)" || !strings.Contains(s.cause, "client went away") {
+		t.Fatalf("%+v", s)
+	}
+	s = summarize("abcdefabcdef", records(t,
+		`{"time":"t1","msg":"build cancelled (base invalidated by the landing in front)","op":"train"}`,
+		`{"time":"t2","msg":"client hung up; terminating its command","event":"client_gone","op":"daemon"}`))
+	if s.outcome != "cancelled: client gone during rebuild" {
 		t.Fatalf("%+v", s)
 	}
 }
@@ -59,6 +65,20 @@ func TestCommandRedaction(t *testing.T) {
 	}
 	r := records(t, `{"msg":"m","argv":["exec","--","SECRET"],"args":["--exec","SECRET"]}`)[0]
 	if got := redactRecord(r, false); strings.Contains(got, "SECRET") {
+		t.Fatal(got)
+	}
+}
+
+// Long request arguments become <arg#N> anywhere in a shown line; -full-argv
+// records cut each argument as explain does (re-review E-2).
+func TestArgRedactor(t *testing.T) {
+	r := argRedactor([]string{"land", "-project", "p", "VTOKEN=SECRETV", "short"})
+	if got := r.Replace(`msg="x" args="[--land VTOKEN=SECRETV short]"`); strings.Contains(got, "SECRETV") || !strings.Contains(got, "<arg#3>") || !strings.Contains(got, "short") {
+		t.Fatal(got)
+	}
+	long := strings.Repeat("y", 300)
+	rec := records(t, `{"msg":"m","argv":["exec","`+long+`"]}`)[0]
+	if got := redactRecord(rec, true); !strings.Contains(got, "...(100 more bytes)") || strings.Contains(got, long) {
 		t.Fatal(got)
 	}
 }
