@@ -7130,7 +7130,10 @@ def exec_commit_candidate(tmp):
     print('PASS: a failing command\'s exit status (7) reaches the client unchanged, with and without -o, and nothing (snapshot, private repository) is left', flush=True)
     # The same privilege boundary as a published-tip exec: the same mounts,
     # identity and network.
-    probe = ('{ id -u; awk \'{print $5, $6}\' /proc/self/mountinfo | sort; ip -o link 2>/dev/null | wc -l; '
+    # The network check is a property (loopback present), not a count: the
+    # host's interface count changes under parallel suites and broke this
+    # comparison once (29 -> 28).
+    probe = ('{ id -u; awk \'{print $5, $6}\' /proc/self/mountinfo | sort; ip -o link show lo 2>/dev/null | wc -l; '
              'ls -A / | sort; } > "$OVERLAY_LAND_OUT/boundary"')
     plain = f.exec_out(probe)
     cand = f.tmp / 'exec-boundary'
