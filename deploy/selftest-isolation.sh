@@ -184,6 +184,9 @@ landing:
   seed: tools/pipeline-seed.sh
   verify: tools/pipeline-verify.sh
 YML
+# The daemon opens its socket before its first start attempt has succeeded
+# (gated start: requests get "starting" until then): wait until status answers.
+for _ in $(seq 1 100); do "${S[@]}" test -S "$ctl" && as_client "$bs" status >/dev/null 2>&1 && break; sleep 0.1; done
 as_client "$bs" up -f "$work/p.yml" --source "$fixture"
 say "project p is up"
 
