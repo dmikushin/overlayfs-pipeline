@@ -217,7 +217,7 @@ MUTANTS = {
     'wt_import_no_lock_before_swap': ('worktree.py', "            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", "            self.phase(j, 'detaching')", ['worktree_import']),
     'wt_import_no_wait_old_daemon': ('worktree.py', '            self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)', "            subprocess.run(['fusermount3', '-u', '-z', wt])", ['worktree_import']),
     'wt_section_unchecked': ('project.go', "\t\tif strings.Count(w.Name, \"{name}\") != 1 ||", "\t\tif false && strings.Count(w.Name, \"{name}\") != 1 ||", ['worktree_project_file']),
-    'wt_client_gc_apply': ('daemon.go', '"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps,', '"wtchain": {bools: []string{"apply"}, values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainOps,', ['worktree_project_file']),
+    'wt_client_gc_apply': ('daemon.go', 'bools: []string{"legacy-name"}, check: checkWtchainRequest', 'bools: []string{"legacy-name", "apply"}, check: checkWtchainRequest', ['worktree_project_file']),
     'wt_no_extend_after_land': ('daemon.go', '\t\tgo extendWorktreeChain(ctx, cfg, self, flagValue(req.Argv[1:], "project"))\n', '', ['worktree_extend_after_land']),
     # Worktree review round 2.
     'r2_no_freeze_compare': ('worktree.py', "restaged = self.fingerprint(old_upper) != fp0 or strip_content(ref) != view0", "restaged = False", ['review2_write_after_verify']),
@@ -687,11 +687,11 @@ MUTANTS = {
     # Owner follow-up: engine-copy entries listed with pid and time; restore --at.
     'gs_restore_at_ignored': ('worktree.py', "            if args.at:\n                picked", "            if False:\n                picked", ['review_gs_restore_at']),
     'gs_entries_not_listed': ('worktree.py', "        if info:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", "        if False:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", ['review_gs_restore_at']),
-    'gs_entry_pid_not_recorded': ('worktree.py', "'uid': self.uid, 'pid': self.peer_pid, 'refs'", "'uid': self.uid, 'refs'", ['review_gs_restore_at']),
+    'gs_entry_pid_not_recorded': ('worktree.py', "'uid': self.uid, 'pid': str(self.peer_pid or ''), 'refs'", "'uid': self.uid, 'refs'", ['review_gs_restore_at']),
     # Red-team 9 (trash bound): never silent, tracked changed files never evicted, one accounting, versions.
     'trash_expiry_not_reported': ('worktree.py', "                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\\n')", "                    pass", ['review_trash_c_expiry_accounted']),
     'trash_version_ignored': ('worktree.py', "            if older[rel] < version:", "            if False:", ['review_trash_d_undelete_version']),
-    'trash_bytes_not_reported': ('worktree.py', "                if apply:\n                    self.report_trash(name)\n", "", ['review_trash_e_bytes_reported']),
+    'trash_bytes_not_reported': ('worktree.py', '                if apply and not name_problem(name):\n                    self.report_trash(name)  # a legacy name is refused by the service\n', '', ['review_trash_e_bytes_reported']),
     # Trash review round 2 (TR-1..TR-4, (b)).
     'b_order_by_clock': ('worktree.py', "            tail = stamp.split('-', 1)[1] if '-' in stamp else ''", "            tail = stamp.split('-', 1)[0]", ['review_trash_g_order_and_seen']),
     'tr4_seen_unvalidated': ('worktree.py', "        if not 0 <= n <= fs.f_blocks * fs.f_frsize:", "        if False:", ['review_trash_g_order_and_seen']),
