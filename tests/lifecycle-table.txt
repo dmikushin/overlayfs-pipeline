@@ -22,3 +22,4 @@
 #   4. Sign: replace the empty value below with your name and the date.
 #
 # signed-by:
+state/worktrees-lost.jsonl	storeloss.go:recordWorktreeLost	for the life of the service; each entry 30 days	storeloss.go:pruneWorktreesLost, every background maintenance round (maintenance.go:finishMaintenanceRound) and every append atomically drop entries older than 30 days (worktreesLostKeep)

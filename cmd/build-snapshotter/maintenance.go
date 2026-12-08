@@ -118,9 +118,19 @@ func startStoreMaintenance(ctx context.Context, cfg *Config, sn snapshots.Snapsh
 			default:
 				pending, backoff = "", time.Second
 			}
-			if err := touch(maintenanceRanPath(cfg)); err != nil {
-				logger.Warn("background maintenance: record the finished attempt", "error", err)
-			}
+			finishMaintenanceRound(cfg)
 		}
 	}()
+}
+
+// finishMaintenanceRound is the end of every background round, whatever the
+// sweep's outcome: it prunes the list of lost worktrees (its reclaim rule)
+// and touches state/maintenance.ran.
+func finishMaintenanceRound(cfg *Config) {
+	if err := pruneWorktreesLost(cfg); err != nil {
+		logger.Warn("background maintenance: prune the list of lost worktrees", "error", err)
+	}
+	if err := touch(maintenanceRanPath(cfg)); err != nil {
+		logger.Warn("background maintenance: record the finished attempt", "error", err)
+	}
 }
