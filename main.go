@@ -344,9 +344,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	defer closeConn()
 	switch command {
 	case "status":
-		return status(ctx, cfg, sn, asJSON)
+		return status(ctx, cfg, readOnly{sn, readOnlyPluginDeadline}, asJSON)
 	case "list":
-		return list(ctx, sn, usageFlag)
+		return list(ctx, readOnly{sn, readOnlyPluginDeadline}, usageFlag)
 	case "sweep":
 		// Names are printed after the sweep has released the maintenance
 		// lock: a caller that does not read them cannot hold everyone up.
@@ -416,6 +416,43 @@ func dial(cfg *Config) (snapshots.Snapshotter, func(), error) {
 		return nil, nil, fmt.Errorf("connect to plugin %s: %w", cfg.Socket, err)
 	}
 	return proxy.NewSnapshotter(api.NewSnapshotsClient(conn), "build-overlay"), func() { conn.Close() }, nil
+}
+
+// readOnlyPluginDeadline bounds every plugin call of the read-only commands
+// (status, list, ps): a plugin that accepts and never answers must not make
+// the commands that must always answer hang.
+const readOnlyPluginDeadline = 10 * time.Second
+
+// readOnly wraps the plugin client of a read-only command: Walk, Stat and
+// Usage each run within readOnlyPluginDeadline and, past it, fail naming the
+// operation.
+type readOnly struct {
+	snapshots.Snapshotter
+	timeout time.Duration
+}
+
+func (r readOnly) bound(ctx context.Context, op string, call func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	err := call(ctx)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("plugin unresponsive: %s timed out after %d s", op, int(r.timeout.Seconds()))
+	}
+	return err
+}
+
+func (r readOnly) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
+	return r.bound(ctx, "Walk", func(ctx context.Context) error { return r.Snapshotter.Walk(ctx, fn, filters...) })
+}
+
+func (r readOnly) Stat(ctx context.Context, key string) (info snapshots.Info, err error) {
+	err = r.bound(ctx, "Stat "+key, func(ctx context.Context) (e error) { info, e = r.Snapshotter.Stat(ctx, key); return })
+	return
+}
+
+func (r readOnly) Usage(ctx context.Context, key string) (u snapshots.Usage, err error) {
+	err = r.bound(ctx, "Usage "+key, func(ctx context.Context) (e error) { u, e = r.Snapshotter.Usage(ctx, key); return })
+	return
 }
 
 // backend wraps the upstream OverlayFS snapshotter. OverlayFS mounted in a

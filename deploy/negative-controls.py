@@ -427,6 +427,7 @@ MUTANTS = {
     'gate_timeout_unnamed': ('storeloss.go', '\tif err != nil && ctx.Err() != nil {\n\t\treturn fmt.Sprintf("runtime gate of project %s: %v; it did not finish within %ds (request_timeout_seconds); nothing was built", name, err, cfg.RequestTimeoutSeconds)\n\t}\n', '',
                              ['review_gate_plugin_hang']),
     'gate_walk_unnamed': ('storeloss.go', 'fmt.Errorf("walk the plugin\'s snapshot records (%s): %w", p.cfg.Socket, err)', 'err', ['review_gate_plugin_hang']),
+    'readonly_no_plugin_deadline': ('main.go', '\tctx, cancel := context.WithTimeout(ctx, r.timeout)\n', '\tctx, cancel := context.WithCancel(ctx)\n', ['review_readonly_plugin_hang']),
 }
 
 

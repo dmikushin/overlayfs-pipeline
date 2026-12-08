@@ -540,7 +540,7 @@ func ps(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	defer closeConn()
-	records, err := walkRecords(ctx, sn)
+	records, err := walkRecords(ctx, readOnly{sn, readOnlyPluginDeadline})
 	if err != nil {
 		return err
 	}
