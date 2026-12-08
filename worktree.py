@@ -100,6 +100,8 @@ def run_git(repo, *args, check=True, input=None, env=None):
 # the refs of `a` and of `a/b` never overlap.
 ENGINE_REFS = 'refs/overlayfs-pipeline/worktrees'
 ENGINE_LEAVES = ('HEAD', 'branch', 'refs')
+# `worktree ls` health of a worktree whose registration `worktree restore` rebuilt.
+RESTORED = 'restored-from-engine-refs'
 # Directories next to an upper that carry a worktree's name plus a marker
 # (reaper, import, rechain, lock files): a name containing one is reserved.
 RESERVED_INFIXES = ('.reaping-', '.orphan-', '.unimported-')
@@ -985,16 +987,20 @@ class Chain:
         try:
             reg = self.registry()
             entry = reg.get(f'{self.uid}/{args.name}')
-            chain = self.chains().get(entry['chain']) if entry else None
-            if chain:
+            if entry and entry.get('dev'):
                 # Red team #10: a client-callable unregister of a mounted
-                # worktree made its layers collectable under the mount.
+                # worktree made its layers collectable under the mount. The
+                # request runs in its own pid namespace (no view of the fuse
+                # daemon), but its mount table is a slave of the host's: the
+                # worktree's own mount is the one with the device recorded by
+                # `mounted` (another stack at the path, e.g. a legacy one
+                # during unimport, has another device).
                 wt = os.path.join(self.mount_root, self.name_pattern.format(name=args.name))
-                on_chain = set(fuse_mounts_of(self.lowers(chain)))
-                pids = [p for p in fuse_mounts_of([wt]) if p in on_chain]
-                if pids:
-                    raise Refusal(f'worktree {args.name} of uid {self.uid} is mounted at {wt} on chain {entry["chain"]} '
-                                  f'(fuse-overlayfs pids {pids}); unregister refused: `worktree remove {args.name}` unmounts it first')
+                with open('/proc/self/mountinfo') as f:
+                    here = [l.split()[2] for l in f if l.split()[4] == wt]
+                if entry['dev'] in here:
+                    raise Refusal(f'worktree {args.name} of uid {self.uid} is mounted at {wt} (device {entry["dev"]}) on '
+                                  f'chain {entry["chain"]}; unregister refused: `worktree remove {args.name}` unmounts it first')
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
         finally:
@@ -1021,8 +1027,8 @@ class Chain:
         fd = self.lock()
         try:
             reg = self.registry()
-            if f'{self.uid}/{args.name}' not in reg:
-                raise WtError(f'gitstate: uid {self.uid} has no registered worktree {args.name}')
+            # The caller's registration, or none at all (after a store loss
+            # the registry is gone and `remove` still records and deletes).
             others = sorted(e['uid'] for e in reg.values() if e['name'] == args.name and e['uid'] != self.uid)
             if others:
                 raise Refusal(f'gitstate: the name {args.name} is registered by uid {others} too; engine refs are '
@@ -1040,6 +1046,29 @@ class Chain:
         finally:
             os.close(fd)
         return [{'gitstate': args.name, 'refs': len(refs), 'deleted': sorted(set(old) - set(refs))}]
+
+    def op_mounted(self, args):
+        """Record the device (MAJOR:MINOR) of the caller's worktree NAME's
+        mount, so unregister can tell it is mounted; 0:0 clears it (the
+        client put another stack at the path). A device number is reused
+        after an unmount, so a client that mounts something else at the
+        path before it unregisters clears it first."""
+        if not (args.name and args.dev and re.fullmatch(r'[0-9]+:[0-9]+', args.dev)):
+            raise WtError('mounted requires -name and -dev MAJOR:MINOR')
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            key = f'{self.uid}/{args.name}'
+            if key not in reg:
+                return [{'mounted': args.name, 'registered': False}]
+            if args.dev == '0:0':
+                reg[key].pop('dev', None)  # the client replaced its stack at the path (unimport, rollback)
+            else:
+                reg[key]['dev'] = args.dev
+            write_json(os.path.join(self.root, 'registry.json'), reg)
+        finally:
+            os.close(fd)
+        return [{'mounted': args.name, 'dev': args.dev}]
 
     def op_list(self, args):
         chains = self.chains()
@@ -1361,6 +1390,7 @@ def service_main(argv):
     ap.add_argument('--base')
     ap.add_argument('--name')
     ap.add_argument('--chain')
+    ap.add_argument('--dev')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -1707,6 +1737,14 @@ class Client:
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))
+        pre, post = self.info['name'].split('{name}', 1)
+        base = os.path.basename(mountpoint)
+        if os.path.dirname(mountpoint) == self.info['root'] and base.startswith(pre) and base.endswith(post) \
+                and len(base) > len(pre) + len(post):
+            # A worktree's own mount: its device goes to the registry.
+            st = os.stat(mountpoint)
+            self.svc('mounted', name=base[len(pre):len(base) - len(post)],
+                     dev=f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}')
 
     @staticmethod
     def holders(wt):
@@ -2089,7 +2127,9 @@ class Client:
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
         rec['trash_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'trash'))
         healthy = rec['mount'] == 'mounted' and rec['lowers'] == 'complete' and admin is not None
-        rec['health'] = 'ok' if healthy else 'needs-recover'
+        rec['health'] = (RESTORED if m.get('restored') else 'ok') if healthy else 'needs-recover'
+        if m.get('restored'):
+            rec['restored'] = m['restored']
         hours = float(self.info.get('idle_reap_hours') or 0)
         if healthy and hours:
             idle = self.idle_hours(name)
@@ -2158,12 +2198,30 @@ class Client:
         discard of exactly that orphan (R3a)."""
         if orphan not in self.orphans():
             raise WtError(f'no orphaned upper {orphan!r} (worktree ls lists them)')
-        path = os.path.join(self.uppers, orphan)
-        shutil.rmtree(path)
-        journal = f'{path}.reaping.json'
-        if os.path.exists(journal):
-            os.remove(journal)
-        self.audit('orphan-discarded', orphan=orphan)
+        # Under the lock of the worktree it was parked from (undelete --orphan
+        # and the reaper take the same one), and never while anything uses it:
+        # a mount over it or a process inside it would lose its files.
+        owner = orphan.split('.orphan-', 1)[0]
+        self.name_lock(owner, 60)
+        try:
+            if orphan not in self.orphans():
+                raise WtError(f'no orphaned upper {orphan!r} (worktree ls lists them)')
+            path = os.path.join(self.uppers, orphan)
+            mounts = fuse_mounts_of([path])
+            with open('/proc/self/mountinfo') as f:
+                mounts += [l.split()[4] for l in f if l.split()[4] == path or l.split()[4].startswith(path + '/')
+                           or f'={path}/' in l or f'={path},' in l or f':{path}/' in l]
+            held = self.holders_any_ns(path)
+            if mounts or held:
+                raise Refusal(f'orphan {orphan} is in use: mounted by {mounts or "nothing"}, held by '
+                              f'{held or "nothing"}; orphan-discard refused until they are gone')
+            shutil.rmtree(path)
+            journal = f'{path}.reaping.json'
+            if os.path.exists(journal):
+                os.remove(journal)
+            self.audit('orphan-discarded', orphan=orphan)
+        finally:
+            self.name_unlock(owner)
 
     @holding_name_lock(60)
     def undelete(self, name, paths, orphan=None):
@@ -2728,7 +2786,7 @@ class Client:
             action = 'remove-idle' if not held else None
             if held:
                 rec['idle'] = f'idle but held by {", ".join(held)}'
-        if action is None and health == 'ok' and not self.holders_any_ns(wt):
+        if action is None and health in ('ok', RESTORED) and not self.holders_any_ns(wt):
             action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
         entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
         if rec.get('damaged'):
@@ -2797,6 +2855,10 @@ class Client:
         if state == 'mounted':
             self.sync_engine_refs(name, wt)
             return 'already-mounted' + ('' if locked else ', locked')
+        if state == 'stale':
+            # Before any unregister: the dead mount is still in the mount
+            # table with the device the service recorded for it.
+            subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
         if not all(os.path.exists(l + '.json') for l in m['lowers']):
             # The chain is gone (never while registered; an operator may have
             # removed it): another chain of the same commit gives the same view.
@@ -2804,8 +2866,6 @@ class Client:
             chain = self.svc('ensure', base=m['base'], name=name)[0]
             m.update(chain=chain['chain'], lowers=chain['lowers'])
             self.write_meta(name, m)
-        if state == 'stale':
-            subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
         os.makedirs(wt, exist_ok=True)
         if os.listdir(wt):
             raise WtError(f'{wt} is not empty and not mounted; inspect it before recovering')
@@ -2825,6 +2885,114 @@ class Client:
             raise WtError(f'{wt} remounted (was {state}) but: {"; ".join(problems)}')
         self.sync_engine_refs(name, wt)
         return f'remounted (was {state})'
+
+    @holding_name_lock(60)
+    def restore(self, name):
+        """Rebuild the git registration of worktree NAME (its admin directory
+        <repo>/.git/worktrees/<id>: gitdir, commondir, HEAD, lock,
+        refs/worktree/*, a fresh index) from its engine refs when the admin
+        directory is missing or damaged. Commits made after the last engine
+        update are found as commits descending from the engine's HEAD that no
+        ref reaches (and from the surviving reflog of a damaged admin
+        directory), reported as lost and kept as
+        refs/overlayfs-pipeline/lost/<name>/<oid12>. The staged state of the
+        old index is not recoverable: the new index equals HEAD."""
+        m = self.meta(name)
+        if m is None:
+            raise WtError(f'no worktree {name}')
+        wt = self.wt_path(name)
+        admin, _ = self.registration(wt)
+        if admin is not None and run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}',
+                                         check=False).strip():
+            raise WtError(f'the git registration of {wt} ({admin}) is intact; nothing to restore')
+        canonical = self.info['repo']
+        engine = read_engine_refs(canonical, name)
+        if 'HEAD' not in engine:
+            raise WtError(f'{name} has no engine refs ({engine_ref_base(name)}/HEAD in {canonical}); '
+                          'its git state cannot be rebuilt')
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        worktrees = os.path.join(common, 'worktrees')
+        # Where the worktree's .git pointer (kept in its upper) sends git.
+        target = None
+        try:
+            with open(os.path.join(self.upper_dir(name), 'upper', '.git')) as f:
+                line = f.read().strip()
+            if line.startswith('gitdir:'):
+                target = os.path.normpath(line.split(':', 1)[1].strip())
+        except OSError:
+            pass
+        if target is None:
+            target = os.path.join(worktrees, os.path.basename(wt))
+        if os.path.dirname(target) != worktrees:
+            raise WtError(f'the .git pointer of {name} names {target}, not a directory in {worktrees}; refusing to write there')
+        # A damaged admin directory is kept aside, outside worktrees/ (prune
+        # would delete it there); its reflog still tells what HEAD reached.
+        survived = []
+        if os.path.lexists(target):
+            keep = os.path.join(common, 'overlayfs-pipeline-damaged')
+            os.makedirs(keep, exist_ok=True)
+            aside = os.path.join(keep, f'{os.path.basename(target)}-{time.time_ns()}')
+            os.rename(target, aside)
+            log = os.path.join(aside, 'logs', 'HEAD')
+            if os.path.exists(log):
+                survived = [l.split()[1] for l in open(log, errors='replace') if len(l.split()) > 1]
+        base = engine_ref_base(name)
+        self.git('-c', f'safe.directory={canonical}', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', canonical,
+                 *[f'{base}/{leaf}' for leaf in sorted(engine)])
+        head = engine['HEAD']
+        branch = next((leaf[len('branch/'):] for leaf in engine if leaf.startswith('branch/')), None)
+        os.makedirs(target)
+        with open(os.path.join(target, 'gitdir'), 'w') as f:
+            f.write(os.path.join(wt, '.git') + '\n')
+        with open(os.path.join(target, 'commondir'), 'w') as f:
+            f.write('../..\n')
+        with open(os.path.join(target, 'HEAD'), 'w') as f:
+            f.write(f'ref: {branch}\n' if branch else f'{head}\n')
+        branch_note = None
+        if branch:
+            tip = self.git('rev-parse', '--verify', '-q', f'{branch}^{{commit}}', check=False).strip()
+            if not tip:
+                self.git('update-ref', branch, head)
+                branch_note = f'{branch} recreated at {head[:12]}'
+            elif tip != head:
+                branch_note = f'{branch} is at {tip[:12]}, not at the engine copy {head[:12]}; HEAD follows the branch'
+        gd = ['--git-dir', target]
+        for leaf, oid in sorted(engine.items()):
+            if leaf.startswith('refs/worktree/'):
+                run_git(self.repo, *gd, 'update-ref', leaf, oid)
+        self.lock_worktree(wt)
+        if self.mount_state(wt) != 'mounted':
+            self.recover(name)
+        self.git('reset', '-q', cwd=wt)  # a fresh index from HEAD; the files stay as they are
+        now = self.git('rev-parse', 'HEAD', cwd=wt).strip()
+        # Lost: commits after the engine's HEAD that nothing reaches now.
+        cands = list(survived)
+        fsck = self.git('fsck', '--unreachable', '--no-reflogs', '--no-progress', check=False)
+        cands += [l.split()[2] for l in fsck.splitlines() if l.startswith('unreachable commit ')]
+        lost = []
+        for c in dict.fromkeys(cands):
+            if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', c) or c == head or \
+                    subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode:
+                continue
+            after = subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', head, c], capture_output=True).returncode == 0
+            reached = subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', c, now], capture_output=True).returncode == 0
+            if after and not reached:
+                lost.append(c)
+        for c in lost:
+            self.git('update-ref', f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}', c)
+        rec = {'name': name, 'restored': RESTORED, 'admin': target, 'head': now, 'engine_head': head, 'branch': branch,
+               'branch_note': branch_note, 'worktree_refs': sorted(l for l in engine if l.startswith('refs/worktree/')),
+               'lost': lost, 'lost_refs': [f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}' for c in lost],
+               'lost_detection': 'commits descending from the engine HEAD that no ref reaches (fsck --unreachable '
+                                 '--no-reflogs)' + (' and the surviving reflog' if survived else '') +
+                                 '; a commit git gc already pruned cannot be seen',
+               'index': 'rebuilt from HEAD: what was staged and not committed shows as unstaged'}
+        m['restored'] = {k: rec[k] for k in ('engine_head', 'lost', 'branch_note')}
+        m['restored']['at'] = datetime.datetime.now().isoformat(timespec='seconds')
+        self.write_meta(name, m)
+        self.sync_engine_refs(name, wt)
+        self.audit('restore', **rec)
+        return rec
 
     def rechain(self, name, m, wt):
         """Move the worktree onto a chain of the same commit over the newest
@@ -3584,6 +3752,7 @@ class Client:
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
+        self.svc('mounted', name=name, dev='0:0')  # the legacy stack is at the path now
         self.svc('unregister', name=name)
         j['error'] = str(reason)
         self.phase(j, 'rolled-back')
@@ -3920,6 +4089,7 @@ class Client:
             kept = f'{upper_dir}.unimported-{datetime.datetime.now():%Y%m%d-%H%M%S}'
             os.rename(upper_dir, kept)
             j['new_upper_kept'] = kept
+        self.svc('mounted', name=name, dev='0:0')  # the legacy stack is at the path now
         self.svc('unregister', name=name)
         self.phase(j, 'unimported')
         self.audit('unimport', name=name, discard_new=j.get('unimport_discard_new'), changed=len(changed),
@@ -4170,6 +4340,7 @@ def client_main(argv):
     sub.add_parser('ls')
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
+    p = sub.add_parser('restore'); p.add_argument('name')
     p = sub.add_parser('remount'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p.add_argument('--rechain', action='store_true', help='move onto a chain over the newest base when the view stays the same')
     p = sub.add_parser('unimport'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
@@ -4237,9 +4408,11 @@ def client_main(argv):
                 rec = c.status(n)
                 if ps.get('state') not in (None, 'up'):
                     rec['project_state'] = ps
-                bad += rec['health'] != 'ok'
+                bad += rec['health'] not in ('ok', RESTORED)
                 print(json.dumps(rec, sort_keys=True))
             return 1 if bad and args.cmd == 'status' else 0
+        elif args.cmd == 'restore':
+            print(json.dumps(c.restore(args.name), sort_keys=True))
         elif args.cmd == 'recover':
             for n in ([args.name] if args.name else sorted(set(c.names()) | set(c.import_names()))):
                 print(f'{n}: {c.recover(n)}')

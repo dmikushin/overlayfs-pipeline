@@ -420,6 +420,20 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # Slice gitstate: engine-owned git state, restore, orphan-discard and unregister refusals.
+    'gs_create_no_sync': ('worktree.py', "            self.sync_engine_refs(name, wt, strict=True)\n", "", ['review_gs_restore_admin_deleted']),
+    'gs_no_periodic_sync': ('worktree.py', "                            self.sync_engine_refs(name, wt)\n                        except Exception as e:  # one worktree never stops the pass", "                            pass\n                        except Exception as e:  # one worktree never stops the pass", ['review_gs_restore_admin_deleted']),
+    'gs_remove_keeps_engine_refs': ('worktree.py', "        self.sync_engine_refs(name, delete=True)\n        self.svc('unregister', name=name)\n        self.audit('remove', name=name, discard=discard, prior_state=state)", "        self.svc('unregister', name=name)\n        self.audit('remove', name=name, discard=discard, prior_state=state)", ['review_gs_restore_admin_deleted']),
+    'gs_restore_no_worktree_refs': ('worktree.py', "            if leaf.startswith('refs/worktree/'):\n                run_git(self.repo, *gd, 'update-ref', leaf, oid)", "            if False:\n                run_git(self.repo, *gd, 'update-ref', leaf, oid)", ['review_gs_restore_admin_deleted']),
+    'gs_restore_no_branch': ('worktree.py', "            f.write(f'ref: {branch}\\n' if branch else f'{head}\\n')", "            f.write(f'{head}\\n')", ['review_gs_restore_admin_deleted']),
+    'gs_restore_lost_unreported': ('worktree.py', "            if after and not reached:\n                lost.append(c)", "            if False:\n                lost.append(c)", ['review_gs_restore_admin_deleted']),
+    'gs_orphan_discard_unchecked': ('worktree.py', "            if mounts or held:\n                raise Refusal(f'orphan {orphan} is in use", "            if False:\n                raise Refusal(f'orphan {orphan} is in use", ['review_gs_orphan_discard_in_use']),
+    'gs_orphan_discard_not_held_checked': ('worktree.py', "            held = self.holders_any_ns(path)\n", "            held = []\n", ['review_gs_orphan_discard_in_use']),
+    'gs_unregister_unchecked': ('worktree.py', "                if entry['dev'] in here:", "                if False:", ['review_gs_unregister_mounted']),
+    'gs_mount_dev_not_recorded': ('worktree.py', "            self.svc('mounted', name=base[len(pre):len(base) - len(post)],", "            None if True else self.svc('mounted', name=base[len(pre):len(base) - len(post)],", ['review_gs_unregister_mounted']),
+    'gs_reserved_components_allowed': ('worktree.py', "c.startswith('.') or c in ENGINE_LEAVES for c in name.split('/')", "c.startswith('.') for c in name.split('/')", ['review_gs_engine_ref_names']),
+    'gs_reserved_markers_allowed': ('worktree.py', "    elif any(m in name for m in RESERVED_INFIXES) or name.endswith(RESERVED_SUFFIXES):", "    elif False:", ['review_gs_engine_ref_names']),
+    'gs_unimport_dev_not_cleared': ('worktree.py', "            j['new_upper_kept'] = kept\n        self.svc('mounted', name=name, dev='0:0')  # the legacy stack is at the path now\n", "            j['new_upper_kept'] = kept\n", ['review3_unimport_keeps_new_work']),
 }
 
 
