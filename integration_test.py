@@ -7932,13 +7932,20 @@ def hygiene_identity(tmp):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(str(d.control))
         idle.append(s)
+    # The refusal is due at once: a client still waiting after 3 s is
+    # queued behind the idle ones (the failure), and is ended by this test.
     started = time.monotonic()
-    r = d.client('status')
+    proc = d.client('status', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
     took = time.monotonic() - started
     for s in idle:
         s.close()
-    assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr and took < 3, \
-        (r.returncode, round(took, 2), r.stderr[-300:])
+    assert proc.returncode == 75 and 'state format 2 is not supported by this release' in err and took < 3, \
+        (proc.returncode, round(took, 2), err[-300:])
     assert d.proc.poll() is None, 'daemon exited on a state of format 2'
     d.stop()
     after = tree(p.state)
