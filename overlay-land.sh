@@ -210,16 +210,16 @@ if [[ ${1:-} == --phase ]]; then
             # line falls. The form this replaced ran `sed -n '2,/^$/p'`, which
             # stops reading at the first line shorter than two characters and
             # so lost the second and later paths (2026-12-08).
-            paths=$(printf '%s\n' "$tree" | head -n 1 | grep -o '[0-9]\+$')
-            if ! [[ ${paths:-} =~ ^[0-9]+$ ]] || (( paths == 0 )); then
-                say "overlay-land: prepare: merge-tree of $commit onto $base failed, naming no conflicting path (not a conflict of the change with the line); nothing was built; not a verdict of the project's verify hook: $(head -c 600 <<<"$tree" | tr '\n' ' ')"
-                exit 1
-            fi
             # --name-only prints no conflict count: the first line is the tree
             # OID and the conflicting paths are every line up to the first
             # blank one (verified against git-merge-tree(1) 2026-12-08: tree,
-            # paths, blank, informational messages).
+            # paths, blank, informational messages). A merge that fails without
+            # naming any path (not a content conflict) is told with git's words.
             pathlist=$(printf '%s\n' "$tree" | sed -n '2,/^$/p' | sed '/^$/d')
+            if [[ -z $pathlist ]]; then
+                say "overlay-land: prepare: merge-tree of $commit onto $base failed, naming no conflicting path (not a conflict of the change with the line); nothing was built; not a verdict of the project's verify hook: $(head -c 600 <<<"$tree" | tr '\n' ' ')"
+                exit 1
+            fi
             detail=$(printf '%s\n' "$tree" | sed -n '/^$/,$p' | sed '1d')
             # The refusal in one line each (I2): the component and phase, the
             # change, the line it does not apply to, and the confirmed cause
