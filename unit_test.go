@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,5 +201,43 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 		_, _ = w.Write([]byte("after the flush\n"))
 		close(stop)
 		<-done
+	}
+}
+
+// A hung filesystem call: callers are refused after the bound naming the
+// operation, and callers arriving while it hangs share the one in-flight call
+// (no goroutine per request) and are refused at once.
+func TestBoundedFSHung(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	hung := func() (int, error) { calls.Add(1); <-release; return 1, nil }
+	start := time.Now()
+	if _, err := boundedFS("stat /hung", 200*time.Millisecond, hung); err == nil || !strings.Contains(err.Error(), "filesystem unresponsive: stat /hung") {
+		t.Fatalf("first call: %v", err)
+	}
+	if took := time.Since(start); took < 150*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("first call took %s", took)
+	}
+	start = time.Now()
+	for i := 0; i < 50; i++ {
+		if _, err := boundedFS("stat /hung", 200*time.Millisecond, hung); err == nil {
+			t.Fatal("a call while hung succeeded")
+		}
+	}
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Fatalf("callers while hung waited %s", took)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d in-flight calls for one hung operation", n)
+	}
+	close(release)
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		if v, err := boundedFS("stat /hung", time.Second, func() (int, error) { return 2, nil }); err == nil && v == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the operation stayed refused after the hung call returned")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

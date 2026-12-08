@@ -429,6 +429,11 @@ MUTANTS = {
     'gate_walk_unnamed': ('storeloss.go', 'fmt.Errorf("walk the plugin\'s snapshot records (%s): %w", p.cfg.Socket, err)', 'err', ['review_gate_plugin_hang']),
     'readonly_no_plugin_deadline': ('main.go', '\tctx, cancel := context.WithTimeout(ctx, r.timeout)\n', '\tctx, cancel := context.WithCancel(ctx)\n', ['review_readonly_plugin_hang']),
     'readonly_timeout_not_configurable': ('config.go', '\treturn time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second\n', '\treturn 10 * time.Second\n', ['review_readonly_plugin_hang']),
+    # Review G-1: a restore the gate starts runs on the daemon's lifetime, not the request's.
+    'gate_restore_on_request_ctx': ('storeloss.go', '\t\tstartRestore(daemonCtx, cfg, name, missing)\n', '\t\tstartRestore(ctx, cfg, name, missing)\n', ['review_gate_restore_survives']),
+    # Review G-2: hung filesystem calls are bounded and coalesced per operation.
+    'fs_call_unbounded': ('fsguard.go', '\tcase <-time.After(time.Until(c.started.Add(timeout))):\n', '\tcase <-make(chan time.Time):\n', ['go:TestBoundedFSHung']),
+    'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
 }
 
 

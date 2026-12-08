@@ -542,7 +542,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		// ends with the client: a gated request holds its slot no longer.
 		gateCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RequestTimeoutSeconds)*time.Second)
 		verdict := make(chan string, 1)
-		go func() { verdict <- runtimeGate(gateCtx, cfg, name) }()
+		go func() { verdict <- runtimeGate(ctx, gateCtx, cfg, name) }()
 		var reason string
 		select {
 		case reason = <-verdict:

@@ -7633,6 +7633,27 @@ def review_gate_plugin_hang(tmp):
 
 
 @scenario
+def review_gate_restore_survives(tmp):
+    """Finding 8 review G-1: a restore the runtime gate starts outlives the gated request (the gate's own deadline does not cancel it): the up lock held while the daemon starts (its start-up restore yields), released, one exec through the gate gets 75 restoring, the restore completes and the next exec ends 0."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    policy_project(f, 'q', 'unless-stopped')
+    lose_store(f, [f.tmp / 'warm-q', f.warm])
+    lock = hold_up_lock(f, 'q')
+    try:
+        restart_daemon(f)
+        time.sleep(1)
+    finally:
+        os.close(lock)
+    r = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r.returncode == 75 and 'restoring' in r.stderr, (r.returncode, r.stderr[-300:])
+    wait_for(lambda: generation_back(f, 'q'), 'the restore the gate started did not complete (cancelled with the request?)', 30)
+    good(f.d.client('exec', '-project', 'q', '--', 'true'))
+    assert 'context canceled' not in f.d.err.read_text()
+    print('PASS: gate: a restore started by the gate completes after the request ends; exec then ends 0', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_readonly_plugin_hang(tmp):
     """Finding 8 follow-up: with a plugin that accepts and never answers, status, list and ps (through the daemon) end within readonly_plugin_timeout_seconds (here 3) naming the operation and the bound; logs and config answer at once."""
     f = project_fixture(tmp, maintenance_every=1000, max_clients=8, readonly_plugin_timeout=3)
