@@ -1782,40 +1782,84 @@ def review_r9_release_manifest(tmp):
 
 @scenario
 def install_ships_fork_fuse(tmp):
-    """Rehearsal B5: install.sh into a clean prefix builds the fork at the submodule commit HEAD records into the
-    release's bin/fuse-overlayfs (sum in bin/SHA256SUMS); it mounts with lockfile= (the distro build lacks it), and
-    it is worktree.py's default FUSE binary."""
+    """Rehearsal B5: install.sh builds the fork at the submodule commit HEAD records with the invoking user's cargo
+    (root never runs cargo; there is no /usr/bin/cargo) and copies it, as root, into a root-owned prefix's
+    release as bin/fuse-overlayfs (sum in bin/SHA256SUMS). Without a cargo it fails naming it. The binary mounts with
+    lockfile= (the distro build lacks it), is worktree.py's default, and a worktree created through the installed
+    release with no --fuse and no $OVERLAYFS_PIPELINE_FUSE mounts with it. A tampered bin/fuse-overlayfs is refused
+    by --activate."""
     import ast
     here = Path(__file__).resolve().parent
-    prefix = Path(tmp) / 'prefix'
-    r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True)
-    assert r.returncode == 0, (r.returncode, r.stderr[-1500:])
-    release = Path(r.stdout.split()[0]).parent
-    fuse = release / 'bin' / 'fuse-overlayfs'
-    assert fuse.is_file() and os.access(fuse, os.X_OK), sorted(p.name for p in release.rglob('*'))
-    subprocess.run(['sha256sum', '--quiet', '--strict', '-c', 'SHA256SUMS'], cwd=release / 'bin', check=True)
-    recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
-                              text=True, check=True).stdout.split()[2]
-    print(f'PASS: install.sh built bin/fuse-overlayfs for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS', flush=True)
-    work = Path(tmp) / 'mount'
-    for d in ('low', 'up', 'work', 'm'):
-        (work / d).mkdir(parents=True)
-    (work / 'low' / 'f').write_text('lower\n')
-    lock = work / 'mount.lock'
-    r = subprocess.run([fuse, '-o', f'lowerdir={work}/low,upperdir={work}/up,workdir={work}/work,lockfile={lock}', work / 'm'],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for a root-owned prefix')
+    # Only the user's own cargo: PATH has no ~/.cargo/bin, and there is no /usr/bin/cargo.
+    assert not os.path.exists('/usr/bin/cargo') and (Path.home() / '.cargo/bin/cargo').exists()
+    ienv = {'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin', 'GOCACHE': os.environ.get('GOCACHE', str(Path(tmp) / 'gocache')),
+            'GOTMPDIR': os.environ.get('GOTMPDIR', '/dev/shm'), 'TMPDIR': os.environ.get('TMPDIR', '/dev/shm'),
+            **({'OVERLAYFS_PIPELINE_SCRATCH': os.environ['OVERLAYFS_PIPELINE_SCRATCH']} if 'OVERLAYFS_PIPELINE_SCRATCH' in os.environ else {})}
+    nohome = Path(tmp) / 'nohome'
+    nohome.mkdir()
+    userprefix = Path(tmp) / 'userprefix'
+    r = subprocess.run([here / 'install.sh', userprefix], text=True, capture_output=True, env=dict(ienv, HOME=str(nohome)))
+    assert r.returncode == 1 and 'no cargo for user' in r.stderr and not list((userprefix / 'releases').glob('*')), (r.returncode, r.stderr[-500:])
+    print('PASS: install.sh without a cargo for the user fails naming it, nothing installed', flush=True)
+
+    prefix = Path(tmp) / 'overlayfs-pipeline-selftest-prefix'
+    subprocess.run(['sudo', '-n', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', prefix], check=True)
+    f = None
     try:
-        assert (work / 'm' / 'f').read_text() == 'lower\n' and Path(f'{lock}.alive').exists(), sorted(os.listdir(work))
+        r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True, env=ienv)
+        assert r.returncode == 0, (r.returncode, r.stderr[-1500:])
+        release = Path(r.stdout.split()[0]).parent
+        fuse = release / 'bin' / 'fuse-overlayfs'
+        st = fuse.stat()
+        assert st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o555, (st.st_uid, oct(st.st_mode))
+        subprocess.run(['sha256sum', '--quiet', '--strict', '-c', 'SHA256SUMS'], cwd=release / 'bin', check=True)
+        recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
+                                  text=True, check=True).stdout.split()[2]
+        print(f'PASS: install.sh into a root-owned prefix, cargo only in ~/.cargo/bin: bin/fuse-overlayfs (root, 0555) for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS', flush=True)
+
+        work = Path(tmp) / 'mount'
+        for d in ('low', 'up', 'work', 'm'):
+            (work / d).mkdir(parents=True)
+        (work / 'low' / 'f').write_text('lower\n')
+        lock = work / 'mount.lock'
+        r = subprocess.run([fuse, '-o', f'lowerdir={work}/low,upperdir={work}/up,workdir={work}/work,lockfile={lock}', work / 'm'],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+        try:
+            assert (work / 'm' / 'f').read_text() == 'lower\n' and Path(f'{lock}.alive').exists(), sorted(os.listdir(work))
+        finally:
+            subprocess.run(['fusermount3', '-u', work / 'm'], check=True)
+        print('PASS: the release\'s bin/fuse-overlayfs mounts with lockfile= (PATH.alive held) and serves the lower', flush=True)
+        tree = ast.parse((release / 'worktree.py').read_text())
+        (node,) = [n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'RELEASE_FUSE']
+        default = eval(compile(ast.Expression(node.value), 'worktree.py', 'eval'), {'os': os, '__file__': str(release / 'worktree.py')})
+        assert default == str(fuse), (default, str(fuse))
+
+        # A worktree created through the installed release's client, without --fuse or $OVERLAYFS_PIPELINE_FUSE.
+        f = WorktreeFixture(Path(tmp) / 'wt')
+        env = {k: v for k, v in f.wenv.items() if k != 'OVERLAYFS_PIPELINE_FUSE'}
+        r = subprocess.run([release / 'build-snapshotter', 'worktree', 'create', 'inst'], env=env, text=True, capture_output=True, cwd=f.user)
+        assert r.returncode == 0, (r.returncode, r.stdout[-500:], r.stderr[-1500:])
+        wt = f.path('inst')
+        assert (wt / 'top.txt').read_text() == 'top\n'
+        pid = fuse_pid(wt)
+        assert pid and os.readlink(f'/proc/{pid}/exe') == str(fuse), (pid, pid and os.readlink(f'/proc/{pid}/exe'))
+        r = subprocess.run([release / 'build-snapshotter', 'worktree', 'remove', 'inst', '--discard'], env=env, text=True, capture_output=True, cwd=f.user)
+        assert r.returncode == 0, (r.returncode, r.stderr[-800:])
+        print('PASS: worktree create through the installed release, no --fuse and no $OVERLAYFS_PIPELINE_FUSE, mounts with the release\'s bin/fuse-overlayfs', flush=True)
+
+        # Tampered: --activate refuses it and current is not made.
+        subprocess.run(['sudo', '-n', 'sh', '-c', 'echo tampered >> "$1"', 'tamper', fuse], check=True)
+        r = subprocess.run([here / 'install.sh', '--activate', prefix], text=True, capture_output=True, env=ienv)
+        assert r.returncode == 1 and 'bin does not match its SHA256SUMS' in r.stderr and 'fuse-overlayfs: FAILED' in r.stderr \
+            and not (prefix / 'current').exists(), (r.returncode, r.stderr[-800:])
+        print('PASS: install.sh --activate refuses a release whose bin/fuse-overlayfs was changed after install', flush=True)
     finally:
-        subprocess.run(['fusermount3', '-u', work / 'm'], check=True)
-    print('PASS: the release\'s bin/fuse-overlayfs mounts with lockfile= (PATH.alive held) and serves the lower', flush=True)
-    # worktree.py's default: RELEASE_FUSE, evaluated as the release's worktree.py defines it.
-    tree = ast.parse((release / 'worktree.py').read_text())
-    (node,) = [n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'RELEASE_FUSE']
-    default = eval(compile(ast.Expression(node.value), 'worktree.py', 'eval'), {'os': os, '__file__': str(release / 'worktree.py')})
-    assert default == str(fuse), (default, str(fuse))
-    print('PASS: worktree.py\'s default FUSE binary is the release\'s bin/fuse-overlayfs', flush=True)
+        if f is not None:
+            f.finish()
+        subprocess.run(['sudo', '-n', 'rm', '-rf', '--one-file-system', prefix], check=True)
 
 
 def fake_releases(tmp, *ids):

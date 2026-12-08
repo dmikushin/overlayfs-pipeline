@@ -5,7 +5,11 @@
 # bin/fuse-overlayfs,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
 # (worktree.py's default FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
-# and resurrects lower files), built with cargo --locked; its sum is in
+# and resurrects lower files), built with cargo --locked by the invoking
+# user (that user's cargo: $HOME/.cargo/bin or PATH; root never runs cargo)
+# under SCRATCH/install-build/ (SCRATCH: $OVERLAYFS_PIPELINE_SCRATCH, default
+# CHECKOUT/.scratch); only the copy into PREFIX runs as root. Without a cargo
+# the install fails: no other fuse-overlayfs is shipped. Its sum is in
 # bin/SHA256SUMS (the top-level manifest's names have no "/": a running
 # daemon of an older release checks it before a handover and refuses one).
 # --activate then verifies the release against its SHA256SUMS and points
@@ -184,6 +188,17 @@ if [[ -e $release ]]; then
     say "$release already exists; a release is immutable"
     [[ -n $activate ]] || exit 1
 else
+    # The fork at the recorded commit (git archive leaves submodules out),
+    # built as the invoking user before anything runs as root.
+    cargo=$(PATH=$HOME/.cargo/bin:$PATH command -v cargo) ||
+        { say "no cargo for user $(id -un) (looked in $HOME/.cargo/bin and PATH): $fork cannot be built; install a Rust toolchain (rustup) for this user"; exit 1; }
+    forkbuild=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}/install-build/fuse-overlayfs-${fork_commit:0:12}
+    rm -rf "$forkbuild/src"
+    mkdir -p "$forkbuild/src"
+    git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forkbuild/src"
+    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
+        { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
+    forkbin=$forkbuild/target/release/fuse-overlayfs
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     trap '"${sudo[@]}" rm -rf "$stage"' EXIT
@@ -202,24 +217,11 @@ else
     else
         ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter ./cmd/build-snapshotter )
     fi
-    # The fork at the recorded commit (git archive leaves submodules out).
-    "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage/$fork"
-    git -C "$src/$fork" archive "$fork_commit" | "${sudo[@]}" tar -x -C "$stage/$fork"
-    if (( ${#sudo[@]} )); then
-        # Root's own cargo home and target directory; cargo must be in /usr/bin.
-        [[ -x /usr/bin/cargo ]] || { say "the root build of $fork needs /usr/bin/cargo (pacman -S rust)"; exit 1; }
-        "${sudo[@]}" CARGO_HOME="$prefix/.cargo-home" CARGO_TARGET_DIR="$prefix/.cargo-target" \
-            sh -c 'cd "$1" && cargo build --release --locked' build "$stage/$fork"
-        cargo_target=$prefix/.cargo-target
-    else
-        cargo_target=${CARGO_TARGET_DIR:-$prefix/.cargo-target}
-        ( cd "$stage/$fork" && CARGO_TARGET_DIR=$cargo_target cargo build --release --locked )
-    fi
     "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$stage/release" "$stage/release/bin"
     for file in "${files[@]}"; do
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$file" "$stage/release/$file"
     done
-    "${sudo[@]}" install -m 0555 "${owner[@]}" "$cargo_target/release/fuse-overlayfs" "$stage/release/bin/fuse-overlayfs"
+    "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"
     "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"
