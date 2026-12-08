@@ -9979,6 +9979,10 @@ def review_n2_verify_unlocked(tmp):
     """gpt N2: verify does not hold the chain lock while it reads (825 s on the live layers): a gc -apply during a paused verify finishes at once, and keeps the layers verify pinned; once verify ends, gc removes them."""
     f = WorktreeFixture(tmp)
     try:
+        # A registered worktree (on the published line, not the side chain):
+        # its registration writes the service's in-use record, without which
+        # gc removes no chain at all (R5, slice-chains).
+        f.wt('create', 'keep')
         f.git(f.user, 'checkout', '-q', '-b', 'side')
         (f.user / 'side.txt').write_text('side\n')
         f.git(f.user, 'add', '-A')
