@@ -46,6 +46,38 @@ var (
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
 )
 
+// worktreeNameProblem says why NAME cannot name a worktree ("" when it can).
+// The daemon is the authority (red-team finding 7): an agent may call wtchain
+// through the socket without the client. The client derives paths and refs
+// from the name (<name>.orphan-*, <name>.reaping-PID, <name>.reaping.json,
+// .<name>.lock, <name>.rechain, refs/heads/<name>, refs/worktree/<name>,
+// refs/overlayfs-pipeline/lost/<name>/...): a name that looks like one of
+// them, or that git refuses as a ref component, is refused. worktree.py's
+// name_problem applies the same rules.
+func worktreeNameProblem(name string) string {
+	if !worktreeName.MatchString(name) {
+		return "use [A-Za-z0-9._-], at most 64 characters, starting with a letter or digit"
+	}
+	for _, part := range []string{".orphan-", ".reaping", ".rechain"} {
+		if strings.Contains(name, part) {
+			return fmt.Sprintf("it contains %q, reserved for the reaper's own entries", part)
+		}
+	}
+	// git check-ref-format(1) on refs/heads/<name>, for the characters the
+	// pattern allows: no "..", no component ending ".lock" or ".".
+	switch {
+	case strings.HasSuffix(name, ".json"):
+		return `it ends with ".json", reserved for journal files`
+	case strings.Contains(name, ".."):
+		return `".." is not a valid git ref (git check-ref-format)`
+	case strings.HasSuffix(name, ".lock"):
+		return `it ends with ".lock", not a valid git ref (git check-ref-format)`
+	case strings.HasSuffix(name, "."):
+		return `it ends with ".", not a valid git ref (git check-ref-format)`
+	}
+	return ""
+}
+
 func worktreeScript() (string, error) {
 	self, err := os.Executable()
 	if err != nil {
@@ -77,8 +109,13 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
+	if wtName != "" {
+		if why := worktreeNameProblem(wtName); why != "" {
+			return usageError{fmt.Errorf("wtchain: invalid worktree name %q: %s", wtName, why)}
+		}
+	}
 	if op == "event" {
-		if !clientEvent.MatchString(event) || !worktreeName.MatchString(wtName) {
+		if !clientEvent.MatchString(event) || wtName == "" {
 			return usageError{fmt.Errorf("wtchain -op event needs -name and -event matching %s", clientEvent)}
 		}
 		uid := os.Getenv(peerUIDEnv)

@@ -7052,6 +7052,16 @@ def review_e2_orphan(tmp):
         f.finish()
 
 
+def _legacy_client(current):
+    """worktree.py as an older client that took any [A-Za-z0-9._-] name: no
+    name check, and its registration made without the name (the daemon of
+    this tree refuses the name; an older daemon recorded it)."""
+    legacy = current.replace('def check_name(name):\n', 'def check_name(name):\n    return name\n', 1)
+    old = "self.svc('ensure', base=base, name=name)"
+    assert old in current  # (the base commit has no check_name: the legacy client is the base client)
+    return legacy.replace(old, "self.svc('ensure', base=base)")
+
+
 @scenario
 def review_names(tmp):
     """Red-team finding 7: worktree names are validated at entry (reserved suffixes, git ref rules); orphan-discard never deletes a live worktree; a malformed reaper journal does not wedge the reaper pass."""
@@ -7064,8 +7074,14 @@ def review_names(tmp):
             print(f'PASS: create {n} refused: {r.stderr.strip().splitlines()[-1]}', flush=True)
         for op in ('ensure', 'register'):
             r = f.p.cli('wtchain', '-project', f.name, '-op', op, '-name', 'x.lock', '-base', f.base, '-chain', '0' * 16)
-            assert r.returncode != 0 and "invalid worktree name 'x.lock'" in r.stderr, (op, r.returncode, r.stderr[-400:])
+            assert r.returncode != 0 and 'invalid worktree name' in r.stderr and 'x.lock' in r.stderr, (op, r.returncode, r.stderr[-400:])
         print('PASS: the service refuses to register x.lock (ensure, register)', flush=True)
+        # Through the daemon's socket, as an agent bypassing the client.
+        for n in ('x.lock', 'a..b', 'x.orphan-1', 'x.reaping.json'):
+            for op in ('info', 'ensure', 'register', 'unregister', 'rechain', 'switch'):
+                reply = f.d.raw(['wtchain', '-project', f.name, '-op', op, '-name', n, '-base', f.base])
+                assert reply['exit'] == 2 and f'-name "{n}" refused' in reply['error'], (n, op, reply)
+        print('PASS: the daemon refuses wtchain -name x.lock, a..b, x.orphan-1, x.reaping.json for every client op', flush=True)
         f.wt('create', 'ok-1.v2_b')
         assert f.status('ok-1.v2_b')['health'] == 'ok'
         f.wt('remove', 'ok-1.v2_b', '--discard')
@@ -7083,7 +7099,7 @@ def review_names_orphan_discard(tmp):
         # client of this tree with the name check removed stands in for it.
         script = f.bs.parent / 'worktree.py'
         current = script.read_text()
-        legacy = current.replace('def check_name(name):\n', 'def check_name(name):\n    return name\n', 1)
+        legacy = _legacy_client(current)
         live = 'y.orphan-1'
 
         def legacy_wt(*args):
@@ -7123,7 +7139,55 @@ def review_names_orphan_discard(tmp):
         r = f.wt('remove', live, '--discard', check=False)
         assert r.returncode != 0 and f'invalid worktree name {live!r}' in r.stderr, r.stderr[-400:]
         print('PASS: a command on a now-invalid name gets the same refusal', flush=True)
-        legacy_wt('remove', live, '--discard')
+        for args in (('reap', '--apply'), ('reap', '--mounts-only', '--apply')):
+            r = f.wt(*args, check=False)
+            assert r.returncode == 0, (args, r.returncode, r.stderr[-600:])
+            mine = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{') and json.loads(l).get('name') == live]
+            # The full pass reports it; the mounts pass skips a healthy mount before any lock.
+            assert all('invalid worktree name' in e.get('invalid', '') for e in mine) and len(mine) == (args[1] == '--apply'), \
+                (args, r.stdout[-600:])
+        assert (f.path(live) / 'top.txt').exists()
+        print(f'PASS: reaper passes report {live} as invalid, leave it alone and complete', flush=True)
+        script.write_text(legacy)
+        try:
+            f.wt('remove', live, '--discard', check=False)  # its unregister is refused by the daemon now
+        finally:
+            script.write_text(current)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_names_commit_loss(tmp):
+    """Red-team finding 7: removing a worktree named a..b or x.lock (made by an older client) must not unlock and unmount it and then fail to keep its unsaved commit: the name is refused before anything changes."""
+    f = WorktreeFixture(tmp)
+    try:
+        script = f.bs.parent / 'worktree.py'
+        current = script.read_text()
+        legacy = _legacy_client(current)
+        for n in ('a..b', 'x.lock'):
+            script.write_text(legacy)
+            try:
+                f.wt('create', n)
+            finally:
+                script.write_text(current)
+            wt = f.path(n)
+            f.git(wt, 'commit', '-q', '--allow-empty', '-m', f'unsaved work of {n}')
+            head = f.git(wt, 'rev-parse', 'HEAD')
+            r = f.wt('remove', n, '--discard', check=False)
+            listing = f.git(f.user, 'worktree', 'list', '--porcelain')
+            block = next(b for b in listing.split('\n\n') if f'worktree {wt}' in b)
+            lost = f.git(f.user, 'for-each-ref', '--format=%(refname)', 'refs/overlayfs-pipeline/lost/')
+            state = dict(rc=r.returncode, stderr=r.stderr.strip()[-300:], locked='locked' in block,
+                         mounted=(wt / 'top.txt').exists(), lost_refs=lost, head_reachable_from_lost=bool(lost))
+            assert r.returncode != 0 and f'invalid worktree name {n!r}' in r.stderr and state['locked'] and state['mounted'] \
+                and f.git(wt, 'rev-parse', 'HEAD') == head, state
+            print(f'PASS: remove {n} refused before unlock/unmount; registration locked, mounted, HEAD {head[:12]} kept', flush=True)
+            script.write_text(legacy)
+            try:
+                f.wt('remove', n, '--discard', check=False)
+            finally:
+                script.write_text(current)
     finally:
         f.finish()
 

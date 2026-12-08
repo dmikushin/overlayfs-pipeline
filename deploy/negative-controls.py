@@ -429,6 +429,11 @@ MUTANTS = {
     'names_discard_mounted': ('worktree.py', "        if own or self.mount_state(self.wt_path(orphan)) != 'absent':", "        if own:", ['review_names_orphan_discard']),
     'names_discard_unlocked': ('worktree.py', "        self.name_lock(owner, 0)\n        try:\n            self.discard_orphan_locked", "        try:\n            self.discard_orphan_locked", ['review_names_orphan_discard']),
     'names_journal_unchecked': ('worktree.py', "            except (OSError, ValueError, WtError) as err:\n                done.append({'journal': e,", "            except ZeroDivisionError as err:\n                done.append({'journal': e,", ['review_names_journal']),
+    'names_daemon_schema_unchecked': ('daemon.go', 'checks: map[string]func(string) string{"name": worktreeNameProblem}, ', '', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_daemon_wtchain_unchecked': ('worktree.go', "\tif wtName != \"\" {\n\t\tif why := worktreeNameProblem(wtName); why != \"\" {", "\tif false {\n\t\tif why := worktreeNameProblem(wtName); why != \"\" {", ['go:TestWorktreeNameRules']),
+    'names_daemon_ref_rules': ('worktree.go', '\tcase strings.Contains(name, ".."):', '\tcase false:', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_reaper_lock_invalid': ('worktree.py', "        why = name_problem(name)\n        if why:\n            out.append({'name': name, 'action': None,", "        why = None\n        if why:\n            out.append({'name': name, 'action': None,", ['review_names_orphan_discard']),
+    'names_remove_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['review_names_commit_loss']),
 }
 
 

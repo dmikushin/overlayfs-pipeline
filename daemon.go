@@ -56,6 +56,8 @@ var (
 type requestSchema struct {
 	bools  []string                  // flags without a value
 	values map[string]*regexp.Regexp // flags with a value, and the value's pattern
+	// checks: rules on a value beyond its pattern; a non-empty result is the reason it is refused.
+	checks map[string]func(string) string
 	needs  []string                  // flags that must be present
 	// positional checks the arguments after the flags; nil allows none.
 	positional func([]string) error
@@ -120,7 +122,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry}, needs: []string{"project", "op"}},
+		"entry": trashEntry}, checks: map[string]func(string) string{"name": worktreeNameProblem}, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -154,6 +156,11 @@ func checkRequest(argv []string, extra int) error {
 		case isValue:
 			if len(args) == 0 || !pattern.MatchString(args[0]) {
 				return fmt.Errorf("%s: -%s needs a value matching %s (not allowed otherwise)", argv[0], name, pattern)
+			}
+			if check := schema.checks[name]; check != nil {
+				if why := check(args[0]); why != "" {
+					return fmt.Errorf("%s: -%s %q refused: %s", argv[0], name, args[0], why)
+				}
 			}
 			args = args[1:]
 		default:

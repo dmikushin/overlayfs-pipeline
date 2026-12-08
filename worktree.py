@@ -2493,6 +2493,8 @@ class Client:
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
+                if self.report_invalid_name(name, out):
+                    continue
                 try:
                     self.name_lock(name, 0)
                 except Refusal:
@@ -2547,6 +2549,8 @@ class Client:
             if apply:
                 out += self.restore_reaping()
             for name in self.names():
+                if self.report_invalid_name(name, out):
+                    continue
                 if apply:
                     # Under the worktree's lock (W1): a worktree something else
                     # is changing is left for the next pass.
@@ -2571,6 +2575,16 @@ class Client:
             if reaper is not None:
                 os.close(reaper)
         return out
+
+    def report_invalid_name(self, name, out):
+        """A worktree an older client created under a name this client refuses
+        (red-team finding 7) is reported and left alone: no lock, path or ref
+        is built from it, and it does not stop the pass."""
+        why = name_problem(name)
+        if why:
+            out.append({'name': name, 'action': None,
+                        'invalid': f'invalid worktree name: {why}; copy its work out and remove it with the client that created it'})
+        return bool(why)
 
     def reap_one(self, name, hours, apply):
         if apply:
