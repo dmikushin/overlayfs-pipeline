@@ -422,7 +422,7 @@ MUTANTS = {
     # Review of slice explain (gpt-5.6-sol E-1..E-5).
     'e1_rejection_log_no_request': ('train.go', '"project: %s\\nrequest: %s\\nticket: %s:%d\\n', '"project: %s\\nrequest: %.0s\\nticket: %s:%d\\n', ['explain_refused_landing']),
     'e2_argv_unredacted': ('explain.go', '	if full {\n		var words []string', '	if true {\n		var words []string', ['explain_redaction_and_history']),
-    'e3_exec_no_note': ('explain.go', '	if first == "exec" {', '	if false {', ['explain_redaction_and_history']),
+    'e3_exec_no_note': ('explain.go', '	if first == "exec" {', '	if first == "exec" && false {', ['explain_redaction_and_history']),
     'e4_previous_log_ignored': ('explain.go', '		bases = []string{cfg.PreviousLogFile, cfg.LogFile}', '		bases = []string{cfg.LogFile}', ['explain_redaction_and_history']),
     'e5_client_gone_unrecorded': ('daemon.go', '"event", "client_gone", ', '', ['explain_redaction_and_history']),
     # Re-review of slice explain: E-2 in log text, -full-argv cut, unreadable legacy log, client gone phase.
