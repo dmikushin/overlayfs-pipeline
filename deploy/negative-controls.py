@@ -420,7 +420,7 @@ MUTANTS = {
     # registrations unseen by it are reported, and no unit grants a capability.
     'reaper_idle_check_skipped': ('worktree.py', '    return idle >= hours\n', '    return True\n', ['worktree_reaper_timer']),
     'reaper_idle_default_0': ('project.go', 'const defaultIdleReapHours = 24.0', 'const defaultIdleReapHours = 0.0', ['worktree_reaper_timer']),
-    'reaper_seen_not_recorded': ('worktree.py', "                reg[k]['seen'] = now\n", "                pass\n", ['worktree_reaper_timer']),
+    'reaper_seen_not_recorded': ('worktree.py', "                    e['seen'] = now\n", "                    pass\n", ['worktree_reaper_timer']),
     'unit_grants_setuid': ('deploy/overlayfs-pipeline.service', 'User=@NAME@\n', 'User=@NAME@\nAmbientCapabilities=CAP_SETUID CAP_SETGID\n', ['go:TestUnitsGrantNoCapabilities']),
     # Review of slice-reaper 8c82048e5685 (RP-1..RP-3).
     'rp1_seen_from_any_peer': ('daemon.go', '\tif req.Argv[0] == "wtchain" && flagValue(req.Argv[1:], "op") == "seen" {', '\tif false {', ['worktree_reaper_timer']),
