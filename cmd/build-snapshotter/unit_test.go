@@ -628,5 +628,25 @@ func TestSettingsAreDocumented(t *testing.T) {
 	slices.Sort(problems)
 	for _, p := range problems {
 		t.Error(p)
+
+// flagValue reads name/value pairs: a flag's value is never read as a flag
+// name, booleans take no value, and parsing stops at the first non-flag.
+func TestFlagValuePairs(t *testing.T) {
+	cases := []struct {
+		args       []string
+		name, want string
+	}{
+		{[]string{"-op", "event", "-event", "X"}, "event", "X"},
+		{[]string{"-op", "event", "-event", "X"}, "op", "event"},
+		{[]string{"-legacy-name", "-project", "p", "-op", "ensure"}, "op", "ensure"},
+		{[]string{"-tar-out", "-project", "p", "--", "-project", "q"}, "project", "p"},
+		{[]string{"-project", "p", "positional", "-op", "x"}, "op", ""},
+		{[]string{"--project=p"}, "project", "p"},
+		{[]string{"-full-argv", "abcdef012345"}, "full-argv", ""},
+	}
+	for _, c := range cases {
+		if got := flagValue(c.args, c.name); got != c.want {
+			t.Errorf("flagValue(%q, %q) = %q, want %q", c.args, c.name, got, c.want)
+		}
 	}
 }

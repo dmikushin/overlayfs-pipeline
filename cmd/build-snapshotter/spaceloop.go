@@ -238,20 +238,11 @@ func admissionKind(argv []string) string {
 	case "land", "exec":
 		return argv[0]
 	case "wtchain":
-		if flags := flagPairs(argv[1:]); flags["op"] == "ensure" && flags["name"] != "" {
+		if flags := parseFlags(argv[1:]); flags["op"] == "ensure" && flags["name"] != "" {
 			return "worktree"
 		}
 	}
 	return ""
-}
-
-// flagPairs reads "-flag value" pairs of a checked request up to "--".
-func flagPairs(args []string) map[string]string {
-	out := map[string]string{}
-	for i := 0; i+1 < len(args) && args[i] != "--"; i += 2 {
-		out[strings.TrimLeft(args[i], "-")] = args[i+1]
-	}
-	return out
 }
 
 // reservation: the largest measured write volume of the project's last jobs
