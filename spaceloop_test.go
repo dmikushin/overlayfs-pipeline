@@ -32,11 +32,12 @@ func (f *fakeFS) add(n int64) {
 func fakeLedger(f *fakeFS, warm uint64, order *[]string, frees map[string]int64) *spaceLedger {
 	l := newSpaceLedger()
 	l.measure = f.sample
-	l.devOf = func(string) uint64 { return 1 }
+	l.devOf = func(string, string) uint64 { return 1 }
+	l.defaultReserve = 1
 	l.warm = func(string, string) uint64 { return warm }
 	l.consumers = func(fsView, bool) string { return "/fake/filler 900 bytes" }
 	for _, name := range []string{"garbage", "caches", "dedup", "worktrees"} {
-		l.steps = append(l.steps, reclaimStep{name, func(context.Context, map[string]bool) error {
+		l.steps = append(l.steps, reclaimStep{name, func(context.Context) error {
 			*order = append(*order, name)
 			f.add(frees[name])
 			return nil
@@ -83,15 +84,15 @@ func TestSpaceReservationRefuses(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
-	j1, err := l.admit(ctx, "exec", "p")
+	j1, err := l.admit(ctx, "exec", "p", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	j2, err := l.admit(ctx, "exec", "p")
+	j2, err := l.admit(ctx, "exec", "p", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = l.admit(ctx, "exec", "p")
+	_, err = l.admit(ctx, "exec", "p", "")
 	if err == nil {
 		t.Fatal("third job admitted although free - 2 x reservations - E <= LOW")
 	}
@@ -103,10 +104,14 @@ func TestSpaceReservationRefuses(t *testing.T) {
 	if !strings.Contains(strings.Join(order, ","), "worktrees") {
 		t.Fatalf("refused before reclaim ran every step: %v", order)
 	}
-	l.release(j1)
-	l.release(j2)
-	if _, err := l.admit(ctx, "exec", "p"); err != nil {
-		t.Fatalf("after release (measured 0 bytes written) the job is refused: %v", err)
+	l.finish(j1, 10*mib)
+	l.finish(j2, 20*mib)
+	j, err := l.admit(ctx, "exec", "p", "")
+	if err != nil {
+		t.Fatalf("after release the job is refused: %v", err)
+	}
+	if j.reserve != 20*mib || j.basis != "measured" {
+		t.Fatalf("reservation %d (%s), want the largest measured peak 20 MiB", j.reserve, j.basis)
 	}
 }
 
@@ -119,7 +124,7 @@ func TestSpaceAdmitAfterReclaim(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
-	if _, err := l.admit(ctx, "land", "p"); err != nil {
+	if _, err := l.admit(ctx, "land", "p", ""); err != nil {
 		t.Fatalf("refused although garbage was reclaimable: %v", err)
 	}
 	if strings.Join(order, ",") != "garbage" {
@@ -135,7 +140,7 @@ func TestSpaceInodesNamed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
-	_, err := l.admit(ctx, "worktree", "p")
+	_, err := l.admit(ctx, "worktree", "p", "1/a")
 	if err == nil || !strings.Contains(err.Error(), "inode exhaustion") || !strings.Contains(err.Error(), "100 of 100000 inodes free") {
 		t.Fatalf("want an inode refusal, got %v", err)
 	}
@@ -161,19 +166,19 @@ func TestSpaceFuseMountLimit(t *testing.T) {
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.measure = func() spaceSample { s := f.sample(); s.FuseMounts, s.FuseMountMax = 10, 11; return s }
 	ctx := context.Background()
-	j, err := l.admit(ctx, "worktree", "p")
+	j, err := l.admit(ctx, "worktree", "p", "1/a")
 	if err != nil {
 		t.Fatalf("10 mounts of 11 refused: %v", err)
 	}
-	_, err = l.admit(ctx, "worktree", "p")
+	_, err = l.admit(ctx, "worktree", "p", "1/a")
 	if err == nil || !strings.Contains(err.Error(), "10 FUSE mounts are mounted and 2 worktree creates") || !strings.Contains(err.Error(), "mount_max=11") {
 		t.Fatalf("want a FUSE limit refusal, got %v", err)
 	}
 	if len(order) != 0 {
 		t.Fatalf("reclaim ran for a mount limit: %v", order)
 	}
-	l.release(j)
-	if _, err := l.admit(ctx, "exec", "p"); err != nil {
+	l.worktreeCreated(j, false)
+	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
 		t.Fatalf("an exec is not limited by FUSE mounts: %v", err)
 	}
 }
@@ -194,5 +199,132 @@ func TestSpaceResumeRate(t *testing.T) {
 	}
 	if !l.rateOK(now.Add(reclaimPeriod)) {
 		t.Fatal("still limited after P")
+	}
+}
+
+// A kind never measured, whose warm tree is unknown (0), reserves the
+// configured default: never 0 (with 0, any number of jobs fits).
+func TestSpaceDefaultReservation(t *testing.T) {
+	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	l.defaultReserve = 64 * mib
+	if r, basis := l.reservation("exec", "p"); r != 64*mib || basis != "default" {
+		t.Fatalf("reservation %d (%s), want the default 64 MiB", r, basis)
+	}
+	l.warm = func(string, string) uint64 { return 100 * mib }
+	if r, basis := l.reservation("exec", "p"); r != 100*mib || basis != "warm tree" {
+		t.Fatalf("reservation %d (%s), want the warm tree 100 MiB", r, basis)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reclaimOnTrigger(ctx, l)
+	l.warm = func(string, string) uint64 { return 0 }
+	admitted := 0
+	for range 150 {
+		if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
+			break
+		}
+		admitted++
+	}
+	// 900 - 50 (E) - 100 (LOW) = 750 MiB for 2 x 64 MiB each: 5 jobs.
+	if admitted != 5 {
+		t.Fatalf("%d of 150 jobs admitted with a 64 MiB default reservation, want 5", admitted)
+	}
+}
+
+// B3 as amended: memory short blocks admission exactly as bytes short.
+func TestSpaceMemoryAdmission(t *testing.T) {
+	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	l.defaultReserve = 64 * mib
+	headroom := uint64(300 * mib)
+	l.measure = func() spaceSample {
+		s := f.sample()
+		s.MemHeadroom, s.MemSource = headroom, "cgroup"
+		return s
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reclaimOnTrigger(ctx, l)
+	// 300 - 128 - 50 = 122 > 100: admitted; a second: 300 - 256 - 50 < 100.
+	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
+		t.Fatalf("first job refused: %v", err)
+	}
+	_, err := l.admit(ctx, "exec", "p", "")
+	if err == nil || !strings.Contains(err.Error(), "admission refused (memory)") || !strings.Contains(err.Error(), "headroom 314572800 bytes (cgroup)") {
+		t.Fatalf("want a memory refusal, got %v", err)
+	}
+	headroom = 900 * mib
+	l.measure = func() spaceSample {
+		s := f.sample()
+		s.MemHeadroom, s.MemSource, s.PSIMem = headroom, "cgroup", 35
+		return s
+	}
+	_, err = l.admit(ctx, "exec", "p", "")
+	if err == nil || !strings.Contains(err.Error(), "PSI memory some avg10=35.00") {
+		t.Fatalf("want a PSI refusal, got %v", err)
+	}
+}
+
+// A worktree stays booked after its create, until unregistered or gone from
+// the registry; a failed create releases at once.
+func TestSpaceWorktreeLifetime(t *testing.T) {
+	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	l.defaultReserve = 64 * mib
+	reg := map[string]bool{"1/a": true, "1/b": true}
+	l.registered = func(string) map[string]bool { return reg }
+	ctx := context.Background()
+	a, _ := l.admit(ctx, "worktree", "p", "1/a")
+	l.worktreeCreated(a, true)
+	b, _ := l.admit(ctx, "worktree", "p", "1/b")
+	l.worktreeCreated(b, true)
+	c, _ := l.admit(ctx, "worktree", "p", "1/c")
+	l.worktreeCreated(c, false)
+	l.observe(f.sample())
+	if booked, n := l.sums(1, nil); n != 2 || booked != 2*2*64*mib {
+		t.Fatalf("booked %d over %d jobs, want a and b at 2 x 64 MiB", booked, n)
+	}
+	l.noteUpper("p", "1/a", 200*mib)
+	if booked, _ := l.sums(1, nil); booked != 2*(200+64)*mib {
+		t.Fatalf("booked %d after a reported 200 MiB of upper", booked)
+	}
+	l.dropWorktree("p", "1/a")
+	delete(reg, "1/b")
+	l.observe(f.sample())
+	if _, n := l.sums(1, nil); n != 0 {
+		t.Fatalf("%d bookings left after unregister and registry loss", n)
+	}
+	if r, basis := l.reservation("worktree", "p"); r != 200*mib || basis != "measured" {
+		t.Fatalf("next worktree reserves %d (%s), want the reported 200 MiB", r, basis)
+	}
+}
+
+// S-3: while reclaim cuts a project's caches its new jobs wait; a project
+// with a live job keeps its caches.
+func TestSpaceCacheTrimExclusion(t *testing.T) {
+	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	ctx := context.Background()
+	if !l.beginTrim("p") {
+		t.Fatal("trim refused for an idle project")
+	}
+	got := make(chan error, 1)
+	go func() { _, err := l.admit(ctx, "exec", "p", ""); got <- err }()
+	select {
+	case err := <-got:
+		t.Fatalf("exec admitted (%v) while its caches are being cut", err)
+	case <-time.After(400 * time.Millisecond):
+	}
+	l.endTrim("p")
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+	if l.beginTrim("p") {
+		t.Fatal("trim allowed while the project has a live exec")
 	}
 }

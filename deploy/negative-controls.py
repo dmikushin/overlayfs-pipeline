@@ -420,12 +420,22 @@ MUTANTS = {
     'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
     'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
                                   ['go:TestSpaceReclaimOrder', 'spaceloop_unsaved_work']),
-    'sl_reservation_ignored': ('spaceloop.go', "kind: kind, project: project, reserve: reserve,", "kind: kind, project: project, reserve: 0,",
+    'sl_reservation_ignored': ('spaceloop.go', "kind: kind, project: project, key: key, reserve: reserve,", "kind: kind, project: project, key: key, reserve: 0,",
                                ['go:TestSpaceReservationRefuses', 'spaceloop_outside_writer']),
     'sl_inodes_unchecked': ('spaceloop.go', "\t\tif v.FreeInodes < ti.Critical+ti.Low+1 {", "\t\tif false {", ['go:TestSpaceInodesNamed', 'spaceloop_inodes']),
     'sl_fuse_limit_off': ('spaceloop.go', "\t\tif s.FuseMounts+creating > s.FuseMountMax {", "\t\tif false {",
                           ['go:TestSpaceFuseMountLimit', 'spaceloop_fuse_mount_limit']),
-    'sl_trash_not_reported': ('worktree.py', "            self.report_trash(name, rec.get('trash_bytes'))\n", "            pass\n", ['spaceloop_unsaved_work']),
+    'sl_trash_not_reported': ('worktree.py', "            self.report_bytes(name, 'trash-bytes', rec.get('trash_bytes'))\n", "", ['spaceloop_unsaved_work']),
+    # Review of df704a897a3e (glm-5.3): per-job cgroups, never-0 reservations, worktree lifetime booking, memory
+    # admission, cache trim exclusion, per-cache soft_bytes.
+    'sl_no_job_cgroup': ('daemon.go', "\t\tcmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd\n", "\t\t_ = jobCg.fd\n", ['spaceloop_job_bound']),
+    'sl_default_zero': ('spaceloop.go', "\treturn max(l.defaultReserve, 1), \"default\"", "\treturn 0, \"default\"", ['go:TestSpaceDefaultReservation']),
+    'sl_worktree_released_at_create': ('spaceloop.go', "\tif ok {\n\t\tj.created = true\n", "\tif ok {\n\t\tdelete(l.live, j.id)\n",
+                                       ['go:TestSpaceWorktreeLifetime', 'spaceloop_unsaved_work']),
+    'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < booked+tb.Critical+tb.Low+1 {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
+                               ['go:TestSpaceMemoryAdmission']),
+    'sl_trim_no_exclusion': ('spaceloop.go', " && l.rateOK(now) && !l.trimming[project] {", " && l.rateOK(now) {", ['go:TestSpaceCacheTrimExclusion']),
+    'sl_cache_soft_default_off': ('project.go', "\tc.SoftBytes = defaultCacheSoftBytes\n", "\tc.SoftBytes = 0\n", ['spaceloop_cache_trim']),
 }
 
 

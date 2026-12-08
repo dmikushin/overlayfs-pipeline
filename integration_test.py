@@ -39,6 +39,11 @@ def client_form(args):
         return not {'-apply', '-everything'} & set(args)
     return args[0] in CLIENT_COMMANDS
 servers = []
+# Every daemon runs in a delegated cgroup of its own (ENGINE-GOALS B3 (a):
+# landings and execs run in per-job cgroups below it), as the unit's
+# Delegate=yes gives the service; systemd-run --scope execs the command
+# itself, so the Popen pid is the daemon's.
+DELEGATED = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes']
 
 
 class Pipeline:
@@ -84,7 +89,7 @@ class Pipeline:
         server = [binary, 'serve', '-config', self.config]
         if via_daemon:
             self.control.parent.mkdir(exist_ok=True)
-            server = [binary, 'daemon', '-config', self.config]
+            server = DELEGATED + [binary, 'daemon', '-config', self.config]
         with open(self.serve_err, 'a') as err:
             self.plugin = subprocess.Popen(server, stderr=err, env=dict(os.environ, **env))
         servers.append(self.plugin)
@@ -747,7 +752,7 @@ class Daemon:
         self.err = p.root / 'daemon.err'
         listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
         with open(self.err, 'a') as err:
-            self.proc = subprocess.Popen([bs, 'daemon', '-config', p.config], stderr=err,
+            self.proc = subprocess.Popen(DELEGATED + [bs, 'daemon', '-config', p.config], stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
@@ -1668,7 +1673,7 @@ def review_r6_daemon_lifetime(tmp):
     f.d.control.unlink(missing_ok=True)
     err = f.tmp / 'daemon-emfile.err'
     with open(err, 'w') as out:
-        daemon = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config], stderr=out,
+        daemon = subprocess.Popen(DELEGATED + [f.bs, 'daemon', '-config', f.p.config], stderr=out,
                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
     servers.append(daemon)
     wait_for(lambda: 'daemon listening' in err.read_text(), 'daemon did not listen')
@@ -3295,7 +3300,7 @@ def review_p4_daemon_signals(tmp):
     (p.root / 'run-control').mkdir(exist_ok=True)
     out = p.root / 'daemon.out'
     with open(out, 'w') as o, open(os.devnull) as null:
-        d = subprocess.Popen([binary, 'daemon', '-config', p.config], stdin=null, stdout=o, stderr=o, start_new_session=True)
+        d = subprocess.Popen(DELEGATED + [binary, 'daemon', '-config', p.config], stdin=null, stdout=o, stderr=o, start_new_session=True)
     servers.append(d)
     wait_for(lambda: 'daemon listening' in out.read_text(), 'daemon did not listen', 10)
     d.send_signal(signal.SIGHUP)
@@ -3663,7 +3668,7 @@ def review_v1_writable_mounts(tmp):
     allowed.mkdir()
     p = Pipeline(Path(tmp) / 'pipe', projects=Path(tmp) / 'pipe' / 'projects', project_path=tmp, allowed_mount=allowed)
     (p.root / 'run-control').mkdir(exist_ok=True)
-    r = subprocess.run([binary, 'daemon', '-config', p.config], env=p.env, text=True, capture_output=True, timeout=20)
+    r = subprocess.run(DELEGATED + [binary, 'daemon', '-config', p.config], env=p.env, text=True, capture_output=True, timeout=20)
     assert r.returncode == 2 and 'allowed_mounts' in r.stderr and str(allowed) in r.stderr, (r.returncode, r.stderr[-400:])
     f = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount='/dev')  # root-owned, but /dev/shm in it is not
     mine = f.tmp / 'mine'
@@ -4033,11 +4038,12 @@ class WorktreeFixture:
     """A pipeline with worktree_layers and a daemon; project `wp` declares only
     `worktree:`; the user's repository is the project's source."""
 
-    def __init__(self, tmp, name='wp', layers=True, yml_extra=''):
+    def __init__(self, tmp, name='wp', layers=True, yml_extra='', **settings):
         self.tmp = Path(tmp)
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
-        settings = {'worktree_layers': self.tmp / 'layers'} if layers else {}
+        if layers:
+            settings['worktree_layers'] = self.tmp / 'layers'
         self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
         self.d = Daemon(self.p, self.bs)
         self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
@@ -7508,7 +7514,7 @@ def review_r7_recovery_kill_points(tmp):
     policy_project(f, 'u', 'unless-stopped')
     for step in ('record', 'reset', 'quota', 'id'):
         lose_store(f, [f.warm, f.tmp / 'warm-u'])
-        proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
+        proc = subprocess.run(DELEGATED + [f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
                               capture_output=True, text=True, timeout=60)
         assert proc.returncode == -9, (step, proc.returncode, proc.stderr[-300:])
         restart_daemon(f)
@@ -7932,20 +7938,23 @@ def spaceloop_reclaim_idle(tmp):
 def spaceloop_outside_writer(tmp):
     """B3: an outside writer fills the filesystem: a new exec is refused (75) with the measured numbers and the largest
     consumer named, while the admitted exec's reservation stays writable."""
-    fs = SmallFS(tmp, '400m')
+    fs = SmallFS(tmp, '1g')
     try:
-        f = project_fixture(fs.path, maintenance_every=1000)
+        f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
         io = f.io()
-        # A first exec writes 30 MiB and stays past one sample (S = 5 s): the measured volume becomes the reservation.
-        good(f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 30M /dev/zero > big; sleep 6'))
+        # A first exec writes 30 MiB: its cgroup's memory.peak becomes the reservation of the next.
+        good(f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 30M /dev/zero > big'))
         held = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec',
                           f'touch {io}/held.started; while [ ! -e {io}/held ]; do sleep 0.05; done; head -c 30M /dev/zero > big; echo wrote > {io}/held.done',
                           background=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         servers.append(held)
         wait_for(lambda: (io / 'held.started').exists() or held.poll() is not None, 'the held exec did not start', 30)
         assert held.poll() is None, held.communicate()
-        # Room for the held job's reservation (2 x 30 MiB) but not for a second one: free = LOW + E + 90 MiB.
-        free = fs.fill_to(fs.low + fs.e + (90 << 20))
+        jobs = [j for j in (f.p.status()['space']['jobs'] or []) if j['Kind'] == 'exec']
+        assert len(jobs) == 1 and jobs[0]['Basis'] == 'measured' and jobs[0]['Reserve'] >= 30 << 20, jobs
+        reserve = jobs[0]['Reserve']
+        # Room for the held job's 2 x reservation, not for another: free = LOW + E + 3 x reservation.
+        free = fs.fill_to(fs.low + fs.e + 3 * reserve)
         r = f.d.client('exec', '-project', 'p', '--', 'true')
         assert r.returncode == 75, (r.returncode, r.stderr[-600:])
         for text in ('admission refused (space)', 'reserves', '(measured)', 'over 2 jobs', f'LOW={fs.low}', 'largest consumers:', str(fs.path / 'filler')):
@@ -7961,11 +7970,65 @@ def spaceloop_outside_writer(tmp):
 
 
 @scenario
-def spaceloop_inodes(tmp):
-    """B1/B7: inode exhaustion with bytes free refuses an exec naming inode exhaustion."""
-    fs = SmallFS(tmp, '400m', inodes=20000)
+def spaceloop_job_bound(tmp):
+    """B3 (a): an exec runs in its own cgroup with memory.max = Q x reservation; writing past it ends the exec with
+    "exceeded its space reservation N", and the filesystem does not fill."""
+    fs = SmallFS(tmp, '600m')
+    try:
+        f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
+        before = fs.free()
+        r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'cat /proc/self/cgroup >&2; head -c 400M /dev/zero > big')
+        assert r.returncode != 0 and f'exceeded its space reservation {128 << 20}' in r.stderr and f'memory.max={256 << 20}' in r.stderr, \
+            (r.returncode, r.stderr[-800:])
+        assert re.search(r'/job-[0-9]+-[0-9]+$', r.stderr, re.M), r.stderr[-800:]
+        wait_for(lambda: fs.free() > before - (16 << 20), f'free {fs.free()} stayed below {before}: the bound let it write', 15)
+        print(f'PASS: {r.stderr.strip().splitlines()[-1][-300:]}', flush=True)
+        # Not retried; the next exec reserves the killed one's measured peak (the bound it hit), so it gets Q x that.
+        r = f.d.client('exec', '-project', 'p', '--', 'true')
+        m = re.search(r'reserves ([0-9]+) bytes \(measured\)', r.stderr)
+        assert r.returncode == 75 and m and int(m.group(1)) > 200 << 20, (r.returncode, r.stderr[-600:])
+        print(f'PASS: the next exec reserves the measured {m.group(1)} bytes and does not fit this filesystem', flush=True)
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_cache_trim(tmp):
+    """B4 (2): a cache volume declared {path, soft_bytes} is cut back to its soft size, least recently used first, when
+    the filesystem is short and no garbage is left; the default soft size (10 GiB) keeps the other cache whole."""
+    fs = SmallFS(tmp, '400m')
     try:
         f = project_fixture(fs.path, maintenance_every=1000)
+        junk = f.tmp / 'junk-cache'
+        file, path = f.yml('p')
+        file.write_text(file.read_text().replace('  caches:\n', f'  caches:\n    junk:\n      path: {junk}\n      soft_bytes: 8M\n', 1))
+        good(f.d.client('up', '-f', str(file)))
+        assert junk.is_dir()
+        now = time.time()
+        for i in range(15):
+            (junk / f'e{i:02}').write_bytes(b'j' * (6 << 20))
+            os.utime(junk / f'e{i:02}', (now - 1000 + i, now - 1000 + i))
+        (f.io() / 'keep').write_bytes(b'k' * (1 << 20))
+        fs.fill_to(fs.e + (2 << 20))
+        wait_for(lambda: fs.free() >= fs.high, f'free stayed {fs.free()} < HIGH {fs.high}', 30)
+        left = sorted(p.name for p in junk.iterdir())
+        assert left == ['e14'], left
+        assert (f.io() / 'keep').exists()
+        steps = [r['step'] for r in audit_lines(f, 'reclaim step')]
+        assert steps[:2] == ['garbage', 'caches'] and 'worktrees' not in steps, steps
+        print(f'PASS: junk cut to {left} (soft_bytes 8M, oldest first), testio kept, steps {steps}', flush=True)
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_inodes(tmp):
+    """B1/B7: inode exhaustion with bytes free refuses an exec naming inode exhaustion."""
+    fs = SmallFS(tmp, '600m', inodes=20000)
+    try:
+        f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
         good(f.d.client('exec', '-project', 'p', '--', 'true'))
         fs.fill_inodes_to(fs.low_inodes + fs.low_inodes // 2 - 100)
         assert fs.free() > fs.high, fs.free()
@@ -7984,8 +8047,12 @@ def spaceloop_unsaved_work(tmp):
     (named for its owner), and a worktree's uncommitted file survives."""
     fs = SmallFS(tmp, '600m')
     try:
-        f = WorktreeFixture(fs.path)
+        f = WorktreeFixture(fs.path, default_reservation_bytes=64 << 20)
         f.wt('create', 'a')
+        key = f'{os.getuid()}/a'
+        booked = [j for j in (f.p.status()['space']['jobs'] or []) if j['Kind'] == 'worktree']
+        assert [j['Key'] for j in booked] == [key], booked
+        print(f'PASS: worktree a stays booked after its create: {booked}', flush=True)
         (f.path('a') / 'unsaved.txt').write_text('uncommitted work\n')
         (f.path('a') / 'scratch.bin').write_bytes(b'x' * (1 << 20))
         (f.path('a') / 'scratch.bin').unlink()  # kept in the worktree's trash (R6)
@@ -8013,6 +8080,8 @@ def spaceloop_unsaved_work(tmp):
         assert f.status('a').get('name', 'a') == 'a'
         print(f'PASS: reclaim ran {steps}; worktree a kept with its uncommitted file', flush=True)
         f.wt('remove', '--discard', 'a')
+        assert not [j for j in (f.p.status()['space']['jobs'] or []) if j['Kind'] == 'worktree']
+        print('PASS: its booking ends when it is removed', flush=True)
         f.d.stop()
     finally:
         fs.umount()

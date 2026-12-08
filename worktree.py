@@ -2500,16 +2500,17 @@ class Client:
                 os.close(reaper)
         return out
 
-    def report_trash(self, name, nbytes):
-        """Tell the service how many bytes the worktree's trash holds (the
-        service cannot read the upper): its space ledger shows them in status
-        and counts the worktree as holding work. A failed report is audited."""
+    def report_bytes(self, name, event, nbytes):
+        """Tell the service how many bytes the worktree's trash or upper holds
+        (the service cannot read the upper): its space ledger books the
+        worktree by its upper bytes, counts trash as work and shows both in
+        status. A failed report is audited."""
         if nbytes is None:
             return
         try:
-            self.svc('event', name=name, event='trash-bytes', bytes=str(nbytes))
+            self.svc('event', name=name, event=event, bytes=str(nbytes))
         except (WtError, Refusal) as e:
-            self.audit('trash-report-failed', name=name, error=str(e))
+            self.audit('bytes-report-failed', name=name, event=event, error=str(e))
 
     def reap_one(self, name, hours, apply):
         if apply:
@@ -2517,7 +2518,8 @@ class Client:
             self.forward_evictions(name)
         rec = self.status(name)
         if apply:
-            self.report_trash(name, rec.get('trash_bytes'))
+            self.report_bytes(name, 'trash-bytes', rec.get('trash_bytes'))
+            self.report_bytes(name, 'upper-bytes', rec.get('upper_bytes'))
         wt, health = rec['worktree'], rec['health']
         action = None
         if health.startswith('broken') or health.startswith('orphaned'):

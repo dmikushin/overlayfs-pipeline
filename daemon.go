@@ -273,6 +273,12 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
+	// B3 (a): the daemon moves into <its cgroup>/daemon before it starts any
+	// child, so every landing and exec can run in a bounded cgroup of its own.
+	theCgroups = setupJobCgroups()
+	if theCgroups.err != nil {
+		logger.Error("landings and execs will be refused", "error", theCgroups.err)
+	}
 	// R7: a lost store is recovered before any client is served.
 	if err := recoverStore(cfg); err != nil {
 		return fmt.Errorf("daemon: store recovery: %w", err)
@@ -322,7 +328,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
-	theLedger = startSpaceLoop(ctx, cfg, self)
+	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
 	sweepExecDirs(cfg)
@@ -556,25 +562,44 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 			return
 		}
 	}
-	// A client's report of its worktree's trash bytes (it alone can read its
-	// upper) goes into the ledger, shown by status.
+	// A client's report of its worktree's trash and upper bytes (it alone can
+	// read its upper) goes into the ledger, shown by status.
 	// (Flags read pairwise: flagValue would take the value "event" of -op
 	// for the flag -event.)
-	if flags := flagPairs(req.Argv[1:]); req.Argv[0] == "wtchain" && flags["op"] == "event" && flags["event"] == "trash-bytes" && theLedger != nil {
+	flags := flagPairs(req.Argv[1:])
+	worktreeKey := fmt.Sprintf("%d/%s", cred.Uid, flags["name"])
+	if req.Argv[0] == "wtchain" && flags["op"] == "event" && theLedger != nil {
 		if n, err := strconv.ParseUint(flags["bytes"], 10, 64); err == nil {
-			theLedger.noteTrash(flags["project"], fmt.Sprintf("%d/%s", cred.Uid, flags["name"]), n)
+			switch flags["event"] {
+			case "trash-bytes":
+				theLedger.noteTrash(flags["project"], worktreeKey, n)
+			case "upper-bytes":
+				theLedger.noteUpper(flags["project"], worktreeKey, n)
+			}
 		}
 	}
 	// B3: landings, execs and worktree creates are admitted against the
-	// ledger; the reservation is held until the request ends.
-	if kind := admissionKind(req.Argv); kind != "" && theLedger != nil {
-		job, err := theLedger.admit(ctx, kind, flagValue(req.Argv[1:], "project"))
+	// ledger. A landing or exec runs in its own cgroup bounded by Q x its
+	// reservation and is measured by that cgroup's memory.peak; a worktree
+	// stays booked from its create until it is unregistered.
+	kind := admissionKind(req.Argv)
+	var job *spaceJob
+	var jobCg *jobCgroup
+	if kind != "" && theLedger != nil {
+		var err error
+		job, err = theLedger.admit(ctx, kind, flags["project"], worktreeKey)
+		if err == nil && kind != "worktree" {
+			jobCg, err = theCgroups.create(job.id, reservationFactor*job.reserve)
+			if err != nil {
+				theLedger.finish(job, 0)
+				err = refusal{fmt.Errorf("admission refused (enforcement): %w", err)}
+			}
+		}
 		if err != nil {
 			log.Warn("client request refused: space", "argv", req.Argv, "error", err)
 			reply(controlReply{Exit: exitTempfail, Error: err.Error()})
 			return
 		}
-		defer theLedger.release(job)
 	}
 	// The request runs under its own supervisor (a child subreaper), which
 	// accounts for every descendant and leaves none behind; it gets
@@ -588,6 +613,23 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	if jobCg != nil {
+		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd
+	}
+	// The job's reservation ends with the request, measured by its cgroup.
+	jobEnded := func(ok bool) (peak, oomKills uint64) {
+		switch {
+		case job == nil:
+		case jobCg != nil:
+			peak, oomKills = jobCg.finish()
+			theLedger.finish(job, peak)
+		default:
+			theLedger.worktreeCreated(job, ok)
+		}
+		job = nil
+		return peak, oomKills
+	}
+	defer jobEnded(false)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := cmd.Start(); err != nil {
@@ -627,8 +669,24 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		code = 128 + int(status.Signal())
 	}
-	log.Info("client request finished", "argv", req.Argv, "exit", code)
-	reply(controlReply{Exit: code})
+	limit := uint64(0)
+	if jobCg != nil {
+		limit = jobCg.limit
+	}
+	if peak, kills := jobEnded(code == 0); kills != 0 {
+		// B3 (a): not retried automatically; the next reservation of this
+		// kind is the measured peak, so a retry gets Q times more.
+		msg := fmt.Sprintf("exceeded its space reservation %d (memory.max=%d of its cgroup: what it wrote to tmpfs and its processes' memory; %d OOM events)",
+			limit/reservationFactor, limit, kills)
+		log.Warn("client request exceeded its space reservation", "argv", req.Argv, "memory_max", limit, "memory_peak", peak, "oom_kills", kills)
+		reply(controlReply{Exit: max(code, 1), Error: msg})
+	} else {
+		log.Info("client request finished", "argv", req.Argv, "exit", code, "memory_max", limit, "memory_peak", peak)
+		reply(controlReply{Exit: code})
+	}
+	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
+		theLedger.dropWorktree(flags["project"], worktreeKey)
+	}
 	if req.Argv[0] == "up" && code == 0 {
 		// An operator's up may have re-seeded a project whose automatic
 		// re-seed failed: its gate goes once its generation exists.
