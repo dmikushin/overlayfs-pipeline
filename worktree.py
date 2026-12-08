@@ -1458,7 +1458,33 @@ class Chain:
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
                  'store_losses': self.store_losses, 'project_state': self.project_state,
                  'test_free_bytes': self.test_free_bytes,
-                 'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes}]
+                 'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes,
+                 'trash_bytes': {k: e['trash_bytes'] for k, e in self.registry().items() if 'trash_bytes' in e}}]
+
+    def op_trashbytes(self, args):
+        """The caller's report of its worktree NAME's trash bytes (apparent
+        size, the unit of trash_max), the client event trash-bytes (which the
+        daemon's space ledger also consumes): recorded in the registry,
+        returned by info and list."""
+        try:
+            n = int(args.bytes)
+        except (TypeError, ValueError):
+            raise WtError(f'trash-bytes: -bytes {args.bytes!r} is not a byte count')
+        fs = os.statvfs(self.mount_root)
+        if not 0 <= n <= fs.f_blocks * fs.f_frsize:
+            raise WtError(f'trash-bytes: -bytes {n} is not a byte count of a trash on {self.mount_root} '
+                          f'(0 .. {fs.f_blocks * fs.f_frsize}, the filesystem size)')
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            key = f'{self.uid}/{args.name}'
+            if key not in reg:
+                raise WtError(f'trash-bytes: worktree {args.name} of uid {self.uid} is not registered')
+            reg[key].update(trash_bytes=n, trash_seen=datetime.datetime.now().isoformat(timespec='seconds'))
+            write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
+            return [reg[key]]
+        finally:
+            os.close(fd)
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1599,7 +1625,8 @@ class Chain:
             raise WtError(f'worktree {name} of uid {self.uid} is registered on chain '
                           f'{held["chain"]}; unregister it first')
         reg = self.registry()
-        reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
+        reg[key] = {**{k: v for k, v in reg.get(key, {}).items() if k in ('trash_bytes', 'trash_seen')},
+                    'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
         if uppers:
             # Where the owner keeps this worktree's upper: its reaper pass
@@ -2351,6 +2378,7 @@ def service_main(argv):
     ap.add_argument('--names')
     ap.add_argument('--failed')
     ap.add_argument('--at')
+    ap.add_argument('--bytes')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -3502,14 +3530,17 @@ class Client:
         return (time.time() - newest) / 3600
 
     def trash_entries(self, name):
-        """(removal time ns, path, file) of every file kept in the trash,
-        newest first."""
+        """(sequence, path, file) of every file kept in the trash, newest
+        first. The mount numbers its entries <ns>-<seq> with a sequence
+        that only grows (across remounts too); the wall-clock ns part could
+        step backwards, so it does not order versions."""
         top = os.path.join(self.upper_dir(name), 'trash')
         out = []
         if not os.path.isdir(top):
             return out
         for stamp in os.listdir(top):
-            ns = int(stamp.split('-', 1)[0]) if stamp.split('-', 1)[0].isdigit() else 0
+            tail = stamp.split('-', 1)[1] if '-' in stamp else ''
+            ns = int(tail) if tail.isdigit() else -1
             base = os.path.join(top, stamp)
             for dirpath, _, filenames in os.walk(base):
                 for n in filenames:
@@ -3575,17 +3606,24 @@ class Client:
         self.audit('orphan-discarded', orphan=orphan)
 
     @holding_name_lock(60)
-    def undelete(self, name, paths, orphan=None):
+    def undelete(self, name, paths, orphan=None, version=1):
         """Restore files removed through the mount from the trash: the newest
         kept version of each PATH (all paths when none given) that is not in
-        the worktree now, written through the mount. With ORPHAN, from that
-        parked orphan instead (its upper's files, then its trash)."""
+        the worktree now, written through the mount; with VERSION N the N-th
+        newest (`: > f; rm f` keeps the content before the truncation as
+        version 2). With ORPHAN, from that parked orphan instead (its upper's
+        files, then its trash)."""
         wt = self.wt_path(name)
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `worktree recover {name}` first')
-        done, seen, refused = [], set(), []
+        if version < 1:
+            raise WtError(f'--version {version}: versions count from 1 (the newest)')
+        done, seen, refused, older = [], set(), [], {}
         for ns, rel, full in (self.orphan_entries(orphan) if orphan else self.trash_entries(name)):
             if rel in seen or (paths and rel not in paths):
+                continue
+            older[rel] = older.get(rel, 0) + 1
+            if older[rel] < version:
                 continue
             seen.add(rel)
             # Every component below the worktree root is opened without
@@ -3618,13 +3656,17 @@ class Client:
             finally:
                 os.close(d)
             done.append(rel)
-        missing = sorted(set(paths) - seen) if paths else []
+        short = sorted(r for r in older if r not in seen)
+        missing = sorted(set(paths) - seen - set(short)) if paths else []
         self.audit('undelete', name=name, restored=done, not_in_trash=missing, refused=refused,
                    **({'orphan': orphan} if orphan else {}))
         if refused:
             raise WtError(f'refused (a symlink or a missing directory in the path): {refused}; restored {len(done)}')
         if missing:
             raise WtError(f'not in the trash of {name}: {missing}; restored {len(done)}')
+        if short:
+            raise WtError(f'fewer than {version} kept versions in the trash of {name}: '
+                          f'{[f"{r} ({older[r]})" for r in short]}; restored {len(done)}')
         return done
 
     def expire_trash(self, name, hours):
@@ -3641,7 +3683,20 @@ class Client:
                 for ns, rel, full in [(0, os.path.relpath(os.path.join(d, n), os.path.join(top, stamp)), None)
                                       for d, _, fs in os.walk(os.path.join(top, stamp)) for n in fs]:
                     gone.append(rel)
-                shutil.rmtree(os.path.join(top, stamp), ignore_errors=True)
+                entry = os.path.join(top, stamp)
+                before = file_bytes(entry)
+                shutil.rmtree(entry, ignore_errors=True)
+                # The mount owns the trash accounting (trash_max): it consumes
+                # the bytes reported here at its next keep, so expired entries
+                # stop counting and are not "evicted" again.
+                # One report per file, written whole and renamed into
+                # place: the mount never reads half a report or loses one.
+                reports = f'{top}.expired.d'
+                os.makedirs(reports, mode=0o700, exist_ok=True)
+                part = os.path.join(reports, f'.{stamp}.part')
+                with open(part, 'w') as fh:
+                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\n')
+                os.rename(part, os.path.join(reports, stamp))
         if gone:
             self.audit('trash-expired', name=name, paths=gone[:50], count=len(gone))
         return gone
@@ -4076,10 +4131,28 @@ class Client:
                     continue
         return out
 
+    def report_trash(self, name):
+        """Report NAME's trash bytes to the service when they changed since
+        the last report (the service's record is the space ledger's source)."""
+        n = file_bytes(os.path.join(self.upper_dir(name), 'trash'))
+        mark = os.path.join(self.upper_dir(name), 'trash.reported')
+        try:
+            if open(mark).read().strip() == str(n):
+                return
+        except OSError:
+            pass
+        try:
+            self.svc('event', name=name, event='trash-bytes', bytes=str(n))
+        except WtError as e:
+            print(f'worktree: reporting the trash bytes of {name} to the service failed: {e}', file=sys.stderr)
+            return
+        with open(mark, 'w') as fh:
+            fh.write(f'{n}\n')
+
     def forward_evictions(self, name):
         """Evictions the mount made to stay within trash_max (its trash.log):
-        recorded in the service's log (the record) and the caller's audit log,
-        then the log is cleared."""
+        recorded in the service's log (the record) and the caller's audit log;
+        refusals (ENOSPC) only in the audit log; then the log is cleared."""
         log = os.path.join(self.upper_dir(name), 'trash.log')
         if not os.path.exists(log):
             return
@@ -4087,6 +4160,11 @@ class Client:
             try:
                 ev = json.loads(line)
             except ValueError:
+                continue
+            if 'evicted' not in ev:
+                # A removal the mount refused (ENOSPC, the trash full of
+                # precious entries): the caller's record, not an eviction.
+                self.audit('trash-refused' if 'refused' in ev else 'trash-log', name=name, **ev)
                 continue
             self.audit('trash-evicted', name=name, **ev)
             try:
@@ -4111,6 +4189,8 @@ class Client:
                 if only is not None and name not in only:
                     continue  # another repository's (reap_owner)
                 wt = self.wt_path(name)
+                if apply:
+                    self.report_trash(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
                 if self.report_invalid_name(name, out):
@@ -5961,6 +6041,19 @@ def write_json_text(path, text):
     os.rename(tmp, path)
 
 
+def file_bytes(path):
+    """Apparent bytes (st_size) of the files below PATH: the unit of the
+    mount's trash accounting."""
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for fn in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
 def dir_bytes(path):
     total = 0
     for dirpath, _, filenames in os.walk(path):
@@ -6064,6 +6157,7 @@ def client_main(argv):
     p.add_argument('--mounts-only', action='store_true', help='only remount gone or dead mounts (cheap; every 60 s)')
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p.add_argument('--orphan', help='restore from this parked orphan (worktree ls) instead of the trash')
+    p.add_argument('--version', type=int, default=1, help='restore the N-th newest kept version (default 1: the newest)')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
@@ -6202,7 +6296,7 @@ def client_main(argv):
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'undelete':
-            for rel in c.undelete(args.name, args.paths, orphan=args.orphan):
+            for rel in c.undelete(args.name, args.paths, orphan=args.orphan, version=args.version):
                 print(rel)
             return 0
         elif args.cmd == 'orphan-discard':

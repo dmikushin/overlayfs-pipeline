@@ -688,6 +688,20 @@ MUTANTS = {
     'gs_restore_at_ignored': ('worktree.py', "            if args.at:\n                picked", "            if False:\n                picked", ['review_gs_restore_at']),
     'gs_entries_not_listed': ('worktree.py', "        if info:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", "        if False:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", ['review_gs_restore_at']),
     'gs_entry_pid_not_recorded': ('worktree.py', "'uid': self.uid, 'pid': self.peer_pid, 'refs'", "'uid': self.uid, 'refs'", ['review_gs_restore_at']),
+    # Red-team 9 (trash bound): never silent, tracked changed files never evicted, one accounting, versions.
+    'trash_expiry_not_reported': ('worktree.py', "                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\\n')", "                    pass", ['review_trash_c_expiry_accounted']),
+    'trash_version_ignored': ('worktree.py', "            if older[rel] < version:", "            if False:", ['review_trash_d_undelete_version']),
+    'trash_bytes_not_reported': ('worktree.py', "                if apply:\n                    self.report_trash(name)\n", "", ['review_trash_e_bytes_reported']),
+    # Trash review round 2 (TR-1..TR-4, (b)).
+    'b_order_by_clock': ('worktree.py', "            tail = stamp.split('-', 1)[1] if '-' in stamp else ''", "            tail = stamp.split('-', 1)[0]", ['review_trash_g_order_and_seen']),
+    'tr4_seen_unvalidated': ('worktree.py', "        if not 0 <= n <= fs.f_blocks * fs.f_frsize:", "        if False:", ['review_trash_g_order_and_seen']),
+    # Trash under the fork's content rule (fork 0b11d53a8dab): only entries whose content is in git are evicted.
+    'trash_evict_precious': ('third_party/fuse-overlayfs/src/overlay.rs', "            .filter(|(_, e)| e.class == Some(TrashClass::InGit))", "            .filter(|(_, e)| e.class.is_some())", ['review_trash_b_tracked_kept', 'review_e1_trash']),
+    'trash_evict_newest_first': ('third_party/fuse-overlayfs/src/overlay.rs', "            .min_by(|a, b| stamp_order(a.0, b.0))", "            .max_by(|a, b| stamp_order(a.0, b.0))", ['review_e1_trash']),
+    'trash_oversize_dropped_silently': ('third_party/fuse-overlayfs/src/overlay.rs', "                    trash_log_refused(trash, &plan.rel, plan.size, max, &kept);\n                    drop(guard);\n                    // Content may have been committed since: check again.\n                    self.trash_wake(true);\n                    return Err(libc::ENOSPC);", "                    drop(guard);\n                    return Ok(Staged { plan, stamp: None });", ['review_trash_a_oversize_refused']),
+    'trash_lone_oversize_refused': ('third_party/fuse-overlayfs/src/overlay.rs', "|k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;", "|k: &TrashHolding| k.fixed_bytes() + plan.size <= max;", ['review_e1_trash']),
+    'trash_expiry_not_consumed': ('third_party/fuse-overlayfs/src/overlay.rs', "            trash_consume_expired(trash, entries);\n", "", ['review_trash_c_expiry_accounted']),
+    'trash_refusal_forwarded_as_eviction': ('worktree.py', "            if 'evicted' not in ev:\n", "            if False:\n", ['review_e1_trash']),
 }
 
 

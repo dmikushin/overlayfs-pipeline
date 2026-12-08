@@ -41,7 +41,7 @@ var (
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
 	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event|seen|stale|gitstate|gitread|gitinfo)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale|gitstate|gitread|gitinfo|shadowgc)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale|gitstate|gitread|gitinfo|shadowgc|trashbytes)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
@@ -168,7 +168,13 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 		uid := os.Getenv(peerUIDEnv)
 		logger.Info("worktree client event", "project", name, "peer_uid", uid, "name", wtName, "event", event,
 			"entry", entry, "bytes", bytes)
-		return nil
+		if event != "trash-bytes" {
+			return nil
+		}
+		// The trash bytes are also recorded per worktree by the service
+		// (info and list return them): the one report of slices trash and
+		// spaceloop.
+		op = "trashbytes"
 	}
 	p, err := loadProject(cfg, name)
 	if err != nil {
@@ -180,7 +186,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 		}
 		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
 	}
-	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers, at)
+	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers, at, bytes)
 	if err != nil {
 		return err
 	}
@@ -211,7 +217,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 
 // wtchainCommand is `worktree.py service OP` for project P with the
 // project's settings in the environment (the last entry is WTP_PEER_UID).
-func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, apply bool, uppers, at string) (*exec.Cmd, error) {
+func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, apply bool, uppers, at, bytes string) (*exec.Cmd, error) {
 	name, w := p.name, p.file.Worktree
 	script, err := worktreeScript()
 	if err != nil {
@@ -241,7 +247,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	if uppers != "" && (!uppersPath.MatchString(uppers) || strings.Contains(uppers, "/../") || strings.HasSuffix(uppers, "/..")) {
 		return nil, usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
 	}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}, {"--at", at}} {
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}, {"--at", at}, {"--bytes", bytes}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}

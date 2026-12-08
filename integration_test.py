@@ -7,6 +7,7 @@ Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
+import errno
 import re
 import shlex
 import fcntl
@@ -9063,21 +9064,25 @@ def reaper_locks(tmp):
 
 @scenario
 def trash_bounds_and_safety(tmp):
-    """Review T1-T7: the trash is bounded (oldest evicted, audited); a removal whose copy cannot be kept is refused; a shrinking truncation keeps the old content; undelete never follows a symlink out of the worktree; unexpired trash and per-worktree refs are work; a reaper killed while frozen or while deleting is undone or finished by the next."""
+    """Review T1-T7: the trash is bounded (entries whose content is in git evicted, audited); a removal whose copy cannot be kept is refused; a shrinking truncation keeps the old content; undelete never follows a symlink out of the worktree; unexpired trash and per-worktree refs are work; a reaper killed while frozen or while deleting is undone or finished by the next."""
     f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n  trash_max_bytes: 20000000\n')
     try:
         f.wt('create', 't')
         w = f.path('t')
         trash = f.uppers / 't/trash'
+        for i in range(6):  # committed: content in git, so evictable
+            (w / f'big{i}').write_bytes(bytes([i]) * (8 << 20))
+        f.git(w, 'add', *[f'big{i}' for i in range(6)])
+        f.git(w, 'commit', '-qm', 'big')
         for i in range(6):
-            (w / f'big{i}').write_bytes(b'\0' * (8 << 20))
             os.remove(w / f'big{i}')
+            wait_classified(trash)
         kept = sum(p.stat().st_size for p in trash.rglob('*') if p.is_file())
         assert kept <= 20000000, kept
         f.wt('reap', '--apply')
         ev = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines() if '"trash-evicted"' in l]
         assert len(ev) >= 4, ev
-        print(f'PASS: T1: 48 MiB removed, the trash holds {kept} bytes (cap 20 MB), {len(ev)} evictions audited', flush=True)
+        print(f'PASS: T1: 48 MiB of committed files removed, the trash holds {kept} bytes (cap 20 MB), {len(ev)} evictions audited', flush=True)
         (w / 'precious.txt').write_text('keep me\n')
         trash.chmod(0)
         try:
@@ -9142,6 +9147,9 @@ def trash_bounds_and_safety(tmp):
             assert any(e['name'] == n and expect in e.get('restored', '') for e in done), done
             assert not (f.uppers / f'{n}.reaping.json').exists()
             if phase == 'reaping-frozen':
+                # The put-back is remounted in the same pass; its record carries no error.
+                again = [e for e in done if e['name'] == n and e.get('action') == 'remount']
+                assert again and all('error' not in e for e in again), done
                 assert f.status(n)['health'] == 'ok', f.status(n)
                 f.wt('remove', n, '--discard')
             else:
@@ -9153,36 +9161,340 @@ def trash_bounds_and_safety(tmp):
 
 @scenario
 def review_e1_trash(tmp):
-    """E1 (review of 107baa7), the R6 bound: a file of S bytes is restorable while the trash entries no larger than S (itself included) total at most trash_max: `rm -rf src build` with build output larger than trash_max keeps every deleted source restorable, and the watcher forwards every eviction into the service's log."""
+    """E1, the R6 bound: only entries whose content is in git are evicted, oldest first; a trash full of precious entries (changed or untracked work) refuses a new removal with ENOSPC and evicts nothing; a lone entry larger than trash_max is kept whole when the trash is otherwise empty; the watcher forwards every eviction (and no refusal) into the service's log."""
     cap = 20000000
     f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.0001\n  trash_max_bytes: {cap}\n')
     try:
-        # E1
         f.wt('create', 'e')
         w = f.path('e')
-        (w / 'src').mkdir()
+        trash = f.uppers / 'e/trash'
+        # In git: committed build outputs, evicted oldest first.
         (w / 'build').mkdir()
-        sources = {f'src/s{i}.c': f'int s{i};\n' * (i + 1) for i in range(5)}
+        outs = [f'build/o{i}.o' for i in range(4)]
+        for i, rel in enumerate(outs):
+            (w / rel).write_bytes(bytes([i]) * (6 << 20))
+        f.git(w, 'add', '-f', *outs)  # the fixture's .gitignore ignores build/
+        f.git(w, 'commit', '-qm', 'outputs')
+        (w / 'src').mkdir()
+        sources = {f'src/s{i}.c': f'int s{i};\n' * (i + 1) for i in range(5)}  # untracked: precious
         for rel, text in sources.items():
             (w / rel).write_text(text)
-        for i in range(2):
-            (w / f'build/huge{i}.o').write_bytes(b'\1' * (cap + (1 << 20)))  # each larger than the cap
-        for i in range(4):
-            (w / f'build/m{i}.o').write_bytes(b'\2' * (8 << 20))
         shutil.rmtree(w / 'src')
-        shutil.rmtree(w / 'build')
-        log = f.uppers / 'e/trash.log'
-        evicted = [json.loads(l) for l in log.read_text().splitlines()]
+        for rel in outs[:3]:
+            os.remove(w / rel)
+        took = wait_classified(trash)  # a removal waits for the classifier at most 3 s (the fork's CLASSIFY_WAIT)
+        os.remove(w / outs[3])
+        evicted = [e for e in trash_log(f, 'e') if 'evicted' in e]
+        assert [e.get('class') for e in evicted] == ['in-git'], evicted
+        stamps = sorted((p.name for p in trash.iterdir()), key=lambda n: int(n.split('-')[1]))
+        assert trash_files(trash, 'o0.o') == [] and all(trash_files(trash, f'o{i}.o') for i in (1, 2, 3)), stamps
         restored = set(f.wt('undelete', 'e', *sources).stdout.split())
         assert restored == set(sources) and all((w / r).read_text() == t for r, t in sources.items()), restored
-        kept = sum(p.stat().st_size for p in (f.uppers / 'e/trash').rglob('*') if p.is_file())
-        assert kept <= cap, kept
-        print(f'PASS: E1: rm -rf src build ({len(evicted)} evictions, trash {kept} bytes): 5 of 5 sources restored', flush=True)
+        print(f'PASS: E1: removing 24 MiB of committed outputs evicted the oldest (o0.o) only (classified in {took:.1f} s); 5 of 5 untracked sources restored', flush=True)
+        # Precious: a trash holding 18 MiB of in-git entries plus precious work.
+        for i in range(2):
+            (w / f'p{i}.dat').write_bytes(bytes([100 + i]) * (9 << 20))  # untracked: precious
+            os.remove(w / f'p{i}.dat')
+        (w / 'q.dat').write_bytes(b'q' * (3 << 20))
+        before = sorted(p.name for p in trash.iterdir())
+        assert enospc(w / 'q.dat'), 'a removal fitted only by evicting precious entries went ahead'
+        assert (w / 'q.dat').stat().st_size == 3 << 20 and all(trash_files(trash, f'p{i}.dat') for i in range(2))
+        refused = [e for e in trash_log(f, 'e') if 'refused' in e]
+        assert refused and refused[-1]['refused'] == 'q.dat' and refused[-1]['short_by'] > 0, refused
+        assert sorted(p.name for p in trash.iterdir()) == before, 'the refused removal changed the trash'
+        print(f'PASS: E1: a trash full of precious entries refuses a 3 MiB removal (ENOSPC, short by {refused[-1]["short_by"]}); nothing evicted', flush=True)
+        evicted = [e for e in trash_log(f, 'e') if 'evicted' in e]  # also those made for p0, p1
         f.wt('reap', '--mounts-only', '--apply')
         svc = [json.loads(l) for l in f.p.log.read_text().splitlines() if '"worktree client event"' in l]
         assert sorted(e.get('entry') for e in svc) == sorted(e['evicted'] for e in evicted), (svc, evicted)
-        assert not log.exists()
-        print(f'PASS: E1: the watcher forwarded {len(svc)} of {len(evicted)} evictions into the service log', flush=True)
+        ops = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
+        assert any(o['op'] == 'trash-refused' and o.get('refused') == 'q.dat' for o in ops), [o['op'] for o in ops]
+        assert not (f.uppers / 'e/trash.log').exists()
+        print(f'PASS: E1: the watcher forwarded {len(svc)} of {len(evicted)} evictions into the service log; the refusal is audited, not an eviction', flush=True)
+        # A lone oversize entry: kept whole when nothing else would remain.
+        f.wt('create', 'lone')
+        lw = f.path('lone')
+        (lw / 'huge.dat').write_bytes(b'h' * (cap + (1 << 20)))
+        os.remove(lw / 'huge.dat')
+        kept = trash_files(f.uppers / 'lone/trash', 'huge.dat')
+        assert kept and kept[0].stat().st_size == cap + (1 << 20), kept
+        print('PASS: E1: a lone entry larger than trash_max is kept whole when the trash is otherwise empty', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_e_bytes_reported(tmp):
+    """Trash accounting for the service: the reaper reports each worktree's trash bytes (apparent size, the unit of trash_max), and `wtchain -op info` and `-op list` return them per worktree; the number equals the trash directory's size."""
+    f = WorktreeFixture(tmp, yml_extra='  trash_max_bytes: 20000000\n')
+    try:
+        f.wt('create', 'e')
+        w = f.path('e')
+        for i, n in enumerate((1000, 3 << 20, 12345)):
+            (w / f'f{i}').write_bytes(b'x' * n)
+            os.remove(w / f'f{i}')
+        trash = f.uppers / 'e/trash'
+        on_disk = sum(p.lstat().st_size for p in trash.rglob('*') if p.is_file())
+        assert on_disk == 1000 + (3 << 20) + 12345, on_disk
+        f.wt('reap', '--mounts-only', '--apply')
+        uid = os.getuid()
+        listed = {e['name']: e for e in f.chain('list')}
+        assert listed['e'].get('trash_bytes') == on_disk, listed['e']
+        info = f.chain('info')[0]
+        assert info.get('trash_bytes', {}).get(f'{uid}/e') == on_disk, info.get('trash_bytes')
+        f.wt('undelete', 'e', 'f1')
+        os.remove(w / 'f1')  # a new entry of the same bytes: 4 entries now
+        f.wt('reap', '--mounts-only', '--apply')
+        on_disk = sum(p.lstat().st_size for p in trash.rglob('*') if p.is_file())
+        assert {e['name']: e for e in f.chain('list')}['e']['trash_bytes'] == on_disk == 1000 + 2 * (3 << 20) + 12345
+        print(f'PASS: the reaper reports trash_bytes={on_disk}, equal to the trash directory; info and list return it per worktree', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_f_classification(tmp):
+    """Trash review TR-1/TR-2/TR-3 under the content rule: an entry is evictable only when its content is the blob HEAD's tree records at its path. A changed tracked file stays precious after `git rm --cached` and after a restart of the mount; a path under a gitlink is precious without blocking the eviction of committed content; a git that hangs never delays a removal (classification runs in the background)."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n')
+    try:
+        f.wt('create', 'f')
+        w = f.path('f')
+        trash = f.uppers / 'f/trash'
+
+        def restart(env=None):
+            # A new mount process (`remount` keeps one served by the same binary).
+            pid = fuse_pid(w)
+            os.kill(pid, 9)
+            wait_for(lambda: not os.path.exists(f'/proc/{pid}'), f'fuse-overlayfs {pid} did not exit', 10)
+            assert 'remounted' in f.wt('recover', 'f', env=env).stdout
+            assert fuse_pid(w) not in (None, pid)
+
+        # TR-3: tracked changed file removed, then dropped from the index.
+        (w / 'src.c').write_text('committed\n')
+        f.git(w, 'add', 'src.c')
+        f.git(w, 'commit', '-qm', 'src')
+        (w / 'src.c').write_bytes(b's' * (12 << 20))
+        os.remove(w / 'src.c')
+        f.git(w, 'rm', '-q', '--cached', 'src.c')
+        (w / 'u.dat').write_bytes(b'u' * (10 << 20))
+        assert enospc(w / 'u.dat'), 'the changed tracked entry became evictable after git rm --cached'
+        assert trash_files(trash, 'src.c'), 'the changed tracked entry was evicted'
+        restart()
+        assert enospc(w / 'u.dat'), 'after a restart of the mount the changed tracked entry became evictable'
+        assert trash_files(trash, 'src.c')
+        print('PASS: TR-3: a changed tracked file stays precious after git rm --cached and a restart of the mount', flush=True)
+        # TR-1: a path under a gitlink, beside committed content that must stay evictable.
+        (w / 'g.dat').write_bytes(b'g' * (5 << 20))
+        f.git(w, 'add', 'g.dat')
+        f.git(w, 'commit', '-qm', 'g')
+        head = f.git(w, 'rev-parse', 'HEAD')
+        f.git(w, 'update-index', '--add', '--cacheinfo', f'160000,{head},sub')
+        (w / 'sub').mkdir()
+        (w / 'sub/x').write_bytes(b'x' * (1 << 20))
+        os.remove(w / 'sub/x')
+        os.remove(w / 'g.dat')  # in git: 12 + 1 + 5 MiB kept
+        wait_classified(trash)
+        (w / 'v.dat').write_bytes(b'v' * (2 << 20))
+        assert not enospc(w / 'v.dat'), 'the gitlink path blocked the eviction of committed content'
+        assert trash_files(trash, 'x') and not trash_files(trash, 'g.dat'), sorted(p.name for p in trash.rglob('*'))
+        print('PASS: TR-1: a path under a gitlink is kept as precious; committed content stays evictable', flush=True)
+        # TR-2: a hanging git (a wrapper first in the mount's PATH) never delays a removal.
+        slow = f.tmp / 'slowgit'
+        slow.mkdir()
+        real = shutil.which('git')
+        (slow / 'git').write_text(f'#!/bin/sh\n[ -e {slow}/on ] && [ -n "$GIT_DIR" ] && sleep 30\nexec {real} "$@"\n')
+        (slow / 'git').chmod(0o755)
+        restart(env={'PATH': f'{slow}:{os.environ["PATH"]}'})
+        (w / 'h.txt').write_text('h\n')
+        (slow / 'on').touch()
+        t0 = time.monotonic()
+        os.remove(w / 'h.txt')
+        took = time.monotonic() - t0
+        (slow / 'on').unlink()
+        assert took < 1, f'a hanging git stalled the removal {took:.1f} s'
+        assert trash_files(trash, 'h.txt')
+        print(f'PASS: TR-2: with git hanging a removal took {took:.2f} s; the file is kept', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_g_order_and_seen(tmp):
+    """Trash review (b) and TR-4: versions are ordered by the entry's sequence, not its wall-clock stamp; `wtchain -op seen` refuses a negative byte count or one larger than the filesystem."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'g')
+        w = f.path('g')
+        (w / 'f.txt').write_text('old\n')
+        os.remove(w / 'f.txt')
+        (w / 'f.txt').write_text('new\n')
+        os.remove(w / 'f.txt')
+        trash = f.uppers / 'g/trash'
+        stamps = sorted((p for p in trash.iterdir()), key=lambda p: int(p.name.split('-')[1]))
+        assert len(stamps) == 2, stamps
+        # A clock stepped backwards: the newer entry's wall-clock part is the smaller one.
+        older_ns = int(stamps[0].name.split('-')[0])
+        stamps[1].rename(trash / f'{older_ns - 10**9:020d}-{stamps[1].name.split("-")[1]}')
+        f.wt('undelete', 'g', 'f.txt')
+        assert (w / 'f.txt').read_text() == 'new\n', (w / 'f.txt').read_text()
+        print('PASS: (b) undelete orders versions by sequence: a backwards clock step does not reorder them', flush=True)
+        for bad in ('-5', str(1 << 62)):
+            r = f.p.cli('wtchain', '-project', f.name, '-op', 'seen', '-name', 'g', '-bytes', bad)
+            assert r.returncode != 0 and 'bytes' in r.stderr, (bad, r.returncode, r.stderr)
+        assert 'trash_bytes' not in {e['name']: e for e in f.chain('list')}['g'] or \
+            {e['name']: e for e in f.chain('list')}['g']['trash_bytes'] >= 0
+        print('PASS: TR-4: seen refuses a negative byte count and one larger than the filesystem', flush=True)
+    finally:
+        f.finish()
+
+
+def trash_files(trash, name):
+    return [p for p in trash.rglob(name) if p.is_file()]
+
+
+def trash_log(f, name):
+    log = f.uppers / name / 'trash.log'
+    return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+
+
+def wait_classified(trash):
+    """Wait until the mount's classifier has classified every trash entry
+    (xattr user.trash.class); returns the seconds it took."""
+    t0 = time.monotonic()
+    wait_for(lambda: all('user.trash.class' in os.listxattr(d) for d in trash.iterdir()),
+             f'the trash entries of {trash} were not classified', 30)
+    return time.monotonic() - t0
+
+
+def enospc(path):
+    """Whether removing PATH fails with ENOSPC (it is removed otherwise)."""
+    try:
+        os.remove(path)
+    except OSError as e:
+        assert e.errno == errno.ENOSPC, e
+        return True
+    return False
+
+
+@scenario
+def review_trash_a_oversize_refused(tmp):
+    """Red-team 9a (R6): an upper-only file larger than trash_max cannot be kept beside a kept entry, so its unlink and a rename over it fail with ENOSPC and the file stays; nothing is evicted for it (trash.log records the refusal)."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n')
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'small.txt').write_text('small\n')
+        os.remove(w / 'small.txt')
+        (w / 'big.dat').write_bytes(b'\3' * (cap + (1 << 20)))
+        (w / 'x').write_text('x')
+        for op in (lambda: os.remove(w / 'big.dat'), lambda: os.rename(w / 'x', w / 'big.dat')):
+            try:
+                op()
+                raise AssertionError('a file larger than trash_max was removed although the trash could not keep it')
+            except OSError as e:
+                assert e.errno == errno.ENOSPC, e
+        assert (w / 'big.dat').stat().st_size == cap + (1 << 20)
+        log = trash_log(f, 'a')
+        assert not [e for e in log if 'evicted' in e] and [e for e in log if e.get('refused') == 'big.dat'], log
+        assert trash_files(f.uppers / 'a/trash', 'small.txt'), 'the refusal evicted a kept entry'
+        print('PASS: 9a: unlink and rename-over of a file larger than trash_max fail with ENOSPC; the file and the trash stay', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_b_tracked_kept(tmp):
+    """Red-team 9b (R6): changed tracked files, untracked files and git-ignored files are all precious: `rm -rf src build` keeps every one, and when the trash cannot hold the next one it is refused with ENOSPC; no precious entry is ever evicted."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n')
+    try:
+        f.wt('create', 'b')
+        w = f.path('b')
+        (w / 'src').mkdir()
+        (w / 'build').mkdir()
+        (w / '.gitignore').write_text('build/\n')
+        srcs = [f'src/s{i}.c' for i in range(3)]
+        for rel in srcs + ['big.dat']:
+            (w / rel).write_text('committed\n')
+        f.git(w, 'add', '.gitignore', 'big.dat', *srcs)
+        f.git(w, 'commit', '-qm', 'sources')
+        for i, rel in enumerate(srcs):  # tracked, changed
+            (w / rel).write_bytes(bytes([65 + i]) * (3 << 20))
+        (w / 'notes.txt').write_bytes(b'n' * (2 << 20))  # untracked
+        for i in range(5):
+            (w / f'build/o{i}.o').write_bytes(bytes([i]) * (1 << 20))  # ignored
+        shutil.rmtree(w / 'src')
+        os.remove(w / 'notes.txt')
+        shutil.rmtree(w / 'build')
+        trash = f.uppers / 'b/trash'
+        f.wt('undelete', 'b', *srcs, 'notes.txt', *[f'build/o{i}.o' for i in range(5)])
+        assert all((w / rel).read_bytes() == bytes([65 + i]) * (3 << 20) for i, rel in enumerate(srcs))
+        assert (w / 'notes.txt').stat().st_size == 2 << 20 and (w / 'build/o4.o').read_bytes() == b'\4' * (1 << 20)
+        print('PASS: 9b: rm -rf src build: 3 changed tracked, 1 untracked and 5 ignored files all kept and restored', flush=True)
+        # 16 MiB of precious work is kept; a 12 MiB changed tracked file does not fit beside it.
+        (w / 'big.dat').write_bytes(b'B' * (12 << 20))
+        assert enospc(w / 'big.dat'), 'a tracked changed file the trash cannot hold was removed'
+        assert (w / 'big.dat').stat().st_size == 12 << 20
+        assert not [e for e in trash_log(f, 'b') if 'evicted' in e], trash_log(f, 'b')
+        assert len([p for p in trash.rglob('s*.c') if p.is_file() and p.stat().st_size == 3 << 20]) == 3 and trash_files(trash, 'notes.txt')
+        print('PASS: 9b: a changed tracked file the trash cannot hold is refused (ENOSPC); no precious entry evicted', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_c_expiry_accounted(tmp):
+    """Red-team 9c (R6): trash expiry by the client is reported to the mount's trash accounting, so expired bytes no longer count against trash_max and a later removal is kept without false evictions."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n  trash_hours: 0.0003\n')
+    try:
+        f.wt('create', 'c')
+        w = f.path('c')
+        (w / 'keep.txt').write_text('work in the upper\n')
+        olds = [f'old{i}' for i in range(3)]
+        for rel in olds:
+            (w / rel).write_text('committed\n')
+        f.git(w, 'add', *olds)
+        f.git(w, 'commit', '-qm', 'olds')
+        for rel in olds:  # tracked changed: never evictable, only expiry frees them
+            (w / rel).write_bytes(b'o' * (5 << 20))
+            os.remove(w / rel)
+        time.sleep(1.2)  # trash_hours 0.0003 = 1.08 s
+        f.wt('reap', '--apply')
+        trash = f.uppers / 'c/trash'
+        assert not list(trash.iterdir()), 'the trash did not expire'
+        (w / 'new.dat').write_bytes(b'N' * (8 << 20))
+        os.remove(w / 'new.dat')
+        log = f.uppers / 'c/trash.log'
+        assert not log.exists(), log.read_text()
+        f.wt('undelete', 'c', 'new.dat')
+        assert (w / 'new.dat').read_bytes() == b'N' * (8 << 20)
+        print('PASS: 9c: after expiry the mount counts only live trash: an 8 MB removal is kept, no eviction logged', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_d_undelete_version(tmp):
+    """Red-team 9d (R6): `: > f; rm f` keeps the truncated (empty) version as its own entry; `undelete --version N` restores the content before the truncation, the default the newest."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'd')
+        w = f.path('d')
+        (w / 'f.txt').write_text('precious\n')
+        open(w / 'f.txt', 'w').close()
+        os.remove(w / 'f.txt')
+        f.wt('undelete', 'd', 'f.txt')
+        assert (w / 'f.txt').read_text() == '', 'the default is not the newest version'
+        os.remove(w / 'f.txt')
+        f.wt('undelete', 'd', '--version', '3', 'f.txt')
+        assert (w / 'f.txt').read_text() == 'precious\n', (w / 'f.txt').read_text()
+        os.remove(w / 'f.txt')
+        r = f.wt('undelete', 'd', '--version', '9', 'f.txt', check=False)
+        assert r.returncode == 2 and 'version' in r.stderr, r.stderr
+        print('PASS: 9d: the truncated version is its own entry; undelete --version N restores the content before `: > f`', flush=True)
     finally:
         f.finish()
 

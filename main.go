@@ -192,7 +192,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtName, "name", "", "worktree name")
 			flags.StringVar(&wtChain, "chain", "", "chain id")
 			flags.StringVar(&wtEvent, "event", "", "op event: the client event to record (trash-evicted)")
-			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes")
+			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes; op seen: the worktree's trash bytes")
 			flags.StringVar(&wtEntry, "entry", "", "op event: the trash entry")
 			flags.StringVar(&wtUppers, "uppers", "", "op ensure with -name: the caller's uppers directory (its reaper pass reports it with op seen); op seen: the directory the pass covered")
 			flags.StringVar(&wtNames, "names", "", "op seen: comma-separated worktree names the reaper pass found in -uppers")

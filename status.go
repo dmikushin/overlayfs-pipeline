@@ -196,7 +196,7 @@ func staleRegistrations(cfg *Config) (string, string) {
 		if err != nil || p.file.Worktree == nil {
 			continue
 		}
-		cmd, err := wtchainCommand(cfg, p, "stale", "", "", "", false, "", "")
+		cmd, err := wtchainCommand(cfg, p, "stale", "", "", "", false, "", "", "")
 		if err != nil {
 			out = append(out, name+": "+err.Error())
 			continue
