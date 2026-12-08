@@ -429,10 +429,10 @@ MUTANTS = {
     # Review of df704a897a3e (glm-5.3): per-job cgroups, never-0 reservations, worktree lifetime booking, memory
     # admission, cache trim exclusion, per-cache soft_bytes.
     'sl_no_job_cgroup': ('daemon.go', "\t\tcmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd\n", "\t\t_ = jobCg.fd\n", ['spaceloop_job_bound']),
-    'sl_default_zero': ('spaceloop.go', "\treturn max(l.defaultReserve, 1), \"default\"", "\treturn 0, \"default\"", ['go:TestSpaceDefaultReservation']),
+    'sl_default_zero': ('spaceloop.go', "\treturn max(floor, 1), \"default\"", "\treturn 0, \"default\"", ['go:TestSpaceDefaultReservation']),
     'sl_worktree_released_at_create': ('spaceloop.go', "\tif ok {\n\t\tj.created = true\n", "\tif ok {\n\t\tdelete(l.live, j.id)\n",
                                        ['go:TestSpaceWorktreeLifetime', 'spaceloop_unsaved_work']),
-    'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < booked+tb.Critical+tb.Low+1 {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
+    'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
                                ['go:TestSpaceMemoryAdmission']),
     'sl_trim_no_exclusion': ('spaceloop.go', " && l.rateOK(now) && !l.trimming[project] {", " && l.rateOK(now) {", ['go:TestSpaceCacheTrimExclusion']),
     'sl_cache_soft_default_off': ('project.go', "\tc.SoftBytes = defaultCacheSoftBytes\n", "\tc.SoftBytes = 0\n", ['spaceloop_cache_trim']),
@@ -449,6 +449,7 @@ MUTANTS = {
                            ['go:TestSpaceUpperReportBounded', 'spaceloop_unsaved_work']),
     'sl_sum_wraps': ('spaceloop.go', "\t\t\ttotal = satAdd(total, j.booked())\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {",
                      "\t\t\ttotal += j.booked()\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {", ['go:TestSpaceUpperReportBounded']),
+    'sl_measure_below_default': ('spaceloop.go', "\t\tif m := slices.Max(past); m > floor {", "\t\tif m := slices.Max(past); m > 0 {", ['go:TestSpaceDefaultIsFloor']),
     'sl_no_delegation_tempfail': ('daemon.go', "\t\treply(controlReply{Exit: exitConfig, Error: err.Error()})", "\t\treply(controlReply{Exit: exitTempfail, Error: err.Error()})",
                                   ['spaceloop_no_delegation']),
 }
