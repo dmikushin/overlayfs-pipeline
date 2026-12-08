@@ -399,7 +399,7 @@ func TestWorktreeNameRules(t *testing.T) {
 			t.Errorf("checkRequest %v: %v", req, err)
 		}
 		if op != "unregister" {
-			if err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, true, "trash-evicted", "", ""); err == nil ||
+			if err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, true, "trash-evicted", "", "", "", "", ""); err == nil ||
 				!strings.Contains(err.Error(), "-legacy-name is accepted only with -op unregister") {
 				t.Errorf("wtchain -op %s -legacy-name: %v", op, err)
 			}
@@ -410,7 +410,7 @@ func TestWorktreeNameRules(t *testing.T) {
 		!strings.Contains(err.Error(), "-op release needs -name") {
 		t.Errorf("checkRequest release without -name: %v", err)
 	}
-	if err := wtchain(&Config{}, "p", "release", "", "", "", false, false, "", "", ""); err == nil ||
+	if err := wtchain(&Config{}, "p", "release", "", "", "", false, false, "", "", "", "", "", ""); err == nil ||
 		!strings.Contains(err.Error(), "-op release needs -name") {
 		t.Errorf("wtchain release without -name: %v", err)
 	}
