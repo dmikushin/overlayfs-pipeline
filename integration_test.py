@@ -1554,6 +1554,113 @@ def daemon_project(tmp):
     d.stop()
 
 
+@scenario
+def behaviour_exec_o_failure_streams(tmp):
+    """exec -o DIR -- CMD with a failing CMD: the artifacts CMD wrote to
+    $OVERLAY_LAND_OUT are still streamed to DIR, the client exits with CMD's
+    non-zero status, and the message says the command failed after writing
+    its output."""
+    f = project_fixture(tmp)
+    tmp = f.tmp
+    f.main()
+    out = tmp / 'out-fail'
+    r = f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-ec',
+                   'echo payload > "$OVERLAY_LAND_OUT/artifact.txt"; echo log-line; exit 3')
+    assert r.returncode == 3, (r.returncode, r.stdout, r.stderr)
+    assert (out / 'artifact.txt').read_text() == 'payload\n', 'the failing command\'s output was not streamed'
+    assert 'log-line' in r.stderr, r.stderr
+    assert 'failed with status 3' in r.stderr and 'after writing its output' in r.stderr, r.stderr
+    print('PASS: exec -o with a failing command streams its artifacts, exits 3, and says the command failed after writing its output', flush=True)
+    # A successful command still exits 0 with its artifacts and no failure line.
+    out2 = f.exec_out('echo ok > "$OVERLAY_LAND_OUT/artifact.txt"')
+    assert (out2 / 'artifact.txt').read_text() == 'ok\n'
+    r = f.d.client('exec', '-project', 'p', '-o', str(tmp / 'out-ok'), '--', 'sh', '-c', 'echo x > "$OVERLAY_LAND_OUT/a"')
+    good(r)
+    assert 'failed with status' not in r.stderr, r.stderr
+    print('PASS: exec -o with a succeeding command is unchanged (exit 0, artifacts, no failure line)', flush=True)
+    f.d.stop()
+
+
+@scenario
+def behaviour_unlanded_parent_refused(tmp):
+    """A candidate whose parent is not an ancestor of the published tip is
+    refused before any merge, naming the candidate, its parent and the
+    published tip; the conflict path (parent on the line) still works."""
+    f = project_fixture(tmp)
+    tip = f.main()
+    # A side branch off an old published commit: its parent is not on the line.
+    old = f.git(f.canonical, 'rev-parse', 'refs/heads/published~2')  # noqa: F841
+    orphan = f.side('src/a.c', 'offline\n', 'off-line', base=old)
+    parent = f.git(f.user, 'rev-parse', f'{orphan}^')
+    r = f.run_land(orphan, 'src/a.c')
+    assert r.returncode == 1, (r.returncode, r.stderr)
+    assert 'unlanded parent' in r.stderr, r.stderr
+    for piece in (orphan[:12], parent[:12], tip[:12]):
+        assert piece in r.stderr, (piece, r.stderr)
+    assert 'conflict' not in r.stderr.lower() or 'merge' not in r.stderr.lower(), r.stderr
+    assert f.main() == tip, 'the published line moved'
+    print('PASS: a candidate with an unlanded parent is refused up front, naming candidate, parent and tip', flush=True)
+    # The conflict path stays: a candidate whose parent IS on the line still
+    # reaches the merge and reports the conflict.
+    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~1'))
+    r = f.run_land(conflict, 'src/a.c')
+    assert r.returncode == 1 and 'conflicts with the published line' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
+    print('PASS: a candidate on the line still reaches the merge and reports the conflict', flush=True)
+    f.d.stop()
+
+
+@scenario
+def behaviour_dir_name_alias(tmp):
+    """worktree remove/recover/ls accept the directory name w-NAME-src as an
+    alias of NAME (and NAME where a directory is meant); the daemon still
+    validates the canonical name; an unknown name says which form was tried."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'alias1')
+        wt = f.path('alias1')
+        # ls with the directory-name alias lists the worktree under its name.
+        r = f.wt('ls', 'w-alias1-src')
+        rec = json.loads(r.stdout.strip().splitlines()[-1])
+        assert rec['name'] == 'alias1' and rec['worktree'] == str(wt), r.stdout
+        # status (NAME form of a directory-named worktree) still works, and
+        # the alias reaches it too.
+        assert f.status('alias1')['health'] == 'ok'
+        s = json.loads(f.wt('ls', 'w-alias1-src').stdout.strip().splitlines()[-1])
+        assert s['name'] == 'alias1'
+        # recover with the directory-name alias.
+        e = f.path('alias1')
+        os.kill(fuse_pid(e), 9)
+        time.sleep(0.3)
+        assert f.status('alias1')['mount'] == 'stale'
+        assert 'remounted' in f.wt('recover', 'w-alias1-src').stdout
+        assert f.status('alias1')['health'] == 'ok'
+        print('PASS: ls and recover accept w-NAME-src as an alias of NAME', flush=True)
+        # remove with the directory-name alias.
+        f.wt('remove', 'w-alias1-src', '--discard')
+        assert not os.path.exists(f.path('alias1')) and not os.path.exists(f.uppers / 'alias1')
+        print('PASS: remove accepts w-NAME-src as an alias of NAME', flush=True)
+        # The reverse direction: NAME is accepted where the directory is meant
+        # (ls NAME already shown); an unknown name in either form says which
+        # form was tried.
+        for tried in ('nosuch', 'w-nosuch-src'):
+            r = f.wt('ls', tried, check=False)
+            assert r.returncode != 0 and tried in r.stderr, (tried, r.returncode, r.stderr)
+            r = f.wt('remove', tried, check=False)
+            assert r.returncode != 0 and tried in r.stderr, (tried, r.returncode, r.stderr)
+            r = f.wt('recover', tried, check=False)
+            assert r.returncode != 0 and tried in r.stderr, (tried, r.returncode, r.stderr)
+        print('PASS: the refusal for an unknown name says which form was tried', flush=True)
+        # The daemon still validates the canonical name: a name the rules
+        # refuse is refused even through the alias machinery.
+        f.wt('create', 'ok2')
+        r = f.wt('ls', 'w-ok2-src.reaping-1', check=False)
+        assert r.returncode != 0 and 'invalid worktree name' in r.stderr, (r.returncode, r.stderr)
+        f.wt('remove', 'ok2', '--discard')
+    finally:
+        f.finish()
+    print('PASS: directory-name alias end to end', flush=True)
+
+
 def wait_for(predicate, what, seconds=15):
     deadline = time.monotonic() + seconds
     while not predicate():

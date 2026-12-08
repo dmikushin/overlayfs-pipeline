@@ -179,8 +179,17 @@ if [[ ${1:-} == --exec ]]; then
         # The view path is free once the snapshot is bound at the build path.
         mount -t tmpfs overlay-land-out "$view"
         export OVERLAY_LAND_OUT=$view
-        "$@" >&2
+        # The command output goes to stderr (stdout is the tar stream); a
+        # failed command still has its results streamed, then its status
+        # ends the adapter with a message that says the command failed after
+        # writing its output.
+        status=0
+        "$@" >&2 || status=$?
         tar -C "$OVERLAY_LAND_OUT" -cf - .
+        if (( status != 0 )); then
+            printf "overlay-land: the command failed with status %d after writing its output to OVERLAY_LAND_OUT, streamed to the client\n" "$status" >&2
+            exit "$status"
+        fi
     ' exec "$path" "$source_repo" "$tip" "$tar_out" "$@"
 fi
 
