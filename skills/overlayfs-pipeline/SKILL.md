@@ -216,7 +216,9 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
 - **Bounded.** Every daemon maintenance round runs `shadowgc`: `git gc --prune=now`, then, while the repository exceeds `worktree.shadow_max_bytes` (default 8 GiB), the oldest states go first, a name's newest last. Each drop is one line in `<repo>/overlayfs-pipeline/audit.jsonl`. `down -purge` removes the repository.
 - **Registration gone.** `worktree status` says `restorable: ... worktree restore NAME` when an engine state exists. `worktree recover` and the reaper (`reap --apply`) run the restore themselves. `remove --discard` of such a worktree pins the state's commits as `refs/overlayfs-pipeline/lost/<name>/<oid12>`.
 - **`worktree restore NAME`** rebuilds `gitdir`, `commondir`, HEAD (on the branch), the lock and `refs/worktree/*` from the newest valid state, builds a fresh index from HEAD, and remounts. The worktree then shows as `restored-from-engine-refs`.
-  - Its result carries `as_of` (the last check) and `history` (the last 5 states).
+  - Its result carries `as_of` (the last check), the `entry` it used and `history` (the last 10 entries).
+  - Every entry records the pid of the request that appended it (SO_PEERCRED). `worktree ls` and `status` show `engine-copy: N entries, newest appended at T by pid P` and the entries (seq, time, pid, HEAD, branch).
+  - A same-uid client can append a bogus newest entry. `worktree restore NAME --at SEQ` rebuilds from the chosen entry; without `--at` restore uses the newest.
   - `lost` holds only commits THIS registration recorded (HEAD, `refs/worktree/*`, reflog) or that the surviving reflog of its damaged admin directory names, and that no ref and no worktree HEAD reaches. They are kept as lost refs. Other worktrees' commits are never candidates.
   - `refs_changed_after` lists branches whose reflog moved after `as_of`. These are candidates, because branch reflogs are shared.
   - Commits recorded nowhere after `as_of` cannot be reported, and restore says so in `unknown_after`.
