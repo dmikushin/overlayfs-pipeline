@@ -1848,6 +1848,11 @@ class Client:
             # of the mount after the detach here (holders() sees only this
             # namespace) and writes into the upper unchecked. An idle copy
             # (shared propagation) goes with the detach and is no reason.
+            # Limit (review RS-2): a process whose /proc is unreadable (other
+            # uid) is not seen here; detach_and_wait then refuses when its
+            # copy keeps the daemon alive. The primary test is to become a
+            # shared flock on the daemon's lockfile once the fork has
+            # `-o lockfile=PATH` (slice gitstate); this scan stays best effort.
             elsewhere = self.holders_any_ns(wt)
             if elsewhere:
                 raise Refusal(f'{wt} is in use in another mount namespace by {", ".join(elsewhere)}: a writer '
@@ -2236,27 +2241,17 @@ class Client:
         overwrites an earlier loss's ref). After the upper is lost the
         registration ADMIN (its HEAD, refs and logs, on disk) is the only
         record of those commits. Returns the refs written."""
-        cands = []
-        head = subprocess.run(['git', '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD'],
-                              capture_output=True, text=True).stdout.strip()
-        if head:
-            cands.append(head)
-        # Per-worktree refs are loose files under the admin directory (git
-        # never packs them into the shared packed-refs).
-        refs_dir = os.path.join(admin, 'refs')
-        for dirpath, _, files in os.walk(refs_dir):
-            for fn in files:
-                oid = open(os.path.join(dirpath, fn), errors='replace').read().strip()
-                if len(oid) == 40:
-                    cands.append(oid)
-        log = os.path.join(admin, 'logs', 'HEAD')
-        logs = [log] + [os.path.join(d, fn) for d, _, fs in os.walk(os.path.join(admin, 'logs', 'refs')) for fn in fs]
-        for log in logs:
-          if os.path.exists(log):
-            for line in open(log, errors='replace'):
-                for oid in line.split()[:2]:
-                    if len(oid) == 40 and oid.strip('0'):
-                        cands.append(oid)
+        # Read through git, never the files: in a reftable repository the
+        # per-worktree refs and reflogs live in ADMIN/reftable, not in
+        # ADMIN/refs and ADMIN/logs (review RS-1).
+        def g(*args):
+            return subprocess.run(['git', '--git-dir', admin, *args], capture_output=True, text=True).stdout
+        own = ('refs/worktree/', 'refs/bisect/', 'refs/rewritten/')
+        cands = g('rev-parse', '--verify', '-q', 'HEAD').split()
+        cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()
+        for log in g('reflog', 'list').split():
+            if log == 'HEAD' or log.startswith(own):
+                cands += g('reflog', 'show', '--format=%H', log, '--').split()
         cands = [c for c in dict.fromkeys(cands)
                  if subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode == 0]
         if not cands:

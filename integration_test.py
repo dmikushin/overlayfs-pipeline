@@ -4021,7 +4021,8 @@ class WorktreeFixture:
     """A pipeline with worktree_layers and a daemon; project `wp` declares only
     `worktree:`; the user's repository is the project's source."""
 
-    def __init__(self, tmp, name='wp', layers=True, yml_extra=''):
+    def __init__(self, tmp, name='wp', layers=True, yml_extra='', ref_format='files'):
+        self.ref_format = ref_format
         self.tmp = Path(tmp)
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
@@ -4056,7 +4057,7 @@ class WorktreeFixture:
 
     def make_source(self):
         u = self.user
-        self.git(self.tmp, 'init', '-q', '-b', 'main', str(u))
+        self.git(self.tmp, 'init', '-q', '-b', 'main', f'--ref-format={self.ref_format}', str(u))
         for d in ('a/b', 'examples/deep/x', 'third_party/boost/include', 'vendor/lib'):
             (u / d).mkdir(parents=True)
         for i in range(30):
@@ -7773,6 +7774,16 @@ def removesafe_frozen_decision(tmp):
         assert Client_mount_state(m) == 'mounted' and (m / 'late.txt').exists()
         print('PASS: a write after remove\'s first check is found on the frozen copy: the worktree is put back and remounted', flush=True)
         f.wt('remove', 'm', '--discard')
+        # Review RS-3: a client killed while its remove is frozen leaves the
+        # worktree unmounted; one pass of the mount watcher puts it back.
+        f.wt('create', 'k')
+        k = f.path('k')
+        r = f.wt('remove', 'k', check=False, env={'WT_TEST_KILL_AT': 'reaping-frozen'})
+        assert r.returncode == -9 and Client_mount_state(k) != 'mounted', (r.returncode, r.stderr[-300:])
+        f.wt('reap', '--mounts-only', '--apply')
+        assert Client_mount_state(k) == 'mounted' and (f.uppers / 'k/upper/.git').is_file() and (k / 'top.txt').exists()
+        assert not list(f.uppers.glob('k.reaping*')), list(f.uppers.iterdir())
+        print('PASS: a remove killed while frozen is put back and remounted by one mount-watcher pass', flush=True)
     finally:
         f.finish()
 
@@ -7841,6 +7852,28 @@ def removesafe_lost_refs_every_path(tmp):
             assert not (f.uppers / n).exists() and not list(f.uppers.glob(f'{n}.reaping*')), list(f.uppers.iterdir())
             kept(n, c)
         print('PASS: a damaged reap and a damaged reap completed by restore keep a commit only refs/worktree/* held', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def removesafe_lost_refs_reftable(tmp):
+    """Review RS-1: in a reftable user repository a commit held only by refs/worktree/* (reflog expired) stays reachable as a lost ref after remove --discard (the refs are read through git, not from ADMIN/refs files)."""
+    f = WorktreeFixture(tmp, ref_format='reftable')
+    try:
+        assert f.git(f.user, 'rev-parse', '--show-ref-format') == 'reftable'
+        f.wt('create', 'x')
+        w = f.path('x')
+        f.git(w, 'commit', '-q', '--allow-empty', '-m', 'x')
+        c = f.git(w, 'rev-parse', 'HEAD')
+        f.git(w, 'update-ref', 'refs/worktree/keep', c)
+        f.git(w, 'reset', '-q', '--hard', 'HEAD~1')
+        f.git(w, 'reflog', 'expire', '--expire=now', '--all')
+        assert c not in f.git(w, 'reflog', 'show', '--format=%H', 'HEAD', check=False)
+        f.wt('remove', 'x', '--discard')
+        refs = f.git(f.user, 'for-each-ref', '--format=%(objectname)', 'refs/overlayfs-pipeline/lost/x').split()
+        assert c in refs and not unreachable_in(f, c), refs
+        print('PASS: reftable repository: remove --discard keeps a commit only refs/worktree/* held', flush=True)
     finally:
         f.finish()
 

@@ -401,7 +401,7 @@ MUTANTS = {
     'r7_lost_not_listed': ('worktree.py', "                for n, path, head in c.lost():", "                for n, path, head in []:", ['review_r7_lost_worktrees_listed']),
     # glm/gpt on slice R7.
     'r7_1_one_ref_per_name': ('worktree.py', "            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'", "            ref = f'refs/overlayfs-pipeline/lost/{name}'", ['review_r3_remove_unmounted']),
-    'r7_2_reflog_ignored': ('worktree.py', "        if os.path.exists(log):\n            for line in open(log, errors='replace'):", "        if False:\n            for line in open(log, errors='replace'):", ['review_r3_remove_unmounted']),
+    'r7_2_reflog_ignored': ('worktree.py', "            if log == 'HEAD' or log.startswith(own):", "            if False:", ['review_r3_remove_unmounted']),
     'r7_3_status_not_lost': ('worktree.py', "        if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:", "        if False:", ['review_r7_lost_worktrees_listed']),
     'r7_4_auto_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if limit == 0 && cfg.QuotaBytes > 0 && cfg.UserQuota == \"required\" {", ['review_r7_quota_fails_closed']),
     'r7_5_gate_everything': ('storeloss.go', "	case \"land\", \"exec\", \"generation\":\n		return true", "	case \"land\", \"exec\", \"generation\", \"logs\", \"config\":\n		return true", ['review_r7_restore_lifecycle']),
@@ -423,12 +423,13 @@ MUTANTS = {
     # Slice removesafe (red-team 3, 4, 5, 7, 11).
     'rs_global_prune': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n        shutil.rmtree(admin)", "        refs = self.keep_unsaved_head(name, admin)\n        self.git('worktree', 'unlock', wt, check=False)\n        self.git('worktree', 'prune')", ['removesafe_parallel_prune']),
     'rs_refs_after_unregister': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n        shutil.rmtree(admin)", "        shutil.rmtree(admin)\n        refs = []", ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
-    'rs_no_worktree_refs': ('worktree.py', "        for dirpath, _, files in os.walk(refs_dir):", "        for dirpath, _, files in []:", ['removesafe_lost_refs_every_path']),
+    'rs_no_worktree_refs': ('worktree.py', "        cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()\n", "", ['removesafe_lost_refs_every_path', 'removesafe_lost_refs_reftable']),
     'rs_trash_not_work': ('worktree.py', "            work = self.trash_work_at(os.path.join(aside, 'trash'))", "            work = ''", ['removesafe_trash_is_work']),
     'rs_no_freeze': ('worktree.py', "            self.remove_frozen(name, 'manual')\n            return\n", "", ['removesafe_frozen_decision']),
     'rs_foreign_ns_ignored': ('worktree.py', "            elsewhere = self.holders_any_ns(wt)", "            elsewhere = []", ['removesafe_frozen_decision']),
     'rs_repo_unchecked': ('worktree.py', "        if recorded and os.path.realpath(recorded) != os.path.realpath(self.repo):", "        if False:", ['removesafe_recorded_repo']),
     'rs_lock_reason_unchecked': ('worktree.py', "        if meta is None and admin is not None and self.lock_reason(wt) != LOCK_REASON:", "        if False:", ['removesafe_recorded_repo']),
+    'rs_watcher_no_restore': ('worktree.py', "                out += self.restore_reaping()\n            for name in self.names():", "                pass\n            for name in self.names():", ['removesafe_frozen_decision']),
 }
 
 
