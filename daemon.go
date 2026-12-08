@@ -286,62 +286,20 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		return fmt.Errorf("daemon: chmod control socket: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// R7: a lost store is recovered before any request runs. A recovery that
-	// fails does not stop the daemon: it listens and refuses every request
-	// with 75 and the cause, and retries every reap interval.
-	if err := recoverStore(cfg); err != nil {
-		if err := refuseUntilRecovered(ctx, cfg, listener, err); err != nil || ctx.Err() != nil {
-			return err
-		}
-	}
-	loadRestores(cfg)
-	served := make(chan error, 1)
-	go func() { served <- serve(ctx, cfg) }()
-	if err := waitServing(ctx, cfg, served); err != nil {
-		return err
-	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	// At start and every maintenance period, what a project's runtime lacks
-	// is restored under its restart policy (R7), or shown.
-	restorer.self = self
-	checkRuntimes(ctx, cfg)
-	go func() {
-		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				checkRuntimes(ctx, cfg)
-			}
-		}
-	}()
-	reap := startReaper(ctx, cfg)
-	// Worktree chains catch up even when a post-landing run was refused (no
-	// space, a crash): the same maintenance, every reap interval.
-	startWorktreeMaintenance(ctx, cfg, self)
-	// Private directories of exec -commit requests killed outright: swept at
-	// start and every reap interval (and by the next exec -commit).
-	sweepExecDirs(cfg)
-	go func() {
-		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				sweepExecDirs(cfg)
-			}
-		}
-	}()
-	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// From here on the daemon never exits by a failure of its own start: the
+	// control socket stays open and every request is refused with 75 and the
+	// cause until a start attempt (store recovery, plugin server, first
+	// runtime check) succeeds; it is retried every reap interval, and a
+	// plugin server that stops later re-arms the refusal.
+	startGate.arm(fmt.Sprintf("build-snapshotter daemon: starting since %s; retry when it is done", time.Now().UTC().Format(time.RFC3339)))
+	logger.Info("control socket open; refusing requests until the start completes", "control", control)
+	go runStart(ctx, cfg, self, control)
 	// Shutdown closes the listener and every connection, idle or not, so no
 	// peer keeps a stopped daemon alive.
 	var mu sync.Mutex
@@ -364,11 +322,6 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
-			}
-			select {
-			case err := <-served:
-				return fmt.Errorf("daemon: plugin server stopped: %v", err)
-			default:
 			}
 			if errors.Is(err, net.ErrClosed) {
 				return fmt.Errorf("daemon: accept: %w", err)
@@ -408,84 +361,158 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 				mu.Unlock()
 				<-slots
 			}()
-			handle(ctx, cfg, self, conn, reap)
+			handle(ctx, cfg, self, conn)
 		}()
 	}
 }
 
-// refuseUntilRecovered serves the control socket while the store recovery
-// fails: every request is answered with 75 naming the failure, and the
-// recovery is retried every reap interval. It returns nil once a retry
-// succeeds (the listener then serves normally) or the context ends.
-func refuseUntilRecovered(ctx context.Context, cfg *Config, listener *net.UnixListener, cause error) error {
+// startGate refuses every request while the daemon's start has not
+// succeeded (or its plugin server stopped), with the cause; it also hands the
+// reaper to the request handlers once the start succeeded.
+type daemonGate struct {
+	sync.Mutex
+	reason string
+	reap   *reaper
+}
+
+var startGate daemonGate
+
+func (g *daemonGate) arm(reason string) {
+	g.Lock()
+	g.reason = reason
+	g.Unlock()
+}
+
+// startDeadline bounds one start attempt (a hung statfs or probe): past it
+// the refusal names the timeout while the attempt still runs; the next
+// attempt waits for it. A test shortens it with
+// BUILD_SNAPSHOTTER_TEST_START_DEADLINE_SECONDS.
+func startDeadline() time.Duration {
+	if v, err := strconv.Atoi(os.Getenv("BUILD_SNAPSHOTTER_TEST_START_DEADLINE_SECONDS")); err == nil && v > 0 {
+		return time.Duration(v) * time.Second
+	}
+	return 30 * time.Second
+}
+
+var restoresLoaded sync.Once
+
+// startAttempt is one start: the store recovery, the plugin server, the first
+// runtime check. It returns the plugin server's end channel.
+func startAttempt(ctx context.Context, cfg *Config, self string) (chan error, error) {
+	// R7: a lost store is recovered before any request runs.
+	if err := recoverStore(cfg); err != nil {
+		return nil, fmt.Errorf("store recovery: %w", err)
+	}
+	restoresLoaded.Do(func() { loadRestores(cfg) })
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, cfg) }()
+	if err := waitServing(ctx, cfg, served); err != nil {
+		return nil, fmt.Errorf("plugin server: %w", err)
+	}
+	// At start and every maintenance period, what a project's runtime lacks
+	// is restored under its restart policy (R7), or shown.
+	restorer.self = self
+	checkRuntimes(ctx, cfg)
+	return served, nil
+}
+
+// runStart runs start attempts until one succeeds, then opens the gate and
+// starts the maintenance; a plugin server that stops later closes the gate
+// again and the attempts resume.
+func runStart(ctx context.Context, cfg *Config, self, control string) {
+	type result struct {
+		served chan error
+		err    error
+	}
+	var inflight chan result
+	var maintenance sync.Once
 	since := time.Now().UTC().Format(time.RFC3339)
-	var mu sync.Mutex
-	reason := ""
-	setCause := func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		reason = fmt.Sprintf("build-snapshotter daemon: store recovery failing since %s: %v; every request is refused until it succeeds (retried every %d s)",
-			since, err, cfg.ReapIntervalSeconds)
-	}
-	setCause(cause)
-	logger.Error("store recovery failed; the daemon listens and refuses every request until a retry succeeds", "error", cause)
-	logger.Info("daemon listening (refusing: store recovery failed)", "control", listener.Addr().String())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		var running sync.WaitGroup
-		defer running.Wait()
-		for {
-			conn, err := listener.AcceptUnix()
-			if err != nil {
-				if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) {
-					return
-				}
-				logger.Warn("accept failed; retrying", "error", err)
-				time.Sleep(50 * time.Millisecond)
-				continue
-			}
-			running.Add(1)
-			go func() {
-				defer running.Done()
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
-				req, files, _ := readRequest(conn)
-				for _, f := range files {
-					f.Close()
-				}
-				mu.Lock()
-				msg := reason
-				mu.Unlock()
-				logger.Warn("client request refused: store recovery failed", "argv", req.Argv)
-				data, _ := json.Marshal(controlReply{Exit: exitTempfail, Error: msg})
-				_, _ = conn.Write(append(data, '\n'))
-			}()
-		}
-	}()
-	stop := func() {
-		_ = listener.SetDeadline(time.Now())
-		<-done
-		_ = listener.SetDeadline(time.Time{})
-	}
-	ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
-	defer ticker.Stop()
+	period := time.Duration(cfg.ReapIntervalSeconds) * time.Second
 	for {
+		if inflight == nil {
+			inflight = make(chan result, 1)
+			go func(ch chan result) {
+				served, err := startAttempt(ctx, cfg, self)
+				ch <- result{served, err}
+			}(inflight)
+		}
+		var res result
 		select {
 		case <-ctx.Done():
-			stop()
-			return nil
-		case <-ticker.C:
+			return
+		case res = <-inflight:
+			inflight = nil
+		case <-time.After(startDeadline()):
+			res.err = fmt.Errorf("the start attempt timed out after %s and still runs (a hung filesystem or probe); the next attempt waits for it", startDeadline())
 		}
-		err := recoverStore(cfg)
-		if err == nil {
-			stop()
-			logger.Info("store recovery succeeded on retry; serving requests")
-			return nil
+		if res.err == nil {
+			maintenance.Do(func() { startMaintenance(ctx, cfg, self) })
+			startGate.Lock()
+			startGate.reason = ""
+			startGate.Unlock()
+			logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
+			select {
+			case <-ctx.Done():
+				return
+			case err := <-res.served:
+				if ctx.Err() != nil {
+					return
+				}
+				res.err = fmt.Errorf("plugin server stopped: %v", err)
+				since = time.Now().UTC().Format(time.RFC3339)
+			}
 		}
-		logger.Error("store recovery failed again; requests stay refused", "error", err)
-		setCause(err)
+		if ctx.Err() != nil {
+			return
+		}
+		startGate.arm(fmt.Sprintf("build-snapshotter daemon: not serving since %s: %v; every request is refused until a start attempt succeeds (retried every %s)",
+			since, res.err, period))
+		logger.Error("daemon listening (refusing: start failed; retried every reap interval)", "control", control, "error", res.err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(period):
+		}
 	}
+}
+
+// startMaintenance starts the daemon's periodic work, once, after its first
+// successful start.
+func startMaintenance(ctx context.Context, cfg *Config, self string) {
+	go func() {
+		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				checkRuntimes(ctx, cfg)
+			}
+		}
+	}()
+	reap := startReaper(ctx, cfg)
+	startGate.Lock()
+	startGate.reap = reap
+	startGate.Unlock()
+	// Worktree chains catch up even when a post-landing run was refused (no
+	// space, a crash): the same maintenance, every reap interval.
+	startWorktreeMaintenance(ctx, cfg, self)
+	// Private directories of exec -commit requests killed outright: swept at
+	// start and every reap interval (and by the next exec -commit).
+	sweepExecDirs(cfg)
+	go func() {
+		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sweepExecDirs(cfg)
+			}
+		}
+	}()
 }
 
 // waitServing returns once the in-process plugin server accepts connections.
@@ -564,7 +591,7 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 	return req, files, nil
 }
 
-func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, reap *reaper) {
+func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 	defer conn.Close()
 	var cred *unix.Ucred
 	if raw, err := conn.SyscallConn(); err == nil {
@@ -592,6 +619,14 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 			f.Close()
 		}
 	}()
+	startGate.Lock()
+	gated, reap := startGate.reason, startGate.reap
+	startGate.Unlock()
+	if gated != "" {
+		log.Warn("client request refused: the daemon is not serving", "argv", req.Argv, "reason", gated)
+		reply(controlReply{Exit: exitTempfail, Error: gated})
+		return
+	}
 	if err == nil {
 		err = checkRequest(req.Argv, len(files)-3)
 	}

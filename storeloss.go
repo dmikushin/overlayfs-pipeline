@@ -93,6 +93,9 @@ func readTrim(path string) string {
 // storeKillPoint is a test hook: BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=<step>
 // kills the daemon at that step of the recovery.
 func storeKillPoint(step string) {
+	if os.Getenv("BUILD_SNAPSHOTTER_TEST_STORE_HANG_AT") == step {
+		select {} // a test's hung filesystem: the start deadline must name it
+	}
 	if os.Getenv("BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT") == step {
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 	}
@@ -100,7 +103,7 @@ func storeKillPoint(step string) {
 
 // StoreRecoverySteps are the kill points of the daemon's start-time recovery
 // (recoverStore and checkAdoption), in order.
-var StoreRecoverySteps = []string{"boot-reset", "boot-id", "adopt-marked", "record", "reset", "quota", "id", "adopt-recorded"}
+var StoreRecoverySteps = []string{"boot-reset", "boot-id", "adopt-marked", "adopted-id", "record", "reset", "quota", "id", "adopt-recorded"}
 
 // RestoreKillPoints are the kill points of a project's restore (startRestore).
 var RestoreKillPoints = []string{"restore-started"}
@@ -120,15 +123,43 @@ type lossRecord struct {
 	Projects   []string `json:"projects"`
 	// Adoption is the id of the adoption a lossAdopted record is for.
 	Adoption string `json:"adoption,omitempty"`
+	// ObservedTime is the clock's time when it was older than the last
+	// record's (Time then repeats the last record's).
+	ObservedTime string `json:"observed_time,omitempty"`
 	// Worktrees per project, as uid/name, from the worktree registry when it
 	// survived the loss; a project whose registry is gone is absent.
 	Worktrees map[string][]string `json:"worktrees,omitempty"`
 }
 
+// lossJournalKeep is how many records the journal keeps (the oldest go).
+const lossJournalKeep = 1000
+
 // appendLoss appends REC to the journal and makes it durable (file and
-// directory synced) before it returns.
+// directory synced) before it returns. Records stay in time order: a record
+// older than the last one (a clock step back) takes the last one's time,
+// and its own is kept as observed_time.
 func appendLoss(cfg *Config, rec lossRecord) error {
 	path := lossJournalPath(cfg)
+	losses, err := readLosses(cfg)
+	if err != nil {
+		return fmt.Errorf("store-loss journal: read %s: %w", path, err)
+	}
+	if n := len(losses); n > 0 && rec.Time < losses[n-1].Time {
+		logger.Warn("store-loss record older than the journal's last; recorded at the last one's time", "time", rec.Time, "last", losses[n-1].Time)
+		rec.ObservedTime, rec.Time = rec.Time, losses[n-1].Time
+	}
+	if len(losses) >= lossJournalKeep {
+		// Rotation: the newest lossJournalKeep-1 records are rewritten
+		// atomically, then this one is appended.
+		var kept []byte
+		for _, old := range losses[len(losses)-(lossJournalKeep-1):] {
+			line, _ := json.Marshal(old)
+			kept = append(append(kept, line...), '\n')
+		}
+		if err := writeAtomic(path, kept); err != nil {
+			return fmt.Errorf("store-loss journal: rotate %s: %w", path, err)
+		}
+	}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -175,21 +206,6 @@ func readLosses(cfg *Config) ([]lossRecord, error) {
 		out = append(out, rec)
 	}
 	return out, nil
-}
-
-// lossTimes is the journal's times, oldest first, as a JSON list (for the
-// worktree client, which names each lost worktree's own loss).
-func lossTimes(cfg *Config) string {
-	losses, err := readLosses(cfg)
-	if err != nil {
-		logger.Warn("store-loss journal unreadable", "error", err)
-	}
-	times := make([]string, 0, len(losses))
-	for _, rec := range losses {
-		times = append(times, rec.Time)
-	}
-	data, _ := json.Marshal(times)
-	return string(data)
 }
 
 // projectsUp lists the projects recorded up (not down), with their worktrees
@@ -251,7 +267,21 @@ func resetBoot(cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	if readTrim(bootIDPath(cfg)) == boot {
+	recorded := readTrim(bootIDPath(cfg))
+	if recorded == boot {
+		return nil
+	}
+	if recorded == "" {
+		// No boot recorded (the first start of this version, or a handover
+		// from one without boot ids): the leases may be held by live
+		// processes of this boot, so nothing is reset.
+		logger.Warn("no boot id recorded: per-boot state kept as it is (its holders may be alive); recording this boot", "boot_id", boot)
+		if err := os.MkdirAll(cfg.State, 0700); err != nil {
+			return err
+		}
+		if err := writeAtomic(bootIDPath(cfg), []byte(boot+"\n")); err != nil {
+			return fmt.Errorf("boot reset: record boot id: %w", err)
+		}
 		return nil
 	}
 	logger.Info("new boot: clearing the previous boot's leases, mount points and admission counter",
@@ -289,6 +319,19 @@ func recoverStore(cfg *Config) error {
 		return err
 	}
 	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
+	if recorded == "" || recorded != current {
+		// A new adoption or a loss: an adoption whose check never completed
+		// (its daemon died after the id was written) is not this event's; it
+		// is discarded before any record is written, so it never yields a
+		// second, stale record.
+		if mark := readTrim(adoptPendingPath(cfg)); mark != "" {
+			logger.Warn("store recovery: discarding the mark of an earlier adoption whose check never completed",
+				"mark", mark, "recorded_id", recorded, "store_id", current)
+			if err := os.Remove(adoptPendingPath(cfg)); err != nil {
+				return fmt.Errorf("store recovery: discard adoption mark: %w", err)
+			}
+		}
+	}
 	if recorded == "" && current == "" {
 		// A pipeline from before store ids, or a fresh one, or both lost:
 		// the store is adopted and given an id; checkAdoption (once the
@@ -300,7 +343,11 @@ func recoverStore(cfg *Config) error {
 			return fmt.Errorf("store recovery: mark adoption: %w", err)
 		}
 		storeKillPoint("adopt-marked")
-		return writeStoreID(cfg)
+		if err := writeStoreID(cfg); err != nil {
+			return err
+		}
+		storeKillPoint("adopted-id")
+		return nil
 	}
 	if recorded != "" && recorded == current {
 		return nil

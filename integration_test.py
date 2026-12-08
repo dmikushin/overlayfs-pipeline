@@ -7625,6 +7625,23 @@ def review_r7_loss_journal(tmp):
         wait_for(lambda: generation_back(f, 'u'), f'{step}: no restore after the adoption', 120)
         assert not (f.p.state / 'store-adopt-pending').exists() and len(loss_records(f)) == n + 1, loss_records(f)[n:]
         print(f'PASS: adopted store (killed at {step}): one record with its time, projects {rec["projects"]}', flush=True)
+    # glm LR-1: an adoption killed after its id was written leaves its mark;
+    # the next real loss gets one record (no stale adopted one), in time order.
+    n = len(loss_records(f))
+    lose_store(f, warms)
+    (f.p.state / 'store-id').unlink()
+    killed_daemon(f, 'adopted-id')
+    assert (f.p.state / 'store-adopt-pending').exists()
+    time.sleep(1.1)
+    (f.p.backend / '.store-id').unlink()  # the real loss: the store's id is gone, the state's stays
+    restart_daemon(f)
+    wait_for(lambda: generation_back(f, 'u'), 'no restore after the loss over a stale adoption mark', 120)
+    new = loss_records(f)[n:]
+    times = [r['time'] for r in loss_records(f)]
+    assert [r['cause'] for r in new] == ['store id mismatch'] and times == sorted(times) \
+        and not (f.p.state / 'store-adopt-pending').exists(), new
+    assert 'discarding the mark of an earlier adoption' in f.d.err.read_text()
+    print('PASS: a stale adoption mark is discarded at the next loss: one record, journal in time order', flush=True)
     f.d.stop()
 
 
@@ -7669,9 +7686,9 @@ def review_r7_recovery_failure_serves(tmp):
     restart_daemon(f)
     for argv in (('status',), ('exec', '-project', 'u', '--', 'true')):
         r = f.d.client(*argv)
-        assert r.returncode == 75 and 'store recovery failing since' in r.stderr and 'permission denied' in r.stderr, (argv, r.returncode, r.stderr[-400:])
+        assert r.returncode == 75 and 'not serving since' in r.stderr and 'store recovery' in r.stderr and 'permission denied' in r.stderr, (argv, r.returncode, r.stderr[-400:])
     r = land_on(f, 'u', 'src/a.c', 'during\n', 'during')
-    assert r.returncode == 75 and 'store recovery failing since' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert r.returncode == 75 and 'not serving since' in r.stderr, (r.returncode, r.stderr[-400:])
     assert f.d.proc.poll() is None
     print('PASS: recovery failing: status, exec and land end with 75 naming the store recovery and its error', flush=True)
     f.p.backend.chmod(0o700)
@@ -7679,7 +7696,26 @@ def review_r7_recovery_failure_serves(tmp):
     wait_for(lambda: generation_back(f, 'u'), 'u was not restored after the recovery', 120)
     good(land_on(f, 'u', 'src/a.c', 'after\n', 'after'))
     print('PASS: the retry recovered; the daemon serves and lands', flush=True)
+    # glm LR-3: the plugin server fails to start (its socket directory is not
+    # private): the daemon keeps the control socket and refuses with the cause.
     f.d.stop()
+    f.p.socket.parent.chmod(0o755)
+    restart_daemon(f)
+    r = f.d.client('status')
+    assert r.returncode == 75 and 'plugin server' in r.stderr and 'must be private' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert f.d.proc.poll() is None and f.d.control.exists()
+    f.p.socket.parent.chmod(0o700)
+    wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not start its plugin server on retry', 30)
+    print('PASS: plugin server failing: the control socket stays, status ends with 75 naming it; the retry serves', flush=True)
+    # A start that hangs (a hung filesystem) is named after the deadline.
+    f.d.stop()
+    lose_store(f, [f.warm, f.tmp / 'warm-u'])
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_STORE_HANG_AT': 'quota', 'BUILD_SNAPSHOTTER_TEST_START_DEADLINE_SECONDS': '1'})
+    r = f.d.client('status')
+    assert r.returncode == 75 and 'timed out after 1s' in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: a hung start attempt: status ends with 75 naming the timeout', flush=True)
+    f.d.proc.kill()
+    f.d.proc.wait()
 
 
 @scenario
@@ -7735,8 +7771,23 @@ def review_r7_boot_reset(tmp):
     def left():
         return [p.name for p in ((f.p.state / 'leases' / 'dead-boot-lease'), (f.p.state / 'mnt' / 'dead-boot-mount'),
                                  (f.p.state / 'admissions')) if p.exists()]
+    # glm LR-2: no boot id recorded (the first start of this version): a lease
+    # a live process holds survives, whatever the boot id.
+    f.d.stop()
+    (f.p.state / 'boot-id').unlink()
+    (f.p.state / 'leases').mkdir(exist_ok=True)
+    live = f.p.state / 'leases' / 'live-lease'
+    holder = subprocess.Popen([sys.executable, '-c', 'import fcntl,sys; f=open(sys.argv[1],"w"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=True); sys.stdin.read()', str(live)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == 'held'
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': 'first-start-boot'})
+    assert live.exists(), 'the first start removed a lease a live process holds'
+    assert (f.p.state / 'boot-id').read_text().strip() == 'first-start-boot'
+    holder.stdin.close()
+    holder.wait()
+    print('PASS: first start (no boot id): a live lease is kept; the boot id is recorded', flush=True)
     dead_boot_entries()
-    restart_daemon(f)
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': 'first-start-boot'})
     assert len(left()) == 3, left()
     print('PASS: same boot: lease, mount point and admission counter kept', flush=True)
     for i, step in enumerate((None, 'boot-reset', 'boot-id')):

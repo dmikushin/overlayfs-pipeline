@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -199,5 +200,35 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 		_, _ = w.Write([]byte("after the flush\n"))
 		close(stop)
 		<-done
+	}
+}
+
+// TestLossJournalRotatesAndOrders: the store-loss journal keeps the newest
+// lossJournalKeep records, in time order; a record older than the last one
+// takes its time and keeps its own as observed_time.
+func TestLossJournalRotatesAndOrders(t *testing.T) {
+	cfg := &Config{State: t.TempDir()}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < lossJournalKeep+5; i++ {
+		rec := lossRecord{Time: base.Add(time.Duration(i) * time.Second).Format(time.RFC3339), Cause: lossMismatch, RecordedID: strconv.Itoa(i)}
+		if err := appendLoss(cfg, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	losses, err := readLosses(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(losses) != lossJournalKeep || losses[0].RecordedID != "5" || losses[len(losses)-1].RecordedID != strconv.Itoa(lossJournalKeep+4) {
+		t.Fatalf("rotation: %d records, first %q last %q", len(losses), losses[0].RecordedID, losses[len(losses)-1].RecordedID)
+	}
+	last := losses[len(losses)-1].Time
+	if err := appendLoss(cfg, lossRecord{Time: base.Add(-time.Hour).Format(time.RFC3339), Cause: lossMismatch, RecordedID: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	losses, _ = readLosses(cfg)
+	got := losses[len(losses)-1]
+	if got.RecordedID != "late" || got.Time != last || got.ObservedTime != base.Add(-time.Hour).Format(time.RFC3339) {
+		t.Fatalf("out-of-order record: %+v (last %s)", got, last)
 	}
 }

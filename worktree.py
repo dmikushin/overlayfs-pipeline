@@ -75,6 +75,24 @@ XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'se
 FUSE_THREADS = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_THREADS', '4'))
 
 
+def read_loss_times(path):
+    """R7: the times of the service's store-loss journal (state/store-losses.jsonl,
+    one JSON record per line, oldest first); [] when there is none. A torn
+    line is skipped."""
+    if not path:
+        return []
+    try:
+        lines = open(path).read().splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line)['time'])
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
 class WtError(Exception):
     """A refusal or failure with a message that names the cause."""
 
@@ -309,7 +327,7 @@ class Chain:
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
-        self.store_losses = json.loads(env.get('WTP_STORE_LOSSES') or '[]')
+        self.store_losses = read_loss_times(env.get('WTP_STORE_LOSSES_FILE') or '')
         try:
             self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
         except ValueError:

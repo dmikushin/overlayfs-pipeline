@@ -418,9 +418,13 @@ MUTANTS = {
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
     # Loss record, serving through a failed recovery, durable restore state, boot-keyed reset.
     'lr_record_overwritten': ('storeloss.go', "os.O_CREATE|os.O_WRONLY|os.O_APPEND", "os.O_CREATE|os.O_WRONLY|os.O_TRUNC", ['review_r7_loss_journal']),
-    'lr_daemon_exits_on_recovery_failure': ('daemon.go', "		if err := refuseUntilRecovered(ctx, cfg, listener, err); err != nil || ctx.Err() != nil {\n			return err\n		}", "		return fmt.Errorf(\"daemon: store recovery: %w\", err)", ['review_r7_recovery_failure_serves']),
+    'lr_daemon_exits_on_recovery_failure': ('daemon.go', "\t\tstartGate.arm(fmt.Sprintf(\"build-snapshotter daemon: not serving since", "\t\tos.Exit(1)\n\t\tstartGate.arm(fmt.Sprintf(\"build-snapshotter daemon: not serving since", ['review_r7_recovery_failure_serves']),
     'lr_restore_not_persisted': ('storeloss.go', "	path := restoreStatePath(cfg, name)\n	var err error\n", "	path := restoreStatePath(cfg, name)\n	var err error\n	if true {\n		return nil\n	}\n", ['review_r7_restore_state_persists']),
     'lr_reset_by_store_id': ('storeloss.go', "	if readTrim(bootIDPath(cfg)) == boot {\n		return nil\n	}", "	if recorded := readTrim(recordedIDPath(cfg)); recorded == \"\" || recorded == readTrim(storeIDPath(cfg)) {\n		return nil\n	}", ['review_r7_boot_reset']),
+    'lr_stale_adopt_mark_kept': ('storeloss.go', "\t\tif mark := readTrim(adoptPendingPath(cfg)); mark != \"\" {", "\t\tif mark := readTrim(adoptPendingPath(cfg)); false && mark != \"\" {", ['review_r7_loss_journal']),
+    'lr_first_start_resets': ('storeloss.go', "\tif recorded == \"\" {\n\t\t// No boot recorded", "\tif false {\n\t\t// No boot recorded", ['review_r7_boot_reset']),
+    'lr_serve_failure_exits': ('daemon.go', "\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
+    'lr_no_start_deadline': ('daemon.go', "\t\tcase <-time.After(startDeadline()):", "\t\tcase <-time.After(24 * time.Hour):", ['review_r7_recovery_failure_serves']),
 }
 
 
