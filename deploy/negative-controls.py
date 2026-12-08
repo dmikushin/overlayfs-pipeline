@@ -150,7 +150,7 @@ MUTANTS = {
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(closed); err == nil {\n\t\treturn trainClosed(name)', '\tif _, err := os.Stat(closed); err == nil && false {\n\t\treturn trainClosed(name)', ['compose_project_file']),
     'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
                           '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
-    'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),
+    'verify_args_dropped': ('overlay-land.sh', '"./$run" "$@"', '"./$run"', ['compose_land']),
     'land_prints_nothing': ('overlay-land.sh', '\ngit -C "$repo" rev-parse --verify "$ref"\n', '\ntrue\n', ['compose_land']),
     # Round 6: one project record, its locks, exec under down, build path, names.
     'publish_ignores_epoch': ('overlay-land.sh', '[[ $active == "$OVERLAY_LAND_EPOCH" ]] || {', '[[ -n x ]] || {', ['review_w1a_epoch_switch']),
@@ -502,7 +502,7 @@ MUTANTS = {
     'h_no_hooks_event': ('compose.go', '\t\tif hooksChanged {\n\t\t\tpid, uid, cmdline := caller()', '\t\tif false {\n\t\t\tpid, uid, cmdline := caller()', ['review_h2_up_hooks_epoch']),
     'h_event_names_daemon': ('compose.go', 'pid, uid, cmdline := caller()', 'pid, uid, cmdline := os.Getpid(), os.Getuid(), ""', ['review_h2_up_hooks_epoch']),
     'h_request_cmdline_unaudited': ('daemon.go', '"peer_pid", cred.Pid, "peer_cmdline", cmdline,', '"peer_pid", cred.Pid,', ['review_h2_up_hooks_epoch']),
-    'h_landing_no_verify_hook': ('train.go', '"attempts", attempt, "verify_hook", verifyHook(candidate))', '"attempts", attempt)', ['review_h2_up_hooks_epoch']),
+    'h_landing_no_verify_hook': ('train.go', '\t\texecuted, proposed := verifyHooks(base, candidate)\n\t\tl.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt, "verify_hook", executed, ', '\t\t_, proposed := verifyHooks(base, candidate)\n\t\tl.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt, ', ['review_h2_up_hooks_epoch']),
     # Self-balancing (B1-B4, B8; slice spaceloop).
     'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
     'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
@@ -802,6 +802,10 @@ MUTANTS = {
     'shadow_entry_unvalidated': ('worktree.py', "                    if why:\n                        self.shadow_refuse(name, f'manifest {kind} entry", "                    if False:\n                        self.shadow_refuse(name, f'manifest {kind} entry", ['shadow_manifest_confined']),
     # Ruling 2026-12-08: restore says which source it used.
     'restore_source_unsaid': ('worktree.py', "        rec['restored_from'] = f'engine refs, as of {rec.get(\"as_of\")}'\n", "", ['shadow_restore_says_engine_refs']),
+    # Verify hook from the published line at the base, never from the candidate's tree.
+    'vh_hook_from_candidate': ('overlay-land.sh', 'PIPELINE_CANDIDATE=$candidate "./$run" "$@" &', 'PIPELINE_CANDIDATE=$candidate "./$verify" "$@" &', ['train_verify_hook_forged', 'train_verify_hook_change_after_publish']),
+    'vh_executed_hash_not_audited': ('train.go', '\t\t\texecuted, proposed := verifyHooks(base, candidate)\n\t\t\tl.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), "verify_hook", executed, ', '\t\t\t_, proposed := verifyHooks(base, candidate)\n\t\t\tl.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), ', ['train_verify_hook_forged']),
+    'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),
 }
 
 

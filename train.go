@@ -51,6 +51,9 @@ import (
 //	         infrastructure around that check (no snapshot, plugin, lock,
 //	         admission), which judges nothing: no rejection is kept, the
 //	         landing gives its ticket up with exit 75 and the cause.
+//	         Exit 80 (exitNoHook): BASE has no verify hook to judge the
+//	         change with (the hook run is always BASE's, never the
+//	         candidate's); final, never a verdict, no rejection kept.
 //	         Cancelled with SIGTERM when BASE is invalidated.
 //	publish  compare-and-swap the ref from BASE to CANDIDATE; exit 75 when
 //	         the ref is no longer BASE (the landing is rebuilt; only this
@@ -69,6 +72,9 @@ const (
 	// exitRejected is the verify phase's only verdict status: the project's
 	// verify check ran and rejected the candidate.
 	exitRejected = 79
+	// exitNoHook: the published line at the base has no verify hook; the
+	// candidate's own hook is never run in its place.
+	exitNoHook = 80
 	trainSuffix  = ".queue"
 )
 
@@ -375,6 +381,7 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return err
 		}
 		var broken error // the verify phase failed without a verdict
+		var nohook error // the base has no verify hook to judge with
 		if snapshot != "" {
 			invalidated, err := l.verify(base, candidate)
 			if err != nil && l.ctx.Err() != nil {
@@ -392,10 +399,12 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == exitRejected {
 				verdict = fmt.Errorf("candidate %s rejected by the project's verify check (see its verdict line)", candidate)
+			} else if errors.As(err, &exit) && exit.ExitCode() == exitNoHook {
+				nohook = fmt.Errorf("candidate %s refused: the published line at its base %s has no verify hook %s to judge it with (see the adapter's message above); not a verdict", candidate, base, os.Getenv("OVERLAY_LAND_VERIFY"))
 			} else if err != nil {
 				broken = err
 			}
-			if verdict != nil || broken != nil {
+			if verdict != nil || broken != nil || nohook != nil {
 				// Tentatively rejected or not verifiable now: the landings
 				// behind rebuild without it.
 				if err := l.advertise(base, base); err != nil {
@@ -419,6 +428,11 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			l.log.Warn("prepare failed; not a verdict", "base", base, "error", unprepared)
 			return fmt.Errorf("%w; the change was not verified (not a verdict of the project's verify check)", unprepared)
 		}
+		if nohook != nil {
+			executed, proposed := verifyHooks(base, candidate)
+			l.log.Warn("refused: no verify hook at the base", "base", base, "candidate", candidate, "verify_hook", executed, "verify_hook_proposed", proposed)
+			return nohook
+		}
 		if broken != nil {
 			// Not a verdict on the change: no rejection is kept, the ticket
 			// is given up (the landings behind already rebuild without it).
@@ -432,7 +446,8 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			}
 			// verify_last_line: the verify's own last word, so explain names
 			// the cause without the kept file.
-			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), "verify_hook", verifyHook(candidate))
+			executed, proposed := verifyHooks(base, candidate)
+			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), "verify_hook", executed, "verify_hook_proposed", proposed)
 			if kept != "" {
 				return fmt.Errorf("%w; verify output kept in %s", verdict, kept)
 			}
@@ -465,25 +480,35 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return fmt.Errorf("train phase publish (base %s candidate %s): %w", base, candidate, err)
 		}
 		published = true
-		l.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt, "verify_hook", verifyHook(candidate))
+		executed, proposed := verifyHooks(base, candidate)
+		l.log.Info("published", "base", base, "candidate", candidate, "attempts", attempt, "verify_hook", executed, "verify_hook_proposed", proposed)
 		return nil
 	}
 }
 
-// verifyHook is the git blob id of the verify hook a project landing ran: the
-// hook (OVERLAY_LAND_VERIFY, a path in the tree) as it is in the candidate,
-// read from the canonical repository (OVERLAY_LAND_REPO). Empty for a train
+// verifyHooks names the verify hook of a project landing by git blob id, read
+// from the canonical repository (OVERLAY_LAND_REPO): executed is the hook
+// (OVERLAY_LAND_VERIFY, a path in the tree) as it is in BASE, the one the
+// verify phase runs; proposed is the candidate's when it differs from it
+// (a changed, added or removed hook), empty otherwise. Both empty for a train
 // outside a project; a lookup failure is recorded as such, never as a hash.
-func verifyHook(candidate string) string {
+func verifyHooks(base, candidate string) (executed, proposed string) {
 	repo, hook := os.Getenv("OVERLAY_LAND_REPO"), os.Getenv("OVERLAY_LAND_VERIFY")
-	if repo == "" || hook == "" || candidate == "" {
-		return ""
+	if repo == "" || hook == "" || base == "" || candidate == "" {
+		return "", ""
 	}
-	oid, err := gitText(repo, "rev-parse", "--verify", "-q", candidate+":"+hook)
-	if err != nil || oid == "" {
-		return "unknown: " + hook + " not found in " + candidate
+	blob := func(commit string) string {
+		oid, err := gitText(repo, "rev-parse", "--verify", "-q", commit+":"+hook)
+		if err != nil || oid == "" {
+			return "none: " + hook + " not found in " + commit
+		}
+		return oid
 	}
-	return oid
+	executed, proposed = blob(base), blob(candidate)
+	if proposed == executed {
+		proposed = ""
+	}
+	return executed, proposed
 }
 
 // publishRetries bounds the retries of an update that failed with the line
