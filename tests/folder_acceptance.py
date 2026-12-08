@@ -196,6 +196,9 @@ sed -i '3s/.*/#define UP 1/' "$P/src/f.c"
 sed -i 's/#define LIBVER 1/#define LIBVER 2/' "$P/include/lib.h"
 git -C "$P" commit -qam k1; git -C "$P" tag k1
 sed -i 's/value=%d/VALUE=%d/' "$P/src/main.c"
+# k+2 also changes the header f.c includes: its landing rebuilds obj/f.o AFTER the folder's first
+# rechain, so only the touch (mtime = now) of the agent's f.c makes that object rebuild.
+sed -i 's/#define LIBVER 2/#define LIBVER 3/' "$P/include/lib.h"
 git -C "$P" commit -qam k2; git -C "$P" tag k2
 git -C "$P" checkout -q k
 '''
@@ -422,7 +425,7 @@ def s2(e):
         check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_ignored=%d"
               % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_ignored", []))))
         b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 || cat /tmp/ninja.log; ./prog", check_rc=False)
-        expect_out = {"k1": "value=116", "k2": "VALUE=116"}[tag]
+        expect_out = {"k1": "value=116", "k2": "VALUE=119"}[tag]
         check("s2_rechain%d_build" % step, b.returncode == 0 and b.stdout.strip() == expect_out, "%r want %r %s" % (b.stdout.strip(), expect_out, b.stderr[-200:]))
         ref = reference(e, tag, exp)
         diff = compare(e, fa, ref)
