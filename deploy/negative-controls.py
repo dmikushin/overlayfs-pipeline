@@ -420,7 +420,7 @@ MUTANTS = {
     'te_any_failure_is_verdict': ('train.go', "\t\t\tif errors.As(err, &exit) && exit.ExitCode() == exitRejected {", "\t\t\tif _ = exit; err != nil {",
                                   ['train_verify_infra_plugin_down', 'train_verify_infra_admission_paused']),
     'te_infra_not_refused': ('train.go', "\t\tif broken != nil {\n\t\t\t// Not a verdict", "\t\tif false {\n\t\t\t// Not a verdict", ['train_verify_infra_lock_timeout']),
-    'te_hook_status_passed_through': ('overlay-land.sh', '                exit "$rejected"\n            fi', '                exit "$status"\n            fi', ['train_verify_hook_verdict']),
+    'te_hook_status_passed_through': ('overlay-land.sh', '                exit "$rejected"\n            elif', '                exit "$status"\n            elif', ['train_verify_hook_verdict']),
     'te_no_snapshot_as_verdict': ('overlay-land.sh', "ancestors of $candidate; run up to seed the project\"\n            exit 1", "ancestors of $candidate; run up to seed the project\"\n            exit 79", ['train_verify_infra_no_snapshot']),
     # trainenv review T-1..T-5.
     'te_hook_signal_is_verdict': ('overlay-land.sh', 'if [ "$status" -ge 1 ] && [ "$status" -le 125 ]; then', 'if [ "$status" -ge 1 ]; then', ['train_verify_hook_exit_contract']),
