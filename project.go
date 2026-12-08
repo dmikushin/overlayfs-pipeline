@@ -1298,6 +1298,9 @@ func initBorrowing(repo, objects string) error {
 	if out, err := sessionCommand("git", "-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true").CombinedOutput(); err != nil {
 		return fmt.Errorf("configure %s: %w: %s", repo, err, out)
 	}
+	if err := setGitFsync(repo); err != nil {
+		return err
+	}
 	if objects == "" {
 		return nil
 	}

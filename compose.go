@@ -468,6 +468,7 @@ func createCanonical(repo string, objects *os.File, tip string) error {
 	for _, args := range [][]string{
 		{"init", "-q", "--bare", staging},
 		{"-C", staging, "config", "core.sharedRepository", "0640"},
+		{"-C", staging, "config", "core.fsync", gitFsync},
 		{"-C", staging, "symbolic-ref", "HEAD", publishedRef},
 	} {
 		if out, err := sessionCommand("git", args...).CombinedOutput(); err != nil {
@@ -481,8 +482,14 @@ func createCanonical(repo string, objects *os.File, tip string) error {
 	if out, err := sessionCommand("git", "-C", staging, "update-ref", publishedRef, tip, "").CombinedOutput(); err != nil {
 		return fmt.Errorf("up: publish the first commit %s: %w: %s", tip, err, out)
 	}
+	if err := fsyncRef(staging, publishedRef); err != nil {
+		return fmt.Errorf("up: publish the first commit %s: %w", tip, err)
+	}
 	killPoint("canonical-staged")
-	return os.Rename(staging, repo)
+	if err := os.Rename(staging, repo); err != nil {
+		return err
+	}
+	return fsyncRef(filepath.Dir(repo), filepath.Base(repo)) // the rename, recorded in the projects directory
 }
 
 func trainClosedPath(cfg *Config, name string) string {

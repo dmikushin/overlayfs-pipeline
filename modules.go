@@ -206,6 +206,7 @@ func (p *project) receiveModules(stream *os.File) error {
 			for _, args := range [][]string{
 				{"init", "-q", "--bare", mirror},
 				{"-C", mirror, "config", "core.sharedRepository", "0640"},
+				{"-C", mirror, "config", "core.fsync", gitFsync},
 				{"-C", mirror, "config", "uploadpack.allowAnySHA1InWant", "true"},
 			} {
 				git := exec.Command("git", args...)

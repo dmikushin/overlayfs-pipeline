@@ -677,6 +677,7 @@ func checkRuntimes(ctx context.Context, cfg *Config) {
 	if err := checkAdoption(ctx, cfg); err != nil {
 		logger.Error("adoption check failed; retried next period", "error", err)
 	}
+	enforceGitFsync(cfg)
 	names, err := projectNames(cfg)
 	if err != nil {
 		logger.Error("runtime check: list projects", "error", err)

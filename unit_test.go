@@ -463,3 +463,14 @@ func TestHidepidIn(t *testing.T) {
 		t.Error("a proc mounted elsewhere than /proc decided it")
 	}
 }
+
+func TestGitFsyncCovers(t *testing.T) {
+	for value, want := range map[string]bool{
+		gitFsync: true, "committed": true, "all": true, "reference,added": true,
+		"": false, "reference": false, "loose-object,pack": false, "objects,derived-metadata": false,
+	} {
+		if got := gitFsyncCovers(value); got != want {
+			t.Errorf("gitFsyncCovers(%q) = %t, want %t", value, got, want)
+		}
+	}
+}

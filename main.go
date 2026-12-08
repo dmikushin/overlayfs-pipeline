@@ -38,6 +38,9 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
 
   init      create a config and its private directories
   journal-points  print the kill points of every destructive action (R4 tests)
+  check-quota-mount PATH
+            fail (exit 1, with the fstab line needed) unless the filesystem
+            holding PATH is mounted with usrquota (provision.sh, the unit)
   serve     run the OverlayFS snapshot plugin on the configured socket
   status    show configuration, head, pause flag, space and inventory
   head      print the published generation
@@ -168,6 +171,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "handover":
 		setupLogging(nil, command)
 		return handoverCommand(args)
+	case "check-quota-mount":
+		return checkQuotaMount(args)
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)

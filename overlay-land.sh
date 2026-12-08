@@ -380,6 +380,15 @@ if [[ ${1:-} == --phase ]]; then
                 say "publication failed: git update-ref of $ref to $candidate failed although the line is still at $base (see git's message above)"
                 exit 78
             }
+            # Durability (the host may reset uncleanly): git fsyncs the ref's
+            # lock file (core.fsync=reference, set by the service) but not the
+            # directory that records its rename; flush both before "published".
+            reffile=$repo/$ref
+            [[ -e $reffile ]] || reffile=$repo/packed-refs
+            sync -- "$reffile" "$(dirname -- "$reffile")" || {
+                say "publication: $ref moved to $candidate, but fsync of $reffile failed (see sync's message above); not reported as published"
+                exit 1
+            }
         ) 7>>"$OVERLAY_LAND_MAINT_LOCK" 9>"$OVERLAY_LAND_LOCK"
         say "published $candidate (snapshot ${snap}$candidate)"
         ;;
