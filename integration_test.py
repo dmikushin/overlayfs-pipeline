@@ -14388,10 +14388,15 @@ def review_b9_git_fsync(tmp):
 
     f.d.stop()
     subprocess.run(['git', 'config', '--file', f.canonical / 'config', '--unset', 'core.fsync'], check=True)
-    f.p.start()  # `serve`: the plugin socket status reads, without the daemon's repair
-    s = f.p.status()
-    f.p.stop()
-    assert s['repos_without_fsync'] == str(f.canonical), s.get('repos_without_fsync')
+    if not via_daemon:
+        # `serve`: the plugin socket status reads, without the daemon's repair.
+        # Through the daemon (--via-daemon) f.p.start() is a daemon, whose
+        # start runs checkRuntimes and repairs the setting before status can
+        # read it: the unrepaired listing is shown in the direct mode only.
+        f.p.start()
+        s = f.p.status()
+        f.p.stop()
+        assert s['repos_without_fsync'] == str(f.canonical), s.get('repos_without_fsync')
     f.d = Daemon(f.p, f.bs)
     assert f.p.status()['repos_without_fsync'] == '' and f.git(f.canonical, 'config', '--get', 'core.fsync') == 'reference,loose-object,pack'
     # And while it runs: the next maintenance period (reap_interval=1) repairs a setting that covers references only.
