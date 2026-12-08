@@ -9607,9 +9607,12 @@ def review_trash_b_tracked_kept(tmp):
         assert (w / 'big.dat').stat().st_size == 12 << 20
         # Only entries whose content git holds (class in-git, recoverable) may be evicted, e.g.
         # the 10-byte 'committed\n' copies that the 3 MiB rewrites of src/ left in the trash.
-        # The 9 precious entries (3 changed tracked, 1 untracked, 5 ignored) all stay.
+        # The 9 precious entries (3 changed tracked, 1 untracked, 5 ignored) all stay. The
+        # fixture's 4-byte '*.o\n' .gitignore copy is a 10th precious entry when the classifier
+        # ran after the commit above (no longer HEAD's blob), else in-git and evictable.
         assert all(e.get('class') == 'in-git' for e in trash_log(f, 'b') if 'evicted' in e), trash_log(f, 'b')
-        assert [e['precious'] for e in trash_log(f, 'b') if e.get('refused') == 'big.dat'] == [[9, 16 << 20]], trash_log(f, 'b')
+        assert [e['precious'] for e in trash_log(f, 'b') if e.get('refused') == 'big.dat'] in (
+            [[9, 16 << 20]], [[10, (16 << 20) + len('*.o\n')]]), trash_log(f, 'b')
         assert all(f.git(w, 'show', f'HEAD:{rel}') == 'committed' for rel in srcs)
         assert len([p for p in trash.rglob('s*.c') if p.is_file() and p.stat().st_size == 3 << 20]) == 3 and trash_files(trash, 'notes.txt')
         assert len([p for p in trash.rglob('o*.o') if p.is_file() and p.stat().st_size == 1 << 20]) == 5
