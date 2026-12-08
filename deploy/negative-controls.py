@@ -387,8 +387,7 @@ MUTANTS = {
     'n2_pin_by_pid': ('worktree.py', "                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                    os.remove(path)  # nobody holds it", "                    if not os.path.exists(f'/proc/{n.split(\"-\")[0]}'):\n                        raise BlockingIOError\n                    os.remove(path)", ['review_n2_verify_unlocked']),
     'b1b_upper_remembered_ino': ('third_party/fuse-overlayfs/src/overlay.rs', "            } else {\n                st.st_ino = private_upper_ino(real_ino, real_dev, self.ino_passthrough) as _;\n            }", "            } else {\n                let _ = (real_ino, real_dev, private_upper_ino);\n            }", ['review_p2_private_links']),
     'r4_mark_temp_kept': ('worktree.py', "            for n in temps:\n                os.remove(os.path.join(self.root, n))\n", "", ['review_store_kill_points']),
-    # Part 3 (glm audit): optional nmcensus, deny-list.
-    'p3_nmcensus_always': ('install.sh', 'files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")', 'files=(build-snapshotter overlay-land.sh worktree.py nmcensus.sh nmcensus.py "${tools[@]}")', ['review_r9_release_manifest']),
+    # Part 3 (glm audit): deny-list.
     'p3_engine_names_ninja': ('worktree.py', "def proc_start(pid):\n", "# a ninja build tree\ndef proc_start(pid):\n", ['engine_has_no_project_identifiers']),
     # gpt on a5c8978: P1 the mark of a refused build, P2 a write racing the flush.
     'p1_mark_kept_on_refusal': ('worktree.py', "        if not getattr(self, '_marked', False):\n            return\n        self._marked = False\n", "        if not getattr(self, '_marked', False) or sys.exc_info()[0] is not None:\n            return\n        self._marked = False\n", ['review_p1_refused_build_unmarked']),

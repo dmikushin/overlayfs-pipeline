@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# install.sh [--activate] [--tool NAME]... PREFIX -- install the committed
-# state of this repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,overlay-land.sh,worktree.py,SHA256SUMS}, plus each
-# optional tool named (`--tool nmcensus`: nmcensus.sh and nmcensus.py, a
-# link census of a project's build tree; not part of the engine);
+# install.sh [--activate] PREFIX -- install the committed state of this
+# repository as an immutable release PREFIX/releases/<commit12>/
+# {build-snapshotter,overlay-land.sh,worktree.py,SHA256SUMS};
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
 # every daemon running PREFIX/current/build-snapshotter over to it
@@ -42,7 +40,7 @@
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
-activate="" tools=() rollback="" target="" config="" unit=overlayfs-pipeline
+activate="" rollback="" target="" config="" unit=overlayfs-pipeline
 while (( $# > 1 )); do
     case $1 in
         --activate) activate=1; shift ;;
@@ -51,16 +49,10 @@ while (( $# > 1 )); do
             if (( $# > 1 )) && [[ $1 != --* ]]; then target=$1; shift; fi ;;
         --config) config=${2:-}; shift 2 ;;
         --unit) unit=${2:-}; shift 2 ;;
-        --tool)
-            case ${2:-} in
-                nmcensus) tools+=(nmcensus.sh nmcensus.py) ;;
-                *) say "unknown tool '${2:-}' (known: nmcensus)"; exit 2 ;;
-            esac
-            shift 2 ;;
         *) break ;;
     esac
 done
-(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] [--tool NAME]... PREFIX | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
+(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] PREFIX | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
 prefix=$1
 
 # Root for a PREFIX the caller cannot write (see above).
@@ -94,7 +86,7 @@ point_current() {
 }
 
 if [[ -n $rollback ]]; then
-    [[ -z $activate && ${#tools[@]} == 0 ]] || { say "--rollback takes no --activate or --tool"; exit 2; }
+    [[ -z $activate ]] || { say "--rollback takes no --activate"; exit 2; }
     [[ $unit == none || $unit =~ ^[a-z][a-z0-9-]*$ ]] || { say "rollback: --unit '$unit' is not a unit name"; exit 2; }
     root_if_needed
     as_service=()
@@ -166,7 +158,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")
+files=(build-snapshotter overlay-land.sh worktree.py)
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 
@@ -215,4 +207,3 @@ if [[ -n $activate ]]; then
         { say "the handover of a running daemon failed (above); $prefix/current names $commit already"; exit 1; }
 fi
 printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh"
-[[ ! -e $release/nmcensus.sh ]] || printf '%s\n' "$release/nmcensus.sh"
