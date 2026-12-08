@@ -1630,7 +1630,21 @@ class Client:
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
-                 lockfile=self.lockfile_for(upper_dir))
+                 lockfile=self.lockfile_for(upper_dir), git_refs=self.git_refs())
+
+    def git_refs(self):
+        """The fork's git_refs=: refs whose trees make a trash entry "in git"
+        (evictable) -- HEAD, each worktree.durable_refs ref and the published
+        ref (refs/heads/published), each only if it exists in the worktree's
+        repository (one that does not counts for nothing). Under HEAD alone a
+        branch switch keeps the other branch's versions as precious and the
+        trash fills (the fork's test-fix-branch-switch)."""
+        refs = ['HEAD']
+        for ref in list(self.info.get('durable_refs') or []) + [self.info['ref']]:
+            if ref not in refs and subprocess.run(['git', '-C', self.repo, 'rev-parse', '--verify', '-q', ref],
+                                                  capture_output=True).returncode == 0:
+                refs.append(ref)
+        return refs
 
     def lockfile_for(self, upper_dir):
         """The fork's lockfile=PATH of a mount of UPPER_DIR (the worktree
@@ -4025,7 +4039,7 @@ def acl_grant(path, uid, perm):
 
 
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
-             trash_max=None, lockfile=None):
+             trash_max=None, lockfile=None, git_refs=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -4051,6 +4065,12 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         opts += f',trash_max={trash_max}'
     if lockfile:
         opts += f',lockfile={lockfile}'
+    if git_refs:
+        # ':'-separated: a comma ends a mount option.
+        bad = [ref for ref in git_refs if not re.fullmatch(r'[A-Za-z0-9._/@{}^~-]+', ref) or ref.startswith('-')]
+        if bad:
+            raise WtError(f'refs {bad} cannot be passed in git_refs= (a mount option)')
+        opts += ',git_refs=' + ':'.join(git_refs)
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
     with open(log_path, 'ab') as log:
