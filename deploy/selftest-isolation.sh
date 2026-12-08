@@ -64,6 +64,10 @@ cleanup() {
     [[ -z $keep ]] || { say "kept $name (--keep)"; return; }
     "${S[@]}" systemctl disable --now "$name.service" >/dev/null 2>&1 || true
     "${S[@]}" rm -f "/etc/systemd/system/$name.service"
+    # provision.sh's reaper units: left behind they take precedence over the
+    # cross-uid selftest's copies in /run (same name, prefix /opt/$name).
+    "${S[@]}" systemctl disable --now "$name-reap@$client.timer" >/dev/null 2>&1 || true
+    "${S[@]}" rm -f "/etc/systemd/system/$name-reap@.service" "/etc/systemd/system/$name-reap@.timer"
     "${S[@]}" systemctl daemon-reload
     if id -u "$name" >/dev/null 2>&1; then
         "${S[@]}" setquota -u "$name" 0 0 0 0 /dev/shm || true
