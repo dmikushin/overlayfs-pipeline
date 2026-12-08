@@ -228,7 +228,7 @@ func (c *Config) folderCtlUnit(id string) string {
 // request the daemon checks (requestSchemas["folder"]).
 func folderClient(ctx context.Context, args []string) error {
 	if len(args) == 0 || !folderOps.MatchString(args[0]) {
-		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder rechain ID [--base REV] [--json]")}
+		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json]")}
 	}
 	op := args[0]
 	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
@@ -260,7 +260,7 @@ func folderClient(ctx context.Context, args []string) error {
 			*name = *project + "-" + newID()[:8]
 		}
 		argv = append(argv, "-project", *project, "-id", *name)
-	case "release", "rechain":
+	case "release", "rechain", "status":
 		if len(positional) != 1 {
 			return usageError{fmt.Errorf("folder %s takes one folder id", op)}
 		}
@@ -270,7 +270,7 @@ func folderClient(ctx context.Context, args []string) error {
 			return usageError{errors.New("folder ls takes no arguments")}
 		}
 	}
-	if *base == "" || op == "release" || op == "ls" {
+	if *base == "" || op == "release" || op == "ls" || op == "status" {
 		if *asJSON {
 			argv = append(argv, "-json")
 		}
