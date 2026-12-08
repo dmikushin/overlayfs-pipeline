@@ -345,6 +345,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("daemon: remove stale control socket: %w", err)
 		}
+		killPoint("control-removed")
 		if listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: control, Net: "unix"}); err != nil {
 			return fmt.Errorf("daemon: listen on %s: %w", control, err)
 		}
@@ -809,7 +810,10 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
+	// Journals of destructive actions killed midway (R4) and writeAtomic
+	// temporaries: finished or swept at start and every reap interval.
 	sweepExecDirs(cfg)
+	recoveryPass(ctx, cfg)
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
 		defer ticker.Stop()
@@ -819,6 +823,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 				return
 			case <-ticker.C:
 				sweepExecDirs(cfg)
+				recoveryPass(ctx, cfg)
 			}
 		}
 	}()

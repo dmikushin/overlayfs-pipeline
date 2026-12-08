@@ -74,7 +74,10 @@ func writeReserved(cfg *Config, path string, data []byte) error {
 		if unix.Lstat(spare, &st) != nil || st.Blocks*512 < int64(len(data)) {
 			continue
 		}
-		tmp := fmt.Sprintf("%s.tmp-%d", path, os.Getpid())
+		// Named as writeAtomic names its temporaries (".<base>-<digits>"):
+		// one killed before the rename below is swept by recoveryPass
+		// (sweepAtomicTemps), like writeAtomic's (R4).
+		tmp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".%s-%d", filepath.Base(path), os.Getpid()))
 		if os.Rename(spare, tmp) != nil {
 			continue // taken meanwhile, or another filesystem
 		}
@@ -88,6 +91,7 @@ func writeReserved(cfg *Config, path string, data []byte) error {
 			f.Close()
 		}
 		if err == nil {
+			killPoint("atomic-temp:" + filepath.Base(path))
 			err = os.Rename(tmp, path)
 		}
 		if err != nil {

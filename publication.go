@@ -208,6 +208,7 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	// Runs last: drop the lease file once the active record is gone.
 	defer func() {
 		if active == "" {
+			killPoint("build-lease-left")
 			_ = os.Remove(lease.Name())
 		}
 	}()
@@ -451,6 +452,7 @@ func (t *transient) close() {
 			logger.Error("remove temporary snapshot failed; the next sweep reclaims it", "snapshot", t.keys[i], "error", err)
 		}
 	}
+	killPoint("transient-close")
 	_ = os.Remove(t.mnt)
 	if clean {
 		_ = os.Remove(t.lease.Name())

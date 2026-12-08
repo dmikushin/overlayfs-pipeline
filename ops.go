@@ -168,9 +168,23 @@ func openRotatingPath(cfg *Config, path string, mode os.FileMode) (*os.File, err
 		return nil, err
 	}
 	if info, err := os.Stat(path); err == nil && info.Size() >= cfg.LogMaxBytes {
-		for i := cfg.LogKeep - 1; i >= 1; i-- {
+		// The shift starts at the lowest free slot (none: the oldest kept
+		// file is overwritten, as intended). A rotation killed after some
+		// renames left that slot free, so the next process resumes it
+		// instead of shifting the kept files again and losing one (R4).
+		gap := cfg.LogKeep
+		for i := 1; i < cfg.LogKeep; i++ {
+			if _, err := os.Stat(fmt.Sprintf("%s.%d", path, i)); errors.Is(err, os.ErrNotExist) {
+				gap = i
+				break
+			}
+		}
+		for i := gap - 1; i >= 1; i-- {
 			_ = os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
 		}
+		// Here a rerun without the journal would shift the kept files again
+		// and lose one more.
+		killPoint("log-rotating")
 		if err := os.Rename(path, path+".1"); err != nil {
 			return nil, err
 		}
@@ -380,6 +394,8 @@ func writeAtomic(path string, data []byte) error {
 	if err := errors.Join(werr, file.Close()); err != nil {
 		return err
 	}
+	killPoint("atomic-temp")
+	killPoint("atomic-temp:" + filepath.Base(path))
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}

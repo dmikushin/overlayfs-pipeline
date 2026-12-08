@@ -302,6 +302,7 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			}
 			result.Removed++
 			removedNow++
+			killPoint("sweep-removed")
 			delete(plan.records, name)
 			logger.Info("snapshot removed", "snapshot", name, "kind", info.Kind.String(), "parent", info.Parent)
 		}
@@ -365,6 +366,7 @@ func pruneLeases(cfg *Config, plan *sweepPlan) int {
 		}
 		if os.Remove(path) == nil {
 			removed++
+			killPoint("prune-lease-removed")
 		}
 	}
 	return removed
@@ -462,6 +464,7 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 	if err := sn.Remove(ctx, name); err != nil {
 		return fmt.Errorf("remove snapshot %q: %w", name, err)
 	}
+	killPoint("remove-snapshot-removed")
 	if lease != nil {
 		_ = os.Remove(path)
 	}

@@ -221,6 +221,7 @@ func (p *project) receiveModules(stream *os.File) error {
 		if _, err := gitIn(mirror, "update-ref", "refs/pipeline/"+commit, commit); err != nil {
 			return fmt.Errorf("receive submodule %s: %w", modPath, err)
 		}
+		killPoint("modules-ref-created")
 		if err := touchPin(mirror, commit); err != nil {
 			return fmt.Errorf("receive submodule %s: %w", modPath, err)
 		}
@@ -395,6 +396,7 @@ func (p *project) liveCommits() []liveCommit {
 		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
 			_ = os.Remove(file)
 			f.Close()
+			killPoint("live-marker-removed")
 			continue
 		}
 		data, _ := io.ReadAll(f)
@@ -537,24 +539,58 @@ func (p *project) collectPins() (dropped int, err error) {
 		if err != nil {
 			return err
 		}
-		changed := false
+		// Journaled by pins.collecting (R4): a collection killed after
+		// dropping refs is finished (pins rewritten, objects pruned) by
+		// this same code, rerun by the daemon's recovery pass.
+		marker := filepath.Join(dir, pinsCollecting)
+		_, merr := os.Stat(marker)
+		changed := merr == nil
+		live := map[string]bool{}
+		var drop []string
 		for _, oid := range strings.Fields(refs) {
+			live[oid] = true
 			if used[modPath][oid] || time.Since(time.Unix(pins[oid], 0)) < retention {
 				continue
 			}
+			drop = append(drop, oid)
+		}
+		// A pin whose ref is gone is the trace of a killed collection.
+		for oid := range pins {
+			if !live[oid] {
+				delete(pins, oid)
+				changed = true
+			}
+		}
+		if len(drop) > 0 && !changed {
+			if err := os.WriteFile(marker, nil, 0600); err != nil {
+				return err
+			}
+			changed = true
+			killPoint("pins-collecting")
+		}
+		for _, oid := range drop {
 			if _, err := gitIn(dir, "update-ref", "-d", "refs/pipeline/"+oid); err != nil {
 				return err
 			}
+			killPoint("pins-ref-dropped")
 			delete(pins, oid)
 			dropped++
-			changed = true
 		}
 		if changed {
+			if _, err := os.Stat(marker); err != nil {
+				if err := os.WriteFile(marker, nil, 0600); err != nil {
+					return err
+				}
+			}
 			data, _ := json.Marshal(pins)
 			if err := writeAtomic(pinsPath(dir), data); err != nil {
 				return err
 			}
+			killPoint("pins-written")
 			if _, err := gitIn(dir, "gc", "-q", "--prune=now"); err != nil {
+				return err
+			}
+			if err := os.Remove(marker); err != nil {
 				return err
 			}
 		}

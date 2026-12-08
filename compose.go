@@ -45,6 +45,34 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	}
 	// Its directories are claimed before anything is created; a new project
 	// that does not come up gives its claim back.
+	// Every up is journaled (R4): a killed up of a new project is rolled
+	// back, of an existing one rolled forward, by the daemon's recovery pass.
+	{
+		journal, jerr := beginUpJournal(cfg, spec.Project)
+		if jerr != nil {
+			// Another up holds the journal: its up lock, when held, says
+			// what it is doing and since when.
+			if probe, perr := upLock(cfg, spec.Project, "bringing up"); perr != nil {
+				return perr
+			} else {
+				probe.Close()
+			}
+			return jerr
+		}
+		defer endUpJournal(journal)
+		killPoint("up-journaled")
+	}
+	// A purge of this name killed midway is finished first (R4).
+	if lock, err := upLock(cfg, spec.Project, "finishing a purge"); err != nil {
+		return err
+	} else {
+		testPause("up-purging")
+		err = runPurge(cfg, spec.Project)
+		lock.Close()
+		if err != nil {
+			return err
+		}
+	}
 	if err := claim(cfg, spec); err != nil {
 		return err
 	}
@@ -98,6 +126,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if err := createCanonical(p.repo, objects, tip); err != nil {
 			return err
 		}
+		killPoint("up-canonical")
 		logger.Info("project created", "project", p.name, "tip", tip)
 	} else if objects != nil {
 		fmt.Fprintf(os.Stderr, "up: project %s exists; --source ignored\n", p.name)
@@ -211,6 +240,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			}
 		}
 		testPause("up-seeded")
+		killPoint("up-seeded")
 		// One lock order: maintenance (shared), then the project's state. A
 		// sweep holds maintenance exclusive from reading the records to its
 		// last removal, so it either runs while the seed is still leased or
@@ -247,6 +277,9 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		p.state = projectState{File: string(data), Epoch: epoch, Down: false, Hooks: hooks}
 		err = p.saveState()
 		if err == nil {
+			killPoint("up-state-saved")
+			// A down killed while releasing is superseded by this up.
+			_ = os.Remove(releaseJournalPath(cfg, p.name))
 			err = os.Remove(trainClosedPath(cfg, p.name))
 			if errors.Is(err, os.ErrNotExist) {
 				err = nil
@@ -448,6 +481,7 @@ func createCanonical(repo string, objects *os.File, tip string) error {
 	if out, err := sessionCommand("git", "-C", staging, "update-ref", publishedRef, tip, "").CombinedOutput(); err != nil {
 		return fmt.Errorf("up: publish the first commit %s: %w: %s", tip, err, out)
 	}
+	killPoint("canonical-staged")
 	return os.Rename(staging, repo)
 }
 
@@ -469,6 +503,8 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		return err
 	}
 	defer lock.Close()
+	// The operator's down supersedes an up that was killed before it.
+	dropKilledUp(cfg, name)
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
@@ -507,6 +543,7 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	if err != nil {
 		return err
 	}
+	killPoint("down-state-saved")
 	// From here the project is down: every later failure says so, with
 	// exit 1, never 75 (retry), which is for requests that changed nothing.
 	unfinished := func(what string, err error) error {
@@ -520,10 +557,15 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	}
 	execs.Close()
 	if purge {
+		// Journaled: a kill while releasing is finished by the recovery pass.
+		if err := beginRelease(cfg, name); err != nil {
+			return unfinished("journaling the release failed, so nothing was purged", err)
+		}
 		removed, err := releaseProjectSnapshots(ctx, cfg, name)
 		if err != nil {
 			return unfinished("releasing its snapshots failed, so nothing was purged", err)
 		}
+		_ = os.Remove(releaseJournalPath(cfg, name))
 		mods, err := modulesLock(cfg, name, unix.LOCK_EX)
 		if err != nil {
 			return unfinished("its mirrors could not be locked, so nothing was purged", err)
@@ -536,10 +578,14 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 				paths = append(paths, cache.Path)
 			}
 		}
-		for _, path := range paths {
-			if err := os.RemoveAll(path); err != nil {
-				return unfinished("the purge failed", err)
-			}
+		// Journaled before the first removal: a kill midway is rolled
+		// forward by the daemon (finishPurges) or by the next up.
+		if err := writePurgeJournal(cfg, name, paths); err != nil {
+			return unfinished("journaling the purge failed, so nothing was purged", err)
+		}
+		killPoint("purge-journaled")
+		if err := runPurge(cfg, name); err != nil {
+			return unfinished("the purge failed", err)
 		}
 		fmt.Fprintf(clientStdout, "project %s is purged: train drained (%d landings finished), %d snapshots released, canonical repository deleted\n", name, drained, removed)
 		logger.Info("project down", "project", name, "drained", drained, "purge", true, "released", removed)
@@ -587,6 +633,7 @@ func releaseProjectSnapshots(ctx context.Context, cfg *Config, name string) (int
 			} else {
 				removed++
 				progress = true
+				killPoint("down-released-one")
 			}
 			if lease != nil {
 				lease.Close()

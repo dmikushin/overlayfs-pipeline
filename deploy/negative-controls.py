@@ -293,7 +293,7 @@ MUTANTS = {
     # exec -commit review round 1 (E2-E5, L1).
     'e3_exec_dir_shared': ('project.go', 'func execDir(cfg *Config) string { return filepath.Join(cfg.State, "exec") }', 'func execDir(cfg *Config) string { return filepath.Join(cfg.Projects, "exec") }', ['exec_commit_private']),
     'e3_exec_dir_exposed_to_all': ('isolation.go', '\t\tif dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})\n\t\t}', '\t\tiso.Exposes = append(iso.Exposes, cover{Dir: filepath.Join(c.State, "exec")})', ['exec_commit_private']),
-    'e2_no_start_sweep': ('daemon.go', '\tsweepExecDirs(cfg)\n\tgo func() {', '\tgo func() {', ['exec_commit_private']),
+    'e2_no_start_sweep': ('daemon.go', '\tsweepExecDirs(cfg)\n\trecoveryPass(ctx, cfg)\n\tgo func() {', '\trecoveryPass(ctx, cfg)\n\tgo func() {', ['exec_commit_private']),
     'e4_shared_mirrors': ('project.go', '\tprivate.modulesOverride = filepath.Join(dir, "modules")\n', '', ['exec_commit_submodules_private']),
     'e5_cache_recursive': ('isolation.go', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})', ['exec_commit_cache_mounts']),
     'e5_no_cover': ('isolation.go', '\t\t\t\terr = coverSubmounts(target)\n', '', ['exec_commit_cache_mounts']),
@@ -496,7 +496,7 @@ MUTANTS = {
     'o7_rollback_unchecked': ('install.sh', '    if ! check=$("${as_service[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1); then', '    if ! check=unchecked; then', ['review_o7_rollback']),
     # Slice harmless (R8: no operator authentication; mistakes made harmless).
     'h_down_cancels_in_flight': ('train.go', '\t// merits.\n\tvar p position\n', '\t// merits.\n\tvar p position\n\tif _, err := os.Stat(trainClosedPath(l.cfg, l.name)); err == nil {\n\t\treturn p, trainClosed(l.name)\n\t}\n', ['review_h1_down_drains']),
-    'h_down_releases_snapshots': ('compose.go', '\tif purge {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tif true {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', ['review_h1_down_drains']),
+    'h_down_releases_snapshots': ('compose.go', '\tif purge {\n\t\t// Journaled: a kill while releasing is finished by the recovery pass.', '\tif true {\n\t\t// Journaled: a kill while releasing is finished by the recovery pass.', ['review_h1_down_drains']),
     'h_old_record_unread': ('compose.go', '\t\t\t\twas = hooksAt(p.repo, publishedRef, old.file.Landing)\n', '', ['review_h2_up_hooks_epoch']),
     'h_hook_content_ignored': ('compose.go', 'hooksChanged = old.file.Landing == nil || was != hooks', 'hooksChanged = old.file.Landing == nil || was.SeedPath != hooks.SeedPath || was.VerifyPath != hooks.VerifyPath', ['review_h2_up_hooks_epoch', 'compose_project_file']),
     'h_no_hooks_event': ('compose.go', '\t\tif hooksChanged {\n\t\t\tpid, uid, cmdline := caller()', '\t\tif false {\n\t\t\tpid, uid, cmdline := caller()', ['review_h2_up_hooks_epoch']),
@@ -702,6 +702,27 @@ MUTANTS = {
     'trash_lone_oversize_refused': ('third_party/fuse-overlayfs/src/overlay.rs', "|k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;", "|k: &TrashHolding| k.fixed_bytes() + plan.size <= max;", ['review_e1_trash']),
     'trash_expiry_not_consumed': ('third_party/fuse-overlayfs/src/overlay.rs', "            trash_consume_expired(trash, entries);\n", "", ['review_trash_c_expiry_accounted']),
     'trash_refusal_forwarded_as_eviction': ('worktree.py', "            if 'evicted' not in ev:\n", "            if False:\n", ['review_e1_trash']),
+    # R4 daemon slice: kill points of writeStoreID, down -purge, writeAtomic finished by the automatic passes.
+    'r4d_store_id_unfinished': ('storeloss.go', "\tif err := finishStoreID(cfg); err != nil {\n\t\treturn err\n\t}\n", "", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_journaled': ('compose.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil {", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_finished': ('journal.go', "\tfinishPurges(cfg)\n\tfinishUps(ctx, cfg)\n", "\tfinishUps(ctx, cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_maintenance_round']),
+    'r4d_atomic_temps_kept': ('journal.go', "\tsweepAtomicTemps(cfg)\n\tsweepGitLocks(cfg)\n", "\tsweepGitLocks(cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_store_kill_points']),
+    'r4d_round_not_periodic': ('daemon.go', "\t\t\t\tsweepExecDirs(cfg)\n\t\t\t\trecoveryPass(ctx, cfg)", "\t\t\t\tsweepExecDirs(cfg)", ['review_r4_maintenance_round']),
+    'r4d_purge_round_unlocked': ('journal.go', "\tlock, err := upLock(cfg, name, \"finishing a purge\")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n", "", ['review_r4_maintenance_round']),
+    'r4d_up_not_rolled_back': ('journal.go', "\tfinishUps(ctx, cfg)\n\tfinishReleases", "\tfinishReleases", ['review_r4_project_kill_points']),
+    'r4d_up_not_journaled': ('compose.go', "\t\tjournal, jerr := beginUpJournal(cfg, spec.Project)", "\t\tjournal, jerr := (*os.File)(nil), error(nil)", ['review_r4_project_kill_points']),
+    'r4d_release_not_finished': ('journal.go', "\tfinishReleases(ctx, cfg)\n", "", ['review_r4_project_kill_points']),
+    'r4d_train_not_reconciled': ('journal.go', "\treconcileTrains(cfg)\n", "", ['review_r4_project_kill_points']),
+    'r4d_pins_not_finished': ('journal.go', "\tfinishPinCollections(cfg)\n", "", ['review_r4_pins_kill_points']),
+    'r4d_pins_marker_ignored': ('modules.go', "\t\tchanged := merr == nil\n", "\t\tchanged := merr == nil && false\n", ['review_r4_pins_kill_points']),
+    'r4d_rejections_kept': ('journal.go', "\tsweepRejections(cfg)\n", "", ['review_r4_rejection_and_log_kill_points']),
+    'r4d_log_rotation_reshifts': ('ops.go', "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < cfg.LogKeep; i++ {", "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < 0; i++ {", ['review_r4_rejection_and_log_kill_points']),
+    'r4d_queues_not_scanned': ('journal.go', "\tscanQueues(cfg)\n", "", ['review_r4_store_kill_points']),
+    'r4d_mount_points_kept': ('journal.go', "\tsweepMountPoints(cfg)\n", "", ['review_r4_store_kill_points']),
+    'r4d_git_locks_kept': ('journal.go', "\tsweepGitLocks(cfg)\n}", "}", ['review_r4_stale_git_locks']),
+    'r4d_git_lock_age_ignored': ('journal.go', "var gitLockAge = time.Hour", "var gitLockAge = time.Duration(0)", ['review_r4_stale_git_locks']),
+    'r4d_existing_up_not_finished': ('journal.go', "\t\t\tif err := finishExistingUp(ctx, cfg, name); err != nil {", "\t\t\tif err := error(nil); err != nil {", ['review_r4_existing_up_kill_points']),
+    'r4d_down_keeps_killed_up': ('compose.go', "\tdropKilledUp(cfg, name)\n", "", ['review_r4_existing_up_kill_points']),
 }
 
 
