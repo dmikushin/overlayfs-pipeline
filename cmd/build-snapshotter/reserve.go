@@ -141,10 +141,31 @@ func (d auditDrops) update(change func(int) int) (int, error) {
 }
 
 // count is the drops not yet reported; ok is false when the counter is
-// missing (drops cannot be counted then).
+// missing (drops cannot be counted then). It only reads: the counter is
+// opened O_RDONLY under a shared lock, so a read-only command (status) never
+// takes write access to the filesystem (on a frozen one, the open for
+// writing itself blocks in mnt_want_write).
 func (d auditDrops) count() (int, bool) {
-	n, err := d.update(func(n int) int { return n })
-	return n, err == nil
+	f, err := os.Open(d.path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil || st.Blocks*512 < 4096 {
+		return 0, false
+	}
+	if unix.Flock(int(f.Fd()), unix.LOCK_SH) != nil {
+		return 0, false
+	}
+	buf := make([]byte, 32)
+	n, _ := f.ReadAt(buf, 0)
+	field := strings.TrimSpace(string(bytes.Trim(buf[:n], "\x00")))
+	if i := strings.IndexByte(field, '\n'); i >= 0 {
+		field = field[:i]
+	}
+	v, _ := strconv.Atoi(strings.TrimSpace(field))
+	return v, true
 }
 
 // reserveState describes one pool (Go's in the state directory, or

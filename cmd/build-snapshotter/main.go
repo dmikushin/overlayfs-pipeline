@@ -177,6 +177,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return buildExecGate(args)
 	case "request-supervisor":
 		return superviseRequest(args)
+	case "fs-read":
+		if code := fsReadMain(); code != 0 {
+			return exitStatus(code)
+		}
+		return nil
 	case "init":
 		return initPipeline(args)
 	case "handover":
@@ -269,12 +274,22 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		}
 		return usageError{err}
 	}
-	cfg, err := loadConfig(*configPath)
+	// status must answer and exit on a hung filesystem: its config and
+	// state format are read by fs-read helpers (fsread.go), and it opens
+	// nothing for writing (no audit log, no transcript; the daemon records
+	// the request in its own log).
+	mustAnswer := command == "status"
+	var cfg *Config
+	if mustAnswer {
+		cfg, err = loadConfigBounded(*configPath)
+	} else {
+		cfg, err = loadConfig(*configPath)
+	}
 	if err != nil {
 		return err
 	}
 	logCfg := cfg
-	if command == "check-state" {
+	if command == "check-state" || mustAnswer {
 		// Read-only: run as root by install.sh --rollback, it must not create
 		// the audit log or its lock (root-owned files the service cannot open).
 		logCfg = nil
@@ -284,7 +299,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	// check-state reports whether this release accepts the state; every
 	// other command needs the state in this release's format.
 	if command != "daemon" && command != "check-state" {
-		if found, ferr := checkStateFormat(cfg); ferr != nil {
+		check := checkStateFormat
+		if mustAnswer {
+			check = checkStateFormatBounded
+		}
+		if found, ferr := check(cfg); ferr != nil {
 			if command == "status" {
 				commit, _ := releaseID()
 				fmt.Fprintf(clientStdout, "release=%s\nstate_format_version=%d\nstate_format_supported=%d\nstate_format_error=%s\n",

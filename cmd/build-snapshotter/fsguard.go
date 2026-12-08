@@ -32,33 +32,12 @@ var fsCalls = struct {
 var errFSUnresponsive = errors.New("filesystem unresponsive")
 
 func boundedFS[T any](op string, timeout time.Duration, fn func() (T, error)) (T, error) {
-	return boundedFSUntil(op, timeout, time.Time{}, fn)
-}
-
-// fsCallHook, nil outside tests, runs on the call's goroutine before the
-// call: a test blocks in it to stand for a hung filesystem under OP.
-var fsCallHook func(op string)
-
-// fsDeadlineFloor is how long a call is still waited for after the shared
-// DEADLINE of boundedFSUntil has passed: a read that answers at once is not
-// refused because earlier reads of the same command hung.
-const fsDeadlineFloor = 100 * time.Millisecond
-
-// boundedFSUntil is boundedFS whose wait also ends at DEADLINE (zero: none),
-// but not before fsDeadlineFloor: the reads of one command (status) share one
-// deadline, so a hung filesystem costs the command about one bound however
-// many of its reads hang, not one bound per read.
-func boundedFSUntil[T any](op string, timeout time.Duration, deadline time.Time, fn func() (T, error)) (T, error) {
 	fsCalls.Lock()
 	c := fsCalls.inFlight[op]
 	if c == nil {
 		c = &fsCall{done: make(chan struct{}), started: time.Now()}
 		fsCalls.inFlight[op] = c
-		hook := fsCallHook
 		go func() {
-			if hook != nil {
-				hook(op)
-			}
 			v, err := fn()
 			fsCalls.Lock()
 			c.value, c.err = v, err
@@ -70,24 +49,20 @@ func boundedFSUntil[T any](op string, timeout time.Duration, deadline time.Time,
 		}()
 	}
 	fsCalls.Unlock()
-	wait := time.Until(c.started.Add(timeout))
-	if !deadline.IsZero() {
-		wait = min(wait, max(time.Until(deadline), fsDeadlineFloor))
-	}
 	var zero T
 	select {
 	case <-c.done:
 		v, _ := c.value.(T)
 		return v, c.err
-	case <-time.After(wait):
+	case <-time.After(time.Until(c.started.Add(timeout))):
 		select {
-		case <-c.done: // answered just at the bound
+		case <-c.done: // answered just at the bound: never reported
 			v, _ := c.value.(T)
 			return v, c.err
 		default:
 		}
 		return zero, fmt.Errorf("%w: %s has not returned for %s (bound %s)",
-			errFSUnresponsive, op, time.Since(c.started).Round(time.Second), timeout)
+			errFSUnresponsive, op, time.Since(c.started).Round(100*time.Millisecond), timeout)
 	}
 }
 

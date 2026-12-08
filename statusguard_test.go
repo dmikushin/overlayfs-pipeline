@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,54 +14,106 @@ import (
 	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
+// TestMain also serves as the fs-read helper (fsRead execs this test binary):
+// FSREAD_TEST_HANG=GROUP,... blocks those groups forever (a hung read),
+// FSREAD_TEST_DELAY=DURATION delays every group (a slow but healthy read).
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "fs-read" && os.Getenv(fsReadHelperEnv) == "1" {
+		var req fsReadRequest
+		data, _ := os.ReadFile("/dev/stdin")
+		_ = json.Unmarshal(data, &req)
+		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
+			if g == req.Group {
+				select {}
+			}
+		}
+		if d, err := time.ParseDuration(os.Getenv("FSREAD_TEST_DELAY")); err == nil {
+			time.Sleep(d)
+		}
+		os.Stdin = mustPipe(data)
+		os.Exit(fsReadMain())
+	}
+	os.Exit(m.Run())
+}
+
+func mustPipe(data []byte) *os.File {
+	r, w, err := os.Pipe()
+	if err != nil {
+		panic(err)
+	}
+	w.Write(data)
+	w.Close()
+	return r
+}
+
 // walkOnly is a snapshotter with no records; status calls only its Walk.
 type walkOnly struct{ snapshots.Snapshotter }
 
 func (walkOnly) Walk(context.Context, snapshots.WalkFunc, ...string) error { return nil }
 
-// A hung read of the generation head (a FIFO without a writer: open never
-// returns) does not hang status: it answers within the fsguard bound
-// (request_timeout_seconds) with the fsguard's message naming the read.
-func TestStatusHungHeadRead(t *testing.T) {
+func statusFixture(t *testing.T) *Config {
 	dir := t.TempDir()
 	cfg := &Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
-		LockTimeoutSeconds: 3, RequestTimeoutSeconds: 1}
+		LockTimeoutSeconds: 3, RequestTimeoutSeconds: 1, path: filepath.Join(dir, "config.json")}
 	for _, d := range []string{cfg.Root, cfg.State, cfg.View} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	head := filepath.Join(cfg.State, "head")
-	if err := syscall.Mkfifo(head, 0600); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { // release the hung reader: a writer opens and closes the FIFO
-		if f, err := os.OpenFile(head, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			f.Close()
-		}
-	}()
+	return cfg
+}
+
+// runStatus runs status (JSON) and returns its facts and how long it took;
+// it fails the test when status does not return within 5 s.
+func runStatus(t *testing.T, cfg *Config) (map[string]any, time.Duration) {
+	t.Helper()
 	saved := clientStdout
 	clientStdout = &lockedBuffer{}
 	defer func() { clientStdout = saved }()
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- status(context.Background(), cfg, walkOnly{}, false) }()
+	go func() { done <- status(context.Background(), cfg, walkOnly{}, true) }()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("status: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("status did not answer within 5 s with the head read hung (bound 1 s)")
+		t.Fatal("status did not answer within 5 s (bound 1 s)")
 	}
-	if took := time.Since(start); took > 3*time.Second {
+	took := time.Since(start)
+	clientStdout.mu.Lock()
+	defer clientStdout.mu.Unlock()
+	var facts map[string]any
+	if err := json.Unmarshal(clientStdout.buf.Bytes(), &facts); err != nil {
+		t.Fatalf("status output: %v: %s", err, clientStdout.buf.String())
+	}
+	return facts, took
+}
+
+// A hung read of the generation head (a FIFO without a writer: open never
+// returns) does not hang status: it answers within the bound, head is null
+// and errors.head names the fs-read group and the time waited.
+func TestStatusHungHeadRead(t *testing.T) {
+	cfg := statusFixture(t)
+	head := filepath.Join(cfg.State, "head")
+	if err := syscall.Mkfifo(head, 0600); err != nil {
+		t.Fatal(err)
+	}
+	facts, took := runStatus(t, cfg)
+	if took > 2*time.Second {
 		t.Fatalf("status took %s with a bound of 1 s", took)
 	}
-	clientStdout.mu.Lock()
-	out := clientStdout.buf.String()
-	clientStdout.mu.Unlock()
-	if !strings.Contains(out, "head_error=filesystem unresponsive: read generation head in "+cfg.State) {
-		t.Fatalf("status output lacks the fsguard message:\n%s", out)
+	errs, _ := facts["errors"].(map[string]any)
+	why, _ := errs["head"].(string)
+	if facts["head"] != nil || !strings.HasPrefix(why, "filesystem unresponsive: fs-read state ("+cfg.State+") has not returned for 1") {
+		t.Fatalf("head=%v errors.head=%q; want null and the fs-read refusal", facts["head"], why)
+	}
+	if facts["release"] == nil || facts["state_format_version"] == nil {
+		t.Fatalf("release or state_format_version missing during the hang: %v", facts)
+	}
+	if facts["paused"] != nil {
+		t.Fatalf("paused=%v during the hang; want null", facts["paused"])
 	}
 }
 
@@ -95,97 +148,104 @@ func TestRuntimeGateHungProjectLoad(t *testing.T) {
 	}
 }
 
-// Every read status makes goes through the fsguard: with the reads of one
-// group hung (fsCallHook blocks them), status answers within about one bound
-// (shared deadline) and reports each field of the group as unavailable with
-// the fsguard message.
+// Every group of status's reads runs in an fs-read helper: with one group's
+// helper hung, or all of them, status answers within about one bound, each
+// field of a hung group is null with its reason in errors, and the fields of
+// the other groups are present.
 func TestStatusHungReadGroups(t *testing.T) {
-	groups := []struct {
-		name string
-		ops  map[string][]string // op prefix -> fields it feeds
-	}{
-		{"state files", map[string][]string{
-			"read the daemon record":                 {"daemon_pid"},
-			"read the pause flag":                    {"paused"},
-			"read the admissions counter":            {"admissions_counter"},
-			"stat the maintenance stamps":            {"last_sweep"},
-			"read the discard records":               {"discarded_bytes", "discarded_records"},
-			"read the space ledger":                  {"space"},
-			"read the dropped audit records counter": {"audit_records_dropped"},
-		}},
-		{"directories and queues", map[string][]string{
-			"list the backend directories":           {"backend_dirs"},
-			"read leases in":                         {"leases_held", "lease_files"},
-			"count tickets of the publication queue": {"publication_queue_depth"},
-			"count tickets of the train queues":      {"train_queue_depth"},
-		}},
-		{"projects", map[string][]string{
-			"list stale registrations":      {"stale_registrations", "owner_passes"},
-			"read the reserve pools":        {"reserves"},
-			"measure the space breakdown":   {"space_breakdown"},
-			"read core.fsync of the engine": {"repos_without_fsync"},
-		}},
-		{"quota", map[string][]string{
-			"read the quota state": {"quota"},
-		}},
+	groups := map[string][]string{
+		"state":     {"daemon_pid", "head", "paused", "admissions_counter", "last_sweep", "discarded_bytes", "space", "audit_records_dropped"},
+		"dirs":      {"backend_dirs", "leases_held", "lease_files", "publication_queue_depth", "train_queue_depth"},
+		"projects":  {"stale_registrations", "owner_passes", "reserves", "repos_without_fsync"},
+		"breakdown": {"space_breakdown"},
+		"quota":     {"quota"},
+		"space":     {"fs_avail_bytes", "quota_checked", "admission_space"},
 	}
-	for _, g := range groups {
-		t.Run(g.name, func(t *testing.T) {
-			dir := t.TempDir()
-			cfg := &Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
-				LockTimeoutSeconds: 3, RequestTimeoutSeconds: 1}
-			for _, d := range []string{cfg.Root, cfg.State, cfg.View} {
-				if err := os.MkdirAll(d, 0700); err != nil {
-					t.Fatal(err)
-				}
+	all := []string{}
+	for g := range groups {
+		all = append(all, g)
+	}
+	cases := map[string][]string{"all": all}
+	for g := range groups {
+		cases[g] = []string{g}
+	}
+	for name, hung := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := statusFixture(t)
+			t.Setenv("FSREAD_TEST_HANG", strings.Join(hung, ","))
+			facts, took := runStatus(t, cfg)
+			if took > 1500*time.Millisecond {
+				t.Fatalf("status took %s with %d groups hung at a 1 s bound", took, len(hung))
 			}
-			release := make(chan struct{})
-			fsCalls.Lock()
-			fsCallHook = func(op string) {
-				for prefix := range g.ops {
-					if strings.HasPrefix(op, prefix) {
-						<-release
+			errs, _ := facts["errors"].(map[string]any)
+			for _, g := range hung {
+				for _, field := range groups[g] {
+					why, _ := errs[field].(string)
+					if v, present := facts[field]; !present || v != nil || !strings.Contains(why, "fs-read "+g+" (") {
+						t.Errorf("field %s = %v (present %t), errors=%q; want null with the fs-read %s refusal", field, v, present, why, g)
 					}
 				}
 			}
-			fsCalls.Unlock()
-			defer func() {
-				fsCalls.Lock()
-				fsCallHook = nil
-				fsCalls.Unlock()
-				close(release)
-				for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-					fsCalls.Lock()
-					n := len(fsCalls.inFlight)
-					fsCalls.Unlock()
-					if n == 0 || time.Now().After(deadline) {
-						break
-					}
-				}
-			}()
-			saved := clientStdout
-			clientStdout = &lockedBuffer{}
-			defer func() { clientStdout = saved }()
-			start := time.Now()
-			if err := status(context.Background(), cfg, walkOnly{}, true); err != nil {
-				t.Fatalf("status: %v", err)
-			}
-			// one bound plus the floor of each further hung read, and slack
-			if took, limit := time.Since(start), time.Second+time.Duration(len(g.ops))*fsDeadlineFloor+time.Second; took > limit {
-				t.Fatalf("status took %s with %d reads hung; limit %s", took, len(g.ops), limit)
-			}
-			var facts map[string]any
-			if err := json.Unmarshal(clientStdout.buf.Bytes(), &facts); err != nil {
-				t.Fatalf("status output: %v: %s", err, clientStdout.buf.String())
-			}
-			for prefix, fields := range g.ops {
-				for _, field := range fields {
-					v, _ := facts[field].(string)
-					if !strings.HasPrefix(v, "unavailable: filesystem unresponsive: "+prefix) {
-						t.Errorf("field %s = %v; want unavailable with the fsguard message of %q", field, facts[field], prefix)
+			if len(hung) == 1 {
+				for g, fields := range groups {
+					if g != hung[0] && facts[fields[0]] == nil && errs[fields[0]] != nil {
+						t.Errorf("field %s of the answering group %s is unavailable: %v", fields[0], g, errs[fields[0]])
 					}
 				}
 			}
 		})
+	}
+}
+
+// H4: reads that are slow but answer within their bound are never reported:
+// every group takes 400 ms at a 1 s bound, and nothing is unavailable.
+func TestStatusSlowReadsNoFalseAlarm(t *testing.T) {
+	cfg := statusFixture(t)
+	t.Setenv("FSREAD_TEST_DELAY", "400ms")
+	facts, _ := runStatus(t, cfg)
+	if errs, _ := facts["errors"].(map[string]any); len(errs) != 0 {
+		t.Fatalf("slow but timely reads reported unavailable: %v", errs)
+	}
+}
+
+// At most one helper per group is in flight: while one hangs, the next
+// command's read of that group is refused at once, without a new helper.
+func TestFSReadOneInFlight(t *testing.T) {
+	cfg := statusFixture(t)
+	t.Setenv("FSREAD_TEST_HANG", "quota")
+	first := make(chan error, 1)
+	go func() {
+		var q string
+		first <- fsRead(cfg, cfg.path, "quota", 2*time.Second, &q)
+	}()
+	time.Sleep(300 * time.Millisecond) // the first helper is started and hangs
+	var q string
+	start := time.Now()
+	err := fsRead(cfg, cfg.path, "quota", time.Second, &q)
+	if !errors.Is(err, errFSUnresponsive) || !strings.Contains(err.Error(), "earlier command") || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("second read while the first helper is in flight: %v after %s", err, time.Since(start))
+	}
+	if err := <-first; !errors.Is(err, errFSUnresponsive) {
+		t.Fatalf("first read: %v", err)
+	}
+}
+
+// H2: the state format read of a command that must answer is bounded: a FIFO
+// at format_version is refused (75) within the bound.
+func TestStateFormatHungBounded(t *testing.T) {
+	cfg := statusFixture(t)
+	if err := syscall.Mkfifo(formatVersionPath(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := checkStateFormatBounded(cfg); done <- err }()
+	select {
+	case err := <-done:
+		var refused refusal
+		if !errors.As(err, &refused) || !errors.Is(err, errFSUnresponsive) && !strings.Contains(err.Error(), "filesystem unresponsive") {
+			t.Fatalf("format read: %v; want a refusal naming the hang", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the format read did not return within 5 s (bound 1 s)")
 	}
 }

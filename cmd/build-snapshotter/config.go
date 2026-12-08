@@ -249,10 +249,24 @@ func loadConfig(path string) (*Config, error) {
 	if path == "" {
 		return nil, usageError{fmt.Errorf("no config: pass -config or set $%s (create one with `init`)", configEnv)}
 	}
+	data, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseConfig(path, data)
+}
+
+// readConfigFile reads the config file (the fs-read group "config").
+func readConfigFile(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("config loader: read %s: %w", path, err)
 	}
+	return data, nil
+}
+
+// parseConfig parses and validates the config file's bytes.
+func parseConfig(path string, data []byte) (*Config, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var cfg Config
