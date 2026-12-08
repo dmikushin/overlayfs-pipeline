@@ -321,6 +321,8 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
+	theLedger = startSpaceLoop(ctx, cfg, self)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
 	sweepExecDirs(cfg)
@@ -553,6 +555,26 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 			reply(controlReply{Exit: code, Error: err.Error()})
 			return
 		}
+	}
+	// A client's report of its worktree's trash bytes (it alone can read its
+	// upper) goes into the ledger, shown by status.
+	// (Flags read pairwise: flagValue would take the value "event" of -op
+	// for the flag -event.)
+	if flags := flagPairs(req.Argv[1:]); req.Argv[0] == "wtchain" && flags["op"] == "event" && flags["event"] == "trash-bytes" && theLedger != nil {
+		if n, err := strconv.ParseUint(flags["bytes"], 10, 64); err == nil {
+			theLedger.noteTrash(flags["project"], fmt.Sprintf("%d/%s", cred.Uid, flags["name"]), n)
+		}
+	}
+	// B3: landings, execs and worktree creates are admitted against the
+	// ledger; the reservation is held until the request ends.
+	if kind := admissionKind(req.Argv); kind != "" && theLedger != nil {
+		job, err := theLedger.admit(ctx, kind, flagValue(req.Argv[1:], "project"))
+		if err != nil {
+			log.Warn("client request refused: space", "argv", req.Argv, "error", err)
+			reply(controlReply{Exit: exitTempfail, Error: err.Error()})
+			return
+		}
+		defer theLedger.release(job)
 	}
 	// The request runs under its own supervisor (a child subreaper), which
 	// accounts for every descendant and leaves none behind; it gets

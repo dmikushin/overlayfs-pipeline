@@ -7855,6 +7855,190 @@ def harness_fixture_guard(tmp):
     print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
 
 
+# ------------------------------------------------- self-balancing (B1-B4, B8)
+class SmallFS:
+    """A disposable tmpfs of fixed size (and inodes) at <tmp>/overlayfs-pipeline-selftest-fs, mounted with sudo,
+    owned by the test's uid: the engine's thresholds derive from its size (LOW = 10 %, HIGH = 2 LOW, E = LOW / 2)."""
+
+    def __init__(self, tmp, size, inodes=None):
+        self.path = Path(tmp) / 'overlayfs-pipeline-selftest-fs'
+        self.path.mkdir()
+        opts = f'size={size},uid={os.getuid()},gid={os.getgid()},mode=0755' + (f',nr_inodes={inodes}' if inodes else '')
+        subprocess.run(['sudo', '-n', 'mount', '-t', 'tmpfs', '-o', opts, 'none', self.path], check=True)
+        st = os.statvfs(self.path)
+        self.size, self.inodes = st.f_blocks * st.f_frsize, st.f_files
+        self.low, self.low_inodes = self.size // 10, self.inodes // 10
+        self.high, self.e = 2 * self.low, self.low // 2
+
+    def free(self):
+        st = os.statvfs(self.path)
+        return st.f_bavail * st.f_frsize
+
+    def free_inodes(self):
+        return os.statvfs(self.path).f_ffree
+
+    def fill_to(self, target, name='filler'):
+        """The test's own outside writer: writes until free == target (+ less than one chunk), then stops."""
+        with open(self.path / name, 'ab') as f:
+            chunk = b'\0' * (1 << 20)
+            while self.free() - target >= len(chunk):
+                f.write(chunk)
+                f.flush()
+            rest = self.free() - target
+            if rest > 0:
+                f.write(b'\0' * rest)
+        return self.free()
+
+    def fill_inodes_to(self, target):
+        d = self.path / 'inode-filler'
+        d.mkdir(exist_ok=True)
+        i = 0
+        while self.free_inodes() > target:
+            (d / str(i)).touch()
+            i += 1
+
+    def umount(self):
+        subprocess.run(['sudo', '-n', 'umount', '-l', self.path], check=True)
+
+
+def audit_lines(f, msg):
+    return [r for r in map(json.loads, f.p.log.read_text().splitlines()) if r.get('msg') == msg]
+
+
+@scenario
+def spaceloop_reclaim_idle(tmp):
+    """B1/B4: with garbage in the store and the filesystem below LOW, the daemon reclaims to HIGH with no build arriving,
+    and stops at the first step that reaches it (worktrees, the last step, never runs)."""
+    fs = SmallFS(tmp, '400m')
+    try:
+        f = project_fixture(fs.path, maintenance_every=1000)
+        good(f.p.build('head -c 150M /dev/zero > junk', '-commit', 'junk1'))
+        assert 'junk1' in f.p.names()
+        free = fs.fill_to(fs.e + (2 << 20))
+        assert free < fs.low, (free, fs.low)
+        t0 = time.monotonic()
+        wait_for(lambda: fs.free() >= fs.high, f'free stayed {fs.free()} < HIGH {fs.high} with no build arriving', 30)
+        print(f'PASS: free {free} < LOW {fs.low} rose to {fs.free()} >= HIGH {fs.high} in {time.monotonic() - t0:.1f} s, no build arrived', flush=True)
+        assert 'junk1' not in f.p.names()
+        steps = [r['step'] for r in audit_lines(f, 'reclaim step')]
+        assert steps and steps[0] == 'garbage' and 'worktrees' not in steps, steps
+        print(f'PASS: reclaim ran {steps} and stopped at HIGH', flush=True)
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_outside_writer(tmp):
+    """B3: an outside writer fills the filesystem: a new exec is refused (75) with the measured numbers and the largest
+    consumer named, while the admitted exec's reservation stays writable."""
+    fs = SmallFS(tmp, '400m')
+    try:
+        f = project_fixture(fs.path, maintenance_every=1000)
+        io = f.io()
+        # A first exec writes 30 MiB and stays past one sample (S = 5 s): the measured volume becomes the reservation.
+        good(f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 30M /dev/zero > big; sleep 6'))
+        held = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec',
+                          f'touch {io}/held.started; while [ ! -e {io}/held ]; do sleep 0.05; done; head -c 30M /dev/zero > big; echo wrote > {io}/held.done',
+                          background=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        servers.append(held)
+        wait_for(lambda: (io / 'held.started').exists() or held.poll() is not None, 'the held exec did not start', 30)
+        assert held.poll() is None, held.communicate()
+        # Room for the held job's reservation (2 x 30 MiB) but not for a second one: free = LOW + E + 90 MiB.
+        free = fs.fill_to(fs.low + fs.e + (90 << 20))
+        r = f.d.client('exec', '-project', 'p', '--', 'true')
+        assert r.returncode == 75, (r.returncode, r.stderr[-600:])
+        for text in ('admission refused (space)', 'reserves', '(measured)', 'over 2 jobs', f'LOW={fs.low}', 'largest consumers:', str(fs.path / 'filler')):
+            assert text in r.stderr, (text, r.stderr[-800:])
+        print(f'PASS: with free {free} an exec is refused: {r.stderr.strip()[-400:]}', flush=True)
+        (io / 'held').touch()
+        out, err = held.communicate(timeout=120)
+        assert held.returncode == 0 and (io / 'held.done').exists(), (held.returncode, err[-400:])
+        print('PASS: the admitted exec wrote its 30 MiB reservation after the refusal', flush=True)
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_inodes(tmp):
+    """B1/B7: inode exhaustion with bytes free refuses an exec naming inode exhaustion."""
+    fs = SmallFS(tmp, '400m', inodes=20000)
+    try:
+        f = project_fixture(fs.path, maintenance_every=1000)
+        good(f.d.client('exec', '-project', 'p', '--', 'true'))
+        fs.fill_inodes_to(fs.low_inodes + fs.low_inodes // 2 - 100)
+        assert fs.free() > fs.high, fs.free()
+        r = f.d.client('exec', '-project', 'p', '--', 'true')
+        assert r.returncode == 75 and 'inode exhaustion' in r.stderr and f'of {fs.inodes} inodes free' in r.stderr, (r.returncode, r.stderr[-600:])
+        assert f'largest consumers: {fs.path / "inode-filler"} ' in r.stderr, r.stderr[-600:]
+        print(f'PASS: {r.stderr.strip()[-300:]}', flush=True)
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_unsaved_work(tmp):
+    """B4 (4) under R3: with nothing reclaimable the reclaim runs every step, the last one keeps every worktree
+    (named for its owner), and a worktree's uncommitted file survives."""
+    fs = SmallFS(tmp, '600m')
+    try:
+        f = WorktreeFixture(fs.path)
+        f.wt('create', 'a')
+        (f.path('a') / 'unsaved.txt').write_text('uncommitted work\n')
+        (f.path('a') / 'scratch.bin').write_bytes(b'x' * (1 << 20))
+        (f.path('a') / 'scratch.bin').unlink()  # kept in the worktree's trash (R6)
+        reaped = f.wt('reap', '--apply')  # the owner's reaper reports its trash bytes to the service
+        space = f.p.status()['space']
+        assert f'{os.getuid()}/a' in space['worktree_trash_bytes'].get('wp', {}), (space, reaped.stdout, reaped.stderr,
+                                                                                [l for l in f.p.log.read_text().splitlines() if 'trash' in l])
+        trash = space['worktree_trash_bytes']['wp'][f'{os.getuid()}/a']
+        assert trash >= 1 << 20, trash
+        print(f'PASS: the owner reported {trash} trash bytes of worktree a; status shows them', flush=True)
+        fs.fill_to(fs.e + (2 << 20))
+        wait_for(lambda: any(r['step'] == 'worktrees' for r in audit_lines(f, 'reclaim step')),
+                 'reclaim never reached its worktree step', 60)
+        steps = []
+        for r in audit_lines(f, 'reclaim step'):
+            steps.append(r['step'])
+            if r['step'] == 'worktrees':
+                break
+        assert steps == ['garbage', 'caches', 'dedup', 'worktrees'], steps
+        kept = audit_lines(f, 'reclaim: worktrees kept (R3: only their owners can prove them saved)')
+        assert kept and f'{os.getuid()}/a' in kept[0]['worktrees'], kept
+        assert f'{os.getuid()}/a:{trash}' in kept[0]['with_trash_bytes'], kept
+        (fs.path / 'filler').unlink()
+        assert (f.path('a') / 'unsaved.txt').read_text() == 'uncommitted work\n'
+        assert f.status('a').get('name', 'a') == 'a'
+        print(f'PASS: reclaim ran {steps}; worktree a kept with its uncommitted file', flush=True)
+        f.wt('remove', '--discard', 'a')
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_fuse_mount_limit(tmp):
+    """A worktree create is refused with 75 naming the FUSE mount count and mount_max before the limit is hit."""
+    f = WorktreeFixture(tmp)
+    f.wt('create', 'a')
+    f.d.stop()
+    conf = Path(tmp) / 'fuse.conf'
+    conf.write_text('# test\nmount_max = 1\n')
+    f.d = Daemon(f.p, f.bs, env={'BUILD_SNAPSHOTTER_TEST_FUSE_CONF': str(conf)})
+    try:
+        r = f.wt('create', 'b', check=False)
+        assert r.returncode == 75 and 'admission refused (FUSE mounts)' in r.stderr and 'FUSE mount limit' in r.stderr and 'mount_max=1' in r.stderr, (r.returncode, r.stderr[-600:])
+        assert not f.path('b').exists() or not os.path.ismount(f.path('b'))
+        print(f'PASS: {r.stderr.strip()[-300:]}', flush=True)
+    finally:
+        for name in ('a', 'b'):
+            if os.path.ismount(f.path(name)):
+                f.wt('remove', '--discard', name, check=False)
+        f.d.stop()
+
+
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
 swept_dirs, swept_mounts = fixture_guard.sweep('/dev/shm/bs-*')

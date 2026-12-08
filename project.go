@@ -89,6 +89,10 @@ type landingSpec struct {
 	// created by up like the build path, writable in this project's builds
 	// only, kept across snapshots and epochs, removed by down -purge.
 	Caches map[string]string `yaml:"caches"`
+	// CacheSoftSize is the size each cache volume is cut back to (least
+	// recently used files first) when the daemon reclaims space (B4 step 2);
+	// "": never cut.
+	CacheSoftSize string `yaml:"cache_soft_size"`
 	// Network gives the project's builds the host network (default: only
 	// loopback, in a network namespace of their own).
 	Network *bool `yaml:"network"`
@@ -222,6 +226,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 				if dir == l.Path || strings.HasPrefix(dir, l.Path+"/") || strings.HasPrefix(l.Path, dir+"/") {
 					problems = append(problems, fmt.Sprintf("landing.caches.%s %q overlaps landing.path", name, dir))
 				}
+			}
+		}
+		if l.CacheSoftSize != "" {
+			if _, err := parseSize(l.CacheSoftSize); err != nil {
+				problems = append(problems, fmt.Sprintf("landing.cache_soft_size: %v", err))
 			}
 		}
 		for _, dir := range l.Mounts {

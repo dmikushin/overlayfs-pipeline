@@ -416,6 +416,16 @@ MUTANTS = {
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
+    # Self-balancing (B1-B4, B8; slice spaceloop).
+    'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
+    'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
+                                  ['go:TestSpaceReclaimOrder', 'spaceloop_unsaved_work']),
+    'sl_reservation_ignored': ('spaceloop.go', "kind: kind, project: project, reserve: reserve,", "kind: kind, project: project, reserve: 0,",
+                               ['go:TestSpaceReservationRefuses', 'spaceloop_outside_writer']),
+    'sl_inodes_unchecked': ('spaceloop.go', "\t\tif v.FreeInodes < ti.Critical+ti.Low+1 {", "\t\tif false {", ['go:TestSpaceInodesNamed', 'spaceloop_inodes']),
+    'sl_fuse_limit_off': ('spaceloop.go', "\t\tif s.FuseMounts+creating > s.FuseMountMax {", "\t\tif false {",
+                          ['go:TestSpaceFuseMountLimit', 'spaceloop_fuse_mount_limit']),
+    'sl_trash_not_reported': ('worktree.py', "            self.report_trash(name, rec.get('trash_bytes'))\n", "            pass\n", ['spaceloop_unsaved_work']),
 }
 
 
