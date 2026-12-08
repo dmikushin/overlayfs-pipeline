@@ -35,7 +35,19 @@ type isolation struct {
 	// the system directories read-only, a minimal /dev, its own /proc, private
 	// /tmp and /run, and the Exposes; Covers are then not used.
 	MinimalRoot bool `json:"minimal_root"`
+	// ForkDevice (set by the mount worker for a verification folder, never
+	// sent): /dev/fuse is bound into the minimal root for the fork's helper,
+	// and detached again before the build starts (forkFiles.mount).
+	ForkDevice bool `json:"-"`
+	// ForkLayers (the same) are the verification folder's layer directories,
+	// bound at forkLayerDir/<index> for the helper and detached again.
+	ForkLayers []string `json:"-"`
 }
+
+// forkLayerDir holds the verification folder's layers in the minimal root
+// while the fork's helper mounts it (forkFiles.mount).
+const forkLayerDir = "/.overlayfs-pipeline/layers"
+
 
 // systemDirs are bound read-only into a minimal root (symlinks, as /bin on
 // merged-/usr systems, are recreated as symlinks).
@@ -360,7 +372,11 @@ func (iso *isolation) pivot() error {
 		}
 		sources = append(sources, source{cover: ex, fd: fd})
 	}
-	for _, dev := range devices {
+	devs := devices
+	if iso.ForkDevice {
+		devs = append(slices.Clone(devices), "fuse")
+	}
+	for _, dev := range devs {
 		if err := add(cover{Dir: "/dev/" + dev, Writable: true}, true); err != nil {
 			return err
 		}
@@ -385,6 +401,19 @@ func (iso *isolation) pivot() error {
 			sources = append(sources, source{cover: cover{Dir: dir}, fd: fd})
 		}
 	}
+	var layers []int
+	for _, dir := range iso.ForkLayers {
+		fd, err := open(dir, false)
+		if err != nil {
+			return fmt.Errorf("mount worker: open the layer %s: %w", dir, err)
+		}
+		layers = append(layers, fd)
+	}
+	defer func() {
+		for _, fd := range layers {
+			unix.Close(fd)
+		}
+	}()
 	defer func() {
 		for _, src := range sources {
 			if src.link == "" {
@@ -454,6 +483,15 @@ func (iso *isolation) pivot() error {
 			if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|uintptr(st.Flags)&lockedFlags, ""); err != nil {
 				return fmt.Errorf("mount worker: remount %s read-only: %w", src.Dir, err)
 			}
+		}
+	}
+	for i, fd := range layers {
+		target := at(fmt.Sprintf("%s/%d", forkLayerDir, i))
+		if err := os.MkdirAll(target, 0700); err != nil {
+			return err
+		}
+		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), target, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mount worker: bind the layer %s for the verification folder: %w", iso.ForkLayers[i], err)
 		}
 	}
 	// A /dev/pts of its own and the usual links.

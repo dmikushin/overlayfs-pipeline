@@ -166,6 +166,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return mounted(ctx, args)
 	case "mount-worker-wait":
 		return mountWorkerWait(args)
+	case "fork-mount-helper":
+		return forkMountHelper(args)
 	case "build-exec-gate":
 		return buildExecGate(args)
 	case "request-supervisor":
@@ -819,8 +821,21 @@ func mounted(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	var deferred *forkFiles
 	for _, m := range mounts {
 		if m.Type == forkMountType {
+			if isolate != nil && isolate.MinimalRoot {
+				// Mounted after the pivot, from a namespace that never held
+				// the host tree (forkmount.go startForkInRoot).
+				if deferred != nil {
+					return fmt.Errorf("mount worker: more than one verification folder for %s", path)
+				}
+				if deferred, err = openForkFiles(m); err != nil {
+					return err
+				}
+				defer deferred.close()
+				continue
+			}
 			if err := mountFork(m, path); err != nil {
 				return err
 			}
@@ -832,8 +847,16 @@ func mounted(ctx context.Context, args []string) error {
 	}
 	// After the snapshot is mounted (its layers live in the backend), so
 	// the build command itself never sees the store.
+	if deferred != nil {
+		isolate.ForkDevice, isolate.ForkLayers = true, deferred.layers
+	}
 	if err := isolate.apply(); err != nil {
 		return err
+	}
+	if deferred != nil {
+		if err := deferred.mount(path); err != nil {
+			return err
+		}
 	}
 	// The build's lease (inherited as fd 3) stays held by this process, which
 	// lives as long as any process of the build (it is their PID namespace's
