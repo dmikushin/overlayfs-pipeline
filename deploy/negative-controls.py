@@ -398,7 +398,7 @@ MUTANTS = {
     'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return []\n", "        admin, _ = self.registration(wt)\n        if True:\n            return []\n", ['review_r3_remove_unmounted']),
     # Slice R7: store lost.
     'r7_quota_zero_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if false {", ['review_r7_quota_fails_closed']),
-    'r7_lost_not_listed': ('worktree.py', "                for n, path, head in c.lost():", "                for n, path, head in []:", ['review_r7_lost_worktrees_listed']),
+    'r7_lost_not_listed': ('worktree.py', "                for n, path, head, when in c.lost():", "                for n, path, head, when in []:", ['review_r7_lost_worktrees_listed']),
     # glm/gpt on slice R7.
     'r7_1_one_ref_per_name': ('worktree.py', "            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'", "            ref = f'refs/overlayfs-pipeline/lost/{name}'", ['review_r3_remove_unmounted']),
     'r7_2_reflog_ignored': ('worktree.py', "        if os.path.exists(log):\n            for line in open(log, errors='replace'):", "        if False:\n            for line in open(log, errors='replace'):", ['review_r3_remove_unmounted']),
@@ -430,6 +430,15 @@ MUTANTS = {
     'hy_refusals_serialised': ('daemon.go', '\t\tgo func() {\n\t\t\tdefer func() { conn.Close(); <-slots }()', '\t\tfunc() {\n\t\t\tdefer func() { conn.Close(); <-slots }()', ['hygiene_identity']),
     'hy_refusals_uncapped': ('daemon.go', '\tslots := make(chan struct{}, cfg.MaxClients)\n\tfor {', '\tslots := make(chan struct{}, 1<<20)\n\tfor {', ['hygiene_refusal_flood']),
     'hy_no_spare_descriptor': ('daemon.go', '\tspare, _ := os.Open("/dev/null")\n\tvar lastLog', '\tvar spare *os.File\n\tvar lastLog', ['hygiene_refusal_flood']),
+    # Loss record, serving through a failed recovery, durable restore state, boot-keyed reset.
+    'lr_record_overwritten': ('storeloss.go', "os.O_CREATE|os.O_WRONLY|os.O_APPEND", "os.O_CREATE|os.O_WRONLY|os.O_TRUNC", ['review_r7_loss_journal']),
+    'lr_daemon_exits_on_recovery_failure': ('daemon.go', "\t\tstartGate.arm(fmt.Sprintf(\"build-snapshotter daemon: not serving since", "\t\tos.Exit(1)\n\t\tstartGate.arm(fmt.Sprintf(\"build-snapshotter daemon: not serving since", ['review_r7_recovery_failure_serves']),
+    'lr_restore_not_persisted': ('storeloss.go', "	path := restoreStatePath(cfg, name)\n	var err error\n", "	path := restoreStatePath(cfg, name)\n	var err error\n	if true {\n		return nil\n	}\n", ['review_r7_restore_state_persists']),
+    'lr_reset_by_store_id': ('storeloss.go', "\trecorded := readTrim(bootIDPath(cfg))\n\tif recorded == boot {\n\t\treturn nil\n\t}", "\trecorded := readTrim(bootIDPath(cfg))\n\tif ids := readTrim(recordedIDPath(cfg)); ids == \"\" || ids == readTrim(storeIDPath(cfg)) {\n\t\treturn nil\n\t}", ['review_r7_boot_reset']),
+    'lr_stale_adopt_mark_kept': ('storeloss.go', "\t\tif mark := readTrim(adoptPendingPath(cfg)); mark != \"\" {", "\t\tif mark := readTrim(adoptPendingPath(cfg)); false && mark != \"\" {", ['review_r7_loss_journal']),
+    'lr_first_start_resets': ('storeloss.go', "\tif recorded == \"\" {\n\t\t// No boot recorded", "\tif false {\n\t\t// No boot recorded", ['review_r7_boot_reset']),
+    'lr_serve_failure_exits': ('daemon.go', "\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
+    'lr_no_start_deadline': ('daemon.go', "\t\tcase <-time.After(startDeadline()):", "\t\tcase <-time.After(24 * time.Hour):", ['review_r7_recovery_failure_serves']),
 }
 
 

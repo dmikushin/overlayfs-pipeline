@@ -7602,7 +7602,7 @@ def review_r7_lost_worktrees_listed(tmp):
         f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
         f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
                       OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
-        when = (f.p.state / 'store-lost-at').read_text().strip()
+        when = json.loads((f.p.state / 'store-losses.jsonl').read_text().splitlines()[-1])['time']
         ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
         lost = [e for e in ls if e['name'] == 'a']
         assert len(lost) == 1 and lost[0]['health'] == f'lost (store cleared at {when})' and lost[0]['head'] == head \
@@ -7617,6 +7617,239 @@ def review_r7_lost_worktrees_listed(tmp):
         print('PASS: the lost worktree is listed once as lost (store cleared at T) with path and HEAD; remove unregisters it', flush=True)
     finally:
         f.finish()
+
+
+def loss_records(f):
+    path = f.p.state / 'store-losses.jsonl'
+    return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+
+def killed_daemon(f, step, env=None):
+    """The daemon run with the kill point STEP: asserts it died by SIGKILL there."""
+    proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config],
+                          env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step, **(env or {})),
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == -9, (step, proc.returncode, proc.stderr[-300:])
+
+
+@scenario
+def review_r7_loss_journal(tmp):
+    """R7 loss record: every store loss appends its own record (time, projects) to state/store-losses.jsonl and never rewrites an earlier one: two losses leave two records with their own times; a daemon killed at record, reset, quota or id writes no second record for the same loss; an adopted store (no id on either side) whose projects lack their generation gets a record too, killed at adopt-marked and adopt-recorded."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    policy_project(f, 'u', 'unless-stopped')
+    warms = [f.warm, f.tmp / 'warm-u']
+    assert loss_records(f) == []
+    lose_store(f, warms)
+    restart_daemon(f)
+    wait_for(lambda: generation_back(f, 'u'), 'no restore after the first loss', 120)
+    first = loss_records(f)
+    assert len(first) == 1 and first[0]['cause'] == 'store id mismatch' and 'u' in first[0]['projects'] and first[0]['time'], first
+    time.sleep(1.1)  # the second loss's time differs (seconds)
+    lose_store(f, warms)
+    restart_daemon(f)
+    wait_for(lambda: generation_back(f, 'u'), 'no restore after the second loss', 120)
+    two = loss_records(f)
+    assert len(two) == 2 and two[0] == first[0] and two[1]['time'] > two[0]['time'] \
+        and two[1]['recorded_id'] != two[0]['recorded_id'], two
+    print(f'PASS: two losses, two records: {two[0]["time"]} kept, {two[1]["time"]} appended', flush=True)
+    for step in ('record', 'reset', 'quota', 'id'):
+        n = len(loss_records(f))
+        lose_store(f, warms)
+        killed_daemon(f, step)
+        restart_daemon(f)
+        wait_for(lambda: generation_back(f, 'u'), f'{step}: no restore after the restart', 120)
+        assert len(loss_records(f)) == n + 1, (step, loss_records(f)[n:])
+        assert (f.p.state / 'store-id').read_text() == (f.p.backend / '.store-id').read_text()
+        print(f'PASS: killed at {step}: one record for the loss, recovered', flush=True)
+    for step in ('adopt-marked', 'adopt-recorded', None):
+        n = len(loss_records(f))
+        lose_store(f, warms)
+        (f.p.state / 'store-id').unlink()
+        if step:
+            killed_daemon(f, step)
+        restart_daemon(f)
+        wait_for(lambda: len(loss_records(f)) == n + 1, f'{step}: no record for the adopted store', 60)
+        rec = loss_records(f)[-1]
+        assert rec['cause'].startswith('store adopted without an id') and set(rec['projects']) == {'p', 'u'} and rec['time'], rec
+        wait_for(lambda: generation_back(f, 'u'), f'{step}: no restore after the adoption', 120)
+        assert not (f.p.state / 'store-adopt-pending').exists() and len(loss_records(f)) == n + 1, loss_records(f)[n:]
+        print(f'PASS: adopted store (killed at {step}): one record with its time, projects {rec["projects"]}', flush=True)
+    # glm LR-1: an adoption killed after its id was written leaves its mark;
+    # the next real loss gets one record (no stale adopted one), in time order.
+    n = len(loss_records(f))
+    lose_store(f, warms)
+    (f.p.state / 'store-id').unlink()
+    killed_daemon(f, 'adopted-id')
+    assert (f.p.state / 'store-adopt-pending').exists()
+    time.sleep(1.1)
+    (f.p.backend / '.store-id').unlink()  # the real loss: the store's id is gone, the state's stays
+    restart_daemon(f)
+    wait_for(lambda: generation_back(f, 'u'), 'no restore after the loss over a stale adoption mark', 120)
+    new = loss_records(f)[n:]
+    times = [r['time'] for r in loss_records(f)]
+    assert [r['cause'] for r in new] == ['store id mismatch'] and times == sorted(times) \
+        and not (f.p.state / 'store-adopt-pending').exists(), new
+    assert 'discarding the mark of an earlier adoption' in f.d.err.read_text()
+    print('PASS: a stale adoption mark is discarded at the next loss: one record, journal in time order', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_lost_worktrees_own_time(tmp):
+    """R7: each lost worktree carries the time of the loss that took it: a worktree lost in the first of two losses is listed with the first time, one lost in the second with the second."""
+    f = WorktreeFixture(tmp)
+    try:
+        def lose_and_restart():
+            lose_store(f, [f.tmp / 'layers' / 'wp', f.uppers])
+            f.d = Daemon(f.p, f.bs)
+            f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+            f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                          OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+        f.wt('create', 'a')
+        time.sleep(1.1)
+        lose_and_restart()
+        f.wt('create', 'b')
+        time.sleep(1.1)
+        lose_and_restart()
+        times = [r['time'] for r in loss_records(f)]
+        assert len(times) == 2 and times[0] < times[1], times
+        ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if 'name' in e}
+        assert ls['a']['health'] == f'lost (store cleared at {times[0]})', ls
+        assert ls['b']['health'] == f'lost (store cleared at {times[1]})', ls
+        assert f.status('a')['health'] == f'lost (store cleared at {times[0]})'
+        print(f'PASS: a lost at {times[0]}, b lost at {times[1]}', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_r7_recovery_failure_serves(tmp):
+    """R7: a daemon whose store recovery fails still listens: status, land and exec end with 75 naming the store recovery and its error; the recovery is retried every reap interval and the daemon then serves normally. The unit has no start limit (StartLimitIntervalSec=0)."""
+    unit = (Path(__file__).resolve().parent / 'deploy' / 'overlayfs-pipeline.service').read_text()
+    assert '\nStartLimitIntervalSec=0\n' in unit.split('[Service]')[0], 'the unit keeps a start limit'
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    policy_project(f, 'u', 'unless-stopped')
+    lose_store(f, [f.warm, f.tmp / 'warm-u'])
+    f.p.backend.mkdir()
+    f.p.backend.chmod(0o500)  # the store id cannot be written: the recovery fails
+    restart_daemon(f)
+    for argv in (('status',), ('exec', '-project', 'u', '--', 'true')):
+        r = f.d.client(*argv)
+        assert r.returncode == 75 and 'not serving since' in r.stderr and 'store recovery' in r.stderr and 'permission denied' in r.stderr, (argv, r.returncode, r.stderr[-400:])
+    r = land_on(f, 'u', 'src/a.c', 'during\n', 'during')
+    assert r.returncode == 75 and 'not serving since' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert f.d.proc.poll() is None
+    print('PASS: recovery failing: status, exec and land end with 75 naming the store recovery and its error', flush=True)
+    f.p.backend.chmod(0o700)
+    wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not recover on retry', 30)
+    wait_for(lambda: generation_back(f, 'u'), 'u was not restored after the recovery', 120)
+    good(land_on(f, 'u', 'src/a.c', 'after\n', 'after'))
+    print('PASS: the retry recovered; the daemon serves and lands', flush=True)
+    # glm LR-3: the plugin server fails to start (its socket directory is not
+    # private): the daemon keeps the control socket and refuses with the cause.
+    f.d.stop()
+    f.p.socket.parent.chmod(0o755)
+    restart_daemon(f)
+    r = f.d.client('status')
+    assert r.returncode == 75 and 'plugin server' in r.stderr and 'must be private' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert f.d.proc.poll() is None and f.d.control.exists()
+    f.p.socket.parent.chmod(0o700)
+    wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not start its plugin server on retry', 30)
+    print('PASS: plugin server failing: the control socket stays, status ends with 75 naming it; the retry serves', flush=True)
+    # A start that hangs (a hung filesystem) is named after the deadline.
+    f.d.stop()
+    lose_store(f, [f.warm, f.tmp / 'warm-u'])
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_STORE_HANG_AT': 'quota', 'BUILD_SNAPSHOTTER_TEST_START_DEADLINE_SECONDS': '1'})
+    r = f.d.client('status')
+    assert r.returncode == 75 and 'timed out after 1s' in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: a hung start attempt: status ends with 75 naming the timeout', flush=True)
+    f.d.proc.kill()
+    f.d.proc.wait()
+
+
+@scenario
+def review_r7_restore_state_persists(tmp):
+    """R7: a project's restore series survives a daemon restart: killed when a restore started (kill point restore-started), the next daemon resumes with attempt 2; a failed restore's error and retry time are kept, so after a restart land and exec still end with 75 restoring-failed and the seed's error."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=600)
+    fail = f.io('q') / 'restore-fail'
+    qfile = policy_project(f, 'q', 'unless-stopped', seed_extra=f'test ! -e {fail}')
+    warms = [f.tmp / 'warm-q', f.warm]
+    state = f.p.state / 'restore' / 'q.json'
+    fail.touch()
+    lose_store(f, warms)
+    restart_daemon(f)
+    wait_for(lambda: 'restoring-failed' in f.d.client('exec', '-project', 'q', '--', 'true').stderr, 'the restore did not fail', 120)
+    f.d.proc.kill()
+    f.d.proc.wait()
+    restart_daemon(f)
+    r = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r.returncode == 75 and 'restoring-failed' in r.stderr and 'the seed of q' in r.stderr, (r.returncode, r.stderr[-400:])
+    rec = json.loads(state.read_text())
+    assert rec['attempts'] == 1 and 'the seed of q' in rec['failed'], rec
+    print('PASS: after a restart the failed restore\'s error and attempt count are kept; exec ends with 75 restoring-failed', flush=True)
+    fail.unlink()
+    good(f.d.client('up', '-f', str(qfile)))
+    good(f.d.client('exec', '-project', 'q', '--', 'true'))
+    assert not state.exists()
+    print('PASS: up ends the series; its state file is gone', flush=True)
+    lose_store(f, warms)
+    killed_daemon(f, 'restore-started')
+    assert json.loads(state.read_text())['attempts'] == 1, state.read_text()
+    restart_daemon(f)
+    wait_for(lambda: generation_back(f, 'q'), 'the resumed restore did not complete', 120)
+    assert re.search(r'restoring the project.*attempt=2\b', f.d.err.read_text()), 'the resumed restore was not attempt 2'
+    wait_for(lambda: not state.exists(), 'the restored series left its state file', 30)
+    print('PASS: killed at restore-started; the next daemon resumed with attempt 2 and restored', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_boot_reset(tmp):
+    """R7: per-boot state (lease files, mount points, the admission counter) is reset when the boot id changes, also when the store kept its id (a store on disk across a reboot), and kept within one boot; killed at boot-reset and boot-id the next start completes the reset."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    store_id = (f.p.backend / '.store-id').read_text()
+
+    def dead_boot_entries():
+        f.d.stop()
+        (f.p.state / 'leases').mkdir(exist_ok=True)
+        (f.p.state / 'leases' / 'dead-boot-lease').write_text('')
+        (f.p.state / 'mnt').mkdir(exist_ok=True)
+        (f.p.state / 'mnt' / 'dead-boot-mount').mkdir(exist_ok=True)
+        (f.p.state / 'admissions').write_text('7\n')
+
+    def left():
+        return [p.name for p in ((f.p.state / 'leases' / 'dead-boot-lease'), (f.p.state / 'mnt' / 'dead-boot-mount'),
+                                 (f.p.state / 'admissions')) if p.exists()]
+    # glm LR-2: no boot id recorded (the first start of this version): a lease
+    # a live process holds survives, whatever the boot id.
+    f.d.stop()
+    (f.p.state / 'boot-id').unlink()
+    (f.p.state / 'leases').mkdir(exist_ok=True)
+    live = f.p.state / 'leases' / 'live-lease'
+    holder = subprocess.Popen([sys.executable, '-c', 'import fcntl,sys; f=open(sys.argv[1],"w"); fcntl.flock(f, fcntl.LOCK_SH); print("held", flush=True); sys.stdin.read()', str(live)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == 'held'
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': 'first-start-boot'})
+    assert live.exists(), 'the first start removed a lease a live process holds'
+    assert (f.p.state / 'boot-id').read_text().strip() == 'first-start-boot'
+    holder.stdin.close()
+    holder.wait()
+    print('PASS: first start (no boot id): a live lease is kept; the boot id is recorded', flush=True)
+    dead_boot_entries()
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': 'first-start-boot'})
+    assert len(left()) == 3, left()
+    print('PASS: same boot: lease, mount point and admission counter kept', flush=True)
+    for i, step in enumerate((None, 'boot-reset', 'boot-id')):
+        boot = f'test-boot-{i}'
+        dead_boot_entries()
+        if step:
+            killed_daemon(f, step, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': boot})
+        restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': boot})
+        assert left() == [], (step, left())
+        assert (f.p.state / 'boot-id').read_text().strip() == boot and (f.p.backend / '.store-id').read_text() == store_id
+        good(f.d.client('exec', '-project', 'p', '--', 'true'))
+        print(f'PASS: new boot (killed at {step}), store id kept: the dead boot\'s lease and mount point cleared', flush=True)
+    f.d.stop()
 
 
 @scenario

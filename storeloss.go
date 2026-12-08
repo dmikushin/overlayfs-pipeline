@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,9 +42,25 @@ import (
 func storeIDPath(cfg *Config) string    { return filepath.Join(cfg.Root, ".store-id") }
 func recordedIDPath(cfg *Config) string { return filepath.Join(cfg.State, "store-id") }
 
-// lastLossPath keeps the time of the last store loss (worktree ls names it
-// for the worktrees the loss took).
-func lastLossPath(cfg *Config) string { return filepath.Join(cfg.State, "store-lost-at") }
+// lossJournalPath is the store-loss journal: one JSON line per loss
+// (lossRecord), appended and never rewritten, so every loss keeps its own
+// time and what it took.
+func lossJournalPath(cfg *Config) string { return filepath.Join(cfg.State, "store-losses.jsonl") }
+
+// adoptPendingPath marks a store adopted without an id whose generation check
+// (it needs the plugin server, so it runs after the daemon serves) has not
+// completed yet: a daemon killed in between runs the check at its next start.
+func adoptPendingPath(cfg *Config) string { return filepath.Join(cfg.State, "store-adopt-pending") }
+
+// bootIDPath records the boot whose processes own the per-boot state (leases,
+// mount points, the admission counter).
+func bootIDPath(cfg *Config) string { return filepath.Join(cfg.State, "boot-id") }
+
+// restoreStatePath keeps a project's restore series (restoreState) across
+// daemon restarts.
+func restoreStatePath(cfg *Config, name string) string {
+	return filepath.Join(cfg.State, "restore", name+".json")
+}
 
 // runtimeStatePath is where the daemon shows each project's runtime state to
 // request processes (status, worktree ls): display only, never a gate.
@@ -77,45 +94,284 @@ func readTrim(path string) string {
 // storeKillPoint is a test hook: BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=<step>
 // kills the daemon at that step of the recovery.
 func storeKillPoint(step string) {
+	if testHook("STORE_HANG_AT") == step {
+		select {} // a test's hung filesystem: the start deadline must name it
+	}
 	if testHook("STORE_KILL_AT") == step {
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 	}
 }
 
-// StoreRecoverySteps are the steps of recoverStore, in order (kill points).
-var StoreRecoverySteps = []string{"record", "reset", "quota", "id"}
+// StoreRecoverySteps are the kill points of the daemon's start-time recovery
+// (recoverStore and checkAdoption), in order.
+var StoreRecoverySteps = []string{"boot-reset", "boot-id", "adopt-marked", "adopted-id", "record", "reset", "quota", "id", "adopt-recorded"}
 
-// recoverStore runs before the daemon listens. What the projects need back
-// is decided afterwards by the runtime checks, under each project's policy.
-func recoverStore(cfg *Config) error {
-	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
-	if recorded == "" && current == "" {
-		// A pipeline from before store ids, or a fresh one: the store is
-		// taken as it is and given an id; the runtime checks find what it
-		// lacks.
-		return writeStoreID(cfg)
+// RestoreKillPoints are the kill points of a project's restore (startRestore).
+var RestoreKillPoints = []string{"restore-started"}
+
+// Causes of a loss record.
+const (
+	lossMismatch = "store id mismatch"
+	lossAdopted  = "store adopted without an id; projects recorded up lacked their generation"
+)
+
+// lossRecord is one line of the store-loss journal.
+type lossRecord struct {
+	Time       string   `json:"time"`
+	Cause      string   `json:"cause"`
+	RecordedID string   `json:"recorded_id"`
+	StoreID    string   `json:"store_id"`
+	Projects   []string `json:"projects"`
+	// Adoption is the id of the adoption a lossAdopted record is for.
+	Adoption string `json:"adoption,omitempty"`
+	// ObservedTime is the clock's time when it was older than the last
+	// record's (Time then repeats the last record's).
+	ObservedTime string `json:"observed_time,omitempty"`
+	// Worktrees per project, as uid/name, from the worktree registry when it
+	// survived the loss; a project whose registry is gone is absent.
+	Worktrees map[string][]string `json:"worktrees,omitempty"`
+}
+
+// lossJournalKeep is how many records the journal keeps (the oldest go).
+const lossJournalKeep = 1000
+
+// appendLoss appends REC to the journal and makes it durable (file and
+// directory synced) before it returns. Records stay in time order: a record
+// older than the last one (a clock step back) takes the last one's time,
+// and its own is kept as observed_time.
+func appendLoss(cfg *Config, rec lossRecord) error {
+	path := lossJournalPath(cfg)
+	losses, err := readLosses(cfg)
+	if err != nil {
+		return fmt.Errorf("store-loss journal: read %s: %w", path, err)
 	}
-	if recorded != "" && recorded == current {
+	if n := len(losses); n > 0 && rec.Time < losses[n-1].Time {
+		logger.Warn("store-loss record older than the journal's last; recorded at the last one's time", "time", rec.Time, "last", losses[n-1].Time)
+		rec.ObservedTime, rec.Time = rec.Time, losses[n-1].Time
+	}
+	if len(losses) >= lossJournalKeep {
+		// Rotation: the newest lossJournalKeep-1 records are rewritten
+		// atomically, then this one is appended.
+		var kept []byte
+		for _, old := range losses[len(losses)-(lossJournalKeep-1):] {
+			line, _ := json.Marshal(old)
+			kept = append(append(kept, line...), '\n')
+		}
+		if err := writeAtomic(path, kept); err != nil {
+			return fmt.Errorf("store-loss journal: rotate %s: %w", path, err)
+		}
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return fmt.Errorf("store-loss journal: open %s: %w", path, err)
+	}
+	_, werr := file.Write(append(data, '\n'))
+	if werr == nil {
+		werr = file.Sync()
+	}
+	if err := errors.Join(werr, file.Close()); err != nil {
+		return fmt.Errorf("store-loss journal: append to %s: %w", path, err)
+	}
+	dir, err := os.Open(cfg.State)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+// readLosses reads the journal, oldest first. A line that does not parse (a
+// write torn by a crash) is skipped and logged.
+func readLosses(cfg *Config) ([]lossRecord, error) {
+	data, err := os.ReadFile(lossJournalPath(cfg))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []lossRecord
+	for i, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec lossRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			logger.Warn("store-loss journal: unreadable line skipped", "path", lossJournalPath(cfg), "line", i+1, "error", err)
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// projectsUp lists the projects recorded up (not down), with their worktrees
+// as the surviving worktree registries name them.
+func projectsUp(cfg *Config) ([]string, map[string][]string) {
+	names, err := projectNames(cfg)
+	if err != nil {
+		logger.Warn("store-loss record: list projects", "error", err)
+	}
+	up := []string{}
+	worktrees := map[string][]string{}
+	for _, name := range names {
+		p, err := loadProject(cfg, name)
+		if err != nil || p.state.Down {
+			continue
+		}
+		up = append(up, name)
+		if cfg.WorktreeLayers == "" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(cfg.WorktreeLayers, name, "registry.json"))
+		if err != nil {
+			continue
+		}
+		var reg map[string]json.RawMessage
+		if json.Unmarshal(data, &reg) == nil {
+			keys := make([]string, 0, len(reg))
+			for k := range reg {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			worktrees[name] = keys
+		}
+	}
+	return up, worktrees
+}
+
+// currentBootID is the kernel's boot id (a test names another one with
+// BUILD_SNAPSHOTTER_TEST_BOOT_ID to stand for a reboot).
+func currentBootID() (string, error) {
+	if id := testHook("BOOT_ID"); id != "" {
+		return id, nil
+	}
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", fmt.Errorf("read boot id: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// resetBoot clears the per-boot state a previous boot left (lease files,
+// mount points, the admission counter): no process of that boot holds them.
+// It is keyed by the boot id, not the store id: a store on disk keeps its id
+// across a reboot, and a store lost without a reboot may still have live
+// lease holders. The boot id is written last (killed in between, the next
+// start repeats the reset).
+func resetBoot(cfg *Config) error {
+	boot, err := currentBootID()
+	if err != nil {
+		return err
+	}
+	recorded := readTrim(bootIDPath(cfg))
+	if recorded == boot {
 		return nil
 	}
-	when := time.Now().UTC().Format(time.RFC3339)
-	if err := writeAtomic(lastLossPath(cfg), []byte(when+"\n")); err != nil {
-		return fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
+	if recorded == "" {
+		// No boot recorded (the first start of this version, or a handover
+		// from one without boot ids): the leases may be held by live
+		// processes of this boot, so nothing is reset.
+		logger.Warn("no boot id recorded: per-boot state kept as it is (its holders may be alive); recording this boot", "boot_id", boot)
+		if err := os.MkdirAll(cfg.State, 0700); err != nil {
+			return err
+		}
+		if err := writeAtomic(bootIDPath(cfg), []byte(boot+"\n")); err != nil {
+			return fmt.Errorf("boot reset: record boot id: %w", err)
+		}
+		return nil
 	}
-	logger.Error("store lost: its id does not match the state's (the store's filesystem was cleared, e.g. a reboot of tmpfs); recovering",
-		"store", cfg.Root, "recorded_id", recorded, "store_id", current, "time", when)
-	storeKillPoint("record")
-	_ = os.Remove(filepath.Join(cfg.State, "head"))
-	_ = os.Remove(filepath.Join(cfg.State, "admissions"))
+	logger.Info("new boot: clearing the previous boot's leases, mount points and admission counter",
+		"recorded_boot_id", readTrim(bootIDPath(cfg)), "boot_id", boot)
+	if err := os.Remove(filepath.Join(cfg.State, "admissions")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("boot reset: %w", err)
+	}
 	for _, dir := range []string{cfg.leaseDir(), cfg.mountDir()} {
 		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
 			// Mount points are empty directories after a reboot; anything
 			// else is left and logged, never removed recursively.
 			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-				logger.Warn("store recovery: state entry left in place", "path", filepath.Join(dir, e.Name()), "error", err)
+				logger.Warn("boot reset: state entry left in place", "path", filepath.Join(dir, e.Name()), "error", err)
 			}
 		}
+	}
+	storeKillPoint("boot-reset")
+	if err := os.MkdirAll(cfg.State, 0700); err != nil {
+		return err
+	}
+	if err := writeAtomic(bootIDPath(cfg), []byte(boot+"\n")); err != nil {
+		return fmt.Errorf("boot reset: record boot id: %w", err)
+	}
+	storeKillPoint("boot-id")
+	return nil
+}
+
+// recoverStore runs before the daemon serves requests. What the projects need
+// back is decided afterwards by the runtime checks, under each project's
+// policy. Every loss appends its own record to the journal; a daemon killed at
+// any step repeats it at its next start without a second record.
+func recoverStore(cfg *Config) error {
+	if err := resetBoot(cfg); err != nil {
+		return err
+	}
+	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
+	if recorded == "" || recorded != current {
+		// A new adoption or a loss: an adoption whose check never completed
+		// (its daemon died after the id was written) is not this event's; it
+		// is discarded before any record is written, so it never yields a
+		// second, stale record.
+		if mark := readTrim(adoptPendingPath(cfg)); mark != "" {
+			logger.Warn("store recovery: discarding the mark of an earlier adoption whose check never completed",
+				"mark", mark, "recorded_id", recorded, "store_id", current)
+			if err := os.Remove(adoptPendingPath(cfg)); err != nil {
+				return fmt.Errorf("store recovery: discard adoption mark: %w", err)
+			}
+		}
+	}
+	if recorded == "" && current == "" {
+		// A pipeline from before store ids, or a fresh one, or both lost:
+		// the store is adopted and given an id; checkAdoption (once the
+		// plugin server runs) records a loss if a project lacks its
+		// generation.
+		// The mark: the adoption's time and id (a record names its adoption).
+		mark := time.Now().UTC().Format(time.RFC3339) + " " + newID()
+		if err := writeAtomic(adoptPendingPath(cfg), []byte(mark+"\n")); err != nil {
+			return fmt.Errorf("store recovery: mark adoption: %w", err)
+		}
+		storeKillPoint("adopt-marked")
+		if err := writeStoreID(cfg); err != nil {
+			return err
+		}
+		storeKillPoint("adopted-id")
+		return nil
+	}
+	if recorded != "" && recorded == current {
+		return nil
+	}
+	losses, err := readLosses(cfg)
+	if err != nil {
+		return fmt.Errorf("store recovery: read %s: %w", lossJournalPath(cfg), err)
+	}
+	// The recorded id changes only when a recovery completes, so a record
+	// with this recorded id is this loss's, written by a killed start.
+	if n := len(losses); n == 0 || losses[n-1].Cause != lossMismatch || losses[n-1].RecordedID != recorded {
+		projects, worktrees := projectsUp(cfg)
+		rec := lossRecord{Time: time.Now().UTC().Format(time.RFC3339), Cause: lossMismatch, RecordedID: recorded,
+			StoreID: current, Projects: projects, Worktrees: worktrees}
+		if err := appendLoss(cfg, rec); err != nil {
+			return fmt.Errorf("store recovery: %w", err)
+		}
+		logger.Error("store lost: its id does not match the state's (the store's filesystem was cleared, e.g. a reboot of tmpfs); recovering",
+			"store", cfg.Root, "recorded_id", recorded, "store_id", current, "time", rec.Time, "projects", projects)
+	}
+	storeKillPoint("record")
+	if err := os.Remove(filepath.Join(cfg.State, "head")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("store recovery: %w", err)
 	}
 	storeKillPoint("reset")
 	if h, err := measure(context.Background(), cfg, nil); err != nil {
@@ -128,6 +384,53 @@ func recoverStore(cfg *Config) error {
 		return err
 	}
 	storeKillPoint("id")
+	return nil
+}
+
+// checkAdoption completes an adoption (recoverStore): the projects recorded
+// up are checked for their generation; if any lacks it, the store was lost
+// and a loss record is written with the adoption's time. It needs the plugin
+// server; a check that fails keeps the mark and runs again next period.
+func checkAdoption(ctx context.Context, cfg *Config) error {
+	when, adoption, _ := strings.Cut(readTrim(adoptPendingPath(cfg)), " ")
+	if when == "" {
+		return nil
+	}
+	projects, worktrees := projectsUp(cfg)
+	var lacking []string
+	for _, name := range projects {
+		p, err := loadProject(cfg, name)
+		if err != nil {
+			return err
+		}
+		if p.file.Landing == nil {
+			continue
+		}
+		_, generationMissing, err := p.missingRuntime(ctx)
+		if err != nil {
+			return fmt.Errorf("adoption check of %s: %w", name, err)
+		}
+		if generationMissing {
+			lacking = append(lacking, name)
+		}
+	}
+	if len(lacking) > 0 {
+		losses, err := readLosses(cfg)
+		if err != nil {
+			return err
+		}
+		if n := len(losses); n == 0 || losses[n-1].Cause != lossAdopted || losses[n-1].Adoption != adoption {
+			if err := appendLoss(cfg, lossRecord{Time: when, Cause: lossAdopted, StoreID: readTrim(storeIDPath(cfg)),
+				Projects: lacking, Adoption: adoption, Worktrees: worktrees}); err != nil {
+				return err
+			}
+			logger.Error("store lost: the store had no id and projects recorded up lack their generation", "time", when, "projects", lacking)
+		}
+	}
+	storeKillPoint("adopt-recorded")
+	if err := os.Remove(adoptPendingPath(cfg)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
@@ -177,13 +480,81 @@ func (p *project) missingRuntime(ctx context.Context) (missing string, generatio
 	return strings.Join(parts, ", "), generation == "", nil
 }
 
-// restoreState is one restartable project's restore, in the daemon.
+// restoreState is one restartable project's restore series, in the daemon;
+// all but running is kept in restoreStatePath, so a restarted daemon keeps
+// the attempt count, the last error and the retry time.
 type restoreState struct {
 	since    time.Time // the restore (or its failing series) began
 	running  bool
-	failed   string // the last restore's own error
-	attempts int
+	failed   string    // the last restore's own error
+	attempts int       // restores started in this series
 	next     time.Time // a failed restore is retried from then on
+}
+
+type restoreRecord struct {
+	Since    time.Time `json:"since"`
+	Failed   string    `json:"failed,omitempty"`
+	Attempts int       `json:"attempts"`
+	Next     time.Time `json:"next"`
+}
+
+// persistRestore writes the project's restore series (nil: it ended). A
+// failure is logged with its cause and returned.
+func persistRestore(cfg *Config, name string, s *restoreState) error {
+	path := restoreStatePath(cfg, name)
+	var err error
+	if s == nil {
+		if err = os.Remove(path); errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	} else if err = os.MkdirAll(filepath.Dir(path), 0700); err == nil {
+		data, _ := json.Marshal(restoreRecord{Since: s.since, Failed: s.failed, Attempts: s.attempts, Next: s.next})
+		err = writeAtomic(path, append(data, '\n'))
+	}
+	if err != nil {
+		logger.Error("restore state not saved: a daemon restart would forget it", "project", name, "path", path, "error", err)
+	}
+	return err
+}
+
+// loadRestores reads the restore series a previous daemon left (at start,
+// before any check): a series killed while running resumes with its count.
+func loadRestores(cfg *Config) {
+	dir := filepath.Dir(restoreStatePath(cfg, "x"))
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		logger.Error("restore state unreadable", "path", dir, "error", err)
+	}
+	restorer.Lock()
+	defer restorer.Unlock()
+	for _, e := range entries {
+		name, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok {
+			continue
+		}
+		var rec restoreRecord
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err == nil {
+			err = json.Unmarshal(data, &rec)
+		}
+		if err != nil {
+			logger.Error("restore state unreadable; the series starts again", "project", name, "error", err)
+			continue
+		}
+		restorer.state[name] = &restoreState{since: rec.Since, failed: rec.Failed, attempts: rec.Attempts, next: rec.Next}
+		logger.Info("restore state resumed", "project", name, "attempts", rec.Attempts, "failed", rec.Failed, "next", rec.Next)
+	}
+}
+
+// forgetRestore ends the project's restore series (its runtime is complete).
+func forgetRestore(cfg *Config, name string) {
+	restorer.Lock()
+	_, had := restorer.state[name]
+	delete(restorer.state, name)
+	restorer.Unlock()
+	if had {
+		_ = persistRestore(cfg, name, nil)
+	}
 }
 
 var restorer = struct {
@@ -221,7 +592,10 @@ func showRuntime(cfg *Config, name, state, detail string) string {
 		since = old["time"]
 	}
 	data, _ := json.Marshal(map[string]string{"state": state, "detail": detail, "time": since})
-	_ = writeAtomic(runtimeStatePath(cfg, name), append(data, '\n'))
+	if err := writeAtomic(runtimeStatePath(cfg, name), append(data, '\n')); err != nil {
+		logger.Error("runtime state not shown: status and worktree ls read a stale one", "project", name, "state", state,
+			"path", runtimeStatePath(cfg, name), "error", err)
+	}
 	return since
 }
 
@@ -231,6 +605,9 @@ func showRuntime(cfg *Config, name, state, detail string) string {
 // `state unknown`, and runs again next period.
 func checkRuntimes(ctx context.Context, cfg *Config) {
 	dropStaleLeases(ctx, cfg)
+	if err := checkAdoption(ctx, cfg); err != nil {
+		logger.Error("adoption check failed; retried next period", "error", err)
+	}
 	names, err := projectNames(cfg)
 	if err != nil {
 		logger.Error("runtime check: list projects", "error", err)
@@ -259,9 +636,7 @@ func checkRuntimes(ctx context.Context, cfg *Config) {
 			logger.Error("runtime check failed; retried next period", "project", name, "error", err)
 			showRuntime(cfg, name, "state unknown", err.Error())
 		case missing == "":
-			restorer.Lock()
-			delete(restorer.state, name)
-			restorer.Unlock()
+			forgetRestore(cfg, name)
 			showRuntime(cfg, name, "up", "")
 		case p.restarts():
 			startRestore(ctx, cfg, name, missing)
@@ -291,6 +666,7 @@ func recheckAfterUp(ctx context.Context, cfg *Config) {
 			restorer.Lock()
 			if s := restorer.state[name]; s != nil && !s.running {
 				delete(restorer.state, name)
+				_ = persistRestore(cfg, name, nil)
 			}
 			restorer.Unlock()
 			showRuntime(cfg, name, "up", "brought back by up")
@@ -311,9 +687,13 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		return
 	}
 	s.running = true
+	s.attempts++
+	_ = persistRestore(cfg, name, s)
+	attempt := s.attempts
 	restorer.Unlock()
+	storeKillPoint("restore-started")
 	showRuntime(cfg, name, "restoring", missing)
-	logger.Warn("restoring the project's runtime (restart policy)", "project", name, "missing", missing)
+	logger.Warn("restoring the project's runtime (restart policy)", "project", name, "missing", missing, "attempt", attempt)
 	go func() {
 		// One restore at a time (after a whole store loss every project
 		// needs one; they would compete for space and CPU). The seed itself
@@ -329,17 +709,18 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 			return
 		}
 		if err != nil {
-			s.attempts++
 			s.failed = err.Error()
 			// Bounded backoff: one maintenance period, doubling, at most 32.
 			s.next = time.Now().Add(time.Duration(cfg.ReapIntervalSeconds) * time.Second * time.Duration(1<<min(s.attempts-1, 5)))
 			next, attempts := s.next, s.attempts
+			_ = persistRestore(cfg, name, s)
 			restorer.Unlock()
 			logger.Error("restore failed; retried later", "project", name, "error", err, "attempt", attempts, "next", next)
 			showRuntime(cfg, name, "restoring-failed", err.Error())
 			return
 		}
 		delete(restorer.state, name)
+		_ = persistRestore(cfg, name, nil)
 		restorer.Unlock()
 		logger.Info("project runtime restored", "project", name)
 		showRuntime(cfg, name, "up", "restored")
