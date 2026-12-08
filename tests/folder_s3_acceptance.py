@@ -142,20 +142,23 @@ def main_tests(e):
     check("s3_config_protected_on_host", r.stdout.count("rc=0") == 0 and "not permitted" in r.stdout and "filter" not in cfg
           and cfg.startswith("[core]"), r.stdout[-300:])
     # 8. An engine-side git call never runs a filter planted in the repository's config (planted
-    #    as root, standing for any way around the two read-only layers), nor a hook.
+    #    directly in the repository, standing for any way around the two read-only layers), nor a hook.
     mark = os.path.join(e.svc, "filter-ran")  # writable by the service, as whom the engine's git runs
     # (A mutant without protect= lets the host step above remove config, leaving a whiteout device.)
     e.root("sh", "-c", "if [ -c %s/config ]; then rm -f %s/config; fi" % (rec["repo"], rec["repo"]))
     # Written through stdin, so no shell quoting reaches the file (a `\\&\\&` once made the planted
     # line malformed: git refused the config instead of running the filter).
-    e.root("tee", "-a", os.path.join(rec["repo"], "config"),
+    # Planted as the service: what the agent writes through the git mount lands owned by the
+    # service (a file planted as root, 0600, was unreadable to the engine's git and proved nothing).
+    e.as_svc("tee", "-a", os.path.join(rec["repo"], "config"),
            inp='[filter "evil"]\n\tclean = touch %s && cat\n[core]\n\thooksPath = %s\n' % (mark, os.path.join(rec["repo"], "hooks")))
-    e.root("tee", os.path.join(rec["repo"], "info", "attributes"), inp="* filter=evil\n")
-    e.root("mkdir", "-p", os.path.join(rec["repo"], "hooks"))
-    e.root("tee", os.path.join(rec["repo"], "hooks", "post-checkout"), inp="#!/bin/sh\ntouch %s\n" % mark)
-    e.root("chmod", "+x", os.path.join(rec["repo"], "hooks", "post-checkout"))
+    e.as_svc("tee", os.path.join(rec["repo"], "info", "attributes"), inp="* filter=evil\n")
+    e.as_svc("mkdir", "-p", os.path.join(rec["repo"], "hooks"))
+    e.as_svc("tee", os.path.join(rec["repo"], "hooks", "post-checkout"), inp="#!/bin/sh\ntouch %s\n" % mark)
+    e.as_svc("chmod", "+x", os.path.join(rec["repo"], "hooks", "post-checkout"))
     planted = e.as_svc("git", "config", "-f", os.path.join(rec["repo"], "config"), "filter.evil.clean", check_rc=False).stdout.strip()
-    check("s3_filter_planted_valid", planted == "touch %s && cat" % mark, repr(planted))
+    attr = e.as_svc("git", "--git-dir", rec["repo"], "check-attr", "filter", "src/main.c", check_rc=False).stdout.strip()
+    check("s3_filter_planted_valid", planted == "touch %s && cat" % mark and attr == "src/main.c: filter: evil", "%r %r" % (planted, attr))
     e.sandbox(fa_, "echo dirty >> src/main.c")
     r = e.bs("folder", "rechain", a, "--base", tip, "--json", check_rc=False)
     ran = e.root("test", "-e", mark, check_rc=False).returncode == 0
