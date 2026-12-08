@@ -14546,6 +14546,8 @@ def review_b9_quota_mount_precondition(tmp):
                        capture_output=True, text=True)
     assert r.returncode == 1 and 'is not mounted with usrquota' in r.stderr and re.search(rf'^none {noq} tmpfs \S*usrquota 0 0$', r.stderr, re.M), \
         (r.returncode, r.stderr)
+    # tmpfs cannot enable quota on remount: the advice says so and never asks for a remount.
+    assert 'tmpfs cannot enable usrquota by a remount' in r.stderr and 'mount -o remount' not in r.stderr, r.stderr
     good(subprocess.run([bs, 'check-quota-mount', '/dev/shm'], capture_output=True, text=True))
     print('PASS: check-quota-mount (unit ExecStartPre, before setquota) fails on a mount without usrquota with the fstab line; /dev/shm passes', flush=True)
 
@@ -14563,6 +14565,7 @@ def review_b9_quota_mount_precondition(tmp):
     r = subprocess.run(['unshare', '-rm', 'sh', '-c', script], capture_output=True, text=True)
     assert r.returncode == 1 and 'is not mounted with usrquota' in r.stderr and re.search(rf'^none {noq} tmpfs \S*usrquota 0 0$', r.stderr, re.M) \
         and 'group overlayfs-pipeline-selftest-b9 created' not in r.stderr, (r.returncode, r.stderr[-800:])
+    assert 'tmpfs cannot enable usrquota by a remount' in r.stderr and 'mount -o remount' not in r.stderr, r.stderr[-800:]
     print('PASS: provision.sh refuses a store filesystem without usrquota with the fstab line, before creating anything', flush=True)
 
     p = Pipeline(Path(tmp) / 'pl').start()

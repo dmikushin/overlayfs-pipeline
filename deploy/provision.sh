@@ -72,7 +72,14 @@ mountopts=$("${S[@]}" findmnt -n -o OPTIONS --target "$quotafs")
 if [[ ,$mountopts, != *,usrquota,* ]]; then
     read -r src fstype opts < <("${S[@]}" findmnt -n -o SOURCE,FSTYPE,OPTIONS --target "$quotafs")
     say "$quotafs is not mounted with usrquota: the service's quota cannot be applied and every build would be refused with 75"
-    say "add this line to /etc/fstab, then remount $quotafs (mount -o remount $quotafs) and run provision.sh again:"
+    if [[ $fstype == tmpfs ]]; then
+        # The kernel refuses "tmpfs: Cannot enable quota on remount".
+        say "tmpfs cannot enable usrquota by a remount (the kernel refuses), so it must be among the options $quotafs is mounted with:"
+        say "put this line in /etc/fstab (or the option in its mount unit's Options=); it takes effect at its next mount, for /dev/shm the next boot"
+        say "(systemd itself mounts /dev/shm with usrquota when the kernel supports tmpfs quotas); then run provision.sh again:"
+    else
+        say "add this line to /etc/fstab, then remount $quotafs (mount -o remount $quotafs) and run provision.sh again:"
+    fi
     printf '%s %s %s %s,usrquota 0 0\n' "$src" "$quotafs" "$fstype" "${opts#rw,}" >&2
     exit 1
 fi

@@ -202,8 +202,21 @@ func checkQuotaMount(args []string) error {
 	// Plain lines (not a log record): the journal and provision.sh's caller
 	// read the fstab line as it is to be pasted.
 	fmt.Fprintf(os.Stderr, "check-quota-mount: %s is not mounted with usrquota, so the service's quota cannot be applied (setquota fails) "+
-		"and every build would be refused with 75; add this line to /etc/fstab and remount %s:\n%s\n", path, path, line)
+		"and every build would be refused with 75; %s:\n%s\n", path, quotaRemedy(path, line), line)
 	return exitStatus(1)
+}
+
+// quotaRemedy says how usrquota gets onto the mount of the fstab LINE. tmpfs
+// cannot enable quota on remount (the kernel refuses: "tmpfs: Cannot enable
+// quota on remount", activation rehearsal N3), so there the option must be
+// among the ones it is mounted with.
+func quotaRemedy(path, line string) string {
+	if fields := strings.Fields(line); len(fields) > 2 && fields[2] == "tmpfs" {
+		return fmt.Sprintf("tmpfs cannot enable usrquota by a remount (the kernel refuses), so it must be among the options %s is mounted with: "+
+			"put this line in /etc/fstab (or the option in its mount unit's Options=); it takes effect at its next mount, for /dev/shm the next boot "+
+			"(systemd itself mounts /dev/shm with usrquota when the kernel supports tmpfs quotas)", path)
+	}
+	return fmt.Sprintf("add this line to /etc/fstab and remount %s (mount -o remount %s)", path, path)
 }
 
 // fstabWithQuota renders the fstab line of the mount holding path with
