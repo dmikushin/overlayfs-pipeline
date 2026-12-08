@@ -14956,6 +14956,9 @@ def messages_prepare_conflict_paths(tmp):
     assert f'overlay-land: prepare: {conflict} does not apply to the published line at {published_after}' in logged, (published_after, err[-900:])
     assert 'not a verdict' in logged and 'rebase' not in err.lower(), ('the refusal guesses intent or misses the verdict', err[-900:])
     assert 'conflict: src/a.c' in logged, ('the familiar conflict line is not kept', err[-900:])
+    # The train's refusal must quote the adapter's words: without them the
+    # client sees only the exit status (the msg1 mutant's case).
+    assert 'adapter overlay-land.sh phase prepare refused:' in logged, ('the train refusal does not carry the adapter words', err[-900:])
     # The conflicting change was not published: the line holds only the first.
     assert f.git(f.canonical, 'log', '--format=%s', '-1', 'refs/heads/published') == 'change a'
     print('PASS: a prepare conflict fails with merge-tree\'s conflict text and every conflicting path, in one refusal line and the train\'s error', flush=True)
