@@ -2041,7 +2041,8 @@ def review_t3_unread_large_reply(tmp):
         project_file.seek(0)
         sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno()])
     try:
-        wait_for(lambda: f.d.client('status').returncode == 0, 'a client that never reads its large error reply keeps the only slot', 8)
+        # status is read-only (its own pool); a second up needs the max_clients slot the first one's handler holds.
+        wait_for(lambda: f.d.client('up', '-f', str(file)).returncode == 2, 'a client that never reads its large error reply keeps the only slot', 8)
     finally:
         sock.close()
     print(f'PASS: T3 a {len(line)}-byte error reply (send buffer {sndbuf}) unread by its client is cut off by the write deadline; the slot is freed', flush=True)
