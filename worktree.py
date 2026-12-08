@@ -2716,11 +2716,12 @@ class Client:
             if work:
                 raise WtError(f'{wt} holds unsaved work ({work}); save it (commit and land, or push to a durable '
                               'ref) or pass --discard')
+        dev = self.mount_of(wt) if state in ('mounted', 'stale') else None
         if state == 'mounted':
             # Red-team 3/4: in use in any mount namespace -- the fork's busy
             # lock (open handles) or the /proc scan (cwd, root, fds), the one
             # check of worktree_holders (slice holders).
-            held = self.in_use(wt, upper, self.mount_of(wt))
+            held = self.in_use(wt, upper, dev)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; leave it first (nothing was removed)')
         if state == 'mounted' and not discard:

@@ -42,7 +42,7 @@ func journalPoints() []journalPoint {
 	add("unimport", envImport, []string{"worktree.py:Client.unimport"}, "unimporting")
 	add("unimport", envImport, []string{"worktree.py:Client.recover_unimport", "worktree.py:Client.unimport"}, "unimport-frozen")
 	add("unimport", envImport, []string{"worktree.py:Client.unimport_finish"}, "unimport-mounting")
-	add("reap", envImport, []string{"worktree.py:Client.reap_remove"}, "reaping-frozen", "reaping-deleting")
+	add("reap", envImport, []string{"worktree.py:Client.remove_frozen"}, "reaping-frozen", "reaping-deleting")
 	add("reap-restore", envImport, []string{"worktree.py:Client.restore_one"}, "parking")
 	add("store", envStore, []string{"worktree.py:Chain.op_started"}, "store-op-mark")
 	add("store", envStore, []string{"worktree.py:Chain.store_object"}, "store-object")
