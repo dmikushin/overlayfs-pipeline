@@ -964,6 +964,19 @@ MUTANTS = {
     # unmount_no_ebusy_retry REMOVED by integrate-g8: NOT SHOWN twice on the merged tree with slice-unmount at f2fa00f
     # (unmount_after_commit passes without the EBUSY retry: the race with the maintenance child was not hit;
     # logs nc-g3r-/nc-g3x-unmount_no_ebusy_retry.log). The retry and the scenario stay.
+    # R4/B6 slice r4-chain: chain and store steps, the client's restore_reaping reruns, uppers leftovers.
+    'r4ch_gc_temp_taken_as_layer': ('worktree.py', "                                 if not e.endswith('.json') and not e.startswith('.') and '.json.tmp-' not in e\n", "                                 if not e.endswith('.json') and not e.startswith('.')\n", ['r4_chain_kill_points']),
+    'r4ch_gc_temps_kept': ('worktree.py', "                for t in temps:\n                    os.remove(t)\n", "                for t in []:\n                    os.remove(t)\n", ['r4_chain_kill_points']),
+    'r4ch_rerun_journal_kept': ('worktree.py', "        os.remove(os.path.join(self.uppers, e))\n        self.audit('reaping-restored', **done[-1])\n", "        self.audit('reaping-restored', **done[-1])\n", ['r4_restore_reaping_kill_points']),
+    'r4ch_lock_files_kept': ('worktree.py', "                        os.remove(full)\n                        done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': 'lock", "                        done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': 'lock", ['b6_uppers_sweep']),
+    'r4ch_held_lock_removed': ('worktree.py', "                    os.close(fd)\n                    continue  # an operation on the name is running", "                    pass", ['b6_uppers_sweep']),
+    'r4ch_selftest_markers_kept': ('worktree.py', "            elif e.startswith('.fuse-selftest-') and key and", "            elif False and", ['b6_uppers_sweep']),
+    'r4ch_audit_not_rotated': ('worktree.py', "                while rotate_log(fd, path, AUDIT_MAX_BYTES):", "                while False:", ['b6_uppers_sweep']),
+    'r4ch_fuse_log_uncapped': ('worktree.py', "            cap_log(os.path.join(self.upper_dir(name), 'fuse.log'), FUSE_LOG_MAX_BYTES)\n", "            pass\n", ['b6_uppers_sweep']),
+    'r4ch_flat_locks_kept': ('gc.go', "\t\tif os.Remove(path) == nil {\n\t\t\tremoved++\n\t\t}\n\t\tprobed.Close()", "\t\tprobed.Close()", ['go:TestPruneFlatLocks']),
+    'r4ch_lock_inode_unchecked': ('ops.go', "unix.Stat(path, &current) == nil && held.Ino == current.Ino {\n\t\t\treturn file, nil", "unix.Stat(path, &current) == nil && held.Ino == current.Ino || true {\n\t\t\treturn file, nil", ['go:TestPruneFlatLocks']),
+    'r4ch_b6_every_upper_live': ('integration_test.py', "parts[0] == 'uppers' and parts[1] in live:", "parts[0] == 'uppers':", ['b6_lifecycle_table']),
+    'r4ch_lock_kept_for_discarded': ('worktree.py', "                        or any(x == name or x.startswith(name + '.') for x in discarded):", "                        or False:", ['b6_uppers_sweep']),
 }
 
 

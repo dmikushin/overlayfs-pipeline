@@ -314,19 +314,27 @@ func acquireLease(cfg *Config, name string, how int) (*os.File, error) {
 	if err := os.MkdirAll(cfg.leaseDir(), 0700); err != nil {
 		return nil, err
 	}
-	path := leasePath(cfg, name)
+	return lockVerified(leasePath(cfg, name), how, cfg.lockTimeout(), "lease "+name, leaseRaceHook)
+}
+
+// lockVerified locks the file at PATH (created if absent) and verifies that
+// the locked inode is still the one at the path: a sweep unlinks only a free
+// lock file, so a mismatch means it was pruned between open and flock, and
+// the lock is taken again on the new file (bounded, exponential backoff).
+// Used for every lock file a sweep may remove (leases, flat-*.lock).
+func lockVerified(path string, how int, timeout time.Duration, what string, hook func(string)) (*os.File, error) {
 	backoff := 10 * time.Millisecond
 	for attempt := 1; ; attempt++ {
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_CLOEXEC, 0600)
 		if err != nil {
-			return nil, fmt.Errorf("open lease %s: %w", path, err)
+			return nil, fmt.Errorf("open %s %s: %w", what, path, err)
 		}
-		if err := flockWithin(file, how, cfg.lockTimeout(), "lease "+name); err != nil {
+		if err := flockWithin(file, how, timeout, what); err != nil {
 			file.Close()
 			return nil, err
 		}
-		if leaseRaceHook != nil {
-			leaseRaceHook(path)
+		if hook != nil {
+			hook(path)
 		}
 		var held, current unix.Stat_t
 		if unix.Fstat(int(file.Fd()), &held) == nil && unix.Stat(path, &current) == nil && held.Ino == current.Ino {
@@ -334,7 +342,7 @@ func acquireLease(cfg *Config, name string, how int) (*os.File, error) {
 		}
 		file.Close()
 		if attempt == leaseAttempts {
-			return nil, fmt.Errorf("lease %s was replaced %d times while being locked (concurrent sweep pruning leases?); giving up", path, attempt)
+			return nil, fmt.Errorf("%s %s was replaced %d times while being locked (concurrent sweep pruning it?); giving up", what, path, attempt)
 		}
 		time.Sleep(backoff)
 		backoff *= 2

@@ -466,14 +466,13 @@ func (t *transient) close() {
 // mountpoint is only mounted inside the private namespace.
 func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, parent string) (string, error) {
 	name := "flat-" + parent
-	lock, err := os.OpenFile(filepath.Join(cfg.lockDir(), name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	// gc.go:pruneFlatLocks removes a free flat-*.lock (B6): the lock counts
+	// only on the inode still at the path.
+	lock, err := lockVerified(filepath.Join(cfg.lockDir(), name+".lock"), unix.LOCK_EX, cfg.lockTimeout(), "checkpoint "+name, nil)
 	if err != nil {
 		return "", err
 	}
 	defer lock.Close()
-	if err := flockWithin(lock, unix.LOCK_EX, cfg.lockTimeout(), "checkpoint "+name); err != nil {
-		return "", err
-	}
 	t, err := newTransient(cfg, sn, "ckpt")
 	if err != nil {
 		return "", err

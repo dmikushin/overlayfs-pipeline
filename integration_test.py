@@ -9249,6 +9249,7 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'daemon-up-existing': 'review_r4_existing_up_kill_points', 'daemon-store': 'review_r4_store_kill_points',
                 'discard': 'review_discard_killed', 'undelete-discarded': 'review_discard_undelete_killed',
                 'daemon-pins': 'review_r4_pins_kill_points', 'daemon-rejection': 'review_r4_rejection_and_log_kill_points',
+                'chain': 'r4_chain_kill_points', 'reap-rerun': 'r4_restore_reaping_kill_points',
                 'client-create': 'review_r4_client_kill_points',
                 'client-remove': 'review_r4_client_kill_points',
                 'client-rechain': 'review_r4_client_kill_points',
@@ -9468,6 +9469,30 @@ def engine_picture(f):
     return files, sorted(set(mounts))
 
 
+def b6_class_uppers(f, paths):
+    """(path, class) for the lifecycle table: uppers/<X>[/...] becomes
+    uppers/<registered>[/...] only when X is a registered worktree (its
+    meta.json names it and the service registry holds it); anything else
+    under uppers/ keeps its own name, so a leaked upper or a leftover file
+    matches only a row written for it (finding B6-T1)."""
+    registered = {e['name'] for e in f.chain('list')}
+    live = set()
+    for n in registered:
+        try:
+            if json.loads((f.uppers / n / 'meta.json').read_text()).get('name') == n:
+                live.add(n)
+        except (OSError, ValueError):
+            pass
+    out = []
+    for p in paths:
+        kind, sep, rel = p.rpartition(':') if p.startswith('mount') else ('', '', p)
+        parts = rel.split('/')
+        if len(parts) >= 2 and parts[0] == 'uppers' and parts[1] in live:
+            parts[1] = '<registered>'
+        out.append((p, kind + sep + '/'.join(parts)))
+    return out
+
+
 @scenario
 def b6_lifecycle_table(tmp):
     """B6: a picture of every engine root and engine mount before and after a swarm of agents (create, write, commit, abandon); every path and mount of the after picture matches the reviewer-signed tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim)."""
@@ -9493,11 +9518,17 @@ def b6_lifecycle_table(tmp):
         print(f'B6: picture before {len(before)} paths {len(mounts_before)} mounts; after {len(after)} paths {len(mounts_after)} mounts; '
               f'bytes {grown:+d}', flush=True)
         signer, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
-        unmatched = [p for p in sorted(after) + mounts_after if not any(fnmatch.fnmatchcase(p, r[0]) for r in rows)]
+        classed = b6_class_uppers(f, sorted(after) + mounts_after)
+        unmatched = [p for p, c in classed if not any(fnmatch.fnmatchcase(c, r[0]) for r in rows)]
         for p in unmatched[:200]:
             print(f'  outside the table: {p}', flush=True)
         assert signer and rows, f'tests/lifecycle-table.txt is not signed by a reviewer (signed-by: {signer!r}, {len(rows)} entries)'
         assert not unmatched, f'{len(unmatched)} paths or mounts outside the lifecycle table, e.g. {unmatched[:5]}'
+        # B6-T1: the upper of a removed worktree (sw1 was removed) and a
+        # stray file are told from a live upper: neither matches a row.
+        ghosts = ['uppers/sw1', 'uppers/sw1/upper/agent-1.txt', 'uppers/sw1/meta.json', 'uppers/leftover.bin']
+        caught = [p for p, c in b6_class_uppers(f, ghosts) if not any(fnmatch.fnmatchcase(c, r[0]) for r in rows)]
+        assert caught == ghosts, f'leftovers matched as live uppers: {sorted(set(ghosts) - set(caught))}'
         print(f'PASS: B6: every one of {len(after)} paths and {len(mounts_after)} mounts after the swarm is in the table signed by {signer}', flush=True)
     finally:
         f.finish()
@@ -13851,6 +13882,212 @@ def review_store_kill_points(tmp):
     finally:
         f.finish()
 
+
+
+def r4_store_leftovers(f):
+    """What a killed chain or store step may leave and only an automatic pass
+    removes: write_json temporaries, .tmp layer directories, layers without a
+    record, objects only the store links, staged links, the operation mark."""
+    layers = f.layers / 'layers'
+    left = [e for e in os.listdir(layers) if e.endswith('.tmp') or '.json.tmp-' in e]
+    left += [e for e in os.listdir(layers) if not e.endswith('.json') and not e.startswith('.') and '.json.tmp-' not in e
+             and not (layers / f'{e}.json').exists()]
+    left += [f'chains/{e}' for e in os.listdir(f.layers / 'chains') if '.tmp-' in e]
+    left += [e for e in os.listdir(f.layers) if '.tmp-' in e or e == '.store-op.json']
+    for o in (f.layers / 'objects').rglob('*') if (f.layers / 'objects').exists() else []:
+        try:
+            if o.is_file() and ('.tmp-' in o.name or o.stat().st_nlink == 1):
+                left.append(str(o))
+        except FileNotFoundError:
+            pass
+    left += os.listdir(f.layers / '.relink') if (f.layers / '.relink').exists() else []
+    return left
+
+
+def r4_restart_round(f):
+    """Only the automatic passes: the daemon restarted (its first maintenance
+    round: recover, extend, compact, gc -apply) and one mount-watcher pass
+    (`reap --mounts-only --apply`, the client's 60 s timer unit). Returns the
+    watcher's output."""
+    f.d.proc.kill()
+    f.d.proc.wait()
+    rounds = f.d.err.read_text().count('worktree chain maintenance round finished')
+    failed = f.d.err.read_text().count('worktree chain maintenance failed')
+    f.d = Daemon(f.p, f.bs)
+    wait_for(lambda: f.d.err.read_text().count('worktree chain maintenance round finished') > rounds,
+             'the restarted daemon did not finish its first maintenance round', 120)
+    assert f.d.err.read_text().count('worktree chain maintenance failed') == failed, f.d.err.read_text()[-2000:]
+    r = f.wt('reap', '--mounts-only', '--apply', check=False)
+    assert r.returncode == 0, (r.stdout[-1000:], r.stderr[-1000:])
+    return [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+
+
+@scenario
+def r4_chain_kill_points(tmp):
+    """R4 (slice r4-chain): a SIGKILL at every exported point of the family `chain` (layer build, layer and chain records, gc, and the service's half of a rechain) ends, after ONLY a daemon restart with its first maintenance round and one mount-watcher pass, in exactly one terminal state: the store has no leftover and every chain verifies; the worktree is mounted, healthy, and recorded on the same chain in meta and registry with no NAME.rechain and no journal -- the old chain when the service was killed holding NAME.rechain, the new chain when killed writing the switch."""
+    f = WorktreeFixture(tmp)
+    try:
+        def cli(op, *extra, kill=None):
+            r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', op,
+                                *(['-apply'] if op in ('gc', 'dedup') else []), *extra],
+                               env=dict(f.p.env, **({'WTP_TEST_KILL_AT': kill} if kill else {})), capture_output=True, text=True)
+            if kill:
+                assert r.returncode != 0, (kill, r.returncode, r.stdout[-300:])
+            else:
+                assert r.returncode == 0, (op, r.stdout[-300:], r.stderr[-600:])
+            return r
+
+        def store_terminal(point):
+            assert not r4_store_leftovers(f), (point, r4_store_leftovers(f))
+            got = f.chain('verify')
+            assert got and all(r['verify'] == 'ok' for r in got), (point, got)
+            tip = f.git(f.canonical, 'rev-parse', 'published')
+            assert tip in {r['oid'] for r in got}, f'{point}: the published tip has no complete chain after the round'
+
+        def wt_terminal(point, expect_chain):
+            assert not list(f.uppers.glob('r.*.json')), (point, sorted(p.name for p in f.uppers.glob('r.*.json')))
+            reg = {e['name']: e for e in f.chain('list')}
+            assert 'r.rechain' not in reg, (point, reg)
+            meta = json.loads((f.uppers / 'r/meta.json').read_text())
+            assert reg['r']['chain'] == meta['chain'] == expect_chain, (point, reg['r']['chain'], meta['chain'], expect_chain)
+            st = f.status('r')
+            assert st['health'] == 'ok' and st['chain'] == expect_chain, (point, st)
+            assert (f.path('r') / 'mine.txt').read_text() == 'agent work\n', point
+            assert f.git(f.path('r'), 'status', '--porcelain') == '?? mine.txt', point
+
+        f.wt('create', 'r')
+        (f.path('r') / 'mine.txt').write_text('agent work\n')
+        n = 0
+        for point in kill_points('chain'):
+            n += 1
+            if point in ('build-tmp', 'layer-record', 'chain-record'):
+                f.publish_noextend(lambda u: (u / f'c{n}.txt').write_text(f'{point}\n'), f'c{n}')
+                cli('extend', kill=point)
+            elif point.startswith('gc-'):
+                # gc-temp needs a temporary: a chain record killed first.
+                f.publish_noextend(lambda u: (u / f'c{n}.txt').write_text(f'{point}\n'), f'c{n}')
+                cli('extend', kill='chain-record')
+                f.git(f.user, 'checkout', '-q', '-b', f'side{n}')
+                (f.user / f'side{n}.txt').write_text(f'only on the side {n}\n')
+                f.git(f.user, 'add', '-A')
+                f.git(f.user, 'commit', '-qm', f'side{n}')
+                f.git(f.user, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/side{n}')
+                f.chain('ensure', '-base', f.git(f.user, 'rev-parse', 'HEAD'))
+                f.git(f.user, 'checkout', '-q', 'main')
+                cli('gc', kill=point)
+            elif point in ('rechain-held', 'switch-record'):
+                old = json.loads((f.uppers / 'r/meta.json').read_text())['chain']
+                f.publish(lambda u: (u / f'big{n}.bin').write_bytes(os.urandom(3 << 20)), f'big{n}')
+                assert f.chain('compact')[0]['compacted']
+                f.d.proc.kill()
+                f.d.proc.wait()
+                rounds = f.d.err.read_text().count('worktree chain maintenance round finished')
+                f.d = Daemon(f.p, f.bs, env={'WTP_TEST_KILL_AT': point})
+                # Its first round done first. Measured once in 9 runs without
+                # this wait: the rechain's detach waited 30 s and refused because
+                # a process in another mount namespace held a copy of the mount
+                # (the process was not identified; a maintenance step running in
+                # its own namespace is the suspect), so the rechain was rolled back.
+                wait_for(lambda: f.d.err.read_text().count('worktree chain maintenance round finished') > rounds,
+                         'the daemon did not finish its first maintenance round', 120)
+                r = f.wt('remount', 'r', '--rechain', check=False)
+                assert r.returncode != 0, (point, r.stdout[-500:])
+                r4_restart_round(f)
+                new = json.loads((f.uppers / 'r/meta.json').read_text())['chain']
+                wt_terminal(point, old if point == 'rechain-held' else new)
+                assert (point == 'rechain-held') == (new == old), (point, old, new, r.stdout[-800:], r.stderr[-800:])
+                store_terminal(point)
+                print(f'PASS: chain {point}: one terminal state ({"rolled back" if new == old else "rolled forward"}) after a restart and one watcher pass', flush=True)
+                continue
+            else:
+                raise AssertionError(f'no way to reach the exported chain point {point}')
+            r4_restart_round(f)
+            store_terminal(point)
+            print(f'PASS: chain {point}: after a restart and its first round nothing is left over; the tip has a chain; chains verify', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_restore_reaping_kill_points(tmp):
+    """R4 (slice r4-chain): restore_reaping, the automatic pass that ends a killed reaper removal, killed itself at every exported point of family `reap-rerun`, ends after ONE more watcher pass in the reaper's terminal state: put back (healthy, registered) or removed (no upper, no registration), with no journal."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        first = {'rerun-putback': 'reaping-frozen', 'rerun-deleting': 'reaping-deleting'}
+        for i, point in enumerate(kill_points('reap-rerun')):
+            n = f'q{i}'
+            f.wt('create', n)
+            time.sleep(0.5)
+            r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=first[point]), cwd=f.user,
+                               capture_output=True, text=True)
+            assert r.returncode < 0 and (f.uppers / f'{n}.reaping.json').exists(), (point, r.returncode, r.stderr[-300:])
+            r = f.wt('reap', '--mounts-only', '--apply', check=False, env={'WT_TEST_KILL_AT': point})
+            assert r.returncode < 0, (point, r.returncode, r.stdout[-300:])
+            assert (f.uppers / f'{n}.reaping.json').exists(), point
+            f.wt('reap', '--mounts-only', '--apply')
+            assert not (f.uppers / f'{n}.reaping.json').exists(), point
+            assert not list(f.uppers.glob(f'{n}.reaping-*')), point
+            registered = n in {e['name'] for e in f.chain('list')}
+            if point == 'rerun-putback':
+                assert registered and f.status(n)['health'] == 'ok', (point, f.status(n))
+                f.wt('remove', n, '--discard')
+            else:
+                assert not registered and not (f.uppers / n).exists() and not f.path(n).exists(), point
+            print(f'PASS: restore killed at {point}: the next watcher pass ended it ({"put back" if registered else "removed"}); no journal', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def b6_uppers_sweep(tmp):
+    """B6 (slice r4-chain): one mount-watcher pass removes the lock files of names of which nothing is left (not a held one, not one whose discarded copy is kept), self-test markers of a binary no longer configured, and keeps audit.jsonl and every fuse.log within their caps."""
+    f = WorktreeFixture(tmp)
+    try:
+        caps = {'OVERLAYFS_PIPELINE_AUDIT_MAX_BYTES': '1024', 'OVERLAYFS_PIPELINE_FUSE_LOG_MAX_BYTES': '8192'}
+        for i in range(4):
+            f.wt('create', f's{i}', env=caps)
+        for i in (1, 3):
+            f.wt('remove', f's{i}', '--discard', env=caps)
+        # A binary configured earlier: its self-test marker.
+        other = Path(tmp) / 'other-build' / 'fuse-overlayfs'  # the holder check knows the daemon by its name
+        other.parent.mkdir()
+        shutil.copy2(WT_FUSE, other)
+        f.wt('create', 'o', env=dict(caps, OVERLAYFS_PIPELINE_FUSE=str(other)))
+        f.wt('remove', 'o', '--discard', env=caps)
+        markers = sorted(p.name for p in f.uppers.glob('.fuse-selftest-*'))
+        assert len(markers) == 2, markers
+        # Lock files of names of which nothing is left (the 16 .swN.lock of
+        # the B6 swarm were such), and a held one.
+        for n in ('gone1', 'gone2', 'gone3'):
+            (f.uppers / f'.{n}.lock').write_text('')
+        held = os.open(f.uppers / '.busy.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        discarded = sorted(p.name for p in (f.uppers / '.discarded').iterdir()) if (f.uppers / '.discarded').exists() else []
+        with open(f.uppers / 's0/fuse.log', 'a') as fh:
+            fh.write('x' * 20000 + '\n')
+        f.wt('reap', '--mounts-only', '--apply', env=caps)
+        names = {p.name for p in f.uppers.iterdir()}
+        assert {'.gone1.lock', '.gone2.lock', '.gone3.lock'}.isdisjoint(names), sorted(names)
+        assert {'.s0.lock', '.s2.lock'} <= names, 'a live worktree lost its lock file'
+        for n in ('s1', 's3', 'o'):
+            kept = any(d == n or d.startswith(n + '.') for d in discarded)
+            assert (f'.{n}.lock' in names) == kept, (n, discarded, sorted(names))
+        assert '.busy.lock' in names, 'a held lock file was removed'
+        assert len([n for n in names if n.startswith('.fuse-selftest-')]) == 1, sorted(names)
+        audit = (f.uppers / 'audit.jsonl').stat().st_size
+        assert audit < 2048 and (f.uppers / 'audit.jsonl.1').exists(), audit
+        assert not (f.uppers / 'audit.jsonl.2').exists()
+        log = f.uppers / 's0/fuse.log'
+        assert log.stat().st_size <= 8192 and (f.uppers / 's0/fuse.log.1').stat().st_size <= 4096, \
+            (log.stat().st_size, (f.uppers / 's0/fuse.log.1').stat().st_size)
+        assert f.status('s0')['health'] == 'ok' and (f.path('s0') / 'top.txt').read_text() == 'top\n'
+        os.close(held)
+        f.wt('reap', '--mounts-only', '--apply', env=caps)
+        assert not (f.uppers / '.busy.lock').exists()
+        print(f'PASS: B6: the watcher removed 3 lock files of gone names and 1 stale self-test marker; kept a held lock until released '
+              f'and the locks of names with a discarded copy ({discarded}); audit.jsonl and fuse.log stay within their caps', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario

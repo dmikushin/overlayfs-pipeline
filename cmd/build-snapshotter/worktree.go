@@ -597,6 +597,9 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 			// compact may need on the next round.
 		}
 	}
+	// The end of a round is the point R4 tests wait for (after a restart,
+	// the first round is the automatic rerun).
+	logger.Info("worktree chain maintenance round finished", "project", name)
 }
 
 // runMaintenanceStep runs one wtchain step under the request supervisor, as

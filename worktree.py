@@ -121,6 +121,10 @@ def shadow_ref(uid, name):
 XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'security.')
 # FUSE worker threads per worktree mount (fuse-overlayfs defaults to one per
 # CPU: 91 threads and 96 descriptors per mount on an 88-CPU host).
+# B6 caps: the caller's audit log (one rotation kept) and each mount's
+# fuse.log (its last half kept in fuse.log.1).
+AUDIT_MAX_BYTES = int(os.environ.get('OVERLAYFS_PIPELINE_AUDIT_MAX_BYTES') or 8 << 20)
+FUSE_LOG_MAX_BYTES = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_LOG_MAX_BYTES') or 4 << 20)
 FUSE_THREADS = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_THREADS', '4'))
 # The default FUSE binary is the fork install.sh builds (the submodule's
 # recorded commit); a distro fuse-overlayfs lacks lockfile= and fails the
@@ -693,9 +697,10 @@ def idle_enough(idle, hours):
 CLIENT_RECORD = '.client.json'
 
 
-def write_json(path, obj, kill_at=False, reserve=None):
-    """Replace PATH atomically. KILL_AT (test hook): SIGKILL once the
-    temporary is written. With RESERVE (a Reserve on PATH's filesystem) the
+def write_json(path, obj, after_temp=None, reserve=None):
+    """Replace PATH atomically. AFTER_TEMP (test hook, a kill point): called
+    once the temporary is written; a kill there leaves <path>.tmp-PID (or a
+    reserve spare), which Chain.op_gc removes under the chain lock. With RESERVE (a Reserve on PATH's filesystem) the
     temporary is a preallocated spare, so a full filesystem does not stop the
     write, and the pool is refilled afterwards."""
     data = (json.dumps(obj, sort_keys=True) + '\n').encode()
@@ -716,8 +721,8 @@ def write_json(path, obj, kill_at=False, reserve=None):
                 raise
             raise OSError(e.errno, f'{e.strerror}: writing {path} without the reserve, which has no usable spare '
                                    f'({reserve.describe()})') from e
-    if kill_at:
-        os.kill(os.getpid(), 9)
+    if after_temp:
+        after_temp()
     os.rename(tmp, path)
     # The rename itself is durable only once the directory is synced.
     d = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
@@ -1239,8 +1244,9 @@ class Chain:
         layer, so nothing can land outside it."""
         tmp = self.layer_dir(f'.{lname}.tmp')
         if os.path.exists(tmp):
-            shutil.rmtree(tmp)
+            shutil.rmtree(tmp)  # a killed build's (builds run under the chain lock)
         os.makedirs(tmp, mode=0o755)
+        self.kill_point('build-tmp')  # leaves an empty .tmp: op_gc dead_tmp; extend rebuilds
         a, adirs = tree_index(self.repo, src) if src else ({}, set())
         b, bdirs = tree_index(self.repo, dst)
         for p in list(b) + list(a):
@@ -1540,7 +1546,9 @@ class Chain:
             os.rename(tmp, final)
             self.kill_point('build-renamed')
             rec = {'name': lname, 'from': src, 'to': dst, 'files': files, 'bytes': dir_bytes(final), **stats}
-            write_json(final + '.json', rec)
+            # A kill after the temporary leaves layers/<l>.json.tmp-PID and a
+            # layer without a record: extend rebuilds it, op_gc removes the temporary.
+            write_json(final + '.json', rec, after_temp=lambda: self.kill_point('layer-record'), reserve=self.reserve)
             return rec
         finally:
             self.op_finished()
@@ -1549,8 +1557,12 @@ class Chain:
         cid = hashlib.sha1(json.dumps(layers).encode()).hexdigest()[:16]
         p = os.path.join(self.root, 'chains', cid + '.json')
         if not os.path.exists(p):
+            # A kill after the temporary leaves chains/<id>.json.tmp-PID and a
+            # complete layer no chain names: extend saves the chain again,
+            # op_gc removes the temporary.
             write_json(p, {'id': cid, 'oid': oid, 'layers': layers,
-                           'created': datetime.datetime.now().isoformat(timespec='microseconds')})
+                           'created': datetime.datetime.now().isoformat(timespec='microseconds')},
+                       after_temp=lambda: self.kill_point('chain-record'), reserve=self.reserve)
         return cid
 
     def chain_for(self, oid):
@@ -1797,6 +1809,7 @@ class Chain:
                 cid = self.save_chain(oid, below + [lname])
                 c = self.chains()[cid]
             self.register(args.name + '.rechain', oid, cid)
+            self.kill_point('rechain-held')  # the client's rechaining record rolls it back (Client.settle_rechain)
             return [{'chain': cid, 'changed': True, 'old_chain': current['chain'], 'layers': c['layers'],
                      'lowers': self.lowers(c)}]
         finally:
@@ -1815,7 +1828,8 @@ class Chain:
             reg = self.registry()
             reg.pop(f'{self.uid}/{args.name}.rechain', None)
             reg[f'{self.uid}/{args.name}'] = {**new, 'name': args.name}
-            write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
+            write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve,
+                       after_temp=lambda: self.kill_point('switch-record'))
             return [reg[f'{self.uid}/{args.name}']]
         finally:
             os.close(fd)
@@ -2310,8 +2324,16 @@ class Chain:
                 keep.add(tipchain[0])
             drop_chains = sorted(set(chains) - keep)
             used = {l for cid in keep if cid in chains for l in chains[cid]['layers']} | self.pinned()
+            # Temporaries of write_json (<file>.tmp-PID, a plain file or a
+            # reserve spare) under layers/, chains/ and the root: every writer
+            # of these runs under this lock, so any one seen here was left by a
+            # killed writer (its file is the old version or absent). Never
+            # taken for a layer (it made gc fail on every round).
+            temps = sorted(os.path.join(d, e) for d in (self.layer_dir(''), os.path.join(self.root, 'chains'), self.root)
+                           for e in os.listdir(d) if '.json.tmp-' in e and not e.startswith('.store-op.json.'))
             drop_layers = sorted(e for e in os.listdir(self.layer_dir(''))
-                                 if not e.endswith('.json') and not e.startswith('.') and e not in used)
+                                 if not e.endswith('.json') and not e.startswith('.') and '.json.tmp-' not in e
+                                 and e not in used)
             # A layer build's temporary directory (.<lname>.tmp): builds run
             # under this lock, so any one seen here was left by a build that
             # was killed; its files' links would keep their objects forever.
@@ -2319,16 +2341,21 @@ class Chain:
                               if e.startswith('.') and e.endswith('.tmp') and os.path.isdir(self.layer_dir(e)))
             if args.apply:
                 self.op_started('gc')
+                for t in temps:
+                    os.remove(t)
+                    self.kill_point('gc-temp')
                 for e in dead_tmp:
                     shutil.rmtree(self.layer_dir(e))
                 for cid in drop_chains:
                     os.remove(os.path.join(self.root, 'chains', cid + '.json'))
+                    self.kill_point('gc-chain')  # its layers go in the next round
                 for l in drop_layers:
                     rec = self.layer_dir(l) + '.json'
                     if os.path.exists(rec):
                         os.remove(rec)  # the record first: never a record without its layer
                     self.kill_point('gc-record')
                     shutil.rmtree(self.layer_dir(l))
+                    self.kill_point('gc-layer')
             if args.apply:
                 self.sweep_relink()  # a killed dedup's staged link holds an object
         finally:
@@ -2373,13 +2400,14 @@ class Chain:
         return (unresolved + [{'chain': c, 'action': verb} for c in drop_chains]
                 + [{'layer': l, 'action': verb} for l in drop_layers]
                 + [{'dead_build': e, 'action': verb} for e in dead_tmp]
+                + [{'temporary': os.path.relpath(t, self.root), 'action': verb} for t in temps]
                 + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
 
     def op_started(self, op):
         """Mark a store operation (build, dedup, gc) as running: a mark left
         behind means it was killed, and recover then verifies every chain."""
         write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()}, reserve=self.reserve,
-                   kill_at=self._kill_at == 'store-op-mark')
+                   after_temp=lambda: self.kill_point('store-op-mark'))
         self._marked = True
 
     def op_finished(self):
@@ -3258,7 +3286,7 @@ class Client:
             st = os.stat(exe)
         except OSError:
             raise WtError(f'fuse-overlayfs binary {exe} not found')
-        key = hashlib.sha1(f'{exe}:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()[:16]
+        key = selftest_key(exe, st)
         self.ensure_uppers()
         marker = os.path.join(self.uppers, f'.fuse-selftest-{key}')
         if os.path.exists(marker):
@@ -3839,11 +3867,17 @@ class Client:
             if dropped:
                 record['audit_dropped_before'] = dropped
             line = (json.dumps(record, sort_keys=True, default=str) + '\n').encode()
-            fd = os.open(os.path.join(self.uppers, 'audit.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            path = os.path.join(self.uppers, 'audit.jsonl')
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
             try:
                 # Whole lines only: under the file's lock a refused or short
                 # write is cut back to where the record began.
                 fcntl.flock(fd, fcntl.LOCK_EX)
+                # B6: rotated at AUDIT_MAX_BYTES (one generation, .1).
+                while rotate_log(fd, path, AUDIT_MAX_BYTES):
+                    os.close(fd)
+                    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
                 start = os.fstat(fd).st_size
                 try:
                     if os.write(fd, line) != len(line):
@@ -5617,6 +5651,57 @@ class Client:
             done.append(entry)
         return done
 
+    def sweep_uppers(self):
+        """B6: bounded leftovers of <uppers>, removed by every mount-watcher
+        and reaper pass after settle (under the reaper lock):
+          .<name>.lock          of a name with no worktree and no other entry
+                                (record, journal, aside, orphan, discarded
+                                copy) whose lock is free; name_lock rechecks
+                                the inode, so a racing locker is not fooled;
+          .fuse-selftest-<key>  markers of a binary other than the configured one;
+          <name>/fuse.log       capped at FUSE_LOG_MAX_BYTES (cap_log)."""
+        done = []
+        if not os.path.isdir(self.uppers):
+            return done
+        entries = os.listdir(self.uppers)
+        discarded = os.listdir(self.discarded_root) if os.path.isdir(self.discarded_root) else []
+        live = set(self.names())
+        exe = shutil.which(self.fuse) or self.fuse
+        try:
+            key = selftest_key(exe, os.stat(exe))
+        except OSError:
+            key = None
+        for e in sorted(entries):
+            full = os.path.join(self.uppers, e)
+            if e.startswith('.') and e.endswith('.lock') and e != '.reaper.lock':
+                name = e[1:-len('.lock')]
+                if name in live or name in self._held or any(x == name or x.startswith(name + '.') for x in entries) \
+                        or any(x == name or x.startswith(name + '.') for x in discarded):
+                    continue
+                try:
+                    fd = os.open(full, os.O_RDWR | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(fd)
+                    continue  # an operation on the name is running
+                try:
+                    if not os.path.lexists(os.path.join(self.uppers, name)):  # not created meanwhile
+                        os.remove(full)
+                        done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': 'lock of a name without a worktree, free'})
+                finally:
+                    os.close(fd)
+            elif e.startswith('.fuse-selftest-') and key and e != f'.fuse-selftest-{key}':
+                os.remove(full)
+                done.append({'name': None, 'action': 'sweep', 'swept': e, 'why': 'self-test marker of a binary no longer configured'})
+        for name in live:
+            cap_log(os.path.join(self.upper_dir(name), 'fuse.log'), FUSE_LOG_MAX_BYTES)
+        for d in done:
+            self.audit('sweep', **d)
+        return done
+
     def sweep_selftests(self):
         """fuse_selftest directories whose process is gone (killed outright:
         its finally never ran), with their mount: removed."""
@@ -5809,6 +5894,9 @@ class Client:
                 return done
             if os.path.isdir(aside) and not os.path.exists(upper_dir):
                 os.rename(aside, upper_dir)
+                # A kill here: the next pass finds no aside and removes the journal.
+                if os.environ.get('WT_TEST_KILL_AT') == 'rerun-putback':
+                    os.kill(os.getpid(), 9)
                 done.append({'name': name, 'action': 'restore', 'restored': 'put back (was frozen)'})
             elif os.path.isdir(aside):
                 # The name was used again meanwhile (E2): the frozen upper is
@@ -5835,6 +5923,9 @@ class Client:
             shutil.rmtree(aside, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
+            # A kill here: every step above is idempotent; the next pass reruns them.
+            if os.environ.get('WT_TEST_KILL_AT') == 'rerun-deleting':
+                os.kill(os.getpid(), 9)
             self.svc('unregister', name=name)
             done.append({'name': name, 'action': 'restore', 'restored': 'removal completed (was deleting)'})
         os.remove(os.path.join(self.uppers, e))
@@ -5913,6 +6004,7 @@ class Client:
                 out += self.restore_discarding()
                 out += self.restore_undeleting()
                 out += self.settle()
+                out += self.sweep_uppers()
             for name in self.names():
                 if only is not None and name not in only:
                     continue  # another repository's (reap_owner)
@@ -6050,6 +6142,7 @@ class Client:
                 out += self.restore_discarding()
                 out += self.restore_undeleting()
                 out += self.settle()
+                out += self.sweep_uppers()
             for name in self.names():
                 if self.report_invalid_name(name, out):
                     continue
@@ -7054,17 +7147,27 @@ class Client:
             self._held[name][1] += 1
             return name
         self.ensure_uppers()
-        fd = os.open(os.path.join(self.uppers, f'.{name}.lock'), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        path = os.path.join(self.uppers, f'.{name}.lock')
         deadline = time.monotonic() + wait
         while True:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
             except BlockingIOError:
+                os.close(fd)
                 if time.monotonic() >= deadline:
-                    os.close(fd)
                     raise Refusal(f'another operation on worktree {name} is running (its lock is held)')
                 time.sleep(0.1)
+                continue
+            # sweep_uppers unlinks a free lock file of a name without a
+            # worktree: a lock taken on that unlinked inode excludes nobody,
+            # so it counts only while the inode is the one at PATH.
+            try:
+                if os.stat(path).st_ino == os.fstat(fd).st_ino:
+                    break
+            except FileNotFoundError:
+                pass
+            os.close(fd)
         self._held[name] = [fd, 1]
         return name
 
@@ -7869,6 +7972,48 @@ def fuse_mounted(mountpoint):
                 if post[0].startswith('fuse') and post[1] == 'fuse-overlayfs':
                     return True
     return False
+def selftest_key(exe, st):
+    """The key of the self-test marker of binary EXE (its path, size, mtime)."""
+    return hashlib.sha1(f'{exe}:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()[:16]
+
+
+def rotate_log(fd, path, cap):
+    """B6: a log every writer opens per record (audit.jsonl) moves to PATH.1
+    (one generation) once it reaches CAP. The caller holds FD's flock; the
+    rename is done only while FD is still the file at PATH, so two writers
+    never rotate twice (the second would replace .1 with a nearly empty
+    file). Returns True when it rotated (the caller reopens PATH)."""
+    st = os.fstat(fd)
+    if st.st_size < cap:
+        return False
+    try:
+        if os.stat(path).st_ino != st.st_ino:
+            return True  # rotated by another writer meanwhile: reopen
+    except FileNotFoundError:
+        return True
+    os.replace(path, path + '.1')
+    return True
+
+
+def cap_log(path, cap):
+    """B6: a log a live process appends to (O_APPEND: fuse.log) kept within
+    CAP: past it, its last CAP/2 bytes go to PATH.1 and PATH is truncated;
+    the writer goes on at the new end. Lines written between the copy and
+    the truncation are lost (one copy's window)."""
+    try:
+        size = os.stat(path).st_size
+    except FileNotFoundError:
+        return False
+    if size <= cap:
+        return False
+    with open(path, 'rb') as src:
+        src.seek(max(0, size - cap // 2))
+        tail = src.read(cap // 2)
+    with open(path + '.1.tmp', 'wb') as dst:
+        dst.write(tail)
+    os.replace(path + '.1.tmp', path + '.1')
+    os.truncate(path, 0)
+    return True
 
 
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
@@ -7882,6 +8027,7 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
     caller: the service owns the lowers, and over a service-owned 0644 lower
     every write fails with EACCES otherwise (measured 2026-12-04 22:22)."""
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    cap_log(log_path, FUSE_LOG_MAX_BYTES)
     opts = f'lowerdir={":".join(lowers)}'
     if upper:
         opts += f',upperdir={upper},workdir={work}'

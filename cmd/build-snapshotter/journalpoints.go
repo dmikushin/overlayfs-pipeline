@@ -53,6 +53,20 @@ func journalPoints() []journalPoint {
 	add("store", envStore, []string{"worktree.py:Chain.add_layer"}, "build-renamed")
 	add("store", envStore, []string{"worktree.py:Chain.op_dedup"}, "dedup-created", "dedup-link")
 	add("store", envStore, []string{"worktree.py:Chain.op_gc"}, "gc-record", "gc-object")
+	// Chain and store steps without a journal of their own (slice r4-chain):
+	// each is idempotent, rerun by the daemon's maintenance round (recover,
+	// extend, compact, gc -apply), whose gc removes write_json temporaries.
+	// rechain-held and switch-record are the service's half of a rechain,
+	// ended by the client's rechaining record (Client.settle_rechain).
+	add("chain", envStore, []string{"worktree.py:Chain.build_layer"}, "build-tmp")
+	add("chain", envStore, []string{"worktree.py:Chain.add_layer"}, "layer-record")
+	add("chain", envStore, []string{"worktree.py:Chain.save_chain"}, "chain-record")
+	add("chain", envStore, []string{"worktree.py:Chain.op_gc"}, "gc-temp", "gc-chain", "gc-layer")
+	add("chain", envStore, []string{"worktree.py:Chain.op_rechain"}, "rechain-held")
+	add("chain", envStore, []string{"worktree.py:Chain.op_switch"}, "switch-record")
+	// The rerun of a killed reaper removal (Client.restore_one, every reaper
+	// and watcher pass), killed itself: the next pass ends it.
+	add("reap-rerun", envImport, []string{"worktree.py:Client.restore_one"}, "rerun-putback", "rerun-deleting")
 	add("store-boot", envDaemon, []string{"storeloss.go:resetBoot"}, "boot-reset", "boot-id")
 	add("store-adoption", envDaemon, []string{"storeloss.go:recoverStore"}, "adopt-marked", "adopted-id")
 	add("store-adoption", envDaemon, []string{"storeloss.go:checkAdoption"}, "adopt-recorded")

@@ -325,6 +325,9 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 		}
 		result.LeasesRemoved = pruneLeases(cfg, plan)
 		plan.close()
+		if n := pruneFlatLocks(cfg); n > 0 {
+			logger.Info("free checkpoint locks removed", "count", n)
+		}
 		if err := cleanupBackend(ctx, sn); err != nil {
 			failures = append(failures, err)
 		}
@@ -368,6 +371,32 @@ func pruneLeases(cfg *Config, plan *sweepPlan) int {
 			removed++
 			killPoint("prune-lease-removed")
 		}
+	}
+	return removed
+}
+
+// pruneFlatLocks removes state/locks/flat-*.lock files no checkpoint holds
+// (B6: one was left per checkpointed parent, never removed). Holders lock
+// through lockVerified, so unlinking a free one is safe.
+func pruneFlatLocks(cfg *Config) int {
+	entries, err := os.ReadDir(cfg.lockDir())
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "flat-") || !strings.HasSuffix(entry.Name(), ".lock") {
+			continue
+		}
+		path := filepath.Join(cfg.lockDir(), entry.Name())
+		held, probed, err := probeLease(path)
+		if err != nil || held || probed == nil {
+			continue
+		}
+		if os.Remove(path) == nil {
+			removed++
+		}
+		probed.Close()
 	}
 	return removed
 }
