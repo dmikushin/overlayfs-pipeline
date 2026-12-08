@@ -2537,6 +2537,8 @@ def review_h2_up_hooks_epoch(tmp):
     state = json.loads(record.read_text())
     del state['hooks']
     record.write_text(json.dumps(state))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 1 and len(audit_records(f, 'project hooks changed')) == 1, ('an unchanged up over an old record bumped', f.epoch())
     file.write_text(file.read_text().replace('verify: tools/verify2.sh', 'verify: tools/pipeline-verify.sh'))
     good(f.d.client('up', '-f', str(file)))
     assert f.epoch() == epoch + 2 and len(audit_records(f, 'project hooks changed')) == 2, ('a path change over an old record did not bump', f.epoch())

@@ -417,8 +417,8 @@ MUTANTS = {
     # Slice harmless (R8: no operator authentication; mistakes made harmless).
     'h_down_cancels_in_flight': ('train.go', '\t// merits.\n\tvar p position\n', '\t// merits.\n\tvar p position\n\tif _, err := os.Stat(trainClosedPath(l.cfg, l.name)); err == nil {\n\t\treturn p, trainClosed(l.name)\n\t}\n', ['review_h1_down_drains']),
     'h_down_releases_snapshots': ('compose.go', '\tif purge {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tif true {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', ['review_h1_down_drains']),
-    'h_verify_path_ignored': ('compose.go', ' || old.file.Landing.Verify != spec.Landing.Verify ||', ' ||', ['review_h2_up_hooks_epoch']),
-    'h_hook_content_ignored': ('compose.go', '(old.state.Hooks != (hookState{}) && old.state.Hooks != hooks)', 'false', ['review_h2_up_hooks_epoch', 'compose_project_file']),
+    'h_old_record_unread': ('compose.go', '\t\t\t\twas = hooksAt(p.repo, publishedRef, old.file.Landing)\n', '', ['review_h2_up_hooks_epoch']),
+    'h_hook_content_ignored': ('compose.go', 'hooksChanged = old.file.Landing == nil || was != hooks', 'hooksChanged = old.file.Landing == nil || was.SeedPath != hooks.SeedPath || was.VerifyPath != hooks.VerifyPath', ['review_h2_up_hooks_epoch', 'compose_project_file']),
     'h_no_hooks_event': ('compose.go', '\t\tif hooksChanged {\n\t\t\tpid, uid, cmdline := caller()', '\t\tif false {\n\t\t\tpid, uid, cmdline := caller()', ['review_h2_up_hooks_epoch']),
     'h_event_names_daemon': ('compose.go', 'pid, uid, cmdline := caller()', 'pid, uid, cmdline := os.Getpid(), os.Getuid(), ""', ['review_h2_up_hooks_epoch']),
     'h_request_cmdline_unaudited': ('daemon.go', '"peer_pid", cred.Pid, "peer_cmdline", cmdline,', '"peer_pid", cred.Pid,', ['review_h2_up_hooks_epoch']),
