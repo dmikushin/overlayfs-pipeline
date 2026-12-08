@@ -8405,6 +8405,10 @@ def repo_layout(tmp):
         (clone / rel).write_bytes((here / rel).read_bytes())
     git = lambda *a: subprocess.run(['git', '-C', clone, *a], check=True, capture_output=True)
     assert not layout_problems(clone), layout_problems(clone)
+    # The harness's default scratch root (tests/scratch_paths.py: CHECKOUT/.scratch) is ignored, not a stray entry.
+    (clone / '.scratch' / 'fuse-build').mkdir(parents=True)
+    (clone / '.scratch' / 'fuse-build' / 'fuse-overlayfs').write_bytes(b'x')
+    assert not layout_problems(clone), layout_problems(clone)
     cases = []
     (clone / 'stray.txt').write_text('x\n')
     cases.append(('stray root entry', 'unexpected root entry stray.txt'))
