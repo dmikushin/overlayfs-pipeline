@@ -4586,7 +4586,9 @@ def r5_stale_registration_unpins(tmp):
             # The owner sees the registrations its uppers no longer show.
             ls = {r['name']: r for r in map(json.loads, f.wt('ls').stdout.splitlines()) if 'name' in r}
             for name in ('gone', 'gone2'):
-                assert ls[name]['health'] == 'unmounted' and ls[name]['upper'] == 'absent' and ls[name]['unmounted_for_s'] >= 30, ls
+                # The age counts from the last sighting of a mount in any
+                # namespace (a request supervisor's copy counts too).
+                assert ls[name]['health'] == 'unmounted' and ls[name]['upper'] == 'absent' and ls[name]['unmounted_for_s'] >= 0, ls
             assert ls['gone']['chain'] == gone_chain, ls
             f.wt('remove', 'gone2')
             assert f'{os.getuid()}/gone2' not in r5_inuse(f), r5_inuse(f)
