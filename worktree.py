@@ -149,8 +149,10 @@ def engine_leaf_ok(leaf):
 
 
 def mount_lock_path(mountpoint):
-    """The lockfile a worktree mount's FUSE daemon holds (fork option
-    lockfile=): beside the mountpoint, so the service can open it too."""
+    """The lockfile base PATH of a worktree mount (fork option lockfile=):
+    its daemon holds PATH.alive (0644) for its whole life and PATH.busy
+    (0600) while any handle is open. Beside the mountpoint, so the service
+    can open PATH.alive too."""
     return os.path.join(os.path.dirname(mountpoint), f'.{os.path.basename(mountpoint)}.mountlock')
 
 
@@ -159,7 +161,7 @@ def mount_lock_held(mountpoint):
     lock until it exits, a crash included); works across uids and mount
     namespaces. No lockfile: no daemon ever took it."""
     try:
-        fd = os.open(mount_lock_path(mountpoint), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(mount_lock_path(mountpoint) + '.alive', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return False
     try:
@@ -169,6 +171,19 @@ def mount_lock_held(mountpoint):
         return True
     finally:
         os.close(fd)
+
+
+def drop_mount_locks(mountpoint):
+    """Remove a worktree mount's lockfiles once its daemon is gone (never
+    while PATH.alive is held: a new daemon would lock a file nobody finds)."""
+    if mount_lock_held(mountpoint):
+        return False
+    for ext in ('.alive', '.busy'):
+        try:
+            os.remove(mount_lock_path(mountpoint) + ext)
+        except FileNotFoundError:
+            pass
+    return True
 
 
 def fuse_mounts_of(paths):
@@ -1019,7 +1034,7 @@ class Chain:
                 wt = os.path.join(self.mount_root, self.name_pattern.format(name=args.name))
                 if mount_lock_held(wt):
                     raise Refusal(f'worktree {args.name} of uid {self.uid} is served by a live FUSE daemon (its lockfile '
-                                  f'{mount_lock_path(wt)} is held); unregister refused: `worktree remove {args.name}` '
+                                  f'{mount_lock_path(wt)}.alive is held); unregister refused: `worktree remove {args.name}` '
                                   f'unmounts it first')
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
@@ -1804,6 +1819,10 @@ class Client:
         # mount is kept in <upper_dir>/trash (same filesystem: a hard link)
         # for worktree.trash_hours; `worktree undelete` restores it.
         os.makedirs(f'{upper_dir}/trash', mode=0o700, exist_ok=True)
+        # The lockfiles exist before the daemon starts (created here, by the
+        # mount's owner): PATH.alive readable by the service, PATH.busy not.
+        for ext, mode in (('.alive', 0o644), ('.busy', 0o600)):
+            os.close(os.open(mount_lock_path(mountpoint) + ext, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, mode))
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
@@ -2086,6 +2105,7 @@ class Client:
             shutil.rmtree(upper, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
+            drop_mount_locks(wt)
             try:
                 self.sync_engine_refs(name, delete=True)
             except WtError as e:
@@ -2145,9 +2165,9 @@ class Client:
             # (an OverlayFS build layer created while it existed) is a peer of
             # this shared mount, and a busy peer makes a plain unmount fail
             # with EBUSY although no process of this namespace holds it.
-            p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
-            if p.returncode:
-                raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
+            # Waited for: the daemon holds the mount's lockfile until it
+            # exits, and the service refuses to unregister before that.
+            self.detach_and_wait(wt)
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
         self.keep_unsaved_head(name, wt)
         self.git('worktree', 'remove', '--force', wt, check=False)
@@ -2155,6 +2175,7 @@ class Client:
         shutil.rmtree(upper, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
+        drop_mount_locks(wt)
         self.sync_engine_refs(name, delete=True)
         self.svc('unregister', name=name)
         self.audit('remove', name=name, discard=discard, prior_state=state)
@@ -2629,6 +2650,7 @@ class Client:
         shutil.rmtree(aside, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
+        drop_mount_locks(wt)
         self.sync_engine_refs(name, delete=True)
         self.svc('unregister', name=name)
         os.remove(journal)
@@ -2721,6 +2743,7 @@ class Client:
             shutil.rmtree(aside, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
+            drop_mount_locks(wt)
             self.svc('unregister', name=name)
             done.append({'name': name, 'action': 'restore', 'restored': 'removal completed (was deleting)'})
         os.remove(os.path.join(self.uppers, e))
