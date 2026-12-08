@@ -125,6 +125,8 @@ type projectState struct {
 	File  string `json:"file"`
 	Epoch int    `json:"epoch"`
 	Down  bool   `json:"down"`
+	// Hooks: the seed and verify hooks at the last up (R8).
+	Hooks hookState `json:"hooks,omitzero"`
 }
 
 // reservedPrefixes are the managed and checkpoint prefixes of snapshot

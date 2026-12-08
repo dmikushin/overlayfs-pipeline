@@ -1045,6 +1045,12 @@ def compose_project_file(tmp):
     (f.tmp / 'p.yml').write_text(project_yml('p', path, '  limits:\n    queue_max: 64\n'))
     r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
     good(r)
+    # R8: the seed hook's content changed on the published line -> a new epoch, seeded with it.
+    assert f.epoch() == epoch + 1 and 'seeded true' in r.stdout, r.stdout
+    epoch = f.epoch()
+    (f.tmp / 'p.yml').write_text(project_yml('p', path, '  limits:\n    queue_max: 32\n'))
+    r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+    good(r)
     assert f.epoch() == epoch and 'seeded false' in r.stdout, r.stdout  # limits only: no reseed
     newpath = f.tmp / 'warm2'
     (f.tmp / 'p.yml').write_text(project_yml('p', newpath))
@@ -1056,23 +1062,20 @@ def compose_project_file(tmp):
     good(f.run_land(f.side('src/a.c', 'after reseed\n', 'after reseed'), 'src/a.c'))
     print('PASS: a changed limit does not reseed; a changed build path reseeds in a new epoch with the published seed script; landings keep working', flush=True)
 
-    # down: new landings 75, in-flight cancelled, no active snapshot; up reseeds from the published tip.
-    lander = f.start(f.side('src/b.c', 'down\n', 'during down'), 'gate')
-    f.wait_started('gate', lander)
+    # down (an empty train; a landing in flight is drained: review_h1_down_drains): new landings 75, nothing deleted; up reseeds from the published tip.
     r = f.d.client('down', 'p')
     good(r)
-    code, err = finish(lander)
-    assert code == 75 and 'project is down' in err, (code, err[-500:])
+    assert 'nothing deleted' in r.stdout, r.stdout
     r = f.run_land(f.side('src/b.c', 'refused\n', 'refused'), 'src/b.c')
-    assert r.returncode == 75 and 'project is down' in r.stderr, r.stderr
-    assert not [n for n in f.p.names() if n.startswith('p.') or n.startswith('flat-p.') or n.startswith('build-')], f.p.names()
+    assert r.returncode == 75 and 'train p is closed' in r.stderr, r.stderr
+    assert [n for n in f.p.names() if n.startswith('p.')], ('down deleted the project snapshots', f.p.names())
     ps = good(f.d.client('ps'))
     assert re.search(r'^p\tdown\t', ps, re.M), ps
     published = f.main()
     good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
     assert good(f.p.cli('generation', '-project', 'p')).strip() == f.snap(published)
     good(f.run_land(f.side('src/b.c', 'back up\n', 'back up'), 'src/b.c'))
-    print('PASS: down refuses new landings with 75, cancels the one in flight, releases every snapshot; up reseeds from the published tip', flush=True)
+    print('PASS: down refuses new landings with 75 and deletes nothing; up reseeds from the published tip', flush=True)
 
     reply = f.d.raw(['down', '-project', 'p', '-purge'])
     assert reply['exit'] == 2 and 'not allowed' in reply['error'], reply
@@ -2550,23 +2553,115 @@ def review_x2_sweep_vs_epoch_activation(tmp):
 
 @scenario
 def review_x4_publish_after_down(tmp):
-    """X4: a landing that reaches publication after down marked the project down does not publish."""
-    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-publish'))
+    """X4: a landing admitted just before down closed the train, but queued after down drained it and marked the project down, does not publish."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, daemon_env=pause_env(tmp, 'train-before-enqueue'))
     tip = f.main()
     land = f.start(f.side('src/a.c', 'late\n', 'late'), 'src/a.c')
-    down = None
     try:
-        wait_for(lambda: reached(tmp, 'train-before-publish') or land.poll() is not None, 'the landing did not pause before publishing', 30)
-        down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        wait_for(lambda: json.loads((f.projects / 'p.json').read_text())['down'], 'down did not mark the project', 20)
+        wait_for(lambda: reached(tmp, 'train-before-enqueue') or land.poll() is not None, 'the landing did not pause before entering the train', 30)
+        down = f.d.client('down', 'p')
+        assert down.returncode == 0 and json.loads((f.projects / 'p.json').read_text())['down'], (down.returncode, down.stderr[-400:])
     finally:
-        release(tmp, 'train-before-publish')
+        release(tmp, 'train-before-enqueue')
     code, err = finish(land)
-    out, derr = down.communicate(timeout=90)
     assert f.main() == tip, ('a landing published into a project marked down', code, err[-400:])
     assert code == 75 and 'is down' in err, (code, err[-400:])
-    assert down.returncode == 0, derr[-400:]
     print('PASS: X4 a landing reaching publication after down is refused with 75; the line is unchanged', flush=True)
+    f.d.stop()
+
+
+def audit_records(f, msg):
+    return [r for r in (json.loads(l) for l in f.p.log.read_text().splitlines() if l.startswith('{')) if r.get('msg') == msg]
+
+
+@scenario
+def review_h1_down_drains(tmp):
+    """H1 (R8): down closes the train to new landings but lets the landing in flight finish on its own merits, then goes down and deletes nothing."""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60)
+    change = f.side('src/b.c', 'drained\n', 'drained')
+    lander = f.start(change, 'gate')
+    down = None
+    try:
+        f.wait_started('gate', lander)
+        down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: audit_records(f, 'train closed; draining') or lander.poll() is not None or down.poll() is not None,
+                 'down neither started draining nor ended', 30)
+        assert lander.poll() is None, ('down cancelled the landing in flight', lander.returncode, lander.stderr.read()[-400:])
+        refused(f.run_land(f.side('src/a.c', 'late\n', 'late'), 'src/a.c'), 'train p is closed')
+    finally:
+        f.open_gate('gate')
+    code, err = finish(lander)
+    assert code == 0, ('the drained landing did not publish', code, err[-400:])
+    out, derr = down.communicate(timeout=90)
+    assert down.returncode == 0 and 'project p is down' in out and 'nothing deleted' in out, (down.returncode, out, derr[-400:])
+    published = f.main()
+    assert f.git(f.canonical, 'cat-file', '-p', f'{published}:src/b.c') == 'drained', 'the drained landing is not on the published line'
+    assert re.search(r'^p\tdown\t', good(f.d.client('ps')), re.M)
+    assert [n for n in f.p.names() if n.startswith('p.')], ('down deleted the project snapshots', f.p.names())
+    good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
+    good(f.run_land(f.side('src/a.c', 'back\n', 'back'), 'src/a.c'))
+    print('PASS: H1 down drained the landing in flight (published), refused new ones (75), went down deleting nothing; up brought it back', flush=True)
+    f.d.stop()
+
+
+def exec_side(f, path, text, msg):
+    """A commit adding an executable PATH on top of the published tip."""
+    f.side(path, text, msg)
+    f.git(f.user, 'update-index', '--chmod=+x', path)
+    f.git(f.user, 'commit', '-q', '--amend', '--no-edit')
+    return f.git(f.user, 'rev-parse', 'HEAD')
+
+
+@scenario
+def review_h2_up_hooks_epoch(tmp):
+    """H2 (R8): a changed verify hook (path or content) on up is a new epoch and an audit event naming the caller; an unchanged up bumps nothing; every landing records its verify hook hash; every request is audited with pid, uid, cmdline."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    file = f.tmp / 'p.yml'
+    epoch = f.epoch()
+    r = good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch and 'up to date' in r, ('an unchanged up bumped the epoch', epoch, f.epoch(), r)
+    assert not audit_records(f, 'project hooks changed'), 'an unchanged up wrote a hook event'
+    started = [s for s in audit_records(f, 'client request started') if s['argv'][0] == 'up']
+    assert started and all(s.get('peer_pid') and 'peer_uid' in s and 'up' in s.get('peer_cmdline', '') for s in started), started[-1:]
+    # A second verify script lands, then up switches the project to it.
+    verify2 = '#!/bin/sh\nexec tools/pipeline-verify.sh "$@"\n'  # its own text must not trip the fixture verify's COVERFAIL check
+    good(f.run_land(exec_side(f, 'tools/verify2.sh', verify2, 'verify2'), 'all'))
+    landed = audit_records(f, 'published')
+    assert landed and landed[-1].get('verify_hook') == f.git(f.canonical, 'rev-parse', 'refs/heads/published:tools/pipeline-verify.sh'), landed[-1:]
+    file.write_text(file.read_text().replace('verify: tools/pipeline-verify.sh', 'verify: tools/verify2.sh'))
+    proc = f.d.client('up', '-f', str(file), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = proc.communicate(timeout=120)
+    assert proc.returncode == 0, err[-400:]
+    assert f.epoch() == epoch + 1, ('a changed verify path did not bump the epoch', epoch, f.epoch())
+    events = audit_records(f, 'project hooks changed')
+    assert len(events) == 1, events
+    e = events[0]
+    assert e.get('caller_pid') == proc.pid and e.get('caller_uid') == os.getuid() and ' up ' in f" {e.get('caller_cmdline', '')} ", e
+    assert e.get('verify_path') == 'tools/verify2.sh' and e.get('epoch') == epoch + 1, e
+    # The landing records the hash of the hook it ran: the new one.
+    good(f.run_land(f.side('src/a.c', 'v2\n', 'v2'), 'src/a.c'))
+    landed = audit_records(f, 'published')[-1]
+    assert landed.get('verify_hook') == f.git(f.canonical, 'rev-parse', 'refs/heads/published:tools/verify2.sh'), landed
+    # A record written before hooks were recorded: a changed path is still a new epoch.
+    record = f.projects / 'p.json'
+    state = json.loads(record.read_text())
+    del state['hooks']
+    record.write_text(json.dumps(state))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 1 and len(audit_records(f, 'project hooks changed')) == 1, ('an unchanged up over an old record bumped', f.epoch())
+    file.write_text(file.read_text().replace('verify: tools/verify2.sh', 'verify: tools/pipeline-verify.sh'))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 2 and len(audit_records(f, 'project hooks changed')) == 2, ('a path change over an old record did not bump', f.epoch())
+    file.write_text(file.read_text().replace('verify: tools/pipeline-verify.sh', 'verify: tools/verify2.sh'))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 3 and len(audit_records(f, 'project hooks changed')) == 3, f.epoch()
+    # A changed content at the same path: the next up is a new epoch too.
+    good(f.run_land(exec_side(f, 'tools/verify2.sh', verify2 + '# changed\n', 'verify2 changed'), 'all'))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 4 and len(audit_records(f, 'project hooks changed')) == 4, f.epoch()
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 4 and len(audit_records(f, 'project hooks changed')) == 4, 'an unchanged up bumped the epoch'
+    print('PASS: H2 changed verify path or content -> new epoch + audit event with caller pid/uid/cmdline; unchanged up bumps nothing; landings record verify_hook', flush=True)
     f.d.stop()
 
 
@@ -3201,7 +3296,7 @@ def review_r12_3_reread_failure(tmp):
 
 @scenario
 def review_r12_4_backoff_interruptible(tmp):
-    """R4 (round 12): a landing in a long rebuild backoff ends promptly when the project goes down; down drains."""
+    """R4 (round 12): a landing in a long rebuild backoff ends promptly when its request is cancelled (the client leaves); its ticket is freed. (down no longer cancels it: R8, review_h1_down_drains.)"""
     f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000,
                         daemon_env={'BUILD_SNAPSHOTTER_TEST_STEP': f'train-publish:{tmp}'})
     land = f.start(f.side('src/b.c', 'backoff\n', 'backoff'), 'src/b.c')
@@ -3216,15 +3311,15 @@ def review_r12_4_backoff_interruptible(tmp):
         wait_for(lambda: any(json.loads(l).get('backoff') == 5_000_000_000 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l),
                  'no 5 s backoff', 30)
         started = time.monotonic()
-        down = f.d.client('down', 'p', timeout=60)
+        land.terminate()
+        finish(land)
+        wait_for(lambda: f.depth() == 0, 'the cancelled landing kept its ticket', 10)
         took = time.monotonic() - started
-        code, err = finish(land)
     finally:
         for n in range(1, 20):
             (f.tmp / f'train-publish.go-{n}').touch()
-    assert down.returncode == 0 and took < 3, ('down waited for a landing in backoff', down.returncode, took, down.stderr[-300:])
-    assert code == 75 and 'down' in err, (code, err[-300:])
-    print(f'PASS: R4 down drained a landing in a 5 s backoff in {took:.1f}s; the landing exited 75', flush=True)
+    assert took < 3, ('a cancelled landing waited out its backoff', took)
+    print(f'PASS: R4 a landing cancelled in a 5 s backoff freed its ticket in {took:.1f}s', flush=True)
     f.d.stop()
 
 

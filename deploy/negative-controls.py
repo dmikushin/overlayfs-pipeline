@@ -81,7 +81,6 @@ MUTANTS = {
     'adapter_lines_not_audited': ('ops.go', '\t\t\t\tauditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))\n', '', ['review_r12_2_outcome_lines']),
     'reread_failure_ignored': ('overlay-land.sh', '                now=$(git -C "$repo" rev-parse --verify "$ref") || {', '                now=$(git -C "$repo" rev-parse --verify "$ref") || true; [[ -n x ]] || {',
                                ['review_r12_3_reread_failure']),
-    'backoff_not_interruptible': ('train.go', '\t\t\t\tif err := l.pause(backoff); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}', '\t\t\t\ttime.Sleep(backoff)', ['review_r12_4_backoff_interruptible']),
     'transient_update_final': ('overlay-land.sh', '                exit 78\n', '                exit 1\n', ['review_r12_5_transient_publish_failure']),
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
@@ -148,8 +147,7 @@ MUTANTS = {
     'path_overlap_allowed': ('project.go', '\tfor _, own := range pipelineDirs(cfg) {\n\t\tif overlapsDir(dir, own) {\n\t\t\tproblems = append(problems, fmt.Sprintf("%s %q overlaps', '\tfor _, own := range []string{} {\n\t\tif overlapsDir(dir, own) {\n\t\t\tproblems = append(problems, fmt.Sprintf("%s %q overlaps', ['compose_project_file']),
     'up_unlocked': ('compose.go', '\tlock, err := upLock(cfg, spec.Project, "bringing up")', '\tlock, err := os.Open(os.DevNull)', ['review_r4_seed_sandbox']),
     'no_reseed_on_change': ('compose.go', '\t\t\tepoch, fresh = epoch+1, true', '\t\t\tepoch, fresh = epoch, fresh', ['compose_project_file']),
-    'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
-    'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),
+    'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(closed); err == nil {\n\t\treturn trainClosed(name)', '\tif _, err := os.Stat(closed); err == nil && false {\n\t\treturn trainClosed(name)', ['compose_project_file']),
     'purge_from_client': ('daemon.go', '\t"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},',
                           '\t"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},', ['compose_project_file']),
     'verify_args_dropped': ('overlay-land.sh', '"./$verify" "$@"', '"./$verify"', ['compose_land']),
@@ -172,7 +170,10 @@ MUTANTS = {
     'activation_without_maintenance': ('compose.go', '\t\tmaint, err := lockFile(cfg, filepath.Base(cfg.maintLock()), unix.LOCK_SH, cfg.publicationWait(), "maintenance")\n', '\t\tmaint, err := os.Open(os.DevNull)\n', ['review_x2_sweep_vs_epoch_activation']),
     'publish_ignores_down': ('overlay-land.sh', '[[ $(sed -n \'s/^down=//p\' <<<"$record") == false ]] || {', '[[ -n x ]] || {', ['review_x4_publish_after_down']),
     # Round 8.
-    'noop_up_takes_locks': ('compose.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch {', '\tif false {',
+    # Re-added by the integration (MUTANTS is the union of the slices):
+    # slice-harmless dropped it as guarding nothing once down drains.
+    'backoff_not_interruptible': ('train.go', '\t\t\t\tif err := l.pause(backoff); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}', '\t\t\t\ttime.Sleep(backoff)', ['review_r12_4_backoff_interruptible']),
+    'noop_up_takes_locks': ('compose.go', '\tif oldErr == nil && old.state.File == string(data) && old.state.Hooks == hooks && !fresh && epoch == old.state.Epoch {', '\tif false {',
                             ['review_y1_up_behind_maintenance']),
     'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
@@ -494,6 +495,15 @@ MUTANTS = {
     'ho_record_after_close': ('daemon.go', "\t\t\tif err := writeAtomic(control+\".handover\", append(data, '\\n')); err != nil {", "\t\t\tif err := func() error {\n\t\t\t\tif rec.Outcome == \"handed over\" {\n\t\t\t\t\thandedOver.Store(true)\n\t\t\t\t\tlistener.Close()\n\t\t\t\t\ttime.Sleep(200 * time.Millisecond)\n\t\t\t\t}\n\t\t\t\treturn writeAtomic(control+\".handover\", append(data, '\\n'))\n\t\t\t}(); err != nil {", ['handover_activation']),
     # O7 rollback: the target release must accept the state on disk.
     'o7_rollback_unchecked': ('install.sh', '    if ! check=$("${as_service[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1); then', '    if ! check=unchecked; then', ['review_o7_rollback']),
+    # Slice harmless (R8: no operator authentication; mistakes made harmless).
+    'h_down_cancels_in_flight': ('train.go', '\t// merits.\n\tvar p position\n', '\t// merits.\n\tvar p position\n\tif _, err := os.Stat(trainClosedPath(l.cfg, l.name)); err == nil {\n\t\treturn p, trainClosed(l.name)\n\t}\n', ['review_h1_down_drains']),
+    'h_down_releases_snapshots': ('compose.go', '\tif purge {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tif true {\n\t\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', ['review_h1_down_drains']),
+    'h_old_record_unread': ('compose.go', '\t\t\t\twas = hooksAt(p.repo, publishedRef, old.file.Landing)\n', '', ['review_h2_up_hooks_epoch']),
+    'h_hook_content_ignored': ('compose.go', 'hooksChanged = old.file.Landing == nil || was != hooks', 'hooksChanged = old.file.Landing == nil || was.SeedPath != hooks.SeedPath || was.VerifyPath != hooks.VerifyPath', ['review_h2_up_hooks_epoch', 'compose_project_file']),
+    'h_no_hooks_event': ('compose.go', '\t\tif hooksChanged {\n\t\t\tpid, uid, cmdline := caller()', '\t\tif false {\n\t\t\tpid, uid, cmdline := caller()', ['review_h2_up_hooks_epoch']),
+    'h_event_names_daemon': ('compose.go', 'pid, uid, cmdline := caller()', 'pid, uid, cmdline := os.Getpid(), os.Getuid(), ""', ['review_h2_up_hooks_epoch']),
+    'h_request_cmdline_unaudited': ('daemon.go', '"peer_pid", cred.Pid, "peer_cmdline", cmdline,', '"peer_pid", cred.Pid,', ['review_h2_up_hooks_epoch']),
+    'h_landing_no_verify_hook': ('train.go', '"attempts", attempt, "verify_hook", verifyHook(candidate))', '"attempts", attempt)', ['review_h2_up_hooks_epoch']),
 }
 
 

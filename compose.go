@@ -113,16 +113,33 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	} else if modules != nil {
 		modules.Close()
 	}
-	epoch, fresh := 1, true
+	// R8: the seed and verify hooks as they are on the published line. A
+	// changed hook, by path or by content, is a new epoch (the generation was
+	// seeded, and is verified, by the hooks it was made with) and an audit
+	// event naming the caller.
+	var hooks hookState
+	if spec.Landing != nil {
+		hooks = hooksAt(p.repo, publishedRef, spec.Landing)
+	}
+	epoch, fresh, hooksChanged := 1, true, false
 	if oldErr == nil {
 		epoch, fresh = old.state.Epoch, old.state.Down
-		if spec.Landing != nil && (old.file.Landing == nil || old.file.Landing.Path != spec.Landing.Path || old.file.Landing.Seed != spec.Landing.Seed) {
-			epoch, fresh = epoch+1, true
+		if spec.Landing != nil {
+			was := old.state.Hooks
+			if was == (hookState{}) && old.file.Landing != nil {
+				// A record from before hooks were recorded: its hooks' paths
+				// at the current tip (a content change is not knowable).
+				was = hooksAt(p.repo, publishedRef, old.file.Landing)
+			}
+			hooksChanged = old.file.Landing == nil || was != hooks
+			if hooksChanged || old.file.Landing == nil || old.file.Landing.Path != spec.Landing.Path {
+				epoch, fresh = epoch+1, true
+			}
 		}
 	}
-	// A no-op up (same file, same epoch, project up, generation present)
-	// changes nothing and takes no maintenance or state lock.
-	if oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch {
+	// A no-op up (same file, same hooks, same epoch, project up, generation
+	// present) changes nothing and takes no maintenance or state lock.
+	if oldErr == nil && old.state.File == string(data) && old.state.Hooks == hooks && !fresh && epoch == old.state.Epoch {
 		generation := ""
 		if spec.Landing != nil {
 			sn, closeConn, err := dial(cfg)
@@ -227,7 +244,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			continue
 		}
 		unchanged := oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch && !seeded
-		p.state = projectState{File: string(data), Epoch: epoch, Down: false}
+		p.state = projectState{File: string(data), Epoch: epoch, Down: false, Hooks: hooks}
 		err = p.saveState()
 		if err == nil {
 			err = os.Remove(trainClosedPath(cfg, p.name))
@@ -243,6 +260,17 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if err != nil {
 			return err
 		}
+		if hooksChanged {
+			pid, uid, cmdline := caller()
+			was := old.state.Hooks
+			if old.file.Landing != nil {
+				was.SeedPath, was.VerifyPath = old.file.Landing.Seed, old.file.Landing.Verify
+			}
+			logger.Warn("project hooks changed", "project", p.name, "epoch", epoch,
+				"seed_path", hooks.SeedPath, "seed_hook", hooks.Seed, "verify_path", hooks.VerifyPath, "verify_hook", hooks.Verify,
+				"old_seed_path", was.SeedPath, "old_seed_hook", was.Seed, "old_verify_path", was.VerifyPath, "old_verify_hook", was.Verify,
+				"caller_pid", pid, "caller_uid", uid, "caller_cmdline", cmdline)
+		}
 		if unchanged {
 			fmt.Fprintf(clientStdout, "project %s is up to date (epoch %d, published %s)\n", p.name, epoch, now)
 		} else {
@@ -251,6 +279,28 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", seeded, "unchanged", unchanged)
 		return nil
 	}
+}
+
+// hookState is what a project's hooks were at its last up: their paths and
+// the git blob ids of their content on the published line.
+type hookState struct {
+	SeedPath   string `json:"seed_path,omitempty"`
+	Seed       string `json:"seed,omitempty"`
+	VerifyPath string `json:"verify_path,omitempty"`
+	Verify     string `json:"verify,omitempty"`
+}
+
+// hooksAt reads the hooks of landing at rev; a hook missing there is
+// recorded as missing, so its later appearance is a change too.
+func hooksAt(repo, rev string, landing *landingSpec) hookState {
+	blob := func(path string) string {
+		oid, err := gitText(repo, "rev-parse", "--verify", "-q", rev+":"+path)
+		if err != nil || oid == "" {
+			return "missing"
+		}
+		return oid
+	}
+	return hookState{SeedPath: landing.Seed, Seed: blob(landing.Seed), VerifyPath: landing.Verify, Verify: blob(landing.Verify)}
 }
 
 // preparePath creates the build path (0700, the service's) without following
@@ -405,46 +455,55 @@ func trainClosedPath(cfg *Config, name string) string {
 	return filepath.Join(cfg.lockDir(), trainPrefix+name+".closed")
 }
 
-// down closes the project's train (new landings exit 75 "project is down",
-// landings in flight cancel), waits until the train is empty and releases
-// every snapshot of the project; the canonical repository and the stored
-// file stay, so up reopens it. purge (operator only) deletes them too.
+// down closes the project's train to new landings (exit 75 "project is
+// down") and drains it: the landings already in it finish on their own merits
+// (published or refused), bounded by publication_wait_seconds. Only then is
+// the project marked down, so running execs cancel themselves. It deletes
+// nothing: the canonical repository, the stored file and every snapshot stay,
+// and up brings the project back. A drain that does not finish in time is
+// refused with 75; the train stays closed (run down again, or up). purge
+// (operator only, never through the socket) deletes the project.
 func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	lock, err := upLock(cfg, name, "going down")
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	p, err := loadProject(cfg, name)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(trainClosedPath(cfg, name), []byte("project is down\n")); err != nil {
+		return err
+	}
+	q := trainQueue(cfg, name)
+	depth, err := q.depth(cfg)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	drained := depth
+	logger.Info("train closed; draining", "project", name, "in_train", depth)
+	deadline := time.Now().Add(cfg.publicationWait())
+	for depth > 0 {
+		if time.Now().After(deadline) {
+			return refusal{fmt.Errorf("down: %d landings of project %s are still in the train after %s; the train stays closed to new landings (run down again to keep draining, or up to reopen it)", depth, name, cfg.publicationWait())}
+		}
+		time.Sleep(trainPoll)
+		if depth, err = q.depth(cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	state, err := stateLock(cfg, name, unix.LOCK_EX)
 	if err != nil {
 		return err
 	}
-	p, err := loadProject(cfg, name)
-	if err == nil {
+	if p, err = loadProject(cfg, name); err == nil {
 		p.state.Down = true
 		err = p.saveState()
-	}
-	if err == nil {
-		err = writeAtomic(trainClosedPath(cfg, name), []byte("project is down\n"))
 	}
 	state.Close()
 	if err != nil {
 		return err
-	}
-	q := trainQueue(cfg, name)
-	deadline := time.Now().Add(cfg.publicationWait())
-	for {
-		depth, err := q.depth(cfg)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if depth == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			return refusal{fmt.Errorf("down: %d landings of project %s are still in the train after %s", depth, name, cfg.publicationWait())}
-		}
-		time.Sleep(trainPoll)
 	}
 	// Running execs see the down flag and cancel themselves; they hold the
 	// exec lock shared until they are gone.
@@ -453,11 +512,11 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		return refusal{fmt.Errorf("down: execs of project %s are still running: %w", name, err)}
 	}
 	execs.Close()
-	removed, err := releaseProjectSnapshots(ctx, cfg, name)
-	if err != nil {
-		return err
-	}
 	if purge {
+		removed, err := releaseProjectSnapshots(ctx, cfg, name)
+		if err != nil {
+			return err
+		}
 		mods, err := modulesLock(cfg, name, unix.LOCK_EX)
 		if err != nil {
 			return err
@@ -474,9 +533,12 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 				return err
 			}
 		}
+		fmt.Fprintf(clientStdout, "project %s is purged: %d snapshots released, canonical repository deleted\n", name, removed)
+		logger.Info("project down", "project", name, "drained", drained, "purge", true, "released", removed)
+		return nil
 	}
-	fmt.Fprintf(clientStdout, "project %s is down: train closed, %d snapshots released%s\n", name, removed, map[bool]string{true: ", canonical repository purged"}[purge])
-	logger.Info("project down", "project", name, "released", removed, "purge", purge)
+	fmt.Fprintf(clientStdout, "project %s is down: train drained (%d landings finished), nothing deleted; up brings it back\n", name, drained)
+	logger.Info("project down", "project", name, "drained", drained, "purge", false)
 	return nil
 }
 
