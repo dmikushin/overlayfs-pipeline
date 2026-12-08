@@ -1,10 +1,17 @@
 """Who is USING a worktree mount, in any mount namespace (redteam-concurrency finding 3).
 
 Primary, exact: the fork's lockfile=PATH (third_party/fuse-overlayfs). The daemon
-holds flock(LOCK_EX) on PATH.alive for its whole life and on PATH.busy while it has
-at least one open file or directory handle (an mmap keeps its handle until munmap).
-A non-blocking flock(LOCK_EX) on PATH.busy that fails means: in use, by a process
-of any uid in any mount namespace, whether or not its /proc is readable.
+holds flock(LOCK_EX) on PATH.alive for its whole life and an OFD write lock
+(F_OFD_SETLK) on its own open file description of PATH.busy while it has at least
+one open file or directory handle (an mmap keeps its handle until munmap). The
+query is fcntl(F_OFD_GETLK) on PATH.busy: it never takes the lock, so it never
+contends with the daemon (a flock attempt did: opens failed with EBUSY), and a
+lock another process holds on the file of another kind (flock) is not seen.
+Busy means: in use, by a process of any uid in any mount namespace, whether or
+not its /proc is readable. A daemon that is not the current fork (it may be
+215f9c2, which flocks PATH.busy) is also probed with a flock attempt (MODE 'any').
+PATH lives in the service-owned store (worktree.py Chain.lockfile), not in the
+agent-writable upper: an agent can neither delete nor replace it.
 
 Secondary, always run: the /proc scan. It names the pids, and it sees what opens no
 FUSE handle: a process whose cwd or root lies under the mount (as seen in that
@@ -17,6 +24,7 @@ A namespace that merely holds an idle copy of the mount is not a user.
 """
 import fcntl
 import os
+import struct
 import time
 
 __all__ = ['holders']
@@ -55,16 +63,41 @@ def _held(path, op):
         os.close(fd)
 
 
-def _busy(lockfile, settle=1.0):
+# struct flock on Linux (x86_64 and aarch64): l_type, l_whence, l_start,
+# l_len, l_pid (with padding).
+_FLOCK = struct.Struct('@hhqqi4x')
+
+
+def _ofd_locked(path):
+    """True when some open file description holds a fcntl/OFD lock that
+    conflicts with a write lock on PATH (F_OFD_GETLK: a query, never a lock);
+    None when PATH does not exist."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        got = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, _FLOCK.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+        return _FLOCK.unpack(got)[0] != fcntl.F_UNLCK
+    finally:
+        os.close(fd)
+
+
+def _busy(lockfile, mode='ofd', settle=1.0):
     """True/False from LOCKFILE.busy while a daemon holds LOCKFILE.alive;
-    None when no daemon serving with this lockfile is alive. A handle closed
-    just now is released asynchronously (FUSE_RELEASE follows close), so a
-    held lock is probed again for up to SETTLE seconds before it counts."""
+    None when no daemon serving with this lockfile is alive. MODE 'ofd'
+    queries with F_OFD_GETLK only; 'any' (the daemon is not the current fork,
+    maybe one that flocks PATH.busy) also tries flock: never a false free,
+    at worst a false busy. A handle
+    closed just now is released asynchronously (FUSE_RELEASE follows close),
+    so a held lock is probed again for up to SETTLE seconds before it counts."""
     if not lockfile or not _held(lockfile + '.alive', fcntl.LOCK_SH):
         return None
     deadline = time.monotonic() + settle
     while True:
-        busy = _held(lockfile + '.busy', fcntl.LOCK_EX)
+        busy = _ofd_locked(lockfile + '.busy')
+        if mode == 'any' and busy is False:
+            busy = _held(lockfile + '.busy', fcntl.LOCK_EX)
         if busy is None:
             return None
         if not busy or time.monotonic() >= deadline:
@@ -72,7 +105,7 @@ def _busy(lockfile, settle=1.0):
         time.sleep(0.05)
 
 
-def holders(wt, upper_dir, dev=None, exclude=(), lockfile=None):
+def holders(wt, upper_dir, dev=None, exclude=(), lockfile=None, mode='ofd'):
     """What uses the worktree mounted at WT (file system st_dev DEV,
     'major:minor', if known: then a copy at another path counts too) or holds
     anything under UPPER_DIR: 'pid:comm' strings from the /proc scan, plus,
@@ -103,7 +136,7 @@ def holders(wt, upper_dir, dev=None, exclude=(), lockfile=None):
         # A process's root '/' is not "under" anything unless the root itself is.
         if any(_under(l, roots) for l in links if l != '/'):
             found.append(f'{pid}:{comm}' + ('' if ns == own else ' (another mount namespace)'))
-    if not found and _busy(lockfile):
+    if not found and _busy(lockfile, mode):
         found.append(f'a process this scan cannot inspect (another uid, or not dumpable): the daemon holds '
                      f'{lockfile}.busy, so a file or directory of the mount is open or mapped')
     return found

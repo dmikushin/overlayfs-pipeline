@@ -38,7 +38,6 @@ import concurrent.futures
 import datetime
 import errno
 import fcntl
-import glob
 import hashlib
 import json
 import os
@@ -47,6 +46,7 @@ import select
 import signal
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -821,16 +821,64 @@ class Chain:
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
-        the same lock, so no gc between the two can remove it."""
+        the same lock, so no gc between the two can remove it, and the
+        worktree's lockfile made (before the client mounts it)."""
         oid = self.resolve(args.base or self.ref)
         fd = self.lock()
         try:
             cid, c = self.ensure(oid)
             if args.name:
                 self.register(args.name, oid, cid)
+                self.lockfile(args.name)
         finally:
             os.close(fd)
         return [{'chain': cid, 'oid': oid, 'layers': c['layers'], 'lowers': self.lowers(c)}]
+
+    def lockfile(self, name):
+        """<layers>/locks/<uid>-<name>.lock{.alive,.busy} for the caller's
+        worktree NAME (the fork's lockfile=PATH, see worktree_holders): in the
+        service-owned store, not the agent-writable upper, so the agent can
+        neither delete nor replace them. The directory is 0700 with an ACL
+        entry granting the caller search only; each file 0600 with an ACL
+        entry granting the caller read and write (its daemon opens and locks
+        them). Other clients cannot open them."""
+        d = os.path.join(self.root, 'locks')
+        try:
+            os.mkdir(d, 0o700)
+            os.chmod(d, 0o700)  # not the umask's or the setgid parent's mode
+        except FileExistsError:
+            pass  # a chmod here would mask out every other client's ACL entry
+        acl_grant(d, self.uid, 1)
+        path = os.path.join(d, f'{self.uid}-{name}.lock')
+        for suffix in ('.alive', '.busy'):
+            fd = os.open(path + suffix, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            acl_grant(path + suffix, self.uid, 6)
+        return path
+
+    def drop_lockfile(self, name):
+        """Remove the caller's lockfile of NAME once no daemon holds it
+        (.alive free); kept (and reported) while one still does."""
+        path = os.path.join(self.root, 'locks', f'{self.uid}-{name}.lock')
+        try:
+            fd = os.open(path + '.alive', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 'kept: a daemon still holds it'
+        finally:
+            os.close(fd)
+        for suffix in ('.alive', '.busy'):
+            try:
+                os.remove(path + suffix)
+            except FileNotFoundError:
+                pass
+        return 'removed'
 
     def op_rechain(self, args):
         """A chain of BASE on the published tip's newest base (S4): when the
@@ -913,9 +961,10 @@ class Chain:
             reg = self.registry()
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
+            lockfile = self.drop_lockfile(args.name)
         finally:
             os.close(fd)
-        return [{'unregistered': args.name, 'was': gone}]
+        return [{'unregistered': args.name, 'was': gone, 'lockfile': lockfile}]
 
     def op_list(self, args):
         chains = self.chains()
@@ -1581,24 +1630,34 @@ class Client:
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
-                 lockfile=self.lockfile_of(mountpoint, upper_dir))
+                 lockfile=self.lockfile_for(upper_dir))
 
-    @staticmethod
-    def lockfile_of(mountpoint, upper_dir):
-        """The fork's lockfile=PATH of the mount of UPPER_DIR at MOUNTPOINT:
-        the daemon holds PATH.alive while it lives and PATH.busy while a file
-        or directory of the mount is open or mapped (worktree_holders)."""
-        return os.path.join(upper_dir, f'mount-{hashlib.sha1(mountpoint.encode()).hexdigest()[:12]}.lock')
+    def lockfile_for(self, upper_dir):
+        """The fork's lockfile=PATH of a mount of UPPER_DIR (the worktree
+        named by its basename): <layers>/locks/<uid>-<name>.lock, created by
+        the service (Chain.lockfile, at `ensure`), owned by it, mode 0600 with
+        an ACL entry for the caller; the directory is 0700 with search for the
+        caller only. The daemon holds PATH.alive while it lives and an OFD
+        lock on PATH.busy while a file or directory of the mount is open or
+        mapped (worktree_holders). None when the service made none (a
+        worktree created before lockfiles existed): decided by the scan."""
+        path = os.path.join(self.info['layers'], 'locks', f'{os.getuid()}-{os.path.basename(upper_dir)}.lock')
+        return path if os.path.exists(path + '.busy') else None
+
+    def busy_mode(self, daemon):
+        """'ofd' when DAEMON runs the current fork binary (OFD busy lock),
+        else 'any' (it may be an older fork that flocks .busy)."""
+        try:
+            exe = os.readlink(f'/proc/{daemon}/exe') if daemon else None
+            return 'ofd' if exe and os.path.samefile(exe, self.fuse_selftest()) else 'any'
+        except OSError:
+            return 'any'
 
     def upper_busy(self, upper_dir):
-        """Users of UPPER_DIR through any daemon still serving it (any of its
-        lockfiles), plus processes holding anything under it: required empty
+        """Users of UPPER_DIR through a daemon still serving it (its
+        lockfile), plus processes holding anything under it: required empty
         before the upper is renamed aside or deleted."""
-        found = worktree_holders.holders(upper_dir, upper_dir)
-        for alive in sorted(glob.glob(os.path.join(glob.escape(upper_dir), 'mount-*.lock.alive'))):
-            if not found:
-                found = worktree_holders.holders(upper_dir, upper_dir, lockfile=alive[:-len('.alive')])
-        return found
+        return worktree_holders.holders(upper_dir, upper_dir, lockfile=self.lockfile_for(upper_dir), mode='any')
 
     @staticmethod
     def copies_elsewhere(wt):
@@ -1642,8 +1701,10 @@ class Client:
         daemon's busy lock when the mount has one (mounted with lockfile)."""
         if dev is None:
             dev = self.mount_of(wt)
-        return worktree_holders.holders(wt, upper_dir, dev, exclude=[self.daemon_of(wt)],
-                                        lockfile=self.lockfile_of(wt, upper_dir) if upper_dir else None)
+        daemon = self.daemon_of(wt)
+        return worktree_holders.holders(wt, upper_dir, dev, exclude=[daemon],
+                                        lockfile=self.lockfile_for(upper_dir) if upper_dir else None,
+                                        mode=self.busy_mode(daemon))
 
     def detach_for_delete(self, wt, upper_dir, dev, settle=2, timeout=30):
         """Detach WT and make sure its FUSE daemon is gone before UPPER_DIR is
@@ -3937,6 +3998,30 @@ class Client:
                 bad += 1
                 print(f'{n}: {rec["health"]}')
         return bad
+
+
+def acl_grant(path, uid, perm):
+    """Add (or set) the POSIX ACL entry user:UID:PERM (rwx bits) on PATH,
+    which this process owns, keeping its other entries; the mask becomes the
+    union of the group-class entries (system.posix_acl_access, version 2)."""
+    USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+    mode = os.stat(path, follow_symlinks=False).st_mode
+    try:
+        raw = os.getxattr(path, 'system.posix_acl_access', follow_symlinks=False)
+        entries = {(t, i): p for t, p, i in struct.iter_unpack('<HHI', raw[4:])}
+    except OSError as e:
+        if e.errno != errno.ENODATA:
+            raise
+        entries = {(USER_OBJ, 0xffffffff): (mode >> 6) & 7, (GROUP_OBJ, 0xffffffff): (mode >> 3) & 7,
+                   (OTHER, 0xffffffff): mode & 7}
+    entries[(USER, uid)] = perm
+    group_class = 0
+    for (t, _), p in entries.items():
+        if t in (USER, GROUP_OBJ, GROUP):
+            group_class |= p
+    entries[(MASK, 0xffffffff)] = group_class
+    data = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', t, p, i) for (t, i), p in sorted(entries.items()))
+    os.setxattr(path, 'system.posix_acl_access', data, follow_symlinks=False)
 
 
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
