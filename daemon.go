@@ -1311,6 +1311,10 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	if req.Argv[0] == "folder" && flags["op"] == "release" && code == 0 && theLedger != nil {
 		theLedger.dropFolder(flags["id"])
 	}
+	if req.Argv[0] == "folder" && code == 0 && flags["op"] != "ls" {
+		// S5: the folder pass (shadows, ledger charges) catches up now.
+		kickFolderPass()
+	}
 	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "release") && code == 0 {
 		// The folder's agent channel opens with the folder and closes with it.
 		agentChannelsPtr.Load().sync()

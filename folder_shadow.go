@@ -526,11 +526,11 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 	return os.Remove(folderRecordPath(cfg, r.ID))
 }
 
-// folderSpace: the folder's cap, the bytes its upper holds (charged) and
-// what the ledger books beyond them.
+// folderSpace: what the ledger books for the folder (its cap, create to
+// release) and what its upper holds now (charged; the trash not counted).
 func folderSpace(r *folderRecord) map[string]uint64 {
 	charged := upperBytes(r)
-	return map[string]uint64{"cap": r.MaxUpperBytes, "charged": charged, "booked": r.MaxUpperBytes - min(r.MaxUpperBytes, charged)}
+	return map[string]uint64{"booked": r.MaxUpperBytes, "charged": charged}
 }
 
 // runFolderPass is the daemon's folder pass: `folder -op tick` as a child

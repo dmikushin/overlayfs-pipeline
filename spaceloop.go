@@ -140,10 +140,10 @@ type spaceJob struct {
 // what a worktree has already written.
 func (j *spaceJob) booked() uint64 {
 	if j.kind == "folder" {
-		// The cap, less what its upper already holds (out of free space
-		// already; review SP-2: no double count): the fork refuses growth
-		// beyond the cap.
-		return j.reserve - min(j.reserve, j.upper)
+		// The cap itself, from create to release: the fork refuses growth
+		// of the upper (the trash not counted) beyond it. Upper is what the
+		// upper holds now (charged), reported by the folder pass.
+		return j.reserve
 	}
 	b := satMul(reservationFactor, j.reserve)
 	if j.kind == "worktree" {
@@ -586,8 +586,8 @@ func (l *spaceLedger) dropFolder(id string) {
 
 // syncFolders brings the folder bookings to the folders that exist (the
 // folder pass's measurement, id -> the upper's bytes): a folder gone without a
-// release request (reaped) loses its booking; each booking is charged its
-// upper (already out of free space), so it books only the rest of the cap.
+// release request (reaped) loses its booking; each booking records the
+// bytes its upper holds (charged; the booking stays the cap).
 func (l *spaceLedger) syncFolders(charged map[string]uint64) {
 	l.mu.Lock()
 	for k, j := range l.live {
