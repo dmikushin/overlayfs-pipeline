@@ -183,7 +183,7 @@ MUTANTS = {
     'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
     'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list"',
                                  ['review_z2_sweep_hung_git']),
-    'bounded_sweep_no_stamp': ('gc.go', '\t\t\t_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))\n', '',
+    'bounded_sweep_no_stamp': ('gc.go', '\t\t\t\t_ = writeReserved(cfg, filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))\n', '',
                                ['review_z3_bounded_sweep_stamp']),
     # Round 10.
     'stderr_synchronous': ('ops.go', '\tstderr := slog.NewTextHandler(clientStderr, nil)', '\tstderr := slog.NewTextHandler(os.Stderr, nil)', ['review_z5_sweep_unread_stderr']),
@@ -239,7 +239,7 @@ MUTANTS = {
     'r2_uppers_unchecked': ('worktree.py', "            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:", "            if False:", ['review2_uppers_owner']),
     'r2_default_fuse_threads': ('worktree.py', "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],\n                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))", "                 f'{upper_dir}/fuse.log', squash=True, protect=['.git'],\n                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))", ['review2_threads_gitlinks_audit']),
     'r2_no_gitlink_check': ('worktree.py', "            if recorded != want_links:", "            if False:", ['review2_threads_gitlinks_audit']),
-    'r2_no_audit': ('worktree.py', "        (<uppers>/audit.jsonl), as wt's log_file.\"\"\"\n", "        (<uppers>/audit.jsonl), as wt's log_file.\"\"\"\n        return\n", ['review2_threads_gitlinks_audit']),
+    'r2_no_audit': ('worktree.py', "        audit_dropped_before, and `worktree status` shows it.\"\"\"\n", "        audit_dropped_before, and `worktree status` shows it.\"\"\"\n        return\n", ['review2_threads_gitlinks_audit']),
     'r2_recover_no_state_check': ('worktree.py', "        if problems:\n            raise WtError(f'{wt} remounted", "        if False:\n            raise WtError(f'{wt} remounted", ['review2_remount_recover']),
     'r2_no_quota_on_handout': ('worktree.py', "            self.check_quota()\n            return found", "            return found", ['review2_quota_on_handout']),
     'r2_ensure_register_split': ('worktree.py', "            if args.name:\n                self.register(args.name, oid, cid)\n        finally:\n            os.close(fd)\n", "        finally:\n            os.close(fd)\n        if args.name:\n            import time as _t; _t.sleep(2)\n            fd = self.lock()\n            self.register(args.name, oid, cid)\n            os.close(fd)\n", ['review2_concurrency']),
@@ -322,7 +322,7 @@ MUTANTS = {
     'engine_names_a_project': ('main.go', 'package main', 'package main\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),
     'space_s1_links_compared': ('worktree.py', "            if a[:6] != b[:6] or (p in upper_served and a[7] != b[7]):", "            if a[:6] != b[:6] or a[7] != b[7]:", ['worktree_import', 'review2_unimport']),
     'space_s1_copies': ('worktree.py', "                    os.link(self.object_path(m, o, t), name, dst_dir_fd=d, follow_symlinks=False)", "                    shutil.copy2(self.object_path(m, o, t), f'/proc/self/fd/{d}/{name}')", ['space_blob_store']),
-    'space_s1_objects_kept': ('worktree.py', "                    if st.st_nlink == 1:  # a killed store_object's temporary too", "                    if False:", ['space_blob_store']),
+    'space_s1_objects_kept': ('worktree.py', "                    if os.lstat(full).st_nlink == 1:", "                    if False:", ['space_blob_store']),
     'space_s1_dedup_noop': ('worktree.py', "                    os.rename(staged, full)\n", "                    os.remove(staged)\n", ['space_blob_store']),
     'space_s4_no_identity_check': ('worktree.py', "        if differ:\n            self.svc('unregister', name=name + '.rechain')", "        if False:\n            self.svc('unregister', name=name + '.rechain')", ['space_rechain']),
     'space_s4_no_switch': ('worktree.py', "        self.svc('switch', name=name)\n", "", ['space_rechain']),
@@ -540,6 +540,12 @@ MUTANTS = {
     'sl_measure_below_default': ('spaceloop.go', "\t\tif m := slices.Max(past); m > floor {", "\t\tif m := slices.Max(past); m > 0 {", ['go:TestSpaceDefaultIsFloor']),
     'sl_no_delegation_tempfail': ('daemon.go', "\t\treply(controlReply{Exit: exitConfig, Error: err.Error()})", "\t\treply(controlReply{Exit: exitTempfail, Error: err.Error()})",
                                   ['spaceloop_no_delegation']),
+    # E: the reaper journal is written into preallocated spares (class Reserve); without them, at 0 bytes free it cannot be.
+    'breakdown_journal_not_preallocated': ('worktree.py', "        want = [(f'spare-{i}', self.SPARE_BYTES) for i in range(self.SPARES)] + [(self.COUNTER, 4096)]", "        want = [(self.COUNTER, 4096)]", ['e_reserve_reap_at_zero_bytes']),
+    # status breakdown: the cache volumes are measured; without it they vanish into outside_engine.
+    'breakdown_omits_consumer': ('breakdown.go', '\t\tfor _, name := range slices.Sorted(mapKeys(p.caches)) {', '\t\tfor _, name := range slices.Sorted(mapKeys(nil)) {', ['go:TestSpaceBreakdownSums']),
+    # admission only requests the background sweep; with the sweep inline again, a due admission waits for all removals.
+    'breakdown_sweep_in_admission': ('publication.go', "\t\t\tif rerr := requestMaintenance(cfg, reason); rerr != nil {", "\t\t\tif _, rerr := sweep(ctx, cfg, sn, nil, true, false, nil); rerr != nil {", ['admission_bounded_during_sweep']),
 }
 
 

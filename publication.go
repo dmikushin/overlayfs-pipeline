@@ -52,11 +52,14 @@ type buildOptions struct {
 	args         []string
 }
 
-// admit decides whether a build may start. Every maintenance_every-th
-// admission sweeps; low space forces a sweep at most once per
-// maintenance_min_interval_seconds. A failing sweep is logged and does not
-// block admission; insufficient space after it refuses with exit 75.
-func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, protect []string) error {
+// admit decides whether a build may start. Maintenance never runs here:
+// every maintenance_every-th admission, or low space (at most once per
+// maintenance_min_interval_seconds), asks the background maintenance of the
+// serving process (maintenance.go) for a sweep. A scheduled request is not
+// waited for. Low space waits for the sweep at most admissionWait and says
+// so; insufficient space after it refuses with exit 75, naming whether the
+// sweep finished.
+func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) error {
 	if reason, err := os.ReadFile(cfg.pausedFile()); err == nil {
 		return refusal{fmt.Errorf("admission paused by operator: %s (run `resume` to admit builds)", strings.TrimSpace(string(reason)))}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -68,6 +71,7 @@ func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, protect [
 	}
 	h, err := measure(ctx, cfg, sn)
 	low := err != nil || h.shortfall(cfg, 0) != ""
+	waited := ""
 	if due || low {
 		reason := "scheduled"
 		if low {
@@ -76,18 +80,32 @@ func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, protect [
 		if low && !due && !maintenanceIntervalElapsed(cfg) {
 			logger.Warn("low space; sweep skipped, last sweep is more recent than maintenance_min_interval_seconds", "interval_s", cfg.MaintenanceMinIntervalSeconds)
 		} else {
-			logger.Info("automatic maintenance", "reason", reason)
-			if _, serr := sweep(ctx, cfg, sn, protect, true, false, nil); serr != nil {
-				logger.Warn("automatic maintenance failed; admission continues on the space check", "error", serr)
+			asked := time.Now()
+			logger.Info("automatic maintenance", "reason", reason, "where", "background")
+			if rerr := requestMaintenance(cfg, reason); rerr != nil {
+				logger.Warn("automatic maintenance failed; admission continues on the space check", "error", rerr)
+			} else if low {
+				bound := admissionWait(cfg)
+				logger.Info("admission waits for the background sweep (low space)", "bound_s", bound.Seconds())
+				if done := waitMaintenance(cfg, asked, bound); done {
+					waited = fmt.Sprintf("background sweep finished after %s", time.Since(asked).Round(time.Millisecond))
+				} else {
+					waited = fmt.Sprintf("background sweep not finished within %s (admission does not wait longer)", bound)
+				}
+				logger.Info("admission waited for the background sweep", "result", waited)
+				h, err = measure(ctx, cfg, sn)
 			}
-			h, err = measure(ctx, cfg, sn)
 		}
 	}
 	if err != nil {
 		return refusal{fmt.Errorf("admission refused: %w", err)}
 	}
 	if short := h.shortfall(cfg, 0); short != "" {
-		return refusal{fmt.Errorf("admission refused (space): %s; %s", short, spaceAccount(ctx, cfg, sn, h))}
+		account := spaceAccount(ctx, cfg, sn, h)
+		if waited != "" {
+			account += "; " + waited
+		}
+		return refusal{fmt.Errorf("admission refused (space): %s; %s", short, account)}
 	}
 	return nil
 }
@@ -149,16 +167,24 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		return err
 	}
 	defer closeConn()
-	// The build's own base is protected from the sweep admission may run.
-	protect := o.protect
-	if o.parent != "" {
-		protect = append(protect, o.parent)
-	}
 	// Reject an unusable invocation before admission can sweep or count it.
 	if _, _, _, err := resolveBuild(ctx, cfg, sn, o); err != nil {
 		return err
 	}
-	if err := admit(ctx, cfg, sn, protect); err != nil {
+	// The build's own base and its -protect names are pinned (shared
+	// leases) for the whole build: a background sweep keeps what is pinned.
+	protect := o.protect
+	if o.parent != "" {
+		protect = append(protect, o.parent)
+	}
+	for _, name := range protect {
+		pin, err := acquireLease(cfg, name, unix.LOCK_SH)
+		if err != nil {
+			return fmt.Errorf("pin %q for the build: %w", name, err)
+		}
+		defer pin.Close()
+	}
+	if err := admit(ctx, cfg, sn); err != nil {
 		return err
 	}
 	if o.publish {

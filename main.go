@@ -663,6 +663,13 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 	if ctx.Err() != nil {
 		return nil
 	}
+	// E on the state filesystem, and the store's background maintenance:
+	// admissions only ask for a sweep (publication.go admit).
+	fillReserve(cfg)
+	// It ends with this server (a later start attempt starts its own).
+	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
+	defer stopMaintenance()
+	startStoreMaintenance(maintenanceCtx, cfg, sn)
 	server := grpc.NewServer()
 	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
 	go func() { <-ctx.Done(); server.GracefulStop() }()

@@ -680,6 +680,9 @@ func logs(cfg *Config, name string) error {
 	scanner.Buffer(make([]byte, 1<<20), 1<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
+		if !json.Valid([]byte(line)) {
+			continue // an incomplete record (a writer killed mid-line): never shown, never fatal
+		}
 		if name != "" && !mentionsProject(line, name) {
 			continue
 		}

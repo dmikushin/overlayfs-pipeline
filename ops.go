@@ -92,10 +92,13 @@ func setupLogging(cfg *Config, op string) io.Closer {
 			// Synchronous by design: every record reaches the audit log before
 			// the caller goes on. A stalled audit filesystem therefore stalls
 			// callers, lock holders included.
-			audit := slog.NewJSONHandler(file, nil)
+			// Refused records are counted in E's counter (reserve.go).
+			fillReserve(cfg)
+			counted := &auditFile{file: file, drops: auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}}
+			audit := slog.NewJSONHandler(counted, nil)
 			handler = slog.NewMultiHandler(stderr, audit)
 			auditLogger = slog.New(audit).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
-			closer = file
+			closer = counted
 		}
 	}
 	logger = slog.New(handler).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
@@ -181,7 +184,19 @@ func lockHolders(file *os.File) string {
 // maintenance is the backend-wide lock: sweep and remove hold it exclusively;
 // builds hold it shared only around name resolution + Prepare and around
 // Commit + publication, never during the build command.
+// lockMaintenance takes the maintenance lock. flock has no writer
+// preference: overlapping shared holders (builds around Prepare and Commit)
+// can keep an exclusive waiter (a sweep) out indefinitely. So every taker
+// first passes maintenance.gate, in the same mode, and leaves it once it
+// holds the maintenance lock: a sweep holding the gate exclusively while it
+// waits lets no new shared holder in, so it gets the lock as soon as the
+// current holders are done.
 func lockMaintenance(cfg *Config, how int) (*os.File, error) {
+	gate, err := lockFile(cfg, "maintenance.gate", how, cfg.lockTimeout(), "maintenance gate")
+	if err != nil {
+		return nil, err
+	}
+	defer gate.Close()
 	return lockFile(cfg, filepath.Base(cfg.maintLock()), how, cfg.lockTimeout(), "maintenance")
 }
 

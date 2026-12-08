@@ -34,8 +34,12 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		facts["admissions_counter"] = count
 		facts["admissions_counter_valid"] = valid
 	}
-	if info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp")); err == nil {
-		facts["last_sweep"] = info.ModTime().UTC().Format("2006-01-02T15:04:05Z")
+	stamp, stampErr := os.Stat(filepath.Join(cfg.State, "maintenance.stamp"))
+	if stampErr == nil {
+		facts["last_sweep"] = stamp.ModTime().UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if info, err := os.Stat(maintenanceDeferredPath(cfg)); err == nil && (stampErr != nil || info.ModTime().After(stamp.ModTime())) {
+		facts["last_sweep"] = "deferred at " + info.ModTime().UTC().Format("2006-01-02T15:04:05Z") + " (builds held the maintenance lock; retried with backoff)"
 	}
 	kinds := map[string]int{}
 	var managed, total int
@@ -109,7 +113,18 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 			facts["space"] = view
 		}
 	}
+	if n, ok := (auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}).count(); ok {
+		facts["audit_records_dropped"] = n
+	} else {
+		facts["audit_records_dropped"] = "unknown (counter missing)"
+	}
+	reserves := engineReserves(cfg)
+	space := spaceBreakdown(cfg)
 	if asJSON {
+		// "space" is the daemon's ledger (above); the measured consumers
+		// are "space_breakdown".
+		facts["space_breakdown"] = space
+		facts["reserves"] = reserves
 		data, err := json.Marshal(facts)
 		if err != nil {
 			return err
@@ -125,5 +140,37 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	for _, key := range keys {
 		fmt.Fprintf(clientStdout, "%s=%v\n", key, facts[key])
 	}
+	for _, r := range reserves {
+		fmt.Fprintln(clientStdout, r.String())
+	}
+	printSpace(space)
 	return nil
+}
+
+// engineReserves reads every reserve pool status can see: the state
+// directory's, each worktree layer store's, and each readable uppers
+// directory's (an agent's own 0700 pool is reported by `worktree status`).
+func engineReserves(cfg *Config) []reserveState {
+	dirs := []string{reserveDir(cfg)}
+	if names, err := projectNames(cfg); err == nil {
+		for _, name := range names {
+			p, err := loadProject(cfg, name)
+			if err != nil || p.file.Worktree == nil {
+				continue
+			}
+			if cfg.WorktreeLayers != "" {
+				dirs = append(dirs, filepath.Join(cfg.WorktreeLayers, name, ".reserve"))
+			}
+			found, _ := filepath.Glob(filepath.Join(p.file.Worktree.Root, ".overlayfs-pipeline-wt-*", name, ".reserve"))
+			dirs = append(dirs, found...)
+		}
+	}
+	var out []reserveState
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Dir(dir)); err != nil {
+			continue // the store or uppers it belongs to does not exist (yet)
+		}
+		out = append(out, readReserve(dir))
+	}
+	return out
 }

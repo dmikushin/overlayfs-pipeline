@@ -193,80 +193,123 @@ type sweepResult struct {
 	Left                                           int // eligible but not reached before sweep_timeout_seconds
 }
 
+// sweepBatch bounds how long one sweep batch holds the maintenance lock
+// exclusively: past it the batch releases the lock (after at least one
+// removal), so builds waiting around Prepare and Commit go first, and the
+// next batch plans again from the records and roots of that moment.
+const sweepBatch = 200 * time.Millisecond
+
+// sweepYield is the pause between batches: longer than the 20 ms poll of a
+// waiting flockWithin, so a waiting build takes the lock before the next batch.
+const sweepYield = 60 * time.Millisecond
+
 // sweep reclaims every snapshot not reachable from a root or a held lease.
-// It holds the maintenance lock exclusively for its whole duration; builds
-// wait for it only around Prepare and Commit, never for a build to finish.
-// A removal failure does not abort the sweep: the failed record's ancestors
-// are skipped, the rest proceeds, and every failure is reported.
+// It works in batches: each takes the maintenance lock exclusively, plans
+// from scratch (roots, records, leases) and removes leaf-first until
+// sweepBatch has passed, then releases the lock; a build therefore waits for
+// at most one batch (plus one removal), never for the whole sweep. A removal
+// failure does not abort the sweep: the failed record's ancestors are
+// skipped, the rest proceeds, and every failure is reported. A record that
+// gained a child since the plan (a build prepared on it between batches) is
+// kept, not failed.
 func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoots []string, apply, everything bool, show func(string)) (sweepResult, error) {
 	var result sweepResult
-	lock, err := lockMaintenance(cfg, unix.LOCK_EX)
-	if err != nil {
-		return result, err
-	}
-	defer lock.Close()
-	// Everything waits for the maintenance lock a sweep holds, so a sweep is
-	// bounded: past sweep_timeout_seconds it stops removing (snapshot RPCs and
-	// git subprocesses included), releases the lock and reports what it left
-	// (exit 75); the next sweep continues. Not bounded: local filesystem
-	// calls (record, lock and lease files), which do not hang on a healthy
-	// filesystem. Its log lines never block it (ops.go asyncWriter).
+	// A sweep is bounded: past sweep_timeout_seconds it stops removing
+	// (snapshot RPCs and git subprocesses included) and reports what it
+	// left (exit 75); the next sweep continues. Not bounded: local
+	// filesystem calls (record, lock and lease files), which do not hang on
+	// a healthy filesystem. Its log lines never block it (ops.go asyncWriter).
 	bound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second
 	stopAt := time.Now().Add(bound)
 	ctx, cancelBound := context.WithDeadline(ctx, stopAt)
 	defer cancelBound()
-	roots, err := rootNames(cfg, extraRoots)
-	if err != nil {
-		return result, err
-	}
-	plan, err := planSweep(ctx, cfg, sn, roots, everything)
-	if err != nil {
-		return result, err
-	}
-	testPause("sweep-planned")
-	defer plan.close()
-	result.Kept, result.Eligible = len(plan.keep), len(plan.order)
-	logger.Info("sweep planned", "roots", strings.Join(roots, ","), "kept", result.Kept, "eligible", result.Eligible, "apply", apply)
-	blocked := map[string]bool{}
 	var failures []error
-	for _, name := range plan.order {
-		info := plan.records[name]
-		if show != nil {
-			show(name)
+	skip := map[string]bool{} // failed or now in use: not tried again by this sweep
+	for batch := 0; ; batch++ {
+		if batch > 0 {
+			time.Sleep(sweepYield)
+		}
+		lock, err := lockMaintenance(cfg, unix.LOCK_EX)
+		if err != nil {
+			return result, err
+		}
+		roots, err := rootNames(cfg, extraRoots)
+		if err != nil {
+			lock.Close()
+			return result, err
+		}
+		plan, err := planSweep(ctx, cfg, sn, roots, everything)
+		if err != nil {
+			lock.Close()
+			return result, err
+		}
+		if batch == 0 {
+			testPause("sweep-planned")
+			result.Kept, result.Eligible = len(plan.keep), len(plan.order)
+			logger.Info("sweep planned", "roots", strings.Join(roots, ","), "kept", result.Kept, "eligible", result.Eligible, "apply", apply)
+			if show != nil {
+				for _, name := range plan.order {
+					show(name)
+				}
+			}
 		}
 		if !apply {
+			plan.close()
+			lock.Close()
+			break
+		}
+		batchEnd := time.Now().Add(sweepBatch)
+		blocked := map[string]bool{}
+		removedNow, left := 0, 0
+		for _, name := range plan.order {
+			info := plan.records[name]
+			if blocked[name] || skip[name] {
+				blocked[info.Parent] = true
+				continue
+			}
+			if removedNow > 0 && time.Now().After(batchEnd) {
+				left++
+				continue // the next batch, after builds waiting for the lock
+			}
+			err := error(nil)
+			if ctx.Err() == nil && time.Now().Before(stopAt) {
+				testPause("sweep-removing")
+				err = sn.Remove(ctx, name)
+			}
+			// Past the bound, or a removal cut by it (its RPC error may arrive
+			// before the context reports the deadline): stop here.
+			if ctx.Err() != nil || !time.Now().Before(stopAt) || errors.Is(err, context.DeadlineExceeded) || grpcstatus.Code(err) == codes.DeadlineExceeded || grpcstatus.Code(err) == codes.Canceled {
+				result.Left = len(plan.order) - removedNow - len(skip)
+				plan.close()
+				logger.Warn("sweep stopped at its bound", "sweep_timeout_seconds", cfg.SweepTimeoutSeconds, "removed", result.Removed, "left", result.Left)
+				// It did work: the stamp keeps admissions from sweeping on every build.
+				_ = writeReserved(cfg, filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))
+				lock.Close()
+				return result, refusal{fmt.Errorf("sweep stopped after sweep_timeout_seconds=%d: removed %d, left %d eligible snapshots for the next sweep",
+					cfg.SweepTimeoutSeconds, result.Removed, result.Left)}
+			}
+			if err != nil && errdefs.IsFailedPrecondition(err) {
+				logger.Info("sweep keeps a snapshot that gained a child since the plan", "snapshot", name, "error", err)
+				skip[name], blocked[info.Parent] = true, true
+				continue
+			}
+			if err != nil && !errdefs.IsNotFound(err) {
+				logger.Error("sweep removal failed; ancestors skipped", "snapshot", name, "kind", info.Kind.String(), "error", err)
+				failures = append(failures, fmt.Errorf("remove %q: %w", name, err))
+				skip[name], blocked[info.Parent] = true, true
+				result.Failed++
+				continue
+			}
+			result.Removed++
+			removedNow++
+			delete(plan.records, name)
+			logger.Info("snapshot removed", "snapshot", name, "kind", info.Kind.String(), "parent", info.Parent)
+		}
+		if left > 0 {
+			plan.close()
+			lock.Close()
 			continue
 		}
-		if blocked[name] {
-			blocked[info.Parent] = true
-			continue
-		}
-		err := error(nil)
-		if ctx.Err() == nil && time.Now().Before(stopAt) {
-			err = sn.Remove(ctx, name)
-		}
-		// Past the bound, or a removal cut by it (its RPC error may arrive
-		// before the context reports the deadline): stop here.
-		if ctx.Err() != nil || !time.Now().Before(stopAt) || errors.Is(err, context.DeadlineExceeded) || grpcstatus.Code(err) == codes.DeadlineExceeded || grpcstatus.Code(err) == codes.Canceled {
-			result.Left = len(plan.order) - result.Removed - result.Failed
-			logger.Warn("sweep stopped at its bound", "sweep_timeout_seconds", cfg.SweepTimeoutSeconds, "removed", result.Removed, "left", result.Left)
-			// It did work: the stamp keeps admissions from sweeping on every build.
-			_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))
-			return result, refusal{fmt.Errorf("sweep stopped after sweep_timeout_seconds=%d: removed %d, left %d eligible snapshots for the next sweep",
-				cfg.SweepTimeoutSeconds, result.Removed, result.Left)}
-		}
-		if err != nil && !errdefs.IsNotFound(err) {
-			logger.Error("sweep removal failed; ancestors skipped", "snapshot", name, "kind", info.Kind.String(), "error", err)
-			failures = append(failures, fmt.Errorf("remove %q: %w", name, err))
-			blocked[info.Parent] = true
-			result.Failed++
-			continue
-		}
-		result.Removed++
-		delete(plan.records, name)
-		logger.Info("snapshot removed", "snapshot", name, "kind", info.Kind.String(), "parent", info.Parent)
-	}
-	if apply {
 		// Submodule pins the published lines no longer use, past retention.
 		if names, err := projectNames(cfg); err == nil {
 			for _, name := range names {
@@ -280,12 +323,15 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			}
 		}
 		result.LeasesRemoved = pruneLeases(cfg, plan)
+		plan.close()
 		if err := cleanupBackend(ctx, sn); err != nil {
 			failures = append(failures, err)
 		}
-		if err := writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid()))); err != nil {
+		if err := writeReserved(cfg, filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid()))); err != nil {
 			failures = append(failures, fmt.Errorf("record maintenance stamp: %w", err))
 		}
+		lock.Close()
+		break
 	}
 	logger.Info("sweep finished", "kept", result.Kept, "eligible", result.Eligible, "removed", result.Removed, "failed", result.Failed, "leases_removed", result.LeasesRemoved, "apply", apply)
 	return result, errors.Join(failures...)
