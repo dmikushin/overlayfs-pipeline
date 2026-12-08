@@ -909,6 +909,10 @@ MUTANTS = {
                                      'func (s spaceSample) memory() thresholds { return s.FS[0].bytes() }', ['go:TestSpaceMemoryThresholdsFromMemory']),
     'reservation_uncapped': ('spaceloop.go', '\t\tif c, why := l.ceiling(kind, project); c != 0 && r > c {', '\t\tif c, why := l.ceiling(kind, project); false && c != 0 && r > c {',
                              ['go:TestSpaceReservationCeiling', 'spaceloop_job_bound']),
+    # slice hygiene3: status reads and the gate's project load go through the fsguard; the lost-worktree list is pruned.
+    'hy3_status_head_unbounded': ('status.go', 'boundedFSUntil("read generation head in "+cfg.State, cfg.fsTimeout(), deadline, func() (string, error) { return readHead(cfg.State) })', 'readHead(cfg.State)', ['go:TestStatusHungHeadRead']),
+    'hy3_gate_load_unbounded': ('storeloss.go', 'boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")", cfg.fsTimeout(), func() (*project, error) { return loadProject(cfg, name) })', 'loadProject(cfg, name)', ['go:TestRuntimeGateHungProjectLoad']),
+    'hy3_lost_list_not_pruned': ('maintenance.go', '\tif err := pruneWorktreesLost(cfg); err != nil {', '\tif err := error(nil); err != nil {', ['go:TestMaintenancePrunesWorktreesLost']),
 }
 
 
