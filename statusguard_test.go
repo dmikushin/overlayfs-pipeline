@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,7 +22,7 @@ func TestMain(m *testing.M) {
 		// A read-only command's helper (runCommandHelper).
 		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
 			if g == "cmd-"+os.Args[1] {
-				select {}
+				hangLikeD()
 			}
 		}
 		err := dispatch(context.Background(), os.Args[1:])
@@ -38,7 +39,7 @@ func TestMain(m *testing.M) {
 		_ = json.Unmarshal(data, &req)
 		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
 			if g == req.Group {
-				select {}
+				hangLikeD()
 			}
 		}
 		if d, err := time.ParseDuration(os.Getenv("FSREAD_TEST_DELAY")); err == nil {
@@ -52,6 +53,18 @@ func TestMain(m *testing.M) {
 		os.Exit(fsReadMain())
 	}
 	os.Exit(m.Run())
+}
+
+// hangLikeD stands for a helper stuck in uninterruptible I/O: a process of
+// another session (out of reach of the kill of the helper's session) keeps
+// the helper's in-flight and abandonment marks (fds 3 and 4) for 3 s, as a
+// stuck thread keeps them until its I/O returns; then it blocks forever.
+func hangLikeD() {
+	cmd := exec.Command("sleep", "3")
+	cmd.ExtraFiles = []*os.File{os.NewFile(3, "mark"), os.NewFile(4, "abandon")}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = cmd.Start()
+	select {}
 }
 
 func mustPipe(data []byte) *os.File {
@@ -226,25 +239,35 @@ func TestStatusSlowReadsNoFalseAlarm(t *testing.T) {
 	}
 }
 
-// At most one helper per group is in flight: while one hangs, the next
+// At most one helper per group is in flight. Healthy helpers of one group
+// run one after another (the second waits, within its bound, and answers);
+// once a helper is abandoned past its bound and still stuck, the next
 // command's read of that group is refused at once, without a new helper.
 func TestFSReadOneInFlight(t *testing.T) {
 	cfg := statusFixture(t)
+	t.Setenv("FSREAD_TEST_DELAY", "300ms")
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			var q string
+			results <- fsRead(cfg, cfg.path, "quota", time.Second, &q)
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-results; err != nil {
+			t.Fatalf("concurrent healthy read %d: %v", i, err)
+		}
+	}
+	t.Setenv("FSREAD_TEST_DELAY", "")
 	t.Setenv("FSREAD_TEST_HANG", "quota")
-	first := make(chan error, 1)
-	go func() {
-		var q string
-		first <- fsRead(cfg, cfg.path, "quota", 2*time.Second, &q)
-	}()
-	time.Sleep(300 * time.Millisecond) // the first helper is started and hangs
 	var q string
+	if err := fsRead(cfg, cfg.path, "quota", 300*time.Millisecond, &q); !errors.Is(err, errFSUnresponsive) {
+		t.Fatalf("hung read: %v", err)
+	}
 	start := time.Now()
 	err := fsRead(cfg, cfg.path, "quota", time.Second, &q)
-	if !errors.Is(err, errFSUnresponsive) || !strings.Contains(err.Error(), "earlier command") || time.Since(start) > 100*time.Millisecond {
-		t.Fatalf("second read while the first helper is in flight: %v after %s", err, time.Since(start))
-	}
-	if err := <-first; !errors.Is(err, errFSUnresponsive) {
-		t.Fatalf("first read: %v", err)
+	if !errors.Is(err, errFSUnresponsive) || !strings.Contains(err.Error(), "abandoned past its bound") || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("read after an abandoned helper: %v after %s", err, time.Since(start))
 	}
 }
 
@@ -296,20 +319,14 @@ func TestReadOnlyCommandHelper(t *testing.T) {
 		t.Fatalf("head printed %q", out)
 	}
 	t.Setenv("FSREAD_TEST_HANG", "cmd-head")
-	first := make(chan error, 1)
 	start := time.Now()
-	go func() { first <- runCommandHelper(cfg, "head", []string{"-config", cfg.path}) }()
-	time.Sleep(300 * time.Millisecond)
-	if err := runCommandHelper(cfg, "head", nil); err == nil || !strings.Contains(err.Error(), "earlier command") {
-		t.Fatalf("second head while the first helper hangs: %v", err)
+	err = runCommandHelper(cfg, "head", []string{"-config", cfg.path})
+	var refused refusal
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "filesystem unresponsive: head (") || time.Since(start) > 2*time.Second {
+		t.Fatalf("hung head: %v after %s", err, time.Since(start))
 	}
-	select {
-	case err := <-first:
-		var refused refusal
-		if !errors.As(err, &refused) || !strings.Contains(err.Error(), "filesystem unresponsive: head (") || time.Since(start) > 2*time.Second {
-			t.Fatalf("hung head: %v after %s", err, time.Since(start))
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("head did not answer within 5 s (bound 1 s)")
+	start = time.Now()
+	if err := runCommandHelper(cfg, "head", nil); err == nil || !strings.Contains(err.Error(), "abandoned past its bound") || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("head after an abandoned helper: %v after %s", err, time.Since(start))
 	}
 }

@@ -911,7 +911,7 @@ MUTANTS = {
     'reservation_uncapped': ('spaceloop.go', '\t\tif c, why := l.ceiling(kind, project); c != 0 && r > c {', '\t\tif c, why := l.ceiling(kind, project); false && c != 0 && r > c {',
                              ['go:TestSpaceReservationCeiling', 'spaceloop_job_bound']),
     # slice hygiene3: status reads and the gate's project load go through the fsguard; the lost-worktree list is pruned.
-    'hy3_fsread_no_inflight_mark': ('fsread.go', '\t\tif errors.Is(err, unix.EADDRINUSE) {\n', '\t\tif errors.Is(err, unix.EADDRINUSE) && false {\n', ['go:TestFSReadOneInFlight']),
+    'hy3_fsread_no_inflight_mark': ('fsread.go', '\t\tif !abstractListening(name + "/abandoned") {\n\t\t\treturn nil\n\t\t}\n', '\t\tif true {\n\t\t\treturn nil\n\t\t}\n', ['go:TestFSReadOneInFlight', 'go:TestReadOnlyCommandHelper']),
     'hy3_status_format_unbounded': ('fsread.go', '\tvar found int\n\terr := fsRead(cfg, cfg.path, "format", cfg.fsTimeout(), &found)\n', '\tfound, err := checkStateFormat(cfg)\n', ['go:TestStateFormatHungBounded']),
     'hy3_gate_load_unbounded': ('storeloss.go', 'boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")", cfg.fsTimeout(), func() (*project, error) { return loadProject(cfg, name) })', 'loadProject(cfg, name)', ['go:TestRuntimeGateHungProjectLoad']),
     'hy3_lost_list_not_pruned': ('maintenance.go', '\tif err := pruneWorktreesLost(cfg); err != nil {', '\tif err := error(nil); err != nil {', ['go:TestMaintenancePrunesWorktreesLost']),

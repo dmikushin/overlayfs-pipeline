@@ -178,18 +178,52 @@ func fsRead(cfg *Config, path, group string, bound time.Duration, out any) error
 // errFSUnresponsive naming OP and the time waited; a helper still in flight
 // under NAME (an earlier command's) refuses at once.
 func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration) (stdout, stderr []byte, code int, err error) {
+	start := time.Now()
+	// A helper of this group that an earlier command abandoned (past its
+	// bound) is still stuck: refuse at once, start none into the same hang.
+	abandoned := func() error {
+		if !abstractListening(name + "/abandoned") {
+			return nil
+		}
+		return fmt.Errorf("%w: %s: the helper of an earlier command has not returned yet (abandoned past its bound; one in flight per group)", errFSUnresponsive, op)
+	}
+	if err := abandoned(); err != nil {
+		return nil, nil, 0, err
+	}
 	mark, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("%s: socket for the in-flight mark: %w", op, err)
 	}
 	markFile := os.NewFile(uintptr(mark), "fs-read-mark")
 	defer markFile.Close()
-	if err := unix.Bind(mark, &unix.SockaddrUnix{Name: name}); err != nil {
-		if errors.Is(err, unix.EADDRINUSE) {
-			return nil, nil, 0, fmt.Errorf("%w: %s: the helper of an earlier command has not returned yet (one in flight per group)", errFSUnresponsive, op)
+	// A helper of another command in flight within its bound: wait for it
+	// (healthy commands of one group run one after another), within ours.
+	for {
+		err := unix.Bind(mark, &unix.SockaddrUnix{Name: name})
+		if err == nil {
+			break
 		}
-		return nil, nil, 0, fmt.Errorf("%s: bind the in-flight mark: %w", op, err)
+		if !errors.Is(err, unix.EADDRINUSE) {
+			return nil, nil, 0, fmt.Errorf("%s: bind the in-flight mark: %w", op, err)
+		}
+		if err := abandoned(); err != nil {
+			return nil, nil, 0, err
+		}
+		if time.Since(start) >= bound {
+			return nil, nil, 0, fmt.Errorf("%w: %s: the helper of an earlier command has not returned for %s (bound %s; one in flight per group)",
+				errFSUnresponsive, op, time.Since(start).Round(100*time.Millisecond), bound)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	// The abandonment mark: the helper holds it too; bound and listening
+	// only once this process gives the helper up, it stays so until the
+	// helper has really exited.
+	abandon, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("%s: socket for the abandonment mark: %w", op, err)
+	}
+	abandonFile := os.NewFile(uintptr(abandon), "fs-read-abandon")
+	defer abandonFile.Close()
 	var files []*os.File
 	defer func() {
 		for _, f := range files {
@@ -225,13 +259,12 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 	}
 	cmd := exec.Command(self, argv...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
-	cmd.ExtraFiles = []*os.File{markFile}
+	cmd.ExtraFiles = []*os.File{markFile, abandonFile}
 	cmd.Env = append(os.Environ(), fsReadHelperEnv+"=1")
 	// A session (and so a process group) of its own, killed as one (a group
 	// may run git or wtchain); a kill(0) in it cannot reach this process;
 	// it dies with this process too.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
-	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return nil, nil, 0, fmt.Errorf("%s: start the helper: %w", op, err)
 	}
@@ -244,7 +277,7 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 	outCh, errCh := make(chan []byte, 1), make(chan []byte, 1)
 	go func() { data, _ := io.ReadAll(stdoutR); outCh <- data }()
 	go func() { data, _ := io.ReadAll(stderrR); errCh <- data }()
-	deadline := time.NewTimer(bound)
+	deadline := time.NewTimer(time.Until(start.Add(bound)))
 	defer deadline.Stop()
 	for outCh != nil || errCh != nil || exited != nil {
 		select {
@@ -256,6 +289,9 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 			exited = nil
 		case <-deadline.C:
 			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+			if unix.Bind(abandon, &unix.SockaddrUnix{Name: name + "/abandoned"}) == nil {
+				_ = unix.Listen(abandon, 1)
+			}
 			return nil, nil, 0, fmt.Errorf("%w: %s has not returned for %s (bound %s); its helper pid %d is killed and left to die when its I/O returns",
 				errFSUnresponsive, op, time.Since(start).Round(100*time.Millisecond), bound, cmd.Process.Pid)
 		}
@@ -342,4 +378,14 @@ func fsWriteProbe(group string) bool {
 		}
 	}
 	return false
+}
+
+// abstractListening reports whether a socket listens on the abstract NAME.
+func abstractListening(name string) bool {
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	return unix.Connect(fd, &unix.SockaddrUnix{Name: name}) == nil
 }
