@@ -542,7 +542,7 @@ MUTANTS = {
     # E: the reaper journal is written into preallocated spares (class Reserve); without them, at 0 bytes free it cannot be.
     'breakdown_journal_not_preallocated': ('worktree.py', "        want = [(f'spare-{i}', self.SPARE_BYTES) for i in range(self.SPARES)] + [(self.COUNTER, 4096)]", "        want = [(self.COUNTER, 4096)]", ['e_reserve_reap_at_zero_bytes']),
     # status breakdown: the cache volumes are measured; without it they vanish into outside_engine.
-    'breakdown_omits_consumer': ('breakdown.go', '\t\tfor _, name := range slices.Sorted(mapKeys(p.caches)) {', '\t\tfor _, name := range slices.Sorted(mapKeys(nil)) {', ['go:TestSpaceBreakdownSums']),
+    'breakdown_omits_consumer': ('breakdown.go', '\t\tfor _, name := range slices.Sorted(mapKeys(p.caches)) {', '\t\tfor _, name := range slices.Sorted(mapKeys(map[string]cacheVolume(nil))) {', ['go:TestSpaceBreakdownSums']),
     # admission only requests the background sweep; with the sweep inline again, a due admission waits for all removals.
     'breakdown_sweep_in_admission': ('publication.go', "\t\t\tif rerr := requestMaintenance(cfg, reason); rerr != nil {", "\t\t\tif _, rerr := sweep(ctx, cfg, sn, nil, true, false, nil); rerr != nil {", ['admission_bounded_during_sweep']),
     # I2 labels: down reports what it did; exec read failure is not "down"; per-uid caps and a read-only pool.
