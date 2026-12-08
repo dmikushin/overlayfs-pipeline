@@ -14586,6 +14586,9 @@ def s4_verification_folder_is_the_fork(tmp):
     busy = f.d.client('exec', '-project', 'p', '--', 'sleep', '60', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_for(lambda: fork_daemons(f), 'no fork daemon seen while a build runs', 30)
+        # The build's view runs the fork's verify_cost profile (agent folders keep the defaults).
+        argv = [Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0') for pid in fork_daemons(f)]
+        assert argv and all(b'verify_cost' in a[a.index(b'-o') + 1].split(b',') for a in argv), argv
     finally:
         busy.kill()
         busy.wait()

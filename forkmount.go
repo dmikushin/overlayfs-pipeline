@@ -69,6 +69,10 @@ func (c *Config) forkMounts(mounts []mount.Mount) ([]mount.Mount, error) {
 		if !slices.ContainsFunc(opts, func(o string) bool { return strings.HasPrefix(o, "lowerdir=") }) {
 			return nil, fmt.Errorf("verification folder: an overlay mount without lowerdir (%v)", m.Options)
 		}
+		// verify_cost: the fork's profile for a build's view (timeout=60,
+		// writeback=0, no passthrough; fork commit 6fcb11d, measured in
+		// slices/fork-cost). Agent folders keep the fork's defaults.
+		opts = append(opts, "verify_cost")
 		out = append(out, mount.Mount{Type: forkMountType, Source: fov, Options: opts})
 	}
 	return out, nil
@@ -130,6 +134,10 @@ func openForkFiles(m mount.Mount) (*forkFiles, error) {
 	}
 	for _, opt := range m.Options {
 		key, value, _ := strings.Cut(opt, "=")
+		if key != "lowerdir" && key != "upperdir" && key != "workdir" {
+			f.options = append(f.options, opt) // a flag (verify_cost): no path to bind
+			continue
+		}
 		var paths []string
 		for _, dir := range strings.Split(value, ":") {
 			if key == "lowerdir" {
