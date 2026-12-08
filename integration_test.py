@@ -4345,6 +4345,19 @@ def holders_cross_ns(tmp):
         f.wt('unimport', 'm1')
         assert journal_phase(f, 'm1') == 'unimported'
         print('PASS: unimport refuses while the worktree is used from another namespace (naming the pid); proceeds once unused', flush=True)
+        # import: a user in a PRIVATE copy is not reached by the unmount (it
+        # succeeds here) and would keep the old daemon alive; the import's own
+        # check refuses before the detach, the old mount stays.
+        m2 = legacy_m(f, legacy, 'm2')
+        h = foreign_holder('private', f'cd {m2} && exec sleep 600')
+        holders.append(h)
+        r = f.wt('import', str(m2), '--wt-config', str(cfg), '--detach-timeout', '2', check=False)
+        assert r.returncode != 0 and f'{h.pid}:sleep' in r.stdout + r.stderr, (r.returncode, r.stdout[-400:], r.stderr[-300:])
+        assert Client_mount_state(m2) == 'mounted', 'a refused import left the old mount detached'
+        h.kill()
+        h.wait()
+        holders.remove(h)
+        print('PASS: import refuses a user in a private copy before the detach (naming the pid); the old mount stays', flush=True)
     finally:
         for h in holders:
             h.kill()
