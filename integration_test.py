@@ -9340,7 +9340,7 @@ def review_trash_g_order_and_seen(tmp):
         assert (w / 'f.txt').read_text() == 'new\n', (w / 'f.txt').read_text()
         print('PASS: (b) undelete orders versions by sequence: a backwards clock step does not reorder them', flush=True)
         for bad in ('-5', str(1 << 62)):
-            r = f.p.cli('wtchain', '-project', f.name, '-op', 'seen', '-name', 'g', '-bytes', bad)
+            r = f.p.cli('wtchain', '-project', f.name, '-op', 'event', '-event', 'trash-bytes', '-name', 'g', '-bytes', bad)
             assert r.returncode != 0 and 'bytes' in r.stderr, (bad, r.returncode, r.stderr)
         assert 'trash_bytes' not in {e['name']: e for e in f.chain('list')}['g'] or \
             {e['name']: e for e in f.chain('list')}['g']['trash_bytes'] >= 0
@@ -11188,7 +11188,7 @@ def review_gs_lock_robust(tmp):
     try:
         f.wt('create', 'a')
         a = f.path('a')
-        alive = f.layers / 'mountlocks' / f'{os.getuid()}.a.mountlock.alive'
+        alive = f.layers / 'locks' / f'{os.getuid()}-a.lock.alive'  # holders' service-owned location (one scheme)
         assert alive.exists() and stat.S_IMODE(alive.stat().st_mode) == 0o660, alive
         alive.unlink()
         r = f.d.client('wtchain', '-project', f.name, '-op', 'unregister', '-name', 'a')

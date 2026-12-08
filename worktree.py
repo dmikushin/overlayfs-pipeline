@@ -149,6 +149,7 @@ def check_name(name):
     why = name_problem(name)
     if why:
         raise WtError(f'invalid worktree name {name!r}: {why}')
+    engine_ref_base(name)  # its git state gets engine refs (gitstate): refuse a name they cannot carry
     return name
 
 
@@ -1532,16 +1533,26 @@ class Chain:
         """Remove the caller's lockfile of NAME once no daemon holds it
         (.alive free); kept (and reported) while one still does."""
         path = os.path.join(self.root, 'locks', f'{self.uid}-{name}.lock')
+        # Never blocks and never follows (gitstate GS-C): a FIFO or symlink in
+        # its place is not a daemon's lock (op_unregister already checked the
+        # mount tables through mount_lock_held).
         try:
-            fd = os.open(path + '.alive', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError:
+            fd = open_lockfile(path + '.alive')
+        except WtError:
+            fd = -1
+        if fd is None:
             return None
         try:
+            if fd < 0:
+                raise FileNotFoundError
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return 'kept: a daemon still holds it'
+        except FileNotFoundError:
+            pass
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
         for suffix in ('.alive', '.busy'):
             try:
                 os.remove(path + suffix)
@@ -2003,11 +2014,14 @@ class Chain:
         return [{'shadowgc': repo, 'bytes': size, 'dropped': dropped}]
 
     def op_list(self, args):
-        """The registrations, from the service's record."""
+        """The registrations, from the service's record; with the trash bytes
+        their owners reported (the registry, slice trash)."""
         chains = self.chains()
+        reg = self.registry()
         return [{'uid': e['uid'], 'name': e['name'], 'base': e.get('base'), 'chain': e.get('chain'),
-                 'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', []))}
-                for _, e in sorted((self.inuse() or {}).items()) if not e.get('discovered')]
+                 'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', [])),
+                 **({'trash_bytes': reg[k]['trash_bytes']} if 'trash_bytes' in reg.get(k, {}) else {})}
+                for k, e in sorted((self.inuse() or {}).items()) if not e.get('discovered')]
 
     def op_extend(self, args):
         """One delta layer per published commit since the newest chained one."""
@@ -3232,9 +3246,7 @@ class Client:
     # -- commands
     @holding_name_lock(60)
     def create(self, name, base_rev=None):
-        if not NAME_RE.fullmatch(name):
-            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')
-        engine_ref_base(name)  # its git state gets engine refs: refuse a name they cannot carry
+        check_name(name)
         wt, upper = self.wt_path(name), self.upper_dir(name)
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
@@ -3263,7 +3275,6 @@ class Client:
             dirty = self.git('status', '--porcelain', '--untracked-files=no', cwd=wt)
             if dirty:
                 raise WtError(f'fresh worktree is not clean: {dirty.splitlines()[:3]}')
-            engine_ref_base(name)
             self.write_meta(name, {'name': name, 'project': self.project, 'base': base, 'chain': chain['chain'],
                                    'lowers': chain['lowers'], 'worktree': wt, 'repo': self.repo,
                                    'created': datetime.datetime.now().isoformat(timespec='seconds')})
@@ -4189,11 +4200,11 @@ class Client:
                 if only is not None and name not in only:
                     continue  # another repository's (reap_owner)
                 wt = self.wt_path(name)
+                if self.report_invalid_name(name, out):
+                    continue
                 if apply:
                     self.report_trash(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
-                    continue
-                if self.report_invalid_name(name, out):
                     continue
                 try:
                     self.name_lock(name, 0)
