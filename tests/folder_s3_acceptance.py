@@ -146,7 +146,7 @@ def main_tests(e):
     mark = os.path.join(e.svc, "filter-ran")  # writable by the service, as whom the engine's git runs
     # (A mutant without protect= lets the host step above remove config, leaving a whiteout device.)
     e.root("sh", "-c", "if [ -c %s/config ]; then rm -f %s/config; fi" % (rec["repo"], rec["repo"]))
-    e.root("sh", "-c", "printf '[filter \"evil\"]\\n\\tclean = sh -c \"touch %s; cat\"\\n[core]\\n\\thooksPath = %s\\n' >> %s/config && "
+    e.root("sh", "-c", "printf '[filter \"evil\"]\\n\\tclean = touch %s \&\& cat\\n[core]\\n\\thooksPath = %s\\n' >> %s/config && "
                        "printf '* filter=evil\\n' > %s/info/attributes && mkdir -p %s/hooks && printf '#!/bin/sh\\ntouch %s\\n' > %s/hooks/post-checkout && "
                        "chmod +x %s/hooks/post-checkout"
            % (mark, os.path.join(rec["repo"], "hooks"), rec["repo"], rec["repo"], rec["repo"], mark, rec["repo"], rec["repo"]))
