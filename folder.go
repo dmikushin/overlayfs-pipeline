@@ -50,6 +50,8 @@ import (
 var (
 	folderID  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 	folderOps = regexp.MustCompile(`^(create|release|ls|rechain|status|undelete)$`)
+	// folderServiceOps: the service's own (the daemon's passes, an operator), never a client's.
+	folderServiceOps = regexp.MustCompile(`^(recover|shadow|tick)$`)
 )
 
 // folderRecord is <state>/folders/<id>.json.
@@ -90,6 +92,17 @@ type folderRecord struct {
 	Rechains      int    `json:"rechains"`
 	// Pending is the operation a job unit runs next (folder-job reads it).
 	Pending *folderPending `json:"pending,omitempty"`
+	// S5 (folder_shadow.go). BuildPaths: the project's build directories
+	// inside the tree (trash_exclude, the reaper's A5 rule), IgnoredWork its
+	// folder.ignored_work globs, both as of create or restore.
+	BuildPaths  []string `json:"build_paths,omitempty"`
+	IgnoredWork []string `json:"ignored_work,omitempty"`
+	// Shadow: the last shadow taken or confirmed current; Lost: why the
+	// folder could not be rebuilt after a store loss; Restored: what its
+	// last rebuild kept and lost.
+	Shadow   *folderShadow   `json:"shadow,omitempty"`
+	Lost     *folderLost     `json:"lost,omitempty"`
+	Restored *folderRestored `json:"restored,omitempty"`
 }
 
 type folderPending struct {
@@ -312,8 +325,11 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return usageError{err}
 	}
 	// recover: the operator's and the daemon's (recoveryPass), never a client's.
-	if !(folderOps.MatchString(*op) || *op == "recover" && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 && *op != "undelete" {
-		return usageError{errors.New("folder -op create|release|ls|rechain|status|undelete|recover [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]")}
+	if !(folderOps.MatchString(*op) || folderServiceOps.MatchString(*op) && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 && *op != "undelete" {
+		return usageError{errors.New("folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]")}
+	}
+	if *op == "shadow" && *id == "" {
+		return usageError{errors.New("folder -op shadow needs -id")}
 	}
 	if (*op == "status" || *op == "undelete") && *id == "" {
 		return usageError{fmt.Errorf("folder -op %s needs -id", *op)}
@@ -343,6 +359,10 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return folderRechain(ctx, cfg, uid, *id, *base, *asJSON)
 	case "recover":
 		return folderRecover(ctx, cfg, *id)
+	case "shadow":
+		return folderShadowCommand(ctx, cfg, *id, *asJSON)
+	case "tick":
+		return folderTick(ctx, cfg, *id, *asJSON)
 	case "status":
 		return folderStatus(cfg, uid, *id)
 	case "undelete":
@@ -477,6 +497,9 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Landing.Path,
 		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Landing.Path))
+	if r.BuildPaths, r.IgnoredWork, err = p.folderWorkRules(); err != nil {
+		return err
+	}
 	r.Repo, r.EmptyHooks, r.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
 	r.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
 	r.RepoMount = filepath.Join(r.RepoParent, id+".git")
@@ -769,21 +792,22 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if err := stopFolderMount(cfg, r); err != nil {
 		return err
 	}
-	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
-		return err
-	}
-	if sn, closeSn, err := dial(cfg); err == nil {
-		if err := sn.Remove(ctx, r.View); err != nil {
-			logger.Warn("folder view not removed", "folder", id, "view", r.View, "error", err)
+	// S5: the upper goes only after the shadow holds the folder's final
+	// state (taken on the stopped upper); a lost folder has nothing to take.
+	shadow := ""
+	if r.Lost == nil && r.Repo != "" && folderLostReason(r) == "" {
+		if _, err := takeFolderShadow(cfg, r); err != nil {
+			if merr := startFolderMount(cfg, r); merr != nil {
+				err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
+			}
+			return fmt.Errorf("folder release %s refused: its shadow could not be taken, so its upper stays: %w", id, err)
 		}
-		closeSn()
-	} else {
+		shadow = r.Shadow.Commit
+	}
+	if err := removeFolder(ctx, cfg, r); err != nil {
 		return err
 	}
-	if err := os.Remove(folderRecordPath(cfg, id)); err != nil {
-		return err
-	}
-	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID)
+	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID, "shadow", shadow)
 	fmt.Fprintf(os.Stdout, "released %s\n", id)
 	return nil
 }
@@ -1118,6 +1142,13 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"git_store":    map[string]string{"source": r.Canonical, "target": gitStore},
 		"agent_socket": agentSocketPath(r),
 		"created":      r.Created,
+		// S5: the shadow, what a restore after a store loss kept and lost,
+		// or why the folder is lost; the cap, the upper's bytes (charged)
+		// and what the ledger books beyond them.
+		"shadow":   r.Shadow,
+		"restored": r.Restored,
+		"lost":     r.Lost,
+		"space":    folderSpace(r),
 	}
 }
 
@@ -1126,6 +1157,15 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 		return json.NewEncoder(os.Stdout).Encode(folderView(cfg, r))
 	}
 	fmt.Fprintf(os.Stdout, "%s\t%s\t%s\tbase=%s\thead=%s\tconflicts=%d\t%s\n", r.ID, r.Project, r.Mount, r.Base, r.Head, len(r.Conflicts), folderUnitState(cfg, r.ID))
+	if r.Lost != nil {
+		fmt.Fprintf(os.Stdout, "\tlost\t%s: %s (store: %s)\n", r.Lost.At, r.Lost.Reason, r.Lost.Store)
+	}
+	if x := r.Restored; x != nil {
+		fmt.Fprintf(os.Stdout, "\trestored\t%s from shadow %s of %s onto %s\n", x.At, x.Shadow, x.ShadowTaken, x.Base)
+		for _, l := range x.Lost {
+			fmt.Fprintf(os.Stdout, "\tlost\t%s\n", l)
+		}
+	}
 	for _, c := range r.Conflicts {
 		fmt.Fprintf(os.Stdout, "\tconflict\t%s\n", c)
 	}
@@ -1211,6 +1251,10 @@ func folderUnitCommand(command string, args []string) error {
 		return runRechainScript(r, fov, "rechain", filepath.Join(p.repo, "objects"), r.Lowers, r.Pending.NewLowers, r.Pending.Base)
 	case "undelete":
 		return folderUndelete(r)
+	case "shadow":
+		return runRechainScript(r, fov, "shadow", filepath.Join(r.Canonical, "objects"), r.Lowers, r.Lowers, r.Base)
+	case "restore":
+		return folderRestoreJob(cfg, r, fov)
 	case "settle":
 		// A rollback: the private mounts and scratch of a killed job go.
 		for _, m := range []string{"view", "mnt"} {
@@ -1251,7 +1295,16 @@ func folderMountOptions(r *folderRecord) string {
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
 		"lockfile=" + r.lock(), "trash=" + r.trash(), "trash_max=" + strconv.FormatUint(r.TrashMaxBytes, 10),
 		"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
-	}, ",")
+	}, ",") + trashExclude(r.BuildPaths)
+}
+
+// trashExclude: the fork's trash_exclude option for the build directories
+// (C4: removals below them make no trash entry), "" without any.
+func trashExclude(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	return ",trash_exclude=" + strings.Join(paths, ":")
 }
 
 // folderDirs creates (idempotently) the folder's parent, 0700 with an ACL
@@ -1289,7 +1342,7 @@ func folderDirs(r *folderRecord) error {
 }
 
 func folderMount(r *folderRecord, fov string) error {
-	if r.Pending != nil {
+	if r.Pending != nil && r.Pending.Op != "shadow" {
 		return fmt.Errorf("folder-mount: folder %s has an unfinished %s; not mounting", r.ID, r.Pending.Op)
 	}
 	if err := folderDirs(r); err != nil {
@@ -1319,7 +1372,7 @@ func folderMount(r *folderRecord, fov string) error {
 // template first (D2: alternates name /git-store, where the sandbox binds
 // the canonical repository).
 func folderGitMount(r *folderRecord, fov string) error {
-	if r.Pending != nil && r.Pending.Op != "undelete" {
+	if r.Pending != nil && r.Pending.Op != "undelete" && r.Pending.Op != "shadow" {
 		return fmt.Errorf("folder-mount: folder %s has an unfinished %s; not mounting", r.ID, r.Pending.Op)
 	}
 	if err := folderDirs(r); err != nil {
@@ -1377,10 +1430,15 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	if err != nil {
 		return err
 	}
+	// A shadow has scratch of its own: never the rechain's (wiped at start).
+	scratch := r.scratch()
+	if mode == "shadow" {
+		scratch = r.scratch() + "-shadow"
+	}
 	args := []string{filepath.Join(filepath.Dir(self), "folder_rechain.py"), "--mode", mode,
 		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
 		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
-		"--scratch", r.scratch(), "--plan", r.planDir(), "--fov", fov,
+		"--scratch", scratch, "--plan", r.planDir(), "--fov", fov,
 		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks}
 	if mode == "rechain" {
 		args = append(args, "--old-base", r.Pending.OldBase)
@@ -1390,7 +1448,17 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	if point := testHook("KILL_AT"); slices.Contains(rechainScriptKillPoints, point) && killOnceClaim(point) {
 		args = append(args, "--kill-at", point)
 	}
-	if r.SentObjects != "" {
+	switch mode {
+	case "shadow":
+		args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--folder", r.ID,
+			"--published", r.Pending.Base, "--build-paths", strings.Join(r.BuildPaths, ":"),
+			"--ignored-work", strings.Join(r.IgnoredWork, ":"))
+	case "restore":
+		// The lost folder's objects (its HEAD, its sent base) are in its shadow repository.
+		args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--old-base", r.Pending.OldBase,
+			"--extra-objects", filepath.Join(r.shadowRepo(), "objects"))
+	}
+	if r.SentObjects != "" && mode != "restore" {
 		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
 	}
 	cmd := sessionCommand("/usr/bin/python3", args...)
@@ -1421,6 +1489,7 @@ func folderRemove(r *folderRecord) error {
 	_ = sessionCommand("fusermount3", "-u", "-z", r.Mount).Run()
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "view")).Run()
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "mnt")).Run()
+	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-shadow", "view")).Run()
 	if r.RepoMount != "" {
 		_ = sessionCommand("fusermount3", "-u", "-z", r.RepoMount).Run()
 	}

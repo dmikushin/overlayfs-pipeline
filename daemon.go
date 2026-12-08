@@ -813,6 +813,8 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	// S5: folders' shadows, lost-store restore, reaper and ledger charges.
+	defer startFolderPass(ctx, cfg, self)
 	startRegistrationWatch(ctx, cfg)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
