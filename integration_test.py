@@ -1838,6 +1838,7 @@ def install_ships_fork_fuse(tmp):
         assert default == str(fuse), (default, str(fuse))
 
         # A worktree created through the installed release's client, without --fuse or $OVERLAYFS_PIPELINE_FUSE.
+        (Path(tmp) / 'wt').mkdir()
         f = WorktreeFixture(Path(tmp) / 'wt')
         env = {k: v for k, v in f.wenv.items() if k != 'OVERLAYFS_PIPELINE_FUSE'}
         r = subprocess.run([release / 'build-snapshotter', 'worktree', 'create', 'inst'], env=env, text=True, capture_output=True, cwd=f.user)
