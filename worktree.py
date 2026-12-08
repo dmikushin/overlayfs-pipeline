@@ -1460,7 +1460,7 @@ class Chain:
                  'store_losses': self.store_losses, 'project_state': self.project_state,
                  'test_free_bytes': self.test_free_bytes, 'worktrees_lost': self.worktrees_lost(),
                  'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes,
-                 'trash_bytes': {k: e['trash_bytes'] for k, e in self.registry().items() if 'trash_bytes' in e}}]
+                 'trash_bytes': self.trash_bytes()}]
 
     def worktrees_lost(self):
         """The caller's entries of this project in the service's list of lost
@@ -1482,8 +1482,10 @@ class Chain:
     def op_trashbytes(self, args):
         """The caller's report of its worktree NAME's trash bytes (apparent
         size, the unit of trash_max), the client event trash-bytes (which the
-        daemon's space ledger also consumes): recorded in the registry,
-        returned by info and list."""
+        daemon's space ledger also consumes): recorded in
+        <layers>/trash-bytes/<uid>-<name>.json, returned by info and list.
+        Never under the chain lock (gitstate GS-D: the owner's mounts pass
+        must not wait for it)."""
         try:
             n = int(args.bytes)
         except (TypeError, ValueError):
@@ -1492,17 +1494,26 @@ class Chain:
         if not 0 <= n <= fs.f_blocks * fs.f_frsize:
             raise WtError(f'trash-bytes: -bytes {n} is not a byte count of a trash on {self.mount_root} '
                           f'(0 .. {fs.f_blocks * fs.f_frsize}, the filesystem size)')
-        fd = self.lock()
-        try:
-            reg = self.registry()
-            key = f'{self.uid}/{args.name}'
-            if key not in reg:
-                raise WtError(f'trash-bytes: worktree {args.name} of uid {self.uid} is not registered')
-            reg[key].update(trash_bytes=n, trash_seen=datetime.datetime.now().isoformat(timespec='seconds'))
-            write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
-            return [reg[key]]
-        finally:
-            os.close(fd)
+        key = f'{self.uid}/{args.name}'
+        if key not in self.registry():
+            raise WtError(f'trash-bytes: worktree {args.name} of uid {self.uid} is not registered')
+        d = os.path.join(self.root, 'trash-bytes')
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        rec = {'trash_bytes': n, 'trash_seen': datetime.datetime.now().isoformat(timespec='seconds')}
+        write_json(os.path.join(d, f'{self.uid}-{args.name}.json'), rec, reserve=self.reserve)
+        return [{'uid': self.uid, 'name': args.name, **rec}]
+
+    def trash_bytes(self):
+        """{uid/name: bytes} the owners reported (op_trashbytes)."""
+        out, d = {}, os.path.join(self.root, 'trash-bytes')
+        for f in (os.listdir(d) if os.path.isdir(d) else []):
+            uid, _, name = f.removesuffix('.json').partition('-')
+            try:
+                with open(os.path.join(d, f)) as fh:
+                    out[f'{uid}/{name}'] = json.load(fh)['trash_bytes']
+            except (OSError, ValueError, KeyError):
+                continue
+        return out
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1653,8 +1664,7 @@ class Chain:
             raise WtError(f'worktree {name} of uid {self.uid} is registered on chain '
                           f'{held["chain"]}; unregister it first')
         reg = self.registry()
-        reg[key] = {**{k: v for k, v in reg.get(key, {}).items() if k in ('trash_bytes', 'trash_seen')},
-                    'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
+        reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
         if uppers:
             # Where the owner keeps this worktree's upper: its reaper pass
@@ -2035,10 +2045,11 @@ class Chain:
         """The registrations, from the service's record; with the trash bytes
         their owners reported (the registry, slice trash)."""
         chains = self.chains()
-        reg = self.registry()
+        reg, tb = self.registry(), self.trash_bytes()
         return [{'uid': e['uid'], 'name': e['name'], 'base': e.get('base'), 'chain': e.get('chain'),
                  'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', [])),
-                 **{f: reg[k][f] for f in ('trash_bytes', 'uppers') if f in reg.get(k, {})}}
+                 **({'uppers': reg[k]['uppers']} if 'uppers' in reg.get(k, {}) else {}),
+                 **({'trash_bytes': tb[k]} if k in tb else {})}
                 for k, e in sorted((self.inuse() or {}).items()) if not e.get('discovered')]
 
     def op_extend(self, args):
