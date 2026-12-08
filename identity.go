@@ -62,33 +62,111 @@ func printVersion() {
 // format 1.
 const stateFormatVersion = 1
 
-func formatVersionPath(cfg *Config) string { return filepath.Join(cfg.State, "format_version") }
+// stateMigrations[N] turns a state of format N into format N+1. A release
+// that raises stateFormatVersion adds the step from the previous format.
+// A step must be idempotent: the daemon records format N+1 only after the
+// step returned, so a daemon killed inside it runs it again at its next start.
+var stateMigrations = map[int]func(*Config) error{}
 
-// checkStateFormat refuses a state directory written in a format this
-// release does not know (a newer release's, or a damaged record), instead
-// of misreading it.
-func checkStateFormat(cfg *Config) (int, error) {
+func formatVersionPath(cfg *Config) string { return filepath.Join(cfg.State, "format_version") }
+func formatJournalPath(cfg *Config) string { return filepath.Join(cfg.State, "format_migrations.log") }
+func unsupportedFormat(found string) error {
+	commit, _ := releaseID()
+	return refusal{fmt.Errorf("state format %s is not supported by this release (%s reads format %d and migrates older ones at the daemon's start): "+
+		"activate a release that supports format %s", found, commit, stateFormatVersion, found)}
+}
+
+// readStateFormat returns the recorded format (1 when no record exists) and
+// whether a record exists; a record that is not a positive number is an
+// unsupported format.
+func readStateFormat(cfg *Config) (int, bool, error) {
 	data, err := os.ReadFile(formatVersionPath(cfg))
 	if errors.Is(err, os.ErrNotExist) {
-		return stateFormatVersion, nil
+		return 1, false, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("state format check: read %s: %w", formatVersionPath(cfg), err)
+		return 0, false, fmt.Errorf("state format: read %s: %w", formatVersionPath(cfg), err)
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	commit, _ := releaseID()
-	if err != nil || v != stateFormatVersion {
-		return 0, fmt.Errorf("state format check: %s records state format %s; release %s reads only format %d: refusing to read this state "+
-			"(it was written by another release: activate a release of that format)", formatVersionPath(cfg), strings.TrimSpace(string(data)), commit, stateFormatVersion)
+	text := strings.TrimSpace(string(data))
+	v, err := strconv.Atoi(text)
+	if err != nil || v < 1 {
+		return 0, true, unsupportedFormat(strconv.Quote(text))
+	}
+	return v, true, nil
+}
+
+// checkStateFormat is the check of every command but the daemon's: the state
+// must be in this release's format (an older one is migrated by the daemon
+// at its start, not by an operator command).
+func checkStateFormat(cfg *Config) (int, error) {
+	v, _, err := readStateFormat(cfg)
+	switch {
+	case err != nil:
+		return 0, err
+	case v > stateFormatVersion:
+		return v, unsupportedFormat(strconv.Itoa(v))
+	case v < stateFormatVersion:
+		return v, refusal{fmt.Errorf("state format %d predates this release's format %d: the daemon migrates it at its start", v, stateFormatVersion)}
 	}
 	return v, nil
 }
 
-func writeStateFormat(cfg *Config) error {
-	if _, err := os.Stat(formatVersionPath(cfg)); err == nil {
-		return nil
+// migrateState brings the state to this release's format at the daemon's
+// start (see migrateStateTo).
+func migrateState(cfg *Config) error {
+	return migrateStateTo(cfg, stateFormatVersion, stateMigrations)
+}
+
+// migrateStateTo runs the steps from the recorded format to target, one at
+// a time: each step is logged (audit log and <state>/format_migrations.log,
+// "from=N to=N+1 started|done") and the new format is recorded atomically
+// only after the step succeeded. A format newer than target, or one without
+// a step, is an unsupported format (a refusal), and nothing is changed.
+func migrateStateTo(cfg *Config, target int, steps map[int]func(*Config) error) error {
+	v, recorded, err := readStateFormat(cfg)
+	if err != nil {
+		return err
 	}
-	return writeAtomic(formatVersionPath(cfg), []byte(strconv.Itoa(stateFormatVersion)+"\n"))
+	if v > target {
+		return unsupportedFormat(strconv.Itoa(v))
+	}
+	for k := v; k < target; k++ {
+		if steps[k] == nil {
+			return unsupportedFormat(strconv.Itoa(v))
+		}
+	}
+	for ; v < target; v++ {
+		if err := journalFormat(cfg, v, "started"); err != nil {
+			return err
+		}
+		logger.Info("state format migration started", "from", v, "to", v+1)
+		if err := steps[v](cfg); err != nil {
+			_ = journalFormat(cfg, v, "failed: "+err.Error())
+			return fmt.Errorf("state format migration from %d to %d: %w", v, v+1, err)
+		}
+		if err := writeAtomic(formatVersionPath(cfg), []byte(strconv.Itoa(v+1)+"\n")); err != nil {
+			return fmt.Errorf("state format migration from %d to %d: record format %d: %w", v, v+1, v+1, err)
+		}
+		recorded = true
+		if err := journalFormat(cfg, v, "done"); err != nil {
+			return err
+		}
+		logger.Info("state format migrated", "from", v, "to", v+1)
+	}
+	if !recorded {
+		return writeAtomic(formatVersionPath(cfg), []byte(strconv.Itoa(v)+"\n"))
+	}
+	return nil
+}
+
+func journalFormat(cfg *Config, from int, what string) error {
+	f, err := os.OpenFile(formatJournalPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("state format journal: %w", err)
+	}
+	commit, _ := releaseID()
+	_, werr := fmt.Fprintf(f, "%s release=%s from=%d to=%d %s\n", time.Now().UTC().Format(time.RFC3339), commit, from, from+1, what)
+	return errors.Join(werr, f.Sync(), f.Close())
 }
 
 // daemonRecord is what the running daemon says about itself, in

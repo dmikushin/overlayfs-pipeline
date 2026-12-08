@@ -170,9 +170,6 @@ func loadConfig(path string) (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config loader: %s: %w", path, err)
 	}
-	if _, err := checkStateFormat(&cfg); err != nil {
-		return nil, err
-	}
 	return &cfg, nil
 }
 
@@ -375,7 +372,7 @@ func initPipeline(args []string) error {
 			return fmt.Errorf("init: create log directory: %w", err)
 		}
 	}
-	if err := writeStateFormat(&cfg); err != nil {
+	if err := migrateState(&cfg); err != nil { // a new state: records this release's format
 		return fmt.Errorf("init: %w", err)
 	}
 	// R7: the store's identity, compared by the daemon at every start.

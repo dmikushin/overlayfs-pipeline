@@ -236,6 +236,19 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return err
 	}
 	audit := setupLogging(cfg, command)
+	// The daemon migrates an older state at its start, or serves refusals;
+	// every other command needs the state in this release's format.
+	if command != "daemon" {
+		if found, ferr := checkStateFormat(cfg); ferr != nil {
+			if command == "status" {
+				commit, _ := releaseID()
+				fmt.Fprintf(clientStdout, "release=%s\nstate_format_version=%d\nstate_format_supported=%d\nstate_format_error=%s\n",
+					commit, found, stateFormatVersion, ferr)
+			}
+			audit.Close()
+			return ferr
+		}
+	}
 	defer func() {
 		// The final error goes to the audit log before it is closed: refusals
 		// (exit 75) and failures were otherwise visible only on the caller's

@@ -7911,14 +7911,21 @@ def hygiene_identity(tmp):
     assert s.get('state_format_version') == 1, s
     print(f'PASS: status reports release={s["release"]} daemon_pid={s["daemon_pid"]} uptime={s["daemon_uptime_seconds"]}s state_format_version=1', flush=True)
     d.stop()
+    journal = p.state / 'format_migrations.log'
+    assert not journal.exists(), 'a state already in this format was migrated'
     (p.state / 'format_version').write_text('2\n')
     r = subprocess.run([binary, 'status', '-config', p.config], capture_output=True, text=True, env=p.env)
-    assert r.returncode != 0 and 'state format 2;' in r.stderr and 'refusing' in r.stderr, (r.returncode, r.stderr[-400:])
-    with open(p.root / 'daemon2.err', 'w') as err:
-        r2 = subprocess.run([binary, 'daemon', '-config', p.config], stderr=err, env=p.env)
-    text = (p.root / 'daemon2.err').read_text()
-    assert r2.returncode != 0 and 'state format 2;' in text, (r2.returncode, text[-400:])
-    print('PASS: status and daemon refuse a state of format 2, naming the format', flush=True)
+    assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert 'state_format_version=2' in r.stdout and 'state_format_supported=1' in r.stdout and 'release=' in r.stdout, r.stdout
+    print('PASS: operator status on a state of format 2 exits 75, printing release and both formats', flush=True)
+    d = Daemon(p, binary)  # it must come up and listen, not exit
+    for args in (['status'], ['ps']):
+        r = d.client(*args)
+        assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (args, r.returncode, r.stderr[-400:])
+    assert d.proc.poll() is None, 'daemon exited on a state of format 2'
+    assert (p.state / 'format_version').read_text() == '2\n' and not journal.exists(), 'an unsupported state was changed'
+    d.stop()
+    print('PASS: the daemon on a state of format 2 stays up and answers every request with 75 naming the format; the state is untouched', flush=True)
 
 
 @scenario
@@ -7929,7 +7936,8 @@ def hygiene_unit_verifies_release(tmp):
     prefix = Path(tmp) / 'prefix'
     pre = [l.split('=', 1)[1] for l in unit.splitlines() if l.startswith('ExecStartPre=') and 'SHA256SUMS' in l]
     assert len(pre) == 1, f'no ExecStartPre verifying SHA256SUMS in the unit: {pre}'
-    argv = shlex.split(pre[0].lstrip('+-!@:').replace('@PREFIX@', str(prefix)))
+    argv = shlex.split(pre[0].lstrip('+-!@:').replace('@PREFIX@', str(prefix)).replace('@NAME@', 'svc'))
+    assert '$' not in pre[0] and '%' not in pre[0], 'systemd would expand $ or % in the command line'
     release = prefix / 'releases' / 'r1'
     release.mkdir(parents=True)
     (release / 'build-snapshotter').write_bytes(b'binary\n')
@@ -7939,7 +7947,8 @@ def hygiene_unit_verifies_release(tmp):
     assert r.returncode == 0, ('intact release refused', r.stdout, r.stderr)
     (release / 'build-snapshotter').write_bytes(b'modified\n')
     r = subprocess.run(argv, capture_output=True, text=True)
-    assert r.returncode != 0, 'a modified release passed the unit check'
+    assert r.returncode != 0 and 'refusing to start' in r.stderr and 'does not match its SHA256SUMS' in r.stderr \
+        and 'build-snapshotter: FAILED' in r.stdout + r.stderr, ('a modified release passed the unit check, or silently', r.stdout, r.stderr)
     print('PASS: the unit starts an intact release and refuses a modified one', flush=True)
 
 
