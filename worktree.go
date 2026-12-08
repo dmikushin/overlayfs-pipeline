@@ -68,7 +68,7 @@ func worktreeClient(args []string) error {
 	if err != nil {
 		return err
 	}
-	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self)
+	env := append(scrubEnv(os.Environ()), "BUILD_SNAPSHOTTER="+self)
 	return syscall.Exec("/usr/bin/python3", append([]string{"python3", script, "client"}, args...), env)
 }
 
@@ -123,13 +123,16 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		args = append(args, "--apply")
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
-	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
+	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.IdleReapHours, 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
-		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)))
+		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
+		// Test builds only: the free space worktree admission and import
+		// planning see (always empty in a release).
+		"WTP_TEST_FREE_BYTES="+testHookFile(cfg, "FREE_BYTES"))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
 	return cmd.Run()

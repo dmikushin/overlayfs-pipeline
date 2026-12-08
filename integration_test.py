@@ -8,6 +8,7 @@ a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
 import re
+import shlex
 import fcntl
 import json
 import os
@@ -25,6 +26,12 @@ import traceback
 import types
 
 binary = Path(sys.argv[1]).resolve(strict=True)
+# The scenarios drive test hooks: the binary must be the test build
+# (go build -tags testhooks); a release build has none (hooks_release.go).
+_version = subprocess.run([binary, '-version'], capture_output=True, text=True).stdout
+if 'testhooks=on' not in _version:
+    sys.exit(f'integration_test: {binary} is not a test build (-version: {_version.strip() or "none"}); '
+             'build it with `go build -tags testhooks`')
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
 # --via-daemon: every Pipeline runs `daemon` instead of `serve`, and its CLI
 # calls of the client commands go through the control socket.
@@ -4091,9 +4098,15 @@ class WorktreeFixture:
         self.git(u, 'commit', '-q', '-m', 'base')
         self.base = self.git(u, 'rev-parse', 'HEAD')
 
-    def wt(self, *args, check=True, env=None, cwd=None):
-        r = subprocess.run([self.bs, 'worktree', *args], env={**self.wenv, **(env or {})}, text=True,
-                           capture_output=True, cwd=cwd or self.user)
+    def wt(self, *args, check=True, env=None, cwd=None, hook_free=None):
+        if hook_free is not None:
+            set_free_bytes_hook(self, hook_free)
+        try:
+            r = subprocess.run([self.bs, 'worktree', *args], env={**self.wenv, **(env or {})}, text=True,
+                               capture_output=True, cwd=cwd or self.user)
+        finally:
+            if hook_free is not None:
+                set_free_bytes_hook(self, None)
         if check:
             assert r.returncode == 0, (args, r.returncode, r.stdout, r.stderr)
         return r
@@ -4982,8 +4995,7 @@ def review2_base_on_line_and_capacity(tmp):
         r = f.wt('import', str(m2), '--wt-config', str(cfg), '--dry-run')
         cap = json.loads(r.stdout.splitlines()[0])
         assert cap['lower_bytes'] >= 300_000 and cap['shortfall_bytes'] == 0, cap
-        r = f.wt('import', str(m2), '--wt-config', str(cfg), '--dry-run', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '1000'},
-                 check=False)
+        r = f.wt('import', str(m2), '--wt-config', str(cfg), '--dry-run', check=False, hook_free=1000)
         assert r.returncode == 75 and 'short by' in r.stderr, (r.returncode, r.stderr[-400:])
         print('PASS: the plan fails and names the shortfall when the new layers and uppers do not fit', flush=True)
     finally:
@@ -5551,8 +5563,7 @@ def review4_plan_prices_uncommitted(tmp):
         cfg, legacy = legacy_fixture(f)
         m1 = legacy_m(f, legacy, 'm1')
         (m1 / 'work.bin').write_bytes(os.urandom(300_000))
-        r = f.wt('import', str(m1), '--wt-config', str(cfg), '--dry-run', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '400000'},
-                 check=False)
+        r = f.wt('import', str(m1), '--wt-config', str(cfg), '--dry-run', check=False, hook_free=400000)
         assert r.returncode == 75 and 'short by' in r.stderr, (r.returncode, r.stdout[:300], r.stderr[-300:])
         print('PASS: 300 KB of uncommitted work does not fit 400 KB (layer file + upper): the plan says so', flush=True)
     finally:
@@ -6267,7 +6278,7 @@ def space_create_admission(tmp):
     """S3: worktree create is refused (75) when the worktree root's free space is under min_free_bytes, naming the free bytes and the remedy; nothing is left."""
     f = WorktreeFixture(tmp)
     try:
-        r = f.wt('create', 'nospace', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '1000'}, check=False)
+        r = f.wt('create', 'nospace', check=False, hook_free=1000)
         assert r.returncode == 75 and '1000 bytes free, under min_free_bytes' in r.stderr and 'reap' in r.stderr, (r.returncode, r.stderr[-300:])
         assert not f.path('nospace').exists() and 'nospace' not in {e['name'] for e in f.chain('list')}
         f.wt('create', 'space')
@@ -7853,6 +7864,100 @@ def harness_fixture_guard(tmp):
     # that it is gone, with its mount, is the property.
     assert r.returncode == 0 and not stale.exists(), (r.stdout[-300:], stale.exists())
     print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
+
+
+# ------------------------------------------------- hygiene: test hooks, identity, loud prerequisites
+def set_free_bytes_hook(f, value):
+    """The test build's FREE_BYTES hook: a file next to the fixture's disposable config
+    (hooks_test_build.go); None removes it."""
+    hook = Path(f.p.config).parent / 'test-hooks' / 'FREE_BYTES'
+    if value is None:
+        hook.unlink(missing_ok=True)
+    else:
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'{value}\n')
+
+
+@scenario
+def hygiene_client_env_admission(tmp):
+    """A client's OVERLAYFS_PIPELINE_TEST_FREE_BYTES (or any *_TEST_* variable) does not change
+    worktree admission: only the service's view of free space counts."""
+    f = WorktreeFixture(tmp)
+    try:
+        r = f.wt('create', 'envzero', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '0'}, check=False)
+        assert r.returncode == 0, ('a client environment changed admission', r.returncode, r.stderr[-300:])
+        print('PASS: create with OVERLAYFS_PIPELINE_TEST_FREE_BYTES=0 in the client environment is admitted', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def hygiene_identity(tmp):
+    """`-version` names commit and build date; status reports release, daemon pid, uptime and state
+    format version; a state with a future format version is refused, not misread."""
+    r = subprocess.run([binary, '-version'], capture_output=True, text=True)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    fields = dict(kv.split('=', 1) for kv in r.stdout.split()[1:])
+    assert re.fullmatch(r'[0-9a-f]{12}(\+dirty)?|unknown', fields.get('commit', '')) and fields.get('built'), r.stdout
+    assert fields.get('state_format') == '1', r.stdout
+    print(f'PASS: -version prints {r.stdout.strip()}', flush=True)
+    p = Pipeline(tmp)
+    assert (p.state / 'format_version').read_text().strip() == '1', 'init did not record the state format'
+    d = Daemon(p, binary)
+    s = json.loads(good(d.client('status', '-json')))
+    assert s.get('daemon_pid') == d.proc.pid, (s.get('daemon_pid'), d.proc.pid)
+    assert isinstance(s.get('daemon_uptime_seconds'), int) and s['daemon_uptime_seconds'] >= 0, s
+    assert s.get('release') == fields['commit'] and s.get('daemon_release') == fields['commit'], s
+    assert s.get('state_format_version') == 1, s
+    print(f'PASS: status reports release={s["release"]} daemon_pid={s["daemon_pid"]} uptime={s["daemon_uptime_seconds"]}s state_format_version=1', flush=True)
+    d.stop()
+    (p.state / 'format_version').write_text('2\n')
+    r = subprocess.run([binary, 'status', '-config', p.config], capture_output=True, text=True, env=p.env)
+    assert r.returncode != 0 and 'state format 2;' in r.stderr and 'refusing' in r.stderr, (r.returncode, r.stderr[-400:])
+    with open(p.root / 'daemon2.err', 'w') as err:
+        r2 = subprocess.run([binary, 'daemon', '-config', p.config], stderr=err, env=p.env)
+    text = (p.root / 'daemon2.err').read_text()
+    assert r2.returncode != 0 and 'state format 2;' in text, (r2.returncode, text[-400:])
+    print('PASS: status and daemon refuse a state of format 2, naming the format', flush=True)
+
+
+@scenario
+def hygiene_unit_verifies_release(tmp):
+    """The unit's ExecStartPre checks the release against SHA256SUMS: it passes on an intact
+    release and fails on a modified one."""
+    unit = (Path(__file__).resolve().parent / 'deploy/overlayfs-pipeline.service').read_text()
+    prefix = Path(tmp) / 'prefix'
+    pre = [l.split('=', 1)[1] for l in unit.splitlines() if l.startswith('ExecStartPre=') and 'SHA256SUMS' in l]
+    assert len(pre) == 1, f'no ExecStartPre verifying SHA256SUMS in the unit: {pre}'
+    argv = shlex.split(pre[0].lstrip('+-!@:').replace('@PREFIX@', str(prefix)))
+    release = prefix / 'releases' / 'r1'
+    release.mkdir(parents=True)
+    (release / 'build-snapshotter').write_bytes(b'binary\n')
+    subprocess.run(['sh', '-c', 'sha256sum build-snapshotter > SHA256SUMS'], cwd=release, check=True)
+    (prefix / 'current').symlink_to('releases/r1')
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode == 0, ('intact release refused', r.stdout, r.stderr)
+    (release / 'build-snapshotter').write_bytes(b'modified\n')
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode != 0, 'a modified release passed the unit check'
+    print('PASS: the unit starts an intact release and refuses a modified one', flush=True)
+
+
+@scenario
+def hygiene_selftest_missing_binary(tmp):
+    """tests/selftest-worktree-crossuid.sh with no built bs in TREE exits non-zero and names the
+    missing prerequisite, before it creates anything."""
+    tree = Path(tmp) / 'tree'
+    tree.mkdir()
+    (tree / 'worktree.py').write_text('')
+    (tree / 'worktree.py').chmod(0o755)
+    script = Path(__file__).resolve().parent / 'tests/selftest-worktree-crossuid.sh'
+    r = subprocess.run(['bash', script, tree], capture_output=True, text=True,
+                       env=dict(os.environ, XUID_FUSE_LOG=str(Path(tmp) / 'fuse.log')))
+    assert r.returncode != 0 and 'missing prerequisite' in r.stderr and str(tree / 'bs') in r.stderr, \
+        (r.returncode, r.stdout[-300:], r.stderr[-300:])
+    assert 'total=' not in r.stdout, r.stdout[-300:]
+    print(f'PASS: the selftest without a built bs exits {r.returncode}: {r.stderr.strip()}', flush=True)
 
 
 # Fixtures are directories this harness creates and must reclaim (engine goal

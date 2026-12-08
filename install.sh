@@ -71,6 +71,9 @@ else
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     trap '"${sudo[@]}" rm -rf "$stage"' EXIT
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
+    # The release's identity (build-snapshotter -version, status release=);
+    # a release build has no test hooks (no -tags testhooks).
+    ldflags="-X main.releaseCommit=$commit -X main.releaseDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     if (( ${#sudo[@]} )); then
         # Nothing of the caller's environment: a fixed PATH (no caller-
         # writable directory before the system's), root's own module cache
@@ -78,9 +81,9 @@ else
         # checksum database, root's own build cache.
         "${sudo[@]}" GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             GOMODCACHE="$prefix/.gomodcache" GOCACHE="$prefix/.gocache" \
-            sh -c 'cd "$1" && go mod download && go build -trimpath -o build-snapshotter .' build "$stage"
+            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o build-snapshotter .' build "$stage" "$ldflags"
     else
-        ( cd "$stage" && GO111MODULE=on go build -trimpath -o build-snapshotter . )
+        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter . )
     fi
     "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$stage/release"
     for file in "${files[@]}"; do

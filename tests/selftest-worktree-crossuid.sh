@@ -14,12 +14,18 @@
 # Prints PASS/FAIL lines and total=; exit 0 when all pass. Removes everything.
 set -u
 TREE=${1:?usage: selftest-worktree-crossuid.sh TREE}
+die() { echo "selftest-worktree-crossuid: $*" >&2; exit 2; }
 X=/dev/shm/overlayfs-pipeline-selftest-xuid
 S=overlayfs-pipeline-selftest-svc
 C=overlayfs-pipeline-selftest-cli
 G=overlayfs-pipeline-selftest
 LOG=${XUID_FUSE_LOG:-$HOME/scratch/overlayfs-pipeline/worktree/xuid-fuse.log}
 FUSE=${WT_TEST_FUSE:-$HOME/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs}
+# Every prerequisite before anything is created: a missing one is a failure
+# of the run, not a FAIL line among others.
+for f in "$TREE/bs" "$TREE/worktree.py" "$FUSE"; do
+    [[ -x $(readlink -f "$f") ]] || die "missing prerequisite $f (TREE needs a built bs and worktree.py; WT_TEST_FUSE or the default names fuse-overlayfs)"
+done
 R=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
 as() { local u=$1; shift; /usr/bin/sudo -n -u "$u" /usr/bin/env -i PATH=/usr/bin:/bin HOME=/tmp "$@"; }
 total=0 passed=0
@@ -34,13 +40,13 @@ cleanup() {
 }
 cleanup 2>/dev/null
 trap cleanup EXIT
-"${R[@]}" groupadd --system "$G"
-"${R[@]}" useradd --system --user-group -M -s /usr/bin/nologin -G "$G" "$S"
-"${R[@]}" useradd --system -M -s /usr/bin/nologin -g "$G" "$C"
-"${R[@]}" install -d -m 0755 "$X" "$X/bin"
-"${R[@]}" install -m 0755 "$TREE/bs" "$TREE/worktree.py" "$X/bin/"
-"${R[@]}" install -m 0755 "$(readlink -f "$FUSE")" "$X/bin/fuse-overlayfs"
-"${R[@]}" install -d -m 0755 -o "$S" "$X/svc"
+"${R[@]}" groupadd --system "$G" || die "groupadd $G failed"
+"${R[@]}" useradd --system --user-group -M -s /usr/bin/nologin -G "$G" "$S" || die "useradd $S failed"
+"${R[@]}" useradd --system -M -s /usr/bin/nologin -g "$G" "$C" || die "useradd $C failed"
+"${R[@]}" install -d -m 0755 "$X" "$X/bin" || die "install -d $X failed"
+"${R[@]}" install -m 0755 "$TREE/bs" "$TREE/worktree.py" "$X/bin/" || die "installing bs and worktree.py into $X/bin failed"
+"${R[@]}" install -m 0755 "$(readlink -f "$FUSE")" "$X/bin/fuse-overlayfs" || die "installing $FUSE into $X/bin failed"
+"${R[@]}" install -d -m 0755 -o "$S" "$X/svc" || die "install -d $X/svc failed"
 
 # The canonical repository, owned by the service and readable to the group.
 as "$S" git init -q --bare "$X/svc/p.git"

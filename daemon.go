@@ -273,6 +273,12 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
+	if err := writeStateFormat(cfg); err != nil {
+		return fmt.Errorf("daemon: record the state format: %w", err)
+	}
+	if err := writeDaemonRecord(cfg); err != nil {
+		return fmt.Errorf("daemon: write %s: %w", daemonRecordPath(cfg), err)
+	}
 	// R7: a lost store is recovered before any client is served.
 	if err := recoverStore(cfg); err != nil {
 		return fmt.Errorf("daemon: store recovery: %w", err)
@@ -562,7 +568,10 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	cmd := exec.Command(self, argv...)
 	// The worktree registry records who registered a worktree; the peer's
 	// uid comes from the kernel (SO_PEERCRED), never from the request.
-	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)))
+	cmd.Env = append(scrubEnv(os.Environ()), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)),
+		// status inside the request's PID namespace cannot see the daemon's
+		// pid; the daemon names itself.
+		daemonPIDEnv+"="+strconv.Itoa(os.Getpid()))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}

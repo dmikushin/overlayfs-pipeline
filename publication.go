@@ -143,10 +143,6 @@ func maintenanceIntervalElapsed(cfg *Config) bool {
 	return err != nil || time.Since(info.ModTime()) >= time.Duration(cfg.MaintenanceMinIntervalSeconds)*time.Second
 }
 
-// testFaultEnv injects failures at points tests cannot reach by timing:
-// "after-prepare" makes a successful Prepare look like a cancelled one.
-const testFaultEnv = "BUILD_SNAPSHOTTER_TEST_FAULT"
-
 func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	sn, closeConn, err := dial(cfg)
 	if err != nil {
@@ -245,8 +241,8 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	prepareCtx, cancelPrepare := context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())
 	mounts, err := sn.Prepare(prepareCtx, active, physical)
 	cancelPrepare()
-	if err == nil && os.Getenv(testFaultEnv) == "after-prepare" {
-		err = fmt.Errorf("injected fault after Prepare ($%s=after-prepare)", testFaultEnv)
+	if err == nil && testHook("FAULT") == "after-prepare" {
+		err = fmt.Errorf("injected fault after Prepare (test hook FAULT=after-prepare)")
 	}
 	maint.Close()
 	if err != nil {

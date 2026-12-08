@@ -19,6 +19,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	facts := map[string]any{
 		"config": cfg.path, "root": cfg.Root, "socket": cfg.Socket, "state": cfg.State, "view": cfg.View,
 	}
+	daemonFacts(cfg, facts)
 	head, err := readHead(cfg.State)
 	facts["head"] = head
 	if err != nil {
