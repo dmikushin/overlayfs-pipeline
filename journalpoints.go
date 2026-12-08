@@ -50,7 +50,11 @@ func journalPoints() []journalPoint {
 	add("store", envStore, []string{"worktree.py:Chain.add_layer"}, "build-renamed")
 	add("store", envStore, []string{"worktree.py:Chain.op_dedup"}, "dedup-created", "dedup-link")
 	add("store", envStore, []string{"worktree.py:Chain.op_gc"}, "gc-record", "gc-object")
-	add("store-recovery", envDaemon, []string{"storeloss.go:recoverStore"}, StoreRecoverySteps...)
+	add("store-boot", envDaemon, []string{"storeloss.go:resetBoot"}, "boot-reset", "boot-id")
+	add("store-adoption", envDaemon, []string{"storeloss.go:recoverStore"}, "adopt-marked", "adopted-id")
+	add("store-adoption", envDaemon, []string{"storeloss.go:checkAdoption"}, "adopt-recorded")
+	add("store-recovery", envDaemon, []string{"storeloss.go:recoverStore"}, "record", "reset", "quota", "id")
+	add("restore", envDaemon, []string{"storeloss.go:startRestore"}, RestoreKillPoints...)
 	return out
 }
 

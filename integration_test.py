@@ -7408,7 +7408,9 @@ TERMINAL_PHASES = {'committed', 'rolled-back', 'unimported'}
 # points (it reads its points from `journal-points`, never from a copy).
 KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_gc_and_unimport',
                 'reap': 'trash_bounds_and_safety', 'reap-restore': 'review_e2_orphan',
-                'store': 'review_store_kill_points', 'store-recovery': 'review_r7_recovery_kill_points'}
+                'store': 'review_store_kill_points', 'store-recovery': 'review_r7_recovery_kill_points',
+                'store-boot': 'review_r7_boot_reset', 'store-adoption': 'review_r7_loss_journal',
+                'restore': 'review_r7_restore_state_persists'}
 
 
 def journal_points():
@@ -9034,7 +9036,7 @@ def review_r7_loss_journal(tmp):
     assert len(two) == 2 and two[0] == first[0] and two[1]['time'] > two[0]['time'] \
         and two[1]['recorded_id'] != two[0]['recorded_id'], two
     print(f'PASS: two losses, two records: {two[0]["time"]} kept, {two[1]["time"]} appended', flush=True)
-    for step in ('record', 'reset', 'quota', 'id'):
+    for step in kill_points('store-recovery'):
         n = len(loss_records(f))
         lose_store(f, warms)
         killed_daemon(f, step)
@@ -9043,7 +9045,7 @@ def review_r7_loss_journal(tmp):
         assert len(loss_records(f)) == n + 1, (step, loss_records(f)[n:])
         assert (f.p.state / 'store-id').read_text() == (f.p.backend / '.store-id').read_text()
         print(f'PASS: killed at {step}: one record for the loss, recovered', flush=True)
-    for step in ('adopt-marked', 'adopt-recorded', None):
+    for step in [p for p in kill_points('store-adoption') if p != 'adopted-id'] + [None]:  # adopted-id: below
         n = len(loss_records(f))
         lose_store(f, warms)
         (f.p.state / 'store-id').unlink()
@@ -9175,7 +9177,8 @@ def review_r7_restore_state_persists(tmp):
     assert not state.exists()
     print('PASS: up ends the series; its state file is gone', flush=True)
     lose_store(f, warms)
-    killed_daemon(f, 'restore-started')
+    step, = kill_points('restore')
+    killed_daemon(f, step)
     # Restores run one at a time by project name, and the fixture's project p
     # restores too (restart policy unless-stopped is the default): the kill
     # point is reached in p's restore.
@@ -9225,7 +9228,7 @@ def review_r7_boot_reset(tmp):
     restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': 'first-start-boot'})
     assert len(left()) == 3, left()
     print('PASS: same boot: lease, mount point and admission counter kept', flush=True)
-    for i, step in enumerate((None, 'boot-reset', 'boot-id')):
+    for i, step in enumerate([None] + kill_points('store-boot')):
         boot = f'test-boot-{i}'
         dead_boot_entries()
         if step:
