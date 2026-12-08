@@ -558,8 +558,8 @@ func (l *lander) keepRejection(base, candidate string, verdict error) (string, e
 	name := filepath.Join(dir, fmt.Sprintf("%s-%s-%d.log", time.Now().UTC().Format("20060102T150405.000000000Z"), short, os.Getpid()))
 	l.verifyOutput.mu.Lock()
 	kept, dropped := l.verifyOutput.tail()
-	header := fmt.Sprintf("project: %s\ncandidate: %s\nbase: %s\nverify: %s\ntime: %s\ninvocation: %s\noutput: last %d bytes (%d earlier bytes dropped)\n\n",
-		l.name, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(kept), dropped)
+	header := fmt.Sprintf("project: %s\nrequest: %s\nticket: %s:%d\ncandidate: %s\nbase: %s\nverify: %s\ntime: %s\ninvocation: %s\noutput: last %d bytes (%d earlier bytes dropped)\n\n",
+		l.name, requestID, l.name, l.t.seq, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(kept), dropped)
 	body := append([]byte(header), kept...)
 	l.verifyOutput.mu.Unlock()
 	if err := os.WriteFile(name+".tmp", body, 0640); err != nil {

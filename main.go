@@ -55,8 +55,8 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   down      close the project's train and release its snapshots: down PROJECT (operator: -project P -purge also deletes it)
   ps        one line per project
   config    print the stored project file: config [PROJECT]
-  logs      audit records about a project: logs [-project P] (the last 200); logs REQUEST (every record and the transcript of one request)
-  explain   what happened to a request: explain REQUEST|COMMIT (who, when, phase, outcome, cause; a landing's ticket, candidate, base, snapshot)
+  logs      audit records about a project: logs [-project P] (the last 200); logs [-full-argv] REQUEST (every record and the transcript of one request)
+  explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT|TRAIN:TICKET (who, when, phase, outcome, cause; a landing's ticket, candidate, base, snapshot)
   land      land one commit on the project's published line: land -project P COMMIT [ARG...] (ARGs go to its verify script)
   exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
   project   print the project's canonical repository and published ref: project -project P
@@ -154,7 +154,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	var generation, commit, reason, output, input, expect, trainName string
-	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
+	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge, fullArgv bool
 	var protect stringList
 	var speculation, queueMax int
 	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry string
@@ -162,9 +162,12 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	switch command {
 	case "daemon":
 	case "explain":
+		flags.BoolVar(&fullArgv, "full-argv", false, "print the requests' full command lines (audited); default: command, project and argument count")
 	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
+		case "logs":
+			flags.BoolVar(&fullArgv, "full-argv", false, "logs REQUEST: keep the full command lines in the records (audited)")
 		case "wtchain":
 			flags.StringVar(&wtOp, "op", "", "operation: info ensure register unregister list gc verify extend compact")
 			flags.StringVar(&wtBase, "base", "", "commit of the canonical repository")
@@ -279,14 +282,14 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return showConfig(cfg, projectFlag)
 	case "logs":
 		if len(positional) == 1 && projectFlag == "" && requestIDPattern.MatchString(positional[0]) {
-			return logsOfRequest(cfg, positional[0])
+			return logsOfRequest(cfg, positional[0], fullArgv)
 		}
 		if len(positional) != 0 {
 			return usageError{errors.New("logs takes -project P (its last 200 records) or one request id (all its records and its transcript)")}
 		}
 		return logs(cfg, projectFlag)
 	case "explain":
-		return explain(cfg, positional)
+		return explain(cfg, positional, fullArgv)
 	case "head":
 		head, err := readHead(cfg.State)
 		if err == nil {

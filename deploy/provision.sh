@@ -117,11 +117,14 @@ if ! "${S[@]}" test -e "$config"; then
     say "config $config created"
 fi
 # A config from before the group-readable audit log keeps it under private/
-# (0700): it moves to $home/log, where the group reads it.
+# (0700): log_file moves to $home/log, where the group reads it; the old path
+# is kept as previous_log_file, whose history explain and logs still read
+# (the old files are neither moved nor deleted).
 "${S[@]}" python3 -c 'import json, os, sys
 p, new = sys.argv[1], sys.argv[2]
 c = json.load(open(p))
 if c.get("log_file", "").startswith(os.path.dirname(os.path.dirname(new)) + "/private/"):
+    c["previous_log_file"] = c["log_file"]
     c["log_file"] = new
     t = p + ".new"
     with open(t, "w") as f:

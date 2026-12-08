@@ -6244,11 +6244,17 @@ def explain_refused_landing(tmp):
     assert field(out, 'cause') == 'verify failed (exit status 1): cover: the change contains COVERFAIL', out
     assert field(out, 'phase') == 'verify' and field(out, 'base') == f.main() and field(out, 'ticket'), out
     assert field(out, 'verify_log').startswith(str(f.projects / 'p.rejected')), out
-    assert bad in field(out, 'command'), out
+    head = Path(field(out, 'verify_log')).read_text().partition('\n\n')[0]
+    ticket = field(out, 'ticket')
+    assert f'request: {rid}' in head and f'ticket: {ticket}' in head and f'candidate: {field(out, "candidate")}' in head \
+        and f'base: {field(out, "base")}' in head, head
+    by_ticket = explained(f, ticket)
+    assert by_ticket.startswith(f'ticket {ticket}: ') and any(line.startswith(rid) for line in by_ticket.splitlines()), by_ticket
+    assert field(out, 'command').startswith('land -project p ('), out
     by_commit = explained(f, bad)
     lines = [line for line in by_commit.splitlines() if line.startswith(rid)]
     assert len(lines) == 1 and '| rejected' in lines[0] and 'cause: verify failed (exit status 1): cover: the change contains COVERFAIL' in lines[0], by_commit
-    print('PASS: a rejected landing prints its request id first and in its refusal; explain by id and by commit names outcome and cause', flush=True)
+    print('PASS: a rejected landing prints its request id first and in its refusal; explain by id, commit and ticket names outcome and cause; the kept verify log names request and ticket', flush=True)
     # A refusal by the daemon itself carries the id too, and explains as refused with its cause.
     r = f.d.client('logs', '-bogus')
     assert r.returncode == 2 and 'daemon refused logs (request ' in r.stderr, r.stderr
@@ -6291,6 +6297,54 @@ def explain_published_landing(tmp):
     assert len(logs) > 200 and len(chatty) == 300 and chatty[-1] == 'chatty 300', (len(logs), len(chatty), logs[-3:])
     assert any(f'"request":"{rid}"' in line for line in logs), logs[:5]
     print(f'PASS: logs {rid} returns all {len(logs)} lines of a chatty build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def explain_redaction_and_history(tmp):
+    """I2 review of slice explain: command lines are redacted unless -full-argv (which is audited); logs of an exec
+    says its output is not retained; previous_log_file's history is read; a client killed mid-landing explains
+    as client gone."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', 'echo out; echo err >&2', 'arg0', 'token=SECRET-e2')
+    assert r.returncode == 0, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    assert 'SECRET-e2' not in out and field(out, 'command').startswith('exec -project p ('), out
+    logs = good(f.d.client('logs', rid))
+    assert 'SECRET-e2' not in logs, logs
+    assert "# the command's output went to the client and is not retained" in logs, logs
+    full = good(f.d.client('explain', '-full-argv', rid))
+    assert 'token=SECRET-e2' in field(full, 'command'), full
+    assert any(r.get('event') == 'full_argv' and r.get('subject') == rid for r in f.p.records()), 'no audit event for -full-argv'
+    print('PASS: explain and logs redact command lines; -full-argv shows them and is audited; logs of an exec says its output is not retained', flush=True)
+    # A log_file that moved: the old history stays readable through previous_log_file.
+    old = f.tmp / 'old-log' / 'audit.jsonl'
+    old.parent.mkdir()
+    old.write_text(json.dumps({'time': 't0', 'level': 'INFO', 'msg': 'client request started', 'op': 'daemon',
+                               'request': 'a0a0a0a0a0a0', 'peer_uid': 7, 'peer_pid': 8, 'argv': ['ps']}) + '\n'
+                   + json.dumps({'time': 't1', 'level': 'INFO', 'msg': 'client request finished', 'op': 'daemon',
+                                 'request': 'a0a0a0a0a0a0', 'exit': 0}) + '\n')
+    config = json.loads(Path(f.p.config).read_text())
+    config['previous_log_file'] = str(old)
+    Path(f.p.config).write_text(json.dumps(config))
+    out = explained(f, 'a0a0a0a0a0a0')
+    assert field(out, 'who') == 'uid 7 pid 8' and field(out, 'outcome') == 'succeeded (exit 0)', out
+    print('PASS: explain reads the history at previous_log_file', flush=True)
+    # A client killed while its landing waits on a gate.
+    lander = f.start(f.side('src/b.c', 'gone\n', 'client gone'), 'gate')
+    f.wait_started('gate', lander)
+    lander.kill()
+    lander.wait()
+    def gone():
+        return [r for r in f.p.records() if r.get('event') == 'client_gone']
+    wait_for(lambda: gone() and any(r.get('msg') == 'client request finished' and r.get('request') == gone()[0]['request']
+                                    for r in f.p.records()), 'no client_gone and finished record', 20)
+    out = explained(f, gone()[0]['request'])
+    assert field(out, 'outcome').startswith('cancelled: client gone') and 'client went away' in field(out, 'cause'), out
+    print('PASS: a client killed mid-landing explains as client gone, with the cause', flush=True)
+    f.open_gate('gate')
     f.d.stop()
 
 

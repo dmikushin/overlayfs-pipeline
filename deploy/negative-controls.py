@@ -47,7 +47,7 @@ MUTANTS = {
     'request_no_pdeathsig': ('supervisor.go', '\t\tPdeathsig:   syscall.SIGKILL,\n', '', ['review_s5_supervisor_killed']),
     'daemon_without_supervisor': ('daemon.go', '\targv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),\n\t\tself, req.Argv[0]',
                                   '\t_ = strconv.Itoa\n\targv := append([]string{req.Argv[0]', ['daemon_project']),
-    'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
+    'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
                            '', ['daemon_project']),
     # R6: daemon lifetime and limits.
     'no_shutdown_close': ('daemon.go', '\t\tfor conn := range conns {\n\t\t\tconn.Close()\n\t\t}\n', '', ['review_r6_daemon_lifetime']),
@@ -419,6 +419,12 @@ MUTANTS = {
     # Slice explain (I2): one request id, explain, logs of one request.
     'i2_explain_omits_cause': ('explain.go', '		line("cause", s.cause)\n', '', ['explain_refused_landing']),
     'i2_id_not_printed': ('ops.go', '			fmt.Fprintf(clientStderr, "build-snapshotter: request %s (explain: build-snapshotter explain %s)\\n", requestID, requestID)\n', '', ['explain_refused_landing', 'explain_published_landing']),
+    # Review of slice explain (gpt-5.6-sol E-1..E-5).
+    'e1_rejection_log_no_request': ('train.go', '"project: %s\\nrequest: %s\\nticket: %s:%d\\n', '"project: %s\\nrequest: %.0s\\nticket: %s:%d\\n', ['explain_refused_landing']),
+    'e2_argv_unredacted': ('explain.go', '	if full {\n		var words []string', '	if true {\n		var words []string', ['explain_redaction_and_history']),
+    'e3_exec_no_note': ('explain.go', '	if first == "exec" {', '	if false {', ['explain_redaction_and_history']),
+    'e4_previous_log_ignored': ('explain.go', '		bases = []string{cfg.PreviousLogFile, cfg.LogFile}', '		bases = []string{cfg.LogFile}', ['explain_redaction_and_history']),
+    'e5_client_gone_unrecorded': ('daemon.go', '"event", "client_gone", ', '', ['explain_redaction_and_history']),
 }
 
 

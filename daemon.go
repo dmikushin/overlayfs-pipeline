@@ -110,16 +110,16 @@ var requestSchemas = map[string]requestSchema{
 	"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	"ps":     {},
 	"config": {values: map[string]*regexp.Regexp{"project": projectName}},
-	"logs": {values: map[string]*regexp.Regexp{"project": projectName},
+	"logs": {bools: []string{"full-argv"}, values: map[string]*regexp.Regexp{"project": projectName},
 		positional: func(args []string) error {
 			if len(args) > 1 || len(args) == 1 && !requestIDPattern.MatchString(args[0]) {
 				return errors.New("takes at most one request id (12 hex digits)")
 			}
 			return nil
 		}},
-	"explain": {positional: func(args []string) error {
-		if len(args) != 1 || !(requestIDPattern.MatchString(args[0]) || oidPattern.MatchString(args[0])) {
-			return errors.New("takes one request id (12 hex digits) or one full commit id")
+	"explain": {bools: []string{"full-argv"}, positional: func(args []string) error {
+		if len(args) != 1 || !explainKey(args[0]) {
+			return errors.New("takes one request id (12 hex digits), one full commit id or one ticket TRAIN:N")
 		}
 		return nil
 	}},
@@ -621,7 +621,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	select {
 	case <-done:
 	case <-hangup:
-		log.Warn("client hung up; terminating its command", "argv", req.Argv, "child", cmd.Process.Pid)
+		log.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)
 		terminate(cfg, cmd, done)
 	case <-ctx.Done():
 		log.Warn("daemon stopping; terminating client command", "argv", req.Argv, "child", cmd.Process.Pid)

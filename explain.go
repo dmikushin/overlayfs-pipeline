@@ -210,11 +210,19 @@ func readAudit(cfg *Config, fn func(auditRecord)) error {
 	if cfg.LogFile == "" {
 		return errors.New("the config has no log_file")
 	}
+	// The history at previous_log_file (where the log was before log_file
+	// moved) comes first, then log_file's; each oldest rotation first.
 	var paths []string
-	for i := cfg.LogKeep; i >= 1; i-- {
-		paths = append(paths, fmt.Sprintf("%s.%d", cfg.LogFile, i))
+	bases := []string{cfg.LogFile}
+	if cfg.PreviousLogFile != "" && cfg.PreviousLogFile != cfg.LogFile {
+		bases = []string{cfg.PreviousLogFile, cfg.LogFile}
 	}
-	paths = append(paths, cfg.LogFile)
+	for _, base := range bases {
+		for i := cfg.LogKeep; i >= 1; i-- {
+			paths = append(paths, fmt.Sprintf("%s.%d", base, i))
+		}
+		paths = append(paths, base)
+	}
 	for _, path := range paths {
 		file, err := os.Open(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -242,16 +250,17 @@ func readAudit(cfg *Config, fn func(auditRecord)) error {
 
 // requestSummary is what explain reports about one request.
 type requestSummary struct {
-	id, who, start, end, command, phase, outcome, cause string
-	ticket, candidate, base, snapshot, verifyLog        string
-	exit                                                string
-	invocations                                         []string
-	records                                             int
+	id, who, start, end, phase, outcome, cause   string
+	argv                                         []string
+	ticket, candidate, base, snapshot, verifyLog string
+	exit                                         string
+	invocations                                  []string
+	records                                      int
 }
 
 func summarize(id string, records []auditRecord) requestSummary {
 	s := requestSummary{id: id, records: len(records)}
-	var lastError, rejected, refusedWhy string
+	var lastError, rejected, refusedWhy, clientGone string
 	published, finished := false, false
 	for _, r := range records {
 		msg := r.str("msg")
@@ -265,14 +274,16 @@ func summarize(id string, records []auditRecord) requestSummary {
 		if uid := r.str("peer_uid"); uid != "" && s.who == "" {
 			s.who = "uid " + uid + " pid " + r.str("peer_pid")
 		}
-		if argv, ok := r.fields["argv"].([]any); ok && s.command == "" {
-			var words []string
+		if argv, ok := r.fields["argv"].([]any); ok && s.argv == nil {
+			s.argv = []string{}
 			for _, a := range argv {
-				words = append(words, fmt.Sprint(a))
+				s.argv = append(s.argv, fmt.Sprint(a))
 			}
-			s.command = strings.Join(words, " ")
 		}
-		for key, dst := range map[string]*string{"ticket": &s.ticket, "candidate": &s.candidate, "base": &s.base, "verify_log": &s.verifyLog} {
+		if t := r.str("ticket"); t != "" && r.str("train") != "" {
+			s.ticket = r.str("train") + ":" + t
+		}
+		for key, dst := range map[string]*string{"candidate": &s.candidate, "base": &s.base, "verify_log": &s.verifyLog} {
 			if v := r.str(key); v != "" {
 				*dst = v
 			}
@@ -307,6 +318,8 @@ func summarize(id string, records []auditRecord) requestSummary {
 			if refusedWhy == "" {
 				refusedWhy = msg
 			}
+		case r.str("event") == "client_gone":
+			clientGone = "the client went away (its connection to the daemon closed) at " + r.str("time") + "; the daemon terminated the command"
 		case msg == "client request finished":
 			finished = true
 			s.exit = r.str("exit")
@@ -320,6 +333,8 @@ func summarize(id string, records []auditRecord) requestSummary {
 	switch {
 	case refusedWhy != "":
 		s.outcome, s.cause = "refused", refusedWhy
+	case clientGone != "":
+		s.outcome, s.cause = "cancelled: client gone", clientGone
 	case !finished:
 		s.outcome = "unfinished (no terminal record: running, or its daemon stopped)"
 		s.cause = lastError
@@ -340,13 +355,83 @@ func summarize(id string, records []auditRecord) requestSummary {
 	return s
 }
 
-// explain prints what happened to one request (by its id) or to every
-// request that carried a commit.
-func explain(cfg *Config, args []string) error {
-	if len(args) != 1 || !(requestIDPattern.MatchString(args[0]) || oidPattern.MatchString(args[0])) {
-		return usageError{errors.New("explain takes one request id (12 hex digits) or one full commit id")}
+// ticketPattern: TRAIN:N, a train's ticket (numbers restart per train).
+var ticketPattern = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,63}):([0-9]{1,20})$`)
+
+func explainKey(s string) bool {
+	return requestIDPattern.MatchString(s) || oidPattern.MatchString(s) || ticketPattern.MatchString(s)
+}
+
+// argvLimit bounds each argument shown by -full-argv.
+const argvLimit = 200
+
+// command shows a request's command line. By default only the command, its
+// project and the number of further arguments: an argument may be a secret
+// (a token on an exec command line) and the audit log is the group's to
+// read. full shows every argument, each truncated to argvLimit bytes.
+func command(argv []string, full bool) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	if full {
+		var words []string
+		for _, a := range argv {
+			if len(a) > argvLimit {
+				a = fmt.Sprintf("%s...(%d more bytes)", a[:argvLimit], len(a)-argvLimit)
+			}
+			words = append(words, a)
+		}
+		return strings.Join(words, " ")
+	}
+	out := argv[0]
+	rest := len(argv) - 1
+	if p := flagValue(argv[1:], "project"); p != "" {
+		out += " -project " + p
+		rest -= 2
+	}
+	return fmt.Sprintf("%s (%d more arguments; -full-argv shows them)", out, rest)
+}
+
+// redactRecord replaces the command lines in a raw record (argv, args) by
+// their counts unless full.
+func redactRecord(r auditRecord, full bool) string {
+	_, hasArgv := r.fields["argv"]
+	_, hasArgs := r.fields["args"]
+	if full || !hasArgv && !hasArgs {
+		return r.raw
+	}
+	for _, key := range []string{"argv", "args"} {
+		if list, ok := r.fields[key].([]any); ok {
+			var words []string
+			for _, a := range list {
+				words = append(words, fmt.Sprint(a))
+			}
+			if key == "argv" {
+				r.fields[key] = command(words, false)
+			} else {
+				r.fields[key] = fmt.Sprintf("(%d arguments; -full-argv shows them)", len(words))
+			}
+		}
+	}
+	data, err := json.Marshal(r.fields)
+	if err != nil {
+		return `{"error":"record not re-encoded"}`
+	}
+	return string(data)
+}
+
+// explain prints what happened to one request (by its id), or one line per
+// request that carried a commit or a ticket TRAIN:N.
+func explain(cfg *Config, args []string, full bool) error {
+	if len(args) != 1 || !explainKey(args[0]) {
+		return usageError{errors.New("explain takes one request id (12 hex digits), one full commit id or one ticket TRAIN:N")}
 	}
 	key := args[0]
+	if full {
+		// Who saw which command lines is itself on record.
+		auditLogger.Warn("full argv disclosed", "event", "full_argv", "subject", key)
+	}
+	ticket := ticketPattern.FindStringSubmatch(key)
 	byID := map[string][]auditRecord{}
 	var order, carried []string
 	err := readAudit(cfg, func(r auditRecord) {
@@ -358,7 +443,13 @@ func explain(cfg *Config, args []string) error {
 			order = append(order, id)
 		}
 		byID[id] = append(byID[id], r)
-		if len(key) > 12 && r.mentions(key) && !slices.Contains(carried, id) {
+		match := false
+		if ticket != nil {
+			match = r.str("train") == ticket[1] && r.str("ticket") == ticket[2]
+		} else if len(key) > 12 {
+			match = r.mentions(key)
+		}
+		if match && !slices.Contains(carried, id) {
 			carried = append(carried, id)
 		}
 	})
@@ -380,7 +471,7 @@ func explain(cfg *Config, args []string) error {
 		line("request", s.id)
 		line("who", s.who)
 		line("when", s.start+" .. "+s.end)
-		line("command", s.command)
+		line("command", command(s.argv, full))
 		line("phase", s.phase)
 		line("outcome", s.outcome)
 		line("cause", s.cause)
@@ -394,18 +485,22 @@ func explain(cfg *Config, args []string) error {
 		return nil
 	}
 	if len(carried) == 0 {
-		return fmt.Errorf("explain: no request in %s (rotated files included) carried commit %s", cfg.LogFile, key)
+		return fmt.Errorf("explain: no request in %s (rotated files included) carried %s", cfg.LogFile, key)
+	}
+	what := "commit"
+	if ticket != nil {
+		what = "ticket"
 	}
 	const screen = 20
 	if len(carried) > screen {
-		fmt.Fprintf(out, "commit %s: %d requests, the last %d shown\n", key, len(carried), screen)
+		fmt.Fprintf(out, "%s %s: %d requests, the last %d shown\n", what, key, len(carried), screen)
 		carried = carried[len(carried)-screen:]
 	} else {
-		fmt.Fprintf(out, "commit %s: %d requests\n", key, len(carried))
+		fmt.Fprintf(out, "%s %s: %d requests\n", what, key, len(carried))
 	}
 	for _, id := range carried {
 		s := summarize(id, byID[id])
-		fmt.Fprintf(out, "%s %s %s | %s | %s", id, s.start, s.who, s.command, s.outcome)
+		fmt.Fprintf(out, "%s %s %s | %s | %s", id, s.start, s.who, command(s.argv, full), s.outcome)
 		if s.cause != "" {
 			fmt.Fprintf(out, " | cause: %s", s.cause)
 		}
@@ -420,18 +515,30 @@ func explain(cfg *Config, args []string) error {
 	return nil
 }
 
-// logsOfRequest prints every audit record of one request, then its
-// transcript (what its client was shown), uncapped.
-func logsOfRequest(cfg *Config, id string) error {
+// logsOfRequest prints every audit record of one request (command lines
+// redacted unless full), then its transcript (what its client was shown on
+// stderr), uncapped.
+func logsOfRequest(cfg *Config, id string, full bool) error {
+	if full {
+		auditLogger.Warn("full argv disclosed", "event", "full_argv", "subject", id)
+	}
 	found := 0
+	var first string
 	err := readAudit(cfg, func(r auditRecord) {
 		if r.str("request") == id {
 			found++
-			fmt.Fprintln(clientStdout, r.raw)
+			if argv, ok := r.fields["argv"].([]any); ok && first == "" && len(argv) > 0 {
+				first = fmt.Sprint(argv[0])
+			}
+			fmt.Fprintln(clientStdout, redactRecord(r, full))
 		}
 	})
 	if err != nil {
 		return fmt.Errorf("logs: %w", err)
+	}
+	if first == "exec" {
+		// exec's command writes to the client's own descriptors directly.
+		fmt.Fprintln(clientStdout, "# the command's output went to the client and is not retained")
 	}
 	path := filepath.Join(requestsDir(cfg), id+".log")
 	file, terr := os.Open(path)
