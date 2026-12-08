@@ -1348,9 +1348,10 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 			reported <- code
 		}
 	}()
-	// H9: the supervisor's own exit is waited for at most
-	// supervisorExitGrace after the command's status is known (and at most
-	// request_timeout_seconds after a termination's SIGKILL): a leftover stuck in uninterruptible I/O keeps the
+	// H9: once the command's status is known the supervisor's own exit is
+	// waited for until only processes stuck in the kernel are left
+	// (awaitSupervisor; at most request_timeout_seconds after a
+	// termination's SIGKILL): a leftover stuck in uninterruptible I/O keeps the
 	// supervisor (the init of the request's PID namespace) from exiting,
 	// and the client is answered and the slot released without it; the
 	// supervisor is reaped whenever it ends.
@@ -1366,11 +1367,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		abandoned = !terminate(cfg, cmd, done)
 		code = 128 + int(syscall.SIGKILL)
 	case code = <-reported:
-		select {
-		case <-done:
-		case <-time.After(supervisorExitGrace):
-			abandoned = true
-		}
+		abandoned = !awaitSupervisor(cfg, cmd.Process.Pid, done)
 	}
 	signaled := ""
 	if abandoned {
@@ -1428,11 +1425,116 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 // active snapshot, the train discards its candidate) and kills what is left
 // after cleanup_timeout_seconds. Should the supervisor itself not finish in
 // that time plus a margin, it is killed.
-// supervisorExitGrace is how long the daemon waits for a request's
-// supervisor to exit once it has reported the command's status: everything
-// left of the request was SIGKILLed then, so only a process stuck in the
-// kernel can keep it longer.
-const supervisorExitGrace = 500 * time.Millisecond
+// awaitSupervisor waits for a request's supervisor once it has reported the
+// command's status. Everything left of the request was SIGKILLed then, and
+// the reply must not overtake its teardown ("nothing outlives the reply"),
+// however slow; only what is stuck in the kernel is not waited for: the
+// supervisor is abandoned when every process left in the request's PID
+// namespace has been stuck (D) or dead (Z) for two polls in a row, or after
+// cleanup_timeout_seconds + request_timeout_seconds in any case. Reports
+// whether the supervisor exited.
+func awaitSupervisor(cfg *Config, outer int, done chan struct{}) bool {
+	limit := time.After(cfg.cleanupTimeout() + cfg.fsTimeout())
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	stuckPolls := 0
+	for {
+		select {
+		case <-done:
+			return true
+		case <-limit:
+			return false
+		case <-poll.C:
+		}
+		if requestStuck(outer) {
+			stuckPolls++
+		} else {
+			stuckPolls = 0
+		}
+		if stuckPolls >= 2 {
+			return false
+		}
+	}
+}
+
+// requestStuck reports whether the request under the outer supervisor OUTER
+// has processes left besides its init and every one of their threads is in
+// uninterruptible sleep (D) or dead (Z, X).
+func requestStuck(outer int) bool {
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	pids := []int{}
+	inner := 0
+	for _, e := range procs {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		pids = append(pids, pid)
+		if inner == 0 && procPPID(pid) == outer {
+			inner = pid
+		}
+	}
+	if inner == 0 {
+		return false
+	}
+	ns, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", inner))
+	if err != nil {
+		return false
+	}
+	left := 0
+	for _, pid := range pids {
+		if pid == inner || pid == outer {
+			continue
+		}
+		if other, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", pid)); err != nil || other != ns {
+			continue
+		}
+		tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+		if err != nil {
+			continue // gone meanwhile
+		}
+		for _, t := range tasks {
+			switch procState(fmt.Sprintf("/proc/%d/task/%s/stat", pid, t.Name())) {
+			case 'D', 'Z', 'X', 0:
+			default:
+				return false
+			}
+		}
+		left++
+	}
+	return left > 0
+}
+
+// procStat returns the fields of a /proc stat file after the command name.
+func procStat(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	i := bytes.LastIndexByte(data, ')')
+	if i < 0 {
+		return nil
+	}
+	return strings.Fields(string(data[i+1:]))
+}
+
+func procState(path string) byte {
+	if f := procStat(path); len(f) > 0 && len(f[0]) > 0 {
+		return f[0][0]
+	}
+	return 0
+}
+
+func procPPID(pid int) int {
+	if f := procStat(fmt.Sprintf("/proc/%d/stat", pid)); len(f) > 1 {
+		ppid, _ := strconv.Atoi(f[1])
+		return ppid
+	}
+	return 0
+}
 
 // gateGrace is how long past its deadline a runtime gate may take to report
 // which of its steps did not finish, before the daemon answers without it.

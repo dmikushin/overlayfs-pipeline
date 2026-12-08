@@ -29,7 +29,7 @@ DEV=overlayfs-pipeline-selftest-hy3r-$$
 MNT=$W/$DEV-mnt
 IMG=$W/$DEV.img
 BOUND=2
-LIMIT_MS=3500 # bound + 0.5 s supervisor exit grace + 1 s slack
+LIMIT_MS=3500 # bound + 0.2 s two polls of the stuck check + slack
 passed=0 failed=0
 check() { # NAME CONDITION-RESULT DETAIL
   if [ "$2" = 0 ]; then echo "PASS: $1: $3"; passed=$((passed+1)); else echo "FAIL: $1: $3"; failed=$((failed+1)); fi
