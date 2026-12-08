@@ -434,6 +434,13 @@ MUTANTS = {
     'r4c_unimport_rechecks_moved_upper': ('worktree.py', "        if j['phase'] == 'unimport-mounting':\n", '        if False:\n', ['review_r4_import_kill_points']),
     'r4c_reclaim_not_marked': ('worktree.py', "            if not j.get('reclaiming'):\n", '            if False:\n', ['review_r4_import_kill_points']),
     'r4c_points_not_exported': ('journalpoints.go', '\t{"trash", []string{"worktree.py:Client.expire_trash"}, []string{"trash-expiring"}},\n', '', ['review_r4_client_kill_points']),
+    # R4 client, second round: settle killed in its own recovery, git-unreadable and held removes, orphan discard, fuse self-test.
+    'r4c_status_failure_is_clean': ('worktree.py', "                    raise WtError(f'remove of {name} waits: its worktree could not be checked for work ({e})') from None\n", "                    work = ''\n", ['review_r4_client_settle_kills']),
+    'r4c_holder_ignored': ('worktree.py', "            work = self.holders(wt)\n            if not work and not j.get('discard'):", "            work = []\n            if not work and not j.get('discard'):", ['review_r4_client_settle_kills']),
+    'r4c_orphan_discard_not_finished': ('worktree.py', "        if j['phase'] == 'discarding':\n", '        if False:\n', ['review_r4_client_settle_kills']),
+    'r4c_orphan_listed_while_discarding': ('worktree.py', '                      and not self.discarding(os.path.join(self.uppers, n)))', '                      )', ['review_r4_client_settle_kills']),
+    'r4c_selftest_not_swept': ('worktree.py', '        done = self.sweep_selftests()\n', '        done = []\n', ['review_r4_client_settle_kills']),
+    'r4c_stray_rollback_not_settled': ('worktree.py', '                    out.append(self.recover_import(name))\n', '                    pass\n', ['review_r4_client_settle_kills']),
 }
 
 

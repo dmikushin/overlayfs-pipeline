@@ -85,4 +85,9 @@ var clientKillPoints = []struct {
 	{"reap", []string{"worktree.py:Client.frozen_unfinished_work"}, []string{"reaping-view"}},
 	{"undelete", []string{"worktree.py:Client.undelete", "worktree.py:Client.copy_rest"}, []string{"undelete-journaled", "undelete-partial", "undelete-written"}},
 	{"trash", []string{"worktree.py:Client.expire_trash"}, []string{"trash-expiring"}},
+	{"settle", []string{"worktree.py:Client.undo_create", "worktree.py:Client.settle_rechain"}, []string{"create-undo-pruned", "create-undo-unregistered", "rechain-settle-switched", "rechain-settle-released"}},
+	{"orphan-discard", []string{"worktree.py:Client.discard_orphan"}, []string{"orphan-discard-marked", "orphan-discard-deleted"}},
+	{"fuse-selftest", []string{"worktree.py:Client.fuse_selftest"}, []string{"fuse-selftest-mounted"}},
+	{"stray", []string{"worktree.py:Client.clear_mountpoint"}, []string{"stray-moved"}},
+	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
 }

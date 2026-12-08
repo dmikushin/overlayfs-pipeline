@@ -116,6 +116,13 @@ CLIENT_KILL_POINTS = {
     'reap': ('reaping-view',),
     'undelete': ('undelete-journaled', 'undelete-partial', 'undelete-written'),
     'trash': ('trash-expiring',),
+    # Inside settle itself (a pass killed while it recovers); settle's
+    # completion of a remove passes the remove-* points of finish_remove.
+    'settle': ('create-undo-pruned', 'create-undo-unregistered', 'rechain-settle-switched', 'rechain-settle-released'),
+    'orphan-discard': ('orphan-discard-marked', 'orphan-discard-deleted'),
+    'fuse-selftest': ('fuse-selftest-mounted',),
+    'stray': ('stray-moved',),
+    'recover': ('recover-unregistered', 'recover-ensured'),
 }
 
 
@@ -1497,7 +1504,16 @@ class Client:
         shows; copy what is needed out of them, then delete them."""
         if not os.path.isdir(self.uppers):
             return []
-        return sorted(n for n in os.listdir(self.uppers) if '.orphan-' in n and os.path.isdir(os.path.join(self.uppers, n)))
+        return sorted(n for n in os.listdir(self.uppers) if '.orphan-' in n and os.path.isdir(os.path.join(self.uppers, n))
+                      and not self.discarding(os.path.join(self.uppers, n)))
+
+    @staticmethod
+    def discarding(path):
+        try:
+            with open(f'{path}.reaping.json') as f:
+                return json.load(f).get('phase') == 'discarding'
+        except (OSError, ValueError):
+            return False
 
     def fetch_published(self):
         """The published line's objects into the user's repository (FETCH_HEAD, as `land` does)."""
@@ -1549,7 +1565,9 @@ class Client:
         marker = os.path.join(self.uppers, f'.fuse-selftest-{key}')
         if os.path.exists(marker):
             return exe
-        root = tempfile.mkdtemp(prefix='.fuse-selftest.', dir=self.uppers)
+        # Owner in the name: a run killed outright leaves this directory (and
+        # maybe its mount); settle sweeps it once its process is gone (R4).
+        root = tempfile.mkdtemp(prefix=f'.fuse-selftest.{os.getpid()}-{proc_start(os.getpid())}.', dir=self.uppers)
         resurrected = []
         try:
             for d in ('low/d', 'up', 'work', 'm'):
@@ -1562,6 +1580,7 @@ class Client:
             os.makedirs(f'{root}/trash')
             run_fuse(exe, [f'{root}/low'], f'{root}/up', f'{root}/work', f'{root}/m', f'{root}/fuse.log',
                      threads=FUSE_THREADS, protect=['.git'], trash=f'{root}/trash')
+            kill_at('fuse-selftest-mounted')
             try:
                 for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):
                     with open(os.path.join(d, 't'), 'w') as f:
@@ -1815,10 +1834,12 @@ class Client:
             self.git('worktree', 'unlock', wt, check=False)
             self.git('worktree', 'remove', '--force', wt, check=False)
         self.git('worktree', 'prune', check=False)
+        kill_at('create-undo-pruned')
         shutil.rmtree(upper, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', name=name)
+        kill_at('create-undo-unregistered')
         journal = self.op_journal(name, 'creating')
         if os.path.exists(journal):
             os.remove(journal)
@@ -2044,10 +2065,16 @@ class Client:
         if orphan not in self.orphans():
             raise WtError(f'no orphaned upper {orphan!r} (worktree ls lists them)')
         path = os.path.join(self.uppers, orphan)
-        shutil.rmtree(path)
         journal = f'{path}.reaping.json'
-        if os.path.exists(journal):
-            os.remove(journal)
+        # R4: the decision is recorded first (phase discarding); a discard a
+        # crash cut short is finished by restore_reaping in the next pass,
+        # and the half-deleted orphan is no longer listed meanwhile.
+        j = json.load(open(journal)) if os.path.exists(journal) else {'name': orphan.split('.orphan-')[0], 'aside': path}
+        write_json(journal, {**j, 'phase': 'discarding', 'orphan': path})
+        kill_at('orphan-discard-marked')
+        shutil.rmtree(path)
+        kill_at('orphan-discard-deleted')
+        os.remove(journal)
         self.audit('orphan-discarded', orphan=orphan)
 
     @holding_name_lock(60)
@@ -2477,7 +2504,7 @@ class Client:
                 self.name_unlock(name)
         return done
 
-    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting')
+    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move')
 
     def unsettled(self):
         """Names with a record of an operation a crash may have interrupted:
@@ -2505,7 +2532,7 @@ class Client:
         first by every mount-watcher and reaper pass (under the reaper lock);
         an operation whose name lock is held is still running and is left for
         the next pass.  Returns what it did."""
-        done = []
+        done = self.sweep_selftests()
         for name in self.unsettled():
             try:
                 self.name_lock(name, 0)
@@ -2520,6 +2547,24 @@ class Client:
                 self.name_unlock(name)
             self.audit('settle', **entry)
             done.append(entry)
+        return done
+
+    def sweep_selftests(self):
+        """fuse_selftest directories whose process is gone (killed outright:
+        its finally never ran), with their mount: removed."""
+        done = []
+        if not os.path.isdir(self.uppers):
+            return done
+        for e in os.listdir(self.uppers):
+            m = re.match(r'^\.fuse-selftest\.(\d+)-(\d+|None)\.', e)
+            if not m or proc_start(int(m.group(1))) == (int(m.group(2)) if m.group(2) != 'None' else None):
+                continue
+            root = os.path.join(self.uppers, e)
+            if self.mount_state(f'{root}/m') != 'absent':
+                subprocess.run(['fusermount3', '-u', '-z', f'{root}/m'], capture_output=True)
+            shutil.rmtree(root, ignore_errors=True)
+            done.append({'name': None, 'action': 'settle', 'settled': f'swept {e} (its fuse self-test process is gone)'})
+            self.audit('settle', **done[-1])
         return done
 
     def settle_name(self, name):
@@ -2542,6 +2587,9 @@ class Client:
             j = self.read_op(name, 'undeleting')
             if j is not None:
                 out.append(self.settle_undelete(name, j))
+            j = self.read_op(name, 'stray-move')
+            if j is not None:
+                out.append(self.settle_stray(name, j))
             if os.path.exists(self.journal_path(name)):
                 j = self.journal(name)
                 if j['phase'] not in ('committed', 'rolled-back', 'unimported'):
@@ -2574,7 +2622,13 @@ class Client:
         if state == 'mounted':
             work = self.holders(wt)
             if not work and not j.get('discard'):
-                work = self.git('status', '--porcelain', cwd=wt, check=False) or self.unfinished_work(wt)
+                try:
+                    # A status git could not produce is never "clean": the
+                    # worktree is kept and the next pass decides again.
+                    self.git('rev-parse', '--verify', 'HEAD', cwd=wt)
+                    work = self.git('status', '--porcelain', cwd=wt) or self.unfinished_work(wt)
+                except Exception as e:
+                    raise WtError(f'remove of {name} waits: its worktree could not be checked for work ({e})') from None
             if work:
                 admin, locked = self.registration(wt)
                 if admin is not None and not locked:
@@ -2586,6 +2640,7 @@ class Client:
             p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
             if p.returncode:
                 raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
+        kill_at('remove-unmounted')
         self.finish_remove(name)
         self.audit('remove', name=name, discard=j.get('discard'), settled=True)
         return 'remove completed'
@@ -2606,6 +2661,7 @@ class Client:
         if m is not None and (j['phase'] == 'switching' or served_new):
             if f'{name}.rechain' in mine:
                 self.svc('switch', name=name)
+            kill_at('rechain-settle-switched')
             m.update(chain=j['chain'], lowers=j['lowers'])
             self.write_meta(name, m)
             os.remove(self.op_journal(name, 'rechaining'))
@@ -2613,6 +2669,7 @@ class Client:
             return f'rechain completed onto {j["chain"]} (was {j["phase"]})'
         if f'{name}.rechain' in mine:
             self.svc('unregister', name=name + '.rechain')
+        kill_at('rechain-settle-released')
         os.remove(self.op_journal(name, 'rechaining'))
         return f'rechain rolled back (was {j["phase"]}); stays on {m and m["chain"]}'
 
@@ -2638,6 +2695,13 @@ class Client:
             self.detach_and_wait(view)
         if os.path.isdir(view) and not os.listdir(view):
             os.rmdir(view)
+        if j['phase'] == 'discarding':
+            # The owner's discard of a parked orphan, cut short (R4).
+            shutil.rmtree(j['orphan'], ignore_errors=True)
+            os.remove(os.path.join(self.uppers, e))
+            done.append({'name': name, 'action': 'restore', 'restored': f'discard of {os.path.basename(j["orphan"])} completed'})
+            self.audit('orphan-discarded', orphan=os.path.basename(j['orphan']), settled=True)
+            return done
         if j['phase'] == 'parked':
             # The journal stays with its orphan until `worktree orphan-discard`.
             # A park a crash interrupted (journal written, upper not moved
@@ -2909,8 +2973,12 @@ class Client:
         if not all(os.path.exists(l + '.json') for l in m['lowers']):
             # The chain is gone (never while registered; an operator may have
             # removed it): another chain of the same commit gives the same view.
+            # Idempotent (R4): killed after either step, the next watcher
+            # pass finds the lowers still missing from meta and repeats both.
             self.svc('unregister', name=name)
+            kill_at('recover-unregistered')
             chain = self.svc('ensure', base=m['base'], name=name)[0]
+            kill_at('recover-ensured')
             m.update(chain=chain['chain'], lowers=chain['lowers'])
             self.write_meta(name, m)
         if state == 'stale':
@@ -3673,16 +3741,66 @@ class Client:
         for n in stray:
             src = os.path.join(wt, n)
             if into_upper and not os.path.lexists(os.path.join(into_upper, n)):
-                shutil.move(src, os.path.join(into_upper, n))
+                self.move_stray(j['name'], src, os.path.join(into_upper, n))
                 moved.append(f'{n} -> the worktree')
             else:
                 os.makedirs(keep, mode=0o700, exist_ok=True)
-                shutil.move(src, os.path.join(keep, n))
+                self.move_stray(j['name'], src, os.path.join(keep, n))
                 moved.append(f'{n} -> {keep}')
+            kill_at('stray-moved')
         print(f'worktree: {wt} held {len(stray)} entries written while it was unmounted: {moved}', file=sys.stderr)
         self.audit('stray-entries', name=j['name'], moved=moved)
         j.setdefault('stray', []).extend(moved)
         return moved
+
+    def move_stray(self, name, src, dst):
+        """Move one stray entry: a rename on one filesystem (atomic: a kill
+        leaves it moved or not).  Across filesystems it is copied to
+        <dst>.stray-part, recorded in uppers/<name>.stray-move.json, renamed
+        into place, then the source deleted; settle_stray finishes or drops a
+        move a crash cut short (R4)."""
+        try:
+            os.rename(src, dst)
+            return
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+        part = dst + '.stray-part'
+        rec = self.op_journal(name, 'stray-move')
+        write_json(rec, {'name': name, 'src': src, 'dst': dst, 'part': part, 'phase': 'copying'})
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, part, symlinks=True)
+        else:
+            shutil.copy2(src, part, follow_symlinks=False)
+        write_json(rec, {'name': name, 'src': src, 'dst': dst, 'part': part, 'phase': 'copied'})
+        os.rename(part, dst)
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.rmtree(src)
+        else:
+            os.remove(src)
+        os.remove(rec)
+
+    def settle_stray(self, name, j):
+        """A cross-filesystem stray move a crash cut short: before the copy
+        was complete the partial copy goes (the source is intact); after it,
+        the copy is put in place and the source deleted."""
+        if j['phase'] == 'copying':
+            if os.path.isdir(j['part']) and not os.path.islink(j['part']):
+                shutil.rmtree(j['part'])
+            elif os.path.lexists(j['part']):
+                os.remove(j['part'])
+            result = f'stray move of {j["src"]} dropped (copy incomplete; the source stays)'
+        else:
+            if os.path.lexists(j['part']) and not os.path.lexists(j['dst']):
+                os.rename(j['part'], j['dst'])
+            if os.path.isdir(j['src']) and not os.path.islink(j['src']):
+                shutil.rmtree(j['src'])
+            elif os.path.lexists(j['src']):
+                os.remove(j['src'])
+            result = f'stray move of {j["src"]} to {j["dst"]} completed'
+        os.remove(self.op_journal(name, 'stray-move'))
+        self.audit('stray-entries', name=name, settled=result)
+        return result
 
     def rollback(self, j, reason):
         """Undo an import that has not reached 'mounted' (before that the new
