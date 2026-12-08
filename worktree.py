@@ -2591,25 +2591,26 @@ class Client:
         return 'remove completed'
 
     def settle_rechain(self, name, j):
-        """A rechain a crash interrupted.  From 'switching' on (git state
-        verified on the new chain) it goes forward: the switch, then meta on
-        the new chain.  Before that it goes back: the held NAME.rechain is
-        released and a mount on the new lowers is replaced by the old ones."""
-        wt, upper_dir = self.wt_path(name), self.upper_dir(name)
+        """A rechain a crash interrupted.  It goes forward (the switch, then
+        meta on the new chain) from 'switching' on, and when the worktree is
+        already served by the new lowers (killed after the remount: the served
+        paths were verified identical before it; swapping back would need a
+        detach, which a holder blocks).  Otherwise it goes back: the held
+        NAME.rechain is released; the old lowers are what meta names, and the
+        watcher mounts them when the mount is gone."""
+        wt = self.wt_path(name)
         m = self.meta(name)
-        mine = {e['name']: e for e in self.svc('list') if e['uid'] == os.getuid()}
-        if m is not None and j['phase'] == 'switching':
+        mine = {e['name'] for e in self.svc('list') if e['uid'] == os.getuid()}
+        served_new = bool(j.get('lowers')) and self.mount_state(wt) == 'mounted' and \
+            self.mounted_lowers(wt) == j['lowers']
+        if m is not None and (j['phase'] == 'switching' or served_new):
             if f'{name}.rechain' in mine:
                 self.svc('switch', name=name)
             m.update(chain=j['chain'], lowers=j['lowers'])
             self.write_meta(name, m)
             os.remove(self.op_journal(name, 'rechaining'))
-            return f'rechain completed onto {j["chain"]}'
-        if m is not None and j.get('lowers') and self.mount_state(wt) != 'absent' and \
-                self.mounted_lowers(wt) != m['lowers']:
-            self.detach_and_wait(wt)
-            self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
-            self.mount(wt, m['lowers'], upper_dir)
+            self.audit('rechain', name=name, old_chain=j['old_chain'], chain=j['chain'], settled=True)
+            return f'rechain completed onto {j["chain"]} (was {j["phase"]})'
         if f'{name}.rechain' in mine:
             self.svc('unregister', name=name + '.rechain')
         os.remove(self.op_journal(name, 'rechaining'))

@@ -7981,10 +7981,17 @@ def review_r4_client_kill_points(tmp):
             f.publish(lambda u: (u / f'h{i}.bin').write_bytes(os.urandom(2 << 20)), f'h{i}')
             assert f.chain('compact')[0]['compacted'], point
             r4_killed(f.wt('remount', n, '--rechain', env={'WT_TEST_KILL_AT': point}, check=False), point)
-            got = r4_terminal(f, n, r4_auto_passes(f))
-            assert got == 'present', (point, got)
-            lowers = json.loads((f.uppers / n / 'meta.json').read_text())['lowers']
-            assert wt.Client.mounted_lowers(str(f.path(n))) == lowers, (point, 'mount and meta disagree')
+            # Held while the passes run: the reaper's own rechain (which
+            # needs it unheld) cannot mask what settle left.
+            holder = subprocess.Popen(['sleep', '600'], cwd=f.path(n))
+            try:
+                got = r4_terminal(f, n, r4_auto_passes(f))
+                assert got == 'present', (point, got)
+                lowers = json.loads((f.uppers / n / 'meta.json').read_text())['lowers']
+                assert wt.Client.mounted_lowers(str(f.path(n))) == lowers, (point, 'mount and meta disagree')
+            finally:
+                holder.kill()
+                holder.wait()
             f.wt('remove', n, '--discard')
             covered.add(point)
             print(f'PASS: rechain killed at {point}: one chain, meta, registry and mount agree; nothing held', flush=True)
