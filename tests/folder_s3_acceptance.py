@@ -154,6 +154,10 @@ def main_tests(e):
     cfg_after = e.root("cat", os.path.join(rec["repo"], "config")).stdout
     check("s3_engine_git_ignores_planted_filter", r.returncode == 0 and not ran and "evil" not in cfg_after,
           "rechain rc=%d filter_ran=%s config_has_evil=%s err=%r" % (r.returncode, ran, "evil" in cfg_after, r.stderr[-400:]))
+    # The git mount leaves whiteouts in the repository for names the agent's git removed (lock files);
+    # the engine removes them before its own git runs, which would otherwise fail on O_EXCL.
+    wh = e.root("find", rec["repo"], "-type", "c").stdout.split()
+    check("s3_repo_no_whiteouts_after_engine_run", wh == [], str(wh))
     # 9. The owner's repository is untouched by all of it.
     owner_after = owner_repo_state(e)
     check("s3_owner_repo_untouched", owner_before == owner_after, "%s -> %s" % (owner_before, owner_after))

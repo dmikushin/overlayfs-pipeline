@@ -98,6 +98,18 @@ func sanitizeFolderRepo(repo, emptyHooks string) error {
 		if d.Type()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("folder repository %s: %s is a symbolic link; the engine refuses to run git on it", repo, path)
 		}
+		// The git mount's fork leaves a whiteout (a 0/0 character device)
+		// for every name removed through it, though its lower is empty
+		// (measured: config.lock, packed-refs.lock, AUTO_MERGE.lock after an
+		// agent's git run); engine-side git would then fail O_EXCL on the
+		// lock. Over an empty lower a whiteout hides nothing: removed.
+		if d.Type()&fs.ModeCharDevice != 0 {
+			if info, err := d.Info(); err == nil && isWhiteout(info) {
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+			}
+		}
 		return nil
 	})
 }

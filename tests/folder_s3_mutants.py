@@ -36,6 +36,7 @@ MUTANTS = {
                            MAIN, "s3_socket_mode"),
     "release_keeps_repo": ([("folder.go", "for _, dir := range []string{r.Repo + \".tmp\", r.Repo, r.repoWork()} {",
                              "for _, dir := range []string{} {")], MAIN, "s3_release_removes_repo"),
+    "whiteouts_kept": ([("folder_repo.go", "		if d.Type()&fs.ModeCharDevice != 0 {", "		if false {")], MAIN, "s3_repo_no_whiteouts_after_engine_run"),
     "no_create_recovery": ([("folder.go", "		if err := recoverCreate(ctx, cfg, cid); err != nil {", "		if err := error(nil); err != nil {")],
                            KILL, "kill_create_folder-create-view"),
 }
