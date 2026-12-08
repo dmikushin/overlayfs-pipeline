@@ -329,15 +329,27 @@ def admission_locking_and_pause(tmp):
     print('PASS: maintenance lock wait is bounded; refusal names holder pid; released lock admits', flush=True)
 
     good(p.build('echo c > c', '-generation', p.head(), '-commit', 'side'))
-    r = p.build('test -f c', '-generation', 'side')  # 'side' is no root; the admission sweep must keep it
+    finished = p.log.read_text().count('"msg":"sweep finished"')
+    # 'side' is no root; the background sweep this admission asks for runs
+    # while the build holds its parent pinned, and must keep it.
+    # The build sleeps 2 s (the sweep takes well under that) and cannot see
+    # the host's files, so the overlap is checked from the log afterwards.
+    r = p.build('sleep 2; test -f c', '-generation', 'side')
     good(r)
+    assert p.log.read_text().count('"msg":"sweep finished"') > finished, 'no background sweep ran during the build'
     assert 'automatic maintenance' in r.stderr and 'side' in p.names(), r.stderr
-    print('PASS: the sweep run by admission keeps the build\'s own non-root -generation parent', flush=True)
+    print('PASS: the background sweep an admission asks for keeps the build\'s own non-root -generation parent', flush=True)
 
-    r = p.build('test -f a', '-protect', 'no-such-root')
-    good(r)
-    assert 'automatic maintenance failed' in r.stderr and 'no-such-root' in r.stderr, r.stderr
-    print('PASS: failing automatic sweep is logged and does not block admission', flush=True)
+    head = (p.state / 'head').read_text()
+    (p.state / 'head').write_text('no-such-root\n')
+    try:
+        r = p.build('test -f a', '-generation', head.strip())
+        good(r)
+        wait_for(lambda: 'automatic maintenance failed' in p.serve_err.read_text() and 'no-such-root' in p.serve_err.read_text(),
+                 'the failing background sweep was not logged', 10)
+    finally:
+        (p.state / 'head').write_text(head)
+    print('PASS: a failing background sweep is logged and does not block admission', flush=True)
 
     (p.state / 'admissions').write_text('')
     r = p.build('true')
@@ -2537,6 +2549,43 @@ def review_y3_sweep_bound(tmp):
     good(p.build('true', '-generation', 'keep'))  # the maintenance lock is free again
     assert '"msg":"sweep stopped at its bound"' in p.log.read_text()
     print(f'PASS: Y3 the sweep stopped after {took:.1f}s at sweep_timeout_seconds=2, left {len(left)} snapshots and released the lock', flush=True)
+    p.stop()
+
+
+@scenario
+def admission_bounded_during_sweep(tmp):
+    """Maintenance is out of the admission path: a due admission only asks the serving process for a sweep, and a build admitted while that sweep removes snapshots (1 s each) waits for at most one batch, not for the sweep."""
+    p = Pipeline(tmp, maintenance_every=1000, sweep_timeout=60, lock_timeout=30)
+    p.start(BUILD_SNAPSHOTTER_TEST_FAULT='slow-remove')
+    (p.state / 'admissions').write_text('1\n')  # no admission of the setup is due
+    good(p.build('true', '-publish'))
+    for i in range(6):
+        good(p.build(f'echo {i} > f', '-generation', p.head(), '-commit', f'old{i}'))
+    assert len([n for n in p.names() if n.startswith('old')]) == 6, p.names()
+    (p.state / 'admissions').write_text('0\n')  # the next admission is due
+    started = time.monotonic()
+    r = p.build('true')
+    took = time.monotonic() - started
+    good(r)
+    assert took < 2.5, ('a due admission waited for the sweep', took, r.stderr[-400:])
+    assert 'msg="automatic maintenance"' in r.stderr and 'where=background' in r.stderr, r.stderr[-400:]
+    print(f'PASS: a due admission asks for the sweep and is admitted in {took:.2f}s (6 removals take 6 s)', flush=True)
+    wait_for(lambda: '"msg":"snapshot removed"' in p.log.read_text(), 'the background sweep removed nothing', 10)
+    started = time.monotonic()
+    good(p.build('true'))
+    during = time.monotonic() - started
+    assert during < 2.5, ('a build waited for the running sweep', during)
+    assert '"msg":"sweep finished"' not in p.log.read_text(), ('the sweep ended before the build ran: no overlap measured', [l for l in p.log.read_text().splitlines() if 'sweep' in l or 'removed' in l or 'maintenance' in l])
+    print(f'PASS: a build during the background sweep is admitted and done in {during:.2f}s', flush=True)
+    wait_for(lambda: '"msg":"sweep finished"' in p.log.read_text(), 'the background sweep did not finish', 20)
+    assert not [n for n in p.names() if n.startswith('old')], p.names()
+    print('PASS: the background sweep finishes the removals', flush=True)
+    text = good(p.cli('status'))
+    for consumer in ('store.snapshots', 'engine.state', 'engine.reserve', 'outside_engine'):
+        assert f'consumer={consumer} ' in text, (consumer, text[-800:])
+    space = p.status()['space']
+    assert space and all(c['reclaim'] for f in space for c in f['consumers']), space
+    print('PASS: status lists space by consumer with a reclaim hint each', flush=True)
     p.stop()
 
 
@@ -6795,6 +6844,78 @@ def r2_selftest_and_unreadable_upper(tmp):
     finally:
         f.finish()
 
+
+
+FILL_DRIVER = r'''
+import json, os, subprocess, sys, time
+bs, small, n = sys.argv[1], sys.argv[2], sys.argv[3]
+def run(*a, env=None):
+    return subprocess.run([bs, 'worktree', *a], text=True, capture_output=True, env=dict(os.environ, **(env or {})))
+def free():
+    st = os.statvfs(small)
+    return st.f_bfree * st.f_frsize
+out = {}
+r = run('create', n)
+out['create'] = (r.returncode, r.stderr[-300:])
+time.sleep(0.5)
+# The audit log ends on a page boundary, so its next record needs a new block.
+log = os.path.join(small, 'uppers', 'audit.jsonl')
+size = os.path.getsize(log)
+pad = (-size - len('{"pad": ""}\n')) % 4096
+with open(log, 'a') as fh:
+    fh.write(json.dumps({'pad': 'p' * pad}) + '\n')
+# Fill the uppers' filesystem to 0 bytes: page-sized writes until ENOSPC.
+fd = os.open(os.path.join(small, 'filler'), os.O_WRONLY | os.O_CREAT, 0o600)
+try:
+    while True:
+        os.write(fd, b'f' * 4096)
+except OSError as e:
+    out['fill_errno'] = e.errno
+os.close(fd)
+out['free_before'] = free()
+r = run('undelete', n, 'no-such-file')  # audits whatever it finds
+out['recover'] = (r.returncode, r.stderr[-300:])
+out['status_full'] = json.loads(run('status', n).stdout or '{}')
+r = run('reap', '--apply', env={'WT_TEST_KILL_AT': 'reaping-deleting'})
+out['killed'] = (r.returncode, r.stderr[-300:])
+out['journal_at_kill'] = os.path.exists(os.path.join(small, 'uppers', n + '.reaping.json'))
+r = run('reap', '--mounts-only', '--apply')
+out['resumed'] = (r.returncode, r.stdout[-600:], r.stderr[-300:])
+out['upper_left'] = os.path.exists(os.path.join(small, 'uppers', n))
+out['journal_left'] = os.path.exists(os.path.join(small, 'uppers', n + '.reaping.json'))
+out['free_after'] = free()
+out['audit_tail'] = [json.loads(l) for l in open(log).read().splitlines()[-3:]]
+out['status_after'] = run('status').stdout[-300:]
+print(json.dumps(out))
+'''
+
+
+@scenario
+def e_reserve_reap_at_zero_bytes(tmp):
+    """E (B7, R4): with the uppers' filesystem filled to 0 bytes free, the reaper writes its journal from the preallocated reserve, a reaper killed after it is finished by the next one, and the reclaim frees the space."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        small = f.root  # worktrees and uppers on one small filesystem (a rename joins them)
+        driver = f.tmp / 'fill-driver.py'
+        driver.write_text(FILL_DRIVER)
+        env = dict(f.wenv, OVERLAYFS_PIPELINE_WT_UPPERS=str(small / 'uppers'))  # inside the ns mount
+        script = f'mount -t tmpfs -o size=8m none {small} && exec {sys.executable} {driver} {f.bs} {small} z'
+        r = subprocess.run(['unshare', '-Um', '--map-current-user', '--keep-caps', 'sh', '-c', script], env=env, cwd=f.user, text=True, capture_output=True)
+        assert r.returncode == 0, (r.returncode, r.stdout[-500:], r.stderr[-1500:])
+        out = json.loads(r.stdout.splitlines()[-1])
+        assert out['create'][0] == 0, out
+        assert out['fill_errno'] == 28 and out['free_before'] == 0, out  # ENOSPC
+        assert out['killed'][0] < 0 and out['journal_at_kill'], ('the reaper could not journal at 0 bytes', out)
+        print('PASS: at 0 bytes free the reaper journal is written (reaper killed after it)', flush=True)
+        assert out['resumed'][0] == 0 and 'removal completed' in out['resumed'][1], out
+        assert not out['upper_left'] and not out['journal_left'], out
+        assert 'z' not in {e['name'] for e in f.chain('list')}
+        print(f'PASS: at 0 bytes free the next reaper completes the removal; {out["free_after"]} bytes free after the refill of E', flush=True)
+        assert 'dropped' in out['recover'][1] and out['status_full'].get('audit_records_dropped', 0) >= 1, out
+        assert any(e.get('audit_dropped_before', 0) >= 1 for e in out['audit_tail']), out['audit_tail']
+        print('PASS: an audit record refused at 0 bytes is counted, shown by status and reported by the next record', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario

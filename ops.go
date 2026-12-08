@@ -73,10 +73,13 @@ func setupLogging(cfg *Config, op string) io.Closer {
 			// Synchronous by design: every record reaches the audit log before
 			// the caller goes on. A stalled audit filesystem therefore stalls
 			// callers, lock holders included.
-			audit := slog.NewJSONHandler(file, nil)
+			// Refused records are counted in E's counter (reserve.go).
+			fillReserve(cfg)
+			counted := &auditFile{file: file, drops: auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}}
+			audit := slog.NewJSONHandler(counted, nil)
 			handler = slog.NewMultiHandler(stderr, audit)
 			auditLogger = slog.New(audit).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
-			closer = file
+			closer = counted
 		}
 	}
 	logger = slog.New(handler).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())

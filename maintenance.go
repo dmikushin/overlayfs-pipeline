@@ -1,0 +1,110 @@
+package main
+
+// Background maintenance: the serving process sweeps the store on its own
+// cadence (maintenance_interval_seconds) and when an admission asks for it
+// (state/maintenance.request), never inside a build's admission. A finished
+// attempt, successful or not, touches state/maintenance.ran, which is what
+// an admission waiting for a low-space sweep watches.
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/containerd/containerd/v2/core/snapshots"
+)
+
+// maintenancePoll is how often the background loop looks for a request.
+const maintenancePoll = 100 * time.Millisecond
+
+func maintenanceRequestPath(cfg *Config) string {
+	return filepath.Join(cfg.State, "maintenance.request")
+}
+func maintenanceRanPath(cfg *Config) string { return filepath.Join(cfg.State, "maintenance.ran") }
+
+// admissionWait bounds how long a low-space admission waits for the
+// background sweep: 5 s, or lock_timeout_seconds when shorter.
+func admissionWait(cfg *Config) time.Duration {
+	return min(5*time.Second, cfg.lockTimeout())
+}
+
+// touch creates PATH (an inode, no block) or moves its mtime to now.
+func touch(path string) error {
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err == nil {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// requestMaintenance asks the background loop for a sweep; it does not wait.
+func requestMaintenance(cfg *Config, reason string) error {
+	return touch(maintenanceRequestPath(cfg))
+}
+
+// waitMaintenance waits at most BOUND for an attempt finished after ASKED.
+func waitMaintenance(cfg *Config, asked time.Time, bound time.Duration) bool {
+	deadline := time.Now().Add(bound)
+	for {
+		if info, err := os.Stat(maintenanceRanPath(cfg)); err == nil && !info.ModTime().Before(asked) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (c *Config) maintenanceInterval() time.Duration {
+	if c.MaintenanceIntervalSeconds > 0 {
+		return time.Duration(c.MaintenanceIntervalSeconds) * time.Second
+	}
+	return 300 * time.Second
+}
+
+// startMaintenance runs the background loop until CTX ends.
+func startMaintenance(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) {
+	go func() {
+		lastAttempt := time.Now()
+		if info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp")); err == nil {
+			lastAttempt = info.ModTime()
+		}
+		ticker := time.NewTicker(maintenancePoll)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			reason := ""
+			if _, err := os.Stat(maintenanceRequestPath(cfg)); err == nil {
+				reason = "requested by admission"
+				_ = os.Remove(maintenanceRequestPath(cfg))
+			} else if time.Since(lastAttempt) >= cfg.maintenanceInterval() {
+				reason = "periodic"
+			}
+			if reason == "" {
+				continue
+			}
+			lastAttempt = time.Now()
+			logger.Info("background maintenance", "reason", reason)
+			if _, err := sweep(ctx, cfg, sn, nil, true, false, nil); err != nil {
+				msg := err.Error()
+				if !strings.Contains(msg, "sweep stopped after") {
+					logger.Warn("automatic maintenance failed; the next round retries", "error", err)
+				}
+			}
+			if err := touch(maintenanceRanPath(cfg)); err != nil {
+				logger.Warn("background maintenance: record the finished attempt", "error", err)
+			}
+		}
+	}()
+}

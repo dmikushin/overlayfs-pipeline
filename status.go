@@ -101,7 +101,10 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 			facts["admission_space"] = short
 		}
 	}
+	facts["audit_records_dropped"] = auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}.count()
+	space := spaceBreakdown(cfg)
 	if asJSON {
+		facts["space"] = space
 		data, err := json.Marshal(facts)
 		if err != nil {
 			return err
@@ -117,5 +120,6 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	for _, key := range keys {
 		fmt.Fprintf(clientStdout, "%s=%v\n", key, facts[key])
 	}
+	printSpace(space)
 	return nil
 }

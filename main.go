@@ -539,6 +539,10 @@ func serve(ctx context.Context, cfg *Config) error {
 	if err := sn.Cleanup(ctx); err != nil {
 		logger.Warn("startup cleanup failed", "error", err)
 	}
+	// E on the state filesystem, and the store's background maintenance:
+	// admissions only ask for a sweep (publication.go admit).
+	fillReserve(cfg)
+	startMaintenance(ctx, cfg, sn)
 	server := grpc.NewServer()
 	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
 	go func() { <-ctx.Done(); server.GracefulStop() }()

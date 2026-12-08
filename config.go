@@ -50,6 +50,9 @@ type Config struct {
 	MaintenanceEvery int `json:"maintenance_every"`
 	// MaintenanceMinIntervalSeconds rate-limits sweeps forced by low space.
 	MaintenanceMinIntervalSeconds int `json:"maintenance_min_interval_seconds"`
+	// MaintenanceIntervalSeconds is the cadence of the serving process's
+	// background sweep (maintenance.go); 0 means the default, 300.
+	MaintenanceIntervalSeconds int `json:"maintenance_interval_seconds,omitempty"`
 	// LockTimeoutSeconds bounds every wait for the maintenance lock.
 	LockTimeoutSeconds int `json:"lock_timeout_seconds"`
 	// PublicationWaitSeconds bounds how long a -publish build waits for the
@@ -242,6 +245,9 @@ func (c *Config) validate() error {
 	if c.MaintenanceEvery < 1 {
 		problems = append(problems, "maintenance_every must be at least 1")
 	}
+	if c.MaintenanceIntervalSeconds < 0 {
+		problems = append(problems, "maintenance_interval_seconds must not be negative (0: the default, 300)")
+	}
 	if c.MaintenanceMinIntervalSeconds < 0 {
 		problems = append(problems, "maintenance_min_interval_seconds must not be negative")
 	}
@@ -312,6 +318,7 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.UserQuota, "user-quota", "auto", "auto, required or off")
 	flags.IntVar(&cfg.MaintenanceEvery, "maintenance-every", 8, "sweep on every Nth admission")
 	flags.IntVar(&cfg.MaintenanceMinIntervalSeconds, "maintenance-min-interval", 60, "seconds between sweeps forced by low space")
+	flags.IntVar(&cfg.MaintenanceIntervalSeconds, "maintenance-interval", 300, "seconds between background sweeps of the serving process")
 	flags.IntVar(&cfg.LockTimeoutSeconds, "lock-timeout", 600, "seconds to wait for the maintenance lock")
 	flags.IntVar(&cfg.PublicationWaitSeconds, "publication-wait", 3600, "seconds a -publish build waits for the publisher in front of it")
 	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the reservation or one landing train")

@@ -116,15 +116,128 @@ def fsync_dir(path):
         os.close(d)
 
 
-def write_json(path, obj, kill_at=False):
+class Reserve:
+    """The engine's budget E on one filesystem (ENGINE-GOALS B4, B7): a
+    directory of SPARES files, each preallocated to SPARE_BYTES (fallocate)
+    while space exists. A journal or state file the engine needs for cleanup
+    is written by taking a spare (rename, no new inode), writing into its
+    already allocated pages (no new block) and truncating it to its length, so
+    it is written even at 0 bytes and 0 inodes free. The pool is refilled
+    after each use, best effort (a full filesystem leaves it short until the
+    cleanup frees space). The audit-drop counter lives here as well, in a
+    preallocated file rewritten in place. Not exclusive capacity: an outside
+    writer can take the blocks a refill would have used."""
+    SPARES = 4
+    SPARE_BYTES = 64 << 10
+    COUNTER = 'audit-dropped'
+
+    def __init__(self, directory):
+        self.dir = directory
+
+    def spares(self):
+        try:
+            return sorted(n for n in os.listdir(self.dir) if n.startswith('spare-'))
+        except FileNotFoundError:
+            return []
+
+    def fill(self):
+        """Create or regrow the spares and the counter; never raises on a
+        full filesystem (that is when the pool is used, not refilled)."""
+        try:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        except OSError:
+            return
+        want = [(f'spare-{i}', self.SPARE_BYTES) for i in range(self.SPARES)] + [(self.COUNTER, 4096)]
+        for name, size in want:
+            path = os.path.join(self.dir, name)
+            try:
+                st = os.lstat(path)
+                if st.st_blocks * 512 >= size:
+                    continue
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            except OSError:
+                continue
+            try:
+                os.posix_fallocate(fd, 0, size)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+    def write(self, path, data):
+        """Replace PATH with DATA through a spare; False when no spare fits
+        (the caller then writes the ordinary way)."""
+        for name in self.spares():
+            spare = os.path.join(self.dir, name)
+            tmp = f'{path}.tmp-{os.getpid()}'
+            try:
+                if os.lstat(spare).st_blocks * 512 < len(data):
+                    continue
+                os.rename(spare, tmp)
+            except OSError:
+                continue  # taken meanwhile, or another filesystem (EXDEV)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                os.pwrite(fd, data, 0)
+                os.ftruncate(fd, len(data))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return tmp
+        return None
+
+    def count_drop(self):
+        """One audit record lost: add it to the in-place counter."""
+        return self._counter(lambda n: n + 1)
+
+    def take_drops(self):
+        """The drops counted so far, reset to 0 (reported by the caller)."""
+        got = []
+        self._counter(lambda n: got.append(n) or 0)
+        return got[0] if got else 0
+
+    def dropped(self):
+        got = []
+        self._counter(lambda n: got.append(n) or n)
+        return got[0] if got else 0
+
+    def _counter(self, update):
+        try:
+            fd = os.open(os.path.join(self.dir, self.COUNTER), os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            raw = os.pread(fd, 32, 0).split(b'\n', 1)[0].strip(b'\0 ')
+            n = int(raw) if raw.isdigit() else 0
+            new = update(n)
+            if new != n:
+                os.pwrite(fd, f'{new:<31}\n'.encode(), 0)  # fixed width: rewritten in place
+            return new
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+
+def write_json(path, obj, kill_at=False, reserve=None):
     """Replace PATH atomically. KILL_AT (test hook): SIGKILL once the
-    temporary is written."""
-    tmp = f'{path}.tmp-{os.getpid()}'
-    with open(tmp, 'w') as f:
-        json.dump(obj, f, sort_keys=True)
-        f.write('\n')
-        f.flush()
-        os.fsync(f.fileno())
+    temporary is written. With RESERVE (a Reserve on PATH's filesystem) the
+    temporary is a preallocated spare, so a full filesystem does not stop the
+    write, and the pool is refilled afterwards."""
+    data = (json.dumps(obj, sort_keys=True) + '\n').encode()
+    tmp = reserve.write(path, data) if reserve else None
+    if tmp is None:
+        tmp = f'{path}.tmp-{os.getpid()}'
+        with open(tmp, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
     if kill_at:
         os.kill(os.getpid(), 9)
     os.rename(tmp, path)
@@ -134,6 +247,8 @@ def write_json(path, obj, kill_at=False):
         os.fsync(d)
     finally:
         os.close(d)
+    if reserve:
+        reserve.fill()
 
 
 def tree_index(repo, oid, env=None):
@@ -296,6 +411,8 @@ class Chain:
         self.repo = env['WTP_REPO']
         self.ref = env['WTP_REF']
         self.root = env['WTP_LAYERS']
+        # E for the store's own state files (registry, store-op mark).
+        self.reserve = Reserve(os.path.join(self.root, '.reserve'))
         self.mount_root = env['WTP_ROOT']
         self.name_pattern = env['WTP_NAME']
         self.quota = int(env.get('WTP_QUOTA') or 0)
@@ -347,6 +464,7 @@ class Chain:
         the daemon's maintenance or a client forever."""
         path = os.path.join(self.root, '.lock')
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        self.reserve.fill()
         deadline = time.monotonic() + self.lock_timeout
         while True:
             try:
@@ -874,7 +992,7 @@ class Chain:
             if new is None or f'{self.uid}/{args.name}' not in reg:
                 raise WtError(f'{args.name}: no rechain held')
             reg[f'{self.uid}/{args.name}'] = {**new, 'name': args.name}
-            write_json(os.path.join(self.root, 'registry.json'), reg)
+            write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
             return [reg[f'{self.uid}/{args.name}']]
         finally:
             os.close(fd)
@@ -900,7 +1018,7 @@ class Chain:
                           f'{reg[key]["chain"]}; unregister it first')
         reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
-        write_json(os.path.join(self.root, 'registry.json'), reg)
+        write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
         return reg[key]
 
     def op_unregister(self, args):
@@ -908,7 +1026,7 @@ class Chain:
         try:
             reg = self.registry()
             gone = reg.pop(f'{self.uid}/{args.name}', None)
-            write_json(os.path.join(self.root, 'registry.json'), reg)
+            write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
         finally:
             os.close(fd)
         return [{'unregistered': args.name, 'was': gone}]
@@ -991,37 +1109,56 @@ class Chain:
                         os.remove(rec)  # the record first: never a record without its layer
                     self.kill_point('gc-record')
                     shutil.rmtree(self.layer_dir(l))
-            # Blob objects no layer links any more (only the store holds them);
-            # a temporary a killed store_object left has one link too.
-            drop_objects = 0
             if args.apply:
                 self.sweep_relink()  # a killed dedup's staged link holds an object
-            objects = os.path.join(self.root, 'objects')
-            for dirpath, _, filenames in os.walk(objects):
-                for n in filenames:
-                    full = os.path.join(dirpath, n)
-                    try:
-                        st = os.lstat(full)
-                    except OSError:
-                        continue
-                    if st.st_nlink == 1:  # a killed store_object's temporary too
-                        drop_objects += 1
-                        if args.apply:
-                            os.remove(full)
-                            self.kill_point('gc-object')
-            verb = 'removed' if args.apply else 'would remove'
-            return ([{'chain': c, 'action': verb} for c in drop_chains]
-                    + [{'layer': l, 'action': verb} for l in drop_layers]
-                    + [{'dead_build': e, 'action': verb} for e in dead_tmp]
-                    + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
         finally:
             self.op_finished()
             os.close(fd)
+        # Blob objects no layer links any more (only the store holds them); a
+        # temporary a killed store_object left has one link too. The walk of
+        # the whole object store runs WITHOUT the chain lock, so creates and
+        # ensures never wait for it; only the candidates it found are checked
+        # again and removed under the lock (layer builds link objects under
+        # it, so a link count read there is exact).
+        objects = os.path.join(self.root, 'objects')
+        candidates = []
+        for dirpath, _, filenames in os.walk(objects):
+            for n in filenames:
+                full = os.path.join(dirpath, n)
+                try:
+                    if os.lstat(full).st_nlink == 1:
+                        candidates.append(full)
+                except OSError:
+                    continue
+        drop_objects = 0
+        if not args.apply:
+            drop_objects = len(candidates)
+        elif candidates:
+            fd = self.lock()
+            try:
+                self.op_started('gc')
+                for full in candidates:
+                    try:
+                        if os.lstat(full).st_nlink != 1:
+                            continue  # linked by a layer since the walk
+                    except FileNotFoundError:
+                        continue
+                    os.remove(full)
+                    drop_objects += 1
+                    self.kill_point('gc-object')
+            finally:
+                self.op_finished()
+                os.close(fd)
+        verb = 'removed' if args.apply else 'would remove'
+        return ([{'chain': c, 'action': verb} for c in drop_chains]
+                + [{'layer': l, 'action': verb} for l in drop_layers]
+                + [{'dead_build': e, 'action': verb} for e in dead_tmp]
+                + ([{'objects': drop_objects, 'action': verb}] if drop_objects else []))
 
     def op_started(self, op):
         """Mark a store operation (build, dedup, gc) as running: a mark left
         behind means it was killed, and recover then verifies every chain."""
-        write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()},
+        write_json(os.path.join(self.root, '.store-op.json'), {'op': op, 'pid': os.getpid()}, reserve=self.reserve,
                    kill_at=self._kill_at == 'store-op-mark')
         self._marked = True
 
@@ -1374,7 +1511,14 @@ class Client:
                 raise WtError(f'{d} must be a directory owned by uid {os.getuid()} with mode 0700; it is '
                               f'{"a symlink" if stat.S_ISLNK(st.st_mode) else "not a directory" if not stat.S_ISDIR(st.st_mode) else oct(st.st_mode & 0o7777)} '
                               f'owned by uid {st.st_uid}; refusing to keep worktree uppers there')
+        self.reserve.fill()
         return self.uppers
+
+    @property
+    def reserve(self):
+        """E for this caller's journals and audit-drop counter, on the
+        uppers' filesystem (Reserve)."""
+        return Reserve(os.path.join(self.uppers, '.reserve'))
 
     def git(self, *args, cwd=None, check=True, input=None, env=None):
         return run_git(cwd or self.repo, *args, check=check, input=input, env=env)
@@ -1705,15 +1849,35 @@ class Client:
 
     def audit(self, op, **fields):
         """One JSON line per worktree operation in the caller's audit log
-        (<uppers>/audit.jsonl), as wt's log_file."""
+        (<uppers>/audit.jsonl), as wt's log_file. A record the filesystem
+        refuses (ENOSPC, EDQUOT, ...) is counted in the preallocated counter
+        of E (Reserve); the next record written carries the count as
+        audit_dropped_before, and `worktree status` shows it."""
         try:
             self.ensure_uppers()
-            with open(os.path.join(self.uppers, 'audit.jsonl'), 'a') as f:
-                f.write(json.dumps({'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'pid': os.getpid(),
-                                    'uid': os.getuid(), 'project': self.project, 'op': op, **fields},
-                                   sort_keys=True, default=str) + '\n')
+            reserve = self.reserve
+            record = {'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'pid': os.getpid(),
+                      'uid': os.getuid(), 'project': self.project, 'op': op, **fields}
+            dropped = reserve.dropped()
+            if dropped:
+                record['audit_dropped_before'] = dropped
+            line = (json.dumps(record, sort_keys=True, default=str) + '\n').encode()
+            fd = os.open(os.path.join(self.uppers, 'audit.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            try:
+                if os.write(fd, line) != len(line):
+                    raise OSError(errno.ENOSPC, 'short write to the audit log')
+            finally:
+                os.close(fd)
+            if dropped:
+                reserve._counter(lambda n: n - dropped)  # reported now; drops counted meanwhile stay
         except OSError as e:
-            print(f'worktree: audit log: {e}', file=sys.stderr)
+            try:
+                counted = self.reserve.count_drop()
+            except Exception:
+                counted = None
+            print(f'worktree: audit log: record {op!r} dropped: {e} ('
+                  + (f'dropped records not yet reported: {counted})' if counted is not None else 'the drop could not be counted: no reserve)'),
+                  file=sys.stderr)
 
     def write_meta(self, name, meta):
         write_json(os.path.join(self.upper_dir(name), 'meta.json'), meta)
@@ -1836,7 +2000,7 @@ class Client:
         m = self.meta(name) or {}
         wt = self.wt_path(name)
         rec = {'name': name, 'base': m.get('base'), 'chain': m.get('chain'), 'worktree': wt,
-               'mount': self.mount_state(wt)}
+               'mount': self.mount_state(wt), 'audit_records_dropped': self.reserve.dropped()}
         lowers = m.get('lowers') or []
         rec['lowers'] = 'complete' if lowers and all(os.path.exists(l + '.json') for l in lowers) else 'missing'
         rec['depth'] = len(lowers)
@@ -2243,7 +2407,7 @@ class Client:
         # Journaled before the move (T7, R4): a reaper killed at any point is
         # finished or undone by the next one (restore_reaping).
         journal = f'{upper_dir}.reaping.json'
-        write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt})
+        write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt}, reserve=self.reserve)
         os.rename(upper_dir, aside)
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-frozen':
             os.kill(os.getpid(), 9)
@@ -2268,7 +2432,7 @@ class Client:
                 self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
                 self.mount(wt, m['lowers'], upper_dir)
             raise WtError(f'not removed: {work}')
-        write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt})
+        write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt}, reserve=self.reserve)
         test_barrier(name, 'decided')  # test hook: writes by path after the decision
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
             os.kill(os.getpid(), 9)
@@ -2281,6 +2445,7 @@ class Client:
             os.rmdir(wt)
         self.svc('unregister', name=name)
         os.remove(journal)
+        self.reserve.fill()  # the removal freed space: E is whole again
         self.audit('remove', name=name, discard=True, reaped=kind)
 
     def frozen_unfinished_work(self, name, aside, lowers):
@@ -2319,6 +2484,8 @@ class Client:
                 self.restore_one(j, e, name, aside, upper_dir, done)
             finally:
                 self.name_unlock(name)
+        if done:
+            self.reserve.fill()
         return done
 
     def restore_one(self, j, e, name, aside, upper_dir, done):
@@ -2350,7 +2517,7 @@ class Client:
                 # `worktree orphan-discard ORPHAN` deletes. Order: the
                 # orphan's journal, the move, then this journal goes.
                 orphan = os.path.join(self.uppers, f'{name}.orphan-{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}')
-                write_json(f'{orphan}.reaping.json', {**j, 'phase': 'parked', 'orphan': orphan})
+                write_json(f'{orphan}.reaping.json', {**j, 'phase': 'parked', 'orphan': orphan}, reserve=self.reserve)
                 if os.environ.get('WT_TEST_KILL_AT') == 'parking':
                     os.kill(os.getpid(), 9)
                 os.rename(aside, orphan)
