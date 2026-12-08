@@ -91,8 +91,8 @@ def upper_files(upper):
         if root == upper and ".git" in dirs:
             dirs.remove(".git")
         for fn in files:
-            if root == upper and fn == ".git":
-                continue
+            if fn == ".git":
+                continue  # the root's and the submodules' `gitdir:` files (engine state)
             p = os.path.join(root, fn)
             if is_whiteout(os.lstat(p)) or fn.startswith(".wh."):
                 continue

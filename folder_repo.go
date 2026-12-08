@@ -208,7 +208,53 @@ func buildFolderRepo(r *folderRecord, base string) error {
 			return err
 		}
 	}
+	if err := linkSubmodules(r); err != nil {
+		return err
+	}
 	return writeAtomic(filepath.Join(r.upper(), ".git"), []byte("gitdir: "+r.Repo+"\n"))
+}
+
+// linkSubmodules points every submodule checkout (top level) at its
+// repository in the folder's repository: the snapshot's `<path>/.git` file
+// names ../.git/modules/<path>, which no longer resolves once the root
+// `.git` is a file. The upper gets `<path>/.git` = gitdir: <repo>/modules/<path>,
+// and the module's core.worktree becomes <path_in_container>/<path> (the
+// relative value counted from the old git directory).
+func linkSubmodules(r *folderRecord) error {
+	mods := filepath.Join(r.Repo, "modules")
+	if !fileExists(mods) {
+		return nil
+	}
+	var paths []string
+	err := filepath.WalkDir(mods, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || path == mods {
+			return err
+		}
+		if fileExists(filepath.Join(path, "HEAD")) && fileExists(filepath.Join(path, "config")) {
+			rel, _ := filepath.Rel(mods, path)
+			paths = append(paths, rel)
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, rel := range paths {
+		gd := filepath.Join(mods, rel)
+		cmd := exec.Command("git", "config", "-f", filepath.Join(gd, "config"), "core.worktree", filepath.Join(r.PathInContainer, rel))
+		cmd.Env = folderGitEnv(r.Repo)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("folder repository: set core.worktree of module %s: %w: %s", rel, err, out)
+		}
+		if err := os.MkdirAll(filepath.Join(r.upper(), rel), 0755); err != nil {
+			return err
+		}
+		if err := writeAtomic(filepath.Join(r.upper(), rel, ".git"), []byte("gitdir: "+gd+"\n")); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // copyObjects copies loose objects and packs (not info/, not quarantines).

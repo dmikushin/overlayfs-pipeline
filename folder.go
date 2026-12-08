@@ -1107,9 +1107,17 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"bind": map[string]string{"source": r.Parent, "target": filepath.Dir(r.PathInContainer)},
 		"base": r.Base, "head": r.Head, "generation": r.Generation, "materialized": r.Materialized,
 		"conflicts": r.Conflicts, "rechains": r.Rechains, "unit": cfg.folderUnit(r.ID), "state": folderUnitState(cfg, r.ID),
-		"caps":    map[string]uint64{"max_upper_bytes": r.MaxUpperBytes, "trash_max_bytes": r.TrashMaxBytes},
-		"limits":  map[string]any{"lockfile": true, "git_refs": "HEAD"},
-		"created": r.Created,
+		"caps":   map[string]uint64{"max_upper_bytes": r.MaxUpperBytes, "trash_max_bytes": r.TrashMaxBytes},
+		"limits": map[string]any{"lockfile": true, "git_refs": "HEAD"},
+		// S3: the folder's repository (the sandbox binds repo_bind's source
+		// at its target, the canonical repository read-only at /git-store),
+		// and its agent channel.
+		"repo":         r.Repo,
+		"repo_bind":    map[string]string{"source": r.RepoParent, "target": filepath.Dir(r.Repo)},
+		"repo_mount":   r.RepoMount,
+		"git_store":    map[string]string{"source": r.Canonical, "target": gitStore},
+		"agent_socket": agentSocketPath(r),
+		"created":      r.Created,
 	}
 }
 
