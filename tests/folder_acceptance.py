@@ -128,7 +128,8 @@ class Env:
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
-                  "-p", "KillMode=control-group", *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
+                  "-p", "KillMode=control-group",
+                  "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
         self.wait_socket()
 
     def wait_socket(self):
@@ -242,7 +243,7 @@ git -C "$P" checkout -q k
             if line.split():
                 self.as_svc("systemctl", "--user", "stop", line.split()[0], check_rc=False)
         self.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % self.X, check_rc=False)
-        self.root("rm", "-rf", self.X, RUN, check_rc=False)
+        self.root("rm", "-rf", self.X, RUN, RUN + "-folders", check_rc=False)
 
 
 def create(e, *extra):
@@ -554,13 +555,68 @@ def s2(e):
         e.bs("folder", "release", f["id"], check_rc=False)
 
 
+ROLLED_BACK = {"folder-journaled", "folder-view", "folder-stopped"}
+
+
+def published(e):
+    """The published line, oldest first (land publishes its own commits)."""
+    return e.as_svc("git", "-C", os.path.join(e.svc, "projects", "p.git"), "rev-list", "--reverse", "--first-parent",
+                    "refs/heads/published").stdout.split()
+
+
+def kills(e):
+    """R4: SIGKILL at every exported point of family folder-rechain (journal-points; a testhooks
+    build), then a daemon restart (recoveryPass): the rechain ends rolled back (before its plan)
+    or rolled forward (from it), the agent's work in the same shape, one view, the mount up."""
+    points = [l.split("\t")[1] for l in sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+              if l.startswith("folder-rechain\t")]
+    check("kill_points_exported", len(points) == 9, str(points))
+    e.land("k1")
+    line = published(e)
+    k, k1 = line[0], line[1]
+    kdir = os.path.join(e.X, "killonce")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
+    for n, point in enumerate(points):
+        e.stop_daemon()
+        e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
+        r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, os.path.join(e.bin, "bs"), n, k))
+        f = json.loads(r.stdout)
+        before = shape_prepare(e, f)
+        r = e.bs("folder", "rechain", f["id"], "--base", k1, check_rc=False)
+        killed = e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
+        journal = os.path.join(e.svc, "state", "folders", f["id"] + ".rechain")
+        left = e.root("test", "-e", journal, check_rc=False).returncode == 0
+        e.stop_daemon()
+        e.start_daemon()
+        for _ in range(100):
+            if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+                break
+            time.sleep(0.1)
+        rec = record(e, f["id"])
+        want = k if point in ROLLED_BACK else k1
+        st = e.sandbox(f, "git log --first-parent --format=%H -2; " + SHAPE_STATUS + "; sed -n 3p src/f.c", check_rc=False)
+        lines = st.stdout.splitlines()
+        views = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-%s-" % f["id"])]
+        journal_gone = e.root("test", "-e", journal, check_rc=False).returncode != 0
+        if want == k:
+            work = lines[:1] == [before["commit"]] and lines[2:-1] == before["status"] and lines[-1:] == ["#define UP 0"]
+        else:
+            work = lines[1:2] == [before["commit"]] and lines[2:-1] == before["status"] and lines[-1:] == ["#define UP 1"]
+        check("kill_%s" % point, killed and left and r.returncode != 0 and journal_gone and rec["base"] == want and work
+              and len(views) == 1 and unit_active(e, f["id"]) == "active",
+              "killed=%s journal_left=%s rc=%d journal_gone=%s base=%s want=%s views=%s unit=%s git=%s"
+              % (killed, left, r.returncode, journal_gone, rec["base"][:12], "rolled-back" if want == k else "rolled-forward",
+                 views, unit_active(e, f["id"]), lines))
+        e.bs("folder", "release", f["id"], check_rc=False)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder/acc")
-    a.add_argument("--only", choices=("s1", "s2"))
+    a.add_argument("--only", choices=("s1", "s2", "kill"))
     a.add_argument("--keep", action="store_true")
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write
     # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
@@ -573,6 +629,8 @@ def main():
             s1(e)
         if a.only in (None, "s2"):
             s2(e)
+        if a.only == "kill":
+            kills(e)
     finally:
         if not a.keep:
             e.teardown()

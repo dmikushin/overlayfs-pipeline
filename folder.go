@@ -101,7 +101,13 @@ func (c *Config) foldersDir() string {
 	if c.Folders != "" {
 		return c.Folders
 	}
-	return filepath.Join(filepath.Dir(c.Control), "folders")
+	// Not under /run/<name>: that is the unit's RuntimeDirectory, which
+	// systemd removes at every stop of the service; a folder unmounted at
+	// that moment (in a rechain, or a daemon restarted by its unit) then
+	// lost its mountpoint (measured: "fusermount3: bad mount point
+	// /run/overlayfs-pipeline-exp/folders/kill2/proj: No such file or
+	// directory"). The unit creates /run/<name>-folders (ExecStartPre).
+	return "/run/" + c.serviceName() + "-folders"
 }
 func (c *Config) folderStateDir() string { return filepath.Join(c.State, "folders") }
 func (c *Config) folderStore(id string) string {
@@ -1100,9 +1106,32 @@ func folderMountOptions(r *folderRecord) string {
 	}, ",")
 }
 
+// folderDirs creates (idempotently) the folder's parent, 0700 with an ACL
+// for its owner alone (S4), and its mountpoint, below the folders directory
+// the service's unit creates; a mount after /run was emptied recreates them.
+func folderDirs(r *folderRecord) error {
+	root := filepath.Dir(r.Parent)
+	if _, err := os.Stat(root); err != nil {
+		return fmt.Errorf("folder: the folders directory %s is missing (the service's unit creates it at start): %w", root, err)
+	}
+	if err := os.Mkdir(r.Parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent).CombinedOutput(); err != nil {
+		return fmt.Errorf("folder: setfacl on %s: %w: %s", r.Parent, err, out)
+	}
+	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
 func folderMount(r *folderRecord, fov string) error {
 	if r.Pending != nil {
 		return fmt.Errorf("folder-mount: folder %s has an unfinished %s; not mounting", r.ID, r.Pending.Op)
+	}
+	if err := folderDirs(r); err != nil {
+		return err
 	}
 	if err := emptyDir(r.work()); err != nil {
 		return err
@@ -1122,16 +1151,7 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 			return err
 		}
 	}
-	if err := os.MkdirAll(cfg.foldersDir(), 0711); err != nil {
-		return err
-	}
-	if err := os.Mkdir(r.Parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent).CombinedOutput(); err != nil {
-		return fmt.Errorf("folder-job: setfacl on %s: %w: %s", r.Parent, err, out)
-	}
-	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := folderDirs(r); err != nil {
 		return err
 	}
 	if r.GenCommit == r.Pending.Base {

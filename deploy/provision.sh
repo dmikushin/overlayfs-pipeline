@@ -25,7 +25,8 @@
 #                                            reads), <project>.yml and <project>.state (`up`)
 #   STORE/NAME               0700 NAME:NAME  backend/, view/, warm trees
 #   /run/NAME/control.sock   0660 NAME:NAME  clients = members of group NAME
-#   /run/NAME/folders/<id>   0700 NAME:NAME + ACL u:<agent>:x  agent folders (folder.go)
+#   /run/NAME-folders/<id>   0700 NAME:NAME + ACL u:<agent>:x  agent folders (folder.go;
+#                                            the unit creates /run/NAME-folders 0711)
 #   /var/lib/systemd/linger/NAME             the user's manager lingers (folder units)
 # A client's existing processes get the new group only with a new login
 # session (or `sudo -u USER ...`, which initialises the groups again).
