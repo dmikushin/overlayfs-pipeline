@@ -113,6 +113,53 @@ type worktreeSpec struct {
 type folderSpec struct {
 	MaxUpperBytes string `yaml:"max_upper_bytes"`
 	TrashMaxBytes string `yaml:"trash_max_bytes"`
+	// BuildDirs: the folder's build output paths, relative to the tree root
+	// (a directory covers everything below it; a file names itself). Removals
+	// there make no trash entry (C4), and ignored files there are never work
+	// for the reaper (A5). The project's cache volumes that lie inside the
+	// build path count too.
+	BuildDirs []string `yaml:"build_dirs"`
+	// IgnoredWork: globs (path.Match, against the path relative to the tree
+	// root) of ignored files that count as work even below a build directory.
+	IgnoredWork []string `yaml:"ignored_work"`
+	// IdleReapHours: a folder whose upper did not change for that long and
+	// that holds no unsaved work (R3, A5) is removed by the service's folder
+	// pass; absent: defaultIdleReapHours; 0: never.
+	IdleReapHours *float64 `yaml:"idle_reap_hours"`
+}
+
+// folderIdleReapHours: the project's folder.idle_reap_hours, default 24.
+func (p *project) folderIdleReapHours() float64 {
+	if f := p.file.Folder; f != nil && f.IdleReapHours != nil {
+		return *f.IdleReapHours
+	}
+	return defaultIdleReapHours
+}
+
+// folderBuildPaths: the build directories (folder.build_dirs) and the cache
+// volumes inside the build path, relative to the tree root, normalized.
+func (p *project) folderBuildPaths() []string {
+	var out []string
+	add := func(rel string) {
+		rel = filepath.Clean(strings.Trim(rel, "/"))
+		if rel != "." && rel != "" && !strings.HasPrefix(rel, "..") && !slices.Contains(out, rel) {
+			out = append(out, rel)
+		}
+	}
+	if f := p.file.Folder; f != nil {
+		for _, d := range f.BuildDirs {
+			add(d)
+		}
+	}
+	if l := p.file.Landing; l != nil {
+		for _, c := range l.Caches {
+			if rel, err := filepath.Rel(l.Path, c.Path); err == nil && !strings.HasPrefix(rel, "..") {
+				add(rel)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 type landingSpec struct {

@@ -30,6 +30,7 @@ the difference into the upper with mtime = now (newer than every warm object). N
 Prints one JSON object with what it did; exit 2 on a failure.
 """
 import argparse
+import fnmatch
 import json
 import os
 import shutil
@@ -100,6 +101,187 @@ def upper_files(upper):
     return sorted(out)
 
 
+def ignored_upper(o, env, base_env, safe, gitlinks, tree):
+    """The files of the raw upper that git ignores in TREE (a mount showing the upper), decided per
+    repository: a path inside a submodule follows the submodule's own rules."""
+    ignored, groups = [], {}
+    for q in upper_files(o.upper):
+        owner = ""
+        for gl in gitlinks:
+            if q.startswith(gl + "/") and len(gl) > len(owner):
+                owner = gl
+        groups.setdefault(owner, []).append(q)
+    for owner, paths in groups.items():
+        # A submodule's repository is the folder repository's modules/<path>, named directly.
+        mod = os.path.join(o.git_dir, "modules", owner)
+        if owner and not os.path.isdir(mod):
+            continue
+        cenv = env if not owner else dict(base_env, GIT_DIR=mod, GIT_WORK_TREE=os.path.join(tree, owner))
+        cmd = safe + ["check-ignore", "--stdin", "-z"]
+        rels = [q[len(owner) + 1:] if owner else q for q in paths]
+        ci = run(cmd, env=cenv, inp="\0".join(rels).encode() + b"\0", check=False)
+        if ci.returncode not in (0, 1):
+            sys.stderr.write("folder_rechain: check-ignore in %r failed rc=%d\n%s\n" % (owner, ci.returncode, ci.stderr.decode(errors="replace")))
+            sys.exit(2)
+        ignored += [(owner + "/" + r) if owner else r for r in ci.stdout.decode().split("\0") if r]
+    return sorted(set(ignored))
+
+
+def index_and_tree(o, env, safe):
+    """(I, W): the tree of the folder's index, and of its working tree (the index plus `add -A`:
+    tracked changes and untracked files, ignored ones left out), through a copy of the index."""
+    idx = os.path.join(o.scratch, "index")
+    src = os.path.join(o.git_dir, "index")
+    if os.path.exists(src):
+        shutil.copyfile(src, idx)
+    ienv = dict(env, GIT_INDEX_FILE=idx)
+    if not os.path.exists(src):
+        run(safe + ["read-tree", "HEAD"], env=ienv)
+    i_tree = run(safe + ["write-tree"], env=ienv).stdout.decode().strip()
+    run(safe + ["add", "-A"], env=ienv)
+    w_tree = run(safe + ["write-tree"], env=ienv).stdout.decode().strip()
+    return i_tree, w_tree
+
+
+SHADOW_SUBJECT = "overlayfs-pipeline folder shadow"
+
+
+def shadow_git(o, base_env, safe):
+    """git on the folder's private shadow repository (objects of its own, the canonical ones
+    through its alternates)."""
+    env = dict(base_env, GIT_DIR=o.shadow_repo)
+    env.pop("GIT_WORK_TREE", None)
+    return lambda *args, **kw: run(safe + list(args), env=env, **kw)
+
+
+def read_shadow(o, base_env, safe):
+    """The shadow commit of --shadow-ref: its recorded state. Exit 3 (with the reason on stderr)
+    when it is missing or unreadable."""
+    commit, rec = shadow_record(o, base_env, safe)
+    if commit is None:
+        sys.stderr.write("folder_rechain: %s\n" % rec)
+        sys.exit(3)
+    return rec
+
+
+def shadow_record(o, base_env, safe):
+    """(commit, record) of the folder's shadow ref, or (None, reason)."""
+    if not os.path.isdir(o.shadow_repo):
+        return None, "no shadow repository %s" % o.shadow_repo
+    sg = shadow_git(o, base_env, safe)
+    c = sg("rev-parse", "--verify", "-q", o.shadow_ref + "^{commit}", check=False)
+    if c.returncode != 0:
+        return None, "no shadow ref %s in %s" % (o.shadow_ref, o.shadow_repo)
+    commit = c.stdout.decode().strip()
+    body = sg("cat-file", "commit", commit, check=False)
+    if body.returncode != 0:
+        return None, "shadow %s unreadable: %s" % (commit, body.stderr.decode(errors="replace").strip())
+    text = body.stdout.decode(errors="replace")
+    try:
+        rec = json.loads(text.split("\n\n", 1)[1].split("\n\n", 1)[1])
+    except (IndexError, ValueError) as e:
+        return None, "shadow %s: its record does not parse (%s)" % (commit, e)
+    rec["w_tree"] = text.split("\n", 1)[0].split(" ", 1)[1]
+    rec["commit"] = commit
+    # Every object the state needs must be there (a pack lost or damaged makes it unreadable).
+    chk = sg("rev-list", "--objects", "--missing=print", commit, "--", check=False)
+    missing = [l for l in chk.stdout.decode().split("\n") if l.startswith("?")]
+    if chk.returncode != 0 or missing:
+        return None, "shadow %s unreadable: %s" % (commit, (", ".join(missing[:5]) or chk.stderr.decode(errors="replace").strip()))
+    return commit, rec
+
+
+def ensure_shadow_repo(o, base_env, safe):
+    if os.path.isdir(o.shadow_repo):
+        return
+    tmp = o.shadow_repo + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    run(safe + ["init", "-q", "--bare", tmp], env=base_env)
+    with open(os.path.join(tmp, "objects", "info", "alternates"), "w") as f:
+        f.write(o.store + "\n")
+    run(safe + ["config", "-f", os.path.join(tmp, "config"), "gc.auto", "0"], env=base_env)
+    os.chmod(tmp, 0o700)
+    os.rename(tmp, o.shadow_repo)
+
+
+def build_path_of(rel, prefixes):
+    return any(rel == b or rel.startswith(b + "/") for b in prefixes)
+
+
+def take_shadow(o, alternates, base_env, safe):
+    """The folder's state as git objects in its private shadow repository, under --shadow-ref:
+    a commit whose tree is the working tree W (tracked and untracked files, ignored ones left out),
+    whose parents are HEAD, a commit of the index, and the tips of the folder's branches and tags,
+    and whose message records HEAD, the index's tree, the refs, the exact permission bits that a
+    tree cannot hold, and the time. Read through a private read-only view (lowerdir = upper:lowers);
+    the folder's own mount is not touched. Also reports what the reaper needs (A5): clean (index
+    and working tree equal HEAD) and the ignored files of the upper that count as work."""
+    view = os.path.join(o.scratch, "view")
+    objs = os.path.join(o.scratch, "objects")
+    os.makedirs(view)
+    os.makedirs(os.path.join(objs, "info"))
+    ensure_shadow_repo(o, base_env, safe)
+    shadow_objs = os.path.join(o.shadow_repo, "objects")
+    env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
+               GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects"), shadow_objs] + alternates))
+    g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
+    run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.old_lowers), view])
+    try:
+        head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
+        head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        i_tree, w_tree = index_and_tree(o, env, safe)
+        entries = [l for l in g("ls-tree", "-r", "-z", w_tree).stdout.decode().split("\0") if l]
+        gitlinks = [l.split("\t", 1)[1] for l in entries if l.startswith("160000 ")]
+        modes = {}
+        for l in entries:
+            meta, path = l.split("\t", 1)
+            mode = meta.split(" ")[0]
+            if mode not in ("100644", "100755"):
+                continue
+            try:
+                perm = stat.S_IMODE(os.lstat(os.path.join(view, path)).st_mode)
+            except FileNotFoundError:
+                continue
+            if perm != (0o755 if mode == "100755" else 0o644):
+                modes[path] = "%04o" % perm
+        ignored = ignored_upper(o, env, base_env, safe, gitlinks, view)
+    finally:
+        run(["fusermount3", "-u", view])
+    build = [b for b in o.build_paths.split(":") if b]
+    globs = [x for x in o.ignored_work.split(":") if x]
+    work = [q for q in ignored if any(fnmatch.fnmatchcase(q, x) for x in globs) or not build_path_of(q, build)]
+    refs = {}
+    for l in g("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags").stdout.decode().split("\n"):
+        if l:
+            name, oid = l.split(" ")
+            refs[name] = oid
+    report = {"mode": "shadow", "head": head, "head_tree": head_tree, "index_tree": i_tree, "w_tree": w_tree,
+              "clean": i_tree == head_tree and w_tree == head_tree, "ignored_work": work,
+              "ignored_build": len(ignored) - len(work), "modes": modes}
+    prev, prec = shadow_record(o, base_env, safe)
+    if prev and all(prec.get(k) == v for k, v in (("head", head), ("index_tree", i_tree), ("w_tree", w_tree), ("refs", refs), ("modes", modes))):
+        report.update(commit=prev, unchanged=True, taken=prec["taken"])
+        return report
+    taken = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rec = {"folder": o.folder, "base": o.new_base, "head": head, "index_tree": i_tree, "refs": refs, "modes": modes, "taken": taken}
+    i = g("commit-tree", i_tree, "-p", head, "-m", "folder shadow: index").stdout.decode().strip()
+    parents = [head, i] + sorted(set(refs.values()) - {head, i})
+    argv = ["commit-tree", w_tree]
+    for x in parents:
+        argv += ["-p", x]
+    commit = g(*argv, inp=(SHADOW_SUBJECT + " " + o.folder + "\n\n" + json.dumps(rec, sort_keys=True) + "\n").encode()).stdout.decode().strip()
+    # Everything the commit reaches that neither the published line (canonical objects) nor the
+    # previous shadow (its own pack) already holds, into one new pack of the shadow repository.
+    revs = commit + "\n" + "".join("^%s\n" % x for x in (o.published, prev) if x)
+    os.makedirs(os.path.join(shadow_objs, "pack"), exist_ok=True)
+    run(["git", "-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "-q",
+         os.path.join(shadow_objs, "pack", "pack")], env=env, inp=revs.encode())
+    sg = shadow_git(o, base_env, safe)
+    sg("-c", "core.fsync=all", "update-ref", "-m", "shadow " + taken, o.shadow_ref, commit, *([prev] if prev else []))
+    report.update(commit=commit, unchanged=False, taken=taken)
+    return report
+
+
 def kill_point(o, point):
     """Test builds only: Go passes --kill-at from BUILD_SNAPSHOTTER_TEST_KILL_AT (journal-points,
     family folder-rechain); the job dies here as a SIGKILL would end it."""
@@ -134,26 +316,29 @@ def plan(o, alternates, base_env, safe, plan_dir):
     objs = os.path.join(tmp, "objects")
     os.makedirs(view)
     os.makedirs(os.path.join(objs, "info"))
-    run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.old_lowers), view])
+    restore = o.mode == "restore"
+    if not restore:
+        run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.old_lowers), view])
     try:
         env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects")] + alternates))
         g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
-        head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
-        head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        if restore:
+            # The lost folder's state as its shadow recorded it: HEAD, index and working tree.
+            s = read_shadow(o, base_env, safe)
+            o.old_base = o.old_base or s["base"]
+            head, i_tree, w_tree = s["head"], s["index_tree"], s["w_tree"]
+            head_tree = g("rev-parse", head + "^{tree}").stdout.decode().strip()
+        else:
+            head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
+            head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
         p = {"mode": o.mode, "head_before": head, "base": o.new_base}
-        if o.mode == "rechain":
-            # I: the agent's index; W: its working tree (index + add -A). Both on top of HEAD.
-            idx = os.path.join(o.scratch, "index")
-            src = os.path.join(o.git_dir, "index")
-            if os.path.exists(src):
-                shutil.copyfile(src, idx)
-            ienv = dict(env, GIT_INDEX_FILE=idx)
-            if not os.path.exists(src):
-                run(safe + ["read-tree", "HEAD"], env=ienv)
-            i_tree = run(safe + ["write-tree"], env=ienv).stdout.decode().strip()
-            run(safe + ["add", "-A"], env=ienv)
-            w_tree = run(safe + ["write-tree"], env=ienv).stdout.decode().strip()
+        if restore:
+            p.update(shadow=s["commit"], shadow_taken=s["taken"], modes=s["modes"])
+        if o.mode in ("rechain", "restore"):
+            if not restore:
+                # I: the agent's index; W: its working tree (index + add -A). Both on top of HEAD.
+                i_tree, w_tree = index_and_tree(o, env, safe)
             i = g("commit-tree", i_tree, "-p", head, "-m", "folder rechain: index").stdout.decode().strip()
             w = g("commit-tree", w_tree, "-p", head, "-m", "folder rechain: working tree").stdout.decode().strip()
             # M: the agent's HEAD merged with the new base (merge base: the old base).
@@ -171,7 +356,10 @@ def plan(o, alternates, base_env, safe, plan_dir):
             m = o.new_base
             t_tree = ip_tree = g("rev-parse", o.new_base + "^{tree}").stdout.decode().strip()
             p["conflicts"] = []
-        diff = g("diff-tree", "-r", "-z", "--no-renames", w_tree, t_tree).stdout.decode().split("\0")
+        # What the mount shows before the apply: the working tree (rechain, materialize), or the
+        # new base alone over the lost folder's empty upper (restore).
+        shown = g("rev-parse", o.new_base + "^{tree}").stdout.decode().strip() if restore else w_tree
+        diff = g("diff-tree", "-r", "-z", "--no-renames", shown, t_tree).stdout.decode().split("\0")
         entries = []
         for k in range(0, len(diff) - 1, 2):
             omode, nmode, _, nsha, st = diff[k].lstrip(":").split(" ")
@@ -180,7 +368,8 @@ def plan(o, alternates, base_env, safe, plan_dir):
                     if l.startswith("160000 ")]
         p.update(head=m, T_tree=t_tree, index_tree=ip_tree, entries=entries, gitlinks=gitlinks)
     finally:
-        run(["fusermount3", "-u", view])
+        if not restore:
+            run(["fusermount3", "-u", view])
     with open(os.path.join(tmp, "plan.json"), "w") as f:
         json.dump(p, f)
         f.flush()
@@ -230,6 +419,11 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
                 written.append(path)
             if n == len(p["entries"]) // 2:
                 kill_point(o, "folder-applying")
+        # restore: the exact permission bits the shadow recorded (a tree keeps only 644/755).
+        for path, mode in sorted(p.get("modes", {}).items()):
+            dst = os.path.join(mnt, path)
+            if os.path.lexists(dst) and not os.path.islink(dst):
+                os.chmod(dst, int(mode, 8))
         # The new commits and blobs into the folder's own repository (the agent's git needs them).
         dest = os.path.join(o.git_dir, "objects")
         for srcdir in [objs] + ([o.extra_objects] if o.extra_objects else []):
@@ -248,26 +442,7 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
         g("read-tree", p["index_tree"])
         # Ignored files of the upper (step 6), decided by the merged tree's rules, per repository:
         # a path inside a submodule follows the submodule's own rules.
-        ignored, groups = [], {}
-        for q in upper_files(o.upper):
-            owner = ""
-            for gl in p["gitlinks"]:
-                if q.startswith(gl + "/") and len(gl) > len(owner):
-                    owner = gl
-            groups.setdefault(owner, []).append(q)
-        for owner, paths in groups.items():
-            # A submodule's repository is the folder repository's modules/<path>, named directly.
-            mod = os.path.join(o.git_dir, "modules", owner)
-            if owner and not os.path.isdir(mod):
-                continue
-            cenv = env if not owner else dict(base_env, GIT_DIR=mod, GIT_WORK_TREE=os.path.join(mnt, owner))
-            cmd = safe + ["check-ignore", "--stdin", "-z"]
-            rels = [q[len(owner) + 1:] if owner else q for q in paths]
-            ci = run(cmd, env=cenv, inp="\0".join(rels).encode() + b"\0", check=False)
-            if ci.returncode not in (0, 1):
-                sys.stderr.write("folder_rechain: check-ignore in %r failed rc=%d\n%s\n" % (owner, ci.returncode, ci.stderr.decode(errors="replace")))
-                sys.exit(2)
-            ignored += [(owner + "/" + r) if owner else r for r in ci.stdout.decode().split("\0") if r]
+        ignored = ignored_upper(o, env, base_env, safe, p["gitlinks"], mnt) if o.mode != "restore" else []
     finally:
         run(["fusermount3", "-u", mnt])
     kill_point(o, "folder-written")
@@ -298,7 +473,7 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
 
 def main():
     a = argparse.ArgumentParser()
-    a.add_argument("--mode", choices=("rechain", "materialize"), required=True)
+    a.add_argument("--mode", choices=("rechain", "materialize", "shadow", "restore"), required=True)
     a.add_argument("--upper", required=True)
     a.add_argument("--work", required=True)
     a.add_argument("--old-lowers", required=True, help="colon list, top first")
@@ -314,6 +489,12 @@ def main():
                    "rewritten from the engine's template just before this run)")
     a.add_argument("--hooks-dir", required=True, help="the engine's empty hooks directory")
     a.add_argument("--kill-at", default="")
+    a.add_argument("--shadow-repo", default="", help="shadow, restore: the folder's private shadow repository")
+    a.add_argument("--shadow-ref", default="", help="shadow, restore: refs/overlayfs-pipeline/shadow/<folder-id>")
+    a.add_argument("--folder", default="", help="shadow: the folder's id")
+    a.add_argument("--published", default="", help="shadow: the published tip (its objects are not copied)")
+    a.add_argument("--build-paths", default="", help="shadow: colon list of build paths (relative to the tree root)")
+    a.add_argument("--ignored-work", default="", help="shadow: colon list of globs of ignored files that are work")
     o = a.parse_args()
     if o.mode == "rechain" and not o.old_base:
         a.error("--old-base is required for a rechain")
@@ -330,6 +511,12 @@ def main():
     # Engine-side git never runs the folder's hooks or fsmonitor (design S1, D3): the repository is
     # named directly (--git-dir), never found through the folder's `.git` file.
     safe = ["git", "-c", "core.hooksPath=" + o.hooks_dir, "-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
+    if o.mode == "shadow":
+        report = take_shadow(o, alternates, base_env, safe)
+        report["seconds"] = round(time.monotonic() - t0, 3)
+        shutil.rmtree(o.scratch, ignore_errors=True)
+        print(json.dumps(report, indent=1))
+        return
     resumed = os.path.exists(os.path.join(o.plan, "plan.json"))
     if resumed:
         with open(os.path.join(o.plan, "plan.json")) as f:
