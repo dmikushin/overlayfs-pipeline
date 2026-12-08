@@ -416,6 +416,10 @@ MUTANTS = {
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
+    # R4/I5: journal-points is the export of the kill hooks in the source; R1 counts effective calls.
+    'jp_point_unexported': ('journalpoints.go', '"gc-record", "gc-object")', '"gc-object")', ['r4_journal_points_exported']),
+    'jp_hook_renamed': ('worktree.py', "self.kill_point('dedup-link')", "self.kill_point('dedup-linked')", ['r4_journal_points_exported']),
+    'r1_fixture_shrunk': ('integration_test.py', "key=lambda p: -len(p.parts))", "key=lambda p: -len(p.parts))[:8]", ['r1_r2_mount_cannot_harm']),
 }
 
 

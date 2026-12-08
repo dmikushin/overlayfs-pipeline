@@ -90,13 +90,12 @@ def run_git(repo, *args, check=True, input=None, env=None):
     return p.stdout
 
 
-# The points where a store operation (layer build, dedup, gc) can be killed
-# with WTP_TEST_KILL_AT=<point>[:<n>] (SIGKILL at the n-th pass, default 1).
+# A store operation (layer build, dedup, gc) can be killed at a point with
+# WTP_TEST_KILL_AT=<point>[:<n>] (SIGKILL at the n-th pass, default 1); the
+# points are exported by `build-snapshotter journal-points` (family store).
 # None of these operations is journaled: each is idempotent on rerun (R4 in
-# REPORT.md), and the test review_store_kill_points kills at every point
-# listed here and checks the rerun ends complete with nothing left over.
-STORE_KILL_POINTS = ('store-op-mark', 'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link',
-                     'gc-record', 'gc-object')
+# REPORT.md), and the test review_store_kill_points kills at every exported
+# point and checks the rerun ends complete with nothing left over.
 
 
 def proc_start(pid):
@@ -332,7 +331,7 @@ class Chain:
 
     # -- infrastructure
     def kill_point(self, name):
-        """Test hook: SIGKILL at the n-th pass of point NAME (STORE_KILL_POINTS)."""
+        """Test hook: SIGKILL at the n-th pass of point NAME (`journal-points`, family store)."""
         if name == self._kill_at:
             self._kill_seen += 1
             if self._kill_seen == self._kill_n:
@@ -3244,7 +3243,9 @@ class Client:
         j.setdefault('history', []).append([phase, datetime.datetime.now().isoformat(timespec='seconds')])
         write_json(self.journal_path(j['name']), j)
         self.audit('import-phase', name=j['name'], phase=phase)
-        if os.environ.get('WT_TEST_KILL_AT') == phase:
+        # A terminal record (rolled back or rolled forward) is not a journal
+        # step: a kill after it is a finished operation (`journal-points`).
+        if os.environ.get('WT_TEST_KILL_AT') == phase and phase not in ('committed', 'rolled-back', 'unimported'):
             os.kill(os.getpid(), 9)
 
     def legacy_daemons(self, j):
