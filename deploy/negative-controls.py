@@ -929,6 +929,10 @@ MUTANTS = {
     'b2_unlanded_parent_merged': ('overlay-land.sh', 'if ! git -C "$repo" merge-base --is-ancestor "$parent" "$tip"; then', 'if false; then', ['behaviour_unlanded_parent_refused']),
     # Behaviour slice item 3: remove/recover/ls accept the directory name w-NAME-src.
     'b3_dir_alias_not_applied': ('worktree.py', "            n = check_name(alias) if alias is not None else args.name\n", "            n = args.name\n", ['behaviour_dir_name_alias']),
+    # Slice unmount: an unmount right after a commit races the detached git
+    # maintenance child (EBUSY, measured 2026-12-08: exit <= 2.8 ms before the
+    # failed unmount); the retry loop in unmount_retrying covers it.
+    'unmount_no_ebusy_retry': ('worktree.py', "        last = None\n        for attempt in range(10):\n            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n            last = p\n            if p.returncode == 0:\n                return p\n            if 'busy' not in p.stderr.lower():\n                return p  # not EBUSY: retrying cannot help\n            if attempt < 9:\n                time.sleep(0.05)\n        return last", "        return subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)", ['unmount_after_commit']),
 }
 
 

@@ -3428,6 +3428,77 @@ class Client:
                                         lockfile=self.lockfile_for(upper_dir) if upper_dir else None,
                                         mode=self.busy_mode(daemon))
 
+    def unmount_retrying(self, wt, upper_dir=None, dev=None):
+        """Plain (not lazy) unmount of WT, retried on EBUSY for a bounded short
+        time: a `git commit` inside the mount starts a detached
+        `git maintenance run --auto` whose working directory is in the mount;
+        an unmount issued right after the commit fails with EBUSY while that
+        process is still exiting (measured 2026-12-08, fork-ebadf round 3:
+        6/80 runs with default git, 14/80 with git tracing, 0/80 with
+        maintenance off; in every traced failure the maintenance process had
+        exited at most 2.8 ms before the failed unmount). 10 attempts 50 ms
+        apart cover that. Every retry keeps the mount in place on failure:
+        never lazy (-z), so a user that stays is never cut off (holders_cross_ns,
+        mutant wt_no_lazy_detach). Returns (returncode, stderr) of the last
+        attempt; on EBUSY after the last attempt the holders are named by the
+        caller through in_use."""
+        last = None
+        for attempt in range(10):
+            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
+            last = p
+            if p.returncode == 0:
+                return p
+            if 'busy' not in p.stderr.lower():
+                return p  # not EBUSY: retrying cannot help
+            if attempt < 9:
+                time.sleep(0.05)
+        return last
+
+    def unmount_holders(self, wt, upper_dir=None, dev=None):
+        """The processes holding the mount WT (st_dev DEV 'major:minor') right
+        now, from the mount table and /proc, by pid and command: whoever made
+        an unmount fail with EBUSY. The mount table first: a namespace of
+        another uid keeps its mountinfo readable even when its /proc is not."""
+        if dev is None:
+            dev = self.mount_of(wt)
+        held = self.in_use(wt, upper_dir, dev)
+        named = []
+        for entry in held:
+            pid = entry.split(':', 1)[0]
+            cmd = proc_cmdline(int(pid)) if pid.isdigit() else None
+            named.append(f'{entry} {" ".join(cmd) if cmd else ""}'.strip())
+        if named:
+            return named
+        # The scan found nobody (the holder exited between the failed unmount
+        # and the scan, e.g. the maintenance child): name it from the mount
+        # table and /proc directly, by pid and command.
+        own = os.readlink('/proc/self/ns/mnt')
+        found = []
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            if int(pid) == os.getpid():
+                continue
+            try:
+                ns = os.readlink(f'/proc/{pid}/ns/mnt')
+                if ns == own:
+                    roots = [wt]
+                else:
+                    with open(f'/proc/{pid}/mountinfo') as f:
+                        roots = [l.split()[4] for l in f
+                                 if l.split()[4] == wt or (dev is not None and l.split()[2] == dev)]
+                    if not roots:
+                        continue
+                links = [os.readlink(f'/proc/{pid}/cwd'), os.readlink(f'/proc/{pid}/root')]
+                links += [os.readlink(f'/proc/{pid}/fd/{fd}') for fd in os.listdir(f'/proc/{pid}/fd')]
+                with open(f'/proc/{pid}/maps') as f:
+                    links += [l.split(None, 5)[5].rstrip('\n') for l in f if len(l.split(None, 5)) == 6]
+            except (OSError, IndexError):
+                continue
+            if any(l != '/' and (l == wt or l.startswith(wt + '/') or any(l == r or l.startswith(r + '/') for r in roots))
+                   for l in links):
+                cmd = proc_cmdline(int(pid))
+                found.append(f'{pid}:{" ".join(cmd) if cmd else "?"}')
+        return found
+
     def detach_for_delete(self, wt, upper_dir, dev, settle=2, timeout=30):
         """Detach WT and make sure its FUSE daemon is gone before UPPER_DIR is
         deleted or moved (finding 3). The detach reaches peer and slave copies
@@ -3447,10 +3518,14 @@ class Client:
                 # cwd-only user of another uid): the mount stays where it is and
                 # the upper is kept. A lazy detach would have taken the mount
                 # away from that user before the refusal (holders_cross_ns,
-                # mutant wt_no_lazy_detach).
-                p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
+                # mutant wt_no_lazy_detach). EBUSY is retried for a bounded short
+                # time first: a process that exits within milliseconds (the
+                # detached git maintenance child of a commit just made) releases
+                # the mount too late for a single attempt (measured: exit at most
+                # 2.8 ms before the failed unmount).
+                p = self.unmount_retrying(wt, upper_dir, dev)
                 if p.returncode:
-                    held = self.in_use(wt, upper_dir, dev)
+                    held = self.unmount_holders(wt, upper_dir, dev)
                     raise Refusal(f'{wt} is in use{" by " + ", ".join(held) if held else ""} (unmount: '
                                   f'{p.stderr.strip()}); it stays mounted and its upper {upper_dir} is kept')
             if pidfd is None:
@@ -3498,14 +3573,19 @@ class Client:
         copy elsewhere never makes a plain unmount fail (measured 2026-12-08
         10:29), so EBUSY is a user that arrived after that check or one it
         cannot see: refused, the mount stays (holders_cross_ns, remount at
-        `remount-checked`; mutant wt_no_lazy_detach)."""
+        `remount-checked`; mutant wt_no_lazy_detach). EBUSY is retried for a
+        bounded short time first (unmount_retrying): a `git commit` inside the
+        mount leaves a detached `git maintenance run --auto` child whose cwd
+        is in the mount, and the unmount right after the commit fails EBUSY
+        while that child is still exiting (measured 2026-12-08: exit at most
+        2.8 ms before the failed unmount)."""
         pid = self.daemon_of(wt)
         pidfd = os.pidfd_open(pid) if pid else None
-        p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
+        p = self.unmount_retrying(wt)
         if p.returncode:
             if pidfd is not None:
                 os.close(pidfd)
-            held = self.in_use(wt)
+            held = self.unmount_holders(wt)
             raise Refusal(f'{wt} is in use{" by " + ", ".join(held) if held else ""} (unmount: {p.stderr.strip()}); '
                           'it stays mounted')
         if pidfd is not None:

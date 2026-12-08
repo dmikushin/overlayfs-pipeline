@@ -5609,6 +5609,55 @@ def deep_changes(f):
 
 
 @scenario
+def unmount_after_commit(tmp):
+    """A commit inside a worktree leaves a detached `git maintenance run --auto`
+    child whose cwd is in the mount; the unmount issued right after the commit
+    can fail EBUSY while that child is still exiting (measured: exit at most
+    2.8 ms before the failed unmount, 6/80 runs with default git, 14/80 with
+    git tracing, 0/80 with maintenance off). Git's automatic maintenance stays
+    enabled here: every unmount the engine performs retries EBUSY for a bounded
+    short time, so 20 removes in a row right after a commit all succeed and the
+    worktree is gone with its registration; the same for the reaper's freeze."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        for i in range(20):
+            name = f'u{i:02d}'
+            f.wt('create', name)
+            wt = f.path(name)
+            # Default git: maintenance.auto is on; the commit spawns the
+            # detached maintenance child with its cwd inside the mount.
+            (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
+            f.git(wt, 'add', 'a/new.cpp')
+            f.git(wt, 'commit', '-q', '-m', f'edit {i}')
+            f.git(wt, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/published-{name}')
+            r = f.wt('remove', name, check=False)
+            assert r.returncode == 0, (i, r.returncode, r.stdout[-400:], r.stderr[-400:])
+            assert not os.path.exists(wt), (i, 'worktree path still there')
+            assert not (f.uppers / name).exists(), (i, 'upper still there')
+            assert f'w-{name}-src' not in f.git(f.user, 'worktree', 'list'), (i, 'registration still there')
+            assert name not in {e['name'] for e in f.chain('list')}, (i, 'service registration still there')
+        print('PASS: 20 removes right after a commit (git maintenance on) all succeed, worktree and registration gone', flush=True)
+        # The reaper's freeze step: an idle worktree committed into and reaped
+        # immediately, 20 runs in a row.
+        for i in range(20):
+            name = f'r{i:02d}'
+            f.wt('create', name)
+            wt = f.path(name)
+            (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
+            f.git(wt, 'add', 'a/new.cpp')
+            f.git(wt, 'commit', '-q', '-m', f'edit {i}')
+            f.git(wt, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/published-{name}')
+            time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
+            done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+            assert done[name].get('result') == 'removed', (i, done.get(name))
+            assert not os.path.exists(wt) and not (f.uppers / name).exists(), (i, 'not gone')
+            assert f'w-{name}-src' not in f.git(f.user, 'worktree', 'list'), (i, 'registration still there')
+        print('PASS: 20 reaper freeze+remove right after a commit (git maintenance on) all remove the worktree', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def worktree_chain_depth(tmp):
     """Delta layers per published commit; a worktree on a chain of depth > 1; writes at the root and in subdirectories."""
     f = WorktreeFixture(tmp)
