@@ -433,7 +433,7 @@ MUTANTS = {
     'ho_broken_release_taken': ('handover.go', '\t\tif s == "ready" {', '\t\tif s == "ready" || true {', ['handover_activation']),
     'ho_no_follow_draining': ('handover.go', '\t\tserving = rec.NewPID\n', '\t\tbreak\n', ['handover_activation']),
     'ho_release_sums_unchecked': ('handover.go', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want && false {', ['handover_activation']),
-    'ho_no_handover_probe': ('handover.go', '\tif !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {', '\tif false {', ['handover_activation']),
+    'ho_no_handover_probe': ('handover.go', '\tif !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {', '\tif len(out) < 0 {', ['handover_activation']),
 }
 
 
