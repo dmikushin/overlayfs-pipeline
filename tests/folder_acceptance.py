@@ -27,8 +27,10 @@ import subprocess
 import sys
 import time
 
-SVC = "overlayfs-pipeline-exp"
-AGENT = "overlayfs-pipeline-exp-agent"
+# The disposable users; FOLDER_SVC names another pair (<svc>, <svc>-agent), so two harnesses on one
+# host never share units or /run/<svc>* (each teardown stops every <svc>-folder* unit).
+SVC = os.environ.get("FOLDER_SVC", "overlayfs-pipeline-exp")
+AGENT = SVC + "-agent"
 RUN = "/run/" + SVC
 
 results = []

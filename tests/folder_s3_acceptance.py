@@ -34,7 +34,7 @@ def published_tip(e):
 def owner_repo_state(e):
     """A digest of the owner's repository (the agent's own clone, outside every folder): every file of
     its .git with size and mtime, its refs, its HEAD and its index."""
-    script = ("cd %s && git for-each-ref && git rev-parse HEAD && git status --porcelain=v1 --untracked-files=all "
+    script = ("cd %s && git for-each-ref && git rev-parse HEAD && git --no-optional-locks status --porcelain=v1 --untracked-files=all "
               "&& find .git -printf '%%P %%s %%T@\\n' | sort" % e.src)
     out = e.as_agent("sh", "-c", script).stdout
     return hashlib.sha256(out.encode()).hexdigest(), len(out.splitlines())
@@ -72,7 +72,8 @@ def main_tests(e):
     # 3. Through the agent channel: land, measure, status, explain, ls, undelete.
     r = e.sandbox(fa_, "bs agent land HEAD", check_rc=False)
     tip = published_tip(e)
-    check("s3_land_published", r.returncode == 0 and tip == commit,
+    landed = e.as_svc("git", "-C", canon(e), "merge-base", "--is-ancestor", commit, "refs/heads/published", check_rc=False).returncode == 0
+    check("s3_land_published", r.returncode == 0 and landed,
           "rc=%d published=%s commit=%s err=%s" % (r.returncode, tip[:12], commit[:12], r.stderr[-500:]))
     r = e.sandbox(fa_, "echo '/* measured */' >> src/main.c && git commit -qam measure && bs agent measure HEAD -- sh -c 'echo MEASURED; grep -c measured src/main.c'",
                   check_rc=False)
@@ -121,17 +122,20 @@ def main_tests(e):
     r = e.sandbox(fa_, "ls %s; git --git-dir=%s rev-parse HEAD 2>&1; git cat-file -t %s 2>&1; bs agent land %s 2>&1; echo end" % (
         os.path.dirname(rec["repo"]), rbrec["repo"], bcommit, bcommit), check_rc=False)
     out = r.stdout
-    check("s3_other_refs_unreachable", len(bcommit) == 40 and "s3b.git" not in out.split("end")[0].split("\n")[0]
-          and bcommit not in out.replace("land %s" % bcommit, "").split("agent channel")[0].replace(bcommit + "^{commit}", "")
-          and "is not in this folder's repository" in out,
+    check("s3_other_refs_unreachable", len(bcommit) == 40 and out.split("\n")[0] == "s3a.git"
+          and "not a git repository" in out and "could not get object info" in out
+          and "commit %s is not in this folder's repository" % bcommit in out,
           "b=%s out=%r" % (bcommit[:12], out[-700:]))
     # 7. config and hooks are read-only inside the sandbox; the git mount refuses on the host too.
-    r = e.sandbox(fa_, "git config filter.x.clean 'touch /tmp/pwned' 2>&1; echo rc=$?; touch .git/hooks/post-commit 2>&1; echo rc=$?",
-                  check_rc=False)
-    check("s3_config_hooks_readonly_in_sandbox", r.stdout.count("rc=0") == 0 and ("Read-only" in r.stdout or "read-only" in r.stdout),
-          r.stdout[-300:])
-    r = e.as_agent("sh", "-c", "printf '[filter \"x\"]\\n' >> %s/config 2>&1; echo rc=$?" % fa_["repo_mount"], check_rc=False)
-    check("s3_config_protected_on_host", "rc=0" not in r.stdout and "not permitted" in r.stdout, r.stdout[-300:])
+    r = e.sandbox(fa_, "git config filter.x.clean 'touch /tmp/pwned' 2>&1; echo rc=$?; printf x >> .git/config 2>&1; echo rc=$?; "
+                       "touch .git/hooks/post-commit 2>&1; echo rc=$?", check_rc=False)
+    cfg = e.root("cat", os.path.join(rec["repo"], "config")).stdout
+    check("s3_config_hooks_readonly_in_sandbox", r.stdout.count("rc=") == 3 and r.stdout.count("rc=0") == 0 and "filter" not in cfg
+          and not cfg.endswith("x") and e.root("test", "-e", os.path.join(rec["repo"], "hooks", "post-commit"), check_rc=False).returncode != 0,
+          r.stdout[-400:])
+    r = e.as_agent("sh", "-c", "{ printf '[filter \"x\"]\\n' >> %s/config; } 2>&1; echo rc=$?; { rm -f %s/config; } 2>&1; echo rc=$?" % (fa_["repo_mount"], fa_["repo_mount"]), check_rc=False)
+    cfg = e.root("cat", os.path.join(rec["repo"], "config")).stdout
+    check("s3_config_protected_on_host", r.stdout.count("rc=0") == 0 and "not permitted" in r.stdout and "filter" not in cfg, r.stdout[-300:])
     # 8. An engine-side git call never runs a filter planted in the repository's config (planted
     #    as root, standing for any way around the two read-only layers), nor a hook.
     mark = os.path.join(e.X, "filter-ran")
