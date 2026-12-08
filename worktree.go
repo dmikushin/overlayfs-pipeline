@@ -15,6 +15,7 @@ package main
 //	               service: `worktree.py service ...` with the project's
 //	               settings in the environment
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,7 +131,12 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.IdleReapHours, 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
 		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)))
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	audit := &droppedAudit{project: name, op: op, out: os.Stderr}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, audit
+	defer audit.flush()
+	// The audit is a pipe: a descendant that outlives python (a hung git)
+	// must not hold this command past python's own exit.
+	cmd.WaitDelay = time.Second
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
 	return cmd.Run()
 }
@@ -286,4 +292,39 @@ func jsonList(list []string) string {
 	}
 	data, _ := json.Marshal(list)
 	return string(data)
+}
+
+// droppedAudit passes a wtchain step's stderr on and records in the service's
+// log every registration the in-use record dropped (R5: recover or gc found
+// its worktree gone), with the reason worktree.py gives.
+type droppedAudit struct {
+	project, op string
+	out         *os.File
+	partial     []byte
+}
+
+func (a *droppedAudit) Write(p []byte) (int, error) {
+	a.partial = append(a.partial, p...)
+	for {
+		i := bytes.IndexByte(a.partial, '\n')
+		if i < 0 {
+			break
+		}
+		a.line(string(a.partial[:i]))
+		a.partial = a.partial[i+1:]
+	}
+	return a.out.Write(p)
+}
+
+func (a *droppedAudit) line(line string) {
+	if detail, ok := strings.CutPrefix(line, "worktree service: inuse-dropped "); ok {
+		logger.Warn("worktree registration dropped", "project", a.project, "op", a.op, "detail", detail)
+	}
+}
+
+func (a *droppedAudit) flush() {
+	if len(a.partial) > 0 {
+		a.line(string(a.partial))
+		a.partial = nil
+	}
 }
