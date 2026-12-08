@@ -428,6 +428,11 @@ MUTANTS = {
     'discard_never_expires': ('worktree.py', "            if time.time() < expiry:\n                continue", "            if True:\n                continue", ['review_discard_expiry']),
     'discard_not_resumed': ('worktree.py', "                out += self.restore_discarding()\n", "", ['review_discard_killed']),
     'discard_not_counted': ('status.go', "\t\tfacts[\"discarded_bytes\"] = n", "\t\tfacts[\"discarded_bytes\"] = n - n", ['review_discard_parks']),
+    # Slice discard, gaps D-1 and D-4: journaled undelete --discarded, selectable entry.
+    'undelete_not_rolled_back': ('worktree.py', "                    self.undelete_rollback(j)\n                    what =", "                    pass\n                    what =", ['review_discard_undelete_killed']),
+    'undelete_rollback_keeps_new_git': ('worktree.py', "            if os.path.lexists(aside):\n                if os.path.lexists(top):", "            if False:\n                if os.path.lexists(top):", ['review_discard_undelete_killed']),
+    'create_ignores_pending_undelete': ('worktree.py', "        if pending:\n            raise Refusal(", "        if False:\n            raise Refusal(", ['review_discard_undelete_killed']),
+    'discarded_stamp_ignored': ('worktree.py', "        if stamp:\n            cands = ", "        if False:\n            cands = ", ['review_discard_select']),
 }
 
 

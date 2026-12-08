@@ -7202,26 +7202,119 @@ def review_discard_expiry(tmp):
         f.finish()
 
 
+def _exported_points(f, family):
+    out = subprocess.run([f.bs, 'journal-points'], capture_output=True, text=True, check=True).stdout
+    return [l.split('\t')[1] for l in out.splitlines() if l.split('\t')[0] == family]
+
+
+def _tree_manifest(root):
+    """Every entry under ROOT (ROOT included): path, mode, size, content or link target."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for n in [''] + dirnames + filenames:
+            full = os.path.join(dirpath, n) if n else dirpath
+            st = os.lstat(full)
+            what = os.readlink(full) if stat.S_ISLNK(st.st_mode) else \
+                open(full, 'rb').read() if stat.S_ISREG(st.st_mode) else None
+            out[os.path.relpath(full, root)] = (st.st_mode, st.st_size if not stat.S_ISDIR(st.st_mode) else 0, what)
+        if not dirnames and not filenames and dirpath == str(root):
+            break
+    return out
+
+
 @scenario
 def review_discard_killed(tmp):
-    """R4 (discard finding): a discard killed after the park is finished by the automatic pass (journal)."""
+    """R4 (discard finding): a discard killed at each exported point (journal-points family discard) is finished by the automatic pass."""
     f = WorktreeFixture(tmp)
     try:
-        w = _discard_setup(f, 'd')
-        r = f.wt('remove', 'd', '--discard', check=False, env={'WT_TEST_KILL_AT': 'discard-moved'})
-        assert r.returncode < 0, (r.returncode, r.stderr[-300:])
-        journals = list((f.uppers / '.discarded').glob('*.discarding.json'))
-        assert len(journals) == 1 and len(_parked(f, 'd')) == 1, list((f.uppers / '.discarded').iterdir())
-        assert str(w) in f.git(f.user, 'worktree', 'list', '--porcelain')
-        out = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
-        done = [e for e in out if e['name'] == 'd' and 'discard completed' in str(e.get('restored'))]
-        assert len(done) == 1, out
-        assert not list((f.uppers / '.discarded').glob('*.discarding.json'))
-        assert str(w) not in f.git(f.user, 'worktree', 'list', '--porcelain')
-        assert (_parked(f, 'd')[0] / 'upper/untracked.txt').read_text() == 'work of d\n'
+        points = _exported_points(f, 'discard')
+        assert points == ['discard-journaled', 'discard-moved'], points
+        for i, point in enumerate(points):
+            n = f'd{i}'
+            w = _discard_setup(f, n)
+            r = f.wt('remove', n, '--discard', check=False, env={'WT_TEST_KILL_AT': point})
+            assert r.returncode < 0, (point, r.returncode, r.stderr[-300:])
+            assert len(list((f.uppers / '.discarded').glob(f'{n}-*.discarding.json'))) == 1, list((f.uppers / '.discarded').iterdir())
+            assert str(w) in f.git(f.user, 'worktree', 'list', '--porcelain')
+            out = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            done = [e for e in out if e['name'] == n and 'discard completed' in str(e.get('restored'))]
+            assert len(done) == 1, (point, out)
+            assert not list((f.uppers / '.discarded').glob('*.discarding.json'))
+            assert str(w) not in f.git(f.user, 'worktree', 'list', '--porcelain') and not (f.uppers / n).exists()
+            assert (_parked(f, n)[0] / 'upper/untracked.txt').read_text() == f'work of {n}\n'
+            f.wt('undelete', n, '--discarded')
+            assert '?? untracked.txt' in f.git(w, 'status', '--porcelain')
+            print(f'PASS: discard killed at {point}: finished by the automatic pass (unregistered, journal gone), then undeletable', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_discard_undelete_killed(tmp):
+    """R4 (discard gap D-1): undelete --discarded killed at each exported point (journal-points family undelete-discarded) ends, after the automatic pass, either restored or still parked and untouched."""
+    f = WorktreeFixture(tmp)
+    try:
+        points = _exported_points(f, 'undelete-discarded')
+        assert len(points) >= 6 and points[-1] == 'undelete-restored', points
+        for i, point in enumerate(points):
+            n = f'u{i}'
+            w = _discard_setup(f, n)
+            f.wt('remove', n, '--discard')
+            (p,) = _parked(f, n)
+            before = _tree_manifest(p)
+            r = f.wt('undelete', n, '--discarded', check=False, env={'WT_TEST_KILL_AT': point})
+            assert r.returncode < 0, (point, r.returncode, r.stderr[-300:])
+            refused = f.wt('create', n, check=False)
+            assert refused.returncode != 0, (point, refused.stdout)
+            out = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            said = [e.get('restored') for e in out if e['name'] == n and 'restored' in e]
+            assert not list((f.uppers / '.discarded').glob('*.undeleting.json')), (point, out)
+            registered = str(w) in f.git(f.user, 'worktree', 'list', '--porcelain')
+            if point == 'undelete-restored':
+                assert said == ['undelete completed'], (point, out)
+                assert f.status(n)['health'] == 'ok' and not _parked(f, n) and registered, (point, f.status(n))
+                assert not (f.uppers / n / 'discard').exists()
+                st = f.git(w, 'status', '--porcelain')
+                assert 'A  staged.txt' in st and ' M top.txt' in st and '?? untracked.txt' in st, st
+                print(f'PASS: undelete killed at {point}: finished by the automatic pass (restored with its index)', flush=True)
+            else:
+                assert said and 'rolled back' in said[0], (point, out)
+                assert _parked(f, n) == [p] and _tree_manifest(p) == before, (point, set(_tree_manifest(p).items()) ^ set(before.items()))
+                assert not registered and not (f.uppers / n).exists() and not (w.exists() and any(w.iterdir())), point
+                f.wt('undelete', n, '--discarded')
+                assert '?? untracked.txt' in f.git(w, 'status', '--porcelain')
+                print(f'PASS: undelete killed at {point}: rolled back by the automatic pass (parked, untouched), then undeletable', flush=True)
+            f.wt('remove', n, '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def review_discard_select(tmp):
+    """D-4 (discard gap): with several discards of one name, undelete --discarded TIMESTAMP (as ls prints it) restores that one; the default is the newest."""
+    f = WorktreeFixture(tmp)
+    try:
+        for k in ('first', 'second'):
+            f.wt('create', 'd')
+            (f.path('d') / 'which.txt').write_text(f'{k}\n')
+            f.wt('remove', 'd', '--discard')
+        ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+        stamps = [e['timestamp'] for e in ls if e.get('health') == 'discarded' and e['worktree_name'] == 'd']
+        assert len(stamps) == 2 and all(f'--discarded {t}' in str(ls) for t in stamps), ls
+        older = min(stamps)
+        f.wt('undelete', 'd', '--discarded', older)
+        assert (f.path('d') / 'which.txt').read_text() == 'first\n'
+        assert [e['timestamp'] for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') == 'discarded'] == [max(stamps)]
+        f.wt('remove', 'd', '--discard')
+        r = f.wt('undelete', 'd', '--discarded', '19700101T000000.000000', check=False)
+        assert r.returncode != 0 and 'with timestamp 19700101T000000.000000' in r.stderr, r.stderr
         f.wt('undelete', 'd', '--discarded')
-        assert '?? untracked.txt' in f.git(w, 'status', '--porcelain')
-        print('PASS: killed discard: finished by the automatic pass (unregistered, journal gone), then undeletable', flush=True)
+        assert (f.path('d') / 'which.txt').read_text() == 'first\n'  # the newest discard is the re-discarded first
+        f.wt('remove', 'd', '--discard')
+        newest = max(e['timestamp'] for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') == 'discarded')
+        f.wt('undelete', 'd', '--discarded', max(stamps))
+        assert (f.path('d') / 'which.txt').read_text() == 'second\n' and newest != max(stamps)
+        print('PASS: undelete --discarded TIMESTAMP restores the discard ls names; without it the newest', flush=True)
     finally:
         f.finish()
 

@@ -35,6 +35,7 @@ const usage = `usage: build-snapshotter <command> [-config FILE] [flags]
 Every command except init reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
 
   init      create a config and its private directories
+  journal-points  print the kill points of every destructive action (R4 tests)
   serve     run the OverlayFS snapshot plugin on the configured socket
   status    show configuration, head, pause flag, space and inventory
   head      print the published generation
@@ -137,6 +138,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return client(ctx, command, args)
 	}
 	switch command {
+	case "journal-points":
+		return printJournalPoints(os.Stdout)
 	case "worktree":
 		return worktreeClient(args)
 	case "mount-worker":

@@ -1,0 +1,42 @@
+# TEMPLATE -- NOT SIGNED. Spec ENGINE-GOALS.md R4: this list is derived from the
+# source and signed by a reviewer; the engine's own export (`build-snapshotter
+# journal-points`) is never its source. Until it is filled and signed, the
+# scenario r4_destructive_inventory fails.
+#
+# How to derive it:
+#   1. Read every engine source file (*.go except *_test.go, worktree.py) and
+#      list every function that unlinks or removes a file or directory
+#      (os.unlink/remove/rmdir, os.Remove), removes a tree (shutil.rmtree,
+#      os.RemoveAll), renames something aside (os.rename/replace, os.Rename),
+#      collects garbage (gc, snapshot Remove), unregisters (svc('unregister'),
+#      op_unregister), or overwrites config or metadata (write_json, write_meta,
+#      writeAtomic, os.WriteFile). Name it FILE:Class.method (Python) or
+#      FILE:func (Go), exactly as the scenario prints it.
+#   2. `integration_test.py BINARY -k r4_destructive_inventory` prints the list
+#      its own scan derives; a site the scan finds and this list lacks fails.
+#      The scan is a lower bound: add what it misses.
+#   3. For each function decide the guard, and check it in the code:
+#        journal                  -- journaled before acting; a kill point of
+#                                    `journal-points` names this function
+#        idempotent:FILE:FUNC     -- idempotent, with FILE:FUNC the recovery
+#                                    pass run at daemon start and every reaper
+#                                    period (R4)
+#   4. One entry per line, three TAB-separated fields:
+#        SITE<TAB>KINDS<TAB>GUARD
+#      e.g. worktree.py:Client.rollback<TAB>rmtree,unregister<TAB>journal
+#   5. Sign: replace the empty value below with your name and the date.
+#
+# signed-by:
+#
+# PARTIAL (slice discard, branch slice-discard): this file is created here in the
+# format of the artefacts slice (f9d9e240d2ff), whose copy is the unfilled template
+# above; the entries below are only the sites this slice added. Merge them into
+# the artefacts list; the full derivation and the signature stay with it.
+worktree.py:Client.discard_park	write_json	journal
+worktree.py:Client.discard_finish	copytree,write_json,rename,unregister,rmdir,unlink	journal
+worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.reap
+worktree.py:Client.undelete_point	write_json	journal
+worktree.py:Client.undelete_discarded	rmdir,rename,write_meta	journal
+worktree.py:Client.undelete_forward	rmtree,unlink	journal
+worktree.py:Client.undelete_rollback	rename,unlink,rmdir,unregister	journal
+worktree.go:recordDiscarded	writeAtomic	idempotent:worktree.py:Client.reap
