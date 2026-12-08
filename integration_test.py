@@ -7731,9 +7731,9 @@ def review_r7_recreate_after_loss(tmp):
         a, b = f.path('a'), f.path('b')
         gone = commit(a, 'gone.txt', 'reset away\n')
         f.git(a, 'reset', '-q', '--hard', 'HEAD~1')
-        wtref = commit(a, 'wtref.txt', 'per-worktree ref\n')
+        # Only refs/worktree/keep records it (commit-tree: not in the HEAD reflog).
+        wtref = f.git(a, 'commit-tree', '-p', 'HEAD', '-m', 'per-worktree ref', 'HEAD^{tree}')
         f.git(a, 'update-ref', 'refs/worktree/keep', wtref)
-        f.git(a, 'reset', '-q', '--hard', 'HEAD~1')
         head = commit(a, 'head.txt', 'head\n')
         bhead = commit(b, 'b.txt', 'b\n')
         lose('a', 'b', 'm')
