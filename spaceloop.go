@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -129,6 +130,44 @@ type spaceJob struct {
 	// created: a worktree whose create succeeded; it stays booked for its
 	// lifetime (until unregistered).
 	created bool
+	// upper: a worktree's upper bytes as its owner last reported them.
+	// They are already out of the filesystem's free space, so only the rest
+	// of the worktree's allowance is booked (review SP-2: no double count).
+	upper uint64
+}
+
+// booked is what j holds back from free space: Q x its reservation, less
+// what a worktree has already written.
+func (j *spaceJob) booked() uint64 {
+	b := satMul(reservationFactor, j.reserve)
+	if j.kind == "worktree" {
+		b -= min(b, j.upper)
+	}
+	return b
+}
+
+// satAdd and satMul saturate at the largest uint64 instead of wrapping
+// (review SP-2: a reported 2^63 wrapped a sum of bookings to less).
+func satAdd(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func satMul(a, b uint64) uint64 {
+	if a != 0 && b > math.MaxUint64/a {
+		return math.MaxUint64
+	}
+	return a * b
+}
+
+// satSub is a - b, or a negative number when b is larger, for messages.
+func satSub(a, b uint64) int64 {
+	if a >= b {
+		return int64(min(a-b, math.MaxInt64))
+	}
+	return -int64(min(b-a, math.MaxInt64))
 }
 
 // reclaimStep is one step of B4, in order.
@@ -150,9 +189,13 @@ type spaceLedger struct {
 	// registered lists the "<uid>/<name>" keys of a project's registered
 	// worktrees (nil: unknown, nothing is dropped).
 	registered func(project string) map[string]bool
-	// defaultReserve: the reservation of a job kind never measured whose
-	// warm tree is unknown or smaller (never 0).
-	defaultReserve uint64
+	// defaultReserve: the reservation of a landing or exec never measured
+	// whose warm tree is unknown or smaller (never 0); defaultWorktree the
+	// same for a worktree.
+	defaultReserve, defaultWorktree uint64
+	// fsSize is the size of the filesystem a job kind of a project writes:
+	// the bound of any reported upper size.
+	fsSize func(kind, project string) uint64
 
 	// trash: project -> "<uid>/<name>" -> bytes in that worktree's trash, as
 	// its owner's client last reported (wtchain -op event -event trash-bytes).
@@ -161,6 +204,8 @@ type spaceLedger struct {
 	trimming map[string]bool
 	// statePath: where every sample and the ledger are written for status.
 	statePath string
+	// delegation: "ok", or why landings and execs are refused (status).
+	delegation string
 
 	live    map[uint64]*spaceJob
 	queue   []*spaceJob
@@ -222,10 +267,14 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 			return m, "measured"
 		}
 	}
-	if w := l.warm(kind, project); w > l.defaultReserve {
+	floor := l.defaultReserve
+	if kind == "worktree" && l.defaultWorktree != 0 {
+		floor = l.defaultWorktree
+	}
+	if w := l.warm(kind, project); w > floor {
 		return w, "warm tree"
 	}
-	return max(l.defaultReserve, 1), "default"
+	return max(floor, 1), "default"
 }
 
 // sums returns Q x the reservations booked on dev (every dev when dev is
@@ -236,13 +285,13 @@ func (l *spaceLedger) sums(dev uint64, upTo *spaceJob) (uint64, int) {
 	n := 0
 	for _, j := range l.live {
 		if dev == 0 || j.dev == dev {
-			total += reservationFactor * j.reserve
+			total = satAdd(total, j.booked())
 			n++
 		}
 	}
 	for _, j := range l.queue {
 		if dev == 0 || j.dev == dev {
-			total += reservationFactor * j.reserve
+			total = satAdd(total, j.booked())
 			n++
 		}
 		if j == upTo {
@@ -287,14 +336,14 @@ func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, sho
 		}
 		tb := v.bytes()
 		booked, n := l.sums(v.Dev, j)
-		if v.Free < booked+tb.Critical+tb.Low+1 {
+		if v.Free < satAdd(booked, tb.Critical+tb.Low+1) {
 			what := "filesystem"
 			if v.Quota && v.QuotaLimit != 0 {
 				what = fmt.Sprintf("filesystem (user quota %d bytes, %d used)", v.QuotaLimit, v.QuotaUsed)
 			}
-			return false, fmt.Sprintf("%s of %s: free %d of %d bytes, reservations %d x %d bytes over %d jobs = %d, E=%d, LOW=%d: free - %d x reservations - E = %d <= LOW",
-				what, strings.Join(v.Paths, ","), v.Free, v.Size, reservationFactor, booked/reservationFactor, n, booked, tb.Critical, tb.Low,
-				reservationFactor, int64(v.Free)-int64(booked)-int64(tb.Critical)), v
+			return false, fmt.Sprintf("%s of %s: free %d of %d bytes, booked %d over %d jobs (%d x reservation, less a worktree's upper already written), E=%d, LOW=%d: free - booked - E = %d <= LOW",
+				what, strings.Join(v.Paths, ","), v.Free, v.Size, booked, n, reservationFactor, tb.Critical, tb.Low,
+				satSub(v.Free, satAdd(booked, tb.Critical))), v
 		}
 	}
 	// Memory is short exactly as bytes are: tmpfs is memory, and every job's
@@ -305,10 +354,9 @@ func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, sho
 	if len(s.FS) != 0 && s.MemSource != "" {
 		tb := s.FS[0].bytes()
 		booked, n := l.sums(0, j)
-		if s.MemHeadroom < booked+tb.Critical+tb.Low+1 {
-			return false, fmt.Sprintf("memory short: headroom %d bytes (%s), reservations %d x %d bytes over %d jobs = %d, E=%d, LOW=%d: headroom - %d x reservations - E = %d <= LOW",
-				s.MemHeadroom, s.MemSource, reservationFactor, booked/reservationFactor, n, booked, tb.Critical, tb.Low,
-				reservationFactor, int64(s.MemHeadroom)-int64(booked)-int64(tb.Critical)), nil
+		if s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {
+			return false, fmt.Sprintf("memory short: headroom %d bytes (%s), booked %d over %d jobs, E=%d, LOW=%d: headroom - booked - E = %d <= LOW",
+				s.MemHeadroom, s.MemSource, booked, n, tb.Critical, tb.Low, satSub(s.MemHeadroom, satAdd(booked, tb.Critical))), nil
 		}
 	}
 	return true, "", nil
@@ -322,7 +370,7 @@ func (l *spaceLedger) healthy(s spaceSample) bool {
 		}
 		ti, tb := v.inodes(), v.bytes()
 		booked, _ := l.sums(v.Dev, nil)
-		if v.FreeInodes < ti.Critical+ti.High || v.Free < booked+tb.Critical+tb.High {
+		if v.FreeInodes < ti.Critical+ti.High || v.Free < satAdd(booked, tb.Critical+tb.High) {
 			return false
 		}
 	}
@@ -332,7 +380,7 @@ func (l *spaceLedger) healthy(s spaceSample) bool {
 	if len(s.FS) != 0 && s.MemSource != "" {
 		tb := s.FS[0].bytes()
 		booked, _ := l.sums(0, nil)
-		if s.MemHeadroom < booked+tb.Critical+tb.High {
+		if s.MemHeadroom < satAdd(booked, tb.Critical+tb.High) {
 			return false
 		}
 	}
@@ -498,22 +546,43 @@ func (l *spaceLedger) bookWorktree(project, key string) {
 	l.mu.Unlock()
 }
 
+// checkReport bounds a size a client reports: no upper or trash can hold
+// more than the filesystem it is on (review SP-2: 2^63 was taken as is).
+func (l *spaceLedger) checkReport(what, project, key string, n uint64) error {
+	if l.fsSize == nil {
+		return nil
+	}
+	if size := l.fsSize("worktree", project); size != 0 && n > size {
+		logger.Warn("client report refused: larger than its filesystem", "what", what, "project", project, "worktree", key, "bytes", n, "fs_size", size)
+		return fmt.Errorf("%s of worktree %s of project %s reported as %d bytes, more than its filesystem holds (%d bytes); not recorded", what, key, project, n, size)
+	}
+	return nil
+}
+
 // noteUpper records a worktree's upper bytes as its owner's client reported
 // them (only it can read the upper): the measured volume of worktrees of
-// the project, and the worktree's booking grows to it.
-func (l *spaceLedger) noteUpper(project, key string, n uint64) {
+// the project; the worktree's reservation grows to it, and its booking is
+// what is left of Q x that reservation beyond those bytes.
+func (l *spaceLedger) noteUpper(project, key string, n uint64) error {
+	if err := l.checkReport("upper", project, key, n); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	if n > 0 {
 		l.remember("worktree", project, n)
 	}
 	for _, j := range l.live {
-		if j.kind == "worktree" && j.project == project && j.key == key && n > j.reserve {
-			j.reserve, j.basis = n, "measured"
+		if j.kind == "worktree" && j.project == project && j.key == key {
+			j.upper = n
+			if n > j.reserve {
+				j.reserve, j.basis = n, "measured"
+			}
 		}
 	}
 	l.cond.Broadcast()
 	l.mu.Unlock()
 	l.publish()
+	return nil
 }
 
 // beginTrim marks project's caches as being cut, unless it has admitted or
@@ -542,7 +611,10 @@ func (l *spaceLedger) endTrim(project string) {
 	l.mu.Unlock()
 }
 
-func (l *spaceLedger) noteTrash(project, key string, n uint64) {
+func (l *spaceLedger) noteTrash(project, key string, n uint64) error {
+	if err := l.checkReport("trash", project, key, n); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	if l.trash[project] == nil {
 		l.trash[project] = map[string]uint64{}
@@ -550,6 +622,7 @@ func (l *spaceLedger) noteTrash(project, key string, n uint64) {
 	l.trash[project][key] = n
 	l.mu.Unlock()
 	l.publish()
+	return nil
 }
 
 func (l *spaceLedger) trashOf(project string) map[string]uint64 {
@@ -569,15 +642,15 @@ func (l *spaceLedger) view() map[string]any {
 	defer l.mu.Unlock()
 	type jobView struct {
 		Kind, Project, Key, Basis string
-		Reserve                   uint64
+		Reserve, Upper, Booked    uint64
 		Admitted                  bool
 	}
 	var jobs []jobView
 	for _, j := range l.live {
-		jobs = append(jobs, jobView{j.kind, j.project, j.key, j.basis, j.reserve, true})
+		jobs = append(jobs, jobView{j.kind, j.project, j.key, j.basis, j.reserve, j.upper, j.booked(), true})
 	}
 	for _, j := range l.queue {
-		jobs = append(jobs, jobView{j.kind, j.project, j.key, j.basis, j.reserve, false})
+		jobs = append(jobs, jobView{j.kind, j.project, j.key, j.basis, j.reserve, j.upper, j.booked(), false})
 	}
 	var fss []map[string]any
 	for _, v := range l.sample.FS {
@@ -591,7 +664,7 @@ func (l *spaceLedger) view() map[string]any {
 		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "psi_memory_some_avg10": l.sample.PSIMem,
 		"psi_cpu_some_avg10": l.sample.PSICPU, "swap_used": l.sample.SwapUsed, "fds": l.sample.FDs, "procs": l.sample.Procs,
 		"fuse_mounts": l.sample.FuseMounts, "fuse_mount_max": l.sample.FuseMountMax, "memory_short": l.sample.memoryShort(),
-		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "worktree_trash_bytes": l.trash}
+		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
 }
 
 // publish writes the view for status (a report, never read back by the
@@ -1198,6 +1271,9 @@ func registeredWorktrees(cfg *Config, project string) map[string]bool {
 	return out
 }
 
+// delegationMissing starts every refusal and status line about it.
+const delegationMissing = "cgroup delegation missing: the unit needs Delegate=yes"
+
 // theCgroups bounds and measures every landing and exec (B3 (a)).
 var theCgroups *jobCgroups
 
@@ -1220,6 +1296,21 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	}
 	l.warm = func(kind, project string) uint64 { return warmSize(ctx, cfg, kind, project) }
 	l.defaultReserve = cfg.defaultReservation()
+	l.defaultWorktree = cfg.defaultWorktreeReservation()
+	l.fsSize = func(kind, project string) uint64 {
+		var st unix.Statfs_t
+		dev := l.devOf(kind, project)
+		for _, path := range enginePaths(cfg) {
+			if d, ok := deviceOf(path); ok && d == dev && unix.Statfs(path, &st) == nil {
+				return st.Blocks * uint64(st.Bsize)
+			}
+		}
+		return 0
+	}
+	l.delegation = "ok"
+	if cgroups.err != nil {
+		l.delegation = fmt.Sprintf("%s: %v", delegationMissing, cgroups.err)
+	}
 	l.registered = func(project string) map[string]bool { return registeredWorktrees(cfg, project) }
 	l.steps = spaceSteps(cfg, self, l)
 	l.consumers = largestConsumers

@@ -39,6 +39,9 @@ func superviseRequest(args []string) error {
 	if err := errors.Join(err1, err2); err != nil || seconds < 1 || extra < 0 {
 		return usageError{fmt.Errorf("request-supervisor: bad SECONDS or EXTRA: %v", err)}
 	}
+	if os.Getenv(supervisorInitEnv) == "" {
+		killableByOOM()
+	}
 	terminate := make(chan os.Signal, 1)
 	signal.Notify(terminate, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	var files []*os.File

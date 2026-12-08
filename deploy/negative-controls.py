@@ -436,6 +436,21 @@ MUTANTS = {
                                ['go:TestSpaceMemoryAdmission']),
     'sl_trim_no_exclusion': ('spaceloop.go', " && l.rateOK(now) && !l.trimming[project] {", " && l.rateOK(now) {", ['go:TestSpaceCacheTrimExclusion']),
     'sl_cache_soft_default_off': ('project.go', "\tc.SoftBytes = defaultCacheSoftBytes\n", "\tc.SoftBytes = 0\n", ['spaceloop_cache_trim']),
+    # Review of 366ad7e4d7fc (gpt-5.6-sol): SP-1 reservation from shmem + anon, oom events are not failures;
+    # SP-2 no double count of a worktree's upper, reports bounded, sums saturate; SP-3 no delegation -> 78.
+    'sl_reserve_counts_page_cache': ('jobcgroup.go', 'if ok && (key == "shmem" || key == "anon") {', 'if ok && (key == "shmem" || key == "anon" || key == "file") {',
+                                     ['go:TestJobCgroupAccounting', 'spaceloop_read_only']),
+    'sl_oom_event_fails_job': ('jobcgroup.go', "\treturn kills != 0 || exitCode != 0 && ooms != 0", "\treturn kills != 0 || ooms != 0",
+                               ['go:TestJobCgroupAccounting']),
+    'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_bound']),
+    'sl_upper_double_counted': ('spaceloop.go', "\tif j.kind == \"worktree\" {\n\t\tb -= min(b, j.upper)\n\t}\n", "",
+                                ['go:TestSpaceWorktreeBookingNoDoubleCount', 'spaceloop_unsaved_work']),
+    'sl_upper_unbounded': ('spaceloop.go', "\tif size := l.fsSize(\"worktree\", project); size != 0 && n > size {", "\tif size := l.fsSize(\"worktree\", project); false && n > size {",
+                           ['go:TestSpaceUpperReportBounded', 'spaceloop_unsaved_work']),
+    'sl_sum_wraps': ('spaceloop.go', "\t\t\ttotal = satAdd(total, j.booked())\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {",
+                     "\t\t\ttotal += j.booked()\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {", ['go:TestSpaceUpperReportBounded']),
+    'sl_no_delegation_tempfail': ('daemon.go', "\t\treply(controlReply{Exit: exitConfig, Error: err.Error()})", "\t\treply(controlReply{Exit: exitTempfail, Error: err.Error()})",
+                                  ['spaceloop_no_delegation']),
 }
 
 

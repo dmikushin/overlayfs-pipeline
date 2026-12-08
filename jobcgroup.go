@@ -5,13 +5,19 @@ package main
 //
 //	<service>/daemon     the daemon and its maintenance children
 //	<service>/job-<id>   one admitted request: memory.max = Q x reservation,
-//	                     memory.swap.max = 0; tmpfs pages the job writes
-//	                     (shmem) are charged to it, so memory.peak is its
-//	                     measured write volume (plus its processes' memory)
+//	                     memory.swap.max = 0, memory.oom.group = 1
+//
+// The measured write volume of a job is the largest shmem + anon of its
+// memory.stat while it ran (polled, and read once more at its end): tmpfs
+// pages it writes are shmem, its processes' heaps are anon. Page cache
+// ("file") is left out: reading files writes nothing, and the kernel
+// reclaims that cache at memory.max instead of failing (review SP-1:
+// memory.peak, which counts it, grew a read-only exec's reservation
+// 140 -> 281 -> 353 MB).
 //
 // The daemon needs a cgroup of its own with the memory controller available
-// (systemd: Delegate=yes). Without one, landings and execs are refused: there
-// is nothing to bound what they write.
+// (systemd: Delegate=yes). Without one it still serves; landings and execs
+// are refused with exit 78 (EX_CONFIG) and `status` names the cause.
 
 import (
 	"errors"
@@ -21,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -93,6 +100,93 @@ type jobCgroup struct {
 	dir   string
 	fd    int
 	limit uint64
+	// written: the largest shmem + anon seen; stop ends the poller.
+	mu      sync.Mutex
+	written uint64
+	stop    chan struct{}
+	stopped chan struct{}
+}
+
+// jobPollInterval: how often a live job's memory.stat is read.
+const jobPollInterval = 200 * time.Millisecond
+
+// writtenBytes is shmem + anon of a memory.stat text.
+func writtenBytes(stat string) uint64 {
+	var total uint64
+	for _, line := range strings.Split(stat, "\n") {
+		key, value, ok := strings.Cut(line, " ")
+		if ok && (key == "shmem" || key == "anon") {
+			n, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			total += n
+		}
+	}
+	return total
+}
+
+// oomCounts reads memory.events: oom counts charges that failed at
+// memory.max after reclaim (a write() to tmpfs then fails with ENOMEM or
+// ENOSPC; the OOM killer runs only for page faults), oom_kill the processes
+// the OOM killer ended.
+func oomCounts(events string) (ooms, kills uint64) {
+	for _, line := range strings.Split(events, "\n") {
+		key, value, _ := strings.Cut(line, " ")
+		n, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+		switch key {
+		case "oom":
+			ooms = n
+		case "oom_kill":
+			kills = n
+		}
+	}
+	return ooms, kills
+}
+
+// exceeded decides B3 (a)'s named result: the OOM killer ended the job, or
+// it failed after a charge failed at memory.max. A job that exits 0 has not
+// exceeded anything, whatever its oom count (review SP-1: cold read-only
+// walks had 74-881 "oom" events and exit 0; page cache was reclaimed).
+func exceeded(exitCode int, ooms, kills uint64) bool {
+	return kills != 0 || exitCode != 0 && ooms != 0
+}
+
+// killableByOOM makes the request's processes killable by the OOM killer:
+// a parent with oom_score_adj -1000 (an OOM-protected session) passes it on,
+// and the kernel then never kills them; at memory.max the job livelocks
+// (measured: 104124 "oom" events, 0 kills, a 50 MiB cgroup's process spinning
+// until killed by hand). Raising the value needs no privilege.
+func killableByOOM() {
+	data, err := os.ReadFile("/proc/self/oom_score_adj")
+	if err != nil {
+		return
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n < 0 {
+		if err := os.WriteFile("/proc/self/oom_score_adj", []byte("0"), 0); err != nil {
+			logger.Warn("request supervisor: oom_score_adj stays negative", "value", n, "error", err)
+		}
+	}
+}
+
+func (g *jobCgroup) sample() {
+	if data, err := os.ReadFile(filepath.Join(g.dir, "memory.stat")); err == nil {
+		n := writtenBytes(string(data))
+		g.mu.Lock()
+		g.written = max(g.written, n)
+		g.mu.Unlock()
+	}
+}
+
+func (g *jobCgroup) poll() {
+	defer close(g.stopped)
+	ticker := time.NewTicker(jobPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-g.stop:
+			return
+		case <-ticker.C:
+			g.sample()
+		}
+	}
 }
 
 func (c *jobCgroups) create(id uint64, limit uint64) (*jobCgroup, error) {
@@ -124,33 +218,31 @@ func (c *jobCgroups) create(id uint64, limit uint64) (*jobCgroup, error) {
 		_ = unix.Rmdir(dir)
 		return nil, fmt.Errorf("job cgroup: open: %w", err)
 	}
-	return &jobCgroup{dir: dir, fd: fd, limit: limit}, nil
+	g := &jobCgroup{dir: dir, fd: fd, limit: limit, stop: make(chan struct{}), stopped: make(chan struct{})}
+	go g.poll()
+	return g, nil
 }
 
-// finish reads the job's peak and OOM events and removes its cgroup once its
-// processes are gone (the request's PID namespace ends with the supervisor).
-func (g *jobCgroup) finish() (peak, oomKills uint64) {
+// finish returns the job's measured write volume and OOM counts and removes
+// its cgroup once its processes are gone (the request's PID namespace ends
+// with the supervisor).
+func (g *jobCgroup) finish() (written, ooms, kills uint64) {
+	close(g.stop)
+	<-g.stopped
+	g.sample() // tmpfs files the job left are still charged to it
 	unix.Close(g.fd)
-	if data, err := os.ReadFile(filepath.Join(g.dir, "memory.peak")); err == nil {
-		peak, _ = strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-	}
+	g.mu.Lock()
+	written = g.written
+	g.mu.Unlock()
 	if data, err := os.ReadFile(filepath.Join(g.dir, "memory.events")); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			// "oom": an allocation failed at memory.max (a process may then
-			// die of it without an OOM kill); "oom_kill": the OOM killer ran.
-			key, value, _ := strings.Cut(line, " ")
-			if key == "oom" || key == "oom_kill" {
-				n, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
-				oomKills = max(oomKills, n)
-			}
-		}
+		ooms, kills = oomCounts(string(data))
 	}
 	for range 100 {
 		if err := unix.Rmdir(g.dir); err == nil || errors.Is(err, unix.ENOENT) {
-			return peak, oomKills
+			return written, ooms, kills
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	logger.Warn("job cgroup still busy; the next daemon start removes it", "cgroup", g.dir)
-	return peak, oomKills
+	return written, ooms, kills
 }

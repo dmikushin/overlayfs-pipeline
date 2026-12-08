@@ -745,14 +745,14 @@ def release_dir(tmp):
 class Daemon:
     """`daemon` of a disposable pipeline on a disposable control socket, and clients for it."""
 
-    def __init__(self, p, bs, env=None):
+    def __init__(self, p, bs, env=None, delegated=True):
         self.p, self.bs = p, bs
         self.control = p.root / 'run-control' / 'control.sock'
         self.control.parent.mkdir(exist_ok=True)
         self.err = p.root / 'daemon.err'
         listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
         with open(self.err, 'a') as err:
-            self.proc = subprocess.Popen(DELEGATED + [bs, 'daemon', '-config', p.config], stderr=err,
+            self.proc = subprocess.Popen((DELEGATED if delegated else []) + [bs, 'daemon', '-config', p.config], stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
@@ -7978,19 +7978,63 @@ def spaceloop_job_bound(tmp):
         f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
         before = fs.free()
         r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'cat /proc/self/cgroup >&2; head -c 400M /dev/zero > big')
-        assert r.returncode != 0 and f'exceeded its space reservation {128 << 20}' in r.stderr and f'memory.max={256 << 20}' in r.stderr, \
+        assert r.returncode == 137 and f'exceeded its space reservation {128 << 20}' in r.stderr and f'memory.max={256 << 20}' in r.stderr, \
             (r.returncode, r.stderr[-800:])
         assert re.search(r'/job-[0-9]+-[0-9]+$', r.stderr, re.M), r.stderr[-800:]
         wait_for(lambda: fs.free() > before - (16 << 20), f'free {fs.free()} stayed below {before}: the bound let it write', 15)
         print(f'PASS: {r.stderr.strip().splitlines()[-1][-300:]}', flush=True)
-        # Not retried; the next exec reserves the killed one's measured peak (the bound it hit), so it gets Q x that.
-        r = f.d.client('exec', '-project', 'p', '--', 'true')
-        m = re.search(r'reserves ([0-9]+) bytes \(measured\)', r.stderr)
-        assert r.returncode == 75 and m and int(m.group(1)) > 200 << 20, (r.returncode, r.stderr[-600:])
-        print(f'PASS: the next exec reserves the measured {m.group(1)} bytes and does not fit this filesystem', flush=True)
+        # Not retried; the next exec reserves what the killed one had written (more than its 128 MiB), so it gets Q x that.
+        killed = audit_lines(f, 'client request exceeded its space reservation')[-1]
+        assert killed['oom_kills'] > 0 and killed['written'] > 128 << 20, killed
+        good(f.d.client('exec', '-project', 'p', '--', 'true'))
+        limit = audit_lines(f, 'client request finished')[-1]['memory_max']
+        assert limit == 2 * killed['written'], (limit, killed)
+        print(f'PASS: killed after writing {killed["written"]} bytes ({killed["oom_kills"]} OOM kills); the next exec ran with memory.max={limit}', flush=True)
         f.d.stop()
     finally:
         fs.umount()
+
+
+@scenario
+def spaceloop_read_only(tmp):
+    """SP-1: an exec that reads much and writes nothing succeeds even when its reads meet memory.max (page cache is
+    reclaimed, an "oom" event is not a kill), and its next reservation is what it wrote (shmem + anon), not what it read."""
+    fs = SmallFS(tmp, '600m')
+    try:
+        f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
+        script = 'find /usr/lib /usr/share -xdev -type f -size +64k -print0 2>/dev/null | head -z -n 1500 | xargs -0 cat > /dev/null 2>&1 || true'
+        for run in range(3):
+            r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', script)
+            assert r.returncode == 0 and 'exceeded its space reservation' not in r.stderr, (run, r.returncode, r.stderr[-600:])
+        done = audit_lines(f, 'client request finished')[-3:]
+        written = [d['written'] for d in done]
+        assert all(w < 128 << 20 for w in written), written
+        limits = [d['memory_max'] for d in done]
+        assert all(m <= 256 << 20 for m in limits), limits  # the reservation never grew from what was read
+        r = f.d.client('exec', '-project', 'p', '--', 'true')
+        good(r)
+        print(f'PASS: 3 read-only execs of 1500 files of /usr succeeded, written={written} (shmem + anon), memory.max={limits}, all under the 128 MiB default (memory.max 256 MiB)', flush=True)
+        f.d.stop()
+    finally:
+        fs.umount()
+
+
+@scenario
+def spaceloop_no_delegation(tmp):
+    """SP-3: without cgroup delegation the daemon starts and serves; a landing or exec is refused with 78 (EX_CONFIG)
+    naming the cause, and status shows it."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    f.d.stop()
+    f.d = Daemon(f.p, f.bs, delegated=False)
+    r = f.d.client('exec', '-project', 'p', '--', 'true')
+    assert r.returncode == 78 and 'cgroup delegation missing: the unit needs Delegate=yes' in r.stderr, (r.returncode, r.stderr[-600:])
+    r2 = f.run_land(f.side('src/a.c', 'a2\n', 'nodelegation'), 'src/a.c')
+    assert r2.returncode == 78 and 'cgroup delegation missing' in r2.stderr, (r2.returncode, r2.stderr[-600:])
+    status = f.p.status()['space']['cgroup_delegation']
+    assert status.startswith('cgroup delegation missing: the unit needs Delegate=yes'), status
+    good(f.d.client('ps'))
+    print(f'PASS: exec and land refused with 78; status: {status[:160]}', flush=True)
+    f.d.stop()
 
 
 @scenario
@@ -8047,7 +8091,7 @@ def spaceloop_unsaved_work(tmp):
     (named for its owner), and a worktree's uncommitted file survives."""
     fs = SmallFS(tmp, '600m')
     try:
-        f = WorktreeFixture(fs.path, default_reservation_bytes=64 << 20)
+        f = WorktreeFixture(fs.path, default_worktree_reservation_bytes=64 << 20)
         f.wt('create', 'a')
         key = f'{os.getuid()}/a'
         booked = [j for j in (f.p.status()['space']['jobs'] or []) if j['Kind'] == 'worktree']
@@ -8063,6 +8107,14 @@ def spaceloop_unsaved_work(tmp):
         trash = space['worktree_trash_bytes']['wp'][f'{os.getuid()}/a']
         assert trash >= 1 << 20, trash
         print(f'PASS: the owner reported {trash} trash bytes of worktree a; status shows them', flush=True)
+        job = [j for j in space['jobs'] if j['Kind'] == 'worktree'][0]
+        assert job['Upper'] > 0 and job['Booked'] == max(0, 2 * job['Reserve'] - job['Upper']), job
+        print(f'PASS: the reported upper ({job["Upper"]} bytes, already out of free space) is not booked again: {job}', flush=True)
+        r = f.d.client('wtchain', '-project', 'wp', '-op', 'event', '-name', 'a', '-event', 'upper-bytes', '-bytes', str(1 << 63))
+        assert r.returncode == 2 and 'more than its filesystem holds' in r.stderr, (r.returncode, r.stderr[-400:])
+        after = [j for j in f.p.status()['space']['jobs'] if j['Kind'] == 'worktree'][0]
+        assert after == job, (after, job)
+        print('PASS: an upper of 2^63 bytes is refused (exit 2) and not recorded', flush=True)
         fs.fill_to(fs.e + (2 << 20))
         wait_for(lambda: any(r['step'] == 'worktrees' for r in audit_lines(f, 'reclaim step')),
                  'reclaim never reached its worktree step', 60)

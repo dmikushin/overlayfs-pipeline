@@ -277,7 +277,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// child, so every landing and exec can run in a bounded cgroup of its own.
 	theCgroups = setupJobCgroups()
 	if theCgroups.err != nil {
-		logger.Error("landings and execs will be refused", "error", theCgroups.err)
+		logger.Error("cgroup delegation missing: landings and execs are refused with exit 78 until the unit has Delegate=yes; worktrees are served", "error", theCgroups.err)
 	}
 	// R7: a lost store is recovered before any client is served.
 	if err := recoverStore(cfg); err != nil {
@@ -570,18 +570,32 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	worktreeKey := fmt.Sprintf("%d/%s", cred.Uid, flags["name"])
 	if req.Argv[0] == "wtchain" && flags["op"] == "event" && theLedger != nil {
 		if n, err := strconv.ParseUint(flags["bytes"], 10, 64); err == nil {
+			var err error
 			switch flags["event"] {
 			case "trash-bytes":
-				theLedger.noteTrash(flags["project"], worktreeKey, n)
+				err = theLedger.noteTrash(flags["project"], worktreeKey, n)
 			case "upper-bytes":
-				theLedger.noteUpper(flags["project"], worktreeKey, n)
+				err = theLedger.noteUpper(flags["project"], worktreeKey, n)
+			}
+			if err != nil {
+				log.Warn("client report refused", "argv", req.Argv, "error", err)
+				reply(controlReply{Exit: exitUsage, Error: err.Error()})
+				return
 			}
 		}
 	}
 	// B3: landings, execs and worktree creates are admitted against the
 	// ledger. A landing or exec runs in its own cgroup bounded by Q x its
-	// reservation and is measured by that cgroup's memory.peak; a worktree
-	// stays booked from its create until it is unregistered.
+	// reservation and is measured by that cgroup's shmem + anon; a worktree
+	// stays booked from its create until it is unregistered. Without cgroup
+	// delegation a landing or exec is a configuration error (78), never a
+	// "retry later" (75).
+	if k := admissionKind(req.Argv); (k == "land" || k == "exec") && theCgroups != nil && theCgroups.err != nil {
+		err := fmt.Errorf("%s: %v", delegationMissing, theCgroups.err)
+		log.Error("client request refused: cgroup delegation missing", "argv", req.Argv, "error", err)
+		reply(controlReply{Exit: exitConfig, Error: err.Error()})
+		return
+	}
 	kind := admissionKind(req.Argv)
 	var job *spaceJob
 	var jobCg *jobCgroup
@@ -617,17 +631,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd
 	}
 	// The job's reservation ends with the request, measured by its cgroup.
-	jobEnded := func(ok bool) (peak, oomKills uint64) {
+	jobEnded := func(ok bool) (written, ooms, kills uint64) {
 		switch {
 		case job == nil:
 		case jobCg != nil:
-			peak, oomKills = jobCg.finish()
-			theLedger.finish(job, peak)
+			written, ooms, kills = jobCg.finish()
+			theLedger.finish(job, written)
 		default:
 			theLedger.worktreeCreated(job, ok)
 		}
 		job = nil
-		return peak, oomKills
+		return written, ooms, kills
 	}
 	defer jobEnded(false)
 	runtime.LockOSThread()
@@ -673,15 +687,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	if jobCg != nil {
 		limit = jobCg.limit
 	}
-	if peak, kills := jobEnded(code == 0); kills != 0 {
-		// B3 (a): not retried automatically; the next reservation of this
-		// kind is the measured peak, so a retry gets Q times more.
-		msg := fmt.Sprintf("exceeded its space reservation %d (memory.max=%d of its cgroup: what it wrote to tmpfs and its processes' memory; %d OOM events)",
-			limit/reservationFactor, limit, kills)
-		log.Warn("client request exceeded its space reservation", "argv", req.Argv, "memory_max", limit, "memory_peak", peak, "oom_kills", kills)
+	if written, ooms, kills := jobEnded(code == 0); exceeded(code, ooms, kills) {
+		// B3 (a): the job failed at its cgroup's memory.max (a write that
+		// could not be charged, or the OOM killer: memory.oom.group ends all
+		// of it). Not retried automatically; the next reservation of this
+		// kind is what it had written, so a retry gets Q times more.
+		msg := fmt.Sprintf("exceeded its space reservation %d (memory.max=%d of its cgroup: what it wrote to tmpfs and its processes' memory; %d charges failed, %d processes OOM-killed)",
+			limit/reservationFactor, limit, ooms, kills)
+		log.Warn("client request exceeded its space reservation", "argv", req.Argv, "memory_max", limit, "written", written, "ooms", ooms, "oom_kills", kills)
 		reply(controlReply{Exit: max(code, 1), Error: msg})
 	} else {
-		log.Info("client request finished", "argv", req.Argv, "exit", code, "memory_max", limit, "memory_peak", peak)
+		log.Info("client request finished", "argv", req.Argv, "exit", code, "memory_max", limit, "written", written)
 		reply(controlReply{Exit: code})
 	}
 	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
