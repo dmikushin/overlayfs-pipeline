@@ -428,6 +428,7 @@ MUTANTS = {
                              ['review_gate_plugin_hang']),
     'gate_walk_unnamed': ('storeloss.go', 'fmt.Errorf("walk the plugin\'s snapshot records (%s): %w", p.cfg.Socket, err)', 'err', ['review_gate_plugin_hang']),
     'readonly_no_plugin_deadline': ('main.go', '\tctx, cancel := context.WithTimeout(ctx, r.timeout)\n', '\tctx, cancel := context.WithCancel(ctx)\n', ['review_readonly_plugin_hang']),
+    'readonly_timeout_not_configurable': ('config.go', '\treturn time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second\n', '\treturn 10 * time.Second\n', ['review_readonly_plugin_hang']),
 }
 
 

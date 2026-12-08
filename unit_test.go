@@ -72,16 +72,17 @@ func TestValidateNesting(t *testing.T) {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 	bad := map[string]func(*Config){
-		"state inside view":    func(c *Config) { c.State = "/p/view/state" },
-		"view inside state":    func(c *Config) { c.View = "/p/state/v" },
-		"root inside state":    func(c *Config) { c.Root = "/p/state/b" },
-		"socket inside root":   func(c *Config) { c.Socket = "/p/backend/s.sock" },
-		"socket inside view":   func(c *Config) { c.Socket = "/p/view/s.sock" },
-		"socket inside state":  func(c *Config) { c.Socket = "/p/state/s.sock" },
-		"log inside root":      func(c *Config) { c.LogFile = "/p/backend/a.log" },
-		"log inside view":      func(c *Config) { c.LogFile = "/p/view/a.log" },
-		"log inside state":     func(c *Config) { c.LogFile = "/p/state/a.log" },
-		"publication wait < 1": func(c *Config) { c.PublicationWaitSeconds = 0 },
+		"state inside view":           func(c *Config) { c.State = "/p/view/state" },
+		"view inside state":           func(c *Config) { c.View = "/p/state/v" },
+		"root inside state":           func(c *Config) { c.Root = "/p/state/b" },
+		"socket inside root":          func(c *Config) { c.Socket = "/p/backend/s.sock" },
+		"socket inside view":          func(c *Config) { c.Socket = "/p/view/s.sock" },
+		"socket inside state":         func(c *Config) { c.Socket = "/p/state/s.sock" },
+		"log inside root":             func(c *Config) { c.LogFile = "/p/backend/a.log" },
+		"log inside view":             func(c *Config) { c.LogFile = "/p/view/a.log" },
+		"log inside state":            func(c *Config) { c.LogFile = "/p/state/a.log" },
+		"publication wait < 1":        func(c *Config) { c.PublicationWaitSeconds = 0 },
+		"readonly plugin timeout < 0": func(c *Config) { c.ReadonlyPluginTimeoutSeconds = -1 },
 	}
 	for name, mutate := range bad {
 		c := validConfig()

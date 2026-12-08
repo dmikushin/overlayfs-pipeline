@@ -97,6 +97,11 @@ type Config struct {
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
 	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
+	// ReadonlyPluginTimeoutSeconds bounds each plugin call (Walk, Stat,
+	// Usage) of the read-only commands status, list and ps; past it they fail
+	// naming the operation. 0 (a config written before the key existed)
+	// means 10; a large store whose Walk takes longer raises it.
+	ReadonlyPluginTimeoutSeconds int `json:"readonly_plugin_timeout_seconds"`
 	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
 	// in front was rejected); past it the landing exits 75.
 	MaxAttempts int `json:"max_attempts"`
@@ -119,6 +124,13 @@ func (c *Config) lockTimeout() time.Duration {
 
 func (c *Config) publicationWait() time.Duration {
 	return time.Duration(c.PublicationWaitSeconds) * time.Second
+}
+
+func (c *Config) readonlyPluginTimeout() time.Duration {
+	if c.ReadonlyPluginTimeoutSeconds == 0 {
+		return 10 * time.Second
+	}
+	return time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second
 }
 
 func (c *Config) cleanupTimeout() time.Duration {
@@ -266,6 +278,9 @@ func (c *Config) validate() error {
 	if c.MaxAttempts < 1 {
 		problems = append(problems, "max_attempts must be at least 1")
 	}
+	if c.ReadonlyPluginTimeoutSeconds < 0 {
+		problems = append(problems, "readonly_plugin_timeout_seconds must not be negative (0 means 10)")
+	}
 	if c.SweepTimeoutSeconds < 1 {
 		problems = append(problems, "sweep_timeout_seconds must be at least 1")
 	}
@@ -321,6 +336,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
 	flags.IntVar(&cfg.ModulePinRetentionSeconds, "module-pin-retention", 7*24*3600, "seconds a submodule commit the published tip does not use stays pinned")
 	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
+	flags.IntVar(&cfg.ReadonlyPluginTimeoutSeconds, "readonly-plugin-timeout", 10, "seconds each plugin call of status, list and ps may take before it fails naming the operation")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")

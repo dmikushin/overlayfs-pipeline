@@ -7634,8 +7634,8 @@ def review_gate_plugin_hang(tmp):
 
 @scenario
 def review_readonly_plugin_hang(tmp):
-    """Finding 8 follow-up: with a plugin that accepts and never answers, status, list and ps (through the daemon) end within the 10 s plugin deadline naming the operation; logs and config answer at once."""
-    f = project_fixture(tmp, maintenance_every=1000, max_clients=8)
+    """Finding 8 follow-up: with a plugin that accepts and never answers, status, list and ps (through the daemon) end within readonly_plugin_timeout_seconds (here 3) naming the operation and the bound; logs and config answer at once."""
+    f = project_fixture(tmp, maintenance_every=1000, max_clients=8, readonly_plugin_timeout=3)
     with HungPlugin(f):
         t0 = time.monotonic()
         procs = {argv: f.d.client(*argv, background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -7651,9 +7651,9 @@ def review_readonly_plugin_hang(tmp):
                         c2.kill()
                         c2.wait()
                 raise AssertionError(f'{argv} blocked on a hung plugin beyond 20 s')
-            assert c.returncode != 0 and 'plugin unresponsive: Walk timed out after 10 s' in err, (argv, c.returncode, err[-300:])
+            assert c.returncode != 0 and 'plugin unresponsive: Walk timed out after 3 s' in err, (argv, c.returncode, err[-300:])
         took = time.monotonic() - t0
-        assert took < 15, took
+        assert 2.5 < took < 8, took
     good(f.d.client('status', timeout=10))
     print(f'PASS: status, list and ps end in {took:.1f} s naming the hung plugin Walk; logs and config answer', flush=True)
     f.d.stop()

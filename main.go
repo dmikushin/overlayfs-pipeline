@@ -344,9 +344,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	defer closeConn()
 	switch command {
 	case "status":
-		return status(ctx, cfg, readOnly{sn, readOnlyPluginDeadline}, asJSON)
+		return status(ctx, cfg, readOnly{sn, cfg.readonlyPluginTimeout()}, asJSON)
 	case "list":
-		return list(ctx, readOnly{sn, readOnlyPluginDeadline}, usageFlag)
+		return list(ctx, readOnly{sn, cfg.readonlyPluginTimeout()}, usageFlag)
 	case "sweep":
 		// Names are printed after the sweep has released the maintenance
 		// lock: a caller that does not read them cannot hold everyone up.
@@ -418,13 +418,10 @@ func dial(cfg *Config) (snapshots.Snapshotter, func(), error) {
 	return proxy.NewSnapshotter(api.NewSnapshotsClient(conn), "build-overlay"), func() { conn.Close() }, nil
 }
 
-// readOnlyPluginDeadline bounds every plugin call of the read-only commands
-// (status, list, ps): a plugin that accepts and never answers must not make
-// the commands that must always answer hang.
-const readOnlyPluginDeadline = 10 * time.Second
-
 // readOnly wraps the plugin client of a read-only command: Walk, Stat and
-// Usage each run within readOnlyPluginDeadline and, past it, fail naming the
+// Usage each run within readonly_plugin_timeout_seconds (a plugin that
+// accepts and never answers must not hang the commands that must always
+// answer) and, past it, fail naming the
 // operation.
 type readOnly struct {
 	snapshots.Snapshotter
