@@ -9151,6 +9151,40 @@ def review_r7_recovery_failure_serves(tmp):
 
 
 @scenario
+def review_r7_up_exclusive(tmp):
+    """Red team (2): a second up of a project being brought up ends with 75 at once naming the holder's pid and start, before its upload is copied; ps shows "bringing up, pid, since"; down during the up ends with 75; a lease nobody holds whose snapshot no longer exists is dropped by the next maintenance round and audited."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    hold = f.io('s') / 'seed-hold'
+    f.io('s').mkdir(parents=True, exist_ok=True)
+    hold.touch()
+    src = f.source('s', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done')
+    file, _ = f.yml('s')
+    first = f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: (f.p.state / 'runtime' / 's.up.json').exists(), 'the first up did not start', 30)
+    for argv in (('up', '-f', str(file), '--source', str(src)), ('down', 's')):
+        proc = f.d.client(*argv, background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError(f'{argv[0]} waited for the first up')
+        assert proc.returncode == 75 and 'bringing up since' in err and 'pid' in err, (argv[0], proc.returncode, err[-300:])
+    assert 'bringing up, pid' in good(f.d.client('ps'))
+    hold.unlink()
+    out, err = first.communicate(timeout=120)
+    assert first.returncode == 0, err[-300:]
+    print('PASS: a second up and a down during an up end with 75 at once naming pid and start; ps shows "bringing up, pid, since"', flush=True)
+    ghost = f.p.state / 'leases' / 'ghost-0123.lease'
+    ghost.write_text('')
+    os.utime(ghost, (time.time() - 120, time.time() - 120))
+    wait_for(lambda: not ghost.exists(), 'the stale lease was not dropped', 30)
+    assert any('stale lease dropped' in l and 'ghost-0123' in l for l in f.p.log.read_text().splitlines())
+    print('PASS: a lease nobody holds whose snapshot is gone is dropped by maintenance and audited', flush=True)
+    f.d.stop()
+
+
+@scenario
 def review_r7_restore_state_persists(tmp):
     """R7: a project's restore series survives a daemon restart: killed when a restore started (kill point restore-started), the next daemon resumes with attempt 2; a failed restore's error and retry time are kept, so after a restart land and exec still end with 75 restoring-failed and the seed's error."""
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=600)
