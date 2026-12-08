@@ -46,7 +46,6 @@ import select
 import signal
 import shutil
 import stat
-import struct
 import subprocess
 import sys
 import tarfile
@@ -837,26 +836,28 @@ class Chain:
     def lockfile(self, name):
         """<layers>/locks/<uid>-<name>.lock{.alive,.busy} for the caller's
         worktree NAME (the fork's lockfile=PATH, see worktree_holders): in the
-        service-owned store, not the agent-writable upper, so the agent can
-        neither delete nor replace them. The directory is 0700 with an ACL
-        entry granting the caller search only; each file 0600 with an ACL
-        entry granting the caller read and write (its daemon opens and locks
-        them). Other clients cannot open them."""
+        service-owned store, not the agent-writable upper, so no client can
+        delete, rename or replace them (the directory is the service's, 2710:
+        group search only). The files are 0660 in the clients' group (setgid
+        store): the client's FUSE daemon must open them read-write to lock
+        them. A per-client grant is not possible here: requests run in a user
+        namespace mapping only the service's uid, where an ACL entry naming
+        the client's uid is refused (EINVAL, measured) and chown is not
+        allowed. So another client can open them too; all it can do is hold
+        a lock -- a false "in use" or a refused mount, never a false free."""
         d = os.path.join(self.root, 'locks')
         try:
-            os.mkdir(d, 0o700)
-            os.chmod(d, 0o700)  # not the umask's or the setgid parent's mode
+            os.mkdir(d)
         except FileExistsError:
-            pass  # a chmod here would mask out every other client's ACL entry
-        acl_grant(d, self.uid, 1)
+            pass
+        os.chmod(d, 0o2710)
         path = os.path.join(d, f'{self.uid}-{name}.lock')
         for suffix in ('.alive', '.busy'):
-            fd = os.open(path + suffix, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fd = os.open(path + suffix, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
             try:
-                os.fchmod(fd, 0o600)
+                os.fchmod(fd, 0o660)
             finally:
                 os.close(fd)
-            acl_grant(path + suffix, self.uid, 6)
         return path
 
     def drop_lockfile(self, name):
@@ -1649,9 +1650,8 @@ class Client:
     def lockfile_for(self, upper_dir):
         """The fork's lockfile=PATH of a mount of UPPER_DIR (the worktree
         named by its basename): <layers>/locks/<uid>-<name>.lock, created by
-        the service (Chain.lockfile, at `ensure`), owned by it, mode 0600 with
-        an ACL entry for the caller; the directory is 0700 with search for the
-        caller only. The daemon holds PATH.alive while it lives and an OFD
+        the service (Chain.lockfile, at `ensure`) in a directory only it can
+        change. The daemon holds PATH.alive while it lives and an OFD
         lock on PATH.busy while a file or directory of the mount is open or
         mapped (worktree_holders). None when the service made none (a
         worktree created before lockfiles existed): decided by the scan."""
@@ -4012,30 +4012,6 @@ class Client:
                 bad += 1
                 print(f'{n}: {rec["health"]}')
         return bad
-
-
-def acl_grant(path, uid, perm):
-    """Add (or set) the POSIX ACL entry user:UID:PERM (rwx bits) on PATH,
-    which this process owns, keeping its other entries; the mask becomes the
-    union of the group-class entries (system.posix_acl_access, version 2)."""
-    USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
-    mode = os.stat(path, follow_symlinks=False).st_mode
-    try:
-        raw = os.getxattr(path, 'system.posix_acl_access', follow_symlinks=False)
-        entries = {(t, i): p for t, p, i in struct.iter_unpack('<HHI', raw[4:])}
-    except OSError as e:
-        if e.errno != errno.ENODATA:
-            raise
-        entries = {(USER_OBJ, 0xffffffff): (mode >> 6) & 7, (GROUP_OBJ, 0xffffffff): (mode >> 3) & 7,
-                   (OTHER, 0xffffffff): mode & 7}
-    entries[(USER, uid)] = perm
-    group_class = 0
-    for (t, _), p in entries.items():
-        if t in (USER, GROUP_OBJ, GROUP):
-            group_class |= p
-    entries[(MASK, 0xffffffff)] = group_class
-    data = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', t, p, i) for (t, i), p in sorted(entries.items()))
-    os.setxattr(path, 'system.posix_acl_access', data, follow_symlinks=False)
 
 
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
