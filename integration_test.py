@@ -14506,9 +14506,17 @@ def review_b9_quota_mount_precondition(tmp):
 FORK_LAYERS = '/.overlayfs-pipeline/layers'
 
 
-def fork_daemons():
-    """Pids of fork daemons serving a verification folder (their -o names the minimal root's layer directory)."""
-    return processes_mentioning(FORK_LAYERS)
+def fork_daemons(f):
+    """Pids of fork daemons serving a verification folder of fixture F: their -o names the minimal root's layer directory,
+    their environment the fixture's config (scenarios run in parallel)."""
+    mine = []
+    for pid in processes_mentioning(FORK_LAYERS):
+        try:
+            if str(f.p.config).encode() in Path(f'/proc/{pid}/environ').read_bytes():
+                mine.append(pid)
+        except OSError:
+            pass
+    return mine
 
 
 def fuse_mounts_under(root):
@@ -14541,8 +14549,16 @@ def s4_verification_folder_is_the_fork(tmp):
     for name in ('verify-probe', 'exec-probe', 'commit-probe'):
         lines = (f.io() / name).read_text().split()
         assert lines[0].startswith('fuse') and lines[1:] == ['no-fuse-device', '0'], (name, lines)
-    assert fork_daemons() == [], fork_daemons()
+    assert fork_daemons(f) == [], fork_daemons(f)
     assert fuse_mounts_under(f.tmp) == [], fuse_mounts_under(f.tmp)
+    # Control for the two checks above: while a build runs, its daemon is seen; it goes with the build.
+    busy = f.d.client('exec', '-project', 'p', '--', 'sleep', '60', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: fork_daemons(f), 'no fork daemon seen while a build runs', 30)
+    finally:
+        busy.kill()
+        busy.wait()
+    wait_for(lambda: not fork_daemons(f), 'the fork daemon outlived its killed build', 30)
     print('PASS: verify, exec and exec -commit run on a FUSE mount of the fork at the build path; no /dev/fuse and no layer '
           'directory in the build; no daemon or mount after the build', flush=True)
     f.d.stop()
@@ -14560,7 +14576,7 @@ def s4_verdicts_and_layers(tmp):
     r = f.run_land(f.side('src/a.c', 'COVERFAIL\n', 'rejected'), 'src/a.c')
     assert r.returncode == 1 and 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in r.stderr, (r.returncode, r.stderr[-800:])
     assert f.p.names() == names and backend() == dirs, (set(f.p.names()) ^ set(names), set(backend()) ^ set(dirs))
-    assert not list((f.p.state / 'leases').glob('build-*')) and fork_daemons() == [] and fuse_mounts_under(f.tmp) == []
+    assert not list((f.p.state / 'leases').glob('build-*')) and fork_daemons(f) == [] and fuse_mounts_under(f.tmp) == []
     print('PASS: a rejected candidate leaves no snapshot, backend directory (upper), build lease, fork daemon or mount', flush=True)
     # A deletion and a new directory replacing a deleted one.
     f.git(f.user, '-c', f'safe.directory={f.canonical}', 'fetch', '-q', f.canonical, '+refs/heads/published:refs/remotes/canon/published')
@@ -14641,7 +14657,7 @@ def s4_verify_kill_points(tmp):
             r4_restart(f)
             wait_for(lambda: not [n for n in f.p.names() if n.startswith('build-')] and not list((f.p.state / 'leases').glob('build-*'))
                      and not tickets(), f'{point}: left {f.p.names()} {list((f.p.state / "leases").glob("build-*"))} {tickets()}', 15)
-            assert fork_daemons() == [] and fuse_mounts_under(f.tmp) == [], (point, fork_daemons(), fuse_mounts_under(f.tmp))
+            assert fork_daemons(f) == [] and fuse_mounts_under(f.tmp) == [], (point, fork_daemons(f), fuse_mounts_under(f.tmp))
             r4_store_verifies(f)
             r = f.run_land(change, 'src/a.c')
             if good_change:
