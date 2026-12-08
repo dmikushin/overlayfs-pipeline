@@ -427,7 +427,7 @@ MUTANTS = {
     'discard_expiry_before_sweep': ('worktree.py', "            if last_sweep <= expiry:", "            if False:", ['review_discard_expiry']),
     'discard_never_expires': ('worktree.py', "            if time.time() < expiry:\n                continue", "            if True:\n                continue", ['review_discard_expiry']),
     'discard_not_resumed': ('worktree.py', "                out += self.restore_discarding()\n", "", ['review_discard_killed']),
-    'discard_not_counted': ('status.go', "\t\tfacts[\"discarded_bytes\"] = n", "\t\tfacts[\"discarded_bytes\"] = 0", ['review_discard_parks']),
+    'discard_not_counted': ('status.go', "\t\tfacts[\"discarded_bytes\"] = n", "\t\tfacts[\"discarded_bytes\"] = n - n", ['review_discard_parks']),
 }
 
 
