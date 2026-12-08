@@ -426,10 +426,10 @@ MUTANTS = {
     'dur_not_enforced': ('storeloss.go', '\tenforceGitFsync(cfg)\n', '', ['review_b9_git_fsync']),
     'dur_status_silent': ('status.go', 'facts["repos_without_fsync"] = strings.Join(reposWithoutFsync(cfg), ",")', 'facts["repos_without_fsync"] = ""', ['review_b9_git_fsync']),
     'dur_covers_lax': ('durable.go', '\treturn set["reference"] && set["loose-object"] && set["pack"]', '\treturn true', ['review_b9_git_fsync']),
-    'quota_mount_unchecked': ('durable.go', '\tif enabled {\n\t\treturn nil\n\t}\n\tline, err := fstabWithQuota(path)', '\tif true {\n\t\treturn nil\n\t}\n\tline, err := fstabWithQuota(path)', ['review_b9_quota_mount_precondition']),
+    'quota_mount_unchecked': ('durable.go', '\tif enabled {\n\t\treturn nil\n\t}\n\tline, err := fstabWithQuota(path)', '\tif enabled || true {\n\t\treturn nil\n\t}\n\tline, err := fstabWithQuota(path)', ['review_b9_quota_mount_precondition']),
     'quota_unit_no_check': ('deploy/overlayfs-pipeline.service', 'ExecStartPre=@PREFIX@/current/build-snapshotter check-quota-mount @QUOTAFS@\n', '', ['review_b9_quota_mount_precondition']),
     'quota_provision_no_check': ('deploy/provision.sh', 'if [[ ,$mountopts, != *,usrquota,* ]]; then', 'if false; then', ['review_b9_quota_mount_precondition']),
-    'quota_status_silent': ('durable.go', '\tif !enabled {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', '\tif false {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', ['review_b9_quota_mount_precondition']),
+    'quota_status_silent': ('durable.go', '\tif !enabled {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', '\tif !enabled && false {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', ['review_b9_quota_mount_precondition']),
     'dur_mirror_no_fsync': ('modules.go', '\t\t\t\t{"-C", mirror, "config", "core.fsync", gitFsync},\n', '', ['review_b9_mirror_fsync']),
 }
 

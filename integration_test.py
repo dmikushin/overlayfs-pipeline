@@ -7956,8 +7956,8 @@ def review_b9_git_fsync(tmp):
     assert s['repos_without_fsync'] == str(f.canonical), s.get('repos_without_fsync')
     f.d = Daemon(f.p, f.bs)
     assert f.p.status()['repos_without_fsync'] == '' and f.git(f.canonical, 'config', '--get', 'core.fsync') == 'reference,loose-object,pack'
-    # And while it runs: the next maintenance period (reap_interval=1) repairs it.
-    subprocess.run(['git', 'config', '--file', f.canonical / 'config', '--unset', 'core.fsync'], check=True)
+    # And while it runs: the next maintenance period (reap_interval=1) repairs a setting that covers references only.
+    subprocess.run(['git', 'config', '--file', f.canonical / 'config', 'core.fsync', 'reference'], check=True)
     wait_for(lambda: f.p.status()['repos_without_fsync'] == '', 'maintenance did not repair core.fsync', 10)
     assert f.git(f.canonical, 'config', '--get', 'core.fsync') == 'reference,loose-object,pack'
     print('PASS: a repository without core.fsync is listed by status (repos_without_fsync) and repaired by maintenance', flush=True)
