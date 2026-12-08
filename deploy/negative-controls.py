@@ -418,10 +418,6 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
-    # redteam-concurrency finding 3: holders across mount namespaces before an upper is deleted.
-    'holders_remove_unchecked': ('worktree.py', "        held, copies = self.ns_holders(wt, upper, dev, peers)\n        if held:", "        held, copies = self.ns_holders(wt, upper, dev, peers)\n        if False:", ['holders_cross_ns']),
-    'holders_foreign_copy_ignored': ('worktree.py', "                    if not tags & peers:", "                    if False:", ['holders_cross_ns']),
-    'holders_foreign_process_ignored': ('worktree.py', "            under = roots.get(ns, []) + [upper_dir]", "            under = ([wt] if ns == own else []) + [upper_dir]", ['holders_cross_ns']),
     # redteam-concurrency finding 3: a process USING the worktree in any mount namespace blocks deleting its upper.
     'holders_remove_unchecked': ('worktree.py', "        held = self.in_use(wt, upper, dev)\n        if held:", "        held = self.in_use(wt, upper, dev)\n        if False:", ['holders_cross_ns']),
     'holders_own_ns_only': ('worktree_holders.py', "            roots = roots_of[ns] + ([wt] if ns == own else [])", "            roots = ([wt] if ns == own else [])", ['holders_cross_ns']),
