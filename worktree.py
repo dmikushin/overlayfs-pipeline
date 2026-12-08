@@ -26,6 +26,9 @@ Client commands (`build-snapshotter worktree ...`):
   ls                           every worktree of the caller with state and size
   status [NAME]                health: mount, lowers, registration, lock
   recover [NAME]               remount worktrees whose FUSE daemon died
+  trash NAME --empty           delete NAME's trash (audited, refused while held): the
+                               way out when a removal is refused because the trash is
+                               full (trash_max; nothing is evicted automatically)
   verify                       verify the service's layers and every worktree
   import PATH|--all [--dry-run] [--jobs N] [--wt-config CFG] [--base REV]
                                take over worktrees made by overlay-worktree's wt
@@ -906,6 +909,8 @@ class Chain:
         self.worktrees_lost_file = env.get('WTP_WORKTREES_LOST_FILE') or ''
         self.reap_interval = int(env.get('WTP_REAP_INTERVAL') or 60)
         self.peer_pid = int(env.get('WTP_PEER_PID') or 0) or None
+        # worktree.max_upper_bytes as given ('' : absent, the client's default).
+        self.max_upper_bytes = env.get('WTP_MAX_UPPER_BYTES', '')
         try:
             self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
         except ValueError:
@@ -1618,7 +1623,8 @@ class Chain:
                  'test_free_bytes': self.test_free_bytes, 'worktrees_lost': self.worktrees_lost(),
                  'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes,
                  'shadow_worktree_max_bytes': self.shadow_worktree_max_bytes,
-                 'trash_bytes': self.trash_bytes(), 'discard_hours': self.discard_hours, 'last_sweep': self.last_sweep}]
+                 'trash_bytes': self.trash_bytes(), 'discard_hours': self.discard_hours, 'last_sweep': self.last_sweep,
+                 'max_upper_bytes': self.max_upper_bytes}]
 
     def worktrees_lost(self):
         """The caller's entries of this project in the service's list of lost
@@ -3302,7 +3308,8 @@ class Client:
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
-                 lockfile=self.lockfile_for(upper_dir), git_refs=self.git_refs())
+                 lockfile=self.lockfile_for(upper_dir), git_refs=self.git_refs(),
+                 max_upper=self.upper_cap(upper_dir))
 
     def git_refs(self):
         """The fork's git_refs=: refs whose trees make a trash entry "in git"
@@ -3317,6 +3324,25 @@ class Client:
                                                   capture_output=True).returncode == 0:
                 refs.append(ref)
         return refs
+
+    def upper_cap(self, upper_dir):
+        """The fork's max_upper_bytes for the worktree in UPPER_DIR, recorded
+        in UPPER_DIR/max_upper_bytes for `worktree ls`/`status` (0: no limit).
+
+        It bounds the upper only (data, inodes, xattrs: quota.rs in the fork;
+        upper_charge here); the trash has its own bound, trash_max, so a
+        removal gives its charge back at once.  worktree.max_upper_bytes from
+        the project file; absent, DEFAULT_MAX_UPPER_BYTES.  The cap bounds one
+        runaway worktree; what protects the host is the sum over all
+        worktrees (uppers and trashes) and the store on the uppers'
+        filesystem, which the operator sizes: 150 x 2 GiB is 300 GiB of this
+        host's 512 GiB tmpfs.  Per-worktree usage is booked by the ledger,
+        not here."""
+        given = str(self.info.get('max_upper_bytes') or '')
+        cap = int(given) if given else DEFAULT_MAX_UPPER_BYTES
+        with open(f'{upper_dir}/max_upper_bytes', 'w') as f:
+            f.write(f'{cap}\n')
+        return cap
 
     def lockfile_for(self, upper_dir):
         """The fork's lockfile=PATH of a mount of UPPER_DIR (the worktree
@@ -4411,6 +4437,22 @@ class Client:
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
         rec['trash_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'trash'))
         try:
+            rec['max_upper_bytes'] = int(open(os.path.join(self.upper_dir(name), 'max_upper_bytes')).read())
+        except (OSError, ValueError):
+            rec['max_upper_bytes'] = None  # mounted before the cap existed: unbounded
+        try:
+            # The mount's last refused removal (the trash full), with the way out.
+            rec['trash_full'] = json.loads(open(os.path.join(self.upper_dir(name), 'trash.refused')).read())
+        except (OSError, ValueError):
+            pass
+        # The fork's measure of the cap: the upper only (data, inodes, xattrs).
+        rec['charged_bytes'] = upper_charge(os.path.join(self.upper_dir(name), 'upper'))
+        if rec['max_upper_bytes'] and rec['charged_bytes'] > rec['max_upper_bytes']:
+            # Kept as it is (nothing is deleted): the mount refuses every
+            # growth until files are deleted (a removal frees its charge).
+            rec['upper_over_cap'] = (f'upper charges {rec["charged_bytes"]} bytes, above max_upper_bytes '
+                                     f'{rec["max_upper_bytes"]}: writes fail with ENOSPC until files are deleted')
+        try:
             sh = self.shadow_info(name)
         except WtError as e:
             sh, rec['shadow_error'] = None, str(e)
@@ -4839,6 +4881,33 @@ class Client:
         return done
 
     @holding_name_lock(60)
+    def empty_trash(self, name):
+        """The owner's explicit emptying of NAME's trash (audited): the escape
+        hatch when the trash is full (trash_max): a removal the trash cannot
+        hold is refused (ENOSPC), and nothing evicts the owner's precious
+        versions automatically.  Refused while a process holds the worktree
+        (its removals may still be in the trash it would want back).  Each
+        entry is reported to the mount as expiry reports it."""
+        if not self.meta(name) and not os.path.isdir(self.upper_dir(name)):
+            raise WtError(f'no worktree {name!r}')
+        held = self.holders(self.wt_path(name))
+        if held:
+            raise Refusal(f'not emptying the trash of {name}: held by {", ".join(held)}; '
+                          'stop them (or leave the worktree) and run it again')
+        top = os.path.join(self.upper_dir(name), 'trash')
+        entries = self.trash_entries(name)
+        freed = file_bytes(top)
+        for stamp in sorted(os.listdir(top)) if os.path.isdir(top) else []:
+            self.drop_trash_entry(top, stamp)
+        try:
+            os.remove(os.path.join(self.upper_dir(name), 'trash.refused'))
+        except FileNotFoundError:
+            pass
+        self.audit('trash-emptied', name=name, count=len(entries), bytes=freed,
+                   paths=[e[1] for e in entries[:50]])
+        return {'name': name, 'emptied': len(entries), 'freed_bytes': freed}
+
+    @holding_name_lock(60)
     def undelete(self, name, paths, orphan=None, version=1):
         """Restore files removed through the mount from the trash: the newest
         kept version of each PATH (all paths when none given) that is not in
@@ -4992,24 +5061,30 @@ class Client:
                 for ns, rel, full in [(0, os.path.relpath(os.path.join(d, n), os.path.join(top, stamp)), None)
                                       for d, _, fs in os.walk(os.path.join(top, stamp)) for n in fs]:
                     gone.append(rel)
-                entry = os.path.join(top, stamp)
-                before = file_bytes(entry)
-                shutil.rmtree(entry, ignore_errors=True)
-                kill_at('trash-expiring')
-                # The mount owns the trash accounting (trash_max): it consumes
-                # the bytes reported here at its next keep, so expired entries
-                # stop counting and are not "evicted" again.
-                # One report per file, written whole and renamed into
-                # place: the mount never reads half a report or loses one.
-                reports = f'{top}.expired.d'
-                os.makedirs(reports, mode=0o700, exist_ok=True)
-                part = os.path.join(reports, f'.{stamp}.part')
-                with open(part, 'w') as fh:
-                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\n')
-                os.rename(part, os.path.join(reports, stamp))
+                self.drop_trash_entry(top, stamp)
         if gone:
             self.audit('trash-expired', name=name, paths=gone[:50], count=len(gone))
         return gone
+
+    @staticmethod
+    def drop_trash_entry(top, stamp):
+        """Delete the trash entry STAMP of the trash TOP and report its bytes
+        to the mount (expiry, `worktree trash --empty`)."""
+        entry = os.path.join(top, stamp)
+        before = file_bytes(entry)
+        shutil.rmtree(entry, ignore_errors=True)
+        kill_at('trash-expiring')
+        # The mount owns the trash accounting (trash_max): it consumes
+        # the bytes reported here at its next keep, so expired entries
+        # stop counting and are not "evicted" again.
+        # One report per file, written whole and renamed into
+        # place: the mount never reads half a report or loses one.
+        reports = f'{top}.expired.d'
+        os.makedirs(reports, mode=0o700, exist_ok=True)
+        part = os.path.join(reports, f'.{stamp}.part')
+        with open(part, 'w') as fh:
+            fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\n')
+        os.rename(part, os.path.join(reports, stamp))
 
     def upper_work(self, name):
         return (self.upper_work_at(os.path.join(self.upper_dir(name), 'upper'))
@@ -5692,6 +5767,11 @@ class Client:
             if 'evicted' not in ev:
                 # A removal the mount refused (ENOSPC, the trash full of
                 # precious entries): the caller's record, not an eviction.
+                if 'refused' in ev:
+                    # Nothing is evicted automatically: the way out is the
+                    # owner's.  The last refusal stays for status.
+                    ev['hint'] = trash_full_hint(name, ev)
+                    write_json(os.path.join(self.upper_dir(name), 'trash.refused'), ev)
                 self.audit('trash-refused' if 'refused' in ev else 'trash-log', name=name, **ev)
                 continue
             self.audit('trash-evicted', name=name, **ev)
@@ -7623,8 +7703,59 @@ class Client:
         return bad
 
 
+def fuse_leftovers(mountpoint):
+    """pids of the processes that can still unmount MOUNTPOINT by path: a
+    fuse-overlayfs daemon whose mount is gone but which has not exited, and
+    a fusermount it runs (detach_and_wait: a daemon unmounts its mountpoint
+    BY PATH when it exits, tearing down a new mount made there meanwhile)."""
+    want = os.path.realpath(mountpoint).encode()
+    found = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')
+        except OSError:
+            continue
+        name = os.path.basename(cmd[0]).decode(errors='replace')
+        if (name.startswith('fuse-overlayfs') or name.startswith('fusermount')) and \
+                any(a and os.path.realpath(a) == want for a in cmd[1:] if a.startswith(b'/')):
+            found.append(int(pid))
+    return found
+
+
+def wait_fuse_leftovers(mountpoint, timeout=30):
+    """Wait on the pidfds of fuse_leftovers(MOUNTPOINT); refuse naming them
+    when they outlive TIMEOUT seconds."""
+    deadline = time.monotonic() + timeout
+    for pid in fuse_leftovers(mountpoint):
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue  # gone already
+        try:
+            if not select.select([fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                raise WtError(f'mounting {mountpoint}: pid {pid} ({open(f"/proc/{pid}/comm").read().strip()}) '
+                              f'of the previous mount there has not exited in {timeout} s; it would unmount the new '
+                              'mount by path when it does')
+        finally:
+            os.close(fd)
+
+
+def fuse_mounted(mountpoint):
+    """Whether MOUNTPOINT is the mount point of a fuse-overlayfs mount in
+    this mount namespace (mountinfo: the source after ' - ' fstype)."""
+    want = os.path.realpath(mountpoint)
+    with open('/proc/self/mountinfo') as f:
+        for line in f:
+            fields = line.split()
+            if re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4]) == want:
+                post = line.split(' - ', 1)[1].split()
+                if post[0].startswith('fuse') and post[1] == 'fuse-overlayfs':
+                    return True
+    return False
+
+
 def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threads=None, protect=None, trash=None,
-             trash_max=None, lockfile=None, git_refs=None):
+             trash_max=None, lockfile=None, git_refs=None, max_upper=None):
     """Start a fuse-overlayfs daemon whose stdout/stderr go to LOG_PATH.
 
     Never pipes: the daemon outlives this call, and a pipe whose reader is gone
@@ -7656,11 +7787,30 @@ def run_fuse(exe, lowers, upper, work, mountpoint, log_path, squash=False, threa
         if bad:
             raise WtError(f'refs {bad} cannot be passed in git_refs= (a mount option)')
         opts += ',git_refs=' + ':'.join(git_refs)
+    if max_upper:
+        opts += f',max_upper_bytes={max_upper}'
     if squash:
         opts += f',squash_to_uid={os.getuid()},squash_to_gid={os.getgid()}'
-    with open(log_path, 'ab') as log:
-        start = log.tell()
-        p = subprocess.run([exe, '-o', opts, mountpoint], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    # A 0 exit is not a mount (review of slice-uppercap, U-4): a remount right
+    # after the previous daemon of the same mountpoint was unmounted lost the
+    # new mount 27 of 30 times; that daemon (or its fusermount) unmounts the
+    # path when it exits.  So: wait until no such process is left, mount,
+    # verify the mount in mountinfo, and mount again with backoff if absent.
+    if not fuse_mounted(mountpoint):
+        wait_fuse_leftovers(mountpoint)
+    for attempt in range(6):
+        with open(log_path, 'ab') as log:
+            start = log.tell()
+            p = subprocess.run([exe, '-o', opts, mountpoint], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        if p.returncode or fuse_mounted(mountpoint):
+            break
+        with open(log_path, 'a') as log:
+            log.write(f'run_fuse: {exe} exited 0 but {mountpoint} is not a fuse-overlayfs mount (attempt {attempt + 1}); '
+                      'mounting again\n')
+        time.sleep(0.05 * 2 ** attempt)
+        wait_fuse_leftovers(mountpoint)
+    else:
+        raise WtError(f'{exe} on {mountpoint} exited 0 six times but no fuse-overlayfs mount appeared there; see {log_path}')
     if p.returncode:
         with open(log_path, 'rb') as log:
             log.seek(start)
@@ -7706,6 +7856,49 @@ def file_bytes(path):
         for fn in filenames:
             try:
                 total += os.lstat(os.path.join(dirpath, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+# fuse-overlayfs fork, src/quota.rs: INODE_COST, PAGE and the measure below.
+INODE_COST = 1024
+PAGE = 4096
+# worktree.max_upper_bytes when the project file has none (see upper_cap).
+DEFAULT_MAX_UPPER_BYTES = 2 << 30
+
+
+def trash_full_hint(name, ev):
+    """What a removal refused because the trash was full (the fork's
+    trash.log record EV) says to its owner: the bound, what fills it, and
+    the way out (nothing is evicted automatically)."""
+    return (f'removing {ev.get("refused")} ({ev.get("bytes")} bytes) was refused (ENOSPC): the trash of {name} is '
+            f'{ev.get("short_by")} bytes short of trash_max {ev.get("trash_max")}; it holds precious '
+            f'{ev.get("precious")} and unclassified {ev.get("unclassified")} [entries, bytes], never evicted, and in git '
+            f'{ev.get("in_git")}; run `worktree trash --empty {name}` (or `worktree undelete {name} PATH` first)')
+
+
+def upper_charge(upper):
+    """What the fork's max_upper_bytes counts below UPPER (quota.rs measure):
+    per distinct inode its data charge (a regular file: its size rounded up
+    to pages, or its allocation when larger; anything else: its allocation)
+    + INODE_COST + its xattr name and value bytes."""
+    total, seen = 0, set()
+    for dirpath, dirnames, filenames in os.walk(upper):
+        for fn in dirnames + filenames:
+            p = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                    if (st.st_dev, st.st_ino) in seen:
+                        continue
+                    seen.add((st.st_dev, st.st_ino))
+                data = st.st_blocks * 512
+                if stat.S_ISREG(st.st_mode):
+                    data = max(data, -(-st.st_size // PAGE) * PAGE)
+                total += data + INODE_COST
+                for x in os.listxattr(p, follow_symlinks=False):
+                    total += len(x.encode()) + len(os.getxattr(p, x, follow_symlinks=False))
             except OSError:
                 pass
     return total
@@ -7821,6 +8014,9 @@ def client_main(argv):
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
     p = sub.add_parser('shadow', help='store the non-ignored changes and index as refs/overlayfs-pipeline/shadow/UID/NAME')
     p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
+    p = sub.add_parser('trash'); p.add_argument('name')
+    p.add_argument('--empty', action='store_true', required=True,
+                   help="delete every file kept in NAME's trash (audited; refused while the worktree is held)")
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
     p.add_argument('--gitstate-interval', default='5min', help='engine git state sync period (default 5min)')
@@ -8004,6 +8200,9 @@ def client_main(argv):
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}, sort_keys=True), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'trash':
+            print(json.dumps(c.empty_trash(args.name), sort_keys=True))
+            return 0
         elif args.cmd == 'orphan-discard':
             c.discard_orphan(args.orphan)
             print(f'discarded {args.orphan}')

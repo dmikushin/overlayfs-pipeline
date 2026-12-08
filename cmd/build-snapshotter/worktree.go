@@ -270,6 +270,13 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	if w.TrashMaxBytes != "" {
 		trashMax, _ = parseSize(w.TrashMaxBytes)
 	}
+	maxUpper := ""
+	if w.MaxUpperBytes == "0" {
+		maxUpper = "0"
+	} else if w.MaxUpperBytes != "" {
+		n, _ := parseSize(w.MaxUpperBytes)
+		maxUpper = strconv.FormatUint(n, 10)
+	}
 	args := []string{script, "service", op}
 	if uppers != "" && (!uppersPath.MatchString(uppers) || strings.Contains(uppers, "/../") || strings.HasSuffix(uppers, "/..")) {
 		return nil, usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
@@ -291,6 +298,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 		"WTP_PRIVATE_LOCK_WAIT="+testHook("PRIVATE_LOCK_WAIT"),
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
+		"WTP_MAX_UPPER_BYTES="+maxUpper,
 		"WTP_DISCARD_HOURS="+discardHours, "WTP_LAST_SWEEP="+lastSweep,
 		"WTP_STORE_LOSSES_FILE="+lossJournalPath(cfg), "WTP_WORKTREES_LOST_FILE="+worktreesLostPath(cfg), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
 		// Test builds only: the free space worktree admission and import

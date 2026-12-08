@@ -20,6 +20,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import errno
+import importlib.util
 import tempfile
 import threading
 import time
@@ -13986,6 +13988,204 @@ def labels_reserved(tmp):
             s.close()
         null.close()
     f.d.stop()
+
+
+def _write_mib(path, mib):
+    """Write MIB MiB of zeros to PATH and fsync; the errno on failure, else 0."""
+    try:
+        with open(path, 'wb') as fh:
+            for _ in range(mib):
+                fh.write(b'\0' * (1 << 20))
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError as e:
+        return e.errno
+    return 0
+
+
+def _fuse_opts(wt):
+    """The -o options of the fuse-overlayfs process serving WT."""
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            cmd = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        except OSError:
+            continue
+        if cmd and cmd[-2:-1] == [str(wt).encode()] and b'-o' in cmd:
+            return cmd[cmd.index(b'-o') + 1].decode()
+    return None
+
+
+@scenario
+def uppercap_enospc_usable(tmp):
+    """B3(b), red-team finding (one runaway agent filled /dev/shm to 0 bytes): with worktree.max_upper_bytes a write growing the upper beyond it fails with ENOSPC, the worktree stays usable (git works; deleting files and emptying the trash makes writes work again), and ls/status show the upper's bytes and the cap."""
+    cap = 8 << 20
+    f = WorktreeFixture(tmp, yml_extra=f'  max_upper_bytes: {cap}\n')
+    try:
+        f.wt('create', 'c')
+        wt = f.path('c')
+        assert f'max_upper_bytes={cap}' in (_fuse_opts(wt) or ''), _fuse_opts(wt)
+        assert _write_mib(wt / 'a.bin', 6) == 0
+        st = f.status('c')
+        assert st['max_upper_bytes'] == cap and st['upper_bytes'] >= 6 << 20 and 'upper_over_cap' not in st, st
+        assert _write_mib(wt / 'b.bin', 4) == errno.ENOSPC
+        ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+        mine = [e for e in ls if e.get('name') == 'c']
+        assert len(mine) == 1 and mine[0]['max_upper_bytes'] == cap and mine[0]['health'] == 'ok', ls
+        assert f.git(wt, 'status', '--porcelain') is not None
+        (wt / 'a.bin').unlink()
+        (wt / 'b.bin').unlink()
+        # The trash keeps a.bin (a hard link) and the cap counts the trash,
+        # which it never evicts: the owner empties it, then writes work again.
+        assert _write_mib(wt / 'b.bin', 4) == errno.ENOSPC, 'the cap evicted the trash'
+        (wt / 'b.bin').unlink()
+        f.wt('trash', 'c', '--empty')
+        assert _write_mib(wt / 'b.bin', 4) == 0, 'writes still refused after deleting files and emptying the trash'
+        assert f.status('c')['upper_bytes'] < cap
+        print('PASS: upper at max_upper_bytes -> ENOSPC; deleting files and emptying the trash -> writes work again; ls/status show bytes and cap',
+              flush=True)
+        f.wt('remove', 'c', '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def uppercap_unbounded_and_default(tmp):
+    """max_upper_bytes: 0 mounts without the option (no limit, behaviour as before); an absent key gives the default, 2 GiB (150 worktrees x 2 GiB = 300 GiB of a 512 GiB tmpfs)."""
+    f = WorktreeFixture(tmp, yml_extra='  max_upper_bytes: 0\n')
+    try:
+        f.wt('create', 'z')
+        assert 'max_upper_bytes' not in (_fuse_opts(f.path('z')) or 'missing'), _fuse_opts(f.path('z'))
+        assert _write_mib(f.path('z') / 'big.bin', 24) == 0
+        st = f.status('z')
+        assert st['max_upper_bytes'] == 0 and st['upper_bytes'] >= 24 << 20, st
+        f.wt('remove', 'z', '--discard')
+    finally:
+        f.finish()
+    (Path(tmp) / 'default').mkdir()
+    g = WorktreeFixture(Path(tmp) / 'default', yml_extra='')
+    try:
+        g.wt('create', 'd')
+        want = 2 << 30
+        assert g.status('d')['max_upper_bytes'] == want, (g.status('d'), want)
+        assert f'max_upper_bytes={want}' in (_fuse_opts(g.path('d')) or ''), _fuse_opts(g.path('d'))
+        print(f'PASS: max_upper_bytes 0 -> no option, 24 MiB written; absent -> default {want}',
+              flush=True)
+        g.wt('remove', 'd', '--discard')
+    finally:
+        g.finish()
+
+
+@scenario
+def uppercap_remount_verified(tmp):
+    """Review U-4: a remount right after the previous daemon of the same mountpoint was unmounted lost the new mount 27 of 30 times (the old daemon unmounts the path when it exits, also after the new mount was verified); run_fuse waits for that daemon first and verifies the mount, so 30 unmount+remount cycles without waiting in the caller all stay mounted."""
+    spec = importlib.util.spec_from_file_location('wtmod', Path(__file__).resolve().parent / 'worktree.py')
+    wt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wt)
+    d = Path(tmp)
+    for sub in ('lower', 'upper', 'work', 'm'):
+        (d / sub).mkdir()
+    (d / 'lower' / 'f').write_text('x\n')
+    lost = 0
+    try:
+        for i in range(30):
+            wt.run_fuse(WT_FUSE, [str(d / 'lower')], str(d / 'upper'), str(d / 'work'), str(d / 'm'), str(d / 'fuse.log'))
+            time.sleep(0.2)  # a late unmount by the old daemon lands within this
+            if not (d / 'm' / 'f').exists():
+                lost += 1
+            subprocess.run(['fusermount3', '-u', str(d / 'm')], capture_output=True)
+    finally:
+        subprocess.run(['fusermount3', '-u', '-z', str(d / 'm')], capture_output=True)
+    retried = (d / 'fuse.log').read_text().count('mounting again')
+    assert lost == 0, f'{lost}/30 remounts left no mount'
+    print(f'PASS: 30 unmount+remount cycles without waiting in the caller all stayed mounted ({retried} retried by run_fuse)', flush=True)
+
+
+@scenario
+def uppercap_trash_kept_at_cap(tmp):
+    """Review U-5: at max_upper_bytes a write gets ENOSPC and every trash entry survives (a deleted file stays restorable); status names the last refusal (upper, trash, cap); with 20000 inodes in the upper 200 refused writes take seconds, not minutes; undelete at the cap is refused before writing; `worktree trash --empty` (audited, refused while held) frees the cap and the next write succeeds."""
+    cap = 40 << 20
+    f = WorktreeFixture(tmp, yml_extra=f'  max_upper_bytes: {cap}\n')
+    try:
+        f.wt('create', 't')
+        wt = f.path('t')
+        (wt / 'many').mkdir()
+        for i in range(20000):
+            (wt / 'many' / f'f{i}').touch()
+        for i in range(3):
+            assert _write_mib(wt / f'gone{i}.bin', 4) == 0
+            (wt / f'gone{i}.bin').unlink()
+        kept = sorted(p.relative_to(f.uppers) for p in (f.uppers / 't' / 'trash').rglob('*') if p.is_file())
+        assert len(kept) == 3, kept
+        assert _write_mib(wt / 'fill.bin', 40) == errno.ENOSPC
+        after = sorted(p.relative_to(f.uppers) for p in (f.uppers / 't' / 'trash').rglob('*') if p.is_file())
+        assert after == kept, (kept, after)
+        last = f.status('t').get('last_cap_refusal') or {}
+        assert last.get('cap_bytes') == cap and 12 << 20 < last.get('trash_bytes', 0) < 13 << 20 and \
+            last['upper_bytes'] + last['trash_bytes'] + last['inflight_bytes'] + last['refused_bytes'] > cap, last
+        fd = os.open(wt / 'fill.bin', os.O_WRONLY | os.O_APPEND)
+        t0, refused = time.monotonic(), 0
+        try:
+            for _ in range(200):
+                try:
+                    os.write(fd, b'z' * (1 << 20))
+                except OSError as e:
+                    assert e.errno == errno.ENOSPC, e
+                    refused += 1
+        finally:
+            os.close(fd)
+        took = time.monotonic() - t0
+        assert refused >= 190 and took < 5, (refused, took)
+        # Restoring at the cap is refused before anything is written (a
+        # partial copy would become the newest version in the trash).
+        r = f.wt('undelete', 't', 'gone0.bin', check=False)
+        assert r.returncode == 75 and 'max_upper_bytes' in r.stderr and not (wt / 'gone0.bin').exists(), (r.returncode, r.stderr)
+        holder = subprocess.Popen(['sleep', '60'], cwd=wt)
+        try:
+            r = f.wt('trash', 't', '--empty', check=False)
+            assert r.returncode == 75 and 'held by' in r.stderr, (r.returncode, r.stderr)
+        finally:
+            holder.kill()
+            holder.wait()
+        out = json.loads(f.wt('trash', 't', '--empty').stdout)
+        assert out['emptied'] == 3, out
+        assert not list((f.uppers / 't' / 'trash').iterdir())
+        audit = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
+        assert [e for e in audit if e.get('op') == 'trash-emptied' and e.get('name') == 't' and e.get('count') == 3], audit[-3:]
+        assert _write_mib(wt / 'after.bin', 8) == 0, 'the write after emptying the trash was refused'
+        print(f'PASS: fill at the cap -> ENOSPC, 3 trash entries kept, refusal named in status; 200 refusals with 20000 '
+              f'inodes in {took:.2f} s; undelete at the cap refused cleanly; trash --empty refused while held, then audited, and the next write succeeds', flush=True)
+        f.wt('remove', 't', '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def uppercap_oversize_kept(tmp):
+    """An upper already above max_upper_bytes (written before the cap, or the cap lowered) is remounted and reported by ls/status, never deleted; it refuses growth until files are deleted."""
+    cap = 4 << 20
+    f = WorktreeFixture(tmp, yml_extra=f'  max_upper_bytes: {cap}\n')
+    try:
+        f.wt('create', 'o')
+        wt = f.path('o')
+        subprocess.run(['fusermount3', '-u', str(wt)], check=True)
+        big = f.uppers / 'o' / 'upper' / 'old.bin'
+        assert _write_mib(big, 6) == 0
+        f.wt('recover', 'o')
+        st = f.status('o')
+        assert st['upper_bytes'] >= 6 << 20 and 'upper_over_cap' in st and str(cap) in st['upper_over_cap'], st
+        ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+        assert [e for e in ls if e.get('name') == 'o' and 'upper_over_cap' in e], ls
+        assert big.exists() and (wt / 'old.bin').stat().st_size == 6 << 20
+        assert _write_mib(wt / 'new.bin', 1) == errno.ENOSPC
+        (wt / 'old.bin').unlink()
+        assert _write_mib(wt / 'new.bin', 1) == errno.ENOSPC  # old.bin is in the trash now
+        f.wt('trash', 'o', '--empty')
+        assert _write_mib(wt / 'new.bin', 1) == 0
+        assert 'upper_over_cap' not in f.status('o')
+        print('PASS: oversize upper remounted, reported (upper_over_cap), kept; ENOSPC until a delete and trash --empty', flush=True)
+        f.wt('remove', 'o', '--discard')
+    finally:
+        f.finish()
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))

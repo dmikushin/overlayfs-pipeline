@@ -103,6 +103,11 @@ type worktreeSpec struct {
 	// index in the private repository), "" : 256 MiB; a larger shadow is
 	// refused whole, never truncated.
 	ShadowWorktreeMaxBytes string `yaml:"shadow_worktree_max_bytes"`
+	// MaxUpperBytes bounds each worktree's private upper (the trash has its
+	// own bound, trash_max_bytes): a write through the mount that would grow
+	// it beyond this fails with ENOSPC (the fork's max_upper_bytes).
+	// "": the client's default, 2 GiB; "0": no limit.
+	MaxUpperBytes string `yaml:"max_upper_bytes"`
 }
 
 type landingSpec struct {
@@ -262,6 +267,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		for _, ref := range w.DurableRefs {
 			if !strings.HasPrefix(ref, "refs/") || sessionCommand("git", "check-ref-format", ref).Run() != nil {
 				problems = append(problems, fmt.Sprintf("worktree.durable_refs: %q is not a full ref name (refs/...)", ref))
+			}
+		}
+		if w.MaxUpperBytes != "" && w.MaxUpperBytes != "0" {
+			if _, err := parseSize(w.MaxUpperBytes); err != nil {
+				problems = append(problems, fmt.Sprintf("worktree.max_upper_bytes: %v", err))
 			}
 		}
 		if w.TrashMaxBytes != "" {
