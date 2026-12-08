@@ -103,6 +103,7 @@ landing:                            # optional
   caches: { objcache: /dev/shm/example-objcache }               # optional cache volumes
   network: false                                                # optional; true gives builds the host network
   mounts: [/opt/toolchains/example]                             # optional host directories, read-only
+restart: unless-stopped             # optional: no (default) | unless-stopped | always (R7 restart policy)
 worktree:                           # optional; needs config worktree_layers
   root: /dev/shm                    # where mountpoints are; under config project_paths, not inside the pipeline's directories
   name: w-{name}-src                # exactly one {name}, no "/" (quote it if it starts with "{")
@@ -182,17 +183,20 @@ Agents' development trees. Ownership split: the service owns the lowers, the cal
 
 Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]` and the user reaper timer (`worktree reaper install`); project-specific operations scripts do not belong in this repository.
 
-### Store lost (R7) and worktree removal (R3)
+### Store lost, restart policy (R7) and worktree removal (R3)
 
 - `init` writes a store id into the backend (`<root>/.store-id`) and the state (`<state>/store-id`). Before it listens, the daemon compares them. On a mismatch (the store's tmpfs was cleared, e.g. a reboot) it:
-  - writes `<state>/store-lost.json` (time, affected projects, pending re-seeds) and `<state>/store-lost-at`;
+  - records the time (`<state>/store-lost-at`);
   - resets the state that pointed into the store (head, admissions, leases, mount points);
   - reads the quota;
-  - writes the new id last (a daemon killed at any step repeats the recovery).
-- While a project is being re-seeded, `land`, `exec`, `generation` and the worktree operations that build or hand out chains end with 75 naming the cause and the time, before anything runs: no landing enters the train and no rejection log is written. Read-only requests (status, logs, config, `worktree ls`) and `up`/`down` stay available.
-- At every start the daemon also checks that every project that is up has its generation in the store; a missing one (a store without an id adopted from before store ids, a partial loss) is treated like a loss: recorded, gated and re-seeded.
-- Between starts, `land` and `exec` of a project without its generation end with 75 naming `up -f P.yml` before anything is built: no landing enters the train and no rejection log is written.
-- `down` during an automatic re-seed ends with 75 at once (it would wait for the seed). The daemon re-seeds each project's published tip as `up` does, then the maintenance rebuilds its worktree layers. A failed re-seed keeps the gate with its reason until an operator's `up -f FILE`.
+  - writes the new id last (a daemon killed at any step repeats this).
+- **Restart policy** (project file key `restart:`, as compose's): `no` (default), `unless-stopped` or `always`. `up` stays the operator's manual action, and `down` means "not running, do not bring back". In this engine `down` is the stop, so `unless-stopped` and `always` act alike.
+- For a restartable project that is up, the daemon restores whatever its runtime is missing: its landing path, its cache directories and the generation of its published tip. It does this at start, every maintenance period, and when a land or exec finds something missing (whole store lost, partial loss, adopted store, a directory gone).
+- A restore is the container's start, not `up`: no ref moves, and the epoch and the project record stay. It runs under the project's up lock, so an operator's `up` waits for it.
+- While it runs, `land`, `exec`, `generation` and the chain-building `wtchain` operations end with 75 `restoring since T`, and `down` ends with 75 at once. Read-only requests stay available.
+- A failed restore keeps the gate with the seed's own error and shows `restoring-failed` in `worktree ls` and `status`. It is retried every maintenance period with a backoff (doubling, at most 32 periods); `up` is the manual way out.
+- With `restart: no`, nothing is restored: land and exec end with 75 naming what is missing and `up -f P.yml`, before anything is built.
+- No environment fault reaches the train: no rejection log ever blames a candidate for one.
 - `quota_bytes` (set by `provision.sh -q`) is re-applied by the unit at every start. With `user_quota=required`, a quota that reads no limit fails closed with 75.
 - `worktree ls` and `worktree status` show each worktree a loss took as `lost (store cleared at T)` with its path and HEAD. The first client call after the loss reports each one once to the service's log (`worktree-lost`). `worktree remove NAME` unregisters it. Not detected: a registration removed with `git worktree remove -f -f` or by deleting its admin directory.
 - `worktree remove` without `--discard` refuses (75) while the worktree is unmounted and its upper exists. Before any unregistration every commit only that registration records (its HEAD and the commits of its HEAD reflog that no durable ref contains) is kept as `refs/overlayfs-pipeline/lost/<name>/<oid12>` in the user's repository: one ref per commit, so a reused name never overwrites an earlier one.
