@@ -103,7 +103,7 @@ landing:                            # optional
   caches: { objcache: /dev/shm/example-objcache }               # optional cache volumes
   network: false                                                # optional; true gives builds the host network
   mounts: [/opt/toolchains/example]                             # optional host directories, read-only
-restart: unless-stopped             # optional: no (default) | unless-stopped | always (R7 restart policy)
+restart: unless-stopped             # optional: unless-stopped (default) | no (R7 restart policy)
 worktree:                           # optional; needs config worktree_layers
   root: /dev/shm                    # where mountpoints are; under config project_paths, not inside the pipeline's directories
   name: w-{name}-src                # exactly one {name}, no "/" (quote it if it starts with "{")
@@ -190,12 +190,14 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
   - resets the state that pointed into the store (head, admissions, leases, mount points);
   - reads the quota;
   - writes the new id last (a daemon killed at any step repeats this).
-- **Restart policy** (project file key `restart:`, as compose's): `no` (default), `unless-stopped` or `always`. `up` stays the operator's manual action, and `down` means "not running, do not bring back". In this engine `down` is the stop, so `unless-stopped` and `always` act alike.
+- **Restart policy** (project file key `restart:`, as compose's): `unless-stopped` (the default) or `no`. `up` stays the operator's manual action, and `down` means "not running, do not bring back".
 - For a restartable project that is up, the daemon restores whatever its runtime is missing: its landing path, its cache directories and the generation of its published tip. It does this at start, every maintenance period, and when a land or exec finds something missing (whole store lost, partial loss, adopted store, a directory gone).
-- A restore is the container's start, not `up`: no ref moves, and the epoch and the project record stay. It runs under the project's up lock, so an operator's `up` waits for it.
+- A restore is the container's start, not `up`: no ref moves, and the epoch and the project record stay. It holds the project's up lock, so an operator's `up` meanwhile ends with 75 naming the restore.
 - While it runs, `land`, `exec`, `generation` and the chain-building `wtchain` operations end with 75 `restoring since T`, and `down` ends with 75 at once. Read-only requests stay available.
 - A failed restore keeps the gate with the seed's own error and shows `restoring-failed` in `worktree ls` and `status`. It is retried every maintenance period with a backoff (doubling, at most 32 periods); `up` is the manual way out.
-- With `restart: no`, nothing is restored: land and exec end with 75 naming what is missing and `up -f P.yml`, before anything is built.
+- With `restart: no`, nothing is restored: land and exec end with 75 naming what is missing and since when, before anything is built. No refusal to a client names an operator command; the service records the state, and the operator sees it in `ps`, `status` and the logs.
+- `up`, `down` and a restore never wait for one another: while one holds the project's up lock, the others end with 75 naming its operation, pid and start time. `ps` shows it as `bringing up, pid N, since T`.
+- Maintenance drops a lease nobody holds whose snapshot no longer exists, and audits it.
 - No environment fault reaches the train: no rejection log ever blames a candidate for one.
 - `quota_bytes` (set by `provision.sh -q`) is re-applied by the unit at every start. With `user_quota=required`, a quota that reads no limit fails closed with 75.
 - `worktree ls` and `worktree status` show each worktree a loss took as `lost (store cleared at T)` with its path and HEAD. The first client call after the loss reports each one once to the service's log (`worktree-lost`). `worktree remove NAME` unregisters it. Not detected: a registration removed with `git worktree remove -f -f` or by deleting its admin directory.
