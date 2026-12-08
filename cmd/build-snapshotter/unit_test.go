@@ -2,9 +2,14 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -473,5 +478,155 @@ func TestGitFsyncCovers(t *testing.T) {
 		if got := gitFsyncCovers(value); got != want {
 			t.Errorf("gitFsyncCovers(%q) = %t, want %t", value, got, want)
 		}
+	}
+}
+
+// configStructs are the structs of configuration keys a reader sets: the
+// daemon's JSON config (config.go) and the project file (project.go). A
+// settings struct added to either must be listed here: engineConfigKeys fails
+// on a struct it cannot find, and TestSettingsAreDocumented could not tell a
+// struct left out of the map at all.
+var configStructs = map[string]string{
+	"Config":      "config.go",
+	"projectFile": "project.go", "landingSpec": "project.go", "limitsSpec": "project.go", "worktreeSpec": "project.go", "cacheVolume": "project.go",
+}
+
+// settingsSection names the SKILL.md section that documents the settings of
+// each source.
+var settingsSection = map[string]string{
+	"config.go": "Daemon config keys", "project.go": "Project file keys", "worktree.py": "Caller environment keys",
+}
+
+// callerEnvKeys: the environment keys worktree.py reads (its Client and
+// Service classes take the caller's environment), and where their defaults
+// are decided.
+var callerEnvKeys = []string{"WTP_PROJECT", "WTP_REPO", "WTP_PRIVATE_REPO", "WTP_REF", "WTP_LAYERS", "WTP_ROOT", "WTP_NAME",
+	"WTP_QUOTA", "WTP_MIN_FREE", "WTP_LOCK_TIMEOUT", "WTP_IDLE_REAP_HOURS", "WTP_DURABLE_REFS", "WTP_REAP_INTERVAL",
+	"WTP_TRASH_HOURS", "WTP_TRASH_MAX_BYTES", "WTP_DISCARD_HOURS", "WTP_LAST_SWEEP", "WTP_STORE_LOSSES_FILE",
+	"WTP_WORKTREES_LOST_FILE", "WTP_PROJECT_STATE", "WTP_PEER_UID", "WTP_PEER_PID", "WTP_SHADOW_MAX_BYTES",
+	"WTP_SHADOW_WORKTREE_MAX_BYTES", "WTP_TEST_FREE_BYTES"}
+
+// engineConfigKeys reads the configuration keys the engine declares: the
+// json tags of configStructs in config.go, their yaml tags in project.go,
+// and callerEnvKeys. Each key maps to its struct and file, so its section
+// can be decided.
+func engineConfigKeys(root string) (map[string][2]string, error) {
+	fset := token.NewFileSet()
+	keys := map[string][2]string{}
+	seen := map[string]bool{}
+	for _, file := range []string{"config.go", "project.go"} {
+		parsed, err := parser.ParseFile(fset, filepath.Join(root, file), nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		tag := "json"
+		if file == "project.go" {
+			tag = "yaml"
+		}
+		ast.Inspect(parsed, func(n ast.Node) bool {
+			ts, ok := n.(*ast.TypeSpec)
+			if !ok || configStructs[ts.Name.Name] == "" {
+				return true
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			seen[ts.Name.Name] = true
+			for _, field := range st.Fields.List {
+				if field.Tag == nil {
+					continue
+				}
+				for _, part := range strings.Fields(strings.ReplaceAll(field.Tag.Value, `"`, "")) {
+					name, ok := strings.CutPrefix(part, tag+":")
+					if !ok {
+						continue
+					}
+					keys[strings.SplitN(name, ",", 2)[0]] = [2]string{ts.Name.Name, file}
+				}
+			}
+			return true
+		})
+	}
+	var missing []string
+	for name, file := range configStructs {
+		if !seen[name] {
+			missing = append(missing, name+" in "+file)
+		}
+	}
+	if len(missing) != 0 {
+		return nil, fmt.Errorf("configStructs lists structs the sources do not declare: %s", strings.Join(missing, ", "))
+	}
+	for _, key := range callerEnvKeys {
+		keys[key] = [2]string{"worktree.py", "worktree.py"}
+	}
+	return keys, nil
+}
+
+// documentedSettings reads the settings tables of SKILL.md: a row is
+// | `key` | default | effect...; the key is a whole key, not a command with
+// arguments. The key maps to its default (the second cell, up to a code span
+// that opens in it: after that comes the effect's own text) and to the
+// section its table sits in.
+func documentedSettings(doc string) (defaults, sections map[string]string) {
+	defaults, sections = map[string]string{}, map[string]string{}
+	section := ""
+	tick := "\x00"
+	doc = strings.ReplaceAll(strings.ReplaceAll(doc, "\r", ""), "`", tick)
+	for _, line := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(line, "##") {
+			section = strings.TrimSpace(strings.TrimLeft(line, "#"))
+		}
+		key, ok := strings.CutPrefix(line, "| "+tick)
+		if !ok {
+			continue
+		}
+		key, rest, _ := strings.Cut(key, tick)
+		cell, ok := strings.CutPrefix(rest, " |")
+		if !ok || strings.Contains(key, " ") {
+			continue
+		}
+		defaults[key], sections[key] = strings.TrimSpace(strings.SplitN(cell, tick, 2)[0]), section
+	}
+	return defaults, sections
+}
+
+// TestSettingsAreDocumented: every configuration key the engine reads is
+// documented in skills/overlayfs-pipeline/SKILL.md, with a default, in the
+// settings section of its source: "Daemon config keys" for config.go,
+// "Project file keys" for project.go, "Caller environment keys" for
+// worktree.py. A key added to the code without its entry fails here.
+func TestSettingsAreDocumented(t *testing.T) {
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := engineConfigKeys(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := os.ReadFile(filepath.Join(root, "skills", "overlayfs-pipeline", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults, sections := documentedSettings(string(doc))
+	if len(sections) == 0 {
+		t.Fatal("SKILL.md has no settings tables")
+	}
+	var problems []string
+	for key, where := range keys {
+		want := settingsSection[where[1]]
+		switch got, ok := sections[key]; {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("%s (%s) is not documented", key, where[0]))
+		case got != want:
+			problems = append(problems, fmt.Sprintf("%s is documented under %q, not %q (%s)", key, got, want, where[1]))
+		case defaults[key] == "":
+			problems = append(problems, fmt.Sprintf("%s (%s) is documented without a default", key, where[0]))
+		}
+	}
+	slices.Sort(problems)
+	for _, p := range problems {
+		t.Error(p)
 	}
 }
