@@ -884,14 +884,14 @@ MUTANTS = {
     #   landing whose candidate is fetched into a snapshot that already has the alternate removed.
     # Slice messages, item 1 (I2): a prepare conflict must carry the adapter's
     # own conflict text and paths to the client, not a bare exit status.
-    'msg1_prepare_stderr_dropped': ('train.go', '\t\t\t\tmsg = fmt.Errorf("%w; adapter overlay-land.sh phase prepare refused: %s", msg, prepareErr)', '\t\t\t\t_ = prepareErr', ['messages_prepare_conflict_paths']),
+    'msg1_prepare_stderr_dropped': ('train.go', 'msg = fmt.Errorf("%w; adapter overlay-land.sh phase prepare refused: %s", msg, prepareErr)', '_ = prepareErr', ['messages_prepare_conflict_paths']),
     # Slice messages, item 2 (I2): a client-side git failure names the directory
     # it ran in and quotes git's own stderr.
     'msg2_git_stderr_not_quoted': ('project.go', 'return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("client: git %s in %s failed: %w; git said: %s", strings.Join(args, " "), where, err, strings.TrimSpace(errbuf.String()))', 'return "", "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)', ['messages_client_git_stderr']),
     # Slice messages, item 3 (I2): "already contained" says whether the
     # containing commit is the published tip or only a train candidate.
     'msg3_contained_kind_unsaid': ('overlay-land.sh', 'already contained in $base, the published tip', 'already contained in $base', ['messages_candidate_only']),
-    'msg3_candidate_kind_unsaid': ('overlay-land.sh', 'already contained in $base, a train candidate only, not the published tip', 'already contained in $base', ['messages_candidate_only']),
+    'msg3_candidate_kind_unsaid': ('overlay-land.sh', ', a train candidate only, not the published tip', '', ['messages_candidate_only']),
     # Slice messages, item 4 (I2): a request line closed before it was complete
     # and one over the limit are refused as different causes, each with the
     # byte count received.
