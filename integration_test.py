@@ -6465,6 +6465,23 @@ def kill_group0_stays_in_build(tmp):
 
 
 @scenario
+def kill_group0_from_request_command(tmp):
+    """The command a request supervisor runs (here `head`, via the test hook) SIGKILLs its own process group: only the
+    command dies; the supervisor relays 137 (it was not signalled itself), the daemon and the harness live, and the next request is served."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env={'BUILD_SNAPSHOTTER_TEST_KILL_GROUP': 'head'})
+    r = f.d.client('head')
+    assert r.returncode == 137, (r.returncode, r.stderr[-800:])
+    assert f.d.proc.poll() is None, 'the daemon was killed'
+    finished = [x for x in f.p.records() if x.get('msg') == 'client request finished' and x.get('argv', [''])[0] == 'head']
+    assert finished and finished[-1].get('exit') == 137 and finished[-1].get('supervisor_signal') == '', finished[-1:]
+    print('PASS: a request command\'s kill -9 0 kills only the command: the supervisor relays 137 unsignalled, the daemon lives', flush=True)
+    good(f.d.client('status'))
+    good(f.run_land(f.side('src/b.c', 'after kill0\n', 'after kill0'), 'src/b.c'))
+    print('PASS: the next requests are served', flush=True)
+    f.d.stop()
+
+
+@scenario
 def build_ends_with_its_command(tmp):
     """When a build's command ends, every process it left behind is killed (gpt's probe): the exec returns at once and the leftover never runs on."""
     f = project_fixture(tmp, maintenance_every=1000)

@@ -431,6 +431,11 @@ MUTANTS = {
     # kill(0) by a project's code must stay inside the build.
     'te_request_without_setsid': ('daemon.go', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}', ['kill_group0_stays_in_build']),
     'te_build_without_setsid': ('main.go', '\t\t\tGidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},\n\t\t\tSetsid:      true,\n', '\t\t\tGidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},\n', ['kill_group0_stays_in_build']),
+    # Inner layers are masked at run time by the outer ones: the structural test catches them.
+    'te_supervisor_command_without_setsid': ('supervisor.go', ',\n\t\tSys: &syscall.SysProcAttr{Setsid: true}})', '})', ['go:TestSpawnsLeadSessions']),
+    'te_inner_supervisor_without_setsid': ('supervisor.go', '\t\t\tSetsid:      true, // kill(0) of the request stays inside it\n', '', ['go:TestSpawnsLeadSessions']),
+    'te_wtchain_without_setsid': ('worktree.go', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}', ['go:TestSpawnsLeadSessions']),
+    'te_git_inline': ('modules.go', '\t\t\t\tgit := exec.Command("git", args...)\n\t\t\t\tgit.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions\n\t\t\t\tif out, err := git.CombinedOutput(); err != nil {', '\t\t\t\tif out, err := exec.Command("git", args...).CombinedOutput(); err != nil {', ['go:TestSpawnsLeadSessions']),
 }
 
 

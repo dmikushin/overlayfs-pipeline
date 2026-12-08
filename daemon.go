@@ -604,10 +604,14 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		terminate(cfg, cmd, done)
 	}
 	code := cmd.ProcessState.ExitCode()
+	signaled := ""
 	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		code = 128 + int(status.Signal())
+		signaled = status.Signal().String()
 	}
-	log.Info("client request finished", "argv", req.Argv, "exit", code)
+	// supervisor_signal: the request's supervisor itself died by a signal
+	// (empty: it exited and relayed its command's status).
+	log.Info("client request finished", "argv", req.Argv, "exit", code, "supervisor_signal", signaled)
 	reply(controlReply{Exit: code})
 	if req.Argv[0] == "up" && code == 0 {
 		// An operator's up may have re-seeded a project whose automatic

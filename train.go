@@ -156,6 +156,7 @@ func (l *lander) advertise(base, candidate string) error {
 
 func (l *lander) phaseCmd(phase, base, candidate string, stdout io.Writer) *exec.Cmd {
 	cmd := exec.Command(l.command[0], l.command[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 	cmd.Env = append(os.Environ(), phaseEnv+"="+phase, baseEnv+"="+base, candidateEnv+"="+candidate)
 	cmd.Stdout, cmd.Stderr = stdout, os.Stderr
 	return cmd
@@ -225,7 +226,7 @@ func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 	cmd.Stderr = io.MultiWriter(cmd.Stderr, l.verifyOutput)
 	// The verification dies with the train process, so a killed train does
 	// not leave a build running for a ticket nobody holds.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
 	started, done := make(chan error, 1), make(chan error, 1)
 	go func() {
 		// Pdeathsig fires when the creating OS thread exits; keep it until

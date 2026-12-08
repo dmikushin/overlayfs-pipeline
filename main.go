@@ -131,6 +131,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return nil
 	}
 	command, args := args[0], args[1:]
+	// Test hook: the named command SIGKILLs its own process group at once,
+	// as a project's code running `kill -9 0` would.
+	if os.Getenv("BUILD_SNAPSHOTTER_TEST_KILL_GROUP") == command {
+		_ = unix.Kill(0, unix.SIGKILL)
+	}
 	// Without a config the client commands go to the daemon.
 	if slices.Contains(clientCommands, command) && !flagBefore(args, "config") && os.Getenv(configEnv) == "" {
 		setupLogging(nil, command)
