@@ -2051,12 +2051,14 @@ class Client:
         # uses the service-owned ones its registration made; any other mount
         # (import views) gets client-made ones beside the mountpoint.
         lock = self.lock_base(mountpoint)
+        if lock != mount_lock_path(mountpoint) and not os.path.exists(lock + '.alive'):
+            # Registered before the service made lockfiles: client-made ones
+            # beside the mountpoint (the service's check then falls back to
+            # the mount tables) until the next registration makes them.
+            lock = mount_lock_path(mountpoint)
         if lock == mount_lock_path(mountpoint):
             for ext, mode in (('.alive', 0o644), ('.busy', 0o600)):
                 os.close(open_lockfile(lock + ext, create=True, mode=mode))
-        elif not os.path.exists(lock + '.alive'):
-            raise WtError(f'{lock}.alive is missing: the service makes it when it registers the worktree '
-                          f'(`worktree recover` registers it again)')
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
