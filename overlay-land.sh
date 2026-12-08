@@ -237,12 +237,18 @@ if [[ ${1:-} == --phase ]]; then
             exit 1
         fi
         say "verifying candidate=$candidate on snapshot ${snap}$gen"
+        # Exit status of this phase (train.go): 0 verified; 79 the project's
+        # verify hook ran and rejected the candidate (a verdict, the only
+        # one); anything else is a failure of the pipeline around the hook
+        # (no snapshot, plugin, lease, admission, mount, fetch) and judges
+        # nothing. Only the wrapper below exits 79, and only after the hook
+        # has run; it reports the hook's own status on its verdict line.
         # exec: the train cancels this phase with SIGTERM, which `pin` passes
         # on to `run`, which then removes its active snapshot. The build's
         # output goes to stderr: stdout carries only the published OID.
         exec "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
-            path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6
-            shift 6
+            path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6 rejected=$7
+            shift 7
             # Check out the submodules of the tree in the current directory from
             # the service mirrors only (no network, no credentials): each
             # submodule URL is set to its mirror, recursively.
@@ -272,10 +278,19 @@ if [[ ${1:-} == --phase ]]; then
             git checkout -q --detach "$candidate"
             modules . ""
             test -z "$(git status --porcelain --ignore-submodules=none)"
-            PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$verify" "$@"
+            status=0
+            PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$verify" "$@" || status=$?
+            if [ "$status" -ne 0 ]; then
+                printf "overlay-land: verdict: the verify hook %s exited with status %d; candidate %s rejected\n" "$verify" "$status" "$candidate" >&2
+                exit "$rejected"
+            fi
             dirty=$(git status --porcelain --ignore-submodules=none)
-            test -z "$dirty" || { printf "overlay-land: verify left changes in the tree:\n%s\n" "$dirty" >&2; exit 1; }
-        ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" "$@"
+            test -z "$dirty" || {
+                printf "overlay-land: verify left changes in the tree:\n%s\n" "$dirty" >&2
+                printf "overlay-land: verdict: the verify hook %s left the tree dirty; candidate %s rejected\n" "$verify" "$candidate" >&2
+                exit "$rejected"
+            }
+        ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" 79 "$@"
         ;;
     publish)
         # A compare-and-swap of the published line, under the project's state

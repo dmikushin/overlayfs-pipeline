@@ -6184,8 +6184,8 @@ def verify_log_kept_for_rejection(tmp):
     assert not any(bad in n for n in snapshot_names(f)), 'the rejected candidate\'s snapshot is still there'
     text = path.read_text()
     head, _, body = text.partition('\n\n')
-    assert f'base: {tip}' in head and 'verify: exit status 1' in head and 'candidate: ' in head, head
-    assert 'cover: the change contains COVERFAIL' in body, text
+    assert f'base: {tip}' in head and "rejected by the project's verify check" in head and 'candidate: ' in head, head
+    assert 'cover: the change contains COVERFAIL' in body and 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in body, text
     assert len(body.encode()) <= 1000 and 'earlier bytes dropped' in head and '(0 earlier' not in head, (len(body), head)
     assert stat.S_IMODE(path.stat().st_mode) == 0o640 and stat.S_IMODE(path.parent.stat().st_mode) == 0o750, \
         (oct(path.stat().st_mode), oct(path.parent.stat().st_mode))
@@ -6200,6 +6200,101 @@ def verify_log_kept_for_rejection(tmp):
     print('PASS: rejection logs rotate (verify_log_keep=2)', flush=True)
     f.d.stop()
 
+
+
+# ------------------------------------------------- infrastructure failures during verify are not verdicts
+def infra_during_verify(tmp, inject, cause, **settings):
+    """Hold a landing before its verify phase, INJECT an infrastructure fault
+    (it returns its undo), let the verify phase run into it: the client gets
+    75 naming CAUSE and that the change was not judged, no rejection log is
+    written, the published line is unchanged, and the next ticket publishes."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'train-before-verify'), **settings)
+    seeded(f)
+    rejected = f.projects / 'p.rejected'
+    tip = f.main()
+    proc = f.start(f.side('src/b.c', 'infra\n', 'infra'), 'src/b.c')
+    wait_for(lambda: reached(tmp, 'train-before-verify') or proc.poll() is not None, 'the landing did not pause before verify', 30)
+    assert proc.poll() is None, proc.communicate()
+    undo = inject(f, tip)
+    try:
+        release(tmp, 'train-before-verify')
+        code, err = finish(proc)
+    finally:
+        undo()
+    assert code == 75 and cause in err and 'not a verdict' in err, (code, err[-1500:])
+    assert 'verify output kept in' not in err, err[-1500:]
+    assert not rejected.exists() or not list(rejected.iterdir()), sorted(rejected.iterdir())
+    assert f.main() == tip, 'the published line moved'
+    f.wait_depth(0)
+    print(f'PASS: {cause!r} during verify: exit 75 with the cause, not a verdict, no rejection log, ticket released', flush=True)
+    r = f.run_land(f.side('src/b.c', 'after infra\n', 'after infra'), 'src/b.c')
+    assert r.returncode == 0 and f.main() != tip and f.show('src/b.c') == 'after infra\n', (r.returncode, r.stderr[-1500:])
+    assert not rejected.exists() or not list(rejected.iterdir())
+    print('PASS: the train stays usable: the next ticket publishes', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_verify_infra_plugin_down(tmp):
+    """Red-team finding 2: the plugin socket vanishes while a landing waits to verify -> 75, no verdict."""
+    def inject(f, tip):
+        away = f.p.socket.with_name('plugin.sock.away')
+        f.p.socket.rename(away)
+        return lambda: away.rename(f.p.socket)
+    infra_during_verify(tmp, inject, 'is missing or not a socket')
+
+
+@scenario
+def train_verify_infra_admission_paused(tmp):
+    """Red-team finding 2: the operator pauses admission while a landing waits to verify -> 75, no verdict."""
+    def inject(f, tip):
+        good(f.p.cli('pause', '-reason', 'trainenv test'))
+        return lambda: good(f.p.cli('resume'))
+    infra_during_verify(tmp, inject, 'admission paused by operator: trainenv test')
+
+
+@scenario
+def train_verify_infra_lock_timeout(tmp):
+    """Red-team finding 2: the generation's lease stays locked exclusively (lock_timeout_seconds=1) -> 75, no verdict."""
+    def inject(f, tip):
+        held = []
+        for name in (f.snap(tip), 'flat-' + f.snap(tip)):
+            fh = open(f.p.state / 'leases' / f'{name}.lease', 'a')
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held.append(fh)
+        return lambda: [fh.close() for fh in held]
+    infra_during_verify(tmp, inject, 'not acquired within 1s', lock_timeout=1)
+
+
+@scenario
+def train_verify_infra_no_snapshot(tmp):
+    """Red-team finding 2: the landing's epoch generation is swept (up activates a new epoch, then a sweep) -> 75, no verdict."""
+    def inject(f, tip):
+        old = f.snap(tip)
+        (f.tmp / 'p.yml').write_text(project_yml('p', f.tmp / 'warm2'))
+        r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+        assert r.returncode == 0 and 'seeded true' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        good(f.p.cli('sweep', '-apply'))
+        assert old not in f.p.names() and 'flat-' + old not in f.p.names(), sorted(f.p.names())
+        return lambda: None
+    infra_during_verify(tmp, inject, 'no snapshot p.1.git-<oid>')
+
+
+@scenario
+def train_verify_hook_verdict(tmp):
+    """Control for finding 2: a real failure of the project's verify hook is still a verdict: rejection log, verdict line, not 75."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    tip = f.main()
+    r = f.run_land(f.side('src/a.c', 'COVERFAIL\n', 'rejected change'), 'src/a.c')
+    assert r.returncode == 1 and 'verify output kept in ' in r.stderr, (r.returncode, r.stderr[-1500:])
+    assert 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in r.stderr, r.stderr[-1500:]
+    logs = list((f.projects / 'p.rejected').glob('*.log'))
+    assert len(logs) == 1 and 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in logs[0].read_text(), logs
+    assert f.main() == tip
+    good(f.run_land(f.side('src/b.c', 'good\n', 'good'), 'src/b.c'))
+    print('PASS: a failing verify hook is a verdict: exit 1, the verdict line, one rejection log; the next ticket publishes', flush=True)
+    f.d.stop()
 
 
 @scenario
@@ -7857,14 +7952,16 @@ def harness_fixture_guard(tmp):
 
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
-swept_dirs, swept_mounts = fixture_guard.sweep('/dev/shm/bs-*')
+# BS_TEST_ROOT: where the scenarios' private bs-* directories go (default /dev/shm).
+TEST_ROOT = os.environ.get('BS_TEST_ROOT', '/dev/shm')
+swept_dirs, swept_mounts = fixture_guard.sweep(f'{TEST_ROOT}/bs-*')
 if swept_dirs:
     print(f'swept_fixtures={swept_dirs} swept_mounts={swept_mounts}', flush=True)
 failed = []
 leaked_total = 0
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
-    tmp = tempfile.mkdtemp(prefix='bs-', dir='/dev/shm')
+    tmp = tempfile.mkdtemp(prefix='bs-', dir=TEST_ROOT)
     with open(os.path.join(tmp, '.owner'), 'w') as fh:
         json.dump({'pid': os.getpid(), 'start': fixture_guard.start_time(os.getpid()),
                    'suite': os.environ.get('BS_SUITE_ID', '')}, fh)
