@@ -204,7 +204,7 @@ MUTANTS = {
     'wt_recover_ignores_orphan': ('worktree.py', "        if admin is None:\n            raise WtError(f'{wt} has no git registration", "        if False:\n            raise WtError(f'{wt} has no git registration", ['worktree_lifecycle']),
     'wt_selftest_subdir_only': ('worktree.py', "for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):", "for d in (os.path.join(root, 'm/d'),):", ['worktree_lifecycle']),
     'wt_no_squash': ('worktree.py', "    if squash:\n", "    if False:\n", ['worktree_squash_foreign_lower']),
-    'wt_gc_ignores_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "            keep = set()", ['worktree_gc_and_compaction']),
+    'wt_gc_ignores_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = set()", ['worktree_gc_and_compaction']),
     'wt_no_compaction_by_size': ('worktree.py', "        return base['bytes'] > 0 and deltas > MAX_DELTA_FRACTION * base['bytes']", "        return False", ['worktree_gc_and_compaction']),
     'wt_no_depth_limit': ('worktree.py', "        if len(layers) >= MAX_DEPTH:\n            return True\n", "", ['worktree_gc_and_compaction']),
     'wt_no_recheck_on_handout': ('worktree.py', '            self.verify_view(self.lowers(found[1]), oid, content_paths=[], recorded=self.top_gitlinks(found[1]))\n', '', ['worktree_gc_and_compaction']),
@@ -417,7 +417,7 @@ MUTANTS = {
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
     # R5: the service's in-use record, not the clients' registry.json, decides gc roots.
-    'r5_gc_trusts_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "            keep = {e['chain'] for e in self.registry().values()}", ['r5_inuse_record_authority']),
+    'r5_gc_trusts_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = {e['chain'] for e in self.registry().values()}", ['r5_inuse_record_authority']),
     'r5_inuse_kept_on_remove': ('worktree.py', "            self.inuse_drop(args.name)\n", "", ['r5_inuse_record_authority']),
     'r5_inuse_not_rebuilt_at_start': ('worktree.py', "            self.reconcile()\n", "", ['r5_inuse_record_authority']),
 }
