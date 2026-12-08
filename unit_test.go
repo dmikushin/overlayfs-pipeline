@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -351,5 +352,72 @@ func TestAdmissionCaps(t *testing.T) {
 	}
 	if _, why := a.admit(1000, false); !strings.Contains(why, "per uid") {
 		t.Fatalf("uid 1000 exceeded its cap after a release: %q", why)
+	}
+}
+
+// Red-team finding 7: the daemon is the authority on worktree names; an
+// agent can call wtchain through the socket without the Python client.
+func TestWorktreeNameRules(t *testing.T) {
+	bad := []string{"x.lock", "a..b", "x.orphan-1", "x.reaping.json", "x.reaping-12", "x.rechain", "x.json", "x.",
+		".x", "../x", "a/b", "", "x y", "abc\n", "abc\n\n", strings.Repeat("a", 65)}
+	good := []string{"k", "ok-1.v2_b", "lock", "x.lockfile", "a.b.c", "json-x", strings.Repeat("a", 64)}
+	for _, n := range bad {
+		if why := worktreeNameProblem(n); why == "" {
+			t.Errorf("%q accepted", n)
+		}
+		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "register", "-name", n}, 0); err == nil {
+			t.Errorf("checkRequest accepted -name %q", n)
+		}
+	}
+	for _, n := range good {
+		if why := worktreeNameProblem(n); why != "" {
+			t.Errorf("%q refused: %s", n, why)
+		}
+		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "register", "-name", n}, 0); err != nil {
+			t.Errorf("checkRequest refused -name %q: %v", n, err)
+		}
+	}
+	// The ref rules agree with git itself on every name of both lists.
+	for _, n := range append(append([]string{}, bad...), good...) {
+		if worktreeName.MatchString(n) && worktreeNameProblem(n) == "" {
+			for _, ref := range []string{"refs/heads/" + n, "refs/worktree/" + n} {
+				if out, err := exec.Command("git", "check-ref-format", ref).CombinedOutput(); err != nil {
+					t.Errorf("%q accepted but git check-ref-format %s rejects it: %s", n, ref, out)
+				}
+			}
+		}
+	}
+	// wtchain refuses before it loads anything, for every op that takes -name.
+	for _, op := range []string{"info", "ensure", "register", "unregister", "release", "rechain", "switch", "event", "recover"} {
+		err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, false, "trash-evicted", "", "")
+		if err == nil || !strings.Contains(err.Error(), "invalid worktree name") {
+			t.Errorf("wtchain -op %s -name x.lock: %v", op, err)
+		}
+		// -legacy-name opens unregister only (the owner's ruling of 2026-12-08).
+		req := []string{"wtchain", "-project", "p", "-op", op, "-name", "x.lock", "-legacy-name"}
+		if err := checkRequest(req, 0); (err == nil) != (op == "unregister") {
+			t.Errorf("checkRequest %v: %v", req, err)
+		}
+		if op != "unregister" {
+			if err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, true, "trash-evicted", "", ""); err == nil ||
+				!strings.Contains(err.Error(), "-legacy-name is accepted only with -op unregister") {
+				t.Errorf("wtchain -op %s -legacy-name: %v", op, err)
+			}
+		}
+	}
+	// release drops <uid>/<name>.rechain: never without a name.
+	if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "release"}, 0); err == nil ||
+		!strings.Contains(err.Error(), "-op release needs -name") {
+		t.Errorf("checkRequest release without -name: %v", err)
+	}
+	if err := wtchain(&Config{}, "p", "release", "", "", "", false, false, "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "-op release needs -name") {
+		t.Errorf("wtchain release without -name: %v", err)
+	}
+	// Even with -legacy-name the pattern holds: no separators, no leading dot.
+	for _, n := range []string{"../x", ".x", "a/b", "", "abc\n"} {
+		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "unregister", "-name", n, "-legacy-name"}, 0); err == nil {
+			t.Errorf("-legacy-name accepted -name %q", n)
+		}
 	}
 }

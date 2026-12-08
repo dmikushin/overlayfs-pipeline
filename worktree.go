@@ -34,17 +34,85 @@ import (
 const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
 
 var (
-	worktreeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	worktreeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z`)
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
 )
+
+// worktreeNameProblem says why NAME cannot name a worktree ("" when it can).
+// The daemon is the authority (red-team finding 7): an agent may call wtchain
+// through the socket without the client. The client derives paths and refs
+// from the name (<name>.orphan-*, <name>.reaping-PID, <name>.reaping.json,
+// .<name>.lock, <name>.rechain, refs/heads/<name>, refs/worktree/<name>,
+// refs/overlayfs-pipeline/lost/<name>/...): a name that looks like one of
+// them, or that git refuses as a ref component, is refused. worktree.py's
+// name_problem applies the same rules.
+func worktreeNameProblem(name string) string {
+	if !worktreeName.MatchString(name) {
+		return "use [A-Za-z0-9._-], at most 64 characters, starting with a letter or digit"
+	}
+	for _, part := range []string{".orphan-", ".reaping", ".rechain"} {
+		if strings.Contains(name, part) {
+			return fmt.Sprintf("it contains %q, reserved for the reaper's own entries", part)
+		}
+	}
+	// git check-ref-format(1) on refs/heads/<name>, for the characters the
+	// pattern allows: no "..", no component ending ".lock" or ".".
+	switch {
+	case strings.HasSuffix(name, ".json"):
+		return `it ends with ".json", reserved for journal files`
+	case strings.Contains(name, ".."):
+		return `".." is not a valid git ref (git check-ref-format)`
+	case strings.HasSuffix(name, ".lock"):
+		return `it ends with ".lock", not a valid git ref (git check-ref-format)`
+	case strings.HasSuffix(name, "."):
+		return `it ends with ".", not a valid git ref (git check-ref-format)`
+	}
+	return ""
+}
+
+// wtchainNameProblem: the name rules of one wtchain operation. With
+// LEGACY (-legacy-name, the owner's ruling of 2026-12-08) an op that takes a
+// worktree away (unregister) accepts a name an older client created that the
+// rules now refuse, so its registration does not pin its chain forever; it
+// still has to match the pattern (no separators, no leading dot). Every other
+// op refuses such a name.
+func wtchainNameProblem(op, name string, legacy bool) string {
+	switch {
+	case legacy && op != "unregister":
+		return fmt.Sprintf("-legacy-name is accepted only with -op unregister, not %q", op)
+	case legacy && name == "":
+		return "-legacy-name needs -name"
+	case name == "" && op == "release":
+		return "-op release needs -name (the worktree whose held rechain registration is dropped)"
+	case name == "":
+		return ""
+	case legacy:
+		if !worktreeName.MatchString(name) {
+			return fmt.Sprintf("invalid worktree name %q: use [A-Za-z0-9._-], at most 64 characters, starting with a letter or digit", name)
+		}
+		return ""
+	}
+	if why := worktreeNameProblem(name); why != "" {
+		return fmt.Sprintf("invalid worktree name %q: %s", name, why)
+	}
+	return ""
+}
+
+// checkWtchainRequest: the socket's check of wtchain's -name (red-team finding 7).
+func checkWtchainRequest(vals map[string]string, seen map[string]bool) error {
+	if why := wtchainNameProblem(vals["op"], vals["name"], seen["legacy-name"]); why != "" {
+		return fmt.Errorf("refused: %s", why)
+	}
+	return nil
+}
 
 func worktreeScript() (string, error) {
 	self, err := os.Executable()
@@ -73,12 +141,19 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyName bool, event, bytes, entry string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
+	if why := wtchainNameProblem(op, wtName, legacyName); why != "" {
+		return usageError{fmt.Errorf("wtchain: %s", why)}
+	}
+	if legacyName {
+		logger.Warn("worktree legacy name accepted (-legacy-name)", "project", name, "op", op, "name", wtName,
+			"peer_uid", os.Getenv(peerUIDEnv), "pid", os.Getpid(), "ppid", os.Getppid(), "cmdline", os.Args)
+	}
 	if op == "event" {
-		if !clientEvent.MatchString(event) || !worktreeName.MatchString(wtName) {
+		if !clientEvent.MatchString(event) || wtName == "" {
 			return usageError{fmt.Errorf("wtchain -op event needs -name and -event matching %s", clientEvent)}
 		}
 		uid := os.Getenv(peerUIDEnv)

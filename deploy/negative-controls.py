@@ -324,7 +324,7 @@ MUTANTS = {
     'space_s1_copies': ('worktree.py', "                    os.link(self.object_path(m, o, t), name, dst_dir_fd=d, follow_symlinks=False)", "                    shutil.copy2(self.object_path(m, o, t), f'/proc/self/fd/{d}/{name}')", ['space_blob_store']),
     'space_s1_objects_kept': ('worktree.py', "                    if os.lstat(full).st_nlink == 1:", "                    if False:", ['space_blob_store']),
     'space_s1_dedup_noop': ('worktree.py', "                    os.rename(staged, full)\n", "                    os.remove(staged)\n", ['space_blob_store']),
-    'space_s4_no_identity_check': ('worktree.py', "        if differ:\n            self.svc('unregister', name=name + '.rechain')", "        if False:\n            self.svc('unregister', name=name + '.rechain')", ['space_rechain']),
+    'space_s4_no_identity_check': ('worktree.py', "        if differ:\n            self.svc('release', name=name)", "        if False:\n            self.svc('release', name=name)", ['space_rechain']),
     'space_s4_no_switch': ('worktree.py', "        self.svc('switch', name=name)\n", "", ['space_rechain']),
     'r2_mount_unprotected': ('worktree.py', "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],\n                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))", "                 f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS,\n                 trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))", ['r1_r2_mount_cannot_harm', 'a0_incident_rm_rf']),
     'r3_damaged_discarded': ('worktree.py', "            action = 'unregister-empty' if not work else None", "            action = 'unregister-empty'", ['space_reaper']),
@@ -345,7 +345,7 @@ MUTANTS = {
     'r3_in_progress_not_work': ('worktree.py', "        if busy:\n            return f'an operation in progress", "        if False:\n            return f'an operation in progress", ['space_reaper']),
     'r3_note_not_work': ('worktree.py', "            return 'a note on HEAD'", "            pass", ['space_reaper']),
     'r3_remove_any_branch': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = '' if self.git('branch', '-a', '--contains', 'HEAD', cwd=wt, check=False).strip() else self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
-    'w1_remove_unlocked': ('worktree.py', "    @holding_name_lock(60)\n    def remove(self, name, discard=False):", "    def remove(self, name, discard=False):", ['reaper_locks']),
+    'w1_remove_unlocked': ('worktree.py', "        self.name_lock(name, 60, legacy=legacy)\n        try:\n            if legacy:", "        try:\n            if legacy:", ['reaper_locks']),
     'w1_watcher_ignores_lock': ('worktree.py', "                try:\n                    self.name_lock(name, 0)\n                except Refusal:\n                    out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})\n                    continue\n                try:\n                    if self.meta(name) is None:\n                        continue  # removed meanwhile", "                self.name_lock(name, 60)\n                try:\n                    if self.meta(name) is None:\n                        continue  # removed meanwhile", ['reaper_locks']),
     'w2_one_failure_stops_pass': ('worktree.py', "                except Exception as e:  # one worktree never stops the pass (W2)", "                except WtError as e:  # one worktree never stops the pass (W2)", ['reaper_locks']),
     'w2_reapers_concurrent': ('worktree.py', '        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n            for name in self.names():\n                wt = self.wt_path(name)', '        reaper = None\n        try:\n            if apply:\n                out += self.restore_reaping()\n            for name in self.names():\n                wt = self.wt_path(name)', ['reaper_locks']),
@@ -354,7 +354,7 @@ MUTANTS = {
     't5_trash_not_work': ('worktree.py', "                work = self.unfinished_work(wt) or self.trash_work_at(os.path.join(self.upper_dir(name), 'trash'))", '                work = self.unfinished_work(wt)', ['trash_bounds_and_safety']),
     't6_worktree_refs_ignored': ('worktree.py', "            if not contained(oid):\n                return f'{ref} ({oid[:12]}) is in no durable ref'", "            if False:\n                return f'{ref} ({oid[:12]}) is in no durable ref'", ['trash_bounds_and_safety']),
     't7_no_restore': ('worktree.py', "            if apply:\n                out += self.restore_reaping()\n            for name in self.names():\n                wt = self.wt_path(name)", "            for name in self.names():\n                wt = self.wt_path(name)", ['trash_bounds_and_safety']),
-    'w_lock_name_unchecked': ('worktree.py', "        if not NAME_RE.match(name):\n            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
+    'w_lock_name_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
     'w3_reaper_lock_unbounded': ('worktree.py', "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", ['reaper_locks']),
     # E1-E3 (review of 107baa7).
     'e1_new_entry_not_candidate': ('third_party/fuse-overlayfs/src/overlay.rs', "            while entries.values().sum::<u64>() + size > self.config.trash_max {\n                if size > entries.values().copied().max().unwrap_or(0) {\n                    trash_log_eviction(trash, &stamp, size);\n                    return Ok(());\n                }\n                self.trash_evict_one(trash, entries);\n            }", "            self.trash_evict(trash, entries, self.config.trash_max.saturating_sub(size));", ['review_e1_trash']),
@@ -365,7 +365,7 @@ MUTANTS = {
     'e2_orphan_not_listed': ('worktree.py', "                for o in c.orphans():\n", "                for o in []:\n", ['review_e2_orphan']),
     'e3_reflog_ignored': ('worktree.py', "        if logged:\n", "        if False:\n", ['review_e3_durable']),
     'e3_remote_tracking_trusted': ('worktree.py', "                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", "                remote += run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/remotes', check=False).split()\n                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", ['review_e3_durable']),
-    'names_skips_unreadable': ('worktree.py', "                if NAME_RE.match(n) and '.reaping-' not in n and '.orphan-' not in n:\n                    out.append(n)", "                pass", ['reaper_locks']),
+    'names_skips_unreadable': ('worktree.py', "                if NAME_RE.fullmatch(n) and '.reaping-' not in n and '.orphan-' not in n:\n                    out.append(n)", "                pass", ['reaper_locks']),
     # D1-D3 and the mtime rule (review of a7ce960, gpt-5.6-sol).
     'mtime_first_introduction': ('worktree.py', "                    times[tokens[i + 1].decode('utf-8', 'surrogateescape')] = t", "                    times.setdefault(tokens[i + 1].decode('utf-8', 'surrogateescape'), t)", ['review_mtime_revert']),
     'd1_adopt_legacy_inode': ('worktree.py', "                for (_, m, oid, t), data in self.cat_blobs(missing):\n                    self.store_object(m, oid, data, t)", "                for full, m, oid, t in missing:\n                    os.makedirs(os.path.dirname(self.object_path(m, oid, t)), exist_ok=True)\n                    os.link(full, self.object_path(m, oid, t))", ['review_d1_d3_dedup']),
@@ -400,7 +400,7 @@ MUTANTS = {
     'r7_quota_zero_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if false {", ['review_r7_quota_fails_closed']),
     'r7_lost_not_listed': ('worktree.py', "                for n, path, head, when in c.lost():", "                for n, path, head, when in []:", ['review_r7_lost_worktrees_listed']),
     # glm/gpt on slice R7.
-    'r7_1_one_ref_per_name': ('worktree.py', "            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'", "            ref = f'refs/overlayfs-pipeline/lost/{name}'", ['review_r3_remove_unmounted']),
+    'r7_1_one_ref_per_name': ('worktree.py', "            ref = f'{lost_ref_dir(name)}/{c[:12]}'", "            ref = lost_ref_dir(name)", ['review_r3_remove_unmounted']),
     'r7_2_reflog_ignored': ('worktree.py', "        if os.path.exists(log):\n            for line in open(log, errors='replace'):", "        if False:\n            for line in open(log, errors='replace'):", ['review_r3_remove_unmounted']),
     'r7_3_status_not_lost': ('worktree.py', "        if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:", "        if False:", ['review_r7_lost_worktrees_listed']),
     'r7_4_auto_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if limit == 0 && cfg.QuotaBytes > 0 && cfg.UserQuota == \"required\" {", ['review_r7_quota_fails_closed']),
@@ -582,6 +582,30 @@ MUTANTS = {
     'jp_point_unexported': ('journalpoints.go', '"gc-record", "gc-object")', '"gc-object")', ['r4_journal_points_exported']),
     'jp_hook_renamed': ('worktree.py', "self.kill_point('dedup-link')", "self.kill_point('dedup-linked')", ['r4_journal_points_exported']),
     'r1_fixture_shrunk': ('integration_test.py', "key=lambda p: -len(p.parts))", "key=lambda p: -len(p.parts))[:8]", ['r1_r2_mount_cannot_harm']),
+    # Slice names (red-team finding 7): worktree names validated at entry.
+    'names_reserved_parts': ('worktree.py', "RESERVED_NAME_PARTS = ('.orphan-', '.reaping', '.rechain')", "RESERVED_NAME_PARTS = ()", ['review_names']),
+    'names_json_suffix': ('worktree.py', "RESERVED_NAME_SUFFIXES = ('.json',)", "RESERVED_NAME_SUFFIXES = ()", ['review_names']),
+    'names_no_ref_format': ('worktree.py', "            if subprocess.run(['git', 'check-ref-format', ref], capture_output=True).returncode != 0:", "            if False:", ['review_names']),
+    'names_live_listed_as_orphan': ('worktree.py', "if '.orphan-' in n and n not in live and", "if '.orphan-' in n and", ['review_names_orphan_discard']),
+    'names_discard_mounted': ('worktree.py', "        if own or self.mount_state(self.wt_path(orphan)) != 'absent':", "        if own:", ['review_names_orphan_discard']),
+    'names_discard_unlocked': ('worktree.py', "        self.name_lock(owner, 0)\n        try:\n            self.discard_orphan_locked", "        try:\n            self.discard_orphan_locked", ['review_names_orphan_discard']),
+    'names_journal_unchecked': ('worktree.py', "            except (OSError, ValueError, WtError) as err:\n                done.append({'journal': e,", "            except ZeroDivisionError as err:\n                done.append({'journal': e,", ['review_names_journal']),
+    'names_daemon_schema_unchecked': ('daemon.go', 'check: checkWtchainRequest, ', '', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_daemon_wtchain_unchecked': ('worktree.go', '\tif why := wtchainNameProblem(op, wtName, legacyName); why != "" {', '\tif why := wtchainNameProblem(op, wtName, legacyName); false && why != "" {', ['go:TestWorktreeNameRules']),
+    'names_daemon_ref_rules': ('worktree.go', '\tcase strings.Contains(name, ".."):', '\tcase false:', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_reaper_lock_invalid': ('worktree.py', "        why = name_problem(name)\n        if why:\n            out.append({'name': name, 'action': None,", "        why = None\n        if why:\n            out.append({'name': name, 'action': None,", ['review_names_orphan_discard']),
+    'names_remove_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['review_names_commit_loss']),
+    # Owner's ruling of 2026-12-08: remove --legacy-name.
+    'names_legacy_no_lost_ref': ('worktree.py', "        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted\n        self.keep_unsaved_head(name, wt)", "        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted\n        if not legacy:\n            self.keep_unsaved_head(name, wt)", ['review_names_commit_loss']),
+    'names_legacy_lost_ref_unsanitized': ('worktree.py', "    part = name if name_problem(name) is None else hashlib.sha256(name.encode()).hexdigest()[:12]", "    part = name", ['review_names_commit_loss']),
+    'names_legacy_any_op': ('worktree.go', '\tcase legacy && op != "unregister":', '\tcase false:', ['go:TestWorktreeNameRules']),
+    'names_legacy_unaudited': ('worktree.py', "            if legacy:\n                self.audit('legacy-name-remove',", "            if False:\n                self.audit('legacy-name-remove',", ['review_names_commit_loss']),
+    # gpt-5.6-sol on 55b9d10a7676: N-1 the held rechain registration, N-2 a final newline.
+    'names_release_suffix_from_client': ('worktree.py', "            gone = reg.pop(f'{self.uid}/{args.name}.rechain', None)\n            write_json(os.path.join(self.root, 'registry.json'), reg)\n        finally:\n            os.close(fd)\n        return [{'released'", "            gone = reg.pop(f'{self.uid}/{args.name}', None)\n            write_json(os.path.join(self.root, 'registry.json'), reg)\n        finally:\n            os.close(fd)\n        return [{'released'", ['space_rechain']),
+    'names_newline_accepted': ('worktree.py', "        if not (legacy and NAME_RE.fullmatch(name)):", "        if not (legacy and re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', name)):", ['review_names_commit_loss']),
+    'names_go_newline_accepted': ('worktree.go', "{0,63}\\z`)", "{0,63}(?m)$`)", ['go:TestWorktreeNameRules']),
+    'names_release_without_name_daemon': ('worktree.go', '\tcase name == "" && op == "release":', '\tcase false:', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_release_without_name_service': ('worktree.py', "        if not args.name:\n            raise WtError('release needs --name", "        if False:\n            raise WtError('release needs --name", ['review_names']),
 }
 
 

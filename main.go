@@ -172,7 +172,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	var generation, commit, reason, output, input, expect, trainName string
-	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge, fullArgv bool
+	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge, fullArgv, legacyName bool
 	var protect stringList
 	var speculation, queueMax int
 	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry string
@@ -195,6 +195,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes")
 			flags.StringVar(&wtEntry, "entry", "", "op event: the trash entry")
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
+			flags.BoolVar(&legacyName, "legacy-name", false, "op unregister: accept a name an older client created that the name rules now refuse (audited)")
 		case "land":
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
 			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
@@ -303,7 +304,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
-		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, wtEvent, wtBytes, wtEntry)
+		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, legacyName, wtEvent, wtBytes, wtEntry)
 	case "land", "exec", "project":
 		return projectCommand(ctx, cfg, command, projectFlag, tarOut, execCommit, objectsFD, modulesFD, positional)
 	case "up":

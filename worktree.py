@@ -51,7 +51,7 @@ import tarfile
 import tempfile
 import time
 
-NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')  # always fullmatch: '$' matches before a final newline
 # `git worktree lock` makes `git worktree remove --force` (single force) and
 # `git worktree prune` refuse the worktree.  Without it an agent's
 # `git worktree remove --force` deletes every file of the merged view through
@@ -101,6 +101,54 @@ class Refusal(WtError):
     """Refused for now (exit 75): quota, a held worktree."""
 
 
+# Parts of entry names the client makes next to a worktree's upper
+# (<name>.orphan-*, <name>.reaping-PID, <name>.reaping.json, .<name>.lock,
+# <name>.reaping-PID.view) and the service's <name>.rechain registration: a worktree
+# name containing one is mistaken for that entry (red-team finding 7).
+RESERVED_NAME_PARTS = ('.orphan-', '.reaping', '.rechain')
+RESERVED_NAME_SUFFIXES = ('.json',)  # .lock, '..' and a trailing '.': git check-ref-format
+
+
+def name_problem(name, _seen={}):
+    """Why NAME cannot name a worktree, or None. Every path and ref built from
+    a name (wt path, upper, lock, lost/ refs, the branch and refs/worktree/
+    of the worktree) relies on this check."""
+    if not isinstance(name, str):
+        return 'not a string'
+    if name in _seen:
+        return _seen[name]
+    why = None
+    if not NAME_RE.fullmatch(name):
+        why = 'use [A-Za-z0-9._-], at most 64 characters, starting with a letter or digit'
+    elif any(p in name for p in RESERVED_NAME_PARTS):
+        why = f'it contains {next(p for p in RESERVED_NAME_PARTS if p in name)!r}, reserved for the reaper\'s own entries'
+    elif name.endswith(RESERVED_NAME_SUFFIXES):
+        why = f'it ends with {"." + name.rsplit(".", 1)[1]!r}, reserved for journal files'
+    else:
+        for ref in (f'refs/heads/{name}', f'refs/worktree/{name}'):
+            if subprocess.run(['git', 'check-ref-format', ref], capture_output=True).returncode != 0:
+                why = f'`git check-ref-format {ref}` rejects it'
+                break
+    _seen[name] = why
+    return why
+
+
+def lost_ref_dir(name):
+    """refs/overlayfs-pipeline/lost/<component>: the name itself when it is
+    valid; for a legacy name the rules refuse (removed with --legacy-name),
+    the first 12 hex of its sha256, which check-ref-format always accepts, so
+    the update-ref that keeps its commits cannot fail after the unlock."""
+    part = name if name_problem(name) is None else hashlib.sha256(name.encode()).hexdigest()[:12]
+    return f'refs/overlayfs-pipeline/lost/{part}'
+
+
+def check_name(name):
+    why = name_problem(name)
+    if why:
+        raise WtError(f'invalid worktree name {name!r}: {why}')
+    return name
+
+
 def run_git(repo, *args, check=True, input=None, env=None):
     p = subprocess.run(['git', '-C', repo, *args], capture_output=True, text=True, input=input, env=env)
     if check and p.returncode:
@@ -122,6 +170,15 @@ def proc_start(pid):
         with open(f'/proc/{pid}/stat') as f:
             return int(f.read().rsplit(')', 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_cmdline(pid):
+    """Command line of process PID as a list, or None if gone."""
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return [a.decode(errors='replace') for a in f.read().split(b'\0') if a]
+    except OSError:
         return None
 
 
@@ -1088,6 +1145,22 @@ class Chain:
         write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
         return reg[key]
 
+    def op_release(self, args):
+        """Drop the caller's held rechain registration of NAME (NAME.rechain,
+        made by op_rechain): the suffix is the service's own, never a name the
+        client sends (`.rechain` is reserved in client names)."""
+        if not args.name:
+            raise WtError('release needs --name (the worktree whose held rechain registration is dropped)')
+        check_name(args.name)
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            gone = reg.pop(f'{self.uid}/{args.name}.rechain', None)
+            write_json(os.path.join(self.root, 'registry.json'), reg)
+        finally:
+            os.close(fd)
+        return [{'released': args.name, 'was': gone}]
+
     def op_unregister(self, args):
         fd = self.lock()
         try:
@@ -1477,7 +1550,7 @@ class Legacy:
         if os.path.dirname(path) != self.worktree_root or not (base.startswith(pre) and base.endswith(post)):
             return None
         name = base[len(pre):len(base) - len(post)]
-        return name if NAME_RE.match(name) else None
+        return name if NAME_RE.fullmatch(name) else None
 
     def path(self, name):
         return os.path.join(self.worktree_root, self.worktree_name.format(name=name))
@@ -1538,8 +1611,8 @@ class Client:
         self._held = {}
 
     # -- infrastructure
-    def svc(self, op, **kw):
-        cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op]
+    def svc(self, op, flags=(), **kw):
+        cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op, *flags]
         for k, v in kw.items():
             if v:
                 cmd += [f'-{k}', v]
@@ -1632,7 +1705,7 @@ class Client:
                 # Unreadable or damaged: still the caller's worktree, so the
                 # reaper reports it instead of skipping it silently. A frozen
                 # or parked copy is told by its name.
-                if NAME_RE.match(n) and '.reaping-' not in n and '.orphan-' not in n:
+                if NAME_RE.fullmatch(n) and '.reaping-' not in n and '.orphan-' not in n:
                     out.append(n)
         return sorted(out)
 
@@ -1711,7 +1784,9 @@ class Client:
         shows; copy what is needed out of them, then delete them."""
         if not os.path.isdir(self.uppers):
             return []
-        return sorted(n for n in os.listdir(self.uppers) if '.orphan-' in n and os.path.isdir(os.path.join(self.uppers, n)))
+        live = set(self.names())  # an older client's worktree named x.orphan-N is not an orphan
+        return sorted(n for n in os.listdir(self.uppers)
+                      if '.orphan-' in n and n not in live and os.path.isdir(os.path.join(self.uppers, n)))
 
     def fetch_published(self):
         """The published line's objects into the user's repository (FETCH_HEAD, as `land` does)."""
@@ -1989,8 +2064,6 @@ class Client:
     # -- commands
     @holding_name_lock(60)
     def create(self, name, base_rev=None):
-        if not NAME_RE.match(name):
-            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')
         wt, upper = self.wt_path(name), self.upper_dir(name)
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
@@ -2052,8 +2125,21 @@ class Client:
             raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
                           'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
 
-    @holding_name_lock(60)
-    def remove(self, name, discard=False):
+    def remove(self, name, discard=False, legacy_name=False):
+        """LEGACY_NAME (--legacy-name, the owner's ruling of 2026-12-08): a
+        worktree an older client created under a name the rules now refuse
+        stays removable, audited with the caller's pid and command line."""
+        legacy = bool(legacy_name and name_problem(name))
+        self.name_lock(name, 60, legacy=legacy)
+        try:
+            if legacy:
+                self.audit('legacy-name-remove', name=name, why=name_problem(name), discard=discard, pid=os.getpid(),
+                           cmdline=sys.argv, ppid=os.getppid(), caller_cmdline=proc_cmdline(os.getppid()))
+            return self.remove_locked(name, discard, legacy)
+        finally:
+            self.name_unlock(name)
+
+    def remove_locked(self, name, discard, legacy):
         wt, upper = self.wt_path(name), self.upper_dir(name)
         meta = self.meta(name)
         if meta is None and not os.path.lexists(wt):
@@ -2099,7 +2185,7 @@ class Client:
         shutil.rmtree(upper, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
-        self.svc('unregister', name=name)
+        self.svc('unregister', flags=['-legacy-name'] if legacy else [], name=name)
         self.audit('remove', name=name, discard=discard, prior_state=state)
 
     def status(self, name):
@@ -2240,6 +2326,24 @@ class Client:
         if orphan not in self.orphans():
             raise WtError(f'no orphaned upper {orphan!r} (worktree ls lists them)')
         path = os.path.join(self.uppers, orphan)
+        # A live worktree an older client created under a name containing
+        # '.orphan-' sits here too (red-team finding 7): refuse anything that
+        # is a worktree's own upper, is mounted, or whose name lock is held.
+        try:
+            with open(os.path.join(path, 'meta.json')) as fh:
+                own = json.load(fh).get('name') == orphan
+        except (OSError, ValueError, AttributeError):
+            own = False
+        if own or self.mount_state(self.wt_path(orphan)) != 'absent':
+            raise WtError(f'{orphan!r} is a live worktree (its own upper or mounted), not a parked orphan; not discarded')
+        owner = orphan.split('.orphan-', 1)[0]
+        self.name_lock(owner, 0)
+        try:
+            self.discard_orphan_locked(orphan, path)
+        finally:
+            self.name_unlock(owner)
+
+    def discard_orphan_locked(self, orphan, path):
         shutil.rmtree(path)
         journal = f'{path}.reaping.json'
         if os.path.exists(journal):
@@ -2492,7 +2596,7 @@ class Client:
             if any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', c, d],
                                   capture_output=True).returncode == 0 for d in durable):
                 continue
-            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'
+            ref = f'{lost_ref_dir(name)}/{c[:12]}'
             self.git('update-ref', ref, c)
             refs.append(ref)
         if refs:
@@ -2583,7 +2687,20 @@ class Client:
         for e in sorted(os.listdir(self.uppers)):
             if not e.endswith('.reaping.json'):
                 continue
-            j = json.load(open(os.path.join(self.uppers, e)))
+            # A journal this client did not write (a directory under that
+            # name, broken JSON, missing fields, a name no worktree can
+            # have) is reported and skipped: it must not stop the pass.
+            try:
+                with open(os.path.join(self.uppers, e)) as fh:
+                    j = json.load(fh)
+                if not isinstance(j, dict) or not isinstance(j.get('aside'), str) or j.get('phase') not in (
+                        'frozen', 'deleting', 'parked') or (j['phase'] == 'parked' and not isinstance(j.get('orphan'), str)):
+                    raise ValueError('not a reaper journal (name, aside, phase)')
+                check_name(j.get('name'))
+            except (OSError, ValueError, WtError) as err:
+                done.append({'journal': e, 'action': None, 'skipped': f'malformed journal: {err}'})
+                self.audit('reaping-journal-skipped', **done[-1])
+                continue
             name, aside, upper_dir = j['name'], j['aside'], self.upper_dir(j['name'])
             try:
                 self.name_lock(name, 0)  # the name's lock too (order: reaper lock, then the name's)
@@ -2698,6 +2815,8 @@ class Client:
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
+                if self.report_invalid_name(name, out):
+                    continue
                 try:
                     self.name_lock(name, 0)
                 except Refusal:
@@ -2752,6 +2871,8 @@ class Client:
             if apply:
                 out += self.restore_reaping()
             for name in self.names():
+                if self.report_invalid_name(name, out):
+                    continue
                 if apply:
                     # Under the worktree's lock (W1): a worktree something else
                     # is changing is left for the next pass.
@@ -2788,6 +2909,15 @@ class Client:
             self.svc('event', name=name, event=event, bytes=str(nbytes))
         except (WtError, Refusal) as e:
             self.audit('bytes-report-failed', name=name, event=event, error=str(e))
+    def report_invalid_name(self, name, out):
+        """A worktree an older client created under a name this client refuses
+        (red-team finding 7) is reported and left alone: no lock, path or ref
+        is built from it, and it does not stop the pass."""
+        why = name_problem(name)
+        if why:
+            out.append({'name': name, 'action': None,
+                        'invalid': f'invalid worktree name: {why}; remove it with `worktree remove {name} --legacy-name`'})
+        return bool(why)
 
     def reap_one(self, name, hours, apply):
         if apply:
@@ -2931,7 +3061,7 @@ class Client:
         differ = sorted(p for p in set(old) | set(new)
                         if p not in old or p not in new or (old[p][0] != 'd' and ident(old[p][1]) != ident(new[p][1])))
         if differ:
-            self.svc('unregister', name=name + '.rechain')
+            self.svc('release', name=name)
             self.audit('rechain-refused', name=name, differences=differ[:20])
             raise WtError(f'{wt}: the chain over the newest base would change {len(differ)} served paths '
                           f'(e.g. {differ[:3]}); it stays on its chain')
@@ -2943,7 +3073,7 @@ class Client:
         if bad:
             self.detach_and_wait(wt)
             self.mount(wt, m['lowers'], self.upper_dir(name))
-            self.svc('unregister', name=name + '.rechain')
+            self.svc('release', name=name)
             raise WtError(f'{wt}: git state differs on the new chain: {bad} '
                           f'(e.g. {bad[0]} before {before[bad[0]][:300]!r}, after {after[bad[0]][:300]!r}); '
                           'the old chain is mounted again')
@@ -3464,13 +3594,16 @@ class Client:
                 os.utime(os.path.join(dest, m.name), ns=(int(ns), int(ns)), follow_symlinks=False)
 
     # -- the import transaction ------------------------------------------
-    def name_lock(self, name, wait=0):
+    def name_lock(self, name, wait=0, legacy=False):
         """The per-worktree lock every state transition holds (create, remove,
         recover, remount, reaper removals, the mount watcher, import,
         unimport). Reentrant within this process. WAIT seconds for it, then
-        refused (exit 75); the returned value goes to name_unlock."""
-        if not NAME_RE.match(name):
-            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')
+        refused (exit 75); the returned value goes to name_unlock. LEGACY
+        (remove --legacy-name only): a name an older client created that the
+        rules now refuse is accepted if it still matches the pattern (no
+        separator, no leading dot), so the lock file stays inside the uppers."""
+        if not (legacy and NAME_RE.fullmatch(name)):
+            check_name(name)
         if name in self._held:
             self._held[name][1] += 1
             return name
@@ -4251,6 +4384,8 @@ def client_main(argv):
     p = sub.add_parser('reclaim'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('create'); p.add_argument('name'); p.add_argument('--base')
     p = sub.add_parser('remove'); p.add_argument('name'); p.add_argument('--discard', action='store_true')
+    p.add_argument('--legacy-name', action='store_true',
+                   help='accept a name an older client created that the name rules now refuse (audited)')
     sub.add_parser('ls')
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
@@ -4295,7 +4430,7 @@ def client_main(argv):
             wt, base, chain = c.create(args.name, args.base)
             print(f'worktree={wt} base={base} chain={chain["chain"]} depth={len(chain["layers"])}')
         elif args.cmd == 'remove':
-            c.remove(args.name, args.discard)
+            c.remove(args.name, args.discard, args.legacy_name)
             print(f'removed {args.name}')
         elif args.cmd in ('ls', 'status'):
             names = [args.name] if getattr(args, 'name', None) else c.names()
@@ -4310,7 +4445,7 @@ def client_main(argv):
                     print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
-                                              f'refs/overlayfs-pipeline/lost/{n}/<oid12>)'}, sort_keys=True))
+                                              f'{lost_ref_dir(n)}/<oid12>)'}, sort_keys=True))
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
