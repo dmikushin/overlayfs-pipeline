@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -653,6 +654,11 @@ func pluginListen(cfg *Config) (*os.File, *net.UnixListener, error) {
 	return lock, listener, nil
 }
 
+// storeHandles counts the metadata store handles serveOn has opened or is
+// opening and not yet closed (see startAttempt: no second server starts
+// while one is alive).
+var storeHandles sync.WaitGroup
+
 // serveOn serves the plugin on listener until ctx ends (graceful: running
 // calls finish). The metadata store is opened before the first accept; a
 // daemon that took the socket over waits there until its predecessor has
@@ -671,11 +677,20 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 		err error
 	}
 	open := make(chan opened, 1)
+	// storeHandles counts this server's store from the open until it is
+	// closed, also when a stopped server leaves the open to finish alone.
+	storeHandles.Add(1)
 	go func() {
 		upstream, err := overlay.NewSnapshotter(cfg.Root)
 		if err != nil {
+			storeHandles.Done()
 			open <- opened{err: fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)}
 			return
+		}
+		if d, _ := strconv.Atoi(testHookFile(cfg, "STORE_OPEN_DELAY_SECONDS")); d > 0 {
+			// Test hook: a slow store open (a large store after an unclean reset).
+			logger.Info("test hook: store open delayed", "seconds", d)
+			time.Sleep(time.Duration(d) * time.Second)
 		}
 		sn := backend{upstream, cfg.Root}
 		// Reclaim directories orphaned before this server started.
@@ -695,11 +710,13 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 		go func() {
 			if o := <-open; o.err == nil {
 				o.sn.Close()
+				storeHandles.Done()
 			}
 		}()
 		logger.Info("plugin server stopped before it opened the metadata store", "pid", os.Getpid())
 		return nil
 	}
+	defer storeHandles.Done()
 	defer sn.Close()
 	if ctx.Err() != nil {
 		return nil

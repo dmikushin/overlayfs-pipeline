@@ -666,6 +666,9 @@ type pluginSlot struct {
 	lock     *os.File
 	listener *net.UnixListener
 	running  sync.WaitGroup // the plugin server goroutine
+	// stopServe ends the serving attempt's plugin server (its context is
+	// a child of pluginCtx).
+	stopServe context.CancelFunc
 }
 
 func (ps *pluginSlot) close() {
@@ -686,6 +689,10 @@ func startAttempt(ctx, pluginCtx context.Context, cfg *Config, self string, plug
 		return nil, fmt.Errorf("store recovery: %w", err)
 	}
 	restoresLoaded.Do(func() { loadRestores(cfg) })
+	// Never a second plugin server beside a live one: an earlier attempt's
+	// server has ended (or was stopped and waited for) before this one starts.
+	plugins.running.Wait()
+	storeHandles.Wait()
 	plugins.Lock()
 	if plugins.listener == nil {
 		if plugins.lock != nil {
@@ -702,12 +709,16 @@ func startAttempt(ctx, pluginCtx context.Context, cfg *Config, self string, plug
 		plugins.lock, plugins.listener = lock, listener
 	}
 	listener := plugins.listener
+	serveCtx, stopServe := context.WithCancel(pluginCtx)
+	plugins.stopServe = stopServe
 	plugins.running.Add(1)
 	plugins.Unlock()
 	served := make(chan error, 1)
+	ended := make(chan struct{})
 	go func() {
 		defer plugins.running.Done()
-		err := serveOn(pluginCtx, cfg, listener)
+		defer close(ended)
+		err := serveOn(serveCtx, cfg, listener)
 		plugins.Lock()
 		if plugins.listener == listener {
 			plugins.listener = nil
@@ -716,6 +727,12 @@ func startAttempt(ctx, pluginCtx context.Context, cfg *Config, self string, plug
 		served <- err
 	}()
 	if err := waitServing(ctx, cfg, served); err != nil {
+		// A server that did not answer in time (a slow store open) is
+		// stopped and waited for before the attempt counts as failed: it
+		// must neither serve behind the refusals nor meet the next
+		// attempt's server on the same listener (serveOn closes it).
+		stopServe()
+		<-ended
 		return nil, fmt.Errorf("plugin server: %w", err)
 	}
 	// At start and every maintenance period, what a project's runtime lacks

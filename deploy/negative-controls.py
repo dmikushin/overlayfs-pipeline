@@ -843,6 +843,8 @@ MUTANTS = {
     # Review F4/F5: systemd notification (MAINPID handover, BARRIER confirmation).
     'notify_socket_unused': ('handover.go', '\tpath := os.Getenv("NOTIFY_SOCKET")\n', '\tpath := ""\n', ['handover_activation']),
     'notify_no_barrier': ('handover.go', '\terr = unix.Sendmsg(fd, []byte("BARRIER=1"), unix.UnixRights(pipe[1]), addr, 0)', '\terr = nil', ['handover_activation']),
+    # A readiness timeout stops the attempt's plugin server before the attempt fails (re-review item 2).
+    'slow_open_server_not_stopped': ('daemon.go', '\t\tstopServe()\n\t\t<-ended\n', '', ['plugin_slow_store_open']),
     # flagValue reads name/value pairs: a value is never read as a flag name.
     'flag_value_not_skipped': ('worktree.go', '\t\t\tout[name] = args[i+1]\n\t\t\ti++\n', '\t\t\tout[name] = args[i+1]\n', ['go:TestFlagValuePairs']),
     'vh_fallback_to_candidate_hook': ('overlay-land.sh', '            exit 80\n        fi\n', '            hook_entry=$(git -C "$repo" ls-tree "$candidate" -- "$OVERLAY_LAND_VERIFY")\n        fi\n', ['train_verify_hook_added_refused']),

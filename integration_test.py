@@ -2257,6 +2257,36 @@ def plugin_readiness_exchange(tmp):
 
 
 @scenario
+def plugin_slow_store_open(tmp):
+    """A store that opens slower than request_timeout_seconds (test hook STORE_OPEN_DELAY_SECONDS): the attempt's
+    readiness wait times out, its plugin server is stopped and waited for before the attempt counts as failed, so
+    nothing serves behind the 75 refusals and no second server starts beside it (each attempt's server opens the store
+    alone); once the store opens in time, a later attempt serves, exactly once."""
+    f = project_fixture(tmp, request_timeout=2, reap_interval=2)
+    good(f.d.client('status'))
+    f.d.stop()
+    hooks = f.p.config.parent / 'test-hooks'
+    hooks.mkdir(exist_ok=True)
+    (hooks / 'STORE_OPEN_DELAY_SECONDS').write_text('4\n')
+    start = f.p.root.joinpath('daemon.err').read_text().count('\n') if (f.p.root / 'daemon.err').exists() else 0
+    restart_daemon(f)
+    wait_for(lambda: 'did not answer a Stat within request_timeout_seconds=2' in f.d.client('status').stderr,
+             'a slow store open was not refused with its cause', 15)
+    wait_for(lambda: f.d.err.read_text().count('plugin server stopped before it opened the metadata store') >= 1,
+             'the timed-out server was not stopped', 10)
+    log = '\n'.join(f.d.err.read_text().splitlines()[start:])
+    assert 'msg=serving' not in log, 'a server served behind the refusals'
+    print('PASS: a store slower than request_timeout_seconds: 75 naming it, the attempt\'s server stopped before it served', flush=True)
+    (hooks / 'STORE_OPEN_DELAY_SECONDS').unlink()
+    wait_for(lambda: f.d.client('status').returncode == 0, 'a later attempt did not serve', 40)
+    log = '\n'.join(f.d.err.read_text().splitlines()[start:])
+    delayed, stopped = log.count('test hook: store open delayed'), log.count('plugin server stopped before it opened the metadata store')
+    assert log.count('msg=serving') == 1 and delayed >= 1 and stopped == delayed, (log.count('msg=serving'), delayed, stopped)
+    good(f.d.client('status'))
+    print(f'PASS: {delayed} delayed attempt(s), each server stopped ({stopped}); the next attempt served once', flush=True)
+
+
+@scenario
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
