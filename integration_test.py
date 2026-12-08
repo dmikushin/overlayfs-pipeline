@@ -7684,6 +7684,190 @@ def review_r3_remove_unmounted(tmp):
         f.finish()
 
 
+def wt_at_barrier(f, cmd, name_phase, then):
+    """Run `worktree CMD` with the test barrier; call THEN() once when NAME_PHASE
+    is reached (release every other phase at once). Returns (rc, out, err, THEN's result)."""
+    barrier = f.tmp / f'barrier-{name_phase}-{time.monotonic_ns()}'
+    barrier.mkdir()
+    proc = subprocess.Popen([f.bs, 'worktree', *cmd], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                            cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    seen = None
+    while proc.poll() is None:
+        for r in barrier.glob('*.reached'):
+            key = r.name[:-len('.reached')]
+            if key == name_phase and seen is None:
+                seen = ('reached', then())
+            (barrier / (key + '.release')).touch()
+        time.sleep(0.05)
+    out, err = proc.communicate()
+    return proc.returncode, out, err, seen
+
+
+def unreachable_in(f, *oids):
+    text = f.git(f.user, 'fsck', '--unreachable', '--no-reflogs', check=False)
+    return [o[:12] for o in oids if o in text]
+
+
+@scenario
+def removesafe_parallel_prune(tmp):
+    """Red-team 5: a remove of B while a remove of A is between its unmount and its lost refs does not prune A's registration (A's unsaved commit stays reachable as a lost ref); no remove prunes an unrelated unlocked registration whose directory is absent."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        f.wt('create', 'b')
+        a = f.path('a')
+        (a / 'only-a.txt').write_text('a\n')
+        f.git(a, 'add', 'only-a.txt')
+        f.git(a, 'commit', '-q', '-m', 'only in a')
+        c = f.git(a, 'rev-parse', 'HEAD')
+        # Another tool's worktree in the same repository, its directory absent now.
+        other = f.tmp / 'other-wt'
+        f.git(f.user, 'worktree', 'add', '-q', '--detach', str(other), 'HEAD')
+        os.rename(other, f.tmp / 'other-wt.away')
+
+        def remove_b():
+            return f.wt('remove', 'b', '--discard', check=False)
+        rc, out, err, seen = wt_at_barrier(f, ['remove', 'a', '--discard'], 'a.remove-unmounted', remove_b)
+        assert rc == 0 and seen and seen[1].returncode == 0, (rc, err[-300:], seen)
+        assert f.git(f.user, 'for-each-ref', '--format=%(objectname)', 'refs/overlayfs-pipeline/lost/a') == c, \
+            f.git(f.user, 'for-each-ref', 'refs/overlayfs-pipeline/lost')
+        assert not unreachable_in(f, c), 'the commit only a recorded is collectable'
+        print('PASS: a concurrent remove of b does not prune a\'s registration; a\'s commit is kept as refs/overlayfs-pipeline/lost/a/<oid12>', flush=True)
+        listed = f.git(f.user, 'worktree', 'list', '--porcelain')
+        assert f'worktree {other}' in listed, listed
+        print('PASS: remove leaves an unrelated unlocked registration with an absent directory registered', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def removesafe_frozen_decision(tmp):
+    """Red-team 4: manual remove without --discard decides on a frozen copy: a copy of the mount in another mount namespace refuses it (the upper stays); a file written through the mount after the first check and before the freeze keeps the worktree (not removed, the file stays)."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'n')
+        w = f.path('n')
+        go = f.tmp / 'go'
+        ready = f.tmp / 'ready'
+        writer = subprocess.Popen(['unshare', '-Urm', '--propagation', 'slave', 'sh', '-c',
+                                   f'cd {w} && touch {ready} && while [ ! -e {go} ]; do sleep 0.05; done; echo late > {w}/late.txt'])
+        wait_for(lambda: ready.exists(), 'the writer in another mount namespace did not start', 10)
+        r = f.wt('remove', 'n', check=False)
+        go.touch()
+        writer.wait()
+        assert r.returncode != 0 and (f.uppers / 'n/upper').is_dir(), (r.returncode, r.stderr[-300:])
+        assert 'mount namespace' in r.stderr, r.stderr[-300:]
+        assert Client_mount_state(w) == 'mounted', 'the refused remove left the worktree detached here'
+        assert (f.uppers / 'n/upper/late.txt').read_text() == 'late\n'
+        print('PASS: remove refuses while a copy of the mount lives in another mount namespace; the late write is kept', flush=True)
+        f.wt('create', 'm')
+        m = f.path('m')
+
+        def write():
+            (m / 'late.txt').write_text('after the check\n')
+            return True
+        rc, out, err, seen = wt_at_barrier(f, ['remove', 'm'], 'm.remove-checked', write)
+        assert seen, ('remove has no point between its check and its freeze (barrier m.remove-checked not reached)', rc, err[-300:])
+        assert rc != 0 and 'not removed' in err, (rc, err[-300:])
+        assert (f.uppers / 'm/upper/late.txt').read_text() == 'after the check\n'
+        assert Client_mount_state(m) == 'mounted' and (m / 'late.txt').exists()
+        print('PASS: a write after remove\'s first check is found on the frozen copy: the worktree is put back and remounted', flush=True)
+        f.wt('remove', 'm', '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def removesafe_trash_is_work(tmp):
+    """Red-team 3, R3(b): remove without --discard of a clean worktree whose trash is not empty refuses and keeps the trash; --discard removes it."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 't')
+        w = f.path('t')
+        (w / 'draft.txt').write_text('only copy\n')
+        os.unlink(w / 'draft.txt')
+        trash = f.uppers / 't/trash'
+        kept = [p for p in trash.rglob('*') if p.is_file()]
+        assert kept, 'the deletion of an upper-only file left nothing in the trash'
+        assert not f.git(w, 'status', '--porcelain', '--ignored')
+        r = f.wt('remove', 't', check=False)
+        assert r.returncode != 0 and 'trash' in r.stderr and all(p.exists() for p in kept), (r.returncode, r.stderr[-300:])
+        print('PASS: remove of a clean worktree with a non-empty trash refuses; the trash stays', flush=True)
+        f.wt('remove', 't', '--discard')
+        assert not (f.uppers / 't').exists()
+    finally:
+        f.finish()
+
+
+@scenario
+def removesafe_lost_refs_every_path(tmp):
+    """Red-team 7: a commit held only by refs/worktree/* (its reflog expired) stays reachable as a lost ref after remove --discard, remove after the upper was lost, a reaper removal of a damaged worktree, and a damaged removal a kill interrupted and the next reaper pass completed."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 1000\n')
+    try:
+        def held_by_worktree_ref(n):
+            f.wt('create', n)
+            w = f.path(n)
+            f.git(w, 'commit', '-q', '--allow-empty', '-m', n)  # no file: a damaged upper stays empty of work
+            c = f.git(w, 'rev-parse', 'HEAD')
+            f.git(w, 'update-ref', 'refs/worktree/keep', c)
+            f.git(w, 'reset', '-q', '--hard', 'HEAD~1')
+            f.git(w, 'reflog', 'expire', '--expire=now', '--all')
+            assert f.git(w, 'reflog', 'show', '--format=%H', 'HEAD', check=False).find(c) < 0
+            return c
+
+        def kept(n, c):
+            refs = f.git(f.user, 'for-each-ref', '--format=%(objectname)', f'refs/overlayfs-pipeline/lost/{n}').split()
+            assert c in refs and not unreachable_in(f, c), (n, refs)
+        c = held_by_worktree_ref('d1')
+        f.wt('remove', 'd1', '--discard')
+        kept('d1', c)
+        print('PASS: remove --discard keeps a commit only refs/worktree/* held', flush=True)
+        c = held_by_worktree_ref('d2')
+        subprocess.run(['fusermount3', '-u', '-z', f.path('d2')], check=True)
+        wait_for(lambda: fuse_pid(f.path('d2')) is None, 'the mount daemon did not exit', 30)
+        shutil.rmtree(f.uppers / 'd2')
+        f.wt('remove', 'd2')
+        kept('d2', c)
+        print('PASS: remove after the upper was lost keeps a commit only refs/worktree/* held', flush=True)
+        for n, kill in (('d3', None), ('d4', 'reaping-deleting')):
+            c = held_by_worktree_ref(n)
+            subprocess.run(['fusermount3', '-u', '-z', f.path(n)], check=True)
+            wait_for(lambda: fuse_pid(f.path(n)) is None, 'the mount daemon did not exit', 30)
+            (f.uppers / n / 'upper/.git').unlink()
+            r = f.wt('reap', '--apply', check=False, env={'WT_TEST_KILL_AT': kill} if kill else None)
+            if kill:
+                assert r.returncode == -9 and list(f.uppers.glob(f'{n}.reaping.json')), (r.returncode, r.stderr[-300:])
+                f.wt('reap', '--apply')
+            assert not (f.uppers / n).exists() and not list(f.uppers.glob(f'{n}.reaping*')), list(f.uppers.iterdir())
+            kept(n, c)
+        print('PASS: a damaged reap and a damaged reap completed by restore keep a commit only refs/worktree/* held', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def removesafe_recorded_repo(tmp):
+    """Red-team 11: remove refuses when run from another clone than the worktree's recorded repository (nothing removed), and refuses a registration at the computed path that this engine did not make (its untracked file stays)."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'r')
+        clone = f.tmp / 'clone'
+        f.git(f.tmp, 'clone', '-q', str(f.user), str(clone))
+        r = f.wt('remove', 'r', '--discard', check=False, cwd=clone)
+        assert r.returncode != 0 and 'recorded' in r.stderr, (r.returncode, r.stderr[-300:])
+        assert (f.uppers / 'r/upper').is_dir() and Client_mount_state(f.path('r')) == 'mounted'
+        print('PASS: remove from another clone refuses; the worktree stays mounted with its upper', flush=True)
+        foreign = f.path('h')
+        f.git(f.user, 'worktree', 'add', '-q', '--detach', str(foreign), 'HEAD')
+        (foreign / 'mine.txt').write_text('hand-made\n')
+        r = f.wt('remove', 'h', check=False)
+        assert r.returncode != 0 and (foreign / 'mine.txt').exists(), (r.returncode, r.stderr[-300:])
+        assert f'worktree {foreign}' in f.git(f.user, 'worktree', 'list', '--porcelain'), 'its registration was removed'
+        print('PASS: remove refuses a registration at the computed path it did not make; its file stays', flush=True)
+    finally:
+        f.finish()
+
+
 @scenario
 def review_p1_refused_build_unmarked(tmp):
     """gpt P1: a layer build refused by its space admission is no killed operation: it leaves no store-op mark, so the next recover verifies nothing (it re-verified every chain under the lock after each refused extend)."""

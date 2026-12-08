@@ -1700,6 +1700,28 @@ class Client:
                 return admin, 'locked' in keys
         return None, False
 
+    def lock_reason(self, wt):
+        """The lock reason of the registration of WT ('' when unlocked or absent)."""
+        for block in self.git('worktree', 'list', '--porcelain').split('\n\n'):
+            lines = block.splitlines()
+            if f'worktree {wt}' in lines:
+                return next((l[len('locked '):] for l in lines if l.startswith('locked ')), '')
+        return ''
+
+    def unregister(self, name, wt):
+        """Red-team 5, 7: unregister exactly WT. Its lost refs are written
+        while the registration is still locked (no `git worktree prune`
+        anywhere can take it meanwhile), then only its admin directory goes.
+        Never a global prune: it would drop every other unlocked registration
+        whose directory is absent at that moment (another remove's, another
+        tool's). Returns the lost refs written."""
+        admin, _ = self.registration(wt)
+        if admin is None:
+            return []
+        refs = self.keep_unsaved_head(name, admin)
+        shutil.rmtree(admin)
+        return refs
+
     def lock_worktree(self, wt):
         self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)
 
@@ -1758,9 +1780,7 @@ class Client:
             if mounted:
                 subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
             if registered:
-                self.git('worktree', 'unlock', wt, check=False)
-                self.git('worktree', 'remove', '--force', wt, check=False)
-                self.git('worktree', 'prune', check=False)
+                self.unregister(name, wt)
             shutil.rmtree(upper, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
@@ -1786,8 +1806,22 @@ class Client:
     def remove(self, name, discard=False):
         wt, upper = self.wt_path(name), self.upper_dir(name)
         meta = self.meta(name)
-        if meta is None and not os.path.lexists(wt):
+        admin, _ = self.registration(wt)
+        if meta is None and admin is None and not os.path.lexists(wt):
             raise WtError(f'no worktree {name}')
+        # Red-team 11: act only on the registration this engine made, in the
+        # repository it recorded; another clone or a hand-made worktree at
+        # the computed path is not ours to unregister or delete.
+        recorded = (meta or {}).get('repo')
+        if recorded and os.path.realpath(recorded) != os.path.realpath(self.repo):
+            raise Refusal(f'{name} was created from the repository {recorded}, not {self.repo}: run `worktree remove '
+                          f'{name}` from the recorded repository')
+        if meta is None and admin is None and os.path.lexists(os.path.join(wt, '.git')):
+            raise Refusal(f'{wt} is a git worktree of a repository other than {self.repo}, which has no registration '
+                          f'there: not removed')
+        if meta is None and admin is not None and self.lock_reason(wt) != LOCK_REASON:
+            raise Refusal(f'{wt} is registered in {self.repo} without the lock of overlayfs-pipeline and has no '
+                          f'metadata of it: it was not made by `worktree create`; not removed')
         state = self.mount_state(wt)
         if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):
             # R3: the check needs the worktree's view; without the mount an
@@ -1809,11 +1843,20 @@ class Client:
             held = self.holders(wt)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; leave it first')
-        # Unlock while the registration still resolves: once unmounted, the
-        # path holds no .git file, `git worktree remove` cannot validate it, and
-        # `git worktree prune` skips locked entries -- the registration would
-        # survive the removal (measured 22:58).
-        self.git('worktree', 'unlock', wt, check=False)
+        if state == 'mounted' and not discard:
+            # Red-team 4: a process in another mount namespace keeps its copy
+            # of the mount after the detach here (holders() sees only this
+            # namespace) and writes into the upper unchecked. An idle copy
+            # (shared propagation) goes with the detach and is no reason.
+            elsewhere = self.holders_any_ns(wt)
+            if elsewhere:
+                raise Refusal(f'{wt} is in use in another mount namespace by {", ".join(elsewhere)}: a writer '
+                              'there would write into the upper this remove deletes; leave it first or pass --discard')
+            test_barrier(name, 'remove-checked')  # test hook: writes after the first check
+            # Decided on a frozen copy, as the reaper does: the first check
+            # above ran on a live mount.
+            self.remove_frozen(name, 'manual')
+            return
         if state in ('mounted', 'stale'):
             # Lazy detach: a copy of this mount inside another mount namespace
             # (an OverlayFS build layer created while it existed) is a peer of
@@ -1823,9 +1866,7 @@ class Client:
             if p.returncode:
                 raise WtError(f'unmount of {wt} failed ({p.returncode}): {p.stderr.strip()}')
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
-        self.keep_unsaved_head(name, wt)
-        self.git('worktree', 'remove', '--force', wt, check=False)
-        self.git('worktree', 'prune')
+        self.unregister(name, wt)
         shutil.rmtree(upper, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
@@ -2186,24 +2227,32 @@ class Client:
                 durable.append(oid)
         return durable
 
-    def keep_unsaved_head(self, name, wt):
+    def keep_unsaved_head(self, name, admin):
         """R3: before a registration goes, every commit it alone records stays
-        reachable: its HEAD and each commit of its HEAD reflog that no durable
-        ref contains get refs/overlayfs-pipeline/lost/<name>/<oid12> in the
-        user's repository (one ref per commit: a reused name never overwrites
-        an earlier loss's ref). After the upper is lost the registration (its
-        HEAD and logs/HEAD, on disk) is the only record of those commits.
-        Returns the refs written."""
-        admin, _ = self.registration(wt)
-        if admin is None:
-            return []
+        reachable: its HEAD, its per-worktree refs (refs/worktree/*,
+        refs/bisect/*, ...) and each commit of any of its reflogs that no
+        durable ref contains get refs/overlayfs-pipeline/lost/<name>/<oid12>
+        in the user's repository (one ref per commit: a reused name never
+        overwrites an earlier loss's ref). After the upper is lost the
+        registration ADMIN (its HEAD, refs and logs, on disk) is the only
+        record of those commits. Returns the refs written."""
         cands = []
         head = subprocess.run(['git', '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD'],
                               capture_output=True, text=True).stdout.strip()
         if head:
             cands.append(head)
+        # Per-worktree refs are loose files under the admin directory (git
+        # never packs them into the shared packed-refs).
+        refs_dir = os.path.join(admin, 'refs')
+        for dirpath, _, files in os.walk(refs_dir):
+            for fn in files:
+                oid = open(os.path.join(dirpath, fn), errors='replace').read().strip()
+                if len(oid) == 40:
+                    cands.append(oid)
         log = os.path.join(admin, 'logs', 'HEAD')
-        if os.path.exists(log):
+        logs = [log] + [os.path.join(d, fn) for d, _, fs in os.walk(os.path.join(admin, 'logs', 'refs')) for fn in fs]
+        for log in logs:
+          if os.path.exists(log):
             for line in open(log, errors='replace'):
                 for oid in line.split()[:2]:
                     if len(oid) == 40 and oid.strip('0'):
@@ -2228,7 +2277,13 @@ class Client:
     @holding_name_lock(0)
     def reap_remove(self, name, kind):
         """Remove a worktree the reaper planned to remove (KIND: 'idle' or
-        'damaged'), deciding on a frozen copy (M1, M2): the mount is detached
+        'damaged'), deciding on a frozen copy."""
+        self.remove_frozen(name, kind)
+
+    def remove_frozen(self, name, kind):
+        """Remove the worktree NAME (KIND: 'idle' or 'damaged' from the
+        reaper, 'manual' from `worktree remove` without --discard; the
+        caller holds the name's lock), deciding on a frozen copy (M1, M2): the mount is detached
         and its daemon gone, so nothing writes through it; the upper is then
         moved aside atomically, so nothing writes into it by its path; only
         the moved copy is checked again, and the worktree is put back (and
@@ -2250,7 +2305,7 @@ class Client:
         test_barrier(name, 'frozen')  # test hook: writes attempted while frozen
         try:
             work = self.trash_work_at(os.path.join(aside, 'trash'))
-            if not work and kind == 'idle':
+            if not work and kind in ('idle', 'manual'):
                 # Committed files live in the upper too: only git decides.
                 work = self.frozen_unfinished_work(name, aside, m['lowers'])
             elif not work:
@@ -2272,16 +2327,16 @@ class Client:
         test_barrier(name, 'decided')  # test hook: writes by path after the decision
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
             os.kill(os.getpid(), 9)
-        self.keep_unsaved_head(name, wt)
-        self.git('worktree', 'unlock', wt, check=False)
-        self.git('worktree', 'remove', '--force', wt, check=False)
-        self.git('worktree', 'prune')
+        self.unregister(name, wt)
         shutil.rmtree(aside, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', name=name)
         os.remove(journal)
-        self.audit('remove', name=name, discard=True, reaped=kind)
+        if kind == 'manual':
+            self.audit('remove', name=name, discard=False, prior_state='mounted')
+        else:
+            self.audit('remove', name=name, discard=True, reaped=kind)
 
     def frozen_unfinished_work(self, name, aside, lowers):
         """unfinished_work of the frozen worktree: its moved upper and its
@@ -2363,10 +2418,7 @@ class Client:
                 done.append({'name': name, 'action': 'restore', 'restored': 'nothing to put back (the frozen upper is gone)'})
         else:
             wt = j['worktree']
-            self.keep_unsaved_head(name, wt)
-            self.git('worktree', 'unlock', wt, check=False)
-            self.git('worktree', 'remove', '--force', wt, check=False)
-            self.git('worktree', 'prune')
+            self.unregister(name, wt)
             shutil.rmtree(aside, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
