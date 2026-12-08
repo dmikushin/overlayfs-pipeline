@@ -7501,6 +7501,123 @@ def review_r7_restore_lifecycle(tmp):
     f.d.stop()
 
 
+def hold_up_lock(f, name):
+    """The project's up lock held as an up or a restore holds it (the same flock)."""
+    (f.p.state / 'locks').mkdir(parents=True, exist_ok=True)
+    fd = os.open(f.p.state / 'locks' / f'project-{name}.up.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+@scenario
+def review_gate_hangup_frees_slot(tmp):
+    """Finding 8: a gated request waiting while an up or a restore holds the project's up lock holds no client slot beyond a short bound; a client that hangs up frees its slot within seconds."""
+    f = project_fixture(tmp, maintenance_every=1000, max_clients=1, publication_wait=600)
+    policy_project(f, 'q', 'unless-stopped')
+    lock = hold_up_lock(f, 'q')
+    subprocess.run(['rm', '-rf', str(f.tmp / 'warm-q')], check=True)  # the gate now wants the up lock
+    try:
+        c = f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        c.kill()
+        c.wait()
+        t0 = time.monotonic()
+        wait_for(lambda: f.d.client('status').returncode == 0, 'the slot of a client that hung up was not freed', 5)
+    except AssertionError:
+        os.close(lock)
+        raise
+    print(f'PASS: gate: the slot of a client that hung up is free in {time.monotonic() - t0:.1f} s', flush=True)
+    r = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r.returncode == 75 and 'up lock' in r.stderr, (r.returncode, r.stderr[-300:])
+    os.close(lock)
+    good(f.d.client('exec', '-project', 'q', '--', 'true'))
+    assert (f.tmp / 'warm-q').is_dir()
+    print('PASS: gate: while the up lock is held a gated request ends with 75 naming it; released, the gate recreates the path', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_gate_many_waiters(tmp):
+    """Finding 8: 40 gated clients while the project's up lock is held do not exhaust max_clients; status stays responsive."""
+    f = project_fixture(tmp, maintenance_every=1000, max_clients=8, publication_wait=600)
+    policy_project(f, 'q', 'unless-stopped')
+    lock = hold_up_lock(f, 'q')
+    subprocess.run(['rm', '-rf', str(f.tmp / 'warm-q')], check=True)
+    clients = [f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+               for _ in range(40)]
+    try:
+        t0 = time.monotonic()
+        wait_for(lambda: f.d.client('status').returncode == 0, 'status is not served while 40 clients wait on the gate', 5)
+        codes = []
+        for c in clients:
+            c.wait(max(1, 20 - (time.monotonic() - t0)))
+            codes.append((c.returncode, c.stderr.read()[-300:]))
+        # A client refused by max_clients before it sent its request may see
+        # the closed socket as EPIPE (exit 1): a separate client defect, not the gate's.
+        assert all(code == 75 or 'broken pipe' in err for code, err in codes), [e for e in codes if e[0] != 75]
+        assert sum(code == 75 and 'up lock' in err for code, err in codes) >= 8, codes
+        for _ in range(3):
+            good(f.d.client('status'))
+        print(f'PASS: gate: 40 waiting clients end with 75 in {time.monotonic() - t0:.1f} s; status served throughout', flush=True)
+    finally:
+        for c in clients:
+            if c.poll() is None:
+                c.kill()
+                c.wait()
+        os.close(lock)
+    f.d.stop()
+
+
+@scenario
+def review_gate_plugin_hang(tmp):
+    """Finding 8: a gate whose plugin call hangs ends within its deadline with 75 naming the operation; a client hanging up meanwhile frees its slot at once."""
+    import threading
+    f = project_fixture(tmp, maintenance_every=1000, request_timeout=10, max_clients=1)
+    policy_project(f, 'q', 'unless-stopped')
+    real = f.p.socket.with_name('plugin.sock.real')
+    os.rename(f.p.socket, real)
+    fake = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    fake.bind(str(f.p.socket))
+    fake.listen(64)
+    held = []
+
+    def serve():
+        # An HTTP/2 server preface (empty SETTINGS), then silence: every RPC hangs.
+        while True:
+            try:
+                conn, _ = fake.accept()
+            except OSError:
+                return
+            held.append(conn)
+            conn.sendall(bytes([0, 0, 0, 4, 0, 0, 0, 0, 0]))
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        c = f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        c.kill()
+        c.wait()
+        t0 = time.monotonic()
+        wait_for(lambda: f.d.client('status').returncode == 0, 'a client that hung up during a hung gate kept its slot', 3)
+        print(f'PASS: gate: a client that hung up during a hung plugin call frees its slot in {time.monotonic() - t0:.1f} s', flush=True)
+        c = f.d.client('exec', '-project', 'q', '--', 'true', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            err = c.communicate(timeout=20)[1]
+        except subprocess.TimeoutExpired:
+            c.kill()
+            c.wait()
+            raise AssertionError('the gate waited on a hung plugin call without a deadline')
+        assert c.returncode == 75 and 'snapshot records' in err and 'did not finish within' in err, (c.returncode, err[-400:])
+        print('PASS: gate: a hung plugin call ends with 75 naming the operation', flush=True)
+    finally:
+        fake.close()
+        for conn in held:
+            conn.close()
+        os.unlink(f.p.socket)
+        os.rename(real, f.p.socket)
+    good(f.d.client('exec', '-project', 'q', '--', 'true'))
+    f.d.stop()
+
+
 @scenario
 def review_r7_up_exclusive(tmp):
     """Red team (2): a second up of a project being brought up ends with 75 at once naming the holder's pid and start, before its upload is copied; ps shows "bringing up, pid, since"; down during the up ends with 75; a lease nobody holds whose snapshot no longer exists is dropped by the next maintenance round and audited."""

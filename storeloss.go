@@ -165,11 +165,11 @@ func (p *project) missingRuntime(ctx context.Context) (missing string, generatio
 	records, err := walkRecords(ctx, sn)
 	closeConn()
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("walk the plugin's snapshot records (%s): %w", p.cfg.Socket, err)
 	}
 	generation, err := generationOf(ctx, p, records)
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("git: find the generation of %s in %s: %w", publishedRef, p.repo, err)
 	}
 	if generation == "" {
 		parts = append(parts, fmt.Sprintf("the snapshot of its published line (epoch %d)", p.state.Epoch))
@@ -420,6 +420,9 @@ func runtimeGate(ctx context.Context, cfg *Config, name string) string {
 		return "" // the request itself reports these
 	}
 	missing, generationMissing, err := p.missingRuntime(ctx)
+	if err != nil && ctx.Err() != nil {
+		return fmt.Sprintf("runtime gate of project %s: %v; it did not finish within %ds (request_timeout_seconds); nothing was built", name, err, cfg.RequestTimeoutSeconds)
+	}
 	switch {
 	case err != nil:
 		showRuntime(cfg, name, "state unknown", err.Error())
@@ -432,7 +435,7 @@ func runtimeGate(ctx context.Context, cfg *Config, name string) string {
 	case !generationMissing:
 		lock, err := upLock(cfg, name, "restoring")
 		if err != nil {
-			return err.Error()
+			return fmt.Sprintf("project %s: its runtime lacks %s and its up lock is held (an up or a restore of it runs): %v; retry when it is done", name, missing, err)
 		}
 		defer lock.Close()
 		for _, dir := range append([]string{p.file.Landing.Path}, mapValues(p.file.Landing.Caches)...) {
