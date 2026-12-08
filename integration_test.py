@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import shutil
 import socket
@@ -4033,11 +4034,11 @@ class WorktreeFixture:
     """A pipeline with worktree_layers and a daemon; project `wp` declares only
     `worktree:`; the user's repository is the project's source."""
 
-    def __init__(self, tmp, name='wp', layers=True, yml_extra=''):
+    def __init__(self, tmp, name='wp', layers=True, yml_extra='', settings=None):
         self.tmp = Path(tmp)
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
-        settings = {'worktree_layers': self.tmp / 'layers'} if layers else {}
+        settings = dict({'worktree_layers': self.tmp / 'layers'} if layers else {}, **(settings or {}))
         self.p = Pipeline(self.tmp, projects=self.projects, project_path=self.tmp, **settings)
         self.d = Daemon(self.p, self.bs)
         self.genv = dict(self.p.env, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
@@ -6275,6 +6276,96 @@ def space_create_admission(tmp):
     finally:
         f.finish()
 
+
+
+@scenario
+def daemon_worktree_reaper(tmp):
+    """Redteam finding 9 (R3, R5): the DAEMON reaps worktrees, no user timer installed. Every
+    worktree_reap_interval_seconds it remounts a lost mount, removes an idle clean saved worktree (audited,
+    then layer gc), keeps and lists as idle-with-work one with an untracked file, a stash or an unpushed
+    commit, keeps an idle one a process holds, keeps a clean saved one whose upper changed within
+    idle_reap_hours; idle_reap_hours defaults to 24; a project without a worktree section is not reaped."""
+    # 0.001 h = 3.6 s: each worktree gets its state right after its create, before it is idle.
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.001\n  durable_refs: [refs/heads/stashbase]\n',
+                        settings={'worktree_reap_interval': 1})
+    holder = None
+    stop = threading.Event()
+    touched = []
+
+    def touch():
+        while not stop.is_set():
+            for upper in touched:
+                os.utime(upper)
+            time.sleep(0.02)
+    toucher = threading.Thread(target=touch)
+    toucher.start()
+    try:
+        names = ('fresh', 'untracked', 'stash', 'unpub', 'held', 'lost', 'idle')
+        # 'fresh' is clean and saved; its upper keeps changing (mtime of the upper itself), so it is never idle.
+        f.wt('create', 'fresh')
+        touched.append(f.uppers / 'fresh/upper')
+        f.wt('create', 'untracked')
+        (f.path('untracked') / 'notes.txt').write_text('unfinished\n')
+        f.wt('create', 'unpub')
+        f.git(f.path('unpub'), 'commit', '-q', '--allow-empty', '-m', 'local only')
+        f.wt('create', 'stash')
+        f.git(f.path('stash'), 'commit', '-q', '--allow-empty', '-m', 'stash base')
+        f.git(f.path('stash'), 'push', '-q', str(f.canonical), 'HEAD:refs/heads/stashbase')
+        (f.path('stash') / 'top.txt').write_text('stashed\n')
+        f.git(f.path('stash'), 'stash', '-q')
+        shutil.rmtree(f.uppers / 'stash/trash')  # what git stash replaced: only the stash may keep it
+        (f.uppers / 'stash/trash').mkdir()
+        f.wt('create', 'held')
+        holder = subprocess.Popen(['sleep', '120'], cwd=f.path('held'))
+        f.wt('create', 'lost')
+        (f.path('lost') / 'wip.txt').write_text('work\n')  # work: after the remount it stays
+        subprocess.run(['fusermount3', '-u', '-z', str(f.path('lost'))], check=True)
+        assert Client_mount_state(f.path('lost')) != 'mounted'
+        f.wt('create', 'idle')
+        wait_for(lambda: not f.path('idle').exists() and Client_mount_state(f.path('lost')) == 'mounted',
+                 'the daemon reaper removed the idle worktree and remounted the lost one', seconds=30)
+        time.sleep(5)  # more passes, every worktree now past 3.6 s: nothing else goes
+        assert f.path('fresh').exists() and f.status('fresh')['health'] == 'ok', 'a recently changed worktree was reaped'
+        for n in set(names) - {'idle'}:
+            assert f.status(n)['health'] == 'ok', (n, f.status(n))
+        assert {e['name'] for e in f.chain('list')} == set(names) - {'idle'}, f.chain('list')
+        ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines())}
+        assert ls['untracked']['idle'].startswith('idle-with-work') and 'untracked' in ls['untracked']['idle'], ls['untracked']
+        assert 'stash' in ls['stash']['idle'] and 'durable ref' in ls['unpub']['idle'], (ls['stash'], ls['unpub'])
+        audit = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
+        assert any(a['op'] == 'remove' and a.get('reaped') == 'idle' and a['name'] == 'idle' for a in audit), audit[-5:]
+        assert any(a['op'] == 'reap' and a.get('action') == 'remove-idle' and a['name'] == 'idle' for a in audit)
+        assert any(a['op'] == 'reap-mounts' and a['name'] == 'lost' for a in audit)
+        log = f.p.log.read_text()
+        assert 'worktree reaper' in log and 'layer gc after removals' in log, log[-2000:]
+        print('PASS: the daemon reaper removed the idle clean saved worktree (audited, gc after), remounted the lost '
+              'mount, kept untracked/stash/unpushed (idle-with-work), held and recently changed ones', flush=True)
+        # Default 24 h; 0 keeps it off; a project without a worktree section is not reaped.
+        (f.tmp / 'wq.yml').write_text(wt_yml('wq', f.root).replace('w-{name}-src', 'q-{name}-src'))
+        good(f.d.client('up', '-f', str(f.tmp / 'wq.yml'), '--source', str(f.user)))
+        info = f.p.cli('wtchain', '-project', 'wq', '-op', 'info')
+        assert info.returncode == 0 and json.loads(info.stdout.splitlines()[0])['idle_reap_hours'] == 24, info.stdout
+        print('PASS: worktree.idle_reap_hours defaults to 24', flush=True)
+        (f.tmp / 'plain.yml').write_text('version: 1\nproject: plain\n')
+        good(f.d.client('up', '-f', str(f.tmp / 'plain.yml'), '--source', str(f.user)))
+        # A registry the reaper would act on if it ignored the missing section: an owner whose uppers
+        # hold an idle clean worktree's meta.
+        (f.tmp / 'layers/plain').mkdir(parents=True, exist_ok=True)
+        (f.tmp / 'layers/plain/registry.json').write_text(json.dumps({f'{os.getuid()}/x': {
+            'uid': os.getuid(), 'name': 'x', 'base': f.base, 'chain': '0' * 16, 'uppers': str(f.uppers)}}))
+        mark = len(f.p.log.read_text())
+        time.sleep(3)
+        later = f.p.log.read_text()[mark:]
+        assert 'worktree reaper' in later, 'the reaper did not run meanwhile'
+        assert not [l for l in later.splitlines() if 'worktree reaper' in l and '"plain"' in l], later[-1500:]
+        print('PASS: a project without a worktree section is not reaped', flush=True)
+    finally:
+        stop.set()
+        toucher.join()
+        if holder:
+            holder.kill()
+            holder.wait()
+        f.finish()
 
 
 @scenario

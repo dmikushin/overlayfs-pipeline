@@ -116,6 +116,17 @@ def fsync_dir(path):
         os.close(d)
 
 
+def idle_enough(idle, hours):
+    """Whether an upper unchanged for IDLE hours is idle under
+    worktree.idle_reap_hours HOURS (the only idle test: status and the
+    daemon's reaper both use it)."""
+    return idle >= hours
+
+
+CLIENT_RECORD = '.client.json'
+RESERVE_BYTES = 1 << 20
+
+
 def write_json(path, obj, kill_at=False):
     """Replace PATH atomically. KILL_AT (test hook): SIGKILL once the
     temporary is written."""
@@ -305,7 +316,8 @@ class Chain:
         self._kill_at, self._kill_n, self._kill_seen = at.split(':')[0], int((at.split(':') + ['1'])[1]), 0
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
-        self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
+        # Unset: 24 h (the daemon passes the project's value; 0 turns it off).
+        self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 24)
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
@@ -823,7 +835,7 @@ class Chain:
         try:
             cid, c = self.ensure(oid)
             if args.name:
-                self.register(args.name, oid, cid)
+                self.register(args.name, oid, cid, uppers=args.uppers)
         finally:
             os.close(fd)
         return [{'chain': cid, 'oid': oid, 'layers': c['layers'], 'lowers': self.lowers(c)}]
@@ -888,7 +900,7 @@ class Chain:
         finally:
             os.close(fd)
 
-    def register(self, name, base, chain):
+    def register(self, name, base, chain, uppers=None):
         """Record the caller's worktree NAME on CHAIN (under the chain lock)."""
         c = self.chains().get(chain)
         if c is None or c['oid'] != base or not all(self.layer_record(l) for l in c['layers']):
@@ -900,6 +912,10 @@ class Chain:
                           f'{reg[key]["chain"]}; unregister it first')
         reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
+        if uppers:
+            # Where the owner keeps this worktree's upper: the daemon's reaper
+            # runs the owner's reap there (reaper.go, reapWorktrees).
+            reg[key]['uppers'] = uppers
         write_json(os.path.join(self.root, 'registry.json'), reg)
         return reg[key]
 
@@ -1233,6 +1249,7 @@ def service_main(argv):
     ap.add_argument('--base')
     ap.add_argument('--name')
     ap.add_argument('--chain')
+    ap.add_argument('--uppers')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -1322,7 +1339,11 @@ class Client:
         self.fault = os.environ.get('WT_TEST_FAULT', '')
         self._info = None
         self.standalone = getattr(args, 'published', None) is not None
-        if not self.standalone:
+        # Driven by the daemon's reaper (reap --service): no repository from
+        # the cwd; each worktree's own (meta.json `repo`) is used.
+        self.service_driven = bool(getattr(args, 'service', False))
+        self.repo = None
+        if not self.standalone and not self.service_driven:
             if not self.project:
                 raise WtError('no project: pass --project P or set $OVERLAYFS_PIPELINE_PROJECT')
             common = run_git(args.repo or os.getcwd(), 'rev-parse', '--path-format=absolute',
@@ -1330,12 +1351,22 @@ class Client:
             self.repo = os.path.dirname(common) if os.path.basename(common) == '.git' else common
         self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', 'fuse-overlayfs')
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
+        if self.service_driven and not args.fuse and self._uppers:
+            # The FUSE binary the owner mounts with, recorded by its client.
+            try:
+                with open(os.path.join(self._uppers, CLIENT_RECORD)) as f:
+                    self.fuse = json.load(f).get('fuse') or self.fuse
+            except (OSError, ValueError):
+                pass
         self._uppers_default = False
         self._held = {}
 
     # -- infrastructure
     def svc(self, op, **kw):
         cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op]
+        if op == 'ensure' and kw.get('name'):
+            kw['uppers'] = os.path.abspath(self.uppers)
+            self.record_client()
         for k, v in kw.items():
             if v:
                 cmd += [f'-{k}', v]
@@ -1357,6 +1388,57 @@ class Client:
             self._uppers_default = True
             self._uppers = os.path.join(self.info['root'], f'.overlayfs-pipeline-wt-{os.getuid()}', self.project)
         return self._uppers
+
+    def record_client(self):
+        """<uppers>/.client.json: what the daemon's reaper, running this
+        user's reap, needs besides the uppers (the FUSE binary). The
+        reaper's journal reserve is created here too."""
+        rec = {'fuse': shutil.which(self.fuse) or self.fuse}
+        path = os.path.join(self.ensure_uppers(), CLIENT_RECORD)
+        try:
+            with open(path) as f:
+                if json.load(f) == rec:
+                    return
+        except (OSError, ValueError):
+            pass
+        try:
+            write_json(path, rec)
+        except OSError as e:
+            print(f'worktree: recording {path}: {e}', file=sys.stderr)
+        self.ensure_reserve()
+
+    def ensure_reserve(self):
+        """<uppers>/.reaper.reserve: RESERVE_BYTES preallocated for the
+        reaper's journal and audit lines. When the filesystem (or the
+        owner's quota) is full, with_reserve() releases it and retries, so a
+        reaper pass can still journal a removal that frees space."""
+        path = os.path.join(self.uppers, '.reaper.reserve')
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        except OSError:
+            return
+        try:
+            if os.fstat(fd).st_size < RESERVE_BYTES:
+                os.posix_fallocate(fd, 0, RESERVE_BYTES)
+        except OSError:
+            pass  # still full: the next pass retries
+        finally:
+            os.close(fd)
+
+    def with_reserve(self, fn):
+        """Run FN; on ENOSPC or EDQUOT release the reserve and run it once
+        more."""
+        try:
+            return fn()
+        except OSError as e:
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT) or self._uppers is None:
+                raise
+            path = os.path.join(self.uppers, '.reaper.reserve')
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                raise
+            os.truncate(path, 0)
+            print(f'worktree: {e.strerror}: released {path} for the reaper journal', file=sys.stderr)
+            return fn()
 
     def ensure_uppers(self):
         """The caller's private area: created 0700 by the caller, or refused
@@ -1706,12 +1788,16 @@ class Client:
     def audit(self, op, **fields):
         """One JSON line per worktree operation in the caller's audit log
         (<uppers>/audit.jsonl), as wt's log_file."""
+        line = json.dumps({'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'pid': os.getpid(),
+                           'uid': os.getuid(), 'project': self.project, 'op': op, **fields},
+                          sort_keys=True, default=str) + '\n'
+
+        def append():
+            with open(os.path.join(self.uppers, 'audit.jsonl'), 'a') as f:
+                f.write(line)
         try:
             self.ensure_uppers()
-            with open(os.path.join(self.uppers, 'audit.jsonl'), 'a') as f:
-                f.write(json.dumps({'ts': datetime.datetime.now().isoformat(timespec='seconds'), 'pid': os.getpid(),
-                                    'uid': os.getuid(), 'project': self.project, 'op': op, **fields},
-                                   sort_keys=True, default=str) + '\n')
+            self.with_reserve(append)
         except OSError as e:
             print(f'worktree: audit log: {e}', file=sys.stderr)
 
@@ -1901,7 +1987,7 @@ class Client:
         if healthy and hours:
             idle = self.idle_hours(name)
             rec['idle_hours'] = round(idle, 4)
-            if idle >= hours:
+            if idle_enough(idle, hours):
                 work = self.unfinished_work(wt) or self.trash_work_at(os.path.join(self.upper_dir(name), 'trash'))
                 rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'
         return rec
@@ -2243,7 +2329,8 @@ class Client:
         # Journaled before the move (T7, R4): a reaper killed at any point is
         # finished or undone by the next one (restore_reaping).
         journal = f'{upper_dir}.reaping.json'
-        write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt})
+        self.with_reserve(lambda: write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt,
+                                                      'repo': self.repo}))
         os.rename(upper_dir, aside)
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-frozen':
             os.kill(os.getpid(), 9)
@@ -2268,7 +2355,8 @@ class Client:
                 self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
                 self.mount(wt, m['lowers'], upper_dir)
             raise WtError(f'not removed: {work}')
-        write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt})
+        self.with_reserve(lambda: write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt,
+                                                      'repo': self.repo}))
         test_barrier(name, 'decided')  # test hook: writes by path after the decision
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
             os.kill(os.getpid(), 9)
@@ -2310,6 +2398,8 @@ class Client:
                 continue
             j = json.load(open(os.path.join(self.uppers, e)))
             name, aside, upper_dir = j['name'], j['aside'], self.upper_dir(j['name'])
+            if j.get('repo'):
+                self.repo = j['repo']  # the journaled worktree's repository
             try:
                 self.name_lock(name, 0)  # the name's lock too (order: reaper lock, then the name's)
             except Refusal:
@@ -2406,7 +2496,7 @@ class Client:
                 print(f'worktree: recording an eviction in the service log failed: {e}', file=sys.stderr)
         os.remove(log)
 
-    def reap_mounts(self, apply):
+    def reap_mounts(self, apply, only=None):
         """The cheap part of the reaper (every 60 s): no git, no walk of an
         upper; only mountinfo and a statvfs probe. A registered worktree whose
         mount is gone or whose FUSE daemon died (ENOTCONN) is remounted. A
@@ -2418,6 +2508,8 @@ class Client:
             if apply:
                 out += self.restore_reaping()
             for name in self.names():
+                if only is not None and name not in only:
+                    continue  # another repository's (reap_service)
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
@@ -2500,7 +2592,7 @@ class Client:
                 os.close(reaper)
         return out
 
-    def reap_one(self, name, hours, apply):
+    def reap_one(self, name, hours, apply, service=False):
         if apply:
             self.expire_trash(name, hours)
             self.forward_evictions(name)
@@ -2520,8 +2612,13 @@ class Client:
             action = 'remove-idle' if not held else None
             if held:
                 rec['idle'] = f'idle but held by {", ".join(held)}'
-        if action is None and health == 'ok' and not self.holders_any_ns(wt):
+        if action is None and health == 'ok' and not service and not self.holders_any_ns(wt):
             action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
+        if service and action not in (None, 'remove-idle'):
+            # The daemon's pass removes only idle worktrees under R3; mounts
+            # are its reap_mounts' (remount, never delete); a damaged upper
+            # stays for its owner.
+            action = None
         entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
         if rec.get('damaged'):
             entry['damaged'] = rec['damaged']
@@ -2542,6 +2639,55 @@ class Client:
                 entry['refused' if action == 'rechain' else 'error'] = str(e)
             self.audit('reap', **entry)
         return entry
+
+    def reap_service(self):
+        """One pass of the daemon's reaper for this user (reaper.go,
+        reapWorktrees), every worktree_reap_interval_seconds: per repository
+        of its worktrees, gone and dead mounts are remounted (reap_mounts,
+        never a deletion); then each worktree whose upper did not change for
+        worktree.idle_reap_hours goes through reap_one: removed only under
+        the R3 proof on a frozen copy (reap_remove), otherwise listed as
+        idle-with-work or held. Every action is audited."""
+        self.ensure_reserve()
+        hours = float(self.info.get('idle_reap_hours') or 0)
+        trash_hours = float(self.info.get('trash_hours') if self.info.get('trash_hours') is not None else 24)
+        groups = {}
+        for n in self.names():
+            groups.setdefault((self.meta(n) or {}).get('repo'), []).append(n)
+        out = []
+        for repo, names in sorted(groups.items(), key=lambda kv: kv[0] or ''):
+            if not repo or not os.path.isdir(repo):
+                out += [{'name': n, 'action': None, 'error': f'its repository {repo!r} is gone'} for n in names]
+                continue
+            self.repo = repo
+            out += self.reap_mounts(True, only=names)
+            if not hours:
+                continue
+            reaper = self.reaper_lock()
+            try:
+                for name in names:
+                    try:
+                        if not idle_enough(self.idle_hours(name), hours):
+                            continue
+                        self.name_lock(name, 0)
+                    except Refusal:
+                        out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
+                        continue
+                    except OSError:
+                        continue
+                    try:
+                        if self.meta(name) is None:
+                            continue
+                        out.append(self.reap_one(name, trash_hours, True, service=True))
+                    except Exception as e:  # one worktree never stops the pass
+                        entry = {'name': name, 'action': None, 'error': f'{type(e).__name__}: {e}'}
+                        self.audit('reap', **entry)
+                        out.append(entry)
+                    finally:
+                        self.name_unlock(name)
+            finally:
+                os.close(reaper)
+        return out
 
     def reaper_units(self, interval, mounts_interval='60s'):
         """systemd user units for this project, as the caller: a cheap one
@@ -3967,6 +4113,7 @@ def client_main(argv):
     sub.add_parser('verify')
     p = sub.add_parser('reap'); p.add_argument('--apply', action='store_true')
     p.add_argument('--mounts-only', action='store_true', help='only remount gone or dead mounts (cheap; every 60 s)')
+    p.add_argument('--service', action='store_true', help='the daemon\'s reaper pass (reaper.go): remount, then idle removal under R3')
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p.add_argument('--orphan', help='restore from this parked orphan (worktree ls) instead of the trash')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
@@ -3992,7 +4139,7 @@ def client_main(argv):
         if args.cmd == 'import' and args.published is not None and not args.dry_run:
             raise WtError('--published is for --dry-run only (a real import needs the project)')
         c = Client(args)
-        if c.project and args.cmd not in ('import',):
+        if c.project and args.cmd not in ('import',) and not c.service_driven:
             try:
                 c.report_lost_once()
             except (WtError, OSError) as e:
@@ -4087,10 +4234,15 @@ def client_main(argv):
             return 0
         elif args.cmd == 'reap':
             failed = 0
-            for entry in (c.reap_mounts(args.apply) if args.mounts_only else c.reap(args.apply)):
+            for entry in (c.reap_service() if args.service else c.reap_mounts(args.apply) if args.mounts_only else c.reap(args.apply)):
                 failed += 'error' in entry
                 print(json.dumps(entry, sort_keys=True), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'reaper' and args.what == 'install':
+            # The daemon reaps every registered worktree (reaper.go); the user
+            # timers this installed are no longer needed. Kept as a no-op.
+            print('worktree reaper install: nothing to install; the daemon runs the reaper for every registered worktree')
+            return 0
         elif args.cmd == 'reaper':
             units = c.reaper_units(args.interval)
             if args.what == 'print':

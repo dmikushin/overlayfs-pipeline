@@ -120,7 +120,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry}, needs: []string{"project", "op"}},
+		"entry": trashEntry, "uppers": uppersPath}, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -321,6 +321,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	startWorktreeReaper(ctx, cfg, self)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
 	sweepExecDirs(cfg)

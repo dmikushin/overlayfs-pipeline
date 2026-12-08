@@ -44,6 +44,9 @@ var (
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
+	// An absolute path without control characters or "..": the daemon's
+	// reaper runs the owner's reap there, as the owner (reaper.go).
+	uppersPath = regexp.MustCompile(`^(/[^/\x00-\x1f]+)+$`)
 )
 
 func worktreeScript() (string, error) {
@@ -73,7 +76,7 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry, uppers string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
@@ -114,7 +117,10 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		trashMax, _ = parseSize(w.TrashMaxBytes)
 	}
 	args := []string{script, "service", op}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}} {
+	if uppers != "" && (!uppersPath.MatchString(uppers) || strings.Contains(uppers, "/../") || strings.HasSuffix(uppers, "/..")) {
+		return usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
+	}
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}
@@ -127,7 +133,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
-		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.IdleReapHours, 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
+		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
 		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
