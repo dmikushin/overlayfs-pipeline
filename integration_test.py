@@ -10,6 +10,7 @@ directory is removed afterwards. Nothing outside that directory is touched.
 import re
 import shlex
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -5119,7 +5120,7 @@ def review2_sigkill_phases(tmp):
     f = WorktreeFixture(tmp)
     try:
         cfg, legacy = legacy_fixture(f)
-        for phase in ('preparing', 'staged', 'detaching', 'frozen', 'mounted'):
+        for phase in kill_points('import'):
             name = 'k-' + phase
             m = legacy_m(f, legacy, name, files={'work.txt': f'work {phase}\n'})
             before = view_and_git(m)
@@ -5597,8 +5598,9 @@ def review3_legacy_gc_and_unimport(tmp):
         assert view_and_git(m1) == before
         assert legacy('status', 'm1').returncode == 0 and 'm1' in legacy('list').stdout
         print('PASS: G4: after the old tool\'s gc deleted the lower, unimport restores it from the kept hard links', flush=True)
-        for phase, want in (('unimporting', 'committed'), ('unimport-frozen', 'unimported'),
-                            ('unimport-mounting', 'unimported')):
+        wants = {'unimporting': 'committed', 'unimport-frozen': 'unimported', 'unimport-mounting': 'unimported'}
+        for phase in kill_points('unimport'):
+            want = wants[phase]  # an exported point without an expected terminal state fails here
             n = 'u-' + phase.replace('unimport-', '').replace('unimporting', 'start')
             m = legacy_m(f, legacy, n)
             before = view_and_git(m)
@@ -7370,11 +7372,272 @@ def space_rechain(tmp):
 
 
 
+def upper_fingerprint(upper):
+    """What a call can change in an upper directory: names, types, modes,
+    owners, link counts, sizes, content of small files, symlink targets and
+    user xattrs (times excluded: a no-op chown still moves ctime)."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(upper):
+        for n in sorted(dirnames + filenames):
+            full = os.path.join(dirpath, n)
+            st = os.lstat(full)
+            body = os.readlink(full) if stat.S_ISLNK(st.st_mode) else (
+                hashlib.sha1(open(full, 'rb').read()).hexdigest() if stat.S_ISREG(st.st_mode) and st.st_size <= 1 << 20 else '')
+            try:
+                xattrs = sorted((k, os.getxattr(full, k, follow_symlinks=False)) for k in os.listxattr(full, follow_symlinks=False)
+                                if k.startswith('user.'))
+            except OSError:
+                xattrs = []
+            out.append((os.path.relpath(full, upper), st.st_mode, st.st_uid, st.st_gid, st.st_nlink, st.st_size, body, xattrs))
+    return out
+
+
 def engine_state(f):
     """What no client action through a worktree mount may change: layer and
     object content, the registry, the canonical repository's refs."""
     return (dir_digest(f.layers / 'layers'), dir_digest(f.layers / 'objects') if (f.layers / 'objects').exists() else [],
             (f.layers / 'registry.json').read_text(), f.git(f.canonical, 'for-each-ref'))
+
+
+# -- R4 / I5 / B6 artefacts ---------------------------------------------------
+HERE = Path(__file__).resolve().parent
+# A phase record that is itself the terminal state (R4: rolled back or rolled
+# forward) is not a journal step: a kill after it is a finished operation.
+TERMINAL_PHASES = {'committed', 'rolled-back', 'unimported'}
+# Every family of kill points and the scenario that kills at each of its
+# points (it reads its points from `journal-points`, never from a copy).
+KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_gc_and_unimport',
+                'reap': 'trash_bounds_and_safety', 'reap-restore': 'review_e2_orphan',
+                'store': 'review_store_kill_points', 'store-recovery': 'review_r7_recovery_kill_points'}
+
+
+def journal_points():
+    """`build-snapshotter journal-points` (I5): one kill point per line,
+    FAMILY TAB POINT TAB ENV TAB SITE[,SITE...]."""
+    r = subprocess.run([binary, 'journal-points'], capture_output=True, text=True)
+    assert r.returncode == 0, ('journal-points', r.returncode, r.stderr[-300:])
+    out = []
+    for line in r.stdout.splitlines():
+        family, point, env, sites = line.split('\t')
+        out.append((family, point, env, frozenset(sites.split(','))))
+    return out
+
+
+def kill_points(family):
+    """The exported points of FAMILY, in export order; a family without points is an error."""
+    points = [p for fam, p, _, _ in journal_points() if fam == family]
+    assert points, f'journal-points exports no point of family {family}'
+    return points
+
+
+def _py_sites(path, visit):
+    """Run VISIT(node, site) over every node of the Python file PATH; SITE is
+    file:Class.method (nested functions belong to their outermost method)."""
+    import ast
+    tree = ast.parse(path.read_text())
+
+    def walk(node, cls, func):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                walk(child, child.name, None)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, cls, func or child.name)
+            else:
+                visit(child, f'{path.name}:' + (f'{cls}.' if cls and func else '') + (func or ''))
+                walk(child, cls, func)
+    walk(tree, None, None)
+    return tree
+
+
+def _go_sites(pattern):
+    """(file:func, match) for every match of PATTERN in the engine's Go sources (not tests)."""
+    out = []
+    for go in sorted(HERE.glob('*.go')):
+        if go.name.endswith('_test.go'):
+            continue
+        func = ''
+        for line in go.read_text().splitlines():
+            m = re.match(r'func (?:\([^)]*\) )?(\w+)', line)
+            if m:
+                func = m.group(1)
+            for hit in re.finditer(pattern, line):
+                out.append((f'{go.name}:{func}', hit))
+    return out
+
+
+def source_kill_hooks():
+    """The kill hooks found in the engine's source: {(env, point): {site}}."""
+    import ast
+    hooks = {}
+
+    def add(env, point, site):
+        hooks.setdefault((env, point), set()).add(site)
+
+    def visit(node, site):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            args = [a.value for a in node.args if isinstance(a, ast.Constant)]
+            if node.func.attr == 'kill_point' and args:
+                add('WTP_TEST_KILL_AT', args[0], site)
+            elif node.func.attr == 'phase' and len(node.args) == 2 and len(args) == 1 and args[0] not in TERMINAL_PHASES:
+                add('WT_TEST_KILL_AT', args[0], site)
+        if isinstance(node, ast.Compare) and len(node.comparators) == 1 and isinstance(node.comparators[0], ast.Constant):
+            left, point = ast.unparse(node.left), node.comparators[0].value
+            if left == "os.environ.get('WT_TEST_KILL_AT')":
+                add('WT_TEST_KILL_AT', point, site)
+            elif left == 'self._kill_at':
+                add('WTP_TEST_KILL_AT', point, site)
+    _py_sites(HERE / 'worktree.py', visit)
+    for site, m in _go_sites(r'storeKillPoint\("([\w-]+)"\)'):
+        add('BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT', m.group(1), site)
+    return hooks
+
+
+def source_destructive_sites():
+    """Every engine function that unlinks, removes a tree, renames aside,
+    collects garbage, unregisters, or overwrites config or metadata, derived
+    from the source (never from the engine's export): {site: {kinds}}."""
+    import ast
+    sites = {}
+    kinds = {'os.unlink': 'unlink', 'os.remove': 'unlink', 'os.rmdir': 'unlink', 'shutil.rmtree': 'rmtree',
+             'os.rename': 'rename', 'os.replace': 'rename', 'write_json': 'overwrite', 'write_json_text': 'overwrite',
+             'self.write_meta': 'overwrite'}
+
+    def visit(node, site):
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            kind = kinds.get(name)
+            if name.endswith('.svc') and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == 'unregister':
+                kind = 'unregister'
+            if name.endswith(('op_gc', '.gc')):
+                kind = 'gc'
+            if kind and site.split(':')[1]:
+                sites.setdefault(site, set()).add(kind)
+    _py_sites(HERE / 'worktree.py', visit)
+    go_kinds = {'os.Remove(': 'unlink', 'os.RemoveAll(': 'rmtree', 'os.Rename(': 'rename', 'os.WriteFile(': 'overwrite',
+                'writeAtomic(': 'overwrite', '.Remove(ctx': 'gc', 'safeRemove(': 'gc'}
+    for site, m in _go_sites(r'os\.Remove\(|os\.RemoveAll\(|os\.Rename\(|os\.WriteFile\(|writeAtomic\(|\.Remove\(ctx|safeRemove\('):
+        if not site.endswith(':'):
+            sites.setdefault(site, set()).add(go_kinds[m.group(0)])
+    return sites
+
+
+def signed_list(path, fields):
+    """The entries of a reviewer-signed list: (signer, [fields...]). An
+    unsigned or empty list is a failure, so R4 and B6 cannot pass by default."""
+    assert path.exists(), f'{path.name} is missing; R4/B6 are undecidable without it'
+    signer, rows = '', []
+    for line in path.read_text().splitlines():
+        if line.startswith('# signed-by:'):
+            signer = line.split(':', 1)[1].strip()
+        elif line.strip() and not line.startswith('#'):
+            row = line.split('\t')
+            assert len(row) == fields, f'{path.name}: expected {fields} tab-separated fields: {line!r}'
+            rows.append(row)
+    return signer, rows
+
+
+@scenario
+def r4_journal_points_exported(tmp):
+    """I5/R4: `journal-points` exports exactly the kill hooks found in the engine's source (point, env and the function it is in), and every exported family has a scenario that kills at each of its exported points."""
+    import inspect
+    exported = journal_points()
+    have = {(env, point): set(sites) for _, point, env, sites in exported}
+    assert len(have) == len(exported), 'a kill point is exported twice'
+    found = source_kill_hooks()
+    assert found, 'no kill hook found in the source: the derivation is broken'
+    missing = {k: v for k, v in found.items() if have.get(k) != v}
+    extra = {k: v for k, v in have.items() if k not in found}
+    assert not missing and not extra, f'source hooks not exported as found: {missing}; exported without a hook: {extra}'
+    families = {fam for fam, *_ in exported}
+    assert families == set(KILL_DRIVERS), (families, set(KILL_DRIVERS))
+    by_name = {fn.__name__: fn for fn in scenarios}
+    for family, driver in KILL_DRIVERS.items():
+        assert f"kill_points('{family}')" in inspect.getsource(by_name[driver]), f'{driver} does not kill at the exported {family} points'
+    print(f'PASS: I5: journal-points exports {len(exported)} kill points in {len(families)} families, exactly the hooks in the source; '
+          f'each family is killed at every point by its scenario', flush=True)
+
+
+@scenario
+def r4_destructive_inventory(tmp):
+    """R4: every destructive call site derived from the source (unlink, rmtree, rename aside, gc, unregister, overwrite of config or metadata) is in the reviewer-signed tests/destructive-inventory.txt, and every function the inventory lists is covered by an exported kill point or is declared idempotent with its recovery pass."""
+    derived = source_destructive_sites()
+    assert 'worktree.py:Client.rollback' in derived and 'storeloss.go:recoverStore' in derived, sorted(derived)[:20]
+    print(f'R4: {len(derived)} destructive functions derived from the source:', flush=True)
+    for site in sorted(derived):
+        print(f'  {site}\t{",".join(sorted(derived[site]))}', flush=True)
+    signer, rows = signed_list(HERE / 'tests/destructive-inventory.txt', 3)
+    listed = {r[0]: r for r in rows}
+    covered = set().union(*(sites for *_, sites in journal_points()))
+    absent = sorted(set(derived) - set(listed))
+    bad = sorted(s for s, (_, _, guard) in listed.items()
+                 if not (guard == 'journal' and s in covered) and not guard.startswith('idempotent:'))
+    assert signer and rows, f'tests/destructive-inventory.txt is not signed by a reviewer (signed-by: {signer!r}, {len(rows)} entries)'
+    assert not absent, f'{len(absent)} destructive functions in the source are not in the inventory: {absent}'
+    assert not bad, f'{len(bad)} inventory functions without an exported kill point or a declared recovery: {bad}'
+    print(f'PASS: R4: {len(listed)} inventory functions signed by {signer} cover the {len(derived)} derived ones; each is journaled or idempotent', flush=True)
+
+
+def engine_picture(f):
+    """B6: every file (with size) under every engine root of fixture F, and
+    every host mount whose source or target is below the fixture. Paths are
+    relative to the fixture root; a mount point is recorded, not descended."""
+    root = Path(f.tmp)
+    mounts = []
+    with open('/proc/self/mountinfo') as fh:
+        for line in fh:
+            parts = line.split()
+            target, source = parts[4], parts[parts.index('-') + 2]
+            for p in (target, source):
+                if p.startswith(str(root) + '/'):
+                    mounts.append('mount:' + os.path.relpath(target, root) if target.startswith(str(root) + '/') else 'mount-from:' + os.path.relpath(source, root))
+                    break
+    mounted = {str(root / m.split(':', 1)[1]) for m in mounts if m.startswith('mount:')}
+    files = {}
+    for name in ('backend', 'state', 'view', 'run', 'run-control', 'log', 'projects', 'layers', 'uppers', 'wt'):
+        for dirpath, dirnames, filenames in os.walk(root / name):
+            dirnames[:] = [d for d in dirnames if os.path.join(dirpath, d) not in mounted]
+            for n in filenames + [d for d in dirnames]:
+                full = os.path.join(dirpath, n)
+                try:
+                    files[os.path.relpath(full, root)] = os.lstat(full).st_size
+                except FileNotFoundError:
+                    pass
+    return files, sorted(set(mounts))
+
+
+@scenario
+def b6_lifecycle_table(tmp):
+    """B6: a picture of every engine root and engine mount before and after a swarm of agents (create, write, commit, abandon); every path and mount of the after picture matches the reviewer-signed tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim)."""
+    import concurrent.futures
+    import fnmatch
+    f = WorktreeFixture(tmp)
+    try:
+        before, mounts_before = engine_picture(f)
+
+        def agent(i):
+            n = f'sw{i}'
+            f.wt('create', n)
+            w = f.path(n)
+            (w / f'agent-{i}.txt').write_text(f'agent {i}\n')
+            f.git(w, 'add', f'agent-{i}.txt')
+            f.git(w, 'commit', '-qm', f'agent {i}')
+            if i % 2:
+                f.wt('remove', n, '--discard')
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            list(pool.map(agent, range(16)))
+        after, mounts_after = engine_picture(f)
+        grown = sum(after.values()) - sum(before.values())
+        print(f'B6: picture before {len(before)} paths {len(mounts_before)} mounts; after {len(after)} paths {len(mounts_after)} mounts; '
+              f'bytes {grown:+d}', flush=True)
+        signer, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
+        unmatched = [p for p in sorted(after) + mounts_after if not any(fnmatch.fnmatchcase(p, r[0]) for r in rows)]
+        for p in unmatched[:200]:
+            print(f'  outside the table: {p}', flush=True)
+        assert signer and rows, f'tests/lifecycle-table.txt is not signed by a reviewer (signed-by: {signer!r}, {len(rows)} entries)'
+        assert not unmatched, f'{len(unmatched)} paths or mounts outside the lifecycle table, e.g. {unmatched[:5]}'
+        print(f'PASS: B6: every one of {len(after)} paths and {len(mounts_after)} mounts after the swarm is in the table signed by {signer}', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario
@@ -7439,7 +7702,8 @@ def r1_r2_mount_cannot_harm(tmp):
         f.wt('recover', 'a')
         assert git_file.read_text() == pointer and stat.S_IMODE((f.uppers / 'a/upper').stat().st_mode) != 0
         print(f'PASS: R2 (review G1-G3): {len(more)} more attacks and writing a pre-existing alias fail with EPERM; .git intact', flush=True)
-        outcomes = {}
+        outcomes, changed = {}, 0
+        upper = f.uppers / 'a/upper'
         paths = sorted((p for p in A.rglob('*') if p.name != '.git'), key=lambda p: -len(p.parts))
         for p in paths:
             moved = p.with_name(p.name + '.mv')
@@ -7451,20 +7715,27 @@ def r1_r2_mount_cannot_harm(tmp):
                      ('truncate', lambda: os.truncate(p, 0)) if p.is_file() and not p.is_symlink() else None,
                      ('rename', lambda: os.rename(p, moved)),
                      ('unlink-rmdir', lambda: shutil.rmtree(moved) if moved.is_dir() and not moved.is_symlink() else os.unlink(moved))]
-            for call in filter(None, calls):  # only calls that reach the filesystem are counted
+            for call in filter(None, calls):  # calls guarded out above never reach the filesystem
                 name, fn = call
+                was = upper_fingerprint(upper)
                 try:
                     fn()
-                    outcomes[name] = outcomes.get(name, 0) + 1
+                    key = name
                 except OSError as e:
                     key = f'{name}:{E.errorcode.get(e.errno)}'
-                    outcomes[key] = outcomes.get(key, 0) + 1
+                # A call counts as effective only when A's upper differs after it
+                # (a same-owner chown or a truncate of an empty file does not).
+                if upper_fingerprint(upper) != was:
+                    changed += 1
+                    key += ':changed'
+                outcomes[key] = outcomes.get(key, 0) + 1
         subprocess.run(['rm', '-rf', str(A)], capture_output=True)
         after = engine_state(f)
         assert after == before, [i for i in range(4) if after[i] != before[i]]
         assert tree_content(B) == b_view, 'B changed'
         assert git_file.read_text() == pointer and f.git(A, 'checkout', '--', '.') == '' and f.git(A, 'status', '--porcelain') == ''
-        print(f'PASS: R1: {sum(outcomes.values())} destructive calls and an rm -rf through A changed only A\'s upper ({dict(sorted(outcomes.items()))}); layers, objects, registry, refs and B unchanged; git checkout restores A', flush=True)
+        assert changed >= 100, f'R1: only {changed} of {sum(outcomes.values())} calls changed A\'s upper (need >= 100): {outcomes}'
+        print(f'PASS: R1: {sum(outcomes.values())} calls reached the filesystem, {changed} of them changed A\'s upper, and an rm -rf through A changed only A\'s upper ({dict(sorted(outcomes.items()))}); layers, objects, registry, refs and B unchanged; git checkout restores A', flush=True)
     finally:
         f.finish()
 
@@ -7921,7 +8192,9 @@ def trash_bounds_and_safety(tmp):
         assert 'refs/worktree/keep' in ls['wr']['idle'], ls['wr']
         print('PASS: T6: a refs/worktree/* ref to an unsaved commit keeps the worktree', flush=True)
         # T7: a reaper killed while frozen, or while deleting.
-        for n, phase, expect in (('k1', 'reaping-frozen', 'put back'), ('k2', 'reaping-deleting', 'removal completed')):
+        expects = {'reaping-frozen': 'put back', 'reaping-deleting': 'removal completed'}
+        for i, phase in enumerate(kill_points('reap')):
+            n, expect = f'k{i + 1}', expects[phase]
             f.wt('create', n)
             time.sleep(0.5)
             r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=phase), cwd=f.user,
@@ -7985,7 +8258,7 @@ def review_e2_orphan(tmp):
         # E2: the reaper is killed while k is frozen; k is re-created; the
         # frozen upper (holding note.txt) is parked, not put back.
         audit = f.uppers / 'audit.jsonl'
-        for n, kill in (('k', None), ('kp', 'parking')):
+        for n, kill in [('k', None)] + [(f'kp{i}', k) for i, k in enumerate(kill_points('reap-restore'))]:
             f.wt('create', n)
             time.sleep(0.5)
             r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT='reaping-frozen'),
@@ -8664,7 +8937,7 @@ def review_r7_recovery_kill_points(tmp):
     """R7: the daemon killed at every step of the store recovery (record, reset, quota, id) finds the loss again at its next start and finishes: a project with restart: unless-stopped is restored."""
     f = project_fixture(tmp, maintenance_every=1000)
     policy_project(f, 'u', 'unless-stopped')
-    for step in ('record', 'reset', 'quota', 'id'):
+    for step in kill_points('store-recovery'):
         lose_store(f, [f.warm, f.tmp / 'warm-u'])
         proc = subprocess.run(DELEGATED + [f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
                               capture_output=True, text=True, timeout=60)
@@ -9066,9 +9339,8 @@ def review_p1_refused_build_unmarked(tmp):
 
 @scenario
 def review_store_kill_points(tmp):
-    """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every point of STORE_KILL_POINTS end, after only a daemon restart (its recover pass), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
+    """Part 2 review (glm, B2/B3; R4 without a journal): a layer build, dedup and gc killed at every exported store point (journal-points) end, after only a daemon restart (its recover pass), complete: every chain verifies, no .tmp layer directory, staged link or record-less layer is left, no object only the store links, and a worktree reads its files."""
     f = WorktreeFixture(tmp)
-    wt = _wtmod()
     try:
         def cli(op, kill=None, check=True):
             r = subprocess.run([f.bs, 'wtchain', '-config', f.p.config, '-project', f.name, '-op', op, *(['-apply'] if op in ('gc', 'dedup') else [])],
@@ -9123,10 +9395,8 @@ def review_store_kill_points(tmp):
                     c = p.with_name(p.name + '.x')
                     shutil.copy2(p, c)
                     os.rename(c, p)
-        assert set(wt.STORE_KILL_POINTS) == {'store-op-mark', 'store-object', 'build-link', 'build-renamed', 'dedup-created', 'dedup-link',
-                                             'gc-record', 'gc-object'}
         f.wt('create', 'r')
-        for i, point in enumerate(wt.STORE_KILL_POINTS):
+        for i, point in enumerate(kill_points('store')):
             # A new published commit with new content: a build to kill, an
             # old base for gc to drop, layers to make legacy for dedup.
             f.publish_noextend(lambda u: (u / f'k{i}.txt').write_text(f'kill point {point}\n'), f'k{i}')
@@ -9138,6 +9408,7 @@ def review_store_kill_points(tmp):
                 shutil.rmtree(f.layers / 'objects')
                 cli('dedup', kill=point)
             else:
+                assert point.startswith('gc-'), f'no way to reach the exported store point {point}'
                 cli('extend')
                 # A chain of a side commit no worktree uses: a delta layer
                 # and objects only it links, for gc to drop.

@@ -579,6 +579,10 @@ MUTANTS = {
     # X-3: redaction only in free-text fields.
     'x3b_redact_all_fields': ('argv.go', '		if freeText[k] {\n', '		if true {\n', ['explain_redaction_and_history']),
     'x3b_handler_all_fields': ('argv.go', 'h.hide != nil && freeText[a.Key] && ', 'h.hide != nil && ', ['go:TestRedactingHandler']),
+    # R4/I5: journal-points is the export of the kill hooks in the source; R1 counts effective calls.
+    'jp_point_unexported': ('journalpoints.go', '"gc-record", "gc-object")', '"gc-object")', ['r4_journal_points_exported']),
+    'jp_hook_renamed': ('worktree.py', "self.kill_point('dedup-link')", "self.kill_point('dedup-linked')", ['r4_journal_points_exported']),
+    'r1_fixture_shrunk': ('integration_test.py', "key=lambda p: -len(p.parts))", "key=lambda p: -len(p.parts))[:8]", ['r1_r2_mount_cannot_harm']),
 }
 
 

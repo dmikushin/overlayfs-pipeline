@@ -16,7 +16,7 @@ import (
 
 const testHooksBuilt = true
 
-func testHook(name string) string { return os.Getenv("BUILD_SNAPSHOTTER_TEST_" + name) }
+func testHook(name string) string { return os.Getenv(testHookPrefix + name) }
 
 func testHookFile(cfg *Config, name string) string {
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(cfg.path), "test-hooks", name))
@@ -29,3 +29,9 @@ func testHookFile(cfg *Config, name string) string {
 // scrubEnv keeps the environment: the harness drives worktree.py's hooks
 // through it.
 func scrubEnv(env []string) []string { return env }
+
+// testHookPrefix is the daemon's test hook variables' prefix (testHook).
+const testHookPrefix = "BUILD_SNAPSHOTTER_TEST_"
+
+// testHookEnv is the variable of a kill hook, as journal-points prints it.
+func testHookEnv(name string) string { return name }

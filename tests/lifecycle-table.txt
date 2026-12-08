@@ -1,0 +1,24 @@
+# TEMPLATE -- NOT SIGNED. Spec ENGINE-GOALS.md B6: a declarative table of every
+# path and mount the engine may leave behind, signed by a reviewer. Until it is
+# filled and signed, the scenario b6_lifecycle_table fails.
+#
+# How to derive it:
+#   1. Run `integration_test.py BINARY -k b6_lifecycle_table`. It takes a
+#      picture of every engine root of the fixture (backend, state, view, run,
+#      run-control, log, projects, layers, uppers, wt) and of every host mount
+#      whose source or target is below the fixture, before and after a swarm
+#      of agents, and prints each path and mount outside this table.
+#   2. For each, find in the source which component creates it and which
+#      removes it. Write one row per class, never per instance:
+#        PATTERN<TAB>OWNER<TAB>LIFETIME<TAB>RECLAIM
+#      PATTERN   fnmatch glob relative to the fixture root (`*` crosses `/`);
+#                mounts are `mount:<target>` or `mount-from:<source>`
+#      OWNER     the component that creates it (file:function)
+#      LIFETIME  e.g. "while the worktree is registered", "one request"
+#      RECLAIM   the rule and the function that removes it, with its bound
+#      e.g. uppers/*/upper/*<TAB>worktree.py:Client.create<TAB>while registered<TAB>worktree.py:Client.remove
+#   3. A row whose reclaim rule you cannot point to in the code is a B6
+#      defect: report it, do not list it.
+#   4. Sign: replace the empty value below with your name and the date.
+#
+# signed-by:

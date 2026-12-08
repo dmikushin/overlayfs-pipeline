@@ -28,3 +28,9 @@ func scrubEnv(env []string) []string {
 	}
 	return out
 }
+
+// testHookPrefix: a release has no test hooks (see hooks_test_build.go).
+const testHookPrefix = ""
+
+// testHookEnv: a release has no kill hooks; journal-points says so.
+func testHookEnv(string) string { return "none-in-release" }
