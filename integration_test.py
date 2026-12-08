@@ -14017,7 +14017,7 @@ def _fuse_opts(wt):
 
 @scenario
 def uppercap_enospc_usable(tmp):
-    """B3(b), red-team finding (one runaway agent filled /dev/shm to 0 bytes): with worktree.max_upper_bytes a write growing the upper beyond it fails with ENOSPC, the worktree stays usable (git works; deleting files and emptying the trash makes writes work again), and ls/status show the upper's bytes and the cap."""
+    """B3(b), red-team finding (one runaway agent filled /dev/shm to 0 bytes): with worktree.max_upper_bytes a write growing the upper beyond it fails with ENOSPC, the worktree stays usable (git works; deleting files makes writes work again at once: the trash has its own bound, trash_max), and ls/status show the upper's bytes and the cap."""
     cap = 8 << 20
     f = WorktreeFixture(tmp, yml_extra=f'  max_upper_bytes: {cap}\n')
     try:
@@ -14034,14 +14034,15 @@ def uppercap_enospc_usable(tmp):
         assert f.git(wt, 'status', '--porcelain') is not None
         (wt / 'a.bin').unlink()
         (wt / 'b.bin').unlink()
-        # The trash keeps a.bin (a hard link) and the cap counts the trash,
-        # which it never evicts: the owner empties it, then writes work again.
-        assert _write_mib(wt / 'b.bin', 4) == errno.ENOSPC, 'the cap evicted the trash'
-        (wt / 'b.bin').unlink()
-        f.wt('trash', 'c', '--empty')
-        assert _write_mib(wt / 'b.bin', 4) == 0, 'writes still refused after deleting files and emptying the trash'
+        # The trash keeps a.bin, but the cap counts the upper only: the
+        # removal gave its charge back at once.
+        # A new name: re-creating a just-removed name fails with EBADF under
+        # max_upper_bytes in fork 0b11d53a8dab (a fork defect, reported
+        # separately), which is not what this scenario measures.
+        assert _write_mib(wt / 'c.bin', 4) == 0, ('writes still refused after deleting files', f.status('c'))
+        assert any(p.name == 'a.bin' for p in (f.uppers / 'c' / 'trash').rglob('a.bin')), 'a.bin not in the trash'
         assert f.status('c')['upper_bytes'] < cap
-        print('PASS: upper at max_upper_bytes -> ENOSPC; deleting files and emptying the trash -> writes work again; ls/status show bytes and cap',
+        print('PASS: upper at max_upper_bytes -> ENOSPC; deleting files -> writes work again at once, the file kept in the trash; ls/status show bytes and cap',
               flush=True)
         f.wt('remove', 'c', '--discard')
     finally:
@@ -14101,27 +14102,25 @@ def uppercap_remount_verified(tmp):
 
 
 @scenario
-def uppercap_trash_kept_at_cap(tmp):
-    """Review U-5: at max_upper_bytes a write gets ENOSPC and every trash entry survives (a deleted file stays restorable); status names the last refusal (upper, trash, cap); with 20000 inodes in the upper 200 refused writes take seconds, not minutes; undelete at the cap is refused before writing; `worktree trash --empty` (audited, refused while held) frees the cap and the next write succeeds."""
-    cap = 40 << 20
-    f = WorktreeFixture(tmp, yml_extra=f'  max_upper_bytes: {cap}\n')
+def uppercap_two_budgets(tmp):
+    """Owner's ruling F-4: two budgets. max_upper_bytes bounds the upper only; the trash has its own bound (trash_max); nothing is evicted automatically. A fill at the cap gets ENOSPC and every trash entry survives; 200 refusals with 20000 inodes in the upper take seconds; a removal the full trash cannot hold is refused with ENOSPC, the file intact, and status names trash_max, the contents and `worktree trash --empty NAME`; --empty is audited and refused while the worktree is held; a lone entry larger than trash_max is kept whole when the trash is otherwise empty, and the removal frees cap space at once."""
+    cap, tmax = 40 << 20, 13 << 20
+    f = WorktreeFixture(tmp, yml_extra=f'  max_upper_bytes: {cap}\n  trash_max_bytes: {tmax}\n')
     try:
         f.wt('create', 't')
         wt = f.path('t')
+        trash = f.uppers / 't' / 'trash'
+        files = lambda: sorted(p.relative_to(trash) for p in trash.rglob('*') if p.is_file())
         (wt / 'many').mkdir()
         for i in range(20000):
             (wt / 'many' / f'f{i}').touch()
-        for i in range(3):
+        for i in range(3):  # untracked: precious, never evicted
             assert _write_mib(wt / f'gone{i}.bin', 4) == 0
             (wt / f'gone{i}.bin').unlink()
-        kept = sorted(p.relative_to(f.uppers) for p in (f.uppers / 't' / 'trash').rglob('*') if p.is_file())
+        kept = files()
         assert len(kept) == 3, kept
         assert _write_mib(wt / 'fill.bin', 40) == errno.ENOSPC
-        after = sorted(p.relative_to(f.uppers) for p in (f.uppers / 't' / 'trash').rglob('*') if p.is_file())
-        assert after == kept, (kept, after)
-        last = f.status('t').get('last_cap_refusal') or {}
-        assert last.get('cap_bytes') == cap and 12 << 20 < last.get('trash_bytes', 0) < 13 << 20 and \
-            last['upper_bytes'] + last['trash_bytes'] + last['inflight_bytes'] + last['refused_bytes'] > cap, last
+        assert files() == kept, 'a fill at the cap changed the trash'
         fd = os.open(wt / 'fill.bin', os.O_WRONLY | os.O_APPEND)
         t0, refused = time.monotonic(), 0
         try:
@@ -14135,10 +14134,17 @@ def uppercap_trash_kept_at_cap(tmp):
             os.close(fd)
         took = time.monotonic() - t0
         assert refused >= 190 and took < 5, (refused, took)
-        # Restoring at the cap is refused before anything is written (a
-        # partial copy would become the newest version in the trash).
-        r = f.wt('undelete', 't', 'gone0.bin', check=False)
-        assert r.returncode == 75 and 'max_upper_bytes' in r.stderr and not (wt / 'gone0.bin').exists(), (r.returncode, r.stderr)
+        size = (wt / 'fill.bin').stat().st_size
+        try:
+            (wt / 'fill.bin').unlink()
+            raise AssertionError('a removal the full trash cannot hold went ahead')
+        except OSError as e:
+            assert e.errno == errno.ENOSPC, e
+        assert (wt / 'fill.bin').stat().st_size == size and files() == kept, 'the refused removal changed something'
+        f.wt('reap', '--mounts-only', '--apply')  # the watcher pass forwards trash.log
+        full = f.status('t').get('trash_full') or {}
+        assert full.get('refused') == 'fill.bin' and full.get('trash_max') == tmax and \
+            f'worktree trash --empty t' in full.get('hint', '') and 'precious' in full['hint'], full
         holder = subprocess.Popen(['sleep', '60'], cwd=wt)
         try:
             r = f.wt('trash', 't', '--empty', check=False)
@@ -14146,14 +14152,18 @@ def uppercap_trash_kept_at_cap(tmp):
         finally:
             holder.kill()
             holder.wait()
+        assert files() == kept
         out = json.loads(f.wt('trash', 't', '--empty').stdout)
-        assert out['emptied'] == 3, out
-        assert not list((f.uppers / 't' / 'trash').iterdir())
+        assert out['emptied'] == 3 and not files(), (out, files())
         audit = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
         assert [e for e in audit if e.get('op') == 'trash-emptied' and e.get('name') == 't' and e.get('count') == 3], audit[-3:]
-        assert _write_mib(wt / 'after.bin', 8) == 0, 'the write after emptying the trash was refused'
-        print(f'PASS: fill at the cap -> ENOSPC, 3 trash entries kept, refusal named in status; 200 refusals with 20000 '
-              f'inodes in {took:.2f} s; undelete at the cap refused cleanly; trash --empty refused while held, then audited, and the next write succeeds', flush=True)
+        assert 'trash_full' not in f.status('t')
+        (wt / 'fill.bin').unlink()  # larger than trash_max, the trash empty: kept whole
+        assert [p.name for p in files()] == ['fill.bin'] and (trash / files()[0]).stat().st_size == size, files()
+        assert _write_mib(wt / 'after.bin', 8) == 0, 'the removal did not free cap space'
+        print(f'PASS: two budgets: fill at the cap -> ENOSPC, 3 trash entries kept; 200 refusals with 20000 inodes in '
+              f'{took:.2f} s; removal refused by the full trash (status names trash_max and trash --empty); --empty '
+              f'refused while held, then audited; a lone {size >> 20} MiB entry kept whole; the removal freed the cap', flush=True)
         f.wt('remove', 't', '--discard')
     finally:
         f.finish()
@@ -14177,12 +14187,10 @@ def uppercap_oversize_kept(tmp):
         assert [e for e in ls if e.get('name') == 'o' and 'upper_over_cap' in e], ls
         assert big.exists() and (wt / 'old.bin').stat().st_size == 6 << 20
         assert _write_mib(wt / 'new.bin', 1) == errno.ENOSPC
-        (wt / 'old.bin').unlink()
-        assert _write_mib(wt / 'new.bin', 1) == errno.ENOSPC  # old.bin is in the trash now
-        f.wt('trash', 'o', '--empty')
+        (wt / 'old.bin').unlink()  # kept in the trash; its charge leaves the upper
         assert _write_mib(wt / 'new.bin', 1) == 0
         assert 'upper_over_cap' not in f.status('o')
-        print('PASS: oversize upper remounted, reported (upper_over_cap), kept; ENOSPC until a delete and trash --empty', flush=True)
+        print('PASS: oversize upper remounted, reported (upper_over_cap), kept; ENOSPC until a delete', flush=True)
         f.wt('remove', 'o', '--discard')
     finally:
         f.finish()

@@ -915,6 +915,14 @@ MUTANTS = {
     'hy3_status_format_unbounded': ('fsread.go', '\tvar found int\n\terr := fsRead(cfg, cfg.path, "format", cfg.fsTimeout(), &found)\n', '\tfound, err := checkStateFormat(cfg)\n', ['go:TestStateFormatHungBounded']),
     'hy3_gate_load_unbounded': ('storeloss.go', 'boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")", cfg.fsTimeout(), func() (*project, error) { return loadProject(cfg, name) })', 'loadProject(cfg, name)', ['go:TestRuntimeGateHungProjectLoad']),
     'hy3_lost_list_not_pruned': ('maintenance.go', '\tif err := pruneWorktreesLost(cfg); err != nil {', '\tif err := error(nil); err != nil {', ['go:TestMaintenancePrunesWorktreesLost']),
+    # Slice uppercap (red team: one runaway worktree filled /dev/shm to 0 bytes; owner's ruling F-4: two budgets).
+    'uppercap_not_passed': ('worktree.py', "    if max_upper:\n        opts += f',max_upper_bytes={max_upper}'\n", "", ['uppercap_enospc_usable', 'uppercap_oversize_kept']),
+    'uppercap_write_unmetered': ('third_party/fuse-overlayfs/src/overlay.rs', "    let ticket = crate::quota::reserve(growth)?;\n", "    let ticket = crate::quota::reserve(0 * growth)?;\n", ['uppercap_enospc_usable']),
+    'uppercap_leftovers_not_awaited': ('worktree.py', "    if not fuse_mounted(mountpoint):\n        wait_fuse_leftovers(mountpoint)\n", "", ['uppercap_remount_verified']),
+    'uppercap_removal_keeps_charge': ('third_party/fuse-overlayfs/src/overlay.rs', "        crate::quota::release(release);\n\n        // Remove from parent's children", "        let _ = release;\n\n        // Remove from parent's children", ['uppercap_enospc_usable', 'uppercap_two_budgets']),
+    'uppercap_lone_entry_refused': ('third_party/fuse-overlayfs/src/overlay.rs', "k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;", "k.fixed_bytes() + plan.size <= max;", ['uppercap_two_budgets']),
+    'uppercap_no_trash_empty': ('worktree.py', "        for stamp in sorted(os.listdir(top)) if os.path.isdir(top) else []:\n            self.drop_trash_entry(top, stamp)\n", "", ['uppercap_two_budgets']),
+    'uppercap_trash_full_unnamed': ('worktree.py', "                    write_json(os.path.join(self.upper_dir(name), 'trash.refused'), ev)\n", "", ['uppercap_two_budgets']),
 }
 
 

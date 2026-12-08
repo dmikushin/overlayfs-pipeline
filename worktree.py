@@ -4890,7 +4890,7 @@ class Client:
         entry is reported to the mount as expiry reports it."""
         if not self.meta(name) and not os.path.isdir(self.upper_dir(name)):
             raise WtError(f'no worktree {name!r}')
-        held = self.holders(self.wt_path(name))
+        held = self.in_use(self.wt_path(name), self.upper_dir(name))
         if held:
             raise Refusal(f'not emptying the trash of {name}: held by {", ".join(held)}; '
                           'stop them (or leave the worktree) and run it again')
