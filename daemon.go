@@ -280,6 +280,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("daemon: remove stale control socket: %w", err)
 	}
+	killPoint("control-removed")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: control, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("daemon: listen on %s: %w", control, err)
@@ -326,8 +327,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// Journals of destructive actions killed midway (R4) and writeAtomic
 	// temporaries: finished or swept at start and every reap interval.
 	sweepExecDirs(cfg)
-	finishPurges(cfg)
-	sweepAtomicTemps(cfg)
+	recoveryPass(ctx, cfg)
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
 		defer ticker.Stop()
@@ -337,8 +337,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 				return
 			case <-ticker.C:
 				sweepExecDirs(cfg)
-				finishPurges(cfg)
-				sweepAtomicTemps(cfg)
+				recoveryPass(ctx, cfg)
 			}
 		}
 	}()

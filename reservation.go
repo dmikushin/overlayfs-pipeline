@@ -51,6 +51,7 @@ func (t *heldTicket) release() {
 	if t == nil {
 		return
 	}
+	killPoint("ticket-releasing")
 	_ = os.Remove(t.path)
 	t.file.Close()
 }
@@ -92,6 +93,7 @@ func (q ticketQueue) scan() ([]ticket, error) {
 		}
 		if !held {
 			if file != nil {
+				killPoint("ticket-discarding")
 				_ = os.Remove(path)
 				file.Close()
 				logger.Warn("discarded ticket of a dead holder", "queue", q.what, "ticket", seq)
@@ -142,6 +144,7 @@ func (q ticketQueue) enqueue(cfg *Config) (*heldTicket, error) {
 		if err != nil {
 			return err
 		}
+		killPoint("ticket-created")
 		if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 			file.Close()
 			os.Remove(path)
@@ -160,6 +163,7 @@ func (q ticketQueue) write(cfg *Config, t *heldTicket, data string) error {
 		if err := t.file.Truncate(0); err != nil {
 			return err
 		}
+		killPoint("ticket-truncated")
 		_, err := t.file.WriteAt([]byte(data), 0)
 		return err
 	})

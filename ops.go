@@ -98,14 +98,45 @@ func openRotating(cfg *Config) (*os.File, error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		return nil, err
 	}
-	if info, err := os.Stat(cfg.LogFile); err == nil && info.Size() >= cfg.LogMaxBytes {
-		for i := cfg.LogKeep - 1; i >= 1; i-- {
+	// A rotation is journaled by <log>.rotating (R4): one killed midway is
+	// resumed here by the next process, from the gap its renames left,
+	// instead of shifting the kept files a second time.
+	rotating := cfg.LogFile + ".rotating"
+	_, rerr := os.Stat(rotating)
+	resume := rerr == nil
+	if resume {
+		if _, err := os.Stat(cfg.LogFile); errors.Is(err, os.ErrNotExist) {
+			// Killed after the current log moved to .1: done.
+			_ = os.Remove(rotating)
+			resume = false
+		}
+	}
+	if info, err := os.Stat(cfg.LogFile); resume || err == nil && info.Size() >= cfg.LogMaxBytes {
+		if !resume {
+			if err := os.WriteFile(rotating, nil, 0600); err != nil {
+				return nil, err
+			}
+		}
+		// The lowest free slot is where the shift stopped (or none: the
+		// oldest kept file is overwritten, as intended).
+		gap := cfg.LogKeep
+		for i := 1; i < cfg.LogKeep; i++ {
+			if _, err := os.Stat(fmt.Sprintf("%s.%d", cfg.LogFile, i)); errors.Is(err, os.ErrNotExist) {
+				gap = i
+				break
+			}
+		}
+		for i := gap - 1; i >= 1; i-- {
 			_ = os.Rename(fmt.Sprintf("%s.%d", cfg.LogFile, i), fmt.Sprintf("%s.%d", cfg.LogFile, i+1))
 		}
+		// Here a rerun without the journal would shift the kept files again
+		// and lose one more.
+		killPoint("log-rotating")
 		if err := os.Rename(cfg.LogFile, cfg.LogFile+".1"); err != nil {
 			return nil, err
 		}
 		_ = os.Remove(fmt.Sprintf("%s.%d", cfg.LogFile, cfg.LogKeep+1))
+		_ = os.Remove(rotating)
 	}
 	return os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 }
@@ -290,6 +321,7 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	killPoint("atomic-temp")
+	killPoint("atomic-temp:" + filepath.Base(path))
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}

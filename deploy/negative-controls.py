@@ -423,8 +423,21 @@ MUTANTS = {
     # R4 daemon slice: kill points of writeStoreID, down -purge, writeAtomic finished by the automatic passes.
     'r4d_store_id_unfinished': ('storeloss.go', "\tif err := finishStoreID(cfg); err != nil {\n\t\treturn err\n\t}\n", "", ['review_r4_daemon_kill_points']),
     'r4d_purge_not_journaled': ('compose.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil {", ['review_r4_daemon_kill_points']),
-    'r4d_purge_not_finished_at_start': ('daemon.go', "\tsweepExecDirs(cfg)\n\tfinishPurges(cfg)\n", "\tsweepExecDirs(cfg)\n", ['review_r4_daemon_kill_points']),
-    'r4d_atomic_temps_kept': ('daemon.go', "\tfinishPurges(cfg)\n\tsweepAtomicTemps(cfg)\n\tgo func() {", "\tfinishPurges(cfg)\n\tgo func() {", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_finished': ('journal.go', "\tfinishPurges(cfg)\n\tfinishUps(cfg)\n", "\tfinishUps(cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_maintenance_round']),
+    'r4d_atomic_temps_kept': ('journal.go', "\tsweepAtomicTemps(cfg)\n}", "}", ['review_r4_daemon_kill_points', 'review_r4_store_kill_points']),
+    'r4d_round_not_periodic': ('daemon.go', "\t\t\t\tsweepExecDirs(cfg)\n\t\t\t\trecoveryPass(ctx, cfg)", "\t\t\t\tsweepExecDirs(cfg)", ['review_r4_maintenance_round']),
+    'r4d_purge_round_unlocked': ('journal.go', "\tlock, err := upLock(cfg, name, \"finishing a purge\")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n", "", ['review_r4_maintenance_round']),
+    'r4d_up_not_rolled_back': ('journal.go', "\tfinishUps(cfg)\n\tfinishReleases", "\tfinishReleases", ['review_r4_project_kill_points']),
+    'r4d_up_not_journaled': ('compose.go', "\t\tjournal, jerr := beginUpJournal(cfg, spec.Project)", "\t\tjournal, jerr := (*os.File)(nil), error(nil)", ['review_r4_project_kill_points']),
+    'r4d_release_not_finished': ('journal.go', "\tfinishReleases(ctx, cfg)\n", "", ['review_r4_project_kill_points']),
+    'r4d_train_not_reconciled': ('journal.go', "\treconcileTrains(cfg)\n", "", ['review_r4_project_kill_points']),
+    'r4d_pins_not_finished': ('journal.go', "\tfinishPinCollections(cfg)\n", "", ['review_r4_pins_kill_points']),
+    'r4d_pins_marker_ignored': ('modules.go', "\t\tchanged := merr == nil\n", "\t\tchanged := merr == nil && false\n", ['review_r4_pins_kill_points']),
+    'r4d_used_refs_unpinned': ('modules.go', "\t\t\t\t\tpins[oid] = time.Now().Unix()\n\t\t\t\t\tchanged = true\n", "", ['review_r4_pins_kill_points']),
+    'r4d_rejections_kept': ('journal.go', "\tsweepRejections(cfg)\n", "", ['review_r4_rejection_and_log_kill_points']),
+    'r4d_log_rotation_unjournaled': ('ops.go', "\tresume := rerr == nil\n", "\tresume := rerr == nil && false\n", ['review_r4_rejection_and_log_kill_points']),
+    'r4d_queues_not_scanned': ('journal.go', "\tscanQueues(cfg)\n", "", ['review_r4_store_kill_points']),
+    'r4d_mount_points_kept': ('journal.go', "\tsweepMountPoints(cfg)\n", "", ['review_r4_store_kill_points']),
 }
 
 

@@ -544,12 +544,14 @@ func (l *lander) keepRejection(base, candidate string, verdict error) (string, e
 	if err := os.WriteFile(name+".tmp", body, 0640); err != nil {
 		return "", err
 	}
+	killPoint("rejection-tmp")
 	if err := os.Rename(name+".tmp", name); err != nil {
 		return "", err
 	}
 	logs, _ := filepath.Glob(filepath.Join(dir, "*.log"))
 	sort.Strings(logs)
 	for len(logs) > l.cfg.verifyLogKeep() {
+		killPoint("rejection-evicting")
 		_ = os.Remove(logs[0])
 		logs = logs[1:]
 	}

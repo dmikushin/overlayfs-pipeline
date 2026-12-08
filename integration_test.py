@@ -7604,6 +7604,355 @@ def review_r4_daemon_kill_points(tmp):
     f.d.stop()
 
 
+KILL_AT, KILL_ONCE = 'BUILD_SNAPSHOTTER_TEST_KILL_AT', 'BUILD_SNAPSHOTTER_TEST_KILL_ONCE'
+
+
+def r4_once(f, point):
+    """A fresh KILL_ONCE directory for POINT; returns (env, reached)."""
+    d = f.tmp / ('kill-' + re.sub(r'[^A-Za-z0-9.-]', '_', point) + f'-{time.monotonic_ns()}')
+    d.mkdir()
+    return {KILL_AT: point, KILL_ONCE: str(d)}, (lambda: any(d.iterdir()))
+
+
+def r4_daemon_killing(f, point):
+    """Restart the daemon so its requests die at POINT once; returns reached()."""
+    env, reached = r4_once(f, point)
+    f.d.stop()
+    restart_daemon(f, env)
+    return reached
+
+
+def r4_restart(f):
+    """The automatic passes only: a plain daemon start (its recovery pass) and its reap ticks."""
+    if f.d.proc.poll() is None:
+        f.d.stop()
+    restart_daemon(f)
+
+
+def r4_cli(f, point, *args):
+    """Operator command ARGS killed at POINT (asserted)."""
+    env, reached = r4_once(f, point)
+    r = subprocess.run([f.bs, args[0], '-config', f.p.config, *args[1:]], env=dict(f.p.env, **env), capture_output=True, text=True)
+    assert r.returncode == -9 and reached(), (point, r.returncode, r.stderr[-400:])
+
+
+def r4_backdate_temps(f, *dirs):
+    old = time.time() - 120
+    for d in dirs:
+        for x in Path(d).rglob('.*'):
+            if x.is_file() and re.fullmatch(r'\..+-\d+', x.name):
+                os.utime(x, (old, old))
+
+
+def r4_temps(*dirs):
+    return [x for d in dirs if Path(d).is_dir() for x in Path(d).rglob('.*') if x.is_file() and re.fullmatch(r'\..+-\d+', x.name)]
+
+
+def r4_store_verifies(f):
+    s = f.p.status()
+    assert s['backend_dirs'] == s['records'], s
+
+
+@scenario
+def review_r4_maintenance_round(tmp):
+    """R4: with the daemon running (no restart), a killed down -purge is finished by its maintenance round; a round that
+    finds the up lock held by an up leaves the purge to that up; an up during the round's purge ends with 75 naming it."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    projects = f.projects
+    gone = lambda: not [x for x in (projects / 'p.git', projects / 'p.json', projects / 'p.claim', f.p.state / 'purges' / 'p.json') if x.exists()]
+    up_p = lambda: f.d.client('up', '-f', str(f.tmp / 'p.yml'), '--source', str(f.tmp / 'src-p'))
+    good(f.d.client('down', 'p'))
+    r4_cli(f, 'purge-removing', 'down', '-project', 'p', '-purge')
+    pid = f.d.proc.pid
+    wait_for(gone, 'the maintenance round did not finish the killed purge', 10)
+    assert f.d.proc.pid == pid and f.d.proc.poll() is None
+    good(up_p())
+    print('PASS: a down -purge killed midway is finished by a maintenance round of the running daemon', flush=True)
+
+    # The round holds the up lock while it purges: an up meanwhile ends at once (75), naming it.
+    pause = f.tmp / 'pause-purge'
+    pause.mkdir()
+    f.d.stop()
+    restart_daemon(f, pause_env(pause, 'purge-finishing'))
+    good(f.d.client('down', 'p'))
+    r4_cli(f, 'purge-journaled', 'down', '-project', 'p', '-purge')
+    wait_for(lambda: reached(pause, 'purge-finishing'), 'the round did not reach the purge', 10)
+    r = up_p()
+    assert r.returncode == 75 and 'finishing a purge' in r.stderr, (r.returncode, r.stderr[-300:])
+    assert (f.p.state / 'purges' / 'p.json').exists()
+    release(pause, 'purge-finishing')
+    wait_for(gone, 'the round did not finish the purge after its pause', 10)
+    good(up_p())
+    print('PASS: an up during the round\'s purge ends with 75 "finishing a purge"; the purge then completes and up works', flush=True)
+
+    # An up holding the lock first: rounds leave the journal to it, and the up finishes the purge itself.
+    pause2 = f.tmp / 'pause-up'
+    pause2.mkdir()
+    f.d.stop()
+    restart_daemon(f, pause_env(pause2, 'up-purging'))
+    good(f.d.client('down', 'p'))
+    up = f.d.client('up', '-f', str(f.tmp / 'p.yml'), '--source', str(f.tmp / 'src-p'), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    servers.append(up)
+    wait_for(lambda: reached(pause2, 'up-purging'), 'the up did not reach its purge', 20)
+    # A killed purge's journal appears while the up holds the lock (written as down -purge writes it: the rounds of a
+    # running daemon would otherwise finish a killed purge before the up can take the lock).
+    journal = f.p.state / 'purges' / 'p.json'
+    journal.parent.mkdir(exist_ok=True)
+    journal.write_text(json.dumps({'project': 'p', 'paths': [str(projects / x) for x in ('p.git', 'p.json', 'p.modules', 'p.live', 'p.claim')]
+                                   + [str(f.p.state / 'locks' / 'train-p.closed')]}) + '\n')
+    time.sleep(2.5)  # two reap rounds while the up holds the lock
+    assert journal.exists() and (projects / 'p.git').exists(), 'a round purged under an up that holds the lock'
+    release(pause2, 'up-purging')
+    out, err = up.communicate(timeout=120)
+    assert up.returncode == 0, err[-400:]
+    assert not journal.exists() and (projects / 'p.json').exists()
+    print('PASS: rounds during an up that holds the lock leave the purge to it; the up finishes the purge and comes up', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r4_project_kill_points(tmp):
+    """R4: up (new project and existing), claim, createCanonical, down and its release killed at each exported point end,
+    after a daemon restart and one round, in one terminal state: a new project rolled back (name free, up works again);
+    an existing one with its train flag agreeing with its record; a killed down's release finished."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    projects = f.projects
+    for i, point in enumerate(('up-journaled', 'up-canonical', 'canonical-staged', 'atomic-temp:n4.claim')):
+        name = f'n{i + 1}' if point != 'atomic-temp:n4.claim' else 'n4'
+        src = f.source(name)
+        file, _ = f.yml(name)
+        reached = r4_daemon_killing(f, point)
+        r = f.d.client('up', '-f', str(file), '--source', str(src))
+        assert r.returncode != 0 and reached(), (point, r.returncode, r.stderr[-300:])
+        r4_backdate_temps(f, projects)
+        r4_restart(f)
+        left = lambda: [x for x in (projects / f'{name}.git', projects / f'{name}.git.new', projects / f'{name}.claim',
+                                    projects / f'{name}.json', f.p.state / 'ups' / f'{name}.json') if x.exists()] + r4_temps(projects)
+        wait_for(lambda: not left(), f'{point}: not rolled back: {left()}', 10)
+        good(f.d.client('up', '-f', str(file), '--source', str(src)))
+        print(f'PASS: up of a new project killed at {point}: rolled back by the automatic passes; up works again', flush=True)
+    closed = f.p.state / 'locks' / 'train-p.closed'
+    good(f.d.client('down', 'p'))
+    reached = r4_daemon_killing(f, 'up-state-saved')
+    r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
+    assert r.returncode != 0 and reached(), r.stderr[-300:]
+    assert closed.exists()
+    r4_restart(f)
+    wait_for(lambda: not closed.exists(), 'up-state-saved: the train stayed closed', 10)
+    good(f.run_land(f.side('src/a.c', 'after up kill\n', 'after up kill'), 'src/a.c'))
+    print('PASS: up killed after its record: the round opens the train; a landing publishes', flush=True)
+    reached = r4_daemon_killing(f, 'down-state-saved')
+    r = f.d.client('down', 'p')
+    assert r.returncode != 0 and reached() and not closed.exists(), r.stderr[-300:]
+    r4_restart(f)
+    wait_for(closed.exists, 'down-state-saved: the train of a down project stayed open', 10)
+    r = f.run_land(f.side('src/a.c', 'while down\n', 'while down'), 'src/a.c')
+    assert r.returncode == 75 and 'down' in r.stderr, (r.returncode, r.stderr[-300:])
+    print('PASS: down killed after its record: the round closes the train; a landing ends with 75', flush=True)
+    good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
+    good(f.run_land(f.side('src/b.c', 'more\n', 'more'), 'src/b.c'))
+    reached = r4_daemon_killing(f, 'down-released-one')
+    r = f.d.client('down', 'p')
+    assert r.returncode != 0 and reached(), r.stderr[-300:]
+    assert (f.p.state / 'releases' / 'p').exists()
+    r4_restart(f)
+    mine = lambda: [n for n in f.p.names() if n.startswith('p.') or n.startswith('flat-p.')]
+    wait_for(lambda: not (f.p.state / 'releases' / 'p').exists() and not mine(), f'down-released-one: release not finished: {mine()}', 15)
+    assert closed.exists()
+    r4_store_verifies(f)
+    print('PASS: down killed while releasing: the round releases the rest; the store verifies', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r4_store_kill_points(tmp):
+    """R4: the daemon's control socket, sweep, remove, builds, the publication queue and single-file records killed at each
+    exported point end, after a daemon restart and one round, with no ticket, mount point, temporary or stale lease left
+    and a store whose records match its directories."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    env, reached = r4_once(f, 'control-removed')
+    f.d.stop()
+    proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, **env), capture_output=True, text=True)
+    assert proc.returncode == -9 and reached(), proc.stderr[-300:]
+    restart_daemon(f)
+    print('PASS: daemon killed after removing its stale socket: the next start listens', flush=True)
+
+    for name in ('x1', 'x2', 'x3'):
+        good(f.p.build('true', '-commit', name))
+    r4_cli(f, 'sweep-removed', 'sweep', '-apply')
+    r4_restart(f)
+    r4_store_verifies(f)
+    print('PASS: sweep killed after a removal: records match directories after the restart', flush=True)
+    good(f.p.build('true', '-commit', 'y'))
+    r4_cli(f, 'remove-snapshot-removed', 'remove', '-apply', 'y')
+    r4_restart(f)
+    assert 'y' not in f.p.names()
+    r4_store_verifies(f)
+    print('PASS: remove killed after the snapshot went: removed; the store verifies', flush=True)
+
+    queue = f.p.state / 'locks' / 'publication.queue'
+    tickets = lambda: sorted(queue.glob('*.ticket')) if queue.is_dir() else []
+    for point in ('ticket-created', 'ticket-releasing', 'atomic-temp:next', 'atomic-temp:admissions', 'build-lease-left'):
+        r4_cli(f, point, 'run', '-publish', '--', 'true')
+        r4_backdate_temps(f, f.p.state)
+        old = time.time() - 120
+        for lease in (f.p.state / 'leases').glob('*.lease'):
+            os.utime(lease, (old, old))
+        r4_restart(f)
+        mnt = f.p.state / 'mnt'
+        wait_for(lambda: not tickets() and not r4_temps(f.p.state) and not (mnt.is_dir() and any(mnt.iterdir())),
+                 f'{point}: left {tickets()} {r4_temps(f.p.state)} {list(mnt.iterdir()) if mnt.is_dir() else []}', 10)
+        wait_for(lambda: not [l for l in (f.p.state / 'leases').glob('build-*')], f'{point}: build lease left', 10)
+        good(f.p.build('true', '-publish'))
+        r4_store_verifies(f)
+        print(f'PASS: run -publish killed at {point}: no ticket, temporary, mount point or lease left; a publication works', flush=True)
+    # A dead ticket, and the daemon itself killed while its round discards it.
+    r4_cli(f, 'ticket-created', 'run', '-publish', '--', 'true')
+    assert tickets()
+    env, reached = r4_once(f, 'ticket-discarding')
+    f.d.stop()
+    proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, **env), capture_output=True, text=True)
+    assert proc.returncode == -9 and reached(), proc.stderr[-300:]
+    restart_daemon(f)
+    wait_for(lambda: not tickets(), f'ticket-discarding: {tickets()}', 10)
+    print('PASS: the round killed while discarding a dead ticket: the next start discards it', flush=True)
+    reached = r4_daemon_killing(f, 'ticket-truncated')
+    r = f.run_land(f.side('src/a.c', 'ticket\n', 'ticket'), 'src/a.c')
+    assert r.returncode != 0 and reached(), r.stderr[-300:]
+    r4_restart(f)
+    train = f.p.state / 'locks' / 'train-p.queue'
+    wait_for(lambda: not list(train.glob('*.ticket')), 'ticket-truncated: train ticket left', 10)
+    good(f.run_land(f.side('src/a.c', 'ticket2\n', 'ticket2'), 'src/a.c'))
+    print('PASS: a landing killed after truncating its ticket: the round discards it; the next landing publishes', flush=True)
+    f.d.stop()
+    env, reached = r4_once(f, 'atomic-temp:p.json')
+    proc = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, **env), stderr=subprocess.DEVNULL)
+    proc.wait(60)
+    assert proc.returncode == -9 and reached(), proc.returncode
+    r4_backdate_temps(f, f.p.state)
+    restart_daemon(f)
+    wait_for(lambda: not r4_temps(f.p.state), f'runtime record temporary left: {r4_temps(f.p.state)}', 10)
+    json.loads((f.p.state / 'runtime' / 'p.json').read_text())
+    print('PASS: the daemon killed writing a runtime record: the temporary is swept, the record parses', flush=True)
+    good(f.p.build('true', '-commit', 'z'))
+    for point, args in (('atomic-temp:head', ('run', '-publish', '--', 'true')),
+                        ('atomic-temp:maintenance.stamp', ('sweep', '-apply')),
+                        ('transient-close', ('archive', '-o', str(f.tmp / 'z.tar'), 'z'))):
+        r4_cli(f, point, *args)
+        r4_backdate_temps(f, f.p.state)
+        old = time.time() - 120
+        for lease in (f.p.state / 'leases').glob('*.lease'):
+            os.utime(lease, (old, old))
+        r4_restart(f)
+        mnt = f.p.state / 'mnt'
+        wait_for(lambda: not r4_temps(f.p.state) and not (mnt.is_dir() and any(mnt.iterdir()))
+                 and not list((f.p.state / 'leases').glob('arch-*')),
+                 f'{point}: {r4_temps(f.p.state)} {list(mnt.iterdir()) if mnt.is_dir() else []}', 10)
+        r4_store_verifies(f)
+        print(f'PASS: {args[0]} killed at {point}: no temporary, mount point or lease left; the store verifies', flush=True)
+    stale = f.p.state / 'leases' / 'gone-0123.lease'
+    stale.write_text('')
+    r4_cli(f, 'prune-lease-removed', 'sweep', '-apply')
+    r4_restart(f)
+    assert not stale.exists()
+    r4_store_verifies(f)
+    print('PASS: sweep killed after pruning a lease: pruned; the store verifies', flush=True)
+    live = f.projects / 'p.live'
+    live.mkdir(exist_ok=True)
+    (live / 'landing-dead').write_text(f.main() + '\n')
+    r4_cli(f, 'live-marker-removed', 'sweep', '-apply')
+    r4_restart(f)
+    assert not (live / 'landing-dead').exists()
+    print('PASS: pin collection killed after dropping a dead landing marker: dropped', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r4_pins_kill_points(tmp):
+    """R4: pin collection and submodule receive killed at each exported point are finished by the daemon's round: no
+    collection marker, no pin without its ref, no ref without its pin, only the published tip's submodule commit kept."""
+    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1, reap_interval=1)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    mirror = f.projects / 'sm.modules' / 'lib.git'
+    n = [1]
+
+    def bump(times=2):
+        for _ in range(times):
+            n[0] += 1
+            (src / 'lib' / 'lib.txt').write_text(f'lib{n[0]}\n')
+            git(src / 'lib', 'commit', '-qam', f'lib{n[0]}')
+            git(src, 'commit', '-qam', f'bump lib {n[0]}')
+            good(f.d.client('land', '-project', 'sm', 'HEAD', cwd=src))
+
+    def settled():
+        refs = set(f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split())
+        pins = set(json.loads((mirror / 'pipeline-pins.json').read_text())) if (mirror / 'pipeline-pins.json').exists() else set()
+        tip = f.git(f.projects / 'sm.git', 'rev-parse', 'refs/heads/published:lib')
+        return not (mirror / 'pins.collecting').exists() and refs == pins == {tip}, (refs, pins, tip)
+
+    for point in ('pins-collecting', 'pins-ref-dropped', 'pins-written', 'atomic-temp:pipeline-pins.json'):
+        bump()
+        time.sleep(2)
+        r4_cli(f, point, 'sweep', '-apply')
+        r4_backdate_temps(f, mirror)
+        r4_restart(f)
+        wait_for(lambda: settled()[0] and not r4_temps(mirror), f'{point}: {settled()[1]} {r4_temps(mirror)}', 20)
+        print(f'PASS: pin collection killed at {point}: the round finished it (refs == pins == the tip\'s)', flush=True)
+    bump(1)
+    time.sleep(2)
+    good(f.p.cli('sweep', '-apply'))
+    reached = r4_daemon_killing(f, 'modules-ref-created')
+    n[0] += 1
+    (src / 'lib' / 'lib.txt').write_text(f'lib{n[0]}\n')
+    git(src / 'lib', 'commit', '-qam', f'lib{n[0]}')
+    git(src, 'commit', '-qam', f'bump lib {n[0]}')
+    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    assert r.returncode != 0 and reached(), r.stderr[-300:]
+    r4_restart(f)
+    wait_for(lambda: settled()[0], f'modules-ref-created: {settled()[1]}', 20)
+    print('PASS: a receive killed between its ref and its pin: the round collects the unpinned ref', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r4_rejection_and_log_kill_points(tmp):
+    """R4: a rejection record killed before its rename or while evicting, and an audit-log rotation killed after its
+    shifts, end in one terminal state: no temporary, verify_log_keep files, and every rotated log kept exactly once."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1, verify_log_keep=1)
+    rejected = f.projects / 'p.rejected'
+    r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad0'), 'src/b.c')
+    assert r.returncode == 1, r.stderr[-300:]
+    for point in ('rejection-tmp', 'rejection-evicting'):
+        reached = r4_daemon_killing(f, point)
+        r = f.run_land(f.side('src/b.c', 'BROKEN\n', point), 'src/b.c')
+        assert r.returncode != 0 and reached(), (point, r.stderr[-300:])
+        old = time.time() - 120
+        for x in rejected.glob('*.tmp'):
+            os.utime(x, (old, old))
+        r4_restart(f)
+        wait_for(lambda: not list(rejected.glob('*.tmp')) and len(list(rejected.glob('*.log'))) == 1,
+                 f'{point}: {sorted(x.name for x in rejected.iterdir())}', 10)
+        print(f'PASS: rejection record killed at {point}: no temporary, verify_log_keep=1 file kept', flush=True)
+    f.d.stop()
+    p = Pipeline(Path(tmp) / 'rot', log_max_bytes=4096, log_keep=3)
+    log = p.log
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text('CURRENT\n' + 'x' * 5000)
+    Path(f'{log}.1').write_text('ONE\n')
+    Path(f'{log}.2').write_text('TWO\n')
+    Path(f'{log}.3').write_text('THREE\n')
+    env, reached = r4_once(f, 'log-rotating')
+    r = subprocess.run([binary, 'resume', '-config', p.config], env=dict(p.env, **env), capture_output=True, text=True)
+    assert r.returncode == -9 and reached(), r.stderr[-300:]
+    good(p.cli('resume'))
+    got = [Path(f'{log}.{i}').read_text().splitlines()[0] for i in (1, 2, 3)]
+    assert got == ['CURRENT', 'ONE', 'TWO'], got
+    assert not Path(f'{log}.rotating').exists()
+    print('PASS: audit-log rotation killed after its shifts: the next process finishes it without shifting again', flush=True)
+
+
 @scenario
 def review_r7_quota_fails_closed(tmp):
     """B9: with user_quota=required and a configured quota_bytes, a quota that reads no limit (as a reboot leaves tmpfs) fails closed: admission ends with 75 naming quota_bytes; the daemon still starts."""
