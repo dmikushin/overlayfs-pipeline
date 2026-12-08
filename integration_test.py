@@ -7090,9 +7090,14 @@ def review_trash_c_expiry_accounted(tmp):
         f.wt('create', 'c')
         w = f.path('c')
         (w / 'keep.txt').write_text('work in the upper\n')
-        for i in range(3):
-            (w / f'old{i}').write_bytes(b'o' * (5 << 20))
-            os.remove(w / f'old{i}')
+        olds = [f'old{i}' for i in range(3)]
+        for rel in olds:
+            (w / rel).write_text('committed\n')
+        f.git(w, 'add', *olds)
+        f.git(w, 'commit', '-qm', 'olds')
+        for rel in olds:  # tracked changed: never evictable, only expiry frees them
+            (w / rel).write_bytes(b'o' * (5 << 20))
+            os.remove(w / rel)
         time.sleep(1.2)  # trash_hours 0.0003 = 1.08 s
         f.wt('reap', '--apply')
         trash = f.uppers / 'c/trash'
