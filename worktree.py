@@ -2460,8 +2460,8 @@ class Client:
 
     def forward_evictions(self, name):
         """Evictions the mount made to stay within trash_max (its trash.log):
-        recorded in the service's log (the record) and the caller's audit log,
-        then the log is cleared."""
+        recorded in the service's log (the record) and the caller's audit log;
+        refusals (ENOSPC) only in the audit log; then the log is cleared."""
         log = os.path.join(self.upper_dir(name), 'trash.log')
         if not os.path.exists(log):
             return
@@ -2469,6 +2469,11 @@ class Client:
             try:
                 ev = json.loads(line)
             except ValueError:
+                continue
+            if 'evicted' not in ev:
+                # A removal the mount refused (ENOSPC, the trash full of
+                # precious entries): the caller's record, not an eviction.
+                self.audit('trash-refused' if 'refused' in ev else 'trash-log', name=name, **ev)
                 continue
             self.audit('trash-evicted', name=name, **ev)
             try:
