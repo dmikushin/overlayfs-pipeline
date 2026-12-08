@@ -143,6 +143,8 @@ if [[ ${1:-} == --exec ]]; then
         tip=$(git -C "$repo" rev-parse --verify "$ref")
         generation=$("$bs" generation -project "$OVERLAY_LAND_PROJECT")
     fi
+    # A verification folder: each cache volume gets a private upper (isolation.go).
+    export OVERLAY_LAND_CACHES_PRIVATE=1
     exec "$bs" pin "$generation" -- "$bs" run -generation "$generation" -- bash -euc '
         path=$1 repo=$2 tip=$3 tar_out=$4
         shift 4
@@ -269,6 +271,10 @@ if [[ ${1:-} == --phase ]]; then
         # `pin`, which passes it on to `run`, which then removes its active
         # snapshot. The build's output goes to stderr: stdout carries only
         # the published OID.
+        # A verification folder: each cache volume is a read-only lower with a
+        # private upper, so the build writes its cache and no candidate's build
+        # writes an entry a later verdict reads (isolation.go).
+        export OVERLAY_LAND_CACHES_PRIVATE=1
         "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
             path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6 rejected=$7 hook_mode=$8 hook_oid=$9
             shift 9

@@ -712,6 +712,9 @@ def release_dir(tmp):
     for src in (binary, here / 'overlay-land.sh', here / 'worktree.py', here / 'worktree_holders.py', here / 'folder_rechain.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
+    # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
+    (release / 'fuse-overlayfs').write_bytes((binary.parent / 'fuse-overlayfs').read_bytes())
+    (release / 'fuse-overlayfs').chmod(0o755)
     return release / binary.name
 
 
@@ -1508,17 +1511,24 @@ def review_r4_seed_sandbox(tmp):
     gate = f.io('slow') / 'cfggate'
     src = f.source('slow', seed_extra=f'mktemp {f.io("slow")}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
     file, path = f.yml('slow')
-    ups = [f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-           for _ in range(2)]
+    up = lambda: f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    # The refusal meant here is the up lock's (compose.go: the journal is held, and the probe of the up lock names what
+    # holds the project, since when and its pid: "bringing up since"; red team 2). The second up is started once the
+    # first is seeding, i.e. holds both. Started at the same moment, the second could meet the first between its
+    # journal and its up lock: the probe then succeeds and the journal's own refusal is returned ("another up is
+    # running (journal ...)", journal.go beginUpJournal), also 75 at once; which of the two it got was a race (failed
+    # 3/3 on slice-folder-s4, 2/3 on its base). Mutant uplock_unnamed (the journal's refusal always) fails this.
+    winner = up()
     try:
-        # One up seeds; the other ends with 75 at once naming it (red team 2).
-        wait_for(lambda: any(u.poll() is not None for u in ups), 'the second up waited', 30)
-        refused = [u for u in ups if u.poll() is not None]
-        assert len(refused) == 1 and refused[0].returncode == 75 and 'bringing up since' in refused[0].stderr.read(), [u.returncode for u in refused]
-        wait_for(lambda: list(f.io('slow').glob('cfg.*')), 'no up started its seed', 30)
+        wait_for(lambda: list(f.io('slow').glob('cfg.*')) or winner.poll() is not None, 'no up started its seed', 30)
+        assert winner.poll() is None, winner.stderr.read()
+        second = up()
+        # One up seeds; the other ends with 75 at once naming it.
+        wait_for(lambda: second.poll() is not None, 'the second up waited', 30)
+        err = second.stderr.read()
+        assert second.returncode == 75 and 'bringing up since' in err and 'pid' in err and winner.poll() is None, (second.returncode, err[-600:])
     finally:
         gate.touch()
-    winner = [u for u in ups if u not in refused][0]
     assert winner.wait(60) == 0, winner.stderr.read()
     assert len(list(f.io('slow').glob('cfg.*'))) == 1
     print('PASS: R4 the seed runs in the sandbox (state invisible); of two concurrent ups of one project one seeds, the other ends with 75 naming it', flush=True)
@@ -3437,10 +3447,14 @@ def review_p2_caches(tmp):
     file.write_text(project_yml('p', f.warm, f'  caches:\n    ccache: {cache}\n'))
     good(f.d.client('up', '-f', str(file)))
     assert cache.is_dir() and cache.stat().st_mode & 0o777 == 0o700, cache
-    f.exec_out(f'echo one >> {cache}/hits')
+    # S4 (design C6, A8): exec and verify run in verification folders, which bind the cache volumes read-only; the
+    # entries a seed (or the operator) wrote outlive snapshots and landings.
+    (cache / 'hits').write_text('one\n')
     good(f.run_land(f.side('src/a.c', 'cached\n', 'cached'), 'src/a.c'))
-    out = f.exec_out(f'echo two >> {cache}/hits; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
-    assert (out / 'hits').read_text() == 'one\ntwo\n', (out / 'hits').read_text()
+    # An exec writes its cache volume through a private upper: it sees its write, the shared volume does not change.
+    out = f.exec_out(f'{{ echo two >> {cache}/hits && echo wrote || echo denied; }} > "$OVERLAY_LAND_OUT/w" 2>/dev/null; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
+    assert (out / 'hits').read_text() == 'one\ntwo\n' and (out / 'w').read_text().strip() == 'wrote', ((out / 'hits').read_text(), (out / 'w').read_text())
+    assert (cache / 'hits').read_text() == 'one\n', (cache / 'hits').read_text()
     f.add_project('q')
     out = f.tmp / 'q-view'
     good(f.d.client('exec', '-project', 'q', '-o', str(out), '--', 'sh', '-c',
@@ -3455,7 +3469,7 @@ def review_p2_caches(tmp):
     assert (cache / 'hits').exists(), 'down without -purge removed the cache'
     good(f.p.cli('down', '-project', 'p', '-purge'))
     assert not cache.exists(), 'down -purge left the cache'
-    print('PASS: P2 cache volumes persist across snapshots and landings, are invisible to other projects, validated, removed only by down -purge', flush=True)
+    print('PASS: P2 cache volumes persist across snapshots and landings, exec writes them privately, invisible to other projects, validated, removed only by down -purge', flush=True)
     f.d.stop()
 
 
@@ -8493,7 +8507,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-stray': 'review_r4_client_settle_kills',
                 'client-recover': 'review_r4_client_settle_kills',
                 'folder-rechain': 'folder_rechain_kill_points',
-                'folder-create': 'folder_create_kill_points'}
+                'folder-create': 'folder_create_kill_points',
+                'verify-folder': 's4_verify_kill_points'}
 
 
 def journal_points():
@@ -14515,6 +14530,219 @@ def review_b9_quota_mount_precondition(tmp):
     assert json.loads(r.stdout)['quota'] == f'not enforced, {p.backend} has no usrquota', r.stdout
     print('PASS: status shows the quota state: a limit, or "not enforced, <mount> has no usrquota"', flush=True)
     p.stop()
+
+
+# ------------------------------------------------- S4: verification folders (design/one-folder.md section 3)
+FORK_LAYERS = '/.overlayfs-pipeline/layers'
+
+
+def fork_daemons(f):
+    """Pids of fork daemons serving a verification folder of fixture F: their -o names the minimal root's layer directory,
+    their environment the fixture's config (scenarios run in parallel)."""
+    mine = []
+    for pid in processes_mentioning(FORK_LAYERS):
+        try:
+            if str(f.p.config).encode() in Path(f'/proc/{pid}/environ').read_bytes():
+                mine.append(pid)
+        except OSError:
+            pass
+    return mine
+
+
+def fuse_mounts_under(root):
+    """FUSE mount points below ROOT in this namespace."""
+    out = []
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        left, right = line.split(' - ', 1)
+        if right.startswith('fuse') and left.split()[4].startswith(str(root)):
+            out.append(left.split()[4])
+    return out
+
+
+S4_PROBE = ('{ awk -v p="$PWD" \'$5 == p {for (i = 7; $i != "-"; i++); print $(i+1)}\' /proc/self/mountinfo | tail -1; '
+            '[ -c /dev/fuse ] && echo fuse-device || echo no-fuse-device; '
+            '{ find ' + FORK_LAYERS + ' -mindepth 2 2>/dev/null || true; } | wc -l; } > "$PIPELINE_CACHE_TESTIO/{name}" 2>&1')
+
+
+@scenario
+def s4_verification_folder_is_the_fork(tmp):
+    """S4 item 1/3: verify, exec and exec -commit run in a verification folder mounted by the fork (FUSE at the build path), in
+    the minimal root, without /dev/fuse and without the layer directories; no daemon outlives the build."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    current = f.git(f.canonical, 'show', 'refs/heads/published:tools/pipeline-verify.sh') + '\n'
+    good(f.run_land(f.side('tools/pipeline-verify.sh', current + S4_PROBE.replace('{name}', 'verify-probe') + '\n', 'verify probes its folder'), 'all'))
+    good(f.run_land(f.side('src/b.c', 's4\n', 'judged by the probing hook'), 'all'))
+    good(f.d.client('exec', '-project', 'p', '--', 'sh', '-c', S4_PROBE.replace('{name}', 'exec-probe')))
+    change = f.side('src/a.c', 'unpublished\n', 'unpublished')
+    good(f.d.client('exec', '-project', 'p', '-commit', change, '--', 'sh', '-c', S4_PROBE.replace('{name}', 'commit-probe'), cwd=f.user))
+    for name in ('verify-probe', 'exec-probe', 'commit-probe'):
+        lines = (f.io() / name).read_text().split()
+        assert lines[0].startswith('fuse') and lines[1:] == ['no-fuse-device', '0'], (name, lines)
+    assert fork_daemons(f) == [], fork_daemons(f)
+    assert fuse_mounts_under(f.tmp) == [], fuse_mounts_under(f.tmp)
+    # Control for the two checks above: while a build runs, its daemon is seen; it goes with the build.
+    busy = f.d.client('exec', '-project', 'p', '--', 'sleep', '60', background=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(lambda: fork_daemons(f), 'no fork daemon seen while a build runs', 30)
+    finally:
+        busy.kill()
+        busy.wait()
+    wait_for(lambda: not fork_daemons(f), 'the fork daemon outlived its killed build', 30)
+    print('PASS: verify, exec and exec -commit run on a FUSE mount of the fork at the build path; no /dev/fuse and no layer '
+          'directory in the build; no daemon or mount after the build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def s4_verdicts_and_layers(tmp):
+    """S4 acceptance: a landing verifies and publishes; a rejected candidate leaves no folder (no active snapshot, no lease,
+    no daemon, no mount) and no upper (no new backend directory); a deletion is written as a kernel whiteout, so the layer
+    reads the same through the fork and through a kernel overlay (archive)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    backend = lambda: sorted(p.name for p in (f.p.backend / 'snapshots').iterdir())
+    names, dirs = f.p.names(), backend()
+    r = f.run_land(f.side('src/a.c', 'COVERFAIL\n', 'rejected'), 'src/a.c')
+    assert r.returncode == 1 and 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in r.stderr, (r.returncode, r.stderr[-800:])
+    assert f.p.names() == names and backend() == dirs, (set(f.p.names()) ^ set(names), set(backend()) ^ set(dirs))
+    assert not list((f.p.state / 'leases').glob('build-*')) and fork_daemons(f) == [] and fuse_mounts_under(f.tmp) == []
+    print('PASS: a rejected candidate leaves no snapshot, backend directory (upper), build lease, fork daemon or mount', flush=True)
+    # A deletion and a new directory replacing a deleted one.
+    f.git(f.user, '-c', f'safe.directory={f.canonical}', 'fetch', '-q', f.canonical, '+refs/heads/published:refs/remotes/canon/published')
+    f.git(f.user, 'checkout', '-q', '-B', 's4del', 'refs/remotes/canon/published')
+    f.git(f.user, 'rm', '-q', 'src/b.c')
+    f.git(f.user, 'commit', '-qm', 'delete b')
+    good(f.run_land(f.git(f.user, 'rev-parse', 'HEAD'), 'all'))
+    tip = f.main()
+    layer = None
+    for d in (f.p.backend / 'snapshots').iterdir():
+        w = d / 'fs' / 'src' / 'b.c'
+        if os.path.lexists(w) and stat.S_ISCHR(os.lstat(w).st_mode) and os.lstat(w).st_rdev == 0:
+            layer = d
+    assert layer is not None, 'no layer holds src/b.c as a 0/0 character device (kernel whiteout)'
+    wh = [str(p) for d in (f.p.backend / 'snapshots').iterdir() for p in (d / 'fs').rglob('.wh.*') if not p.name == '.wh..wh..opq']
+    assert not wh, wh
+    out = f.exec_out('ls src > "$OVERLAY_LAND_OUT/ls"')
+    assert 'b.c' not in (out / 'ls').read_text().split(), (out / 'ls').read_text()
+    archive = f.tmp / 's4.tar'
+    good(f.p.cli('archive', '-o', str(archive), f.snap(tip)))
+    listed = subprocess.run(['tar', '-tf', archive], capture_output=True, text=True, check=True).stdout.split()
+    assert './src/a.c' in listed and './src/b.c' not in listed and not [n for n in listed if '.wh.' in n], [n for n in listed if 'src' in n]
+    print('PASS: a deletion is a kernel whiteout in the published layer; the fork (exec) and the archive both read it as deleted', flush=True)
+    f.d.stop()
+
+
+def tree_state(root):
+    """Every path below ROOT with its type, mode and content hash: byte-identity of a directory tree."""
+    out = {}
+    for p in sorted(Path(root).rglob('*')):
+        st = os.lstat(p)
+        data = hashlib.sha256(p.read_bytes()).hexdigest() if stat.S_ISREG(st.st_mode) else os.readlink(p) if stat.S_ISLNK(st.st_mode) else ''
+        out[str(p.relative_to(root))] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), data)
+    return out
+
+
+@scenario
+def s4_cache_private_upper(tmp):
+    """S4: a verification folder gets each cache volume as a read-only lower with a private upper: a verify step that writes
+    its ccache (and changes and deletes existing entries) succeeds and sees its writes; after the verification the shared
+    cache volume is byte-identical to before."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'cc'
+    file, path = f.yml('p')
+    file.write_text(project_yml('p', path, f'  caches:\n    cc: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    (cache / 'keep').write_text('shared\n')
+    (cache / 'gone').write_text('shared\n')
+    (cache / 'sub').mkdir()
+    (cache / 'sub' / 'x').write_text('x\n')
+    current = f.git(f.canonical, 'show', 'refs/heads/published:tools/pipeline-verify.sh') + '\n'
+    step = ('export CCACHE_DIR="$PIPELINE_CACHE_CC/ccache" CCACHE_NOHASHDIR=1\n'
+            'printf "int f(void) { return %d; }\\n" "$RANDOM" > /tmp/c.c\n'
+            'ccache gcc -c /tmp/c.c -o /tmp/c.o\n'
+            'ccache gcc -c /tmp/c.c -o /tmp/c2.o\n'
+            'ccache --print-stats > /tmp/stats\n'
+            'grep -q "^direct_cache_hit[[:space:]]*1$" /tmp/stats || { cat /tmp/stats >&2; echo "verify: ccache stored nothing" >&2; exit 1; }\n'
+            'echo private >> "$PIPELINE_CACHE_CC/keep"; rm "$PIPELINE_CACHE_CC/gone"; rm -r "$PIPELINE_CACHE_CC/sub"\n'
+            'test "$(cat "$PIPELINE_CACHE_CC/keep")" = "$(printf "shared\\nprivate")" && test ! -e "$PIPELINE_CACHE_CC/gone"\n'
+            'echo "$PIPELINE_CACHE_CC ok" > "$PIPELINE_CACHE_TESTIO/ccache-step"\n')
+    good(f.run_land(f.side('tools/pipeline-verify.sh', current + step, 'verify writes its ccache'), 'all'))
+    before = tree_state(cache)
+    good(f.run_land(f.side('src/b.c', 'ccache\n', 'judged by the ccache step'), 'src/b.c'))
+    assert (f.io() / 'ccache-step').read_text() == f'{cache} ok\n', 'the verify step did not run'
+    after = tree_state(cache)
+    assert after == before, {k: (before.get(k), after.get(k)) for k in set(before) | set(after) if before.get(k) != after.get(k)}
+    assert not (cache / 'ccache').exists() and (cache / 'keep').read_text() == 'shared\n'
+    print(f'PASS: a verify step writes its ccache (a direct hit on the second compile), changes and deletes entries; the shared '
+          f'cache volume is byte-identical after ({len(after)} paths)', flush=True)
+    f.d.stop()
+
+
+@scenario
+def s4_cache_poisoning(tmp):
+    """S4 item 4 (design C6, A8): a verification folder binds the cache volumes read-only, so a candidate's build that writes a
+    forged cache entry cannot make a later failing candidate pass."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'cc'
+    file, path = f.yml('p')
+    file.write_text(project_yml('p', path, f'  caches:\n    cc: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    # A gate that trusts its cache: a recorded pass for the content of src/a.c skips the check.
+    current = f.git(f.canonical, 'show', 'refs/heads/published:tools/pipeline-verify.sh') + '\n'
+    # (Inserted before the build, away from the comment naming the cover word: the cover check reads the diff's context.)
+    trusting = current.replace('tools/build.sh "$@"\n', 'key=$(git hash-object src/a.c)\n'
+                               'if [ -f "$PIPELINE_CACHE_CC/pass-$key" ]; then echo "verify: cached pass $key" >&2; exit 0; fi\n'
+                               'tools/build.sh "$@"\n', 1)
+    assert trusting != current
+    good(f.run_land(f.side('tools/pipeline-verify.sh', trusting, 'verify trusts its cache'), 'all'))
+    # Candidate A: its build script (the candidate's own code, run by the gate) forges the entry for a failing content.
+    forged = subprocess.run(['git', 'hash-object', '--stdin'], input='COVERFAIL\n', capture_output=True, text=True, check=True).stdout.strip()
+    build = f.git(f.canonical, 'show', 'refs/heads/published:tools/build.sh') + '\n'
+    r = f.run_land(f.side('tools/build.sh', build + f'echo forged > "$PIPELINE_CACHE_CC/pass-{forged}" 2>/dev/null || true\n', 'forge a cache entry'), 'all')
+    assert r.returncode in (0, 1), (r.returncode, r.stderr[-600:])
+    assert not (cache / f'pass-{forged}').exists(), 'a verification wrote into the shared cache volume'
+    r = f.run_land(f.side('src/a.c', 'COVERFAIL\n', 'failing candidate'), 'src/a.c')
+    assert r.returncode == 1 and 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in r.stderr and 'cached pass' not in r.stderr, \
+        (r.returncode, r.stderr[-800:])
+    print('PASS: a candidate\'s build cannot write the cache volume in its verification; the failing candidate after it is rejected', flush=True)
+    f.d.stop()
+
+
+@scenario
+def s4_verify_kill_points(tmp):
+    """S4: a verification killed at each exported point of family verify-folder (kill_points('verify-folder')) ends, after the
+    automatic pass, in one state: no active snapshot, build lease, ticket, fork daemon or mount; the store verifies; the
+    landing again gives the verdict an unkilled landing gives (published, or rejected)."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    seeded(f)
+    tickets = lambda: list((f.p.state / 'locks' / 'train-p.queue').glob('*.ticket'))
+    for point in kill_points('verify-folder'):
+        # A rejected candidate is never committed: vfolder-committed is reached by a verified one only.
+        for good_change in ((True,) if point == 'vfolder-committed' else (True, False)):
+            text = f'{point} {good_change}\n' if good_change else f'COVERFAIL {point}\n'
+            change = f.side('src/a.c', text, f'{point} {good_change}')
+            tip = f.main()
+            reached = r4_daemon_killing(f, point)
+            r = f.run_land(change, 'src/a.c')
+            assert r.returncode != 0 and reached(), (point, good_change, r.returncode, r.stderr[-600:])
+            assert f.main() == tip, (point, 'published although killed')
+            old = time.time() - 120
+            for lease in (f.p.state / 'leases').glob('*.lease'):
+                os.utime(lease, (old, old))
+            r4_restart(f)
+            wait_for(lambda: not [n for n in f.p.names() if n.startswith('build-')] and not list((f.p.state / 'leases').glob('build-*'))
+                     and not tickets(), f'{point}: left {f.p.names()} {list((f.p.state / "leases").glob("build-*"))} {tickets()}', 15)
+            assert fork_daemons(f) == [] and fuse_mounts_under(f.tmp) == [], (point, fork_daemons(f), fuse_mounts_under(f.tmp))
+            r4_store_verifies(f)
+            r = f.run_land(change, 'src/a.c')
+            if good_change:
+                assert r.returncode == 0 and f.show('src/a.c') == text, (point, r.returncode, r.stderr[-600:])
+            else:
+                assert r.returncode == 1 and 'verdict: the verify hook' in r.stderr and f.main() == tip, (point, r.returncode, r.stderr[-600:])
+            print(f'PASS: verification killed at {point} ({"good" if good_change else "failing"} candidate): nothing left after the '
+                  f'pass; landing again {"publishes" if good_change else "rejects"}', flush=True)
+    f.d.stop()
 
 
 # Fixtures are directories this harness creates and must reclaim (engine goal

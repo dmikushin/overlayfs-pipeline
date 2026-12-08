@@ -169,6 +169,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return mounted(ctx, args)
 	case "mount-worker-wait":
 		return mountWorkerWait(args)
+	case "fork-mount-helper":
+		return forkMountHelper(args)
 	case "build-exec-gate":
 		return buildExecGate(args)
 	case "request-supervisor":
@@ -813,13 +815,50 @@ func mounted(ctx context.Context, args []string) error {
 	if err := json.Unmarshal([]byte(args[2]), &isolate); err != nil {
 		return err
 	}
-	if err := mount.All(mounts, path); err != nil {
-		return fmt.Errorf("mount snapshot at %s: %w", path, err)
+	// The fork's daemon (forkMountType) is started from here and must not
+	// inherit the build's lease (fd 3): the worker alone holds it.
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, entry := range entries {
+			if fd, err := strconv.Atoi(entry.Name()); err == nil && fd > 2 {
+				unix.CloseOnExec(fd)
+			}
+		}
+	}
+	var deferred *forkFiles
+	for _, m := range mounts {
+		if m.Type == forkMountType {
+			if isolate != nil && isolate.MinimalRoot {
+				// Mounted after the pivot, from a namespace that never held
+				// the host tree (forkmount.go startForkInRoot).
+				if deferred != nil {
+					return fmt.Errorf("mount worker: more than one verification folder for %s", path)
+				}
+				if deferred, err = openForkFiles(m); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := mountFork(m, path); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := mount.All([]mount.Mount{m}, path); err != nil {
+			return fmt.Errorf("mount snapshot at %s: %w", path, err)
+		}
 	}
 	// After the snapshot is mounted (its layers live in the backend), so
 	// the build command itself never sees the store.
+	if deferred != nil {
+		isolate.ForkDevice, isolate.ForkLayers, isolate.ForkBinary = true, deferred.layers, deferred.bin
+	}
 	if err := isolate.apply(); err != nil {
 		return err
+	}
+	if deferred != nil {
+		if err := deferred.mount(path); err != nil {
+			return err
+		}
 	}
 	// The build's lease (inherited as fd 3) stays held by this process, which
 	// lives as long as any process of the build (it is their PID namespace's

@@ -123,7 +123,8 @@ class Env:
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
                     "-socket", self.svc + "/run/p.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
-                    "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl")
+                    "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
+                    "-checkpoint-depth", self.a.checkpoint_depth)
         self.start_daemon()
         self.fixture()
 
@@ -619,13 +620,110 @@ def kills(e):
         e.bs("folder", "release", f["id"], check_rc=False)
 
 
+def s4(e):
+    """S4 (design section 3, A4): flattening keeps every layer a folder references. checkpoint_depth=2: the landing of k+2
+    flattens k+1's chain into flat-<k+1>; a sweep follows. Folders on k and k+1 (made on the published tip, so their
+    lowers are landing snapshots) still show their bases; rechain onto k+2, whose chain is the flat checkpoint, and a new
+    folder on k+2 show k+2. Every landing here was verified in a verification folder mounted by the fork."""
+    tree = lambda t: e.as_agent("git", "-C", e.src, "rev-parse", e.oid[t] + "^{tree}").stdout.strip()
+    fk = create(e, "--name", "s4-k")
+    e.land("k1")
+    fk1 = create(e, "--name", "s4-k1")
+    e.land("k2")
+    line = published(e)
+    names = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
+    check("s4_checkpoint_made", "flat-p.1.git-" + line[1] in names, "flat=%s line=%s" % ([n for n in names if n.startswith("flat-")], line))
+    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    after = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
+    check("s4_sweep_keeps_folder_layers", sw.returncode == 0 and all("p.1.git-" + c in after for c in line[:2]),
+          "kept=%s %s" % (sorted(after), sw.stderr[-300:].replace("\n", " ")))
+    for f, t in ((fk, "k"), (fk1, "k1")):
+        vt = view_tree(e, f)
+        check("s4_after_flatten_folder_%s_shows_base" % t, vt == tree(t), "view=%s want=%s" % (vt, tree(t)))
+    r = e.bs("folder", "rechain", fk1["id"], "--base", line[2], "--json", check_rc=False)
+    vt = view_tree(e, fk1)
+    check("s4_rechain_onto_flattened_chain", r.returncode == 0 and vt == tree("k2"), "rc=%d view=%s want=%s %s"
+          % (r.returncode, vt, tree("k2"), r.stderr[-300:]))
+    f2 = create(e, "--name", "s4-k2")
+    rec = record(e, f2["id"])
+    vt = view_tree(e, f2)
+    check("s4_new_folder_on_flattened_chain", vt == tree("k2") and len(rec["lowers"]) == 2,
+          "view=%s want=%s lowers=%s" % (vt, tree("k2"), rec["lowers"]))
+    for f in (fk, fk1, f2):
+        e.bs("folder", "release", f["id"], check_rc=False)
+    # Control: with no folder left, the sweep reclaims the flattened k+1 layer (what the folders kept).
+    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    after = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
+    check("s4_control_sweep_reclaims_unreferenced", "p.1.git-" + line[1] not in after, "left=%s" % sorted(after))
+
+
+def restart(e):
+    """S4 (design section 3: the restart policy re-seeds the base layer) with an agent folder on that base.
+    (a) The published line moved out of band to M (k+1's tree, parent k+1; no snapshot of M): the generation of the
+    line resolves to the nearest first-parent ancestor with a snapshot (k+1), so nothing is re-seeded; the folder keeps
+    its view and edit; rechain onto M (D1) keeps the edit uncommitted with upstream's line 3.
+    (b) The store lost (daemon and folder unit stopped, backend removed, as a tmpfs reboot): the restart policy re-seeds
+    the published tip; what the folder keeps is recorded (its upper lives in the lost store)."""
+    f = create(e, "--name", "rs")
+    e.sandbox(f, "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c")
+    lowers = record(e, f["id"])["lowers"]
+    e.land("k1")
+    canon = os.path.join(e.svc, "projects", "p.git")
+    tip = published(e)[-1]
+    m = e.as_svc("env", "GIT_AUTHOR_NAME=svc", "GIT_AUTHOR_EMAIL=svc@x", "GIT_COMMITTER_NAME=svc", "GIT_COMMITTER_EMAIL=svc@x",
+                 "git", "-C", canon, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "out of band").stdout.strip()
+    e.as_svc("git", "-C", canon, "update-ref", "refs/heads/published", m, tip)
+    gen = lambda: e.as_svc(os.path.join(e.bin, "bs"), "generation", "-config", e.config, "-project", "p", check_rc=False)
+    e.stop_daemon()
+    e.start_daemon()
+    g = gen()
+    check("rs_a_no_reseed_ancestor_generation", g.returncode == 0 and g.stdout.strip().endswith(tip), g.stdout.strip() + g.stderr[-200:])
+    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    kept = all(e.root("test", "-d", d, check_rc=False).returncode == 0 for d in lowers)
+    check("rs_a_folder_layers_kept", sw.returncode == 0 and kept, "lowers_exist=%s %s" % (kept, sw.stderr[-200:].replace("\n", " ")))
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
+    st = e.sandbox(f, "git status --porcelain --untracked-files=all", check_rc=False).stdout.splitlines()
+    check("rs_a_view_and_edit_kept", lines[:2] == ["#define AGENT 1", "#define UP 0"] and st == [" M src/f.c"], "%r %r" % (lines[:2], st))
+    # A rechain needs the new base's own snapshot (slice S2's rule): onto M it is refused, the folder unchanged; onto
+    # k+1 (the generation the line resolves to) it rebases by D1.
+    r = e.bs("folder", "rechain", f["id"], "--base", m, "--json", check_rc=False)
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
+    check("rs_a_rechain_onto_unseeded_tip_refused", r.returncode == 2 and "has no snapshot" in r.stderr and lines[:2] == ["#define AGENT 1", "#define UP 0"],
+          "rc=%d %r %s" % (r.returncode, lines[:2], r.stderr[-200:].replace("\n", " ")))
+    r = e.bs("folder", "rechain", f["id"], "--base", tip, "--json", check_rc=False)
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
+    st = e.sandbox(f, "git status --porcelain --untracked-files=all", check_rc=False).stdout.splitlines()
+    check("rs_a_rechain_onto_generation", r.returncode == 0 and lines[:2] == ["#define AGENT 1", "#define UP 1"] and st == [" M src/f.c"],
+          "rc=%d %r %r %s" % (r.returncode, lines[:2], st, r.stderr[-300:].replace("\n", " ")))
+    # (b) store loss
+    e.stop_daemon()
+    e.as_svc("systemctl", "--user", "stop", SVC + "-folder@" + f["id"] + ".service", check_rc=False)
+    e.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % e.svc, check_rc=False)
+    e.root("rm", "-rf", os.path.join(e.svc, "backend"))
+    e.start_daemon()
+    for _ in range(300):
+        if gen().returncode == 0:
+            break
+        time.sleep(0.2)
+    g = gen()
+    check("rs_b_reseeded_after_store_loss", g.returncode == 0 and g.stdout.strip().endswith(m), g.stdout.strip() + g.stderr[-300:])
+    rec = e.root("cat", os.path.join(e.svc, "state", "folders", f["id"] + ".json"), check_rc=False)
+    view = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c"), check_rc=False)
+    check("rs_b_folder_keeps_view_and_edit", view.returncode == 0 and view.stdout.split("\n")[:2] == ["#define AGENT 1", "#define UP 1"],
+          "record_exists=%s unit=%s view_rc=%d view=%r err=%s" % (rec.returncode == 0, unit_active(e, f["id"]), view.returncode,
+                                                                   view.stdout[:80], view.stderr[-200:].strip()))
+    e.bs("folder", "release", f["id"], check_rc=False)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
-    a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill"))
+    a.add_argument("--root", default="/dev/shm/folder-all/acc")
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart"))
+    # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
+    a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write
     # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
@@ -640,6 +738,10 @@ def main():
             s2(e)
         if a.only == "kill":
             kills(e)
+        if a.only == "s4":
+            s4(e)
+        if a.only == "restart":
+            restart(e)
     finally:
         if not a.keep:
             e.teardown()

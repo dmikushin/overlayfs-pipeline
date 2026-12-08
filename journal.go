@@ -38,6 +38,11 @@ func killPoint(point string) {
 		f.Close()
 	}
 	_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	// The init of a PID namespace (the mount worker) ignores a SIGKILL sent
+	// from inside it (measured: vfolder-mounted was claimed and the build
+	// went on); it ends at once instead, which the kernel turns into the end
+	// of every process of the namespace, as a SIGKILL from outside would.
+	unix.Exit(137)
 }
 
 // recoveryPass is the automatic rerun of R4: at the daemon's start and every
