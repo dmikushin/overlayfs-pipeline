@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -135,7 +136,7 @@ var requestSchemas = map[string]requestSchema{
 	// create with -base sends the base's objects as a pack on descriptor 3.
 	"folder": {bools: []string{"json"}, values: map[string]*regexp.Regexp{"op": folderOps, "project": projectName,
 		"id": folderID, "base": oidPattern, "objects-fd": fdPattern}, needs: []string{"op"}, extra: []int{0, 1},
-		fdFlags: []string{"objects-fd"}},
+		fdFlags: []string{"objects-fd"}, positional: folderPaths},
 	// wtchain: the service side of worktree mode (worktree.go). gc and
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
@@ -486,6 +487,8 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		mu.Unlock()
 	}()
 	adm := newAdmission(cfg)
+	agentChannelsPtr.Store(newAgentChannels(ctx, cfg, self, adm))
+	defer agentChannelsPtr.Load().closeAll()
 	var running sync.WaitGroup
 	defer running.Wait()
 	backoff := 5 * time.Millisecond
@@ -819,6 +822,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// temporaries: finished or swept at start and every reap interval.
 	sweepExecDirs(cfg)
 	recoveryPass(ctx, cfg)
+	agentChannelsPtr.Load().sync()
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
 		defer ticker.Stop()
@@ -829,6 +833,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 			case <-ticker.C:
 				sweepExecDirs(cfg)
 				recoveryPass(ctx, cfg)
+				agentChannelsPtr.Load().sync()
 			}
 		}
 	}()
@@ -1060,7 +1065,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		}
 	}()
 	startGate.Lock()
-	gated, reap := startGate.reason, startGate.reap
+	gated := startGate.reason
 	startGate.Unlock()
 	if gated != "" {
 		log.Warn("client request refused: the daemon is not serving", "argv", req.Argv, "reason", gated)
@@ -1074,6 +1079,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	runRequest(ctx, cfg, self, conn, cred, cmdline, request, req, files, log, adm, unread, reply)
+}
+
+// runRequest runs a checked request: admission, the runtime gate, the
+// ledger, the request supervisor. CRED is whom it runs for: the control
+// socket's peer, or the owner of the folder whose agent channel forwarded it
+// (folder_agent.go).
+func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, cred *unix.Ucred, cmdline, request string, req controlRequest, files []*os.File, log *slog.Logger, adm *admission, unread func(), reply func(controlReply)) {
+	startGate.Lock()
+	reap := startGate.reap
+	startGate.Unlock()
 	// The request is read: it leaves the unread stage and takes a slot of
 	// its kind, or is refused naming the cap it hit.
 	unread()
@@ -1292,6 +1308,10 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	}
 	if req.Argv[0] == "folder" && flags["op"] == "release" && code == 0 && theLedger != nil {
 		theLedger.dropFolder(flags["id"])
+	}
+	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "release") && code == 0 {
+		// The folder's agent channel opens with the folder and closes with it.
+		agentChannelsPtr.Load().sync()
 	}
 	if req.Argv[0] == "up" && code == 0 {
 		// An operator's up may have re-seeded a project whose automatic

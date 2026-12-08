@@ -96,6 +96,12 @@ func journalPoints() []journalPoint {
 	add("folder-rechain", envKill, []string{"folder_rechain.py:main"}, "folder-planned")
 	add("folder-rechain", envKill, []string{"folder_rechain.py:apply"}, "folder-applying", "folder-written", "folder-applied")
 	add("folder-rechain", envKill, []string{"folder.go:finishRechain"}, "folder-recorded", "folder-old-view-removed")
+	// A folder's create (folder.go, folder_repo.go): journal
+	// <state>/folders/<id>.create, the record as planned, written before
+	// anything of the folder exists; folderRecover undoes the create from it.
+	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-journaled", "folder-create-view")
+	add("folder-create", envKill, []string{"folder_repo.go:buildFolderRepo"}, "folder-create-repo")
+	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-prepared", "folder-create-mounted")
 	// Slice discard: `worktree remove --discard` parks the upper under
 	// <uppers>/.discarded (journal <entry>.discarding.json, finished by
 	// Client.restore_discarding in every reaper and watcher pass) and

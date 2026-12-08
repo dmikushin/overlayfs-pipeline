@@ -156,6 +156,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	switch command {
 	case "folder":
 		return folderCommand(ctx, args)
+	case "agent":
+		setupLogging(nil, command)
+		return agentClient(ctx, args)
 	case "folder-mount", "folder-job":
 		return folderUnitCommand(command, args)
 	case "journal-points":

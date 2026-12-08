@@ -27,8 +27,10 @@ import subprocess
 import sys
 import time
 
-SVC = "overlayfs-pipeline-exp"
-AGENT = "overlayfs-pipeline-exp-agent"
+# The disposable users; FOLDER_SVC names another pair (<svc>, <svc>-agent), so two harnesses on one
+# host never share units or /run/<svc>* (each teardown stops every <svc>-folder* unit).
+SVC = os.environ.get("FOLDER_SVC", "overlayfs-pipeline-exp")
+AGENT = SVC + "-agent"
 RUN = "/run/" + SVC
 
 results = []
@@ -83,18 +85,22 @@ class Env:
     def bs(self, *args, **kw):
         return self.as_agent(os.path.join(self.bin, "bs"), *args, **kw)
 
-    def sandbox(self, folder, script, extra_binds=(), **kw):
-        """Run SCRIPT (sh -c) as the agent in bwrap, with the folder's parent bound at the build
-        path's directory, the canonical objects and submodule mirrors read-only (design D2)."""
-        binds = ["--bind", folder["bind"]["source"], folder["bind"]["target"]]
-        for d in (os.path.join(self.svc, "projects", "p.git"), os.path.join(self.svc, "projects", "p.modules")):
-            binds += ["--ro-bind", d, d]
-        for src, dst in extra_binds:
-            binds += ["--bind", src, dst]
+    def sandbox(self, folder, script, env=(), **kw):
+        """Run SCRIPT (sh -c) as the agent in the folder's sandbox, built by the recipe
+        deploy/agent_sandbox.py (S3): the folder's parent and its repository's mount parent bound,
+        config and hooks read-only, the canonical repository at /git-store, /run/agent.sock, the
+        client at /opt/agent/bs."""
+        spec = os.path.join(self.home, "folder-%s.json" % folder["id"])
+        self.as_agent("sh", "-c", "cat > " + shlex.quote(spec), inp=json.dumps(folder))
+        extra = []
+        # The agent's identity (clearenv leaves none).
+        for kv in ("GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent", "GIT_COMMITTER_EMAIL=agent@x") + tuple(env):
+            extra += ["--env", kv]
         return self.as_agent("env", "BWRAP_PYTHON=" + os.path.join(self.bin, "py"),
                              "LD_LIBRARY_PATH=" + os.path.join(self.bin, "py"),
-                             "python3", os.path.join(self.bin, "folder_sbx.py"), *binds,
-                             "--chdir", folder["path_in_container"], "--", "sh", "-c", script, **kw)
+                             "python3", os.path.join(self.bin, "agent_sandbox.py"), "--folder", spec,
+                             "--client", os.path.join(self.bin, "bs"), "--control", RUN + "/control.sock",
+                             *extra, "--", "sh", "-c", script, **kw)
 
     # ------------------------------------------------------------ setup
     def setup(self):
@@ -106,6 +112,8 @@ class Env:
         self.root("install", "-m", "0755", self.a.fuse, os.path.join(self.bin, "fuse-overlayfs"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.abspath(__file__)), "folder_sbx.py"),
                   os.path.join(self.bin, "folder_sbx.py"))
+        self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "agent_sandbox.py"),
+                  os.path.join(self.bin, "agent_sandbox.py"))
         for f in ("bwrap.so", "libbwrap.so.0"):
             self.root("install", "-m", "0755", os.path.join(self.a.bwrap, f), os.path.join(self.bin, "py", f))
         self.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, self.svc, self.bp)
@@ -124,7 +132,8 @@ class Env:
         that matter to folders: User, RuntimeDirectory (/run/<name>, removed at every stop),
         Delegate, KillMode=control-group. ENV: test hooks (a testhooks build)."""
         extra = []
-        for kv in env:
+        # The agent's identity (clearenv leaves none).
+        for kv in ("GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent", "GIT_COMMITTER_EMAIL=agent@x") + tuple(env):
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
@@ -275,7 +284,7 @@ def s1(e):
     store = store_of(e, fid)
     # The agent writes through the mount, from a sandbox; ownership seen inside the user namespace.
     r = e.sandbox(f, "echo hello > newfile && mkdir newdir && stat -c '%u %n' newfile newdir src/f.c "
-                     "&& git config user.name agent && sed -i 's/hello/hello/' newfile && echo GITCONFIG_OK", check_rc=False)
+                     "&& git config -f newcfg user.name agent && rm newcfg && sed -i 's/hello/hello/' newfile && echo GITCONFIG_OK", check_rc=False)
     owners = dict((l.split()[1], int(l.split()[0])) for l in r.stdout.splitlines() if len(l.split()) == 2 and l.split()[0].isdigit())
     check("s1_write_through", r.returncode == 0 and "GITCONFIG_OK" in r.stdout, "rc=%d %s %s" % (r.returncode, r.stdout.strip()[-300:], r.stderr.strip()[-300:]))
     check("s1_owner_existing_file", owners.get("src/f.c") == e.agent_uid, "src/f.c uid=%s agent=%d" % (owners.get("src/f.c"), e.agent_uid))
@@ -615,7 +624,7 @@ def main():
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
-    a.add_argument("--root", default="/dev/shm/slice-folder/acc")
+    a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
     a.add_argument("--only", choices=("s1", "s2", "kill"))
     a.add_argument("--keep", action="store_true")
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write

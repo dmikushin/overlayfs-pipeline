@@ -8492,7 +8492,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-fuse-selftest': 'review_r4_client_settle_kills',
                 'client-stray': 'review_r4_client_settle_kills',
                 'client-recover': 'review_r4_client_settle_kills',
-                'folder-rechain': 'folder_rechain_kill_points'}
+                'folder-rechain': 'folder_rechain_kill_points',
+                'folder-create': 'folder_create_kill_points'}
 
 
 def journal_points():
@@ -11247,6 +11248,26 @@ def folder_rechain_kill_points(tmp):
     missing = [p for p in points if 'kill_' + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
     print(f'PASS: folder rechain killed at {len(points)} points, each rolled back or forward by the next daemon start', flush=True)
+
+
+@scenario
+def folder_create_kill_points(tmp):
+    """R4 for a folder's create (slice S3): a create SIGKILLed at each exported point of family folder-create leaves,
+    after the next daemon start, no record, store, repository (or its .tmp), view, unit or socket, and a create works
+    after it. Runs tests/folder_s3_acceptance.py --only kill (sudo for the disposable users of $FOLDER_SVC, default
+    overlayfs-pipeline-exp; $FOLDER_FUSE and $FOLDER_BWRAP as folder_rechain_kill_points)."""
+    points = kill_points('folder-create')
+    fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
+    assert fuse and bwrap, 'folder_create_kill_points needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
+    tree = release_dir(tmp).parent
+    if not (tree / 'bs').exists():
+        (tree / 'bs').symlink_to(binary.name)
+    r = subprocess.run([sys.executable, str(HERE / 'tests/folder_s3_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
+                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-create')], capture_output=True, text=True)
+    passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
+    missing = [p for p in points if 'kill_create_' + p not in passed]
+    assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
+    print(f'PASS: folder create killed at {len(points)} points, each undone by the create or the next daemon start', flush=True)
 
 
 @scenario

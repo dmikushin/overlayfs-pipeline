@@ -49,7 +49,7 @@ import (
 
 var (
 	folderID  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
-	folderOps = regexp.MustCompile(`^(create|release|ls|rechain)$`)
+	folderOps = regexp.MustCompile(`^(create|release|ls|rechain|status|undelete)$`)
 )
 
 // folderRecord is <state>/folders/<id>.json.
@@ -76,16 +76,25 @@ type folderRecord struct {
 	PathInContainer string   `json:"path_in_container"`
 	Store           string   `json:"store"`
 	SentObjects     string   `json:"sent_objects,omitempty"`
-	MaxUpperBytes   uint64   `json:"max_upper_bytes"`
-	TrashMaxBytes   uint64   `json:"trash_max_bytes"`
-	Created         string   `json:"created"`
-	Rechains        int      `json:"rechains"`
+	// The folder's own repository (folder_repo.go), its git mount and that
+	// mount's parent (a sandbox binds the parent at dir(Repo)), the engine's
+	// empty hooks directory, and the canonical repository.
+	Repo          string `json:"repo"`
+	RepoParent    string `json:"repo_parent"`
+	RepoMount     string `json:"repo_mount"`
+	EmptyHooks    string `json:"empty_hooks"`
+	Canonical     string `json:"canonical"`
+	MaxUpperBytes uint64 `json:"max_upper_bytes"`
+	TrashMaxBytes uint64 `json:"trash_max_bytes"`
+	Created       string `json:"created"`
+	Rechains      int    `json:"rechains"`
 	// Pending is the operation a job unit runs next (folder-job reads it).
 	Pending *folderPending `json:"pending,omitempty"`
 }
 
 type folderPending struct {
-	Op        string   `json:"op"` // prepare, rechain, settle, remove
+	Op        string   `json:"op"` // prepare, rechain, settle, remove, undelete
+	Paths     []string `json:"paths,omitempty"`
 	Base      string   `json:"base,omitempty"`
 	OldBase   string   `json:"old_base,omitempty"`
 	NewLowers []string `json:"new_lowers,omitempty"`
@@ -122,6 +131,9 @@ func folderRecordPath(cfg *Config, id string) string {
 func (c *Config) serviceName() string { return filepath.Base(filepath.Dir(c.Control)) }
 func (c *Config) folderUnit(id string) string {
 	return c.serviceName() + "-folder@" + id + ".service"
+}
+func (c *Config) folderGitUnit(id string) string {
+	return c.serviceName() + "-folder-git@" + id + ".service"
 }
 func (c *Config) folderJobUnit(id string) string {
 	return c.serviceName() + "-folder-job@" + id + ".service"
@@ -300,8 +312,11 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return usageError{err}
 	}
 	// recover: the operator's and the daemon's (recoveryPass), never a client's.
-	if !(folderOps.MatchString(*op) || *op == "recover" && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 {
-		return usageError{errors.New("folder -op create|release|ls|rechain|recover [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json]")}
+	if !(folderOps.MatchString(*op) || *op == "recover" && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 && *op != "undelete" {
+		return usageError{errors.New("folder -op create|release|ls|rechain|status|undelete|recover [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]")}
+	}
+	if (*op == "status" || *op == "undelete") && *id == "" {
+		return usageError{fmt.Errorf("folder -op %s needs -id", *op)}
 	}
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
@@ -328,8 +343,12 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return folderRechain(ctx, cfg, uid, *id, *base, *asJSON)
 	case "recover":
 		return folderRecover(ctx, cfg, *id)
+	case "status":
+		return folderStatus(cfg, uid, *id)
+	case "undelete":
+		return folderUndeleteCommand(cfg, uid, *id, flags.Args())
 	}
-	return folderList(cfg, uid, *asJSON)
+	return folderList(cfg, uid, *id, *asJSON)
 }
 
 // operator: the service itself (a direct call with -config) may act on any
@@ -458,27 +477,42 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Landing.Path,
 		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Landing.Path))
+	r.Repo, r.EmptyHooks, r.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
+	r.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
+	r.RepoMount = filepath.Join(r.RepoParent, id+".git")
+	r.Views = 1
+	r.View = fmt.Sprintf("folder-%s-%d", id, r.Views)
+	// The create's journal (the record as planned) exists before anything of
+	// the folder does: a create killed at any later point is undone by
+	// folderRecover (recoveryPass) from it, so no half-built store, view or
+	// repository remains.
+	if err := os.MkdirAll(cfg.folderStateDir(), 0700); err != nil {
+		return err
+	}
+	if err := saveCreateJournal(cfg, r); err != nil {
+		return err
+	}
+	killPoint("folder-create-journaled")
 	if err := os.MkdirAll(filepath.Dir(r.Store), 0700); err != nil {
 		return err
 	}
 	if err := os.Mkdir(r.Store, 0700); err != nil {
+		os.Remove(folderCreatePath(cfg, id))
 		return fmt.Errorf("folder %s: create its store %s: %w", id, r.Store, err)
 	}
 	sn, closeSn, err := dial(cfg)
 	if err != nil {
 		os.RemoveAll(r.Store)
+		os.Remove(folderCreatePath(cfg, id))
 		return err
 	}
 	defer closeSn()
 	created := false
 	defer func() {
 		if err != nil && !created {
-			if r.View != "" {
-				_ = sn.Remove(context.Background(), r.View)
+			if rerr := undoCreate(context.Background(), cfg, sn, r); rerr != nil {
+				err = fmt.Errorf("%w; undoing the create: %v (the next recovery pass retries)", err, rerr)
 			}
-			_ = folderJob(cfg, r, &folderPending{Op: "remove"}, nil)
-			os.RemoveAll(r.Store)
-			os.Remove(folderRecordPath(cfg, id))
 		}
 	}()
 	repo := p.repo
@@ -510,12 +544,10 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	if r.Generation, r.GenCommit, err = nearestGeneration(ctx, p, repo, base, records); err != nil {
 		return err
 	}
-	r.Views = 1
-	r.View = fmt.Sprintf("folder-%s-%d", id, r.Views)
 	if r.Lowers, err = chainLowers(ctx, cfg, sn, r.Generation, r.View); err != nil {
-		r.View = ""
 		return err
 	}
+	killPoint("folder-create-view")
 	r.Head = r.GenCommit
 	r.Pending = &folderPending{Op: "prepare", Base: base}
 	if err := saveFolder(cfg, r); err != nil {
@@ -534,12 +566,73 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	if err := saveFolder(cfg, r); err != nil {
 		return err
 	}
+	killPoint("folder-create-prepared")
 	if err := startFolderMount(cfg, r); err != nil {
+		return err
+	}
+	killPoint("folder-create-mounted")
+	if err := os.Remove(folderCreatePath(cfg, id)); err != nil {
 		return err
 	}
 	created = true
 	logger.Info("folder created", "folder", id, "project", name, "owner_uid", uid, "base", base, "generation", r.Generation, "lowers", len(r.Lowers))
 	return printFolder(cfg, r, asJSON)
+}
+
+func folderCreatePath(cfg *Config, id string) string {
+	return filepath.Join(cfg.folderStateDir(), id+".create")
+}
+
+func saveCreateJournal(cfg *Config, r *folderRecord) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(folderCreatePath(cfg, r.ID), append(data, '\n'))
+}
+
+// undoCreate removes everything a create made, each step idempotent: the
+// mounts, the store, the repository (and its .tmp), the directories, the
+// view, the record, and last the journal.
+func undoCreate(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord) error {
+	if err := stopFolderMount(cfg, r); err != nil {
+		return err
+	}
+	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
+		return err
+	}
+	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
+		return fmt.Errorf("remove view %s: %w", r.View, err)
+	}
+	if err := os.Remove(folderRecordPath(cfg, r.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Remove(folderCreatePath(cfg, r.ID))
+}
+
+// recoverCreate undoes a create its journal says was interrupted.
+func recoverCreate(ctx context.Context, cfg *Config, id string) error {
+	data, err := os.ReadFile(folderCreatePath(cfg, id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var r folderRecord
+	if err := json.Unmarshal(data, &r); err != nil {
+		return fmt.Errorf("folder %s: parse its create journal: %w", id, err)
+	}
+	sn, closeSn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeSn()
+	if err := undoCreate(ctx, cfg, sn, &r); err != nil {
+		return err
+	}
+	logger.Info("folder create recovered: undone", "folder", id)
+	return nil
 }
 
 // lingerDir: systemd-logind's record of users whose manager runs without a
@@ -606,38 +699,57 @@ func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map
 	return nil
 }
 
+// startFolderMount starts the folder's two mount units: the tree
+// (<service>-folder@<id>) and its repository (<service>-folder-git@<id>).
 func startFolderMount(cfg *Config, r *folderRecord) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	unit := cfg.folderUnit(r.ID)
-	cmd := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit="+unit,
-		"-p", "Description=overlayfs-pipeline folder "+r.ID+" ("+r.Project+")",
-		// The fork daemonizes once it has mounted: the unit is started
-		// exactly when the folder is usable.
-		"-p", "Type=forking", "-p", "Restart=on-failure", "-p", "RestartSec=1",
-		// SIGTERM ends the daemon without an unmount; the mountpoint is
-		// detached after it.
-		"-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z "+r.Mount,
-		self, "folder-mount", "-config", cfg.path, "-id", r.ID)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("folder %s: start unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
+	type mountUnit struct{ unit, mountpoint, what string }
+	units := []mountUnit{{cfg.folderGitUnit(r.ID), r.RepoMount, "repository"}, {cfg.folderUnit(r.ID), r.Mount, "tree"}}
+	if r.Repo == "" {
+		units = units[1:] // a folder created before S3: no repository of its own
+	}
+	for _, u := range units {
+		if folderUnitStateOf(cfg, r.ID, u.unit) == "active" {
+			continue
+		}
+		args := []string{"/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=" + u.unit,
+			"-p", "Description=overlayfs-pipeline folder " + r.ID + " (" + r.Project + ") " + u.what,
+			// The fork daemonizes once it has mounted: the unit is started
+			// exactly when the folder is usable.
+			"-p", "Type=forking", "-p", "Restart=on-failure", "-p", "RestartSec=1",
+			// SIGTERM ends the daemon without an unmount; the mountpoint is
+			// detached after it.
+			"-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z " + u.mountpoint,
+			self, "folder-mount", "-config", cfg.path, "-id", r.ID}
+		if u.what == "repository" {
+			args = append(args, "-git")
+		}
+		if out, err := hostCtl(cfg.folderCtlUnit(r.ID), args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("folder %s: start unit %s: %w: %s", r.ID, u.unit, err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
 
 func stopFolderMount(cfg *Config, r *folderRecord) error {
-	unit := cfg.folderUnit(r.ID)
-	out, err := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemctl", "--user", "stop", unit).CombinedOutput()
-	if err != nil && !strings.Contains(string(out), "not loaded") {
-		return fmt.Errorf("folder %s: stop unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
+	for _, unit := range []string{cfg.folderUnit(r.ID), cfg.folderGitUnit(r.ID)} {
+		out, err := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemctl", "--user", "stop", unit).CombinedOutput()
+		if err != nil && !strings.Contains(string(out), "not loaded") {
+			return fmt.Errorf("folder %s: stop unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
 
 func folderUnitState(cfg *Config, id string) string {
-	out, _ := hostCtl(cfg.folderCtlUnit(id), "/usr/bin/systemctl", "--user", "is-active", cfg.folderUnit(id)).Output()
+	return folderUnitStateOf(cfg, id, cfg.folderUnit(id))
+}
+
+func folderUnitStateOf(cfg *Config, id, unit string) string {
+	out, _ := hostCtl(cfg.folderCtlUnit(id), "/usr/bin/systemctl", "--user", "is-active", unit).Output()
 	return strings.TrimSpace(string(out))
 }
 
@@ -871,9 +983,6 @@ func rollBackRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 }
 
 func ensureFolderMount(cfg *Config, r *folderRecord) error {
-	if folderUnitState(cfg, r.ID) == "active" {
-		return nil
-	}
 	return startFolderMount(cfg, r)
 }
 
@@ -882,6 +991,26 @@ func ensureFolderMount(cfg *Config, r *folderRecord) error {
 // held (a rechain still running) is left to the next pass.
 func folderRecover(ctx context.Context, cfg *Config, id string) error {
 	ids := []string{id}
+	creates, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.create"))
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, f := range creates {
+		cid := strings.TrimSuffix(filepath.Base(f), ".create")
+		if id != "" && cid != id {
+			continue
+		}
+		lock, err := lockFile(cfg, "folder-"+cid, unix.LOCK_EX, 0, "folder "+cid)
+		if err != nil {
+			logger.Info("folder create recovery deferred: the folder is busy", "folder", cid, "error", err)
+			continue
+		}
+		if err := recoverCreate(ctx, cfg, cid); err != nil {
+			errs = append(errs, fmt.Errorf("folder %s: %w", cid, err))
+		}
+		lock.Close()
+	}
 	if id == "" {
 		files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.rechain"))
 		if err != nil {
@@ -892,7 +1021,6 @@ func folderRecover(ctx context.Context, cfg *Config, id string) error {
 			ids = append(ids, strings.TrimSuffix(filepath.Base(f), ".rechain"))
 		}
 	}
-	var errs []error
 	for _, id := range ids {
 		if err := recoverOne(ctx, cfg, id); err != nil {
 			errs = append(errs, fmt.Errorf("folder %s: %w", id, err))
@@ -956,7 +1084,8 @@ func fileExists(path string) bool {
 // as a child, so a hung job cannot stop the pass's other steps for long.
 func recoverFolders(ctx context.Context, cfg *Config) {
 	files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.rechain"))
-	if len(files) == 0 {
+	creates, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.create"))
+	if len(files)+len(creates) == 0 {
 		return
 	}
 	self, err := os.Executable()
@@ -980,7 +1109,15 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"conflicts": r.Conflicts, "rechains": r.Rechains, "unit": cfg.folderUnit(r.ID), "state": folderUnitState(cfg, r.ID),
 		"caps":   map[string]uint64{"max_upper_bytes": r.MaxUpperBytes, "trash_max_bytes": r.TrashMaxBytes},
 		"limits": map[string]any{"lockfile": true, "git_refs": "HEAD"},
-		"created": r.Created,
+		// S3: the folder's repository (the sandbox binds repo_bind's source
+		// at its target, the canonical repository read-only at /git-store),
+		// and its agent channel.
+		"repo":         r.Repo,
+		"repo_bind":    map[string]string{"source": r.RepoParent, "target": filepath.Dir(r.Repo)},
+		"repo_mount":   r.RepoMount,
+		"git_store":    map[string]string{"source": r.Canonical, "target": gitStore},
+		"agent_socket": agentSocketPath(r),
+		"created":      r.Created,
 	}
 }
 
@@ -995,7 +1132,7 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	return nil
 }
 
-func folderList(cfg *Config, uid int, asJSON bool) error {
+func folderList(cfg *Config, uid int, only string, asJSON bool) error {
 	files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
 	if err != nil {
 		return err
@@ -1007,7 +1144,7 @@ func folderList(cfg *Config, uid int, asJSON bool) error {
 		if err != nil {
 			return err
 		}
-		if folderAllowed(r, uid) != nil {
+		if folderAllowed(r, uid) != nil || only != "" && r.ID != only {
 			continue
 		}
 		if asJSON {
@@ -1030,6 +1167,7 @@ func folderUnitCommand(command string, args []string) error {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	id := flags.String("id", "", "folder id")
+	gitMount := flags.Bool("git", false, "folder-mount: the folder's repository, not its tree")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
@@ -1049,6 +1187,9 @@ func folderUnitCommand(command string, args []string) error {
 		return err
 	}
 	if command == "folder-mount" {
+		if *gitMount {
+			return folderGitMount(r, fov)
+		}
 		return folderMount(r, fov)
 	}
 	if r.Pending == nil {
@@ -1062,7 +1203,14 @@ func folderUnitCommand(command string, args []string) error {
 		if err != nil {
 			return err
 		}
+		if r.Repo != "" {
+			if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+				return err
+			}
+		}
 		return runRechainScript(r, fov, "rechain", filepath.Join(p.repo, "objects"), r.Lowers, r.Pending.NewLowers, r.Pending.Base)
+	case "undelete":
+		return folderUndelete(r)
 	case "settle":
 		// A rollback: the private mounts and scratch of a killed job go.
 		for _, m := range []string{"view", "mnt"} {
@@ -1123,6 +1271,20 @@ func folderDirs(r *folderRecord) error {
 	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
+	if r.RepoParent == "" {
+		return nil
+	}
+	// The repository's mount has a parent of its own, outside the tree's
+	// parent: a sandbox binds it at dir(Repo), and nothing else of it.
+	if err := os.Mkdir(r.RepoParent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.RepoParent).CombinedOutput(); err != nil {
+		return fmt.Errorf("folder: setfacl on %s: %w: %s", r.RepoParent, err, out)
+	}
+	if err := os.Mkdir(r.RepoMount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
 	return nil
 }
 
@@ -1136,7 +1298,45 @@ func folderMount(r *folderRecord, fov string) error {
 	if err := emptyDir(r.work()); err != nil {
 		return err
 	}
-	return unix.Exec(fov, []string{fov, "-o", folderMountOptions(r), r.Mount}, os.Environ())
+	env := os.Environ()
+	if r.Repo != "" {
+		// The fork's trash classifier runs git on the repository the root
+		// `.git` names, with this environment: no global or system config,
+		// and the canonical objects (the repository's own alternates name
+		// the sandbox's /git-store).
+		env = append(scrubEnv(env), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES="+strings.Join(r.alternates(), ":"))
+	}
+	return unix.Exec(fov, []string{fov, "-o", folderMountOptions(r), r.Mount}, env)
+}
+
+// folderGitMount mounts the folder's repository for its owner: the fork
+// with the repository as its upper over an empty lower, squashed to the
+// owner, config and hooks protected (protect=: they cannot be written,
+// removed or renamed through the mount; files can still be created inside
+// hooks/, which no git runs: core.hooksPath names the engine's empty
+// directory). The config and alternates are rewritten from the engine's
+// template first (D2: alternates name /git-store, where the sandbox binds
+// the canonical repository).
+func folderGitMount(r *folderRecord, fov string) error {
+	if r.Pending != nil && r.Pending.Op != "undelete" {
+		return fmt.Errorf("folder-mount: folder %s has an unfinished %s; not mounting", r.ID, r.Pending.Op)
+	}
+	if err := folderDirs(r); err != nil {
+		return err
+	}
+	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+		return err
+	}
+	if err := emptyDir(r.repoWork()); err != nil {
+		return err
+	}
+	opts := strings.Join([]string{
+		"lowerdir=" + r.repoLower(), "upperdir=" + r.Repo, "workdir=" + r.repoWork(),
+		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
+		"lockfile=" + r.repoLock(), "protect=config:hooks", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
+	}, ",")
+	return unix.Exec(fov, []string{fov, "-o", opts, r.RepoMount}, os.Environ())
 }
 
 // folderPrepare creates the folder's directories (the parent with an ACL for
@@ -1152,6 +1352,11 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 		}
 	}
 	if err := folderDirs(r); err != nil {
+		return err
+	}
+	// The repository stands on the base's generation commit; a materialize
+	// below moves HEAD and the index to the base.
+	if err := buildFolderRepo(r, r.GenCommit); err != nil {
 		return err
 	}
 	if r.GenCommit == r.Pending.Base {
@@ -1175,7 +1380,8 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	args := []string{filepath.Join(filepath.Dir(self), "folder_rechain.py"), "--mode", mode,
 		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
 		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
-		"--scratch", r.scratch(), "--plan", r.planDir(), "--fov", fov}
+		"--scratch", r.scratch(), "--plan", r.planDir(), "--fov", fov,
+		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks}
 	if mode == "rechain" {
 		args = append(args, "--old-base", r.Pending.OldBase)
 	}
@@ -1215,10 +1421,27 @@ func folderRemove(r *folderRecord) error {
 	_ = exec.Command("fusermount3", "-u", "-z", r.Mount).Run()
 	_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "view")).Run()
 	_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "mnt")).Run()
+	if r.RepoMount != "" {
+		_ = exec.Command("fusermount3", "-u", "-z", r.RepoMount).Run()
+	}
 	if err := os.RemoveAll(r.Store); err != nil {
 		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
 	}
-	for _, dir := range []string{r.Mount, r.Parent} {
+	if r.Repo != "" {
+		for _, dir := range []string{r.Repo + ".tmp", r.Repo, r.repoWork()} {
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("folder-job: remove %s: %w", dir, err)
+			}
+		}
+	}
+	// The agent channel's socket (the daemon closes its listener at its next sync).
+	if err := os.Remove(agentSocketPath(r)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("folder-job: remove %s: %w", agentSocketPath(r), err)
+	}
+	for _, dir := range []string{r.Mount, r.Parent, r.RepoMount, r.RepoParent} {
+		if dir == "" {
+			continue
+		}
 		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("folder-job: remove %s: %w", dir, err)
 		}
