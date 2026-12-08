@@ -956,7 +956,13 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 	if reason := gateReason(name); reason != "" {
 		return reason
 	}
-	p, err := loadProject(cfg, name)
+	// The project load is bounded by the fsguard (request_timeout_seconds):
+	// concurrent gates of one project share one in-flight load, and the gate
+	// only reads the project it returns.
+	p, err := boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")", cfg.fsTimeout(), func() (*project, error) { return loadProject(cfg, name) })
+	if errors.Is(err, errFSUnresponsive) {
+		return fmt.Sprintf("runtime gate of project %s: %v; nothing was built", name, err)
+	}
 	if err != nil || p.state.Down || p.file.Landing == nil {
 		return "" // the request itself reports these
 	}
@@ -1166,4 +1172,3 @@ func pruneWorktreesLost(cfg *Config) error {
 	}
 	return writeWorktreesLost(cfg, keep)
 }
-

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,10 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		"config": cfg.path, "audit_log": cfg.LogFile, "root": cfg.Root, "socket": cfg.Socket, "state": cfg.State, "view": cfg.View,
 	}
 	daemonFacts(cfg, facts)
-	head, err := readHead(cfg.State)
+	// The head, the leases and the queues are read through the fsguard
+	// (fsguard.go, request_timeout_seconds): on a hung filesystem status
+	// still answers, naming the read that hangs.
+	head, err := boundedFS("read generation head in "+cfg.State, cfg.fsTimeout(), func() (string, error) { return readHead(cfg.State) })
 	facts["head"] = head
 	if err != nil {
 		facts["head_error"] = err.Error()
@@ -63,29 +67,59 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		facts["backend_dirs"] = len(dirs)
 	}
 	var held []string
-	if entries, err := os.ReadDir(cfg.leaseDir()); err == nil {
+	type leaseScan struct {
+		held  []string
+		files int
+	}
+	if leases, err := boundedFS("read leases in "+cfg.leaseDir(), cfg.fsTimeout(), func() (leaseScan, error) {
+		var out leaseScan
+		entries, err := os.ReadDir(cfg.leaseDir())
+		if err != nil {
+			return out, err
+		}
 		for _, entry := range entries {
 			if isHeld, file, err := probeLease(filepath.Join(cfg.leaseDir(), entry.Name())); err == nil {
 				if isHeld {
-					held = append(held, strings.TrimSuffix(entry.Name(), ".lease"))
+					out.held = append(out.held, strings.TrimSuffix(entry.Name(), ".lease"))
 				} else if file != nil {
 					file.Close()
 				}
 			}
 		}
-		facts["lease_files"] = len(entries)
+		out.files = len(entries)
+		return out, nil
+	}); err == nil {
+		held = leases.held
+		facts["lease_files"] = leases.files
+	} else if errors.Is(err, errFSUnresponsive) {
+		facts["leases_error"] = err.Error()
 	}
-	if depth, err := publicationQueue(cfg).depth(cfg); err == nil {
+	// A queue's depth is counted under its lock, so its bound covers the
+	// lock wait too (a lock held longer than request_timeout_seconds is
+	// reported like a hung read, under the operation's name).
+	if depth, err := boundedFS("count tickets of the publication queue (its lock and "+publicationQueue(cfg).dir+")", cfg.fsTimeout(), func() (int, error) {
+		return publicationQueue(cfg).depth(cfg)
+	}); err == nil {
 		facts["publication_queue_depth"] = depth
+	} else if errors.Is(err, errFSUnresponsive) {
+		facts["publication_queue_error"] = err.Error()
 	}
-	if names, err := trainNames(cfg); err == nil {
+	if trains, err := boundedFS("count tickets of the train queues in "+cfg.lockDir(), cfg.fsTimeout(), func() (map[string]int, error) {
+		names, err := trainNames(cfg)
+		if err != nil {
+			return nil, err
+		}
 		trains := map[string]int{}
 		for _, name := range names {
 			if depth, err := trainQueue(cfg, name).depth(cfg); err == nil {
 				trains[name] = depth
 			}
 		}
+		return trains, nil
+	}); err == nil {
 		facts["train_queue_depth"] = trains
+	} else if errors.Is(err, errFSUnresponsive) {
+		facts["train_queue_error"] = err.Error()
 	}
 	if n, recs, err := discardedBytes(cfg); err != nil {
 		facts["discarded_error"] = err.Error()

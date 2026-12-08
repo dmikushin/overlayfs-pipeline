@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -27,6 +28,9 @@ var fsCalls = struct {
 	inFlight map[string]*fsCall
 }{inFlight: map[string]*fsCall{}}
 
+// errFSUnresponsive is wrapped by every refusal of boundedFS.
+var errFSUnresponsive = errors.New("filesystem unresponsive")
+
 func boundedFS[T any](op string, timeout time.Duration, fn func() (T, error)) (T, error) {
 	fsCalls.Lock()
 	c := fsCalls.inFlight[op]
@@ -51,8 +55,8 @@ func boundedFS[T any](op string, timeout time.Duration, fn func() (T, error)) (T
 		v, _ := c.value.(T)
 		return v, c.err
 	case <-time.After(time.Until(c.started.Add(timeout))):
-		return zero, fmt.Errorf("filesystem unresponsive: %s has not returned for %s (bound %s)",
-			op, time.Since(c.started).Round(time.Second), timeout)
+		return zero, fmt.Errorf("%w: %s has not returned for %s (bound %s)",
+			errFSUnresponsive, op, time.Since(c.started).Round(time.Second), timeout)
 	}
 }
 
