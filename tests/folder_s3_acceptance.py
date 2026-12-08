@@ -230,6 +230,8 @@ def main():
     a.add_argument("--only", choices=("main", "kill"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")
+    # fa.Env.setup (S4) passes it to `bs init`; same default as folder_acceptance.py.
+    a.add_argument("--checkpoint-depth", default="24")
     a = a.parse_args()
     e = fa.Env(a)
     e.setup()
