@@ -4998,6 +4998,9 @@ def holders_other_uid_mmap(tmp):
 @scenario
 def holders_lockfile_service_owned(tmp):
     """finding 3, review: the busy test is an F_OFD_GETLK query on <layers>/<project>/locks/<uid>-<name>.lock.busy: an unrelated flock on that file neither makes opens fail (EBUSY) nor gives a false free or busy; lock files planted or deleted in the agent-writable upper change nothing; the lockfile is the service's (directory 2710, files 0660 in the store's group), and a client of another uid opens its own but can neither remove, rename nor plant one; a uid outside the group cannot open it."""
+    # The clients run under the umask agents have after a host reset (0077); what the other uid must reach is
+    # given its mode here.
+    os.umask(0o077)
     user = f'overlayfs-pipeline-selftest-{os.getpid() & 0xffff:04x}'
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for a disposable user')
