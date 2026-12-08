@@ -71,7 +71,7 @@ MUTANTS = {
     'descriptor_cap_per_message': ('daemon.go', '\t\tif len(files) > maxDescriptors {', '\t\tif false {', ['review_s3_descriptor_fragments']),
     'lease_fd_inherited': ('main.go', '\t\t\t\tunix.CloseOnExec(fd)\n', '\t\t\t\t_ = fd\n', ['review_s6_lease_fd']),
     'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
-                                ['review_t3_unread_error_reply']),
+                                ['review_t3_unread_error_reply', 'review_t3_unread_large_reply']),
     'no_ctrunc_check': ('daemon.go', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 {', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 && false {',
                         ['review_t4_truncated_descriptors']),
     'ctrunc_fds_not_taken': ('daemon.go', 'return req, files, fmt.Errorf("request carries more than %d descriptors in one message', 'return req, nil, fmt.Errorf("request carries more than %d descriptors in one message',

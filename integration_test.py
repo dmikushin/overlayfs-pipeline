@@ -2021,6 +2021,33 @@ def review_t3_unread_error_reply(tmp):
 
 
 @scenario
+def review_t3_unread_large_reply(tmp):
+    """T3: an error reply larger than the daemon's socket send buffer, from a client that never reads it, does not pin a
+    handler: the refusal of an up whose landing.mounts entry is long quotes the entry unclipped (each '<' is 6 bytes of
+    JSON), so the write blocks until the write deadline frees the only slot."""
+    f = project_fixture(tmp, max_clients=1, request_timeout=1, allowed_mount='/usr')
+    # Absolute and canonical, under the allowed prefix, missing: rootOnly refuses it naming the whole entry.
+    mount = '/usr/' + '/'.join(['<' * 200] * 280)
+    file = f.tmp / 'long-mount.yml'
+    file.write_text(project_yml('p', f.warm, f'  mounts:\n    - "{mount}"\n'))
+    sndbuf = int(Path('/proc/sys/net/core/wmem_default').read_text())
+    with open(os.devnull, 'r+b') as null, open(file, 'rb') as project_file:
+        # A client that reads gets the whole reply: larger than the send buffer, the entry not clipped.
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno()])
+        line = sock.makefile('rb').readline()
+        sock.close()
+        reply = json.loads(line)
+        assert reply['exit'] == 2 and mount in reply['error'] and len(line) > sndbuf, (reply['exit'], len(line), sndbuf, reply['error'][:200])
+        project_file.seek(0)
+        sock = f.d.raw_fds(['up', '-file-fd', '3'], [null.fileno()] * 3 + [project_file.fileno()])
+    try:
+        wait_for(lambda: f.d.client('status').returncode == 0, 'a client that never reads its large error reply keeps the only slot', 8)
+    finally:
+        sock.close()
+    print(f'PASS: T3 a {len(line)}-byte error reply (send buffer {sndbuf}) unread by its client is cut off by the write deadline; the slot is freed', flush=True)
+
+
+@scenario
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
