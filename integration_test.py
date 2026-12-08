@@ -8023,6 +8023,7 @@ def review_gs_admin_gone_advice(tmp):
         entry = next(e for e in out if e.get('name') == 'b')
         assert entry['action'] == 'restore' and f.git(f.path('b'), 'rev-parse', 'HEAD') == heads['b'], entry
         print('PASS: status says restorable; recover and the reaper restore the registration', flush=True)
+        shutil.rmtree(_admin_of(f.path('c')))  # the reaper restored c too: gone again
         f.wt('remove', 'c', '--discard')
         assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/c/{heads["c"][:12]}') == heads['c']
         print('PASS: remove --discard of a worktree without registration keeps its engine-recorded commit as a lost ref', flush=True)

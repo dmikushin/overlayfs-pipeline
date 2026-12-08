@@ -442,12 +442,11 @@ MUTANTS = {
     'gs_foreign_admin_taken': ('worktree.py', "            if owner not in (None, os.path.join(wt, '.git')):", "            if False:", ['review_gs_pointer_untrusted']),
     'fork_lockfile_ignored': ('third_party/fuse-overlayfs/src/main.rs', "            Ok(fd) => std::mem::forget(fd),", "            Ok(fd) => drop(fd),", ['review_gs_unregister_mounted']),
     # Independent review of slice gitstate (GS-A .. GS-G).
-    'gs_client_may_delete': ('worktree.py', "        if not isinstance(refs, dict) or not refs:", "        if not isinstance(refs, dict):", ['review_gs_private_repo']),
     'gs_advice_discard': ('worktree.py', "            info = self.engine_info(name)\n            if info:", "            info = None\n            if info:", ['review_gs_admin_gone_advice']),
     'gs_recover_no_restore': ('worktree.py', "            if self.engine_info(name):\n                # gpt GS-A", "            if False:\n                # gpt GS-A", ['review_gs_admin_gone_advice']),
     'gs_discard_drops_engine_commits': ('worktree.py', "            state, _, _ = self.engine_read(name)\n            if state:", "            state = None\n            if state:", ['review_gs_admin_gone_advice']),
     'gs_missing_lockfile_free': ('worktree.py', "    if fd is None:\n        return bool(mounted_anywhere(mountpoint))", "    if fd is None:\n        return False", ['review_gs_lock_robust']),
-    'gs_client_owned_lockfile': ('worktree.py', "            return service_lock_base(self.info['layers'], os.getuid(), base[len(pre):len(base) - len(post)])", "            return mount_lock_path(mountpoint)", ['review_gs_lock_robust']),
+    'gs_client_owned_lockfile': ('worktree.py', "            return service_lock_base(self.info['layers'], os.getuid(), base[len(pre):len(base) - len(post)])", "            return mount_lock_path(mountpoint)", ['review_gs_unregister_mounted']),
     'gs_lockfile_blocking_open': ('worktree.py', "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC\n", "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC\n", ['review_gs_lock_robust']),
     'gs_gitstate_under_chain_lock': ('worktree.py', "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        fd = self.private_lock()", "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        os.close(self.lock())\n        fd = self.private_lock()", ['review_gs_watcher_cheap']),
     'gs_shadow_no_cap': ('worktree.py', "            while size > self.shadow_max_bytes:", "            while False:", ['review_gs_shadow_bounded']),

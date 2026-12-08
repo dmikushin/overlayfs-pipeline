@@ -1232,13 +1232,15 @@ class Chain:
             reflog = [o for o in head.get('reflog') or [] if isinstance(o, str)][-ENGINE_REFLOG_MAX:]
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise WtError(f'gitstate: the request header is not {{"refs": {{...}}, "reflog": [...], "admin": ID}}: {e}')
-        if not isinstance(refs, dict) or not refs:
-            raise WtError('gitstate: a state without refs is refused (engine states are never deleted by a client)')
+        if not isinstance(refs, dict):
+            raise WtError('gitstate: refs must be a map')
         for leaf, oid in refs.items():
             if not engine_leaf_ok(leaf) or not isinstance(oid, str) or not OID_RE.match(oid) or \
                     subprocess.run(['git', 'check-ref-format', f'{base}/{leaf}'], capture_output=True).returncode:
                 raise WtError(f'gitstate: refused entry {leaf!r} -> {oid!r}')
         if 'HEAD' not in refs or not NAME_RE.match(admin) or not all(OID_RE.match(o) for o in reflog):
+            # An empty map (the old delete) is refused here too: engine
+            # states are never deleted by a client.
             raise WtError('gitstate: a state needs HEAD, valid reflog ids and the admin directory id')
         self.registered_here(args.name, 'gitstate')
         pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')
