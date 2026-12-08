@@ -674,64 +674,12 @@ def build_isolation(tmp):
     p.stop()
 
 
-@scenario
-def nm_census(tmp):
-    """nmcensus.py on a real CMake/Ninja tree: own debt, object-library targets, freshness, failures, crosscheck."""
-    tool = Path(__file__).resolve().parent / 'nmcensus.py'
-    src, build, logs = Path(tmp) / 'src', Path(tmp) / 'build', Path(tmp) / 'logs'
-    src.mkdir()
-    (src / 'CMakeLists.txt').write_text(
-        'cmake_minimum_required(VERSION 3.20)\nproject(p CXX)\n'
-        'add_library(liba SHARED a.cpp)\n'
-        'add_library(core OBJECT main.cpp)\nadd_library(crt OBJECT crt.cpp)\n'
-        'add_executable(app $<TARGET_OBJECTS:core> $<TARGET_OBJECTS:crt>)\n')
-    (src / 'a.cpp').write_text('int g();\nint f() { return g(); }\n')
-    (src / 'main.cpp').write_text('int h();\nint main() { return h(); }\n')
-    (src / 'crt.cpp').write_text('int crt_undefined();\nint crt() { return crt_undefined(); }\n')
-    subprocess.run(['cmake', '-G', 'Ninja', '-S', src, '-B', build, '-DCMAKE_BUILD_TYPE=Release'],
-                   check=True, capture_output=True)
-
-    def census(*opts, targets=()):
-        r = subprocess.run([sys.executable, tool, *opts, 'host', build, logs, *targets], text=True, capture_output=True)
-        assert r.returncode == 0, (r.stdout, r.stderr)
-        rows = {}
-        for line in (logs / 'host-nm.tsv').read_text().splitlines()[1:]:
-            f = line.split('\t')
-            rows[f[1]] = f
-        return r.stdout, rows
-
-    def syms(target):
-        path = logs / f'host-syms-{target}.txt'
-        return set(path.read_text().split()) if path.exists() else None
-
-    out, rows = census('--ignore-object-library', 'crt')
-    assert set(rows) == {'liba', 'app'}, rows
-    assert syms('liba') == {'_Z1gv'} and syms('app') == {'_Z1hv'}, (syms('liba'), syms('app'))
-    census(targets=['app'])
-    assert syms('app') == {'_Z1hv', '_Z13crt_undefinedv'}, syms('app')
-    print('PASS: every linked target is found; own debt is U minus own definitions; an object-library executable is measured over its objects minus ignored libraries', flush=True)
-
-    (src / 'a.cpp').write_text('int g(); int k();\nint f() { return g() + k(); }\n')
-    out, rows = census(targets=['liba'])
-    assert syms('liba') == {'_Z1gv', '_Z1kv'} and 'rebuilt: 1 of 1' in out, out
-    print('PASS: an object older than its source is rebuilt before it is read', flush=True)
-
-    (src / 'a.cpp').write_text('int f() { return }\n')
-    out, rows = census(targets=['liba'])
-    assert rows['liba'][2:] == ['0', '-', '-', '-'] and syms('liba') is None and 'BUILD FAILED' in out, (out, rows)
-    print('PASS: a target whose objects do not build gets no number and no symbol file', flush=True)
-
-    out, rows = census('--crosscheck', targets=['app'])
-    assert rows['app'][3:] == ['2', '2', '0'], (out, rows['app'])
-    print('PASS: --crosscheck: the linker reports h() and crt_undefined() demangled; both match the mangled own debt (not_subset=0)', flush=True)
-
-
 def release_dir(tmp):
     """A release-like directory: the binary and its scripts side by side, as install.sh lays them out."""
     release = Path(tmp) / 'release'
     release.mkdir()
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'overlay-land.sh', here / 'nmcensus.sh', here / 'nmcensus.py', here / 'worktree.py'):
+    for src in (binary, here / 'overlay-land.sh', here / 'worktree.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     return release / binary.name
@@ -1351,33 +1299,6 @@ def land_through_checkpoints(tmp):
 
 
 @scenario
-def nm_census_at_tip(tmp):
-    """nmcensus.sh through a project entry point: exec -o runs it in a throwaway snapshot at the tip."""
-    f = project_fixture(tmp)
-    f.name = 'cmk'
-    f.add_project('cmk', seed_extra='cmake -G Ninja -S . -B build/cmk -DCMAKE_BUILD_TYPE=Release >/dev/null',
-                  files={'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.20)\nproject(p CXX)\nadd_library(liba SHARED lib.cpp)\n',
-                         'lib.cpp': 'int g();\nint f() { return g(); }\n'})
-    f.canonical = f.projects / 'cmk.git'
-    good(f.run_land(f.side('lib.cpp', 'int g(); int k();\nint f() { return g() + k(); }\n', 'k'), 'all'))
-    entry = f.tmp / 'entry.sh'
-    entry.write_text(f'#!/bin/sh\n[ "$1" = --exec ] && shift\nexec {f.bs} exec -project cmk "$@"\n')
-    entry.chmod(0o755)
-    census = Path(__file__).resolve().parent / 'nmcensus.sh'
-    before = f.p.names()
-    out = f.tmp / 'census'
-    r = subprocess.run([census, out, 'cmk'], env=dict(f.d.env, OVERLAY_LAND=str(entry)), text=True, capture_output=True)
-    good(r)
-    assert (out / 'cmk-syms-liba.txt').read_text().split() == ['_Z1gv', '_Z1kv'], (out / 'cmk-syms-liba.txt').read_text()
-    wait_for(lambda: f.p.names() == before, f'a snapshot was kept: {set(f.p.names()) ^ set(before)}', 10)
-    print('PASS: nmcensus.sh censuses the tip in a throwaway snapshot through the client; results extracted by the caller; no snapshot kept', flush=True)
-    r = subprocess.run([census, out, 'cmk'], env=f.d.env, text=True, capture_output=True)
-    assert r.returncode == 2 and 'OVERLAY_LAND' in r.stderr, r.stderr
-    print('PASS: nmcensus.sh without OVERLAY_LAND is a configuration error (exit 2)', flush=True)
-    f.d.stop()
-
-
-@scenario
 def daemon_project(tmp):
     """Through the daemon: allow-list, up, land with a thin pack, exec -o, client hangup, a seeding client's death."""
     f = project_fixture(tmp)
@@ -1798,13 +1719,6 @@ def review_r9_release_manifest(tmp):
     assert r.returncode != 0 and 'overlay-land.sh' in r.stderr, (r.returncode, r.stderr)
     assert not (prefix / 'current').exists(), 'a tampered release was activated'
     print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
-    # nmcensus is an optional tool: only --tool nmcensus installs it (and lists it in SHA256SUMS).
-    assert not (release / 'nmcensus.sh').exists() and 'nmcensus' not in (release / 'SHA256SUMS').read_text()
-    r = subprocess.run([install, '--tool', 'nmcensus', Path(tmp) / 'prefix2'], text=True, capture_output=True)
-    good(r)
-    rel2 = Path(r.stdout.split()[0]).parent
-    assert (rel2 / 'nmcensus.sh').exists() and (rel2 / 'nmcensus.py').exists() and 'nmcensus.py' in (rel2 / 'SHA256SUMS').read_text()
-    print('PASS: nmcensus is installed only with --tool nmcensus', flush=True)
 
 
 @scenario
@@ -6402,22 +6316,103 @@ def space_reaper(tmp):
     finally:
         f.finish()
 
+# Project names, and build systems, artefacts or tools of particular projects:
+# the engine and its documents name none of them (I4).
+DENY = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc', 'nmcensus', 'cmake', 'ninja', r'\.obj\b', 'ccache')
+
+
+def tracked_documents(here):
+    """Every tracked Markdown document outside the fuse fork (the fork has its own upstream docs)."""
+    out = subprocess.run(['git', '-C', here, 'ls-files', '-z', '--', '*.md'], text=True, capture_output=True, check=True).stdout
+    return sorted(here / n for n in out.split('\0') if n and not n.startswith('third_party/'))
+
+
+def deny_hits(paths):
+    return [f'{p.name}:{i}: {line.strip()[:100]}' for p in paths
+            for i, line in enumerate(p.read_text().splitlines(), 1) if any(re.search(d, line.lower()) for d in DENY)]
+
+
 @scenario
 def engine_has_no_project_identifiers(tmp):
-    """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) names a project, a build system (cmake, ninja, ccache) or a platform artefact (.obj). A guard for a deny-list; it does not replace the review."""
-    # Project names, and build systems or artefacts of particular projects.
-    deny = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc', 'cmake', 'ninja', r'\.obj\b', 'ccache')
+    """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) and no tracked document names a project, a build system (cmake, ninja, ccache), a platform artefact (.obj) or a project's tool. A guard for a deny-list; it does not replace the review."""
     here = Path(__file__).resolve().parent
-    # The engine's documentation too (glm part 3): SKILL.md; the optional
-    # tools' documents (NMCENSUS.md) are not the engine's.
     sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'overlay-land.sh', here / 'install.sh'] +
                      list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')) +
-                     [here / 'skills/overlayfs-pipeline/SKILL.md'])
-    found = [f'{p.name}:{i}: {line.strip()[:100]}' for p in sources
-             for i, line in enumerate(p.read_text().splitlines(), 1) if any(re.search(d, line.lower()) for d in deny)]
+                     tracked_documents(here))
+    found = deny_hits(sources)
     assert not found, found
-    print(f'PASS: no project identifier ({", ".join(deny)}) in {len(sources)} engine sources', flush=True)
+    print(f'PASS: no project identifier ({", ".join(DENY)}) in {len(sources)} engine sources and documents', flush=True)
 
+
+# The repository's root: what belongs there and what a reader finds first.
+# Go sources (*.go) are allowed in the root for now; a later slice moves them
+# under cmd/, and then this rule drops them.
+ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
+                'overlay-land.sh', 'worktree.py', 'deploy', 'skills', 'tests', 'third_party'}
+README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
+                   'Limits and threat model', 'Development', 'Repository layout')
+
+
+def layout_problems(here):
+    """Every violation of the repository layout rules in the checkout at `here` (empty: the layout holds)."""
+    def git(*args):
+        return [n for n in subprocess.run(['git', '-C', here, *args, '-z'], text=True, capture_output=True,
+                                          check=True).stdout.split('\0') if n]
+    tracked = git('ls-files')
+    present = tracked + git('ls-files', '--others', '--exclude-standard')
+    problems = []
+    for top in sorted({n.split('/')[0] for n in present}):
+        if top not in ROOT_ENTRIES and not (top.endswith('.go') and '/' not in top):
+            problems.append(f'unexpected root entry {top}')
+    for n in tracked:
+        if '__pycache__' in n.split('/') or n.split('/')[0] == 'review':
+            problems.append(f'tracked {n}')
+    readme = here / 'README.md'
+    if not readme.is_file():
+        problems.append('README.md is missing')
+    else:
+        headings = {l.lstrip('#').strip() for l in readme.read_text().splitlines() if l.startswith('## ')}
+        problems += [f'README.md lacks the section "## {h}"' for h in README_SECTIONS if h not in headings]
+    problems += [f'project identifier in {h}' for h in deny_hits(tracked_documents(here))]
+    return problems
+
+
+@scenario
+def repo_layout(tmp):
+    """The repository root holds only the expected entries, README.md has every required section, no __pycache__ or review/ is tracked, and no document names a project from DENY; each rule is shown to fail on a disposable clone."""
+    here = Path(__file__).resolve().parent
+    problems = layout_problems(here)
+    assert not problems, problems
+    print('PASS: repository layout: root entries, README sections, nothing stray tracked, documents generic', flush=True)
+    # Negative controls on a disposable clone of HEAD plus the working tree's state of this file's rules.
+    clone = Path(tmp) / 'clone'
+    subprocess.run(['git', 'clone', '-q', '--no-checkout', here, clone], check=True)
+    subprocess.run(['git', '-C', clone, 'checkout', '-q', 'HEAD'], check=True)
+    for rel in ('README.md', '.gitignore'):  # the rules are checked against the working tree, not only HEAD
+        (clone / rel).write_bytes((here / rel).read_bytes())
+    git = lambda *a: subprocess.run(['git', '-C', clone, *a], check=True, capture_output=True)
+    assert not layout_problems(clone), layout_problems(clone)
+    cases = []
+    (clone / 'stray.txt').write_text('x\n')
+    cases.append(('stray root entry', 'unexpected root entry stray.txt'))
+    (clone / 'review').mkdir()
+    (clone / 'review' / 'r.md').write_text('review\n')
+    git('add', '-f', 'review/r.md')
+    cases.append(('tracked review/', 'tracked review/r.md'))
+    (clone / 'tests' / '__pycache__').mkdir()
+    (clone / 'tests' / '__pycache__' / 'x.pyc').write_bytes(b'\0')
+    git('add', '-f', 'tests/__pycache__/x.pyc')
+    cases.append(('tracked __pycache__', 'tracked tests/__pycache__/x.pyc'))
+    text = (clone / 'README.md').read_text()
+    (clone / 'README.md').write_text(text.replace('## Operations', '## Ops') + '\nBuilt with ninja.\n')
+    cases.append(('missing section', 'README.md lacks the section "## Operations"'))
+    cases.append(('deny-listed name', 'project identifier in README.md'))
+    problems = layout_problems(clone)
+    for what, expect in cases:
+        assert any(p.startswith(expect) for p in problems), (what, problems)
+    (clone / 'README.md').unlink()
+    assert 'README.md is missing' in layout_problems(clone)
+    print(f'PASS: repository layout negative controls: {len(cases) + 1} violations each reported', flush=True)
 
 
 def real_bytes(*tops):

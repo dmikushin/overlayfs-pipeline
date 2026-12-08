@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# install.sh [--activate] [--tool NAME]... PREFIX -- install the committed
-# state of this repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,overlay-land.sh,worktree.py,SHA256SUMS}, plus each
-# optional tool named (`--tool nmcensus`: nmcensus.sh and nmcensus.py, a
-# link census of a project's build tree; not part of the engine);
+# install.sh [--activate] PREFIX -- install the committed state of this
+# repository as an immutable release PREFIX/releases/<commit12>/
+# {build-snapshotter,overlay-land.sh,worktree.py,SHA256SUMS};
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink).
 #
@@ -26,25 +24,14 @@
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
-activate="" tools=()
-while (( $# > 1 )); do
-    case $1 in
-        --activate) activate=1; shift ;;
-        --tool)
-            case ${2:-} in
-                nmcensus) tools+=(nmcensus.sh nmcensus.py) ;;
-                *) say "unknown tool '${2:-}' (known: nmcensus)"; exit 2 ;;
-            esac
-            shift 2 ;;
-        *) break ;;
-    esac
-done
-(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] [--tool NAME]... PREFIX (absolute)"; exit 2; }
+activate=""
+[[ ${1:-} == --activate ]] && { activate=1; shift; }
+(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] PREFIX (absolute)"; exit 2; }
 prefix=$1
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")
+files=(build-snapshotter overlay-land.sh worktree.py)
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 
@@ -97,4 +84,3 @@ if [[ -n $activate ]]; then
     say "activated $commit: $prefix/current -> releases/$commit"
 fi
 printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh"
-[[ ! -e $release/nmcensus.sh ]] || printf '%s\n' "$release/nmcensus.sh"
