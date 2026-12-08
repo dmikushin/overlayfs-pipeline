@@ -81,6 +81,12 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		}
 		facts["train_queue_depth"] = trains
 	}
+	if n, recs, err := discardedBytes(cfg); err != nil {
+		facts["discarded_error"] = err.Error()
+	} else {
+		facts["discarded_bytes"] = n
+		facts["discarded_records"] = recs
+	}
 	slices.Sort(held)
 	facts["leases_held"] = strings.Join(held, ",")
 	h, err := measure(ctx, cfg, sn)

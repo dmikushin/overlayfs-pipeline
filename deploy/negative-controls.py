@@ -420,6 +420,14 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # Slice discard (R3, R4, R6): remove --discard parks instead of deleting.
+    'discard_deletes': ('worktree.py', "            self.discard_park(name, wt, upper, meta, state)\n            return\n", "            pass\n", ['review_discard_parks', 'review_discard_undelete']),
+    'discard_parked_open': ('worktree.py', "            os.chmod(dest, 0o700)  # readable only by its owner while parked", "            pass", ['review_discard_unreachable']),
+    'discard_index_not_restored': ('worktree.py', "            if admin and os.path.isdir(saved):", "            if False:", ['review_discard_undelete']),
+    'discard_expiry_before_sweep': ('worktree.py', "            if last_sweep <= expiry:", "            if False:", ['review_discard_expiry']),
+    'discard_never_expires': ('worktree.py', "            if time.time() < expiry:\n                continue", "            if True:\n                continue", ['review_discard_expiry']),
+    'discard_not_resumed': ('worktree.py', "                out += self.restore_discarding()\n", "", ['review_discard_killed']),
+    'discard_not_counted': ('status.go', "\t\tfacts[\"discarded_bytes\"] = n", "\t\tfacts[\"discarded_bytes\"] = 0", ['review_discard_parks']),
 }
 
 
