@@ -172,6 +172,23 @@ func userManager(name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// hostCtl runs ARGV (systemctl or systemd-run, --user) in a job unit of the
+// service's user manager and waits for it. From inside a request's PID
+// namespace systemctl and a non-waiting systemd-run connect to the manager's
+// private socket, whose authentication fails ("Failed to connect to user
+// scope bus via local transport: No data available", measured); systemd-run
+// --wait goes through the user bus and works, so every other call is made
+// from such a job, in the host's namespaces.
+func hostCtl(unit string, argv ...string) *exec.Cmd {
+	run := fmt.Sprintf("/run/user/%d", os.Geteuid())
+	return userManager("systemd-run", append([]string{"--wait", "--pipe", "--quiet", "--collect", "--unit=" + unit,
+		"-E", "XDG_RUNTIME_DIR=" + run, "-E", "DBUS_SESSION_BUS_ADDRESS=unix:path=" + run + "/bus"}, argv...)...)
+}
+
+func (c *Config) folderCtlUnit(id string) string {
+	return c.serviceName() + "-folder-ctl@" + id + "-" + newID()[:6] + ".service"
+}
+
 // ---------------------------------------------------------------- client
 
 // folderClientArgv turns `folder create|release|ls|rechain ...` into the
@@ -546,7 +563,7 @@ func startFolderMount(cfg *Config, r *folderRecord) error {
 		return err
 	}
 	unit := cfg.folderUnit(r.ID)
-	cmd := userManager("systemd-run", "--quiet", "--collect", "--unit="+unit,
+	cmd := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit="+unit,
 		"-p", "Description=overlayfs-pipeline folder "+r.ID+" ("+r.Project+")",
 		// The fork daemonizes once it has mounted: the unit is started
 		// exactly when the folder is usable.
@@ -563,7 +580,7 @@ func startFolderMount(cfg *Config, r *folderRecord) error {
 
 func stopFolderMount(cfg *Config, r *folderRecord) error {
 	unit := cfg.folderUnit(r.ID)
-	out, err := userManager("systemctl", "stop", unit).CombinedOutput()
+	out, err := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemctl", "--user", "stop", unit).CombinedOutput()
 	if err != nil && !strings.Contains(string(out), "not loaded") {
 		return fmt.Errorf("folder %s: stop unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
 	}
@@ -571,7 +588,7 @@ func stopFolderMount(cfg *Config, r *folderRecord) error {
 }
 
 func folderUnitState(cfg *Config, id string) string {
-	out, _ := userManager("systemctl", "is-active", cfg.folderUnit(id)).Output()
+	out, _ := hostCtl(cfg.folderCtlUnit(id), "/usr/bin/systemctl", "--user", "is-active", cfg.folderUnit(id)).Output()
 	return strings.TrimSpace(string(out))
 }
 

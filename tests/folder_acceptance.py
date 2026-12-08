@@ -109,7 +109,7 @@ class Env:
         for f in ("bwrap.so", "libbwrap.so.0"):
             self.root("install", "-m", "0755", os.path.join(self.a.bwrap, f), os.path.join(self.bin, "py", f))
         self.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, self.svc, self.bp)
-        self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, RUN)
+        self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, RUN, self.svc + "/projects")  # as provision.sh
         self.root("install", "-d", "-m", "0700", "-o", AGENT, self.home)
         self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
