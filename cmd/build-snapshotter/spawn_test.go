@@ -14,7 +14,9 @@ import (
 // Every child a source of this package starts leads a session of its own, so a
 // kill(0) by a project's code (or by anything it starts) never reaches the
 // daemon, a supervisor or whoever started them.
-// Every non-test Go source of the package is checked (spawnSources).
+// Every non-test Go source of the package is checked (spawnSources). The
+// sources sit next to this test file; the test runs from the package
+// directory, which `go test` sets to the package's directory.
 func spawnSources(t *testing.T) []string {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

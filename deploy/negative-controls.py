@@ -13,6 +13,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The Go daemon's sources live under this directory; mutant entries name the
+# file relative to it.
+GO_DIR = 'cmd/build-snapshotter'
+
 MUTANTS = {
     # name: (file, old text, new text, scenarios)
     'no_store_overmount': ('main.go', '\tif err := isolate.apply(); err != nil {', '\tif err := error(nil); err != nil {',
@@ -826,7 +830,9 @@ def run(name, work, src, binary_dir):
     fuse = Path(os.path.expanduser(f'~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-{recorded[:12]}'))
     if file.startswith(fork + '/'):
         subprocess.run(f'git -C {src}/{fork} archive {recorded} | tar -x -C {tree}/{fork}', shell=True, check=True)
-    path = tree / file
+    path = tree / GO_DIR / file if file.endswith('.go') else tree / file
+    if not path.is_file():
+        return name, 'ERROR', f'file not found: {GO_DIR + "/" + file if file.endswith(".go") else file}'
     text = path.read_text()
     if old not in text:
         return name, 'ERROR', f'text to remove not found in {file}'
@@ -837,7 +843,7 @@ def run(name, work, src, binary_dir):
     subprocess.run(f'git init -q . && git add -A && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
     log = work / f'{name}.log'
     with open(log, 'w') as out:
-        build = subprocess.run(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', '.'], cwd=tree, stdout=out, stderr=out,
+        build = subprocess.run(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/build-snapshotter'], cwd=tree, stdout=out, stderr=out,
                                env=dict(os.environ, GO111MODULE='on'))
         if build.returncode:
             return name, 'ERROR', f'build failed, see {log}'
@@ -854,7 +860,7 @@ def run(name, work, src, binary_dir):
         for scenario in scenarios:
             if scenario.startswith('go:'):
                 # A Go unit test of the mutated tree (go:TestName).
-                r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', '.'], cwd=tree,
+                r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', './cmd/build-snapshotter'], cwd=tree,
                                    stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
             else:
                 # A scenario that hangs under a mutant proves nothing: it is

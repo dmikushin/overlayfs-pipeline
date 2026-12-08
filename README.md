@@ -171,9 +171,9 @@ Operator commands run as the service: `sudo -u overlayfs-pipeline build-snapshot
 ## Development
 
 ```sh
-GO111MODULE=on go build -o OUT/build-snapshotter .        # OUT outside the checkout: the layout test flags stray files
-GO111MODULE=on go test -count=1 .
-go vet .
+GO111MODULE=on go build -o OUT/build-snapshotter ./cmd/build-snapshotter   # OUT outside the checkout: the layout test flags stray files
+GO111MODULE=on go test -count=1 ./...
+go vet ./...
 python3 integration_test.py OUT/build-snapshotter           # every scenario (long; disposable fixtures under /dev/shm)
 python3 integration_test.py OUT/build-snapshotter -k NAME    # one scenario, e.g. repo_layout or engine_has_no_project_identifiers
 python3 integration_test.py OUT/build-snapshotter --via-daemon
@@ -189,12 +189,12 @@ Tests never touch a live service: each scenario runs its own daemon on its own s
 
 | Path | Contents |
 |---|---|
-| `*.go` | the `build-snapshotter` binary (daemon, snapshotter, train, admission, publication, supervisor, store loss); moves under `cmd/` in a later change |
+| `cmd/build-snapshotter/` | the `build-snapshotter` binary's Go sources (daemon, snapshotter, train, admission, publication, supervisor, store loss), `package main` |
 | `worktree.py` | worktree mode: `worktree` client (runs as the caller) and `wtchain` service side (layer chains, registry, import) |
 | `overlay-land.sh` | landing adapter: seed, exec, and the train phases of a landing |
 | `install.sh` | immutable releases |
 | `deploy/` | `provision.sh`, the systemd unit, the fuse fork's build script, isolation self-test, negative controls, a raw control-socket client |
 | `tests/` | stress and measurement tools, the predecessor tool `legacy_wt.py` as an import fixture, fixture guard, cross-uid self-test |
-| `integration_test.py`, `unit_test.go` | the integration scenarios (including `repo_layout`) and Go unit tests |
+| `integration_test.py` | the integration scenarios (including `repo_layout`); Go unit tests live in `cmd/build-snapshotter/*_test.go` |
 | `skills/overlayfs-pipeline/SKILL.md` | the operational reference |
 | `third_party/fuse-overlayfs` | the fuse-overlayfs fork (submodule) |

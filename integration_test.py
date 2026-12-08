@@ -8220,19 +8220,26 @@ def deny_hits(paths):
 def engine_has_no_project_identifiers(tmp):
     """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) and no tracked document names a project, a build system (cmake, ninja, ccache), a platform artefact (.obj) or a project's tool. A guard for a deny-list; it does not replace the review."""
     here = Path(__file__).resolve().parent
-    sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'worktree_holders.py', here / 'overlay-land.sh', here / 'install.sh'] +
+    sources = sorted(list(here.rglob('*.go')) + [here / 'worktree.py', here / 'worktree_holders.py', here / 'overlay-land.sh', here / 'install.sh'] +
                      list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')) +
                      tracked_documents(here))
     found = deny_hits(sources)
     assert not found, found
     print(f'PASS: no project identifier ({", ".join(DENY)}) in {len(sources)} engine sources and documents', flush=True)
+    # Negative control: a Go file outside cmd/build-snapshotter/ naming a build system is caught.
+    probe = Path(tmp) / 'probe.go'
+    probe.write_text('package main // cmake ccache\n')
+    hit = deny_hits([probe])
+    assert hit and 'probe.go' in hit[0], hit
+    print(f'PASS: a deny-listed identifier in a Go file is caught regardless of directory ({hit[0][:60]}...)', flush=True)
 
 
 # The repository's root: what belongs there and what a reader finds first.
-# Go sources (*.go) are allowed in the root for now; a later slice moves them
-# under cmd/, and then this rule drops them.
-ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
+# Go sources live under cmd/build-snapshotter/ only; a *.go file anywhere else
+# (the root included) is a layout violation.
+ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'cmd', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
                 'overlay-land.sh', 'worktree.py', 'worktree_holders.py', 'deploy', 'skills', 'tests', 'third_party'}
+GO_PACKAGE_DIR = 'cmd/build-snapshotter'  # the only directory allowed to hold Go sources
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
@@ -8246,8 +8253,11 @@ def layout_problems(here):
     present = tracked + git('ls-files', '--others', '--exclude-standard')
     problems = []
     for top in sorted({n.split('/')[0] for n in present}):
-        if top not in ROOT_ENTRIES and not (top.endswith('.go') and '/' not in top):
+        if top not in ROOT_ENTRIES:
             problems.append(f'unexpected root entry {top}')
+    for n in present:
+        if n.endswith('.go') and not n.startswith(GO_PACKAGE_DIR + '/'):
+            problems.append(f'Go source outside {GO_PACKAGE_DIR}/: {n}')
     for n in tracked:
         if '__pycache__' in n.split('/') or n.split('/')[0] == 'review':
             problems.append(f'tracked {n}')
@@ -8279,6 +8289,11 @@ def repo_layout(tmp):
     cases = []
     (clone / 'stray.txt').write_text('x\n')
     cases.append(('stray root entry', 'unexpected root entry stray.txt'))
+    (clone / 'stray.go').write_text('package main\n')
+    cases.append(('Go source in the root', f'Go source outside {GO_PACKAGE_DIR}/: stray.go'))
+    (clone / 'cmd' / 'helper').mkdir()
+    (clone / 'cmd' / 'helper' / 'main.go').write_text('package main // cmake ccache\n')
+    cases.append(('Go source in another cmd subdirectory', f'Go source outside {GO_PACKAGE_DIR}/: cmd/helper/main.go'))
     (clone / 'review').mkdir()
     (clone / 'review' / 'r.md').write_text('review\n')
     git('add', '-f', 'review/r.md')
@@ -8535,7 +8550,7 @@ def _py_sites(path, visit):
 def _go_sites(pattern):
     """(file:func, match) for every match of PATTERN in the engine's Go sources (not tests)."""
     out = []
-    for go in sorted(HERE.glob('*.go')):
+    for go in sorted(HERE.rglob('*.go')):
         if go.name.endswith('_test.go'):
             continue
         func = ''

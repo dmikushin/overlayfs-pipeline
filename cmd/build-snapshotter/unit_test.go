@@ -426,7 +426,8 @@ func TestWorktreeNameRules(t *testing.T) {
 // the daemon stays unprivileged; the reaper runs as each client user from a
 // root-owned system timer, deploy/provision.sh).
 func TestUnitsGrantNoCapabilities(t *testing.T) {
-	for _, unit := range []string{"deploy/overlayfs-pipeline.service", "deploy/overlayfs-pipeline-reap@.service", "deploy/overlayfs-pipeline-reap@.timer"} {
+	// The units live in deploy/ at the repository root, two levels up from this package.
+	for _, unit := range []string{"../../deploy/overlayfs-pipeline.service", "../../deploy/overlayfs-pipeline-reap@.service", "../../deploy/overlayfs-pipeline-reap@.timer"} {
 		data, err := os.ReadFile(unit)
 		if err != nil {
 			t.Fatal(err)
