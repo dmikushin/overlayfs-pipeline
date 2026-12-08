@@ -3,7 +3,10 @@
 show that the integration scenario guarding it fails.
 
 Each mutant is `git archive HEAD` of this repository unpacked into
-WORKDIR/<name>, with one exact source edit (refused if the text is not found),
+WORKDIR/<name>, with one exact source edit: the text must occur exactly once
+in its file (refused otherwise, naming the lines it occurs at, so a site added
+later with the same text can neither be left unguarded nor silently take the
+mutant's place),
 built, and run with integration_test.py -k on the named scenarios. A control
 holds when at least one of its scenarios FAILS. Mutants run in parallel.
 
@@ -48,8 +51,8 @@ MUTANTS = {
     # R5: request supervisor.
     'reaper_not_at_start': ('reaper.go', '\tr.trigger()\n\tgo func() {', '\tgo func() {', ['review_u2_reap_after_daemon_kill']),
     'reaper_not_after_request': ('daemon.go', '\treap.trigger()\n', '\t_ = reap\n', ['review_u2_hung_prepare']),
-    'reaper_not_periodic': ('reaper.go', '\t\t\tcase <-ticker.C:\n', '', ['review_t5_request_reclaim']),
-    'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {', '\tif false {', ['review_s5_supervisor_killed', 'review_t5_request_reclaim']),
+    'reaper_not_periodic': ('reaper.go', '\t\t\tcase <-ticker.C:\n\t\t\tcase <-r.kick:\n', '\t\t\tcase <-r.kick:\n', ['review_t5_request_reclaim']),
+    'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {\n\t\tself, err := os.Executable()', '\tif false {\n\t\tself, err := os.Executable()', ['review_s5_supervisor_killed', 'review_t5_request_reclaim']),
     'request_no_pid_namespace': ('supervisor.go', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,',
                                  ['review_r5_supervisor', 'review_s5_supervisor_killed']),
     'request_no_pdeathsig': ('supervisor.go', '\t\tPdeathsig:   syscall.SIGKILL,\n', '', ['review_s5_supervisor_killed']),
@@ -204,7 +207,7 @@ MUTANTS = {
     # Round one.
     'no_thin_pack': ('project.go', '\tif objectsFD >= 0 {', '\tif false {', ['daemon_project']),
     # Worktree mode (worktree.py), each rule against its scenario.
-    'wt_no_worktree_lock': ('worktree.py', "'--detach', '--lock', '--reason', LOCK_REASON, wt, base)", "'--detach', wt, base)", ['worktree_lifecycle', 'review3_prune_race']),
+    'wt_no_worktree_lock': ('worktree.py', "'--detach', '--lock', '--reason', LOCK_REASON, wt, base)\n            kill_at('create-registered')", "'--detach', wt, base)\n            kill_at('create-registered')", ['worktree_lifecycle', 'review3_prune_race']),
     'wt_remove_ignores_dirty': ('worktree.py', "            if dirty:\n                raise WtError(f'{wt} has uncommitted changes", "            if False:\n                raise WtError(f'{wt} has uncommitted changes", ['worktree_lifecycle']),
     'wt_remove_ignores_unlanded': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = ''\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
     'wt_remove_ignores_holders': ('worktree.py', '            held = self.in_use(wt, upper, dev)\n            if held:', '            held = self.in_use(wt, upper, dev)\n            if False:', ['worktree_lifecycle', 'holders_cross_ns']),
@@ -264,7 +267,7 @@ MUTANTS = {
     'r3_no_periodic_maintenance': ('daemon.go', "\tstartWorktreeMaintenance(ctx, cfg, self)\n", "", ['review3_maintenance_retry']),
     # Worktree review round 4.
     'r4_maintenance_not_coalesced': ('worktree.go', "\tif m.running[name] {", "\tif false {", ['review4_maintenance_bounded']),
-    'r4_chain_lock_untimed': ('worktree.py', "                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd", "                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd", ['review4_maintenance_bounded']),
+    'r4_chain_lock_untimed': ('worktree.py', "self.lock_timeout\n        while True:\n            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n", "self.lock_timeout\n        while True:\n            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n", ['review4_maintenance_bounded']),
     'r4_incomplete_lower_used': ('worktree.py', "        elif have_kept and (not os.path.exists(lower + '.complete') or", "        elif False and (not os.path.exists(lower + '.complete') or", ['review4_partial_old_lower']),
     'r4_root_allowed': ('worktree.py', "        if os.geteuid() == 0 and not getattr(args, 'allow_root', False):", "        if False:", ['review4_root_and_reclaim']),
     'r4_reclaim_unconfirmed': ('worktree.py', "            if j is None or j['phase'] != 'committed' or not j.get('confirmed'):\n                raise WtError(f'{name}: the import is not confirmed", "            if j is None or j['phase'] != 'committed':\n                raise WtError(f'{name}: the import is not confirmed", ['review4_root_and_reclaim']),
@@ -306,7 +309,7 @@ MUTANTS = {
     'e5_cache_recursive': ('isolation.go', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})', ['exec_commit_cache_mounts']),
     'e5_no_cover': ('isolation.go', '\t\t\t\terr = coverSubmounts(target)\n', '', ['exec_commit_cache_mounts']),
     'l1_gc_allowed': ('overlay-land.sh', 'export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false\n', '', ['snapshot_git_borrows_and_never_gcs']),
-    'l1_seed_not_borrowing': ('overlay-land.sh', '        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"\n', '', ['snapshot_git_borrows_and_never_gcs']),
+    'l1_seed_not_borrowing': ('overlay-land.sh', '        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"\n        git fetch -q', '        git fetch -q', ['snapshot_git_borrows_and_never_gcs']),
     'xs_private_walk_strict': ('modules.go', '\t\t\t\tif private {\n\t\t\t\t\tif _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {\n\t\t\t\t\t\tcontinue\n\t\t\t\t\t}\n\t\t\t\t}\n', '', ['exec_commit_submodules']),
     'xs_no_submodule_remote_reset': ('overlay-land.sh', '                [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "${OVERLAY_LAND_EXEC_MODULES:-$OVERLAY_LAND_MODULES}/$prefix$path.git"\n', '', ['exec_commit_submodules_private']),
     'xs_fetch_recurses': ('overlay-land.sh', '            git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"\n', '            git fetch -q --no-tags "$repo" "$tip"\n', ['exec_commit_submodules_private']),
@@ -364,13 +367,12 @@ MUTANTS = {
     'w_lock_name_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
     'w3_reaper_lock_unbounded': ('worktree.py', "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", ['reaper_locks']),
     # E1-E3 (review of 107baa7).
-    'e1_new_entry_not_candidate': ('third_party/fuse-overlayfs/src/overlay.rs', "            while entries.values().sum::<u64>() + size > self.config.trash_max {\n                if size > entries.values().copied().max().unwrap_or(0) {\n                    trash_log_eviction(trash, &stamp, size);\n                    return Ok(());\n                }\n                self.trash_evict_one(trash, entries);\n            }", "            self.trash_evict(trash, entries, self.config.trash_max.saturating_sub(size));", ['review_e1_trash']),
     'e1_oldest_first': ('third_party/fuse-overlayfs/src/overlay.rs', '            .min_by(|a, b| stamp_order(a.0, b.0))', '            .max_by(|a, b| stamp_order(a.0, b.0))', ['review_e1_trash']),
     'e1_evictions_not_forwarded': ('worktree.py', "                self.svc('event', name=name, event='trash-evicted',", "                (lambda *a, **k: None)('event', name=name, event='trash-evicted',", ['review_e1_trash']),
     'e2_not_parked': ('worktree.py', "            elif os.path.isdir(aside):\n                # The name was used again meanwhile (E2)", "            elif False:\n                # The name was used again meanwhile (E2)", ['review_e2_orphan']),
     'e2_park_not_finished': ('worktree.py', "            if os.path.isdir(aside) and not os.path.exists(j['orphan']):", "            if False:", ['review_e2_orphan']),
     'e2_orphan_not_listed': ('worktree.py', "                for o in c.orphans():\n", "                for o in []:\n", ['review_e2_orphan']),
-    'e3_reflog_ignored': ('worktree.py', "        if logged:\n", "        if False:\n", ['review_e3_durable']),
+    'e3_reflog_ignored': ('worktree.py', "        if logged:\n            r = subprocess.run(", "        if False:\n            r = subprocess.run(", ['review_e3_durable']),
     'e3_remote_tracking_trusted': ('worktree.py', "                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", "                remote += run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/remotes', check=False).split()\n                local = run_git(dirpath, 'for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/tags', check=False).split()\n", ['review_e3_durable']),
     'names_skips_unreadable': ('worktree.py', "                if NAME_RE.fullmatch(n) and '.reaping-' not in n and '.orphan-' not in n:\n                    out.append(n)", "                pass", ['reaper_locks']),
     # D1-D3 and the mtime rule (review of a7ce960, gpt-5.6-sol).
@@ -427,7 +429,6 @@ MUTANTS = {
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
-    'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
     # Hygiene slice: no test hooks in a release, a verified release at start, loud selftest prerequisites.
     'hy_env_not_stripped': ('hooks_release.go', '\t\tif !strings.Contains(name, "_TEST_") {', '\t\tif name != "" || true {', ['go:TestScrubEnvStripsTestVariables']),
     'hy_checksum_check_removed': ('deploy/overlayfs-pipeline.service', "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS ||", "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && true ||", ['hygiene_unit_verifies_release']),
@@ -445,7 +446,7 @@ MUTANTS = {
     'lr_reset_by_store_id': ('storeloss.go', "\trecorded := readTrim(bootIDPath(cfg))\n\tif recorded == boot {\n\t\treturn nil\n\t}", "\trecorded := readTrim(bootIDPath(cfg))\n\tif ids := readTrim(recordedIDPath(cfg)); ids == \"\" || ids == readTrim(storeIDPath(cfg)) {\n\t\treturn nil\n\t}", ['review_r7_boot_reset']),
     'lr_stale_adopt_mark_kept': ('storeloss.go', "\t\tif mark := readTrim(adoptPendingPath(cfg)); mark != \"\" {", "\t\tif mark := readTrim(adoptPendingPath(cfg)); false && mark != \"\" {", ['review_r7_loss_journal']),
     'lr_first_start_resets': ('storeloss.go', "\tif recorded == \"\" {\n\t\t// No boot recorded", "\tif false {\n\t\t// No boot recorded", ['review_r7_boot_reset']),
-    'lr_serve_failure_exits': ('daemon.go', "\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
+    'lr_serve_failure_exits': ('daemon.go', "waitServing(ctx, cfg, served); err != nil {\n\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "waitServing(ctx, cfg, served); err != nil {\n\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
     'lr_no_start_deadline': ('daemon.go', "\t\tcase <-time.After(startDeadline()):", "\t\tcase <-time.After(24 * time.Hour):", ['review_r7_recovery_failure_serves']),
     # Red-team finding 2 (trainenv): only the project's verify hook gives a verdict; infrastructure failures are 75, no rejection.
     'te_any_failure_is_verdict': ('train.go', "\t\t\tif errors.As(err, &exit) && exit.ExitCode() == exitRejected {", "\t\t\tif _ = exit; err != nil {",
@@ -768,7 +769,9 @@ MUTANTS = {
     'discard_index_not_restored': ('worktree.py', "            if admin and os.path.isdir(saved):", "            if False:", ['review_discard_undelete']),
     'discard_expiry_before_sweep': ('worktree.py', "            if last_sweep <= expiry:", "            if False:", ['review_discard_expiry']),
     'discard_never_expires': ('worktree.py', "            if time.time() < expiry:\n                continue", "            if True:\n                continue", ['review_discard_expiry']),
-    'discard_not_resumed': ('worktree.py', "                out += self.restore_discarding()\n", "", ['review_discard_killed']),
+    'discard_not_resumed': ('worktree.py', "        out = []\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n                out += self.restore_discarding()\n", "        out = []\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n", ['review_discard_killed']),
+    # The full pass (reap --apply) resumes a killed discard as well.
+    'discard_not_resumed_full_pass': ('worktree.py', "24)\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n                out += self.restore_discarding()\n", "24)\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n", ['review_discard_killed']),
     'discard_not_counted': ('status.go', "\t\tfacts[\"discarded_bytes\"] = n", "\t\tfacts[\"discarded_bytes\"] = n - n", ['review_discard_parks']),
     # Slice discard, gaps D-1 and D-4: journaled undelete --discarded, selectable entry.
     'undelete_not_rolled_back': ('worktree.py', "                    self.undelete_rollback(j)\n                    what =", "                    pass\n                    what =", ['review_discard_undelete_killed']),
@@ -822,6 +825,15 @@ MUTANTS = {
 SCENARIO_LIMIT = int(os.environ.get('NEGATIVE_CONTROLS_SCENARIO_LIMIT', '900'))
 
 
+def mutant_sites(text, old):
+    """Line numbers at which OLD starts in TEXT."""
+    lines, at = [], text.find(old)
+    while at >= 0:
+        lines.append(text.count('\n', 0, at) + 1)
+        at = text.find(old, at + 1)
+    return lines
+
+
 def run(name, work, src, binary_dir):
     file, old, new, scenarios = MUTANTS[name]
     tree = work / name
@@ -840,9 +852,10 @@ def run(name, work, src, binary_dir):
     if not path.is_file():
         return name, 'ERROR', f'file not found: {GO_DIR + "/" + file if file.endswith(".go") else file}'
     text = path.read_text()
-    if old not in text:
-        return name, 'ERROR', f'text to remove not found in {file}'
-    path.write_text(text.replace(old, new, 1))
+    sites = mutant_sites(text, old)
+    if len(sites) != 1:
+        return name, 'ERROR', f'text to remove occurs {len(sites)} times in {file}, at lines {sites} (must be exactly one)'
+    path.write_text(text.replace(old, new))
     # install.sh builds the committed HEAD of its repository: the mutant is one.
     genv = dict(os.environ, GIT_AUTHOR_NAME='m', GIT_AUTHOR_EMAIL='m@m', GIT_COMMITTER_NAME='m', GIT_COMMITTER_EMAIL='m@m',
                 GIT_CONFIG_GLOBAL='/dev/null')

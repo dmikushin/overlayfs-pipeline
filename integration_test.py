@@ -10115,22 +10115,23 @@ def review_discard_killed(tmp):
         points = _exported_points(f, 'discard')
         assert points == kill_points('discard')  # KILL_DRIVERS
         assert points == ['discard-journaled', 'discard-moved'], points
-        for i, point in enumerate(points):
+        # Both automatic passes resume it: the mounts pass (every 60 s) and the full one.
+        for i, (point, ran) in enumerate((p, a) for a in (['--mounts-only'], []) for p in points):
             n = f'd{i}'
             w = _discard_setup(f, n)
             r = f.wt('remove', n, '--discard', check=False, env={'WT_TEST_KILL_AT': point})
             assert r.returncode < 0, (point, r.returncode, r.stderr[-300:])
             assert len(list((f.uppers / '.discarded').glob(f'{n}-*.discarding.json'))) == 1, list((f.uppers / '.discarded').iterdir())
             assert str(w) in f.git(f.user, 'worktree', 'list', '--porcelain')
-            out = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            out = [json.loads(l) for l in f.wt('reap', *ran, '--apply').stdout.splitlines()]
             done = [e for e in out if e['name'] == n and 'discard completed' in str(e.get('restored'))]
-            assert len(done) == 1, (point, out)
+            assert len(done) == 1, (point, ran, out)
             assert not list((f.uppers / '.discarded').glob('*.discarding.json'))
             assert str(w) not in f.git(f.user, 'worktree', 'list', '--porcelain') and not (f.uppers / n).exists()
             assert (_parked(f, n)[0] / 'upper/untracked.txt').read_text() == f'work of {n}\n'
             f.wt('undelete', n, '--discarded')
             assert '?? untracked.txt' in f.git(w, 'status', '--porcelain')
-            print(f'PASS: discard killed at {point}: finished by the automatic pass (unregistered, journal gone), then undeletable', flush=True)
+            print(f'PASS: discard killed at {point}: finished by the automatic pass reap {" ".join(ran)} --apply (unregistered, journal gone), then undeletable', flush=True)
     finally:
         f.finish()
 
