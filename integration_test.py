@@ -7939,8 +7939,13 @@ def hygiene_identity(tmp):
     try:
         out, err = proc.communicate(timeout=3)
     except subprocess.TimeoutExpired:
+        # Its stdout and stderr travel with its queued request (the daemon
+        # holds them), so they reach EOF only when the daemon reads it.
         proc.kill()
-        out, err = proc.communicate()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+        err = '(no answer within 3 s)'
     took = time.monotonic() - started
     for s in idle:
         s.close()
