@@ -72,7 +72,11 @@ def main_tests(e):
     # 3. Through the agent channel: land, measure, status, explain, ls, undelete.
     r = e.sandbox(fa_, "bs agent land HEAD", check_rc=False)
     tip = published_tip(e)
-    landed = e.as_svc("git", "-C", canon(e), "merge-base", "--is-ancestor", commit, "refs/heads/published", check_rc=False).returncode == 0
+    # land publishes its own commit of the candidate's tree (same parent, same message).
+    pub = e.as_svc("git", "-C", canon(e), "log", "-1", "--format=%T %P %s", "refs/heads/published").stdout.strip()
+    mine = e.as_svc("env", "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + os.path.join(canon(e), "objects"),
+                    "git", "--git-dir", rec["repo"], "log", "-1", "--format=%T %P %s", commit).stdout.strip()
+    landed = pub == mine and pub != ""
     check("s3_land_published", r.returncode == 0 and landed,
           "rc=%d published=%s commit=%s err=%s" % (r.returncode, tip[:12], commit[:12], r.stderr[-500:]))
     r = e.sandbox(fa_, "echo '/* measured */' >> src/main.c && git commit -qam measure && bs agent measure HEAD -- sh -c 'echo MEASURED; grep -c measured src/main.c'",
@@ -122,7 +126,7 @@ def main_tests(e):
     r = e.sandbox(fa_, "ls %s; git --git-dir=%s rev-parse HEAD 2>&1; git cat-file -t %s 2>&1; bs agent land %s 2>&1; echo end" % (
         os.path.dirname(rec["repo"]), rbrec["repo"], bcommit, bcommit), check_rc=False)
     out = r.stdout
-    check("s3_other_refs_unreachable", len(bcommit) == 40 and out.split("\n")[0] == "s3a.git"
+    check("s3_other_refs_unreachable", len(bcommit) == 40 and "s3b.git\n" not in out
           and "not a git repository" in out and "could not get object info" in out
           and "commit %s is not in this folder's repository" % bcommit in out,
           "b=%s out=%r" % (bcommit[:12], out[-700:]))

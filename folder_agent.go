@@ -38,9 +38,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // agentChannelOps: what the proxy forwards.
@@ -599,7 +598,7 @@ func isWhiteout(st os.FileInfo) bool {
 	if st.Mode()&os.ModeCharDevice == 0 {
 		return false
 	}
-	sys, ok := st.Sys().(*unix.Stat_t)
+	sys, ok := st.Sys().(*syscall.Stat_t) // os.Lstat's, not unix.Stat_t
 	return ok && sys.Rdev == 0
 }
 
