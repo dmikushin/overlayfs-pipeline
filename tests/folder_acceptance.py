@@ -433,11 +433,41 @@ def restart_with_lowers(e, fid, lowers, touch_paths=()):
         e.as_agent("touch", os.path.join(rec["mount"], p))
 
 
+SHAPE_STATUS = "git status --porcelain --untracked-files=all"
+
+
+def shape_prepare(e, f):
+    """The agent's own work in three states: one commit (src/lib.c), one staged change (a new
+    file), one unstaged change (line 1 of src/f.c); returns its commit and status."""
+    r = e.sandbox(f, "set -e; echo '/* agent commit */' >> src/lib.c; git commit -qam 'agent: lib.c'; "
+                     "echo staged > notes.txt; git add notes.txt; "
+                     "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c; cat /tmp/f.c > src/f.c; "
+                     "git rev-parse HEAD; " + SHAPE_STATUS, check_rc=False)
+    lines = r.stdout.splitlines()
+    check("s2_shape_prepared", r.returncode == 0 and len(lines) == 3, (r.stdout + r.stderr)[-400:])
+    return {"commit": lines[0] if lines else "", "status": lines[1:]}
+
+
+def shape_after(e, f, base, before):
+    r = e.bs("folder", "rechain", f["id"], "--base", base, "--json", check_rc=False)
+    st = e.sandbox(f, "git log --first-parent --format=%H -2; echo P2=$(git rev-parse HEAD^2); " + SHAPE_STATUS +
+                   "; echo ---; sed -n 1p src/f.c; sed -n 3p src/f.c; tail -n 1 src/lib.c; git show HEAD:src/lib.c | tail -n 1", check_rc=False)
+    lines = st.stdout.splitlines()
+    ok = r.returncode == 0 and len(lines) >= 3 and lines[1] == before["commit"] and lines[2] == "P2=" + base
+    check("s2_shape_commit_first_parent", ok, "rc=%d log=%s commit=%s base=%s %s" % (r.returncode, lines[:3], before["commit"], base, r.stderr[-300:]))
+    status = lines[3:lines.index("---")] if "---" in lines else []
+    check("s2_shape_status_kept", status == before["status"], "before=%s after=%s" % (before["status"], status))
+    tail = lines[lines.index("---") + 1:] if "---" in lines else []
+    check("s2_shape_content", tail == ["#define AGENT 1", "#define UP 1", "/* agent commit */", "/* agent commit */"], str(tail))
+
+
 def s2(e):
     fa = create(e, "--name", "s2")
     fsw = create(e, "--name", "s2-swap")
     fto = create(e, "--name", "s2-touch")
     fc = create(e, "--name", "s2-conflict")
+    fsh = create(e, "--name", "s2-shape")
+    shape_before = shape_prepare(e, fsh)
     # The conflict folder changes line 3 of F, the line upstream changes in k+1.
     e.sandbox(fc, "{ head -n 2 src/f.c; echo '#define UP 7'; tail -n +4 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c")
     for f in (fa, fsw, fto):
@@ -469,9 +499,12 @@ def s2(e):
         check("s2_rechain%d_outputs_equal_clean_build" % step, not diff, "different: %s" % diff)
         st = e.sandbox(fa, "git status --porcelain --untracked-files=all; echo HEAD2=$(git rev-parse HEAD^2); git diff --cached --name-only HEAD", check_rc=False)
         out = st.stdout
-        check("s2_rechain%d_edit_uncommitted" % step, re.search(r"^M. src/f.c$", out, re.M) is not None
+        # The edit was never staged: it stays an unstaged change, the only one.
+        check("s2_rechain%d_edit_uncommitted" % step, out.splitlines()[:1] == [" M src/f.c"]
               and ("HEAD2=" + info["base"]) in out and len([l for l in out.splitlines() if re.match(r"^.. ", l)]) == 1,
               out.replace("\n", " | ") + st.stderr[-200:])
+        if step == 1:
+            shape_after(e, fsh, info["base"], shape_before)
     # Negative controls on the two other folders (both built at k with the agent's edit).
     rec_k2 = record(e, fa["id"])
     lowers_k1 = None
@@ -517,7 +550,7 @@ def s2(e):
         b = e.sandbox(fo, "ninja >/tmp/n.log 2>&1 || cat /tmp/n.log; ./prog", check_rc=False)
         check("s2_offline_build", b.stdout.strip().endswith("value=1016"), b.stdout.strip()[-300:])
         e.bs("folder", "release", fo["id"], check_rc=False)
-    for f in (fa, fsw, fto, fc):
+    for f in (fa, fsw, fto, fc, fsh):
         e.bs("folder", "release", f["id"], check_rc=False)
 
 
