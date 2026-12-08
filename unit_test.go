@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -199,5 +200,40 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 		_, _ = w.Write([]byte("after the flush\n"))
 		close(stop)
 		<-done
+	}
+}
+
+// TestCheckState: a release accepts state without a marker and of its own
+// format, refuses a newer format and a corrupt marker; stampState records
+// its format and refuses newer state without overwriting it.
+func TestCheckState(t *testing.T) {
+	cfg := &Config{State: t.TempDir()}
+	if v, err := checkState(cfg); err != nil || v != 0 {
+		t.Fatalf("no marker: %d %v", v, err)
+	}
+	if err := stampState(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := checkState(cfg); err != nil || v != stateFormatVersion {
+		t.Fatalf("stamped: %d %v", v, err)
+	}
+	newer := []byte(strconv.Itoa(stateFormatVersion+1) + "\n")
+	if err := os.WriteFile(stateFormatFile(cfg), newer, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkState(cfg); err == nil || !strings.Contains(err.Error(), "newer release") {
+		t.Fatalf("newer format accepted: %v", err)
+	}
+	if err := stampState(cfg); err == nil {
+		t.Fatal("stampState overwrote newer state")
+	}
+	if got, _ := os.ReadFile(stateFormatFile(cfg)); string(got) != string(newer) {
+		t.Fatalf("marker changed: %q", got)
+	}
+	if err := os.WriteFile(stateFormatFile(cfg), []byte("x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkState(cfg); err == nil {
+		t.Fatal("corrupt marker accepted")
 	}
 }

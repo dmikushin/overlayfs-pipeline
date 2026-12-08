@@ -22,14 +22,30 @@
 # and the checksum database; needs network) and its own build cache
 # PREFIX/.gocache. The sources are trusted as committed. SHA256SUMS is written
 # by the same step that builds, so it detects changes made after the install,
-# nothing earlier. Prints the entry paths.
+# nothing earlier. Prints the entry paths. Every activation records the
+# release it replaces as PREFIX/previous.
+#
+# install.sh --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX
+# re-points PREFIX/current to RELEASE (a <commit12> under PREFIX/releases;
+# default: PREFIX/previous) without any source tree. Refused: an unknown
+# release, one that fails its SHA256SUMS, and one whose `build-snapshotter
+# check-state -config FILE` (default /var/lib/overlayfs-pipeline/config.json)
+# does not accept the state on disk. Then PREFIX/previous names the release
+# rolled back from, and the unit (default overlayfs-pipeline) is restarted:
+# there is no socket handover, so requests in flight are cut. `--unit none`
+# leaves the restart to the operator.
 set -euo pipefail
 
 say() { printf 'install: %s\n' "$*" >&2; }
-activate="" tools=()
+activate="" tools=() rollback="" target="" config=/var/lib/overlayfs-pipeline/config.json unit=overlayfs-pipeline
 while (( $# > 1 )); do
     case $1 in
         --activate) activate=1; shift ;;
+        --rollback)
+            rollback=1; shift
+            if (( $# > 1 )) && [[ $1 != --* ]]; then target=$1; shift; fi ;;
+        --config) config=${2:-}; shift 2 ;;
+        --unit) unit=${2:-}; shift 2 ;;
         --tool)
             case ${2:-} in
                 nmcensus) tools+=(nmcensus.sh nmcensus.py) ;;
@@ -39,8 +55,71 @@ while (( $# > 1 )); do
         *) break ;;
     esac
 done
-(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] [--tool NAME]... PREFIX (absolute)"; exit 2; }
+(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] [--tool NAME]... PREFIX | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
 prefix=$1
+
+# Root for a PREFIX the caller cannot write (see above).
+sudo=() owner=()
+root_if_needed() {
+    if ! mkdir -p "$prefix/releases" 2>/dev/null || [[ ! -w $prefix/releases ]]; then
+        # Root with an empty environment and the system's PATH only: sudo here
+        # keeps the caller's PATH, so a relative tool name would resolve through
+        # directories the caller can write.
+        sudo=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+        owner=(-o root -g root)
+    fi
+}
+
+verify() {
+    "${sudo[@]}" sh -c 'cd "$1" && sha256sum --quiet --strict -c SHA256SUMS' verify "$release" >&2 ||
+        { say "$release does not match its SHA256SUMS (files listed above); refusing it"; exit 1; }
+}
+
+# Point PREFIX/current at releases/$1 (atomic rename), recording the release
+# it replaces as PREFIX/previous.
+point_current() {
+    local old
+    old=$(readlink "$prefix/current" 2>/dev/null || true)
+    if [[ -n $old && $old != "releases/$1" ]]; then
+        "${sudo[@]}" ln -sfn "$old" "$prefix/.previous.$$"
+        "${sudo[@]}" mv -T "$prefix/.previous.$$" "$prefix/previous"
+    fi
+    "${sudo[@]}" ln -sfn "releases/$1" "$prefix/.current.$$"
+    "${sudo[@]}" mv -T "$prefix/.current.$$" "$prefix/current"
+}
+
+if [[ -n $rollback ]]; then
+    [[ -z $activate && ${#tools[@]} == 0 ]] || { say "--rollback takes no --activate or --tool"; exit 2; }
+    root_if_needed
+    from=$(readlink "$prefix/current" 2>/dev/null || true) from=${from#releases/}
+    if [[ -z $target ]]; then
+        target=$(readlink "$prefix/previous" 2>/dev/null || true) target=${target#releases/}
+        [[ -n $target ]] || { say "rollback: $prefix/previous does not exist (no activation recorded one); name the release: --rollback RELEASE (known: $(ls "$prefix/releases" | tr '\n' ' '))"; exit 1; }
+    fi
+    [[ $target =~ ^[0-9a-f]{12}$ && -d $prefix/releases/$target ]] ||
+        { say "rollback: unknown release '$target' (known: $(ls "$prefix/releases" | tr '\n' ' ')); refusing it"; exit 1; }
+    [[ $target != "$from" ]] || { say "rollback: $target is already current; nothing changed"; exit 1; }
+    release=$prefix/releases/$target
+    verify
+    # The target release must read the state the current one left on disk.
+    check=$("${sudo[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1) ||
+        { printf '%s\n' "$check" >&2; say "rollback: release $target does not accept the state of $config (above); current stays ${from:-unset}"; exit 1; }
+    say "$check"
+    point_current "$target"
+    say "rolled back: $prefix/current ${from:-unset} -> $target; $prefix/previous -> ${from:-unchanged}"
+    if [[ $unit == none ]]; then
+        say "next: restart the service (systemctl restart <unit>) to run $target; it cuts requests in flight (no socket handover); undo with --rollback ${from:-RELEASE}"
+    else
+        say "restarting $unit: requests in flight are cut (no socket handover)"
+        /usr/bin/sudo -n /usr/bin/systemctl restart "$unit" ||
+            { say "restart of $unit failed: current already points at $target; fix and run systemctl restart $unit"; exit 1; }
+        say "next: check the service (systemctl status $unit; build-snapshotter status); undo with --rollback ${from:-RELEASE}"
+    fi
+    exit 0
+fi
+[[ $config == /var/lib/overlayfs-pipeline/config.json && $unit == overlayfs-pipeline ]] ||
+    { say "--config and --unit belong to --rollback"; exit 2; }
+
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
@@ -48,20 +127,8 @@ files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 
-sudo=() owner=()
-if ! mkdir -p "$prefix/releases" 2>/dev/null || [[ ! -w $prefix/releases ]]; then
-    # Root with an empty environment and the system's PATH only: sudo here
-    # keeps the caller's PATH, so a relative tool name would resolve through
-    # directories the caller can write.
-    sudo=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
-    owner=(-o root -g root)
-fi
+root_if_needed
 "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$prefix" "$prefix/releases"
-
-verify() {
-    "${sudo[@]}" sh -c 'cd "$1" && sha256sum --quiet --strict -c SHA256SUMS' verify "$release" >&2 ||
-        { say "$release does not match its SHA256SUMS (files listed above); refusing it"; exit 1; }
-}
 
 if [[ -e $release ]]; then
     say "$release already exists; a release is immutable"
@@ -92,8 +159,7 @@ else
 fi
 if [[ -n $activate ]]; then
     verify
-    "${sudo[@]}" ln -sfn "releases/$commit" "$prefix/.current.$$"
-    "${sudo[@]}" mv -T "$prefix/.current.$$" "$prefix/current"
+    point_current "$commit"
     say "activated $commit: $prefix/current -> releases/$commit"
 fi
 printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh"

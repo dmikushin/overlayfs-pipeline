@@ -256,6 +256,10 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			logger.Info("daemon stopping", "signal", sig.String())
 		}
 	}()
+	// State written by a newer release is refused before anything reads it.
+	if err := stampState(cfg); err != nil {
+		return err
+	}
 	// Only operator-placed material may ever be mounted into builds.
 	for _, prefix := range cfg.AllowedMounts {
 		if err := rootOnly(prefix); err != nil {
