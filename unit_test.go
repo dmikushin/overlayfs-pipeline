@@ -312,3 +312,44 @@ func TestCheckState(t *testing.T) {
 		t.Fatal("corrupt record accepted")
 	}
 }
+
+// TestAdmissionCaps: one uid holds at most max_clients_per_uid general slots,
+// other uids still get the rest, read-only commands have their own pool, and a
+// released slot is taken again.
+func TestAdmissionCaps(t *testing.T) {
+	a := newAdmission(&Config{MaxClients: 8, MaxClientsPerUID: 6, ReadOnlyClients: 2})
+	var held []func()
+	for i := 0; i < 300; i++ {
+		if release, why := a.admit(1000, false); why == "" {
+			held = append(held, release)
+		} else if !strings.Contains(why, "per uid") {
+			t.Fatalf("request %d of uid 1000 refused for another reason: %s", i, why)
+		}
+	}
+	if len(held) != 6 {
+		t.Fatalf("uid 1000 holds %d general slots, want 6", len(held))
+	}
+	for i := 0; i < 2; i++ {
+		release, why := a.admit(uint32(2000+i), false)
+		if why != "" {
+			t.Fatalf("uid %d refused while uid 1000 is at its cap: %s", 2000+i, why)
+		}
+		held = append(held, release)
+	}
+	if _, why := a.admit(3000, false); !strings.Contains(why, "max_clients") {
+		t.Fatalf("a 9th general request was not refused for max_clients: %q", why)
+	}
+	for i := 0; i < 2; i++ {
+		if _, why := a.admit(1000, true); why != "" {
+			t.Fatalf("read-only request %d refused with every general slot taken: %s", i, why)
+		}
+	}
+	held[0]()
+	held[0]() // idempotent
+	if _, why := a.admit(1000, false); why != "" {
+		t.Fatalf("the released slot was not taken again: %s", why)
+	}
+	if _, why := a.admit(1000, false); !strings.Contains(why, "per uid") {
+		t.Fatalf("uid 1000 exceeded its cap after a release: %q", why)
+	}
+}

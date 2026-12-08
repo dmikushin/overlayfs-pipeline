@@ -455,7 +455,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		}
 		mu.Unlock()
 	}()
-	slots := make(chan struct{}, cfg.MaxClients)
+	adm := newAdmission(cfg)
 	var running sync.WaitGroup
 	defer running.Wait()
 	backoff := 5 * time.Millisecond
@@ -489,12 +489,18 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			continue
 		}
 		backoff = 5 * time.Millisecond
-		select {
-		case slots <- struct{}{}:
-		default:
-			logger.Warn("client refused: max_clients connections are open", "max_clients", cfg.MaxClients)
+		cred := peerCred(conn)
+		if cred == nil {
+			logger.Error("client refused: no peer credentials")
+			conn.Close()
+			continue
+		}
+		unread, why := adm.connect(cred.Uid)
+		if why != "" {
+			logger.Warn("client refused", "peer_uid", cred.Uid, "reason", why)
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = conn.Write([]byte(fmt.Sprintf(`{"exit":%d,"error":"busy: %d clients are connected (max_clients); retry"}`+"\n", exitTempfail, cfg.MaxClients)))
+			data, _ := json.Marshal(controlReply{Exit: exitTempfail, Error: why})
+			_, _ = conn.Write(append(data, '\n'))
 			conn.Close()
 			continue
 		}
@@ -513,9 +519,9 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 				mu.Lock()
 				delete(conns, conn)
 				mu.Unlock()
-				<-slots
+				unread()
 			}()
-			handle(ctx, cfg, self, conn)
+			handle(ctx, cfg, self, conn, cred, adm, unread)
 		}()
 	}
 }
@@ -793,6 +799,96 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	}()
 }
 
+// peerCred is the connecting client's credentials from the kernel
+// (SO_PEERCRED), nil when they cannot be read.
+func peerCred(conn *net.UnixConn) *unix.Ucred {
+	var cred *unix.Ucred
+	if raw, err := conn.SyscallConn(); err == nil {
+		raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
+	}
+	return cred
+}
+
+// readOnlyCommands change nothing; they run in the read_only_clients pool
+// first, so status and the like answer while every other slot is taken.
+var readOnlyCommands = map[string]bool{"status": true, "ps": true, "logs": true, "config": true, "list": true, "head": true, "project": true}
+
+// admission bounds the daemon's client connections. A connection whose
+// request is not yet read counts against its uid (max_clients_per_uid) and
+// against max_clients + read_only_clients in total. A read request takes a
+// read-only slot (read-only commands, while that pool has room) or a general
+// slot, of which one uid holds at most max_clients_per_uid. Every slot is
+// released when its handler ends, which a client hang-up causes.
+type admission struct {
+	mu                        sync.Mutex
+	maxGeneral, maxRO, perUID int
+	general, readOnly, unread int
+	generalByUID, unreadByUID map[uint32]int
+}
+
+func newAdmission(cfg *Config) *admission {
+	return &admission{maxGeneral: cfg.MaxClients, maxRO: cfg.readOnlyClients(), perUID: cfg.maxClientsPerUID(),
+		generalByUID: map[uint32]int{}, unreadByUID: map[uint32]int{}}
+}
+
+// once makes a release idempotent.
+func once(fn func()) func() {
+	var o sync.Once
+	return func() { o.Do(fn) }
+}
+
+// connect admits a connection whose request is not read yet.
+func (a *admission) connect(uid uint32) (func(), string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.unreadByUID[uid] >= a.perUID {
+		return nil, fmt.Sprintf("busy: uid %d has %d connections whose request is not read yet (max_clients_per_uid=%d per uid); retry", uid, a.unreadByUID[uid], a.perUID)
+	}
+	if a.unread >= a.maxGeneral+a.maxRO {
+		return nil, fmt.Sprintf("busy: %d connections whose request is not read yet (max_clients + read_only_clients); retry", a.unread)
+	}
+	a.unread++
+	a.unreadByUID[uid]++
+	return once(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.unread--
+		if a.unreadByUID[uid]--; a.unreadByUID[uid] == 0 {
+			delete(a.unreadByUID, uid)
+		}
+	}), ""
+}
+
+// admit gives a read request its slot.
+func (a *admission) admit(uid uint32, readOnly bool) (func(), string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if readOnly && a.readOnly < a.maxRO {
+		a.readOnly++
+		return once(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			a.readOnly--
+		}), ""
+	}
+	if a.generalByUID[uid] >= a.perUID {
+		return nil, fmt.Sprintf("busy: uid %d runs %d requests (max_clients_per_uid=%d per uid); retry", uid, a.generalByUID[uid], a.perUID)
+	}
+	if a.general >= a.maxGeneral {
+		return nil, fmt.Sprintf("busy: %d requests are running (max_clients); retry", a.general)
+	}
+	a.general++
+	a.generalByUID[uid]++
+	return once(func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.general--
+		if a.generalByUID[uid]--; a.generalByUID[uid] == 0 {
+			delete(a.generalByUID, uid)
+		}
+	}), ""
+}
+
 // waitServing returns once the in-process plugin server accepts connections.
 func waitServing(ctx context.Context, cfg *Config, served chan error) error {
 	for {
@@ -895,16 +991,8 @@ func caller() (pid, uid int, cmdline string) {
 	return os.Getpid(), os.Getuid(), peerCmdline(int32(os.Getpid()))
 }
 
-func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
+func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, cred *unix.Ucred, adm *admission, unread func()) {
 	defer conn.Close()
-	var cred *unix.Ucred
-	if raw, err := conn.SyscallConn(); err == nil {
-		raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
-	}
-	if cred == nil {
-		logger.Error("client request refused: no peer credentials")
-		return
-	}
 	// R8: no request is authenticated beyond its uid (one uid serves owner and
 	// agents alike), so every request is audited with who sent it.
 	cmdline := peerCmdline(cred.Pid)
@@ -942,6 +1030,16 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn) {
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	// The request is read: it leaves the unread stage and takes a slot of
+	// its kind, or is refused naming the cap it hit.
+	unread()
+	release, why := adm.admit(cred.Uid, readOnlyCommands[req.Argv[0]])
+	if why != "" {
+		log.Warn("client request refused", "argv", req.Argv, "reason", why)
+		reply(controlReply{Exit: exitTempfail, Error: why})
+		return
+	}
+	defer release()
 	// The client sends nothing after its request: any read result is the
 	// client going away. Watched from here on, so a hang-up also ends a
 	// request still in its runtime gate.

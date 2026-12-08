@@ -55,7 +55,7 @@ MUTANTS = {
                            '\t\treturn fmt.Errorf("daemon: accept: %w", err)\n', ['review_r6_daemon_lifetime']),
     'no_request_deadline': ('daemon.go', '\t_ = conn.SetReadDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
                             ['review_r6_request_limits']),
-    'no_max_clients': ('daemon.go', '\t\tcase slots <- struct{}{}:\n\t\tdefault:\n', '\t\tcase slots <- struct{}{}:\n\t\tdefault:\n\t\t\tgo func() { slots <- struct{}{} }()\n\t\t\tbreak\n',
+    'no_max_clients': ('daemon.go', 'func (a *admission) connect(uid uint32) (func(), string) {\n', 'func (a *admission) connect(uid uint32) (func(), string) {\n\treturn func() {}, ""\n',
                        ['review_r6_request_limits']),
     'descriptor_cap_per_message': ('daemon.go', '\t\tif len(files) > maxDescriptors {', '\t\tif false {', ['review_s3_descriptor_fragments']),
     'lease_fd_inherited': ('main.go', '\t\t\t\tunix.CloseOnExec(fd)\n', '\t\t\t\t_ = fd\n', ['review_s6_lease_fd']),
@@ -159,7 +159,7 @@ MUTANTS = {
                         'if lease, err = os.Open(os.DevNull); err != nil {', ['review_w1c_seed_kept_until_active']),
     'down_without_up_lock': ('compose.go', 'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := upLock(cfg, name, "going down")',
                              'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := os.Open(os.DevNull)', ['review_w1d_down_during_up']),
-    'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif isDown() && false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
+    'exec_not_cancelled': ('project.go', '\t\t\tif down {\n\t\t\t\tclose(wentDown)', '\t\t\tif down && false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
     'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
     'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
     # Round 7: one lock order, maintenance -> project state.
@@ -546,6 +546,17 @@ MUTANTS = {
     'breakdown_omits_consumer': ('breakdown.go', '\t\tfor _, name := range slices.Sorted(mapKeys(p.caches)) {', '\t\tfor _, name := range slices.Sorted(mapKeys(nil)) {', ['go:TestSpaceBreakdownSums']),
     # admission only requests the background sweep; with the sweep inline again, a due admission waits for all removals.
     'breakdown_sweep_in_admission': ('publication.go', "\t\t\tif rerr := requestMaintenance(cfg, reason); rerr != nil {", "\t\t\tif _, rerr := sweep(ctx, cfg, sn, nil, true, false, nil); rerr != nil {", ['admission_bounded_during_sweep']),
+    # I2 labels: down reports what it did; exec read failure is not "down"; per-uid caps and a read-only pool.
+    # Integration: down drains (R8) and cancels no landing; lb_down_no_count and
+    # lb_cancel_not_recorded are re-pointed at the drained count and the drain.
+    'lb_down_no_count': ('compose.go', "\tdrained := depth\n", "\tdrained := 0\n", ['labels_down']),
+    'lb_cancel_not_recorded': ('compose.go', "\tfor depth > 0 {\n\t\tif time.Now().After(deadline) {", "\tfor false && depth > 0 {\n\t\tif time.Now().After(deadline) {", ['labels_down']),
+    'lb_drain_timeout_retry': ('compose.go', '\t\t\treturn fmt.Errorf("down: project %s is not down yet: %d landings of project %s are still in the train after %s (publication_wait_seconds); the train stays closed to new landings (run down again to keep draining, or up to reopen it)", name, depth, name, cfg.publicationWait())', '\t\t\treturn refusal{fmt.Errorf("down: project %s is not down yet: %d landings of project %s are still in the train after %s (publication_wait_seconds); the train stays closed to new landings (run down again to keep draining, or up to reopen it)", name, depth, name, cfg.publicationWait())}', ['labels_down']),
+    'lb_read_error_is_down': ('project.go', "\t\t\tif err != nil {\n\t\t\t\treadErr = err\n\t\t\t\tclose(stopped)", "\t\t\tif err != nil {\n\t\t\t\treadErr = err\n\t\t\t\tclose(wentDown)", ['labels_exec_record']),
+    'lb_no_per_uid': ('daemon.go', "\tif a.generalByUID[uid] >= a.perUID {", "\tif false {", ['labels_slots']),
+    'lb_no_read_only_pool': ('daemon.go', "\tif readOnly && a.readOnly < a.maxRO {", "\tif false {", ['labels_reserved']),
+    'lb_unit_no_per_uid': ('daemon.go', "\tif a.generalByUID[uid] >= a.perUID {", "\tif false {", ['go:TestAdmissionCaps']),
+    'lb_slot_not_released': ('daemon.go', "\t\ta.general--\n\t\tif a.generalByUID[uid]--; a.generalByUID[uid] == 0 {", "\t\ta.general--\n\t\tif a.generalByUID[uid] += 0; a.generalByUID[uid] == 0 {", ['labels_slots']),
 }
 
 

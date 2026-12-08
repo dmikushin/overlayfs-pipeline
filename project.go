@@ -1346,9 +1346,14 @@ func (p *project) exec(ctx context.Context, args []string) error {
 		return err
 	}
 	defer lock.Close()
-	isDown := func() bool {
+	// Only the record's Down flag means down; a record that cannot be read
+	// is a read failure, reported with its cause.
+	checkDown := func() (bool, error) {
 		current, err := loadProject(p.cfg, p.name)
-		return err != nil || current.state.Down
+		if err != nil {
+			return false, err
+		}
+		return current.state.Down, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1365,9 +1370,18 @@ func (p *project) exec(ctx context.Context, args []string) error {
 		return err
 	}
 	wentDown := make(chan struct{})
+	var readErr error // set before stopped is closed
+	stopped := make(chan struct{})
 	go func() {
 		for ctx.Err() == nil {
-			if isDown() {
+			down, err := checkDown()
+			if err != nil {
+				readErr = err
+				close(stopped)
+				cancel()
+				return
+			}
+			if down {
 				close(wentDown)
 				cancel()
 				return
@@ -1379,6 +1393,8 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	select {
 	case <-wentDown:
 		return refusal{fmt.Errorf("project %s is down; exec cancelled", p.name)}
+	case <-stopped:
+		return fmt.Errorf("exec cancelled: could not read the record of project %s to check that it is still up: %w", p.name, readErr)
 	default:
 	}
 	return err
