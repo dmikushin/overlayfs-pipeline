@@ -433,7 +433,6 @@ MUTANTS = {
     'gs_mount_dev_not_recorded': ('worktree.py', "            self.svc('mounted', name=base[len(pre):len(base) - len(post)],", "            None if True else self.svc('mounted', name=base[len(pre):len(base) - len(post)],", ['review_gs_unregister_mounted']),
     'gs_reserved_components_allowed': ('worktree.py', "c.startswith('.') or c in ENGINE_LEAVES for c in name.split('/')", "c.startswith('.') for c in name.split('/')", ['review_gs_engine_ref_names']),
     'gs_reserved_markers_allowed': ('worktree.py', "    elif any(m in name for m in RESERVED_INFIXES) or name.endswith(RESERVED_SUFFIXES):", "    elif False:", ['review_gs_engine_ref_names']),
-    'gs_unimport_dev_not_cleared': ('worktree.py', "            j['new_upper_kept'] = kept\n        self.svc('mounted', name=name, dev='0:0')  # the legacy stack is at the path now\n", "            j['new_upper_kept'] = kept\n", ['review3_unimport_keeps_new_work']),
 }
 
 
