@@ -1888,11 +1888,13 @@ def install_ships_fork_fuse(tmp):
         subprocess.run(['sudo', '-n', 'rm', '-r', old / 'bin'], check=True)
         subprocess.run(['sudo', '-n', 'ln', '-sfn', f'releases/{old.name}', prefix / 'current'], check=True)
         subprocess.run(['fusermount3', '-u', wt], check=True)
-        r = subprocess.run([prefix / 'current' / 'build-snapshotter', 'worktree', 'reap', '--mounts-only', '--apply'],
-                           env=env, text=True, capture_output=True, cwd=f.user)
-        done = [json.loads(l) for l in r.stdout.splitlines()]
-        assert r.returncode == 0 and any(e['name'] == 'inst' and 'result' in e and 'error' not in e for e in done), (r.returncode, r.stdout, r.stderr[-500:])
-        assert os.readlink(f'/proc/{fuse_pid(wt)}/exe') == str(stable)
+        # The owner's reaper timer: `worktree reap --apply` without a project (reap_all, owner pass), FUSE binary
+        # from .client.json.
+        owner_env = {k: v for k, v in env.items() if k not in ('OVERLAYFS_PIPELINE_PROJECT', 'OVERLAYFS_PIPELINE_WT_UPPERS')}
+        r = subprocess.run([prefix / 'current' / 'build-snapshotter', 'worktree', 'reap', '--apply'],
+                           env=owner_env, text=True, capture_output=True, cwd='/')
+        pid2 = fuse_pid(wt)
+        assert r.returncode == 0 and pid2 and os.readlink(f'/proc/{pid2}/exe') == str(stable), (r.returncode, r.stdout[-800:], r.stderr[-500:])
         print('PASS: after a rollback to a release without bin/, the owner\'s reaper remounts with the recorded PREFIX/fuse-overlayfs-<fork12>', flush=True)
         r = client('remove', 'inst', '--discard')
         assert r.returncode == 0, (r.returncode, r.stderr[-800:])
