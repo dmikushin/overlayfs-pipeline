@@ -14942,9 +14942,10 @@ def messages_prepare_conflict_paths(tmp):
     # carriers joined together.
     joined = '\n'.join(l.replace('\\n', '\n') for l in lines)
     # The train's error on the client's stderr is the refusal's carrier: it
-    # quotes the adapter's whole captured stderr after the exit status. The
-    # prepare-failed audit record carries the same words under "adapter".
-    logged = joined + ' ' + ' '.join(str(r.get('adapter', '')) for r in f.p.records())
+    # quotes the adapter's whole captured stderr after the exit status. When
+    # the client's stderr was not read in time, the adapter's decisive lines
+    # are still in the audit log (ops.go audits overlay-land: lines).
+    logged = joined + ' ' + ' '.join(str(r.get('line', '')) for r in f.p.records() if r.get('msg') == 'adapter')
     assert 'conflicting paths: src/a.c' in logged, ('the refusal does not name the conflicting path', err[-900:])
     assert 'CONFLICT (content): Merge conflict in src/a.c' in logged, ('merge-tree\'s own conflict text is missing', err[-900:])
     assert f'overlay-land: prepare: {conflict} does not apply to the published line at {published_after}' in logged, (published_after, err[-900:])
