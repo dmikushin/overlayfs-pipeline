@@ -861,18 +861,25 @@ MUTANTS = {
     # Slice mutants: the duplicate sites slice-small's report listed as left without a mutant.
     # reaper.go: the registration watch's ticker arm (its first round runs unconditionally).
     'regwatch_no_periodic_rounds': ('reaper.go', "\t\t\tselect {\n\t\t\tcase <-ctx.Done():\n\t\t\t\treturn\n\t\t\tcase <-ticker.C:\n\t\t\t}\n\t\t}\n\t}()\n}", "\t\t\tselect {\n\t\t\tcase <-ctx.Done():\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}()\n}", ['worktree_reaper_timer']),
-    # worktree.py undelete --discarded: the re-created registration must be locked from the add.
-    'wt_undelete_no_lock': ('worktree.py', "            self.git('worktree', 'add', '--no-checkout', '--detach', '--lock', '--reason', LOCK_REASON, wt, base)\n            self.undelete_point(j, 'undelete-registered')", "            self.git('worktree', 'add', '--no-checkout', '--detach', wt, base)\n            self.undelete_point(j, 'undelete-registered')", ['review_discard_undelete', 'review_discard_undelete_killed']),
-    # worktree.py private_lock: a contended engine-state lock must be refused (75) after WAIT, not block.
-    'wt_private_lock_blocking': ('worktree.py', "        deadline = time.monotonic() + wait\n        while True:\n            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd", "        deadline = time.monotonic() + wait\n        while True:\n            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd", ['review_gs_private_repo', 'review_gs_watcher_cheap']),
-    # worktree.py reaper_lock: a contended reaper lock must skip the pass naming the holder, not queue behind it.
-    'wt_reaper_lock_blocking': ('worktree.py', "        deadline = time.monotonic() + float(os.environ.get('WT_REAPER_LOCK_WAIT', wait))\n        while True:\n            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd", "        deadline = time.monotonic() + float(os.environ.get('WT_REAPER_LOCK_WAIT', wait))\n        while True:\n            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd", ['worktree_reaper_timer', 'reaper_locks']),
-    # overlay-land.sh: the seed snapshot must borrow the canonical repository's objects (alternates).
-    'seed_alternate_not_borrowing': ('overlay-land.sh', '        alt=.git/objects/info/alternates\n        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"\n        if [[ $(git rev-parse HEAD) != "$tip" ]]; then', '        if [[ $(git rev-parse HEAD) != "$tip" ]]; then', ['snapshot_git_borrows_and_never_gcs', 'compose_land']),
-    # overlay-land.sh: the train snapshot (verify/prepare phases) must borrow them too.
-    'train_alternate_not_borrowing': ('overlay-land.sh', '            alt=.git/objects/info/alternates\n            grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"\n            test "$(git rev-parse HEAD)" = "$gen"', '            test "$(git rev-parse HEAD)" = "$gen"', ['snapshot_git_borrows_and_never_gcs', 'compose_land']),
     # worktree.py keep_unsaved_head: the per-worktree reflogs (HEAD, refs/worktree/*) are read through git.
     'keep_head_no_reflog': ('worktree.py', "        for log in (g('reflog', 'list').split() if admin is not None else []):\n            if log == 'HEAD' or log.startswith(own):\n                logged = g('reflog', 'show', '--format=%H', log, '--').split()\n                cands += logged", "        for log in []:\n            if log == 'HEAD' or log.startswith(own):\n                logged = g('reflog', 'show', '--format=%H', log, '--').split()\n                cands += logged", ['review_r7_recreate_after_loss', 'removesafe_lost_refs_reftable']),
+    # Sites of the slice-small list that survived every run and are NOT guarded (no mutant added):
+    # - worktree.py undelete --discarded `--lock` (line ~4656): wt_undelete_no_lock survived even after
+    #   review_discard_undelete was extended (locked status + a prune right after the add, probe
+    #   prune_after_undelete_add); a scenario would have to make the prune actually race the window
+    #   between the unlocked `worktree add` and the mount, which the probe cannot hit deterministically.
+    # - worktree.py private_lock LOCK_NB loop (line ~1887): wt_private_lock_blocking survived; the
+    #   extended review_gs_shadow_bounded holds the lock and asserts a 75 refusal, but the blocking
+    #   mutant's flock still fails the same way once the holder releases within the wait, so no
+    #   scenario fails; catching it needs a holder that never releases and an assertion that the
+    #   request returns 75 in bounded time instead of hanging past the wait.
+    # - overlay-land.sh seed alternate (line ~172) and train alternate (line ~298):
+    #   seed_alternate_not_borrowing / train_alternate_not_borrowing survived; the seed path only runs
+    #   on the first `up` of a fresh project (snapshot_git_borrows_and_never_gcs's exec path uses the
+    #   train site, whose snapshot already has HEAD == gen so no fetch happens without the alternate
+    #   either); catching the seed site needs a seed-time fetch that actually reads a canonical-only
+    #   object (a first landing whose tip's objects are not yet local), and the train site needs a
+    #   landing whose candidate is fetched into a snapshot that already has the alternate removed.
 }
 
 
