@@ -1669,7 +1669,9 @@ def review_r6_daemon_lifetime(tmp):
     """R6: idle peers do not keep a stopped daemon alive, and running out of descriptors does not stop it."""
     import resource
     import signal
-    f = project_fixture(tmp)
+    # 120 idle peers of one uid: above labels' default per-uid cap (64), which
+    # would refuse this test's own status; the cap is not what this tests.
+    f = project_fixture(tmp, max_clients_per_uid=200)
     peers = idle_peers(f.d.control, 120)
     try:
         good(f.d.client('status', '-json'))
@@ -9199,16 +9201,19 @@ def labels_down(tmp):
     good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
     print('PASS: down of an empty train exits 0 and reports 0 drained landings', flush=True)
 
-    lander = f.start(f.side('src/b.c', 'down\n', 'during down'), 'gate')
-    f.wait_started('gate', lander)
-    down = f.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    wait_for(lambda: audit_records(f, 'train closed; draining') or down.poll() is not None, 'down did not start draining', 30)
-    f.open_gate('gate')
+    # A landing in flight is drained: a fixture of its own, without the
+    # publication pause and with time to drain.
+    g = project_fixture(Path(tmp) / 'drain', publication_wait=60)
+    lander = g.start(g.side('src/b.c', 'down\n', 'during down'), 'gate')
+    g.wait_started('gate', lander)
+    down = g.d.client('down', 'p', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for(lambda: audit_records(g, 'train closed; draining') or down.poll() is not None, 'down did not start draining', 30)
+    g.open_gate('gate')
     code, err = finish(lander)
     assert code == 0, (code, err[-500:])
-    out, derr = down.communicate(timeout=60)
+    out, derr = down.communicate(timeout=90)
     assert down.returncode == 0 and 'project p is down: train drained (1 landings finished)' in out, (down.returncode, out, derr[-400:])
-    good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
+    g.d.stop()
     print('PASS: down with a landing in flight drains it, exits 0 and reports 1 finished landing', flush=True)
 
     # A landing held before its publication (a test pause point) keeps its ticket past publication_wait.
