@@ -778,6 +778,7 @@ MUTANTS = {
     'quota_provision_no_check': ('deploy/provision.sh', 'if [[ ,$mountopts, != *,usrquota,* ]]; then', 'if false; then', ['review_b9_quota_mount_precondition']),
     'quota_status_silent': ('durable.go', '\tif !enabled {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', '\tif !enabled && false {\n\t\treturn fmt.Sprintf("not enforced, %s has no usrquota", target)', ['review_b9_quota_mount_precondition']),
     'dur_mirror_no_fsync': ('modules.go', '\t\t\t\t{"-C", mirror, "config", "core.fsync", gitFsync},\n', '', ['review_b9_mirror_fsync']),
+    'r5_lost_not_recorded': ('worktree.go', "\t\t\tif err := recordWorktreeLost(cfg, name, uid, wtName); err != nil {", "\t\t\tif err := error(nil); err != nil {", ['r5_stale_registration_unpins']),
 }
 
 

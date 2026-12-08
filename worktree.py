@@ -1515,7 +1515,7 @@ class Chain:
             except ValueError:
                 continue
             if e.get('project') == self.project and str(e.get('uid')) == str(self.uid):
-                out.append({'name': e.get('name'), 'time': e.get('time')})
+                out.append({'name': e.get('name'), 'time': e.get('time'), 'uid': self.uid})
         return out
 
     def op_trashbytes(self, args):
@@ -3532,6 +3532,9 @@ class Client:
             raise Refusal(f'{wt} is registered in {self.repo} without the lock of overlayfs-pipeline and has no '
                           f'metadata of it: it was not made by `worktree create`; not removed')
         state = self.mount_state(wt)
+        # A worktree a store loss took (registration left, upper gone): once
+        # removed, the service's lost-worktree list keeps it listed (R5).
+        was_lost = meta is None and admin is not None and not os.path.lexists(upper)
         if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):
             # R3: the check needs the worktree's view; without the mount an
             # existing upper may hold uncommitted work (release a6acc44
@@ -3588,6 +3591,8 @@ class Client:
         self.finish_remove(name, legacy, discard, state)
         if not discard:
             self.audit('remove', name=name, discard=discard, prior_state=state)
+        if was_lost:
+            self.svc('event', name=name, event='worktree-lost', entry='unregistered', bytes='')
 
     def finish_remove(self, name, legacy=None, discard=None, state=None):
         """The unmounted part of a removal, each step idempotent, the record
@@ -7128,7 +7133,7 @@ def client_main(argv):
                         continue  # shown above, with its registration
                     health = f'lost ({unregistered[n]})' if n in unregistered else f'lost (store cleared at {when})'
                     print(json.dumps({'name': n, 'health': health, 'worktree': path, 'head': head,
-                                      **({'registered': False} if n in unregistered else {}),
+                                      **({'registered': False, 'uid': os.getuid()} if n in unregistered else {}),
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
                                               f'{lost_ref_dir(n)}/<oid12>)'}, sort_keys=True))
@@ -7137,6 +7142,7 @@ def client_main(argv):
                 for e in c.info.get('worktrees_lost') or []:
                     if e['name'] not in shown and e['name'] not in names:
                         print(json.dumps({'name': e['name'], 'health': f'lost ({e["time"]})', 'registered': False,
+                                          'uid': int(e['uid']) if str(e.get('uid', '')).isdigit() else e.get('uid'),
                                           'hint': 'its upper is gone and its registration ended; commits it alone recorded '
                                                   f'are kept as {lost_ref_dir(e["name"])}/<oid12> in its repository'},
                                          sort_keys=True))

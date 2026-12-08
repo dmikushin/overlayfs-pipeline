@@ -5275,6 +5275,11 @@ def r5_stale_registration_unpins(tmp):
         events = [e for e in f.p.records() if e.get('msg') == 'worktree client event' and e.get('event') == 'worktree-lost']
         assert 'gone' in {e['name'] for e in events} and 'live' not in {e['name'] for e in events}, events
         assert f'{os.getuid()}/gone' not in r5_inuse(f) and f'{os.getuid()}/idle' in r5_inuse(f), r5_inuse(f)
+        lost = [json.loads(l) for l in (f.p.state / 'worktrees-lost.jsonl').read_text().splitlines()]
+        assert any(e['name'] == 'gone' and int(e['uid']) == os.getuid() and e['time'] for e in lost), lost
+        rows = [r for r in map(json.loads, f.wt('ls').stdout.splitlines()) if r.get('name') == 'gone']
+        assert len(rows) == 1 and rows[0]['health'].startswith('lost (') and rows[0]['uid'] == os.getuid(), rows
+        print('PASS: R5: the unregistered worktree is on the service\'s lost-worktree list (name, uid, time) and listed once by worktree ls', flush=True)
         print('PASS: R5: worktree ls lists registrations without an upper as unmounted with their age; worktree remove ends one', flush=True)
         print(f'PASS: R5: the owner\'s reaper ended the registration of a lost upper; its layers {sorted(only_gone)} were removed {took:.0f} s later, '
               'recorded as worktree-lost; an unmounted worktree without its mountpoint directory kept its chain for 40 s of gc and was remounted with its work; '
@@ -11304,8 +11309,13 @@ def review_r7_lost_worktrees_listed(tmp):
                     if '"worktree client event"' in l and '"worktree-lost"' in l and '"name":"a"' in l]
         assert len(reported) == 1, reported
         f.wt('remove', 'a')
-        assert not [e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e['name'] == 'a']
-        print('PASS: the lost worktree is listed once as lost (store cleared at T) with path and HEAD; remove unregisters it', flush=True)
+        # Unregistered; the service's lost-worktree list keeps it listed once,
+        # as lost (T) with its uid, for 30 days (coordinator's ruling on R5).
+        after = [e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e['name'] == 'a']
+        assert len(after) == 1 and after[0]['health'].startswith('lost (') and 'worktree' not in after[0] \
+            and after[0]['uid'] == os.getuid(), after
+        print('PASS: the lost worktree is listed once as lost (store cleared at T) with path and HEAD; remove unregisters it '
+              '(then listed once from the service\'s lost-worktree list)', flush=True)
     finally:
         f.finish()
 
