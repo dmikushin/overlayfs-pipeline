@@ -3,6 +3,10 @@
 [Unit]
 Description=overlayfs-pipeline snapshot, build and landing service (@NAME@)
 After=local-fs.target
+# No start limit: a daemon that keeps failing to start is restarted every
+# RestartSec instead of being left `failed` until someone runs reset-failed
+# (a failing store recovery does not stop it: it serves refusals with the cause).
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

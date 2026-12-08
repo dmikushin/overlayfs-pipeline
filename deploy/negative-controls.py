@@ -416,6 +416,11 @@ MUTANTS = {
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
+    # Loss record, serving through a failed recovery, durable restore state, boot-keyed reset.
+    'lr_record_overwritten': ('storeloss.go', "os.O_CREATE|os.O_WRONLY|os.O_APPEND", "os.O_CREATE|os.O_WRONLY|os.O_TRUNC", ['review_r7_loss_journal']),
+    'lr_daemon_exits_on_recovery_failure': ('daemon.go', "		if err := refuseUntilRecovered(ctx, cfg, listener, err); err != nil || ctx.Err() != nil {\n			return err\n		}", "		return fmt.Errorf(\"daemon: store recovery: %w\", err)", ['review_r7_recovery_failure_serves']),
+    'lr_restore_not_persisted': ('storeloss.go', "	path := restoreStatePath(cfg, name)\n	var err error\n", "	path := restoreStatePath(cfg, name)\n	var err error\n	if true {\n		return nil\n	}\n", ['review_r7_restore_state_persists']),
+    'lr_reset_by_store_id': ('storeloss.go', "	if readTrim(bootIDPath(cfg)) == boot {\n		return nil\n	}", "	if recorded := readTrim(recordedIDPath(cfg)); recorded == \"\" || recorded == readTrim(storeIDPath(cfg)) {\n		return nil\n	}", ['review_r7_boot_reset']),
 }
 
 

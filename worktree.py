@@ -309,7 +309,7 @@ class Chain:
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
-        self.store_lost_at = env.get('WTP_STORE_LOST_AT', '')
+        self.store_losses = json.loads(env.get('WTP_STORE_LOSSES') or '[]')
         try:
             self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
         except ValueError:
@@ -813,7 +813,7 @@ class Chain:
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
-                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state}]
+                 'store_losses': self.store_losses, 'project_state': self.project_state}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1423,7 +1423,7 @@ class Client:
     def lost(self):
         """R7: worktrees a store loss took: git registrations that carry the
         engine's lock reason, whose path matches this project's worktrees and
-        have no upper (nor meta). Each as (name, path, HEAD)."""
+        have no upper (nor meta). Each as (name, path, HEAD, time of its loss)."""
         out = []
         pre, post = self.info['name'].split('{name}', 1)
         root = self.info['root']
@@ -1441,8 +1441,32 @@ class Client:
             name = base[len(pre):len(base) - len(post)]
             if os.path.exists(self.upper_dir(name)):
                 continue
-            out.append((name, path, head))
+            out.append((name, path, head, self.loss_time(path)))
         return out
+
+    def loss_time(self, wt):
+        """R7: the time of the store loss that took worktree WT: the first
+        loss in the service's journal at or after the worktree's last
+        activity (the newest mtime of its git admin directory, its HEAD and
+        its reflog; nothing writes there once its upper is gone)."""
+        admin, _ = self.registration(wt)
+        losses = self.info.get('store_losses') or []
+        if admin is None or not losses:
+            return 'an unknown time'
+        touched = 0
+        for p in (admin, os.path.join(admin, 'HEAD'), os.path.join(admin, 'logs', 'HEAD')):
+            try:
+                touched = max(touched, int(os.stat(p).st_mtime))
+            except OSError:
+                pass
+        for when in losses:
+            try:
+                t = datetime.datetime.fromisoformat(when).timestamp()
+            except ValueError:
+                continue
+            if t >= touched:
+                return when
+        return 'an unknown time'
 
     def report_lost_once(self):
         """R7: each worktree a store loss took is reported once to the
@@ -1457,10 +1481,10 @@ class Client:
             done = json.load(open(path))
         except (OSError, ValueError):
             done = {}
-        new = [(n, h) for n, _, h in lost if done.get(n) != h]
-        for n, h in new:
+        new = [(n, h, w) for n, _, h, w in lost if done.get(n) != h]
+        for n, h, w in new:
             self.svc('event', name=n, event='worktree-lost', entry='', bytes='')
-            self.audit('worktree-lost', name=n, head=h, store_lost_at=self.info.get('store_lost_at'))
+            self.audit('worktree-lost', name=n, head=h, store_lost_at=w)
             done[n] = h
         if new:
             self.ensure_uppers()
@@ -1846,7 +1870,7 @@ class Client:
         if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:
             # R7: the store loss took its upper (and meta); what worktree ls
             # lists as lost.
-            rec['health'] = f'lost (store cleared at {self.info.get("store_lost_at") or "an unknown time"})'
+            rec['health'] = f'lost (store cleared at {self.loss_time(wt)})'
             return rec
         if admin is None and rec['mount'] != 'absent':
             # The registration was deleted behind our back (git worktree
@@ -4012,8 +4036,7 @@ def client_main(argv):
                 print(json.dumps({'project': c.project, 'health': ps['state'], 'detail': ps.get('detail', ''),
                                   'since': ps.get('time', '')}, sort_keys=True))
             if args.cmd == 'ls':
-                when = c.info.get('store_lost_at') or 'an unknown time'
-                for n, path, head in c.lost():
+                for n, path, head, when in c.lost():
                     print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '

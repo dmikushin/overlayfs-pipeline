@@ -273,10 +273,6 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
-	// R7: a lost store is recovered before any client is served.
-	if err := recoverStore(cfg); err != nil {
-		return fmt.Errorf("daemon: store recovery: %w", err)
-	}
 	if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("daemon: remove stale control socket: %w", err)
 	}
@@ -292,6 +288,15 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// R7: a lost store is recovered before any request runs. A recovery that
+	// fails does not stop the daemon: it listens and refuses every request
+	// with 75 and the cause, and retries every reap interval.
+	if err := recoverStore(cfg); err != nil {
+		if err := refuseUntilRecovered(ctx, cfg, listener, err); err != nil || ctx.Err() != nil {
+			return err
+		}
+	}
+	loadRestores(cfg)
 	served := make(chan error, 1)
 	go func() { served <- serve(ctx, cfg) }()
 	if err := waitServing(ctx, cfg, served); err != nil {
@@ -405,6 +410,81 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			}()
 			handle(ctx, cfg, self, conn, reap)
 		}()
+	}
+}
+
+// refuseUntilRecovered serves the control socket while the store recovery
+// fails: every request is answered with 75 naming the failure, and the
+// recovery is retried every reap interval. It returns nil once a retry
+// succeeds (the listener then serves normally) or the context ends.
+func refuseUntilRecovered(ctx context.Context, cfg *Config, listener *net.UnixListener, cause error) error {
+	since := time.Now().UTC().Format(time.RFC3339)
+	var mu sync.Mutex
+	reason := ""
+	setCause := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reason = fmt.Sprintf("build-snapshotter daemon: store recovery failing since %s: %v; every request is refused until it succeeds (retried every %d s)",
+			since, err, cfg.ReapIntervalSeconds)
+	}
+	setCause(cause)
+	logger.Error("store recovery failed; the daemon listens and refuses every request until a retry succeeds", "error", cause)
+	logger.Info("daemon listening (refusing: store recovery failed)", "control", listener.Addr().String())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var running sync.WaitGroup
+		defer running.Wait()
+		for {
+			conn, err := listener.AcceptUnix()
+			if err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				logger.Warn("accept failed; retrying", "error", err)
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			running.Add(1)
+			go func() {
+				defer running.Done()
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
+				req, files, _ := readRequest(conn)
+				for _, f := range files {
+					f.Close()
+				}
+				mu.Lock()
+				msg := reason
+				mu.Unlock()
+				logger.Warn("client request refused: store recovery failed", "argv", req.Argv)
+				data, _ := json.Marshal(controlReply{Exit: exitTempfail, Error: msg})
+				_, _ = conn.Write(append(data, '\n'))
+			}()
+		}
+	}()
+	stop := func() {
+		_ = listener.SetDeadline(time.Now())
+		<-done
+		_ = listener.SetDeadline(time.Time{})
+	}
+	ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			stop()
+			return nil
+		case <-ticker.C:
+		}
+		err := recoverStore(cfg)
+		if err == nil {
+			stop()
+			logger.Info("store recovery succeeded on retry; serving requests")
+			return nil
+		}
+		logger.Error("store recovery failed again; requests stay refused", "error", err)
+		setCause(err)
 	}
 }
 
