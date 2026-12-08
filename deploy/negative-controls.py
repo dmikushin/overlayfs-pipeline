@@ -426,7 +426,7 @@ MUTANTS = {
     'r4c_create_not_undone': ('worktree.py', "                self.undo_create(name)\n                out.append('create undone')", "                out.append('create undone')", ['review_r4_client_kill_points']),
     'r4c_remove_not_completed': ('worktree.py', "        self.finish_remove(name)\n        self.audit('remove', name=name, discard=j.get('discard'), settled=True)", "        self.audit('remove', name=name, discard=j.get('discard'), settled=True)", ['review_r4_client_kill_points']),
     'r4c_remove_ignores_late_work': ('worktree.py', '            if work:\n                admin, locked = self.registration(wt)', '            if False:\n                admin, locked = self.registration(wt)', ['review_r4_client_kill_points']),
-    'r4c_rechain_no_forward': ('worktree.py', "        if m is not None and j['phase'] == 'switching':", '        if False:', ['review_r4_client_kill_points']),
+    'r4c_rechain_no_forward': ('worktree.py', "        if m is not None and (j['phase'] == 'switching' or served_new):", "        if False:", ['review_r4_client_kill_points']),
     'r4c_rechain_remounted_rolled_back': ('worktree.py', "        if m is not None and (j['phase'] == 'switching' or served_new):", "        if m is not None and j['phase'] == 'switching':", ['review_r4_client_kill_points']),
     'r4c_undelete_not_completed': ('worktree.py', "                    self.copy_rest(j['src'], out, offset)\n", '                    os.close(out)\n', ['review_r4_client_kill_points']),
     'r4c_reap_view_kept': ('worktree.py', '            # its private read-only view of the aside still stands.\n            self.detach_and_wait(view)', '            pass', ['review_r4_client_kill_points']),
