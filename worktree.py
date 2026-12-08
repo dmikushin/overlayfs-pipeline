@@ -178,11 +178,20 @@ def engine_leaf_ok(leaf):
 
 
 def mount_lock_path(mountpoint):
-    """The lockfile base PATH of a worktree mount (fork option lockfile=):
-    its daemon holds PATH.alive (0644) for its whole life and PATH.busy
-    (0600) while any handle is open. Beside the mountpoint, so the service
-    can open PATH.alive too."""
+    """The lockfile base PATH of a mount that is not a worktree's own
+    (import views, frozen copies): beside the mountpoint, made by the client.
+    A worktree's own mount uses the service-owned service_lock_base."""
     return os.path.join(os.path.dirname(mountpoint), f'.{os.path.basename(mountpoint)}.mountlock')
+
+
+def service_lock_base(layers, uid, name):
+    """The lockfile base PATH of worktree NAME of UID's own mount (fork
+    option lockfile=: the daemon holds PATH.alive for its life and PATH.busy
+    while any handle is open). In the service-owned <layers>/mountlocks,
+    created by the service at registration (gpt GS-C): a client cannot
+    delete or replace it there; the daemon (the client's uid, the service's
+    group) opens it through group write."""
+    return os.path.join(layers, 'mountlocks', f'{uid}.{name}.mountlock')
 
 
 def open_lockfile(path, create=False, mode=0o644):
@@ -223,14 +232,14 @@ def mounted_anywhere(mountpoint):
     return found
 
 
-def mount_lock_held(mountpoint):
-    """Whether a FUSE daemon may still serve MOUNTPOINT: its PATH.alive lock
-    is held (the daemon holds it until it exits, a crash included; across
-    uids and mount namespaces), or, when the lockfile is missing or not a
-    regular file (a client can delete or replace it), whenever any mount
-    table this process can read still lists the mountpoint. Never blocks."""
+def mount_lock_held(base, mountpoint):
+    """Whether a FUSE daemon may still serve MOUNTPOINT: BASE.alive is held
+    (the daemon holds it until it exits, a crash included; across uids and
+    mount namespaces), or, when that lockfile is missing or not a regular
+    file, whenever any mount table this process can read lists the
+    mountpoint. Never blocks."""
     try:
-        fd = open_lockfile(mount_lock_path(mountpoint) + '.alive')
+        fd = open_lockfile(base + '.alive')
     except WtError:
         fd = None
     if fd is None:
@@ -245,9 +254,13 @@ def mount_lock_held(mountpoint):
 
 
 def drop_mount_locks(mountpoint):
-    """Remove a worktree mount's lockfiles once its daemon is gone (never
-    while PATH.alive is held: a new daemon would lock a file nobody finds)."""
-    if mount_lock_held(mountpoint):
+    """Remove the client-made lockfiles beside MOUNTPOINT (mounts that are
+    not a worktree's own) once their daemon is gone (never while .alive is
+    held: a new daemon would lock a file nobody finds)."""
+    base = mount_lock_path(mountpoint)
+    if not any(os.path.lexists(base + ext) for ext in ('.alive', '.busy')):
+        return True
+    if mount_lock_held(base, mountpoint):
         return False
     for ext in ('.alive', '.busy'):
         try:
@@ -1092,6 +1105,15 @@ class Chain:
         reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
         write_json(os.path.join(self.root, 'registry.json'), reg)
+        # The worktree mount's lockfiles, service-owned (gpt GS-C): mode
+        # 0660 in the clients' group (worktree_layers is setgid), in a
+        # directory clients cannot write.
+        base = service_lock_base(self.root, self.uid, name)
+        os.makedirs(os.path.dirname(base), mode=0o755, exist_ok=True)
+        for ext in ('.alive', '.busy'):
+            fd = open_lockfile(base + ext, create=True, mode=0o660)
+            os.fchmod(fd, 0o660)
+            os.close(fd)
         return reg[key]
 
     def op_unregister(self, args):
@@ -1102,15 +1124,22 @@ class Chain:
         # mount's PATH.alive until it exits; a missing or replaced lockfile
         # falls back to every readable mount table.
         wt = os.path.join(self.mount_root, self.name_pattern.format(name=args.name))
-        if f'{self.uid}/{args.name}' in self.registry() and mount_lock_held(wt):
+        base = service_lock_base(self.root, self.uid, args.name)
+        if f'{self.uid}/{args.name}' in self.registry() and mount_lock_held(base, wt):
             raise Refusal(f'worktree {args.name} of uid {self.uid} is served by a live FUSE daemon (its lockfile '
-                          f'{mount_lock_path(wt)}.alive is held, or a mount table lists {wt}); unregister refused: '
+                          f'{base}.alive is held, or it is missing and a mount table lists {wt}); unregister refused: '
                           f'`worktree remove {args.name}` unmounts it first')
         fd = self.lock()
         try:
             reg = self.registry()
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
+            if gone and not mount_lock_held(base, wt):
+                for ext in ('.alive', '.busy'):
+                    try:
+                        os.remove(base + ext)
+                    except FileNotFoundError:
+                        pass
         finally:
             os.close(fd)
         return [{'unregistered': args.name, 'was': gone}]
@@ -2016,14 +2045,30 @@ class Client:
         # mount is kept in <upper_dir>/trash (same filesystem: a hard link)
         # for worktree.trash_hours; `worktree undelete` restores it.
         os.makedirs(f'{upper_dir}/trash', mode=0o700, exist_ok=True)
-        # The lockfiles exist before the daemon starts (created here, by the
-        # mount's owner): PATH.alive readable by the service, PATH.busy not.
-        for ext, mode in (('.alive', 0o644), ('.busy', 0o600)):
-            os.close(open_lockfile(mount_lock_path(mountpoint) + ext, create=True, mode=mode))
+        # The lockfiles exist before the daemon starts: a worktree's own mount
+        # uses the service-owned ones its registration made; any other mount
+        # (import views) gets client-made ones beside the mountpoint.
+        lock = self.lock_base(mountpoint)
+        if lock == mount_lock_path(mountpoint):
+            for ext, mode in (('.alive', 0o644), ('.busy', 0o600)):
+                os.close(open_lockfile(lock + ext, create=True, mode=mode))
+        elif not os.path.exists(lock + '.alive'):
+            raise WtError(f'{lock}.alive is missing: the service makes it when it registers the worktree '
+                          f'(`worktree recover` registers it again)')
         run_fuse(self.fuse_selftest(), lowers, f'{upper_dir}/upper', f'{upper_dir}/work', mountpoint,
                  f'{upper_dir}/fuse.log', squash=True, threads=FUSE_THREADS, protect=['.git'],
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30),
-                 lockfile=mount_lock_path(mountpoint))
+                 lockfile=lock)
+
+    def lock_base(self, mountpoint):
+        """service_lock_base for a worktree's own mountpoint, else
+        mount_lock_path."""
+        pre, post = self.info['name'].split('{name}', 1)
+        base = os.path.basename(mountpoint)
+        if os.path.dirname(mountpoint) == self.info['root'] and base.startswith(pre) and base.endswith(post) \
+                and len(base) > len(pre) + len(post):
+            return service_lock_base(self.info['layers'], os.getuid(), base[len(pre):len(base) - len(post)])
+        return mount_lock_path(mountpoint)
 
     @staticmethod
     def holders(wt):
@@ -2137,6 +2182,7 @@ class Client:
                 raise Refusal(f'the daemon {pid} of {wt} did not exit within {timeout} s after the detach: '
                               f'{wt} is {self.state_of(wt)} here, and the daemon still serves copies in the '
                               f'mount namespaces of pids {self.copies_elsewhere(wt)}')
+        drop_mount_locks(wt)  # the client-made lockfiles of a view, if any
 
     def registration(self, wt):
         """(admin dir, locked) of the git registration of WT, or (None, False)."""
@@ -2372,7 +2418,6 @@ class Client:
             shutil.rmtree(upper, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
-            drop_mount_locks(wt)
             self.svc('unregister', name=name)
             raise
         try:
@@ -2445,7 +2490,6 @@ class Client:
         shutil.rmtree(upper, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
-        drop_mount_locks(wt)
         self.svc('unregister', name=name)
         self.audit('remove', name=name, discard=discard, prior_state=state)
 
@@ -2933,7 +2977,6 @@ class Client:
         shutil.rmtree(aside, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
-        drop_mount_locks(wt)
         self.svc('unregister', name=name)
         os.remove(journal)
         self.audit('remove', name=name, discard=True, reaped=kind)
@@ -3025,7 +3068,6 @@ class Client:
             shutil.rmtree(aside, ignore_errors=True)
             if os.path.isdir(wt) and not os.listdir(wt):
                 os.rmdir(wt)
-            drop_mount_locks(wt)
             self.svc('unregister', name=name)
             done.append({'name': name, 'action': 'restore', 'restored': 'removal completed (was deleting)'})
         os.remove(os.path.join(self.uppers, e))

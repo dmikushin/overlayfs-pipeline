@@ -4257,9 +4257,11 @@ def worktree_lifecycle(tmp):
         # repository, drops the registration: the lock is the defence here.
         assert r.returncode != 0 and 'operation not permitted' in r.stderr.lower(), r.stderr
         assert (w / '.git').is_file(), '.git did not survive'
-        assert f.status('q2c')['health'].startswith('orphaned')
+        # gpt GS-A: the engine state makes it restorable (it was "orphaned,
+        # remove --discard" before); recover restores the registration.
+        assert f.status('q2c')['health'].startswith('restorable'), f.status('q2c')
         r = f.wt('recover', 'q2c', check=False)
-        assert r.returncode == 2 and 'no git registration' in r.stderr, r.stderr
+        assert r.returncode == 0 and 'restored' in r.stdout, (r.stdout, r.stderr)
         f.wt('remove', 'q2c', '--discard')
         f.wt('create', 'q2l')
         w = f.path('q2l')
@@ -8030,12 +8032,13 @@ def review_gs_admin_gone_advice(tmp):
 
 @scenario
 def review_gs_lock_robust(tmp):
-    """gpt GS-C (independent review F4, F5): a deleted .alive lockfile made unregister of a mounted worktree succeed (gc then removed its chain), and a FIFO in its place hung the service in open() under the chain lock. A missing or non-regular lockfile falls back to the mount tables; the check never blocks."""
+    """gpt GS-C (independent review F4, F5): a deleted .alive lockfile made unregister of a mounted worktree succeed (gc then removed its chain), and a FIFO in its place hung the service in open() under the chain lock. The lockfiles are service-owned (<layers>/mountlocks, made at registration, 0660), so a client of another uid cannot delete them; deleted anyway (this test runs as one uid) or replaced, the check falls back to the mount tables and never blocks."""
     f = WorktreeFixture(tmp)
     try:
         f.wt('create', 'a')
         a = f.path('a')
-        alive = f.root / '.w-a-src.mountlock.alive'
+        alive = f.layers / 'mountlocks' / f'{os.getuid()}.a.mountlock.alive'
+        assert alive.exists() and stat.S_IMODE(alive.stat().st_mode) == 0o660, alive
         alive.unlink()
         r = f.d.client('wtchain', '-project', f.name, '-op', 'unregister', '-name', 'a')
         assert r.returncode == 75 and [e for e in f.chain('list') if e['name'] == 'a'], (r.returncode, r.stderr[-300:])

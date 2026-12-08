@@ -429,8 +429,8 @@ MUTANTS = {
     'gs_restore_lost_unreported': ('worktree.py', "            lost = [c for c in cands if c in unreached]", "            lost = []", ['review_gs_restore_admin_deleted', 'review_gs_currency']),
     'gs_orphan_discard_unchecked': ('worktree.py', "            if mounts or held:\n                raise Refusal(f'orphan {orphan} is in use", "            if False:\n                raise Refusal(f'orphan {orphan} is in use", ['review_gs_orphan_discard_in_use']),
     'gs_orphan_discard_not_held_checked': ('worktree.py', "            held = self.holders_any_ns(path, unreadable)\n", "            held = []\n", ['review_gs_orphan_discard_in_use']),
-    'gs_unregister_unchecked': ('worktree.py', "        if f'{self.uid}/{args.name}' in self.registry() and mount_lock_held(wt):", "        if False:", ['review_gs_unregister_mounted']),
-    'gs_no_mount_lockfile': ('worktree.py', "                 lockfile=mount_lock_path(mountpoint))", "                 lockfile=None)", ['review_gs_unregister_mounted']),
+    'gs_unregister_unchecked': ('worktree.py', "        if f'{self.uid}/{args.name}' in self.registry() and mount_lock_held(base, wt):", "        if False:", ['review_gs_unregister_mounted']),
+    'gs_no_mount_lockfile': ('worktree.py', "                 lockfile=lock)\n", "                 lockfile=None)\n", ['review_gs_unregister_mounted']),
     'gs_reserved_components_allowed': ('worktree.py', "c.startswith('.') or c in ENGINE_LEAVES for c in name.split('/')", "c.startswith('.') for c in name.split('/')", ['review_gs_engine_ref_names']),
     'gs_reserved_markers_allowed': ('worktree.py', "    elif any(m in name for m in RESERVED_INFIXES) or name.endswith(RESERVED_SUFFIXES):", "    elif False:", ['review_gs_engine_ref_names']),
     # glm review of slice gitstate (G-1 .. G-5).
@@ -447,6 +447,7 @@ MUTANTS = {
     'gs_recover_no_restore': ('worktree.py', "            if self.engine_info(name):\n                # gpt GS-A", "            if False:\n                # gpt GS-A", ['review_gs_admin_gone_advice']),
     'gs_discard_drops_engine_commits': ('worktree.py', "            state, _, _ = self.engine_read(name)\n            if state:", "            state = None\n            if state:", ['review_gs_admin_gone_advice']),
     'gs_missing_lockfile_free': ('worktree.py', "    if fd is None:\n        return bool(mounted_anywhere(mountpoint))", "    if fd is None:\n        return False", ['review_gs_lock_robust']),
+    'gs_client_owned_lockfile': ('worktree.py', "            return service_lock_base(self.info['layers'], os.getuid(), base[len(pre):len(base) - len(post)])", "            return mount_lock_path(mountpoint)", ['review_gs_lock_robust']),
     'gs_lockfile_blocking_open': ('worktree.py', "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC\n", "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC\n", ['review_gs_lock_robust']),
     'gs_gitstate_under_chain_lock': ('worktree.py', "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        fd = self.private_lock()", "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        os.close(self.lock())\n        fd = self.private_lock()", ['review_gs_watcher_cheap']),
     'gs_shadow_no_cap': ('worktree.py', "            while size > self.shadow_max_bytes:", "            while False:", ['review_gs_shadow_bounded']),
