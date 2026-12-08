@@ -733,7 +733,6 @@ class Chain:
         self.name_pattern = env['WTP_NAME']
         self.quota = int(env.get('WTP_QUOTA') or 0)
         self.uid = int(env['WTP_PEER_UID'])
-        self.peer_pid = env.get('WTP_PEER_PID', '')
         self.fault = env.get('WTP_TEST_FAULT', '')
         at = env.get('WTP_TEST_KILL_AT', '')
         self._kill_at, self._kill_n, self._kill_seen = at.split(':')[0], int((at.split(':') + ['1'])[1]), 0
@@ -1656,6 +1655,7 @@ class Chain:
         check_name(args.name)
         fd = self.lock()
         try:
+            self.inuse_drop(args.name + '.rechain')
             reg = self.registry()
             gone = reg.pop(f'{self.uid}/{args.name}.rechain', None)
             write_json(os.path.join(self.root, 'registry.json'), reg)
@@ -1885,7 +1885,7 @@ class Chain:
                 parents = []
                 for o in list(dict.fromkeys(list(refs.values()) + reflog)):
                     parents += ['-p', o]
-                msg = json.dumps({'name': args.name, 'uid': self.uid, 'pid': self.peer_pid, 'refs': refs, 'reflog': reflog,
+                msg = json.dumps({'name': args.name, 'uid': self.uid, 'pid': str(self.peer_pid or ''), 'refs': refs, 'reflog': reflog,
                                   'admin': admin, 'time': now}, sort_keys=True)
                 env = dict(os.environ, GIT_AUTHOR_NAME='overlayfs-pipeline', GIT_AUTHOR_EMAIL='overlayfs-pipeline@localhost',
                            GIT_COMMITTER_NAME='overlayfs-pipeline', GIT_COMMITTER_EMAIL='overlayfs-pipeline@localhost')

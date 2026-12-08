@@ -9205,7 +9205,8 @@ def review_e1_trash(tmp):
         print(f'PASS: E1: a trash full of precious entries refuses a 3 MiB removal (ENOSPC, short by {refused[-1]["short_by"]}); nothing evicted', flush=True)
         evicted = [e for e in trash_log(f, 'e') if 'evicted' in e]  # also those made for p0, p1
         f.wt('reap', '--mounts-only', '--apply')
-        svc = [json.loads(l) for l in f.p.log.read_text().splitlines() if '"worktree client event"' in l]
+        svc = [e for e in (json.loads(l) for l in f.p.log.read_text().splitlines() if '"worktree client event"' in l)
+               if e.get('event') == 'trash-evicted']  # trash-bytes reports are client events too
         assert sorted(e.get('entry') for e in svc) == sorted(e['evicted'] for e in evicted), (svc, evicted)
         ops = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
         assert any(o['op'] == 'trash-refused' and o.get('refused') == 'q.dat' for o in ops), [o['op'] for o in ops]

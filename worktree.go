@@ -421,10 +421,10 @@ func writeMountScan(dir, root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	f, err := os.CreateTemp(dir, ".mount-scan-*.json")
+	// Beside the project's layer store, in worktree_layers itself: creating
+	// the store here would bypass worktree.py's setgid check of its parent
+	// (release1_layers_setgid).
+	f, err := os.CreateTemp(filepath.Dir(dir), ".mount-scan-"+filepath.Base(dir)+"-*.json")
 	if err != nil {
 		return "", err
 	}
