@@ -25,7 +25,15 @@ S=overlayfs-pipeline-selftest-svc
 C=overlayfs-pipeline-selftest-cli
 G=overlayfs-pipeline-selftest
 LOG=${XUID_FUSE_LOG:-$HOME/scratch/overlayfs-pipeline/worktree/xuid-fuse.log}
-FUSE=${WT_TEST_FUSE:-$HOME/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs}
+# The fork binary of the submodule commit TREE records (as the integration
+# harness's _fork_binary does), never the fuse-build/fuse-overlayfs symlink,
+# which may name an older fork; the symlink only when TREE records none.
+RECORDED=$(git -C "$TREE" ls-tree HEAD third_party/fuse-overlayfs 2>/dev/null | awk '{print substr($3, 1, 12)}')
+if [[ -n $RECORDED ]]; then
+    FUSE=${WT_TEST_FUSE:-$HOME/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-$RECORDED}
+else
+    FUSE=${WT_TEST_FUSE:-$HOME/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs}
+fi
 # Every prerequisite before anything is created: a missing one is a failure
 # of the run, not a FAIL line among others.
 for f in "$TREE/bs" "$TREE/worktree.py" "$FUSE"; do
