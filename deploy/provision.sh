@@ -163,6 +163,24 @@ if c.get("log_file", "").startswith(os.path.dirname(os.path.dirname(new)) + "/pr
 # The quota is set on the filesystem that holds the store (and again by the
 # unit at every start: a tmpfs quota does not survive a reboot).
 "${S[@]}" setquota -u "$name" 0 "$quota" 0 0 "$quotafs"
+# Verify the quota is really in effect, not just that setquota exited 0.
+# Two failure modes are caught here:
+#  - no record at all: the user does not appear in repquota of the store's
+#    filesystem (setquota failed silently, e.g. the fs lost usrquota);
+#  - a record whose hard limit reads 0: on some filesystems (measured on
+#    tmpfs) `setquota -u U 0 HARD 0 0 FS` exits 0 but leaves hard=0, and
+#    writes past HARD are NOT refused with EDQUOT.
+# Read the record back on the store's own filesystem: repquota names the
+# user and the mount explicitly (quota(1) prints only filesystem types, and
+# a user can hold records on several filesystems of one type, e.g. /dev/shm
+# and a private tmpfs).
+quota_hard=$("${S[@]}" repquota -u "$quotafs" 2>/dev/null | awk -v u="$name" '$1 == u { print $5 }' | head -1)
+if [[ -z $quota_hard || $quota_hard != "$quota" ]]; then
+    say "setquota reported success but user $name has no hard block quota of $quota KiB on $quotafs (repquota shows hard limit ${quota_hard:-none}); the service's quota is not in effect and every build would be refused with 75"
+    "${S[@]}" quota -v -u "$name" >&2 || true
+    exit 1
+fi
+say "quota of $name on $quotafs verified: hard block limit $quota KiB"
 
 unit=/etc/systemd/system/$name.service
 # The layers line is kept only when worktree layers are configured.
@@ -203,7 +221,19 @@ if [[ -n $start ]]; then
         sleep 0.1
     done
     "${S[@]}" test -S "/run/$name/control.sock" || { "${S[@]}" journalctl -u "$name.service" --no-pager -n 20 >&2; say "the daemon did not listen within 30 s"; exit 1; }
-    say "unit $name.service enabled and started"
+    # "enabled and started" is a claim about the unit's real state:
+    # `systemctl enable --now` returning 0 does not imply the unit is active
+    # (Type=simple with a failing ExecStartPre/restart loop reports success
+    # while the unit sits inactive or activating). Verify it and fail with
+    # the unit's own status output when it is not.
+    state=$("${S[@]}" systemctl is-active "$name.service" || true)
+    if [[ $state != active ]]; then
+        "${S[@]}" systemctl status --no-pager "$name.service" >&2 || true
+        "${S[@]}" journalctl -u "$name.service" --no-pager -n 20 >&2 || true
+        say "unit $name.service is $state, not active (status above); not reporting it started"
+        exit 1
+    fi
+    say "unit $name.service enabled and started (active)"
 fi
 say "provisioned $name: control socket /run/$name/control.sock"
 [[ $name == overlayfs-pipeline ]] ||
