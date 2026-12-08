@@ -420,6 +420,10 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # R7 (slice recreate): create NAME after a store loss clears the stale registration, keeping its commits.
+    'r7_recreate_no_clear': ('worktree.py', '        self.recreated = self.clear_lost_registration(name, wt)\n', '        self.recreated = None\n', ['review_r7_recreate_after_loss']),
+    'r7_recreate_no_keep': ('worktree.py', "        kept = self.keep_unsaved_head(name, wt) if admin is not None else []\n", "        kept = []\n", ['review_r7_recreate_after_loss']),
+    'r7_lost_no_worktree_refs': ('worktree.py', "            ['git', '--git-dir', admin, 'for-each-ref', '--format=%(objectname)', 'refs/worktree'],", "            ['true'],", ['review_r7_recreate_after_loss']),
 }
 
 

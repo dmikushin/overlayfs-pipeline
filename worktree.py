@@ -1726,6 +1726,7 @@ class Client:
         wt, upper = self.wt_path(name), self.upper_dir(name)
         if os.path.lexists(wt) or os.path.exists(upper):
             raise WtError(f'{wt} or {upper} exists; remove it first: worktree remove {name}')
+        self.recreated = self.clear_lost_registration(name, wt)
         self.ensure_uppers()
         self.admit_space()
         tip = self.fetch_published()
@@ -1768,6 +1769,35 @@ class Client:
             raise
         self.audit('create', name=name, base=base, chain=chain['chain'], worktree=wt)
         return wt, base, chain
+
+    def clear_lost_registration(self, name, wt):
+        """R7: after a store loss git still registers NAME (its directory,
+        upper and mount are gone) and `git worktree add` refuses the path as
+        'missing but locked'. Called by create once WT and the upper are known
+        absent: if WT is mounted in no namespace, keep every commit only the
+        registration records (keep_unsaved_head; a failure raises and nothing
+        is removed), then drop the registration and the service registry entry.
+        Returns the kept refs, or None when there was nothing stale."""
+        admin, _ = self.registration(wt)
+        reg = None
+        if not self.standalone:
+            reg = next((e for e in self.svc('list') if e.get('name') == name and e.get('uid') == os.getuid()), None)
+        if admin is None and reg is None:
+            return None
+        if self.mount_state(wt) != 'absent' or self.copies_elsewhere(wt) or self.daemon_of(wt):
+            raise Refusal(f'{wt} is still mounted (here or in another mount namespace) although its directory '
+                          f'entry is gone; left untouched: worktree recover {name}')
+        kept = self.keep_unsaved_head(name, wt) if admin is not None else []
+        if admin is not None:
+            self.git('worktree', 'unlock', wt, check=False)
+            self.git('worktree', 'remove', '--force', wt, check=False)
+            self.git('worktree', 'prune')
+            if self.registration(wt)[0] is not None:
+                raise WtError(f'stale git registration {admin} of {wt} survived `git worktree prune`')
+        if reg is not None:
+            self.svc('unregister', name=name)
+        self.audit('recreate-cleared', name=name, registration=admin, registry=reg is not None, kept=kept)
+        return kept
 
     def admit_space(self):
         """Refuse a new worktree (exit 75) while the worktree root's file
@@ -2202,6 +2232,10 @@ class Client:
                               capture_output=True, text=True).stdout.strip()
         if head:
             cands.append(head)
+        # Per-worktree refs (T6): refs/worktree/* live in the admin dir only.
+        cands += [l.split()[0] for l in subprocess.run(
+            ['git', '--git-dir', admin, 'for-each-ref', '--format=%(objectname)', 'refs/worktree'],
+            capture_output=True, text=True).stdout.splitlines() if l.strip()]
         log = os.path.join(admin, 'logs', 'HEAD')
         if os.path.exists(log):
             for line in open(log, errors='replace'):
@@ -3999,6 +4033,9 @@ def client_main(argv):
                 print(f'worktree: reporting lost worktrees to the service failed: {e}', file=sys.stderr)
         if args.cmd == 'create':
             wt, base, chain = c.create(args.name, args.base)
+            if getattr(c, 'recreated', None) is not None:
+                print(f'recreated {args.name}; kept {len(c.recreated)} commits from the lost registration under '
+                      f'refs/overlayfs-pipeline/lost/{args.name}/')
             print(f'worktree={wt} base={base} chain={chain["chain"]} depth={len(chain["layers"])}')
         elif args.cmd == 'remove':
             c.remove(args.name, args.discard)

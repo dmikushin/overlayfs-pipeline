@@ -7685,6 +7685,80 @@ def review_r3_remove_unmounted(tmp):
 
 
 @scenario
+def review_r7_recreate_after_loss(tmp):
+    """R7 (independent review): after a store loss (upper, layers, mount and directory gone, git registration left) `create NAME` failed with git's 'missing but locked worktree'. Now create keeps the commits only the registration knows (HEAD, reflog-only, refs/worktree/*) under refs/overlayfs-pipeline/lost/NAME/<oid12>, drops the registration and creates; an existing directory or a mount still refuses; a failure to keep refuses and leaves the registration."""
+    f = WorktreeFixture(tmp)
+
+    def lose(*names):
+        f.d.proc.kill()
+        f.d.proc.wait()
+        for n in names:
+            subprocess.run(['fusermount3', '-u', '-z', f.path(n)], capture_output=True)
+        time.sleep(1)
+        for n in names:
+            os.rmdir(f.path(n))
+        shutil.rmtree(f.layers)
+        shutil.rmtree(f.uppers)
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+
+    def commit(w, fn, text):
+        (w / fn).write_text(text)
+        f.git(w, 'add', fn)
+        f.git(w, 'commit', '-q', '-m', fn)
+        return f.git(w, 'rev-parse', 'HEAD')
+
+    def registered(n):
+        return str(f.path(n)) in f.git(f.user, 'worktree', 'list', '--porcelain')
+
+    try:
+        # A mounted worktree: create refuses with the existing message, nothing touched.
+        f.wt('create', 'm')
+        r = f.wt('create', 'm', check=False)
+        assert r.returncode != 0 and 'exists; remove it first' in r.stderr, (r.returncode, r.stderr[-300:])
+        assert fuse_pid(f.path('m')) is not None and registered('m')
+        # An existing (unmounted) directory: refuses, registration kept.
+        f.wt('create', 'd')
+        subprocess.run(['fusermount3', '-u', '-z', f.path('d')], check=True)
+        wait_for(lambda: fuse_pid(f.path('d')) is None, 'the mount daemon did not exit', 30)
+        r = f.wt('create', 'd', check=False)
+        assert r.returncode != 0 and 'exists; remove it first' in r.stderr and registered('d'), (r.returncode, r.stderr[-300:])
+        print('PASS: a mounted registration and one with an existing directory still refuse create, untouched', flush=True)
+        f.wt('create', 'a')
+        f.wt('create', 'b')
+        a, b = f.path('a'), f.path('b')
+        gone = commit(a, 'gone.txt', 'reset away\n')
+        f.git(a, 'reset', '-q', '--hard', 'HEAD~1')
+        wtref = commit(a, 'wtref.txt', 'per-worktree ref\n')
+        f.git(a, 'update-ref', 'refs/worktree/keep', wtref)
+        f.git(a, 'reset', '-q', '--hard', 'HEAD~1')
+        head = commit(a, 'head.txt', 'head\n')
+        bhead = commit(b, 'b.txt', 'b\n')
+        lose('a', 'b', 'm')
+        # Keeping fails (a file where the lost/b/ directory must go): refused, nothing removed.
+        blocker = Path(f.git(f.user, 'rev-parse', '--git-common-dir'))
+        blocker = (blocker if blocker.is_absolute() else f.user / blocker) / 'refs/overlayfs-pipeline/lost/b'
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_text('not a directory\n')
+        r = f.wt('create', 'b', check=False)
+        assert r.returncode != 0 and registered('b') and not f.path('b').exists(), (r.returncode, r.stderr[-300:])
+        blocker.unlink()
+        print('PASS: a failure to keep the lost commits refuses create and leaves the registration', flush=True)
+        r = f.wt('create', 'a')
+        assert 'recreated a; kept 3 commits from the lost registration under refs/overlayfs-pipeline/lost/a/' in r.stdout, r.stdout
+        for c in (gone, wtref, head):
+            assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/a/{c[:12]}') == c, c
+        assert fuse_pid(a) is not None and f.git(a, 'status', '--porcelain') == ''
+        f.wt('create', 'b')
+        assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/b/{bhead[:12]}') == bhead
+        print('PASS: after the loss create NAME works; HEAD, reflog-only and refs/worktree commits stay under refs/overlayfs-pipeline/lost/NAME/', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_p1_refused_build_unmarked(tmp):
     """gpt P1: a layer build refused by its space admission is no killed operation: it leaves no store-op mark, so the next recover verifies nothing (it re-verified every chain under the lock after each refused extend)."""
     f = WorktreeFixture(tmp)
