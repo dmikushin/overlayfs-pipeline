@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Acceptance of slice S3 of design/one-folder.md: the folder's own repository and its agent channel,
+everything run from inside the sandbox deploy/agent_sandbox.py builds.
+
+usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill] [--keep]
+
+Environment, fixture and helpers: tests/folder_acceptance.py (Env). `--only kill` needs a testhooks
+build (journal-points family folder-create).
+
+Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import folder_acceptance as fa  # noqa: E402
+from folder_acceptance import AGENT, RUN, SVC, check, create, record, results, unit_active  # noqa: E402
+
+CANON = "svc/projects/p.git"
+
+
+def canon(e):
+    return os.path.join(e.svc, "projects", "p.git")
+
+
+def published_tip(e):
+    return e.as_svc("git", "-C", canon(e), "rev-parse", "refs/heads/published").stdout.strip()
+
+
+def owner_repo_state(e):
+    """A digest of the owner's repository (the agent's own clone, outside every folder): every file of
+    its .git with size and mtime, its refs, its HEAD and its index."""
+    script = ("cd %s && git for-each-ref && git rev-parse HEAD && git status --porcelain=v1 --untracked-files=all "
+              "&& find .git -printf '%%P %%s %%T@\\n' | sort" % e.src)
+    out = e.as_agent("sh", "-c", script).stdout
+    return hashlib.sha256(out.encode()).hexdigest(), len(out.splitlines())
+
+
+def proxy_refused(r, fid):
+    text = r.stdout + r.stderr
+    return r.returncode != 0 and ("agent channel of folder %s" % fid) in text
+
+
+def main_tests(e):
+    owner_before = owner_repo_state(e)
+    fa_ = create(e, "--name", "s3a")
+    fb = create(e, "--name", "s3b")
+    a = fa_["id"]
+    rec = record(e, a)
+    # 1. The folder's repository: bare-style git directory, 0700, service-owned, alternates.
+    st = e.root("stat", "-c", "%a %U", rec["repo"]).stdout.split()
+    alt = e.root("cat", os.path.join(rec["repo"], "objects", "info", "alternates")).stdout.strip()
+    hooks = e.root("git", "config", "-f", os.path.join(rec["repo"], "config"), "core.hooksPath").stdout.strip()
+    empty = e.root("find", rec["empty_hooks"], "-mindepth", "1").stdout.strip()
+    check("s3_repo_layout", st == ["700", SVC] and alt == "/git-store/objects" and hooks == rec["empty_hooks"] and empty == ""
+          and rec["repo"].endswith("/p/folders/s3a.git"),
+          "mode/owner=%s alternates=%s hooksPath=%s empty_hooks_entries=%r repo=%s" % (st, alt, hooks, empty, rec["repo"]))
+    # 2. git status and git commit inside the sandbox.
+    r = e.sandbox(fa_, "set -e; git status --porcelain; echo '/* s3 */' >> src/lib.c; git commit -qam 's3: agent commit'; "
+                       "git rev-parse HEAD; git rev-parse HEAD^; cat .git", check_rc=False)
+    lines = r.stdout.split()
+    commit = lines[-4] if len(lines) >= 4 else ""
+    check("s3_git_status_commit_in_sandbox", r.returncode == 0 and len(commit) == 40 and lines[-3] == e.oid["k"],
+          "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-400:], r.stderr[-400:]))
+    # The commit went into the folder's repository (host view of the service).
+    c = e.as_svc("git", "--git-dir", rec["repo"], "cat-file", "-t", commit, check_rc=False)
+    check("s3_commit_in_folder_repo", c.stdout.strip() == "commit", c.stdout + c.stderr)
+    # 3. Through the agent channel: land, measure, status, explain, ls, undelete.
+    r = e.sandbox(fa_, "bs agent land HEAD", check_rc=False)
+    tip = published_tip(e)
+    check("s3_land_published", r.returncode == 0 and tip == commit,
+          "rc=%d published=%s commit=%s err=%s" % (r.returncode, tip[:12], commit[:12], r.stderr[-500:]))
+    r = e.sandbox(fa_, "echo '/* measured */' >> src/main.c && git commit -qam measure && bs agent measure HEAD -- sh -c 'echo MEASURED; grep -c measured src/main.c'",
+                  check_rc=False)
+    check("s3_measure", r.returncode == 0 and "MEASURED" in r.stdout and r.stdout.strip().endswith("1"),
+          "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-500:]))
+    r = e.sandbox(fa_, "bs agent status", check_rc=False)
+    try:
+        status = json.loads(r.stdout)
+    except ValueError:
+        status = {}
+    check("s3_status", r.returncode == 0 and status.get("id") == a and "trash" in status, "rc=%d %r %r" % (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+    r = e.sandbox(fa_, "bs agent explain %s" % commit, check_rc=False)
+    check("s3_explain_commit", r.returncode == 0 and commit[:12] in r.stdout, "rc=%d %r %r" % (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+    r = e.sandbox(fa_, "bs agent ls -json", check_rc=False)
+    try:
+        ids = [x["id"] for x in json.loads(r.stdout)["folders"]]
+    except (ValueError, KeyError, TypeError):
+        ids = None
+    check("s3_ls_this_folder_only", r.returncode == 0 and ids == [a], "rc=%d ids=%s %r" % (r.returncode, ids, r.stderr[-300:]))
+    r = e.sandbox(fa_, "echo precious > notes.txt && rm notes.txt && test ! -e notes.txt && bs agent undelete notes.txt", check_rc=False)
+    r2 = e.sandbox(fa_, "cat notes.txt", check_rc=False)
+    check("s3_undelete", r.returncode == 0 and r2.stdout.strip() == "precious",
+          "rc=%d out=%r err=%r after=%r %r" % (r.returncode, r.stdout[-200:], r.stderr[-300:], r2.stdout, r2.stderr[-200:]))
+    # 4. Refused: up, down, sweep, release of another folder; the control socket is absent.
+    for name, cmd in (("up", "bs agent up"), ("down", "bs agent down -project p"), ("sweep", "bs agent sweep"),
+                      ("release_other", "bs agent folder -op release -id %s" % fb["id"])):
+        r = e.sandbox(fa_, cmd, check_rc=False)
+        check("s3_refused_" + name, proxy_refused(r, a), "rc=%d %r" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    r = e.sandbox(fa_, "ls -la %s 2>&1; BUILD_SNAPSHOTTER_CONTROL=%s/control.sock bs status 2>&1; echo rc=$?" % (RUN, RUN), check_rc=False)
+    check("s3_control_socket_absent", "No such file or directory" in r.stdout and "rc=0" not in r.stdout, r.stdout[-400:])
+    still = e.bs("folder", "ls", "--json").stdout
+    check("s3_other_folder_kept", '"%s"' % fb["id"] in still, still[-200:])
+    # 5. Another folder's socket: not in the sandbox; on the host the peer check refuses a non-owner.
+    r = e.sandbox(fa_, "ls %s 2>&1; BUILD_SNAPSHOTTER_AGENT=%s bs agent status 2>&1; echo rc=$?" % (fb["agent_socket"], fb["agent_socket"]), check_rc=False)
+    check("s3_other_socket_unreachable", "No such file or directory" in r.stdout and "rc=0" not in r.stdout, r.stdout[-400:])
+    r = e.as_svc("env", "BUILD_SNAPSHOTTER_AGENT=" + fa_["agent_socket"], os.path.join(e.bin, "bs"), "agent", "status", check_rc=False)
+    check("s3_peer_check_refuses_non_owner", proxy_refused(r, a) and "is not the folder's owner" in r.stderr, r.stderr[-300:])
+    mode = e.root("stat", "-c", "%a %U", fa_["agent_socket"]).stdout.split()
+    acl = e.root("getfacl", "-cn", fa_["agent_socket"]).stdout
+    check("s3_socket_mode", mode[1:] == [SVC] and "user::rw-" in acl and "user:%d:rw-" % e.agent_uid in acl and "group::---" in acl
+          and "other::---" in acl, "%s %s" % (mode, acl.replace("\n", " ")))
+    # 6. Another folder's refs are unreachable from this one.
+    rb = e.sandbox(fb, "set -e; echo '/* b */' >> src/f.c; git commit -qam 'b: secret'; git rev-parse HEAD", check_rc=False)
+    bcommit = rb.stdout.strip().split()[-1] if rb.stdout.strip() else ""
+    rbrec = record(e, fb["id"])
+    r = e.sandbox(fa_, "ls %s; git --git-dir=%s rev-parse HEAD 2>&1; git cat-file -t %s 2>&1; bs agent land %s 2>&1; echo end" % (
+        os.path.dirname(rec["repo"]), rbrec["repo"], bcommit, bcommit), check_rc=False)
+    out = r.stdout
+    check("s3_other_refs_unreachable", len(bcommit) == 40 and "s3b.git" not in out.split("end")[0].split("\n")[0]
+          and bcommit not in out.replace("land %s" % bcommit, "").split("agent channel")[0].replace(bcommit + "^{commit}", "")
+          and "is not in this folder's repository" in out,
+          "b=%s out=%r" % (bcommit[:12], out[-700:]))
+    # 7. config and hooks are read-only inside the sandbox; the git mount refuses on the host too.
+    r = e.sandbox(fa_, "git config filter.x.clean 'touch /tmp/pwned' 2>&1; echo rc=$?; touch .git/hooks/post-commit 2>&1; echo rc=$?",
+                  check_rc=False)
+    check("s3_config_hooks_readonly_in_sandbox", r.stdout.count("rc=0") == 0 and ("Read-only" in r.stdout or "read-only" in r.stdout),
+          r.stdout[-300:])
+    r = e.as_agent("sh", "-c", "printf '[filter \"x\"]\\n' >> %s/config 2>&1; echo rc=$?" % fa_["repo_mount"], check_rc=False)
+    check("s3_config_protected_on_host", "rc=0" not in r.stdout and "not permitted" in r.stdout, r.stdout[-300:])
+    # 8. An engine-side git call never runs a filter planted in the repository's config (planted
+    #    as root, standing for any way around the two read-only layers), nor a hook.
+    mark = os.path.join(e.X, "filter-ran")
+    e.root("sh", "-c", "printf '[filter \"evil\"]\\n\\tclean = sh -c \"touch %s; cat\"\\n[core]\\n\\thooksPath = %s\\n' >> %s/config && "
+                       "printf '* filter=evil\\n' > %s/info/attributes && mkdir -p %s/hooks && printf '#!/bin/sh\\ntouch %s\\n' > %s/hooks/post-checkout && "
+                       "chmod +x %s/hooks/post-checkout"
+           % (mark, os.path.join(rec["repo"], "hooks"), rec["repo"], rec["repo"], rec["repo"], mark, rec["repo"], rec["repo"]))
+    e.sandbox(fa_, "echo dirty >> src/main.c")
+    r = e.bs("folder", "rechain", a, "--base", tip, "--json", check_rc=False)
+    ran = e.root("test", "-e", mark, check_rc=False).returncode == 0
+    cfg_after = e.root("cat", os.path.join(rec["repo"], "config")).stdout
+    check("s3_engine_git_ignores_planted_filter", r.returncode == 0 and not ran and "evil" not in cfg_after,
+          "rechain rc=%d filter_ran=%s config_has_evil=%s err=%r" % (r.returncode, ran, "evil" in cfg_after, r.stderr[-400:]))
+    # 9. The owner's repository is untouched by all of it.
+    owner_after = owner_repo_state(e)
+    check("s3_owner_repo_untouched", owner_before == owner_after, "%s -> %s" % (owner_before, owner_after))
+    # 10. Release removes the repository and the socket.
+    r = e.bs("folder", "release", fb["id"], check_rc=False)
+    gone = [p for p in (rbrec["repo"], rbrec["repo"] + ".tmp", rbrec["repo"] + "-work", fb["agent_socket"], rbrec["repo_parent"])
+            if e.root("test", "-e", p, check_rc=False).returncode == 0]
+    check("s3_release_removes_repo", r.returncode == 0 and gone == [], "rc=%d left=%s" % (r.returncode, gone))
+
+
+def kill_tests(e):
+    """A create killed at every point of family folder-create leaves nothing after the recovery
+    pass: no record, store, repository (.tmp), view, unit or socket."""
+    points = [l.split("\t")[1] for l in fa.sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+              if l.startswith("folder-create\t")]
+    check("kill_create_points_exported", len(points) == 5, str(points))
+    kdir = os.path.join(e.X, "killonce")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
+    for n, point in enumerate(points):
+        fid = "kc%d" % n
+        e.stop_daemon()
+        e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
+        r = e.bs("folder", "create", "--project", "p", "--name", fid, "--json", check_rc=False)
+        killed = e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
+        journal = os.path.join(e.svc, "state", "folders", fid + ".create")
+        left = e.root("test", "-e", journal, check_rc=False).returncode == 0
+        e.stop_daemon()
+        e.start_daemon()
+        for _ in range(100):
+            if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+                break
+            time.sleep(0.1)
+        repo = os.path.join(e.svc, "projects", "p", "folders", fid + ".git")
+        paths = [journal, os.path.join(e.svc, "state", "folders", fid + ".json"), os.path.join(e.svc, "backend", "folders", fid),
+                 repo, repo + ".tmp", repo + "-work", "%s-folders/%s" % (RUN, fid), "%s-folders/%s.repo" % (RUN, fid)]
+        stayed = [p for p in paths if e.root("test", "-e", p, check_rc=False).returncode == 0]
+        views = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-%s-" % fid)]
+        units = [u for u in (fa.SVC + "-folder@%s.service" % fid, fa.SVC + "-folder-git@%s.service" % fid)
+                 if e.as_svc("systemctl", "--user", "is-active", u, check_rc=False).stdout.strip() == "active"]
+        check("kill_create_%s" % point, killed and left and r.returncode != 0 and stayed == [] and views == [] and units == [],
+              "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s" % (killed, left, r.returncode, stayed, views, units))
+    # After all of it a create works.
+    e.stop_daemon()
+    e.start_daemon()
+    f = create(e, "--name", "kcok")
+    r = e.sandbox(f, "git status --porcelain && echo OK", check_rc=False)
+    check("kill_create_then_create", r.returncode == 0 and "OK" in r.stdout, r.stdout[-200:] + r.stderr[-300:])
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--tree", required=True)
+    a.add_argument("--fuse", required=True)
+    a.add_argument("--bwrap", required=True)
+    a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
+    a.add_argument("--only", choices=("main", "kill"))
+    a.add_argument("--keep", action="store_true")
+    a.add_argument("--cap", default="8388608")
+    a = a.parse_args()
+    e = fa.Env(a)
+    e.setup()
+    try:
+        if a.only in (None, "main"):
+            main_tests(e)
+        if a.only == "kill":
+            kill_tests(e)
+    finally:
+        if not a.keep:
+            e.teardown()
+    passed = sum(1 for _, ok in results if ok)
+    print("total=%d passed=%d failed=%d" % (len(results), passed, len(results) - passed))
+    sys.exit(0 if passed == len(results) else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -91,7 +91,8 @@ class Env:
         spec = os.path.join(self.home, "folder-%s.json" % folder["id"])
         self.as_agent("sh", "-c", "cat > " + shlex.quote(spec), inp=json.dumps(folder))
         extra = []
-        for kv in env:
+        # The agent's identity (clearenv leaves none).
+        for kv in ("GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent", "GIT_COMMITTER_EMAIL=agent@x") + tuple(env):
             extra += ["--env", kv]
         return self.as_agent("env", "BWRAP_PYTHON=" + os.path.join(self.bin, "py"),
                              "LD_LIBRARY_PATH=" + os.path.join(self.bin, "py"),
@@ -129,7 +130,8 @@ class Env:
         that matter to folders: User, RuntimeDirectory (/run/<name>, removed at every stop),
         Delegate, KillMode=control-group. ENV: test hooks (a testhooks build)."""
         extra = []
-        for kv in env:
+        # The agent's identity (clearenv leaves none).
+        for kv in ("GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent", "GIT_COMMITTER_EMAIL=agent@x") + tuple(env):
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
