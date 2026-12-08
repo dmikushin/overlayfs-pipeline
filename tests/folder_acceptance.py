@@ -397,6 +397,9 @@ def s2(e):
     fa = create(e, "--name", "s2")
     fsw = create(e, "--name", "s2-swap")
     fto = create(e, "--name", "s2-touch")
+    fc = create(e, "--name", "s2-conflict")
+    # The conflict folder changes line 3 of F, the line upstream changes in k+1.
+    e.sandbox(fc, "{ head -n 2 src/f.c; echo '#define UP 7'; tail -n +4 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c")
     for f in (fa, fsw, fto):
         r = agent_edit_and_build(e, f)
         check("s2_agent_build_k_" + f["id"], r.returncode == 0 and r.stdout.strip() == "value=103", r.stdout.strip() + r.stderr[-200:])
@@ -448,7 +451,33 @@ def s2(e):
         diff = compare(e, f, ref)
         check("s2_negative_%s_loses_work" % mode, line3 != "#define UP 1" or diff,
               "f.c line 3=%r outputs different from the clean build: %s prog=%r" % (line3, diff, b.stdout.strip()))
-    for f in (fa, fsw, fto):
+    # A conflict stays as conflict markers in the folder and is listed by `folder ls`.
+    r = e.bs("folder", "rechain", fc["id"], "--base", record(e, fa["id"])["base"], "--json", check_rc=False)
+    text = e.as_agent("cat", os.path.join(fc["mount"], "src/f.c"), check_rc=False).stdout
+    ls = e.bs("folder", "ls", "--json", check_rc=False)
+    listed = [x.get("conflicts") for x in json.loads(ls.stdout or '{"folders": []}')["folders"] if x["id"] == fc["id"]]
+    check("s2_conflict_markers_and_listed", r.returncode == 0 and "<<<<<<<" in text and "#define UP 7" in text
+          and "#define UP 1" in text and listed == [["src/f.c"]], "rc=%d listed=%s f.c=%r %s" % (r.returncode, listed, text[:200], r.stderr[-300:]))
+    # A base off the published line: the agent's own commit on top of its k+1 (unlanded); the
+    # lowers stop at the nearest first-parent ancestor with a snapshot (k, the agent's k+1 is not
+    # on the line) and the difference is materialized with mtime = now.
+    x = e.as_agent("sh", "-c", "set -eu; cd %s; git checkout -q k1; sed -i 's/f_value() +/f_value() + 1000 +/' src/lib.c; "
+                   "git commit -qam offline; git rev-parse HEAD; git checkout -q k" % e.src).stdout.strip()
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name s2-offline --base %s --json" % (e.src, os.path.join(e.bin, "bs"), x), check_rc=False)
+    if check("s2_offline_create", r.returncode == 0, r.stderr[-400:]):
+        fo = json.loads(r.stdout)
+        x_tree = e.as_agent("git", "-C", e.src, "rev-parse", x + "^{tree}").stdout.strip()
+        vt = view_tree(e, fo)
+        head = e.sandbox(fo, "git rev-parse HEAD; git status --porcelain --untracked-files=all", check_rc=False).stdout.split("\n")
+        check("s2_offline_view_equals_ls_tree", vt == x_tree and fo["head"] == x and head[0] == x and head[1] == "",
+              "view=%s want=%s head=%s status=%r generation=%s materialized=%s" % (vt, x_tree, head[0], head[1:], fo["generation"], fo["materialized"]))
+        targets, _ = plan(e, fo)
+        want = {"obj/f.o", "obj/lib.o", "obj/main.o", "obj/libproj.a", "prog"}
+        check("s2_offline_rebuilds_exactly_what_differs", targets == want, "plan=%s want=%s" % (sorted(targets), sorted(want)))
+        b = e.sandbox(fo, "ninja >/tmp/n.log 2>&1 || cat /tmp/n.log; ./prog", check_rc=False)
+        check("s2_offline_build", b.stdout.strip().endswith("value=1016"), b.stdout.strip()[-300:])
+        e.bs("folder", "release", fo["id"], check_rc=False)
+    for f in (fa, fsw, fto, fc):
         e.bs("folder", "release", f["id"], check_rc=False)
 
 
