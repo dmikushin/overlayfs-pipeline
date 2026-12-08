@@ -7893,6 +7893,137 @@ def harness_fixture_guard(tmp):
     print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
 
 
+def strace_fsyncs(prefix, match):
+    """Per process trace files PREFIX.<pid> (strace -ff): the fsync calls of every process whose execve argv contains all of MATCH."""
+    counts = []
+    for trace in Path(prefix).parent.glob(Path(prefix).name + '.*'):
+        text = trace.read_text(errors='replace')
+        execs = [l for l in text.splitlines() if l.startswith('execve(') and '= 0' in l]
+        if execs and all(m in execs[-1] for m in match):
+            counts.append(len(re.findall(r'^f(?:data)?sync\(', text, re.M)))
+    return counts
+
+
+@scenario
+def review_b9_git_fsync(tmp):
+    """Durability: the canonical repository up creates has core.fsync=reference,loose-object,pack; a landing's update-ref of the
+    published line fsyncs (strace) and the ref file and its directory are flushed after it; a repository without the setting is
+    reported by status (repos_without_fsync) and repaired at daemon start and by the next maintenance period."""
+    f = project_fixture(tmp, reap_interval=1)
+    value = f.git(f.canonical, 'config', '--get', 'core.fsync', check=False)
+    assert value == 'reference,loose-object,pack', value
+    print('PASS: the canonical repository up creates has core.fsync=reference,loose-object,pack', flush=True)
+
+    if shutil.which('strace'):
+        traces = f.tmp / 'strace'
+        traces.mkdir()
+        # The daemon runs under strace (ptrace_scope may forbid attaching to it); strace blocks SIGTERM, so the
+        # daemon itself, strace's child, is stopped.
+        f.d.stop()
+        wrapper = f.tmp / 'traced-bs'
+        wrapper.write_text(f'#!/bin/sh\nexec strace -f -ff -qq -s 4096 -e trace=execve,fsync,fdatasync -o {traces}/t {f.bs} "$@"\n')
+        wrapper.chmod(0o755)
+        f.d = Daemon(f.p, wrapper)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.d.bs = f.bs  # clients untraced
+        tracer = f.d.proc
+        daemon_pid = int(Path(f'/proc/{tracer.pid}/task/{tracer.pid}/children').read_text().split()[0])
+        base = f.main()
+        change = f.side('src/a.c', 'durable\n', 'durable')
+        good(f.run_land(change, 'src/a.c'))
+        os.kill(daemon_pid, 15)
+        tracer.wait()
+        published = f.main()
+        assert published != base, 'the landing did not publish'
+        update = strace_fsyncs(traces / 't', ['"update-ref"', '"refs/heads/published"', f'"{published}"'])
+        flush = strace_fsyncs(traces / 't', ['["sync", "--"', '/refs/heads/published"'])
+        assert update and min(update) >= 1, ('update-ref of the published line made no fsync', update, published,
+                                             [l for t in traces.iterdir() for l in t.read_text(errors='replace').splitlines() if 'update-ref' in l][:6])
+        assert flush and min(flush) >= 2, ('the ref file and its directory were not flushed after update-ref', flush)
+        print(f'PASS: publication fsyncs: update-ref {update}, ref file and directory {flush} (strace)', flush=True)
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+    else:
+        r = subprocess.run(['git', '-C', f.canonical, 'config', '--get', 'core.fsync'], capture_output=True, text=True)
+        assert 'reference' in r.stdout, r.stdout
+        print('SKIP strace: not installed; the git-level setting is checked above', flush=True)
+
+    f.d.stop()
+    subprocess.run(['git', 'config', '--file', f.canonical / 'config', '--unset', 'core.fsync'], check=True)
+    f.p.start()  # `serve`: the plugin socket status reads, without the daemon's repair
+    s = f.p.status()
+    f.p.stop()
+    assert s['repos_without_fsync'] == str(f.canonical), s.get('repos_without_fsync')
+    f.d = Daemon(f.p, f.bs)
+    assert f.p.status()['repos_without_fsync'] == '' and f.git(f.canonical, 'config', '--get', 'core.fsync') == 'reference,loose-object,pack'
+    # And while it runs: the next maintenance period (reap_interval=1) repairs it.
+    subprocess.run(['git', 'config', '--file', f.canonical / 'config', '--unset', 'core.fsync'], check=True)
+    wait_for(lambda: f.p.status()['repos_without_fsync'] == '', 'maintenance did not repair core.fsync', 10)
+    assert f.git(f.canonical, 'config', '--get', 'core.fsync') == 'reference,loose-object,pack'
+    print('PASS: a repository without core.fsync is listed by status (repos_without_fsync) and repaired by maintenance', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_b9_mirror_fsync(tmp):
+    """Durability: the submodule mirrors up creates have core.fsync=reference,loose-object,pack when created (not only after a
+    maintenance period: reap_interval stays at its default)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    src, git = submodule_source(f, 'sm')
+    file, path = f.yml('sm')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    mirrors = sorted((f.projects / 'sm.modules').rglob('*.git'))
+    assert len(mirrors) == 2, mirrors
+    for mirror in mirrors:
+        assert f.git(mirror, 'config', '--get', 'core.fsync', check=False) == 'reference,loose-object,pack', mirror
+    assert f.git(f.projects / 'sm.git', 'config', '--get', 'core.fsync') == 'reference,loose-object,pack'
+    print('PASS: the canonical repository and both submodule mirrors up creates have core.fsync', flush=True)
+    f.d.stop()
+
+@scenario
+def review_b9_quota_mount_precondition(tmp):
+    """B9 precondition: a store filesystem without usrquota fails check-quota-mount (the unit's ExecStartPre) and provision.sh
+    with the fstab line needed, before provision.sh creates anything; status shows the quota state."""
+    here = Path(__file__).resolve().parent
+    bs = release_dir(tmp)
+    unit = (here / 'deploy/overlayfs-pipeline.service').read_text()
+    pre = unit.index('ExecStartPre=@PREFIX@/current/build-snapshotter check-quota-mount @QUOTAFS@')
+    assert pre < unit.index('ExecStartPre=-+/usr/bin/setquota'), 'the unit does not check usrquota before setquota'
+    noq = Path(tmp) / 'noquota'
+    noq.mkdir()
+    r = subprocess.run(['unshare', '-rm', 'sh', '-c', f'mount -t tmpfs -o size=1m none {noq} && exec {bs} check-quota-mount {noq}'],
+                       capture_output=True, text=True)
+    assert r.returncode == 1 and 'is not mounted with usrquota' in r.stderr and re.search(rf'^none {noq} tmpfs \S*usrquota 0 0$', r.stderr, re.M), \
+        (r.returncode, r.stderr)
+    good(subprocess.run([bs, 'check-quota-mount', '/dev/shm'], capture_output=True, text=True))
+    print('PASS: check-quota-mount (unit ExecStartPre, before setquota) fails on a mount without usrquota with the fstab line; /dev/shm passes', flush=True)
+
+    # provision.sh in a user and mount namespace: /usr/bin/sudo is replaced by a stub that runs the command as the namespace's
+    # root, so a step that runs before the check would fail on /etc, not with the fstab line.
+    prefix = Path(tmp) / 'prefix'
+    prefix.mkdir()
+    (prefix / 'current').mkdir()
+    (prefix / 'current' / 'build-snapshotter').symlink_to(bs)
+    stub = Path(tmp) / 'sudo-stub'
+    stub.write_text('#!/bin/sh\nwhile [ "$1" = -n ] || [ "$1" = -u ]; do [ "$1" = -u ] && shift; shift; done\nexec "$@"\n')
+    stub.chmod(0o755)
+    script = (f'mount -t tmpfs -o size=1m none {noq} && mount --bind {stub} /usr/bin/sudo && '
+              f'exec {here}/deploy/provision.sh -n overlayfs-pipeline-selftest-b9 -q 1024 -s {noq} -p {prefix} -N')
+    r = subprocess.run(['unshare', '-rm', 'sh', '-c', script], capture_output=True, text=True)
+    assert r.returncode == 1 and 'is not mounted with usrquota' in r.stderr and re.search(rf'^none {noq} tmpfs \S*usrquota 0 0$', r.stderr, re.M) \
+        and 'group overlayfs-pipeline-selftest-b9 created' not in r.stderr, (r.returncode, r.stderr[-800:])
+    print('PASS: provision.sh refuses a store filesystem without usrquota with the fstab line, before creating anything', flush=True)
+
+    p = Pipeline(Path(tmp) / 'pl').start()
+    assert re.fullmatch(r'[0-9.]+ GiB|not enforced, no limit for uid \d+ on /dev/shm .*', p.status()['quota']), p.status()['quota']
+    script = f'mount -t tmpfs -o size=1m none {p.backend} && exec {binary} status -json -config {p.config}'
+    r = subprocess.run(['unshare', '-rm', 'sh', '-c', script], capture_output=True, text=True, env=p.env)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)['quota'] == f'not enforced, {p.backend} has no usrquota', r.stdout
+    print('PASS: status shows the quota state: a limit, or "not enforced, <mount> has no usrquota"', flush=True)
+    p.stop()
+
+
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
 swept_dirs, swept_mounts = fixture_guard.sweep('/dev/shm/bs-*')

@@ -58,6 +58,23 @@ here=$(cd "$(dirname "$0")" && pwd)
 S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
 as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
 
+# The filesystem that will hold the store (STORE itself may not exist yet:
+# its nearest existing ancestor is on it).
+existing=$storeroot
+until "${S[@]}" test -e "$existing"; do existing=$(dirname -- "$existing"); done
+quotafs=$("${S[@]}" findmnt -n -o TARGET --target "$existing")
+# B9 precondition, checked before anything is created: without usrquota on
+# that filesystem setquota fails and every build is refused with 75. The
+# unit checks it again at every start (check-quota-mount).
+mountopts=$("${S[@]}" findmnt -n -o OPTIONS --target "$quotafs")
+if [[ ,$mountopts, != *,usrquota,* ]]; then
+    read -r src fstype opts < <("${S[@]}" findmnt -n -o SOURCE,FSTYPE,OPTIONS --target "$quotafs")
+    say "$quotafs is not mounted with usrquota: the service's quota cannot be applied and every build would be refused with 75"
+    say "add this line to /etc/fstab, then remount $quotafs (mount -o remount $quotafs) and run provision.sh again:"
+    printf '%s %s %s %s,usrquota 0 0\n' "$src" "$quotafs" "$fstype" "${opts#rw,}" >&2
+    exit 1
+fi
+
 getent group "$name" >/dev/null || { "${S[@]}" groupadd --system "$name"; say "group $name created"; }
 if ! id -u "$name" >/dev/null 2>&1; then
     "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/bin/nologin "$name"
@@ -121,7 +138,6 @@ fi
 # files cannot starve landings and landings cannot fill the agents' quota.
 # The quota is set on the filesystem that holds the store (and again by the
 # unit at every start: a tmpfs quota does not survive a reboot).
-quotafs=$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")
 "${S[@]}" setquota -u "$name" 0 "$quota" 0 0 "$quotafs"
 
 unit=/etc/systemd/system/$name.service

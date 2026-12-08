@@ -83,6 +83,10 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	}
 	slices.Sort(held)
 	facts["leases_held"] = strings.Join(held, ",")
+	facts["quota"] = quotaState(cfg)
+	// Repositories whose core.fsync does not cover refs, loose objects and
+	// packs; the next maintenance period (and daemon start) sets it.
+	facts["repos_without_fsync"] = strings.Join(reposWithoutFsync(cfg), ",")
 	h, err := measure(ctx, cfg, sn)
 	if err != nil {
 		facts["space_error"] = err.Error()

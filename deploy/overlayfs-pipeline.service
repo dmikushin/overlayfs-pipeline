@@ -18,6 +18,10 @@ RuntimeDirectoryMode=0750
 # after a reboot; recreate its directories (privileged: the store's root is
 # root-owned).
 ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
+# B9 precondition: the store's filesystem must be mounted with usrquota
+# (a /dev/shm remounted at boot without it makes setquota fail); the unit
+# does not start without it, and the journal shows the fstab line needed.
+ExecStartPre=@PREFIX@/current/build-snapshotter check-quota-mount @QUOTAFS@
 # The service's quota (provision.sh -q): a tmpfs quota does not survive a
 # reboot, so it is applied again at every start (B9). "-": a failure is
 # logged and the daemon still starts; its quota check then fails closed.

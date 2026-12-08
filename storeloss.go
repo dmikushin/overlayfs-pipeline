@@ -231,6 +231,7 @@ func showRuntime(cfg *Config, name, state, detail string) string {
 // `state unknown`, and runs again next period.
 func checkRuntimes(ctx context.Context, cfg *Config) {
 	dropStaleLeases(ctx, cfg)
+	enforceGitFsync(cfg)
 	names, err := projectNames(cfg)
 	if err != nil {
 		logger.Error("runtime check: list projects", "error", err)
