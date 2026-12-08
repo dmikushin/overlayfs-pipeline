@@ -14936,12 +14936,12 @@ def messages_prepare_conflict_paths(tmp):
     conflict, published_after = b, f.main()
     err, lines = r.stderr, r.stderr.splitlines()
     assert r.returncode == 1, (r.returncode, err[-600:])
-    # The adapter's refusal reaches the client whole: the train's error quotes
-    # it as one \n-joined blob, so match on the joined text as well as on lines.
+    # The refusal is carried by the train's error line (a \n-joined blob of the
+    # adapter's stderr) and by the audit log's adapter records; the client's
+    # own stderr lines race the process end, so assert on the two durable
+    # carriers joined together.
     joined = '\n'.join(l.replace('\\n', '\n') for l in lines)
-    # The refusal is carried by the train's error line and, when the
-    # transcript delivered it in time, by the adapter's own stderr lines; the
-    # audit log always holds the adapter's decisive lines (ops.go).
+    wait_for(lambda: 'conflicting paths:' in ' '.join(str(rec) for rec in f.p.records()), 'the audit log did not record the adapter refusal', 15)
     logged = joined + ' ' + ' '.join(str(rec) for rec in f.p.records())
     assert 'conflicting paths: src/a.c' in logged, ('the refusal does not name the conflicting path', err[-900:])
     assert 'CONFLICT (content): Merge conflict in src/a.c' in logged, ('merge-tree\'s own conflict text is missing', err[-900:])
