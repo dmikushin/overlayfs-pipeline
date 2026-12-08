@@ -7914,7 +7914,7 @@ def review_gs_private_repo(tmp):
                               capture_output=True).stdout
         r = subprocess.run([f.bs, 'wtchain', '-project', f.name, '-op', 'gitstate', '-name', 'never'],
                            input=json.dumps({'refs': {'HEAD': c}, 'admin': 'w-never-src'}).encode() + b'\n' + pack, capture_output=True, env=f.wenv, cwd=f.user)
-        assert r.returncode != 0 and 'no registered worktree never' in r.stderr and _engine_refs(f, 'never') == {}, (r.returncode, r.stderr[-300:])
+        assert r.returncode != 0 and b'no registered worktree never' in r.stderr and _engine_refs(f, 'never') == {}, (r.returncode, r.stderr[-300:])
         print('PASS: engine refs in the 0700 private repository only; gitstate for an unregistered name refused', flush=True)
     finally:
         f.finish()
