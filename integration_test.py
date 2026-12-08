@@ -29,6 +29,15 @@ import socket
 import traceback
 import types
 
+# File modes the scenarios assert (0640 logs, 0660 lockfiles, ...) are the
+# service's under its unit's UMask=0022; the daemons and clients the harness
+# starts inherit the harness's umask, so a caller's umask 0077 made
+# explain_refused_landing, verify_log_kept_for_rejection and
+# holders_lockfile_service_owned fail on modes. The harness fixes it here, and
+# the runner resets it before each scenario (one that changes it leaks nothing).
+HARNESS_UMASK = 0o022
+os.umask(HARNESS_UMASK)
+
 binary = Path(sys.argv[1]).resolve(strict=True)
 # The scenarios drive test hooks: the binary must be the test build
 # (go build -tags testhooks); a release build has none (hooks_release.go).
@@ -14510,6 +14519,7 @@ for fn in selected:
                              start_new_session=True)
     if True:
         started = time.monotonic()
+        os.umask(HARNESS_UMASK)
         try:
             fn(tmp)
         except Exception:
