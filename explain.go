@@ -456,12 +456,12 @@ func requestArgv(records []auditRecord, fullArgs map[string][]string) []string {
 	return nil
 }
 
-// hideSecrets replaces the request's secret arguments in every string of its
-// decoded records (requestSecrets; defense in depth).
+// hideSecrets replaces the request's secret arguments in the free-text
+// fields of its decoded records (requestSecrets; defense in depth).
 func hideSecrets(records []auditRecord, fullArgs map[string][]string) {
 	hide := argRedactor(requestArgv(records, fullArgs))
 	for _, r := range records {
-		redactValue(r.fields, hide)
+		redactFreeText(r.fields, hide)
 	}
 }
 
@@ -628,7 +628,13 @@ func logsOfRequest(cfg *Config, id string, full bool) error {
 		scanner := bufio.NewScanner(file)
 		scanner.Buffer(make([]byte, 1<<20), 1<<20)
 		for scanner.Scan() {
-			fmt.Fprintln(clientStdout, hide.Replace(scanner.Text()))
+			// The engine's own log lines keep their fields; other lines
+			// (a tool's output) are free text.
+			line := scanner.Text()
+			if !engineLogLine(line) {
+				line = hide.Replace(line)
+			}
+			fmt.Fprintln(clientStdout, line)
 		}
 		terr = scanner.Err()
 	}

@@ -107,6 +107,14 @@ func TestRedactingHandler(t *testing.T) {
 	if strings.Contains(audit.String(), "SECRET9") || !strings.Contains(audit.String(), `"command":"exec"`) {
 		t.Fatal(audit.String())
 	}
+	// An argument equal to a word of the engine's own fields leaves them
+	// intact; free text is still redacted (X-3).
+	var plain strings.Builder
+	hid := &redactingHandler{inner: slog.NewJSONHandler(&plain, nil), sink: &argvSink{}, hide: argRedactor([]string{"exec", "--", "build", "snapshotter"})}
+	slog.New(hid).With("component", componentName, "snapshot", "p.1.git-x").Info("build failed", "error", "snapshotter said no")
+	if !strings.Contains(plain.String(), `"component":"build-snapshotter"`) || strings.Contains(plain.String(), "said") && strings.Contains(plain.String(), `"error":"snapshotter`) {
+		t.Fatal(plain.String())
+	}
 	cfg := &Config{LogFile: filepath.Join(dir, "audit.jsonl"), LogKeep: 1}
 	os.Rename(filepath.Join(dir, "argv.jsonl"), argvFile(cfg))
 	full, err := fullArgv(cfg)

@@ -6404,6 +6404,15 @@ def explain_redaction_and_history(tmp):
     logs = good(f.d.client('logs', rid))
     assert field(out, 'command').startswith('exec -project explainproj (') and '<arg#' not in logs and 'explainproj' in logs, (out, logs[-800:])
     print('PASS: the project name stays intact in explain and logs', flush=True)
+    # An exec argument equal to a word of the engine's own fields (component, op, snapshot) leaves them intact (X-3).
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', 'echo build snapshotter >&2; exit 4', 'build', 'snapshotter')
+    rid = request_id(r.stderr)
+    logs = good(f.d.client('logs', rid))
+    records = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
+    assert records and all(x.get('component') == 'build-snapshotter' for x in records), logs[-1200:]
+    assert any(x.get('op') == 'run' for x in records) and '<arg#' not in ''.join(json.dumps({k: v for k, v in x.items() if k not in ('msg', 'error', 'line')}) for x in records), logs[-1200:]
+    assert 'component=build-snapshotter' in logs.split('# transcript', 1)[-1], logs[-1200:]
+    print('PASS: an exec argument equal to an engine field word leaves every structured field intact', flush=True)
     # An unreadable file at previous_log_file is skipped with a note.
     old.chmod(0)
     if os.access(old, os.R_OK):

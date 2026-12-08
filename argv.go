@@ -144,7 +144,7 @@ func (h *redactingHandler) rewrite(a slog.Attr) slog.Attr {
 			return slog.Attr{Key: a.Key, Value: redactedArgv(list, ref, a.Key == "argv")}
 		}
 	}
-	if h.hide != nil && a.Value.Kind() == slog.KindString {
+	if h.hide != nil && freeText[a.Key] && a.Value.Kind() == slog.KindString {
 		return slog.String(a.Key, h.hide.Replace(a.Value.String()))
 	}
 	return a
@@ -255,9 +255,32 @@ func shownCommand(words []string, obj map[string]any, full bool) string {
 	return fmt.Sprintf("%s (%v arguments; -full-argv shows them)", out, obj["args"])
 }
 
-// redactValue replaces secrets in every string of a decoded JSON value
-// (redaction on decoded text: an argument with a quote is stored escaped and
-// would never match in the raw line).
+// freeText names the record fields that carry free text (messages, errors,
+// a tool's output line): the only fields the secret redaction touches. The
+// engine's own fields (component, op, project, snapshot, ticket, ...) are
+// identifiers and never rewritten, so an argument equal to one of their
+// words cannot mangle them.
+var freeText = map[string]bool{"msg": true, "error": true, "line": true, "verify_last_line": true, "after": true, "reason": true, "cause": true}
+
+// redactFreeText replaces secrets in the free-text fields of a decoded
+// record (decoded: an argument with a quote is stored escaped and would
+// never match in the raw line).
+func redactFreeText(fields map[string]any, hide *strings.Replacer) {
+	for k, v := range fields {
+		if freeText[k] {
+			fields[k] = redactValue(v, hide)
+		}
+	}
+}
+
+// engineLogLine reports a line of the engine's own text log (slog text
+// format): its free text was redacted when it was written, its other fields
+// are identifiers.
+func engineLogLine(line string) bool {
+	return strings.HasPrefix(line, "time=") && strings.Contains(line, " component="+componentName+" ")
+}
+
+// redactValue replaces secrets in every string of a decoded JSON value.
 func redactValue(v any, hide *strings.Replacer) any {
 	switch v := v.(type) {
 	case string:
