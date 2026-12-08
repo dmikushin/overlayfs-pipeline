@@ -9605,8 +9605,14 @@ def review_trash_b_tracked_kept(tmp):
         (w / 'big.dat').write_bytes(b'B' * (12 << 20))
         assert enospc(w / 'big.dat'), 'a tracked changed file the trash cannot hold was removed'
         assert (w / 'big.dat').stat().st_size == 12 << 20
-        assert not [e for e in trash_log(f, 'b') if 'evicted' in e], trash_log(f, 'b')
+        # Only entries whose content git holds (class in-git, recoverable) may be evicted, e.g.
+        # the 10-byte 'committed\n' copies that the 3 MiB rewrites of src/ left in the trash.
+        # The 9 precious entries (3 changed tracked, 1 untracked, 5 ignored) all stay.
+        assert all(e.get('class') == 'in-git' for e in trash_log(f, 'b') if 'evicted' in e), trash_log(f, 'b')
+        assert [e['precious'] for e in trash_log(f, 'b') if e.get('refused') == 'big.dat'] == [[9, 16 << 20]], trash_log(f, 'b')
+        assert all(f.git(w, 'show', f'HEAD:{rel}') == 'committed' for rel in srcs)
         assert len([p for p in trash.rglob('s*.c') if p.is_file() and p.stat().st_size == 3 << 20]) == 3 and trash_files(trash, 'notes.txt')
+        assert len([p for p in trash.rglob('o*.o') if p.is_file() and p.stat().st_size == 1 << 20]) == 5
         print('PASS: 9b: a changed tracked file the trash cannot hold is refused (ENOSPC); no precious entry evicted', flush=True)
     finally:
         f.finish()
