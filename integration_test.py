@@ -1788,7 +1788,6 @@ def install_ships_fork_fuse(tmp):
     lockfile= (the distro build lacks it), is worktree.py's default, and a worktree created through the installed
     release with no --fuse and no $OVERLAYFS_PIPELINE_FUSE mounts with it. A tampered bin/fuse-overlayfs is refused
     by --activate."""
-    import ast
     here = Path(__file__).resolve().parent
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for a root-owned prefix')
@@ -1850,24 +1849,52 @@ def install_ships_fork_fuse(tmp):
         finally:
             subprocess.run(['fusermount3', '-u', work / 'm'], check=True)
         print('PASS: the release\'s bin/fuse-overlayfs mounts with lockfile= (PATH.alive held) and serves the lower', flush=True)
-        tree = ast.parse((release / 'worktree.py').read_text())
-        (node,) = [n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'RELEASE_FUSE']
-        default = eval(compile(ast.Expression(node.value), 'worktree.py', 'eval'), {'os': os, '__file__': str(release / 'worktree.py')})
-        assert default == str(fuse), (default, str(fuse))
+        assert (release / 'bin' / 'FORK_COMMIT').read_text().strip() == recorded and \
+            'FORK_COMMIT' in (release / 'bin' / 'SHA256SUMS').read_text()
 
-        # A worktree created through the installed release's client, without --fuse or $OVERLAYFS_PIPELINE_FUSE.
+        # A worktree created through the installed release's client, without --fuse or $OVERLAYFS_PIPELINE_FUSE:
+        # the default is PREFIX/current/bin/fuse-overlayfs.
+        subprocess.run(['sudo', '-n', 'ln', '-s', f'releases/{release.name}', prefix / 'current'], check=True)
         (Path(tmp) / 'wt').mkdir()
         f = WorktreeFixture(Path(tmp) / 'wt')
         env = {k: v for k, v in f.wenv.items() if k != 'OVERLAYFS_PIPELINE_FUSE'}
-        r = subprocess.run([release / 'build-snapshotter', 'worktree', 'create', 'inst'], env=env, text=True, capture_output=True, cwd=f.user)
+
+        def client(*args):
+            return subprocess.run([prefix / 'current' / 'build-snapshotter', 'worktree', *args], env=env, text=True,
+                                  capture_output=True, cwd=f.user)
+        r = client('create', 'inst')
         assert r.returncode == 0, (r.returncode, r.stdout[-500:], r.stderr[-1500:])
         wt = f.path('inst')
         assert (wt / 'top.txt').read_text() == 'top\n'
         pid = fuse_pid(wt)
         assert pid and os.readlink(f'/proc/{pid}/exe') == str(fuse), (pid, pid and os.readlink(f'/proc/{pid}/exe'))
-        r = subprocess.run([release / 'build-snapshotter', 'worktree', 'remove', 'inst', '--discard'], env=env, text=True, capture_output=True, cwd=f.user)
+        rec = json.loads((f.uppers / '.client.json').read_text())
+        assert rec == {'fuse': str(prefix / 'current' / 'bin' / 'fuse-overlayfs'), 'fork': recorded, 'release': release.name}, rec
+        print('PASS: worktree create through the installed release, no --fuse and no $OVERLAYFS_PIPELINE_FUSE, mounts with '
+              'PREFIX/current/bin/fuse-overlayfs; .client.json records that path and the release and fork commits', flush=True)
+        # Another release with the same fork build (a copy under another name): the daemon of the old release is
+        # the same FUSE build by commit, so remount keeps it.
+        other = prefix / 'releases' / ('e' * 12)
+        subprocess.run(['sudo', '-n', 'cp', '-a', release, other], check=True)
+        subprocess.run(['sudo', '-n', 'ln', '-sfn', f'releases/{other.name}', prefix / 'current'], check=True)
+        r = client('remount', 'inst')
+        assert r.returncode == 0 and 'already served by' in r.stdout and fuse_pid(wt) == pid, (r.returncode, r.stdout, r.stderr[-500:])
+        print('PASS: after another activation with the same fork commit, remount sees the running daemon as the same build', flush=True)
+        r = client('remove', 'inst', '--discard')
         assert r.returncode == 0, (r.returncode, r.stderr[-800:])
-        print('PASS: worktree create through the installed release, no --fuse and no $OVERLAYFS_PIPELINE_FUSE, mounts with the release\'s bin/fuse-overlayfs', flush=True)
+        subprocess.run(['sudo', '-n', 'rm', prefix / 'current'], check=True)
+
+        # From outside a release (the harness's release_dir) the default is USER_FUSE, which install.sh --user-fuse installs.
+        xdg = Path(tmp) / 'xdg'
+        r = subprocess.run([here / 'install.sh', '--user-fuse'], text=True, capture_output=True, env=dict(ienv, XDG_DATA_HOME=str(xdg)))
+        assert r.returncode == 0, (r.returncode, r.stderr[-800:])
+        user_fuse = xdg / 'overlayfs-pipeline' / 'bin' / 'fuse-overlayfs'
+        assert r.stdout.strip() == str(user_fuse) and (user_fuse.parent / 'FORK_COMMIT').read_text().strip() == recorded
+        r = f.wt('create', 'usr', env={'XDG_DATA_HOME': str(xdg), 'OVERLAYFS_PIPELINE_FUSE': ''}, check=False)
+        assert r.returncode == 0, (r.returncode, r.stderr[-1000:])
+        assert os.readlink(f'/proc/{fuse_pid(f.path("usr"))}/exe') == str(user_fuse)
+        f.wt('remove', 'usr', '--discard', env={'XDG_DATA_HOME': str(xdg), 'OVERLAYFS_PIPELINE_FUSE': ''})
+        print('PASS: outside a release the default FUSE binary is the one install.sh --user-fuse installed', flush=True)
 
         # Tampered: --activate refuses it and current is not made.
         subprocess.run(['sudo', '-n', 'sh', '-c', 'echo tampered >> "$1"', 'tamper', fuse], check=True)
