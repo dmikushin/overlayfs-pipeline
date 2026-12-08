@@ -80,6 +80,12 @@ def check_plan(steps, control=None, home=None):
 
 def options(bwrap, folder, steps, env, tmp_size):
     o = bwrap.Options()
+    # /proc, /dev and /tmp first: a later mount over a bind target's parent would hide the bind
+    # (a build path under /dev/shm).
+    o.proc("/proc")
+    o.dev("/dev")
+    o.next_size(tmp_size)
+    o.tmpfs("/tmp")
     for kind, src, dst in steps:
         if kind == "bind":
             o.bind(src, dst)
@@ -87,10 +93,6 @@ def options(bwrap, folder, steps, env, tmp_size):
             o.ro_bind(src, dst)
         elif kind == "symlink":
             o.symlink(src, dst)
-    o.proc("/proc")
-    o.dev("/dev")
-    o.next_size(tmp_size)
-    o.tmpfs("/tmp")
     o.unshare(bwrap.UNSHARE_NET)
     o.unshare(bwrap.UNSHARE_USER)
     o.disable_userns()

@@ -1434,6 +1434,10 @@ func folderRemove(r *folderRecord) error {
 			}
 		}
 	}
+	// The agent channel's socket (the daemon closes its listener at its next sync).
+	if err := os.Remove(agentSocketPath(r)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("folder-job: remove %s: %w", agentSocketPath(r), err)
+	}
 	for _, dir := range []string{r.Mount, r.Parent, r.RepoMount, r.RepoParent} {
 		if dir == "" {
 			continue
