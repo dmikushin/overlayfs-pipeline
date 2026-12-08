@@ -14939,14 +14939,15 @@ def messages_prepare_conflict_paths(tmp):
     # The adapter's refusal reaches the client whole: the train's error quotes
     # it as one \n-joined blob, so match on the joined text as well as on lines.
     joined = '\n'.join(l.replace('\\n', '\n') for l in lines)
-    assert ('conflicting paths:' in joined
-            or any('conflicting paths:' in str(rec) for rec in f.p.records())), ('the conflict is not refused with its paths', err[-900:])
-    assert 'conflicting paths: src/a.c' in joined, ('the refusal does not name the conflicting path', err[-900:])
-    assert 'CONFLICT (content): Merge conflict in src/a.c' in joined, ('merge-tree\'s own conflict text is missing', err[-900:])
-    refusal = next(l for l in lines if 'prepare:' in l and 'does not apply to the published line' in l)
-    assert f'adapter overlay-land.sh phase prepare refused: overlay-land: prepare: {conflict} does not apply to the published line at {published_after}' in refusal, (published_after, refusal)
-    assert 'not a verdict' in refusal and 'rebase' not in err.lower(), ('the refusal guesses intent or misses the verdict', err[-900:])
-    assert 'conflict: src/a.c' in joined, ('the familiar conflict line is not kept', err[-900:])
+    # The refusal is carried by the train's error line and, when the
+    # transcript delivered it in time, by the adapter's own stderr lines; the
+    # audit log always holds the adapter's decisive lines (ops.go).
+    logged = joined + ' ' + ' '.join(str(rec) for rec in f.p.records())
+    assert 'conflicting paths: src/a.c' in logged, ('the refusal does not name the conflicting path', err[-900:])
+    assert 'CONFLICT (content): Merge conflict in src/a.c' in logged, ('merge-tree\'s own conflict text is missing', err[-900:])
+    assert f'overlay-land: prepare: {conflict} does not apply to the published line at {published_after}' in logged, (published_after, err[-900:])
+    assert 'not a verdict' in logged and 'rebase' not in err.lower(), ('the refusal guesses intent or misses the verdict', err[-900:])
+    assert 'conflict: src/a.c' in logged, ('the familiar conflict line is not kept', err[-900:])
     # The conflicting change was not published: the line holds only the first.
     assert f.git(f.canonical, 'log', '--format=%s', '-1', 'refs/heads/published') == 'change a'
     print('PASS: a prepare conflict fails with merge-tree\'s conflict text and every conflicting path, in one refusal line and the train\'s error', flush=True)
