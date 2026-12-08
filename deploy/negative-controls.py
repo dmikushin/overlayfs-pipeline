@@ -6,7 +6,11 @@ Each mutant is `git archive HEAD` of this repository unpacked into
 WORKDIR/<name>, with one exact source edit (refused if the text is not found),
 built, and run with integration_test.py -k on the named scenarios. A control
 holds when at least one of its scenarios FAILS. Mutants run in parallel.
+
+Nothing runs at import (a tool that loads this module starts no mutant, no
+build and no mount); --list names every mutant without running one.
 """
+import argparse
 import concurrent.futures
 import os
 import subprocess
@@ -878,8 +882,23 @@ def run(name, work, src, binary_dir):
 
 
 def main():
-    work = Path(sys.argv[1]).resolve()
-    names = sys.argv[2:] or list(MUTANTS)
+    ap = argparse.ArgumentParser(description='Remove one protection at a time and show that the integration '
+                                             'scenario guarding it fails. Without NAME every mutant runs.')
+    ap.add_argument('workdir', type=Path, nargs='?', help='each mutant is unpacked into WORKDIR/<name> and built there')
+    ap.add_argument('names', nargs='*', metavar='NAME', help='mutants to run (default: all, see --list)')
+    ap.add_argument('--list', action='store_true', help='list the mutant names and their scenarios, run nothing')
+    args = ap.parse_args()
+    if args.list:
+        for name, (file, _, _, scenarios) in MUTANTS.items():
+            print(f'{name}\t{file}\t{" ".join(scenarios)}')
+        return 0
+    if args.workdir is None:
+        ap.error('WORKDIR is required (each mutant is unpacked into WORKDIR/<name> and built there)')
+    unknown = [n for n in args.names if n not in MUTANTS]
+    if unknown:
+        ap.error(f'unknown mutant(s) {unknown}; --list names them all')
+    work = args.workdir.resolve()
+    names = args.names or list(MUTANTS)
     src = Path(__file__).resolve().parent.parent
     work.mkdir(parents=True, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
@@ -888,7 +907,8 @@ def main():
         print(f'{verdict:9} {name}: {detail}')
     held = sum(v == 'HOLDS' for _, v, _ in results)
     print(f'total={len(results)} held={held} not_held={len(results) - held}')
-    sys.exit(0 if held == len(results) else 1)
+    return 0 if held == len(results) else 1
 
 
-main()
+if __name__ == '__main__':
+    sys.exit(main())

@@ -10,6 +10,7 @@ in progress. The import runs under /usr/bin/time -v; one JSON line reports
 its phase timings, the elapsed time and the maximum RSS. Everything is
 unmounted and removed afterwards.
 """
+import argparse
 import json
 import os
 import re
@@ -19,9 +20,31 @@ import sys
 import tempfile
 import time
 
-src, bs = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+
+def fork_binary(checkout):
+    """The fork's binary at the commit CHECKOUT records (deploy/build-fuse-overlayfs.sh's
+    PREFIX/fuse-overlayfs-<commit>), under $OVERLAYFS_PIPELINE_SCRATCH/fuse-build.
+
+    The bare PREFIX/fuse-overlayfs symlink names whatever was built last and needs no
+    fork options at all: it refused lockfile= (the mount of every worktree), while the
+    binary of the recorded commit accepts it."""
+    scratch = os.environ.get('OVERLAYFS_PIPELINE_SCRATCH') or os.path.join(checkout, '.scratch')
+    recorded = subprocess.run(['git', '-C', checkout, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'],
+                              capture_output=True, text=True, check=True).stdout.split()[2]
+    path = os.path.join(scratch, 'fuse-build', f'fuse-overlayfs-{recorded[:12]}')
+    if not os.access(path, os.X_OK):
+        raise SystemExit(f'{path} is missing: build it once with deploy/build-fuse-overlayfs.sh {scratch}/fuse-build')
+    return path
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument('source')
+ap.add_argument('bs')
+ap.add_argument('--fuse', default=None, help='the fuse-overlayfs binary (default: the fork commit this checkout records)')
+args = ap.parse_args()
+src, bs = os.path.abspath(args.source), os.path.abspath(args.bs)
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-fuse = os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs')
+fuse = args.fuse or fork_binary(here)
 root = tempfile.mkdtemp(prefix='wt-measure-', dir='/dev/shm')
 env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t',
            GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
@@ -38,26 +61,33 @@ def run(*cmd, **kw):
 
 
 try:
-    # The binary and its worktree.py side by side, as a release.
+    # The binary and its worktree.py and worktree_holders.py side by side, as a release.
     rel = f'{root}/release'
     os.makedirs(rel)
     shutil.copy2(bs, f'{rel}/build-snapshotter')
     shutil.copy2(f'{here}/worktree.py', f'{rel}/worktree.py')
+    shutil.copy2(f'{here}/worktree_holders.py', f'{rel}/worktree_holders.py')
     bsr = f'{rel}/build-snapshotter'
     user = f'{root}/user'
     run('git', 'clone', '-q', '--shared', '--no-checkout', src, user)
     oid = run('git', '-C', user, 'rev-parse', 'origin/main').strip()
     cfgp = f'{root}/pipeline.json'
-    run(bsr, 'init', '-config', cfgp, '-root', f'{root}/backend', '-socket', f'{root}/run/p.sock', '-state',
-        f'{root}/state', '-view', f'{root}/view', '-projects', f'{root}/projects', '-project-path', root,
-        '-worktree-layers', f'{root}/layers', '-min-free-bytes', str(1 << 30))
     os.makedirs(f'{root}/ctl')
     ctl = f'{root}/ctl/control.sock'
-    daemon = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes', bsr, 'daemon', '-config', cfgp, '-control', ctl], env=env,
+    # The daemon listens on the config's control socket (init -control; 6ee344a
+    # gave daemon no -control flag: it exits 2 and nothing listens).
+    run(bsr, 'init', '-config', cfgp, '-root', f'{root}/backend', '-socket', f'{root}/run/p.sock', '-state',
+        f'{root}/state', '-view', f'{root}/view', '-projects', f'{root}/projects', '-project-path', root,
+        '-worktree-layers', f'{root}/layers', '-control', ctl, '-min-free-bytes', str(1 << 30))
+    daemon = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes',
+                               bsr, 'daemon', '-config', cfgp], env=env,
                               stderr=open(f'{root}/daemon.err', 'w'))
     for _ in range(100):
         if os.path.exists(ctl):
             break
+        if daemon.poll() is not None:  # no socket ever comes: say why now
+            raise SystemExit(f'the daemon {bsr} exited {daemon.returncode} before listening on {ctl}: '
+                             f'{open(f"{root}/daemon.err").read()[-1500:]}')
         time.sleep(0.05)
     tiny = f'{root}/tiny'
     run('git', 'init', '-q', '-b', 'main', tiny)
