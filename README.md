@@ -48,16 +48,25 @@ Requirements: Linux with user namespaces, Go (see `go.mod`), Git, Python 3, util
 ```sh
 git clone --recurse-submodules <this repository> && cd overlayfs-pipeline
 ./install.sh --activate /opt/overlayfs-pipeline          # immutable release PREFIX/releases/<commit12>, PREFIX/current -> it
-deploy/build-fuse-overlayfs.sh PREFIX_FOR_FUSE           # the fork's binary, for worktree mode
+deploy/build-fuse-overlayfs.sh /opt/overlayfs-pipeline   # the fork's binary, where worktree.py looks for it: PREFIX/fuse-overlayfs
 deploy/provision.sh -q QUOTA_KIB -c CLIENT_USER -w /dev/shm -L WORKTREE_LAYERS_DIR
+# after provision.sh (see below: its quota step and the socket directory fail on a /dev/shm store):
+sudo setquota -a -u NAME 0 QUOTA_KIB 0 0
+sudo install -d -m 0755 -o NAME -g NAME /run/NAME
+sudo systemctl enable --now NAME.service
 ```
 
 - `install.sh [--activate] PREFIX` builds the committed `HEAD` (via `git archive`, so uncommitted edits never reach a release) into `PREFIX/releases/<commit12>/{build-snapshotter,overlay-land.sh,worktree.py,SHA256SUMS}`. A release is never overwritten. When PREFIX is not writable by you, everything after `git archive` runs as root with an empty environment. `--activate` verifies the release against its `SHA256SUMS` and atomically repoints `PREFIX/current`.
+- `deploy/build-fuse-overlayfs.sh` installs the fork as `PREFIX/fuse-overlayfs` (a link to `PREFIX/fuse-overlayfs-<commit>`), which is where `worktree.py` looks for it; another directory works too, through `OVERLAYFS_PIPELINE_FUSE` (or `worktree --fuse`) on the client. Without it the client refuses with `/usr/bin/fuse-overlayfs resurrects a lower file...`.
 - `deploy/provision.sh` creates (idempotently) the system user and group, `/var/lib/NAME` with its config, the store directory, the quota, and the systemd unit, then enables and starts it. `-n NAME` makes a disposable second instance; `-N` skips starting it. Clients get the group in a new login session.
+- The unit creates neither the quota nor the directory of the control socket (`/run/NAME`), and with a `/dev/shm` store neither step of `provision.sh` that needs them works (measured 2026-12-08, quota tools 4.09, kernel 7.2.2): as the service user `setquota -u NAME 0 QUOTA_KIB 0 0 /dev/shm` exits 1 on every mount under `/dev/shm` the user cannot traverse (`Unable to get a filedescriptor from mountpoint`), and `provision.sh` still prints `unit NAME.service enabled and started` while `ExecStartPost` waits 60 s for the socket of a `/run/NAME` nothing made. Until this is fixed: the three commands after `provision.sh` above, then check `systemctl is-active NAME.service` and `build-snapshotter status` (`quota_checked=true`) before a project is up; without its own quota the service cannot read how much it holds.
+- The config's `project_paths` (provision.sh's `-w`) only admit build paths, caches and worktree roots; a project's own checkout is read (read-only) wherever it is.
 
 Upgrading is `install.sh --activate PREFIX` of a new commit: it hands the daemon's sockets over to a daemon of the new release (`build-snapshotter handover PREFIX`, also `systemctl reload`); requests in flight finish on the old one. A daemon from before the handover needs one `systemctl restart`.
 
 ## Quick start
+
+Every command below is a client command: it runs as the member of the service group who owns the worktrees, in a login session that has that group, with `BUILD_SNAPSHOTTER_CONTROL` set for an instance provisioned with `-n NAME` (provision.sh prints the line). Without the group the CLI cannot even connect: `dial unix /run/overlayfs-pipeline/control.sock: connect: permission denied`. The operator's own form is a different command (SKILL.md, "System service").
 
 1. Add `overlayfs-pipeline.yml` to the project's repository:
 
@@ -84,18 +93,22 @@ Upgrading is `install.sh --activate PREFIX` of a new commit: it hands the daemon
 
    ```sh
    #!/bin/sh
-   # tools/pipeline-verify.sh: rebuild what changed, compare the output
+   # tools/pipeline-verify.sh: rebuild what changed, compare the output; src/hello.c prints "hello, pipeline"
    set -eu
    [ out/hello -nt src/hello.c ] || cc -O2 -o out/hello src/hello.c
    ./out/hello > out/actual.txt && cmp out/actual.txt tests/expected.txt
    ```
 
-2. Bring the project up (first time: the repository's `HEAD` becomes the first published commit and is seeded):
+   so the repository also holds `src/hello.c` (`int main(void) { puts("hello, pipeline"); return 0; }`) and `tests/expected.txt` (`hello, pipeline`). A change that keeps the program's output (a comment, a blank line) passes this verify hook; one that changes it is rejected until `tests/expected.txt` changes with it.
+
+2. Bring the project up (first time: the repository's `HEAD` becomes the first published commit and is seeded; the build runs the seed hook, which needs `src/hello.c` and the compiler in the build root's `/usr`):
 
    ```sh
    build-snapshotter up -f overlayfs-pipeline.yml --source .
    build-snapshotter ps
    ```
+
+   The two paths must not overlap: the project file reference below requires `worktree.root` to lie under a project path, and with `landing.path` inside it (as with `-w /dev/shm`: `/dev/shm/example-warm` and `/dev/shm`) `up` refuses with `landing.path ... is a symlink or not a directory`, because an ancestor of the build path is a `worktree.root` while the check that creates the path follows no symlink or foreign mount. Give the build its own project path (`-w`, repeatable) and create that path as the service: `up` creates the leaf, not the parents (`sudo install -d -o SERVICE -g SERVICE -m 0700 /dev/shm/example-build-path`).
 
 3. Work in a worktree, commit, land:
 
@@ -105,14 +118,24 @@ Upgrading is `install.sh --activate PREFIX` of a new commit: it hands the daemon
    build-snapshotter land -project example "$(git rev-parse HEAD)"  # prints the published OID, or why not
    ```
 
-4. Run a command at the published tip in a throwaway snapshot, with results copied out:
+   The commit's user is the worktree's: a machine without `user.name` and `user.email` refuses it (set them before, or `git -c user.name=... -c user.email=... commit`). `land` sends the commit to the service, which runs the verify hook of the *published* line on it; a rejection names the hook's last line and keeps its output in the project's `example.rejected/`.
+
+4. Run a command at the published tip in a throwaway snapshot, with results copied out (in the checkout, so that the client finds the repository):
 
    ```sh
    build-snapshotter exec -project example -o results -- sh -c 'cp out/hello "$OVERLAY_LAND_OUT"/'
    build-snapshotter exec -project example -commit HEAD -- ./out/hello    # an unpublished commit of yours
    ```
 
-5. When done: `build-snapshotter worktree remove fix-1` (never `rm -rf` a worktree: it is a mount).
+   If `results` already exists it must belong to you: the service extracts the results as the caller, and a `results` that root made refuses them (`tar: ...: Cannot open: Permission denied`). `-commit HEAD` here is the checkout's own commit (`git rev-parse HEAD`).
+
+5. When done: `build-snapshotter worktree --project example remove fix-1` (in the project's checkout; the client finds the project's repository from there, or pass `--repo DIR`), or set `OVERLAYFS_PIPELINE_PROJECT=example` instead of `--project`. Never `rm -rf` a worktree: it is a mount. A removal refuses a worktree whose HEAD is not in a durable ref (`the published ref or worktree.durable_refs`) and names why; it does not accept an unmerged branch of the checkout, so save work you mean to keep in a landed commit first, and `--discard` the rest.
+
+   Then stop the project (the operator form; `down` deletes nothing and `up` brings it back):
+
+   ```sh
+   sudo -u NAME PREFIX/current/build-snapshotter down -project example -config /var/lib/NAME/config.json
+   ```
 
 ## Project file reference
 
