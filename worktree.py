@@ -322,6 +322,7 @@ class Chain:
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self.store_lost_at = env.get('WTP_STORE_LOST_AT', '')
+        self.reap_interval = int(env.get('WTP_REAP_INTERVAL') or 60)
         try:
             self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
         except ValueError:
@@ -929,6 +930,55 @@ class Chain:
             os.close(fd)
         return [{'unregistered': args.name, 'was': gone}]
 
+    def op_seen(self, args):
+        """The caller's reaper pass ended: every registration of the caller
+        is marked seen now (stale_registrations)."""
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            now = time.time()
+            seen = [k for k, e in reg.items() if e.get('uid') == self.uid]
+            for k in seen:
+                reg[k]['seen'] = now
+            write_json(os.path.join(self.root, 'registry.json'), reg)
+        finally:
+            os.close(fd)
+        return [{'seen': len(seen), 'uid': self.uid}]
+
+    def op_stale(self, args):
+        """The caller's stale registrations (an operator's call: every uid's)."""
+        everyone = self.uid == os.getuid()
+        return [e for e in self.stale_registrations() if everyone or e['uid'] == self.uid]
+
+    def stale_registrations(self):
+        """Registrations no reaper pass of their owner has seen for more than
+        2 reaper periods (worktree_reap_interval_seconds): the owner's timer
+        is not running, or the worktree is gone without unregistering. Only
+        reported (status, worktree ls); the service removes nothing.
+        pinned_bytes: bytes of the chain's layers (shared layers counted in
+        full: a hint, not what removal would free)."""
+        out, now = [], time.time()
+        chains = self.chains()
+        for key, e in sorted(self.registry().items()):
+            if key.endswith('.rechain'):
+                continue
+            last = e.get('seen')
+            if last is None:
+                try:
+                    last = datetime.datetime.fromisoformat(e['registered']).timestamp()
+                except (KeyError, ValueError):
+                    last = 0
+            age = now - last
+            if age <= 2 * self.reap_interval:
+                continue
+            layers = chains.get(e['chain'], {}).get('layers', [])
+            pinned = sum((self.layer_record(l) or {}).get('bytes', 0) for l in layers)
+            out.append({'uid': e['uid'], 'name': e['name'], 'health': 'stale-registration', 'age_seconds': int(age),
+                        'chain': e['chain'], 'layers': len(layers), 'pinned_bytes': pinned,
+                        'hint': f'not seen by its owner\'s reaper for {int(age)} s (period {self.reap_interval} s): '
+                                f'is {e.get("uppers") or "the owner\'s uppers"} gone or the owner\'s reap timer stopped?'})
+        return out
+
     def op_list(self, args):
         chains = self.chains()
         return [{**e, 'depth': len(chains.get(e['chain'], {}).get('layers', []))} for e in self.registry().values()]
@@ -1339,11 +1389,11 @@ class Client:
         self.fault = os.environ.get('WT_TEST_FAULT', '')
         self._info = None
         self.standalone = getattr(args, 'published', None) is not None
-        # Driven by the daemon's reaper (reap --service): no repository from
-        # the cwd; each worktree's own (meta.json `repo`) is used.
-        self.service_driven = bool(getattr(args, 'service', False))
+        # The reaper timer's pass (`reap` without a project, reap_all): no
+        # repository from the cwd; each worktree's own (meta.json `repo`).
+        self.owner_pass = bool(getattr(args, 'owner_pass', False))
         self.repo = None
-        if not self.standalone and not self.service_driven:
+        if not self.standalone and not self.owner_pass:
             if not self.project:
                 raise WtError('no project: pass --project P or set $OVERLAYFS_PIPELINE_PROJECT')
             common = run_git(args.repo or os.getcwd(), 'rev-parse', '--path-format=absolute',
@@ -1351,7 +1401,7 @@ class Client:
             self.repo = os.path.dirname(common) if os.path.basename(common) == '.git' else common
         self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', 'fuse-overlayfs')
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
-        if self.service_driven and not args.fuse and self._uppers:
+        if self.owner_pass and not args.fuse and self._uppers:
             # The FUSE binary the owner mounts with, recorded by its client.
             try:
                 with open(os.path.join(self._uppers, CLIENT_RECORD)) as f:
@@ -2509,7 +2559,7 @@ class Client:
                 out += self.restore_reaping()
             for name in self.names():
                 if only is not None and name not in only:
-                    continue  # another repository's (reap_service)
+                    continue  # another repository's (reap_owner)
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
@@ -2592,7 +2642,7 @@ class Client:
                 os.close(reaper)
         return out
 
-    def reap_one(self, name, hours, apply, service=False):
+    def reap_one(self, name, hours, apply, owner_pass=False):
         if apply:
             self.expire_trash(name, hours)
             self.forward_evictions(name)
@@ -2612,10 +2662,10 @@ class Client:
             action = 'remove-idle' if not held else None
             if held:
                 rec['idle'] = f'idle but held by {", ".join(held)}'
-        if action is None and health == 'ok' and not service and not self.holders_any_ns(wt):
+        if action is None and health == 'ok' and not owner_pass and not self.holders_any_ns(wt):
             action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
-        if service and action not in (None, 'remove-idle'):
-            # The daemon's pass removes only idle worktrees under R3; mounts
+        if owner_pass and action not in (None, 'remove-idle'):
+            # The timer's pass removes only idle worktrees under R3; mounts
             # are its reap_mounts' (remount, never delete); a damaged upper
             # stays for its owner.
             action = None
@@ -2640,15 +2690,18 @@ class Client:
             self.audit('reap', **entry)
         return entry
 
-    def reap_service(self):
-        """One pass of the daemon's reaper for this user (reaper.go,
-        reapWorktrees), every worktree_reap_interval_seconds: per repository
-        of its worktrees, gone and dead mounts are remounted (reap_mounts,
-        never a deletion); then each worktree whose upper did not change for
-        worktree.idle_reap_hours goes through reap_one: removed only under
-        the R3 proof on a frozen copy (reap_remove), otherwise listed as
-        idle-with-work or held. Every action is audited."""
-        self.ensure_reserve()
+    def reap_owner(self, apply):
+        """One pass of the caller's reaper timer over its worktrees of this
+        project in these uppers (`worktree reap --apply` without a project,
+        run by <name>-reap@<user>.timer, deploy/provision.sh), as the owner:
+        per repository of its worktrees (meta.json `repo`), gone and dead
+        mounts are remounted (reap_mounts, never a deletion); then each
+        worktree whose upper did not change for worktree.idle_reap_hours goes
+        through reap_one: removed only under the R3 proof on a frozen copy
+        (reap_remove), otherwise listed as idle-with-work or held. A damaged
+        upper is left for its owner. Every action is audited."""
+        if apply:
+            self.ensure_reserve()
         hours = float(self.info.get('idle_reap_hours') or 0)
         trash_hours = float(self.info.get('trash_hours') if self.info.get('trash_hours') is not None else 24)
         groups = {}
@@ -2660,33 +2713,35 @@ class Client:
                 out += [{'name': n, 'action': None, 'error': f'its repository {repo!r} is gone'} for n in names]
                 continue
             self.repo = repo
-            out += self.reap_mounts(True, only=names)
+            out += self.reap_mounts(apply, only=names)
             if not hours:
                 continue
-            reaper = self.reaper_lock()
+            reaper = self.reaper_lock() if apply else None
             try:
                 for name in names:
                     try:
                         if not idle_enough(self.idle_hours(name), hours):
                             continue
-                        self.name_lock(name, 0)
+                        if apply:
+                            self.name_lock(name, 0)
                     except Refusal:
                         out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
-                        continue
-                    except OSError:
                         continue
                     try:
                         if self.meta(name) is None:
                             continue
-                        out.append(self.reap_one(name, trash_hours, True, service=True))
+                        out.append(self.reap_one(name, trash_hours, apply, owner_pass=True))
                     except Exception as e:  # one worktree never stops the pass
                         entry = {'name': name, 'action': None, 'error': f'{type(e).__name__}: {e}'}
-                        self.audit('reap', **entry)
+                        if apply:
+                            self.audit('reap', **entry)
                         out.append(entry)
                     finally:
-                        self.name_unlock(name)
+                        if apply:
+                            self.name_unlock(name)
             finally:
-                os.close(reaper)
+                if reaper is not None:
+                    os.close(reaper)
         return out
 
     def reaper_units(self, interval, mounts_interval='60s'):
@@ -4092,6 +4147,41 @@ def dir_bytes(path):
     return total
 
 
+def reap_all(args):
+    """`worktree reap [--apply]` without a project: what the reaper timer
+    runs (<name>-reap@<user>.timer, deploy/provision.sh), as the owner. For
+    every project with a worktree section, every uppers directory the
+    caller's registrations name (or the default one) gets reap_owner; then
+    the service marks the caller's registrations seen (stale_registrations).
+    One JSON line per worktree; exit 1 when any action failed."""
+    bs = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
+    ps = subprocess.run([bs, 'ps'], capture_output=True, text=True)
+    if ps.returncode:
+        raise WtError(f'listing projects (`{bs} ps`) failed ({ps.returncode}): {ps.stderr.strip()}')
+    projects = [l.split('\t')[0] for l in ps.stdout.splitlines()[1:] if l.strip() and '\tbroken' not in l]
+    failed = 0
+    for project in projects:
+        ns = argparse.Namespace(**{**vars(args), 'project': project, 'repo': None, 'uppers': None, 'owner_pass': True})
+        base = Client(ns)
+        try:
+            base.info
+        except WtError:
+            continue  # no worktree section (or the project is down): nothing of ours to reap
+        mine = [e for e in base.svc('list') if e.get('uid') == os.getuid()]
+        for uppers in sorted({e.get('uppers') or base.uppers for e in mine}):
+            c = Client(argparse.Namespace(**{**vars(ns), 'uppers': uppers}))
+            try:
+                entries = c.reap_owner(args.apply)
+            except (WtError, OSError) as e:
+                entries = [{'project': project, 'uppers': uppers, 'action': None, 'error': str(e)}]
+            for entry in entries:
+                failed += 'error' in entry
+                print(json.dumps({'project': project, **entry}, sort_keys=True), flush=True)
+        if args.apply and mine:
+            base.svc('seen')
+    return 1 if failed else 0
+
+
 def client_main(argv):
     ap = argparse.ArgumentParser(prog='build-snapshotter worktree', description=__doc__.split('\n')[0])
     ap.add_argument('--project')
@@ -4113,7 +4203,6 @@ def client_main(argv):
     sub.add_parser('verify')
     p = sub.add_parser('reap'); p.add_argument('--apply', action='store_true')
     p.add_argument('--mounts-only', action='store_true', help='only remount gone or dead mounts (cheap; every 60 s)')
-    p.add_argument('--service', action='store_true', help='the daemon\'s reaper pass (reaper.go): remount, then idle removal under R3')
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p.add_argument('--orphan', help='restore from this parked orphan (worktree ls) instead of the trash')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
@@ -4138,8 +4227,10 @@ def client_main(argv):
     try:
         if args.cmd == 'import' and args.published is not None and not args.dry_run:
             raise WtError('--published is for --dry-run only (a real import needs the project)')
+        if args.cmd == 'reap' and not (args.project or os.environ.get('OVERLAYFS_PIPELINE_PROJECT')):
+            return reap_all(args)
         c = Client(args)
-        if c.project and args.cmd not in ('import',) and not c.service_driven:
+        if c.project and args.cmd not in ('import',) and not c.owner_pass:
             try:
                 c.report_lost_once()
             except (WtError, OSError) as e:
@@ -4165,6 +4256,13 @@ def client_main(argv):
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
                                               f'refs/overlayfs-pipeline/lost/{n}/<oid12>)'}, sort_keys=True))
+                try:
+                    stale = c.svc('stale')
+                except WtError as e:
+                    stale = []
+                    print(f'worktree: listing stale registrations failed: {e}', file=sys.stderr)
+                for e in stale:
+                    print(json.dumps(e, sort_keys=True))
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
@@ -4234,14 +4332,14 @@ def client_main(argv):
             return 0
         elif args.cmd == 'reap':
             failed = 0
-            for entry in (c.reap_service() if args.service else c.reap_mounts(args.apply) if args.mounts_only else c.reap(args.apply)):
+            for entry in (c.reap_mounts(args.apply) if args.mounts_only else c.reap(args.apply)):
                 failed += 'error' in entry
                 print(json.dumps(entry, sort_keys=True), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'reaper' and args.what == 'install':
-            # The daemon reaps every registered worktree (reaper.go); the user
-            # timers this installed are no longer needed. Kept as a no-op.
-            print('worktree reaper install: nothing to install; the daemon runs the reaper for every registered worktree')
+            # The reaper timer is a root-owned system unit per client user
+            # (deploy/provision.sh); nothing to install. Kept as a no-op.
+            print('worktree reaper install: nothing to install; the reaper timer is provisioned for every client user (deploy/provision.sh, <name>-reap@USER.timer)')
             return 0
         elif args.cmd == 'reaper':
             units = c.reaper_units(args.interval)

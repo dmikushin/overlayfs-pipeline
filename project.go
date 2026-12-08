@@ -79,8 +79,8 @@ type worktreeSpec struct {
 	Name  string `yaml:"name"`  // mountpoint name pattern, exactly one {name}, no "/"
 	Quota string `yaml:"quota"` // optional: bytes of the project's lower layers
 	// IdleReapHours: a worktree nobody holds whose upper did not change for
-	// that long and that holds no unsaved work (R3) is removed by the
-	// daemon's reaper (reaper.go); absent: defaultIdleReapHours; 0: never.
+	// that long and that holds no unsaved work (R3) is removed by its owner's
+	// reaper timer (deploy/provision.sh); absent: defaultIdleReapHours; 0: never.
 	IdleReapHours *float64 `yaml:"idle_reap_hours"`
 	// DurableRefs: refs of the canonical repository (besides the published
 	// one) whose history counts as saved: an idle worktree whose HEAD is

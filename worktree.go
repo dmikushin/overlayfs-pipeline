@@ -38,14 +38,14 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|seen|stale)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
-	// An absolute path without control characters or "..": the daemon's
-	// reaper runs the owner's reap there, as the owner (reaper.go).
+	// An absolute path without control characters or "..": where the
+	// owner's reaper timer finds this worktree's upper.
 	uppersPath = regexp.MustCompile(`^(/[^/\x00-\x1f]+)+$`)
 )
 
@@ -93,16 +93,28 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	if err != nil {
 		return err
 	}
-	w := p.file.Worktree
-	if w == nil {
+	if p.file.Worktree == nil {
 		if op == "extend" || op == "compact" || op == "recover" || op == "gc" && apply {
 			return nil // nothing to maintain for a project without worktree mode
 		}
 		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
 	}
-	script, err := worktreeScript()
+	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers)
 	if err != nil {
 		return err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", cmd.Env[len(cmd.Env)-1])
+	return cmd.Run()
+}
+
+// wtchainCommand is `worktree.py service OP` for project P with the
+// project's settings in the environment (the last entry is WTP_PEER_UID).
+func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, apply bool, uppers string) (*exec.Cmd, error) {
+	name, w := p.name, p.file.Worktree
+	script, err := worktreeScript()
+	if err != nil {
+		return nil, err
 	}
 	uid := os.Getenv(peerUIDEnv)
 	if uid == "" {
@@ -118,7 +130,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	}
 	args := []string{script, "service", op}
 	if uppers != "" && (!uppersPath.MatchString(uppers) || strings.Contains(uppers, "/../") || strings.HasSuffix(uppers, "/..")) {
-		return usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
+		return nil, usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
 	}
 	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}} {
 		if kv[1] != "" {
@@ -131,14 +143,13 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	cmd := exec.Command("/usr/bin/python3", args...)
 	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
-		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
+		"WTP_QUOTA="+strconv.FormatUint(quota, 10),
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
-		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
-		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)))
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
-	return cmd.Run()
+		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
+		"WTP_STORE_LOST_AT="+readTrim(lastLossPath(cfg)), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
+		"WTP_PEER_UID="+uid)
+	return cmd, nil
 }
 
 // flagValue returns the value of -name (or --name) in args, "" when absent.

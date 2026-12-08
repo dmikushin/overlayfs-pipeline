@@ -416,9 +416,12 @@ MUTANTS = {
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
-    # Redteam finding 9: the daemon's worktree reaper removes only idle worktrees, and idle reaping is on by default.
-    'reaper_idle_check_skipped': ('worktree.py', '    return idle >= hours\n', '    return True\n', ['daemon_worktree_reaper']),
-    'reaper_idle_default_0': ('project.go', 'const defaultIdleReapHours = 24.0', 'const defaultIdleReapHours = 0.0', ['daemon_worktree_reaper']),
+    # Redteam finding 9: the reaper timer's pass removes only idle worktrees, idle reaping is on by default,
+    # registrations unseen by it are reported, and no unit grants a capability.
+    'reaper_idle_check_skipped': ('worktree.py', '    return idle >= hours\n', '    return True\n', ['worktree_reaper_timer']),
+    'reaper_idle_default_0': ('project.go', 'const defaultIdleReapHours = 24.0', 'const defaultIdleReapHours = 0.0', ['worktree_reaper_timer']),
+    'reaper_seen_not_recorded': ('worktree.py', "                reg[k]['seen'] = now\n", "                pass\n", ['worktree_reaper_timer']),
+    'unit_grants_setuid': ('deploy/overlayfs-pipeline.service', 'User=@NAME@\n', 'User=@NAME@\nAmbientCapabilities=CAP_SETUID CAP_SETGID\n', ['go:TestUnitsGrantNoCapabilities']),
 }
 
 

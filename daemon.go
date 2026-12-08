@@ -321,7 +321,6 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
-	startWorktreeReaper(ctx, cfg, self)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
 	sweepExecDirs(cfg)

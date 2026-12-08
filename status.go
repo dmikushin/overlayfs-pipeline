@@ -83,6 +83,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	}
 	slices.Sort(held)
 	facts["leases_held"] = strings.Join(held, ",")
+	facts["stale_registrations"] = staleRegistrations(cfg)
 	h, err := measure(ctx, cfg, sn)
 	if err != nil {
 		facts["space_error"] = err.Error()
@@ -118,4 +119,45 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		fmt.Fprintf(clientStdout, "%s=%v\n", key, facts[key])
 	}
 	return nil
+}
+
+// staleRegistrations lists, for every project with a worktree section, the
+// registrations no reaper pass of their owner has seen for 2 reaper periods
+// (worktree.py stale_registrations): "project/uid/name age=Ns layers=N
+// pinned_bytes=B", comma-separated. Reported only; nothing is removed.
+func staleRegistrations(cfg *Config) string {
+	names, err := projectNames(cfg)
+	if err != nil || cfg.WorktreeLayers == "" {
+		return ""
+	}
+	var out []string
+	for _, name := range names {
+		p, err := loadProject(cfg, name)
+		if err != nil || p.file.Worktree == nil {
+			continue
+		}
+		cmd, err := wtchainCommand(cfg, p, "stale", "", "", "", false, "")
+		if err != nil {
+			out = append(out, name+": "+err.Error())
+			continue
+		}
+		data, err := cmd.Output()
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: stale listing failed: %v", name, err))
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			var e struct {
+				UID         int    `json:"uid"`
+				Name        string `json:"name"`
+				AgeSeconds  int64  `json:"age_seconds"`
+				Layers      int    `json:"layers"`
+				PinnedBytes int64  `json:"pinned_bytes"`
+			}
+			if json.Unmarshal([]byte(line), &e) == nil && e.Name != "" {
+				out = append(out, fmt.Sprintf("%s/%d/%s age=%ds layers=%d pinned_bytes=%d", name, e.UID, e.Name, e.AgeSeconds, e.Layers, e.PinnedBytes))
+			}
+		}
+	}
+	return strings.Join(out, ",")
 }

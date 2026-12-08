@@ -94,8 +94,10 @@ type Config struct {
 	// transient snapshots whose lease is free (it also runs at start and after
 	// every request).
 	ReapIntervalSeconds int `json:"reap_interval_seconds"`
-	// WorktreeReapIntervalSeconds is how often the daemon runs every
-	// registered user's worktree reap (reaper.go, reapWorktrees); 0: 60.
+	// WorktreeReapIntervalSeconds is the period of each client's reaper timer
+	// (deploy/provision.sh renders it into <name>-reap@.timer); a registration
+	// its owner's reap has not seen for 2 periods is listed as
+	// stale-registration (status, worktree ls); 0: 60.
 	WorktreeReapIntervalSeconds int `json:"worktree_reap_interval_seconds,omitempty"`
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
@@ -174,6 +176,13 @@ func loadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("config loader: %s: %w", path, err)
 	}
 	return &cfg, nil
+}
+
+func (c *Config) worktreeReapInterval() int {
+	if c.WorktreeReapIntervalSeconds == 0 {
+		return 60
+	}
+	return c.WorktreeReapIntervalSeconds
 }
 
 func (c *Config) validate() error {
@@ -330,7 +339,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
-	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "seconds between the daemon's worktree reaper passes (remount, idle removal under R3, gc)")
+	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "period of the clients' reaper timers; a registration unseen by its owner's reap for 2 periods is a stale-registration")
 	var protect, projectPaths, allowedMounts stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
 	flags.Var(&projectPaths, "project-path", "directory under which project build paths may lie (repeatable)")

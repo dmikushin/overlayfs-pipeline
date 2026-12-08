@@ -201,3 +201,25 @@ func TestAsyncWriterWriteAfterFlush(t *testing.T) {
 		<-done
 	}
 }
+
+// The service and its reaper units grant no capability (decision 2026-12-08:
+// the daemon stays unprivileged; the reaper runs as each client user from a
+// root-owned system timer, deploy/provision.sh).
+func TestUnitsGrantNoCapabilities(t *testing.T) {
+	for _, unit := range []string{"deploy/overlayfs-pipeline.service", "deploy/overlayfs-pipeline-reap@.service", "deploy/overlayfs-pipeline-reap@.timer"} {
+		data, err := os.ReadFile(unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			key, _, _ := strings.Cut(strings.TrimSpace(line), "=")
+			switch strings.TrimSpace(key) {
+			case "AmbientCapabilities", "CapabilityBoundingSet", "SecureBits":
+				t.Errorf("%s: %q grants or changes capabilities", unit, line)
+			}
+			if strings.HasPrefix(strings.TrimSpace(line), "User=") && strings.Contains(line, "root") {
+				t.Errorf("%s: %q runs as root", unit, line)
+			}
+		}
+	}
+}
