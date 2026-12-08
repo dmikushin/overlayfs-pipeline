@@ -7973,7 +7973,15 @@ def handover_activation(tmp):
         quick_exec('during2')
         assert served_by('during2') == third
 
-        for gate in ('go', 'go2', 'g5', 'g6', 'g7', 'g8'):
+        # The middle daemon's requests end first: it exits after its last request although the first daemon still
+        # holds the metadata store (its plugin server never opened it, so it waits for nobody).
+        (io / 'go2').touch()
+        for n, out, proc in execs2:
+            code, err = finish(proc)
+            assert code == 0 and (out / 'r').read_text() == f'{n}\n', (n, code, err)
+        wait_for(lambda: not _alive(second), 'the middle daemon did not exit after its last request', 30)
+        assert _alive(first) and all(proc.poll() is None for _, _, proc in execs), 'first daemon lost its requests'
+        for gate in ('go', 'g5', 'g6', 'g7', 'g8'):
             (io / gate).touch()
         for n, out, proc in execs + execs2:
             code, err = finish(proc)
