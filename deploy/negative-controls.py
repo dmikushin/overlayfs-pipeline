@@ -750,6 +750,10 @@ MUTANTS = {
     'rst_outlives_daemon': ('storeloss.go', "	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}", "	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}", ['review_r7_restore_independent']),
     'rst_seed_not_stopped': ('storeloss.go', "	case <-ctx.Done():\n		_ = cmd.Process.Kill()", "	case <-make(chan struct{}):\n		_ = cmd.Process.Kill()", ['review_r7_restore_independent']),
     'rst_up_no_takeover': ('daemon.go', "			takeOverRestore(name)\n", "", ['review_r7_restore_independent']),
+    # R7 (slice recreate): create NAME after a store loss clears the stale registration, keeping its commits.
+    'r7_recreate_no_clear': ('worktree.py', '        self.recreated = self.clear_lost_registration(name, wt)\n', '        self.recreated = None\n', ['review_r7_recreate_after_loss']),
+    'r7_recreate_no_keep': ('worktree.py', "            kept = self.unregister(name, wt)\n", "            kept = []\n            shutil.rmtree(admin)\n", ['review_r7_recreate_after_loss']),
+    'r7_lost_no_worktree_refs': ('worktree.py', "        own = ('refs/worktree/', 'refs/bisect/', 'refs/rewritten/')", "        own = ('refs/bisect/', 'refs/rewritten/')", ['review_r7_recreate_after_loss']),
 }
 
 
