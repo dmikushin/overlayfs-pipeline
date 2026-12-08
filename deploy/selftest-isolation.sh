@@ -307,7 +307,9 @@ qc2=$(cq)
 # A reboot of tmpfs drops the quota: the unit's start re-applies it.
 "${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")"
 "${S[@]}" systemctl restart "$name.service"
-for _ in $(seq 1 100); do "${S[@]}" test -S "$ctl" && break; sleep 0.1; done
+# The socket opens before the daemon's start completes (it refuses with 75
+# "starting" until then): wait until status answers.
+for _ in $(seq 1 100); do "${S[@]}" test -S "$ctl" && as_client "$bs" status >/dev/null 2>&1 && break; sleep 0.1; done
 limit2=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("quota_limit_bytes", ""))')
 if [[ $qc1 == $((4194304 * 1024)) && $qc2 == "$qc1" && $limit2 == "$qc1" ]]; then
     record quota_config 0 "config quota_bytes=$qc1; restored by provision.sh into an older config; re-applied by the unit after a reset to 0 (status reads $limit2)"
