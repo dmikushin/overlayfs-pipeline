@@ -14531,7 +14531,7 @@ def fuse_mounts_under(root):
 
 S4_PROBE = ('{ awk -v p="$PWD" \'$5 == p {for (i = 7; $i != "-"; i++); print $(i+1)}\' /proc/self/mountinfo | tail -1; '
             '[ -c /dev/fuse ] && echo fuse-device || echo no-fuse-device; '
-            'find ' + FORK_LAYERS + ' -mindepth 2 2>/dev/null | wc -l; } > "$PIPELINE_CACHE_TESTIO/{name}" 2>&1')
+            '{ find ' + FORK_LAYERS + ' -mindepth 2 2>/dev/null || true; } | wc -l; } > "$PIPELINE_CACHE_TESTIO/{name}" 2>&1')
 
 
 @scenario
