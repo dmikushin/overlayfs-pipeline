@@ -5627,9 +5627,13 @@ def unmount_after_commit(tmp):
             f.wt('create', name)
             wt = f.path(name)
             # Default git: maintenance.auto is on; the commit spawns the
-            # detached maintenance child with its cwd inside the mount.
-            (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
-            f.git(wt, 'add', 'a/new.cpp')
+            # detached maintenance child with its cwd inside the mount. The
+            # ~40 new files per commit push the loose-object count over
+            # gc.auto (6700) so the auto maintenance actually runs (measured:
+            # raw EBUSY 2-3/200 in this setup without the retry).
+            for j in range(40):
+                (wt / 'a' / f'g{i}_{j}.cpp').write_text(os.urandom(300).hex() * 60)
+            f.git(wt, 'add', 'a')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
             f.git(wt, 'push', '-q', '-f', str(f.canonical), f'HEAD:refs/heads/keep')
             r = f.wt('remove', name, check=False)
@@ -5645,8 +5649,9 @@ def unmount_after_commit(tmp):
             name = f'r{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
-            (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
-            f.git(wt, 'add', 'a/new.cpp')
+            for j in range(40):
+                (wt / 'a' / f'g{i}_{j}.cpp').write_text(os.urandom(300).hex() * 60)
+            f.git(wt, 'add', 'a')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
             f.git(wt, 'push', '-q', '-f', str(f.canonical), f'HEAD:refs/heads/keep')
             time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
