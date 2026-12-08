@@ -477,6 +477,9 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		if len(positional) == 0 {
 			return usageError{errors.New("exec requires -project P -- command [args...]")}
 		}
+		if err := p.requireGeneration(ctx); err != nil {
+			return err
+		}
 		args := []string{"--exec"}
 		if tarOut {
 			args = append(args, "--tar-out")
@@ -489,6 +492,9 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	// land
 	if len(positional) < 1 {
 		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
+	}
+	if err := p.requireGeneration(ctx); err != nil {
+		return err
 	}
 	if err := p.checkQuota(ctx); err != nil {
 		return err
@@ -522,6 +528,31 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		return err
 	}
 	return p.adapter(ctx, append([]string{"--land"}, positional...)...)
+}
+
+// requireGeneration refuses (75) a landing or an exec of a project whose
+// published line has no snapshot (a partial store loss, a generation
+// removed): before anything is built and before a landing enters the train,
+// so no rejection log blames the candidate for it (glm R7-11).
+func (p *project) requireGeneration(ctx context.Context) error {
+	sn, closeConn, err := dial(p.cfg)
+	if err != nil {
+		return err
+	}
+	records, err := walkRecords(ctx, sn)
+	closeConn()
+	if err != nil {
+		return err
+	}
+	generation, err := generationOf(ctx, p, records)
+	if err != nil {
+		return err
+	}
+	if generation == "" {
+		return refusal{fmt.Errorf("project %s: no snapshot of its published line in epoch %d in the store; "+
+			"run `up -f %s.yml` to seed it (nothing was built and no landing entered the train)", p.name, p.state.Epoch, p.name)}
+	}
+	return nil
 }
 
 // client runs a client command through the daemon.

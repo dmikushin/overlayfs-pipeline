@@ -47,8 +47,30 @@ type storeLoss struct {
 // its re-seed succeeds.
 var storeGate = struct {
 	sync.Mutex
-	reason map[string]string
-}{reason: map[string]string{}}
+	reason    map[string]string
+	reseeding map[string]bool // its automatic re-seed is queued or running
+}{reason: map[string]string{}, reseeding: map[string]bool{}}
+
+func setReseeding(name string, on bool) {
+	storeGate.Lock()
+	defer storeGate.Unlock()
+	if on {
+		storeGate.reseeding[name] = true
+	} else {
+		delete(storeGate.reseeding, name)
+	}
+}
+
+// reseedingReason is the refusal of a request that would wait for the
+// project's up lock while the daemon re-seeds it (down: gpt R7-13).
+func reseedingReason(name string) string {
+	storeGate.Lock()
+	defer storeGate.Unlock()
+	if storeGate.reseeding[name] {
+		return storeGate.reason[name]
+	}
+	return ""
+}
 
 func gateReason(name string) string {
 	storeGate.Lock()
@@ -102,20 +124,18 @@ var StoreRecoverySteps = []string{"record", "reset", "quota", "id"}
 
 // recoverStore runs before the daemon listens. It returns the projects to
 // re-seed (those of a new loss, or still pending from an earlier one).
-func recoverStore(cfg *Config) (pending []string, adopted bool, err error) {
+func recoverStore(cfg *Config) ([]string, error) {
 	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
 	if recorded == "" && current == "" {
 		// A pipeline from before store ids, or a fresh one: nothing to
 		// compare with; the store is taken as it is and given an id.
 		if err := writeStoreID(cfg); err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		pending, err := pendingFromRecord(cfg)
-		return pending, true, err
+		return pendingFromRecord(cfg)
 	}
 	if recorded != "" && recorded == current {
-		pending, err := pendingFromRecord(cfg)
-		return pending, false, err
+		return pendingFromRecord(cfg)
 	}
 	// (1)-(2) The loss record, on disk first.
 	// Every mismatch is a new loss: Pending is every project that is up
@@ -123,15 +143,15 @@ func recoverStore(cfg *Config) (pending []string, adopted bool, err error) {
 	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}
 	names, err := upProjects(cfg)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	loss.Projects, loss.Pending = names, slices.Clone(names)
 	data, _ := json.MarshalIndent(loss, "", "  ")
 	if err := writeAtomic(lossRecordPath(cfg), append(data, '\n')); err != nil {
-		return nil, false, fmt.Errorf("store recovery: write the loss record: %w", err)
+		return nil, fmt.Errorf("store recovery: write the loss record: %w", err)
 	}
 	if err := writeAtomic(lastLossPath(cfg), []byte(loss.Time+"\n")); err != nil {
-		return nil, false, fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
+		return nil, fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
 	}
 	logger.Error("store lost: its id does not match the state's (the store's filesystem was cleared, e.g. a reboot of tmpfs); recovering",
 		"store", cfg.Root, "recorded_id", recorded, "store_id", current, "projects", loss.Projects, "time", loss.Time)
@@ -160,10 +180,10 @@ func recoverStore(cfg *Config) (pending []string, adopted bool, err error) {
 	storeKillPoint("quota")
 	// (5) The new id, last.
 	if err := writeStoreID(cfg); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	storeKillPoint("id")
-	return armGates(&loss), false, nil
+	return armGates(&loss), nil
 }
 
 // upProjects are the projects that are up with a landing section (those a
@@ -184,11 +204,12 @@ func upProjects(cfg *Config) ([]string, error) {
 	return out, nil
 }
 
-// adoptedStoreCheck runs once the plugin serves, after a store without an
-// id was adopted (a pipeline from before store ids): every project that is up
-// must have its generation, and one that has none counts as lost, recorded,
-// gated and re-seeded like a detected loss.
-func adoptedStoreCheck(ctx context.Context, cfg *Config) []string {
+// generationCheck runs at every daemon start, once the plugin serves: every
+// project that is up (and not already being re-seeded) must have its
+// generation in the store; one that has none (a store without an id was
+// adopted, a partial loss, a generation removed) counts as lost: recorded,
+// gated and re-seeded like a detected loss (gpt R7-6, R7-14).
+func generationCheck(ctx context.Context, cfg *Config, skip []string) []string {
 	names, err := upProjects(cfg)
 	if err != nil {
 		logger.Error("store adoption check", "error", err)
@@ -208,7 +229,7 @@ func adoptedStoreCheck(ctx context.Context, cfg *Config) []string {
 	var lost []string
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
-		if err != nil {
+		if err != nil || slices.Contains(skip, name) {
 			continue
 		}
 		if generation, err := generationOf(ctx, p, records); err == nil && generation == "" {
@@ -218,15 +239,27 @@ func adoptedStoreCheck(ctx context.Context, cfg *Config) []string {
 	if len(lost) == 0 {
 		return nil
 	}
-	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339), Projects: lost, Pending: slices.Clone(lost)}
-	data, _ := json.MarshalIndent(loss, "", "  ")
 	lossRecordMu.Lock()
+	var loss storeLoss
+	if data, err := os.ReadFile(lossRecordPath(cfg)); err != nil || json.Unmarshal(data, &loss) != nil || loss.Time == "" {
+		loss = storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}
+	}
+	for _, name := range lost {
+		if !slices.Contains(loss.Projects, name) {
+			loss.Projects = append(loss.Projects, name)
+		}
+		if !slices.Contains(loss.Pending, name) {
+			loss.Pending = append(loss.Pending, name)
+		}
+	}
+	data, _ := json.MarshalIndent(loss, "", "  ")
 	_ = writeAtomic(lossRecordPath(cfg), append(data, '\n'))
 	_ = writeAtomic(lastLossPath(cfg), []byte(loss.Time+"\n"))
 	lossRecordMu.Unlock()
-	logger.Error("store adopted without an id, and projects that are up have no generation in it: treated as a store loss",
+	logger.Error("projects that are up have no generation in the store (a store without an id adopted, or a partial loss): treated as a store loss",
 		"projects", lost, "time", loss.Time)
-	return armGates(&loss)
+	armGates(&storeLoss{Time: loss.Time, Pending: lost})
+	return lost
 }
 
 func pendingFromRecord(cfg *Config) ([]string, error) {
@@ -246,6 +279,7 @@ func pendingFromRecord(cfg *Config) ([]string, error) {
 
 func armGates(loss *storeLoss) []string {
 	for _, name := range loss.Pending {
+		setReseeding(name, true)
 		setGate(name, fmt.Sprintf("project %s: its store was lost at %s (the store's filesystem was cleared, e.g. a reboot); "+
 			"the daemon is re-seeding its published tip; retry when it is done", name, loss.Time))
 	}
@@ -341,6 +375,7 @@ func reseedAfterLoss(ctx context.Context, cfg *Config, self string, names []stri
 		} else {
 			w.Close()
 		}
+		setReseeding(name, false)
 		lossRecordMu.Lock()
 		var loss storeLoss
 		if data, rerr := os.ReadFile(lossRecordPath(cfg)); rerr == nil {

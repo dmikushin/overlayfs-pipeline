@@ -4006,8 +4006,8 @@ def client_main(argv):
                 for n, path, head in c.lost():
                     print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
-                                              f'`worktree remove {n}` unregisters it (an unsaved HEAD is kept as '
-                                              f'refs/overlayfs-pipeline/lost/{n})'}, sort_keys=True))
+                                              f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
+                                              f'refs/overlayfs-pipeline/lost/{n}/<oid12>)'}, sort_keys=True))
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
