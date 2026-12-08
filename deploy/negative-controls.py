@@ -461,7 +461,7 @@ MUTANTS = {
     # The pluginListen site; lr_serve_failure_exits_after_listen the waitServing site (reachable since waitServing
     # waits for a readiness answer, not a connect).
     'lr_serve_failure_exits': ('daemon.go', "\t\t\tplugins.Unlock()\n\t\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\t\tplugins.Unlock()\n\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
-    'lr_serve_failure_exits_after_listen': ('daemon.go', "waitServing(ctx, cfg, served); err != nil {\n\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "waitServing(ctx, cfg, served); err != nil {\n\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
+    'lr_serve_failure_exits_after_listen': ('daemon.go', "\t\t<-ended\n\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\t<-ended\n\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
     # The readiness exchange: a connect-only check reports serving for a plugin server that never answers.
     'readiness_connect_only': ('daemon.go', "\tgo func() { ready <- pluginAnswers(ctx, cfg) }()", "\tgo func() {\n\t\tc, err := net.Dial(\"unix\", cfg.Socket)\n\t\tif err == nil {\n\t\t\tc.Close()\n\t\t}\n\t\tready <- err\n\t}()", ['plugin_readiness_exchange']),
     'lr_no_start_deadline': ('daemon.go', "\t\tcase <-time.After(startDeadline()):", "\t\tcase <-time.After(24 * time.Hour):", ['review_r7_recovery_failure_serves']),
