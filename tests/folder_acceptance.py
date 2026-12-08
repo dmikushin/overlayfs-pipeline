@@ -115,7 +115,8 @@ class Env:
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
                     "-socket", self.svc + "/run/p.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
-                    "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl")
+                    "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
+                    "-checkpoint-depth", self.a.checkpoint_depth)
         self.start_daemon()
         self.fixture()
 
@@ -610,13 +611,52 @@ def kills(e):
         e.bs("folder", "release", f["id"], check_rc=False)
 
 
+def s4(e):
+    """S4 (design section 3, A4): flattening keeps every layer a folder references. checkpoint_depth=2: the landing of k+2
+    flattens k+1's chain into flat-<k+1>; a sweep follows. Folders on k and k+1 (made on the published tip, so their
+    lowers are landing snapshots) still show their bases; rechain onto k+2, whose chain is the flat checkpoint, and a new
+    folder on k+2 show k+2. Every landing here was verified in a verification folder mounted by the fork."""
+    tree = lambda t: e.as_agent("git", "-C", e.src, "rev-parse", e.oid[t] + "^{tree}").stdout.strip()
+    fk = create(e, "--name", "s4-k")
+    e.land("k1")
+    fk1 = create(e, "--name", "s4-k1")
+    e.land("k2")
+    line = published(e)
+    names = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
+    check("s4_checkpoint_made", "flat-p.1.git-" + line[1] in names, "flat=%s line=%s" % ([n for n in names if n.startswith("flat-")], line))
+    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    after = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
+    check("s4_sweep_keeps_folder_layers", sw.returncode == 0 and all("p.1.git-" + c in after for c in line[:2]),
+          "kept=%s %s" % (sorted(after), sw.stderr[-300:].replace("\n", " ")))
+    for f, t in ((fk, "k"), (fk1, "k1")):
+        vt = view_tree(e, f)
+        check("s4_after_flatten_folder_%s_shows_base" % t, vt == tree(t), "view=%s want=%s" % (vt, tree(t)))
+    r = e.bs("folder", "rechain", fk1["id"], "--base", line[2], "--json", check_rc=False)
+    vt = view_tree(e, fk1)
+    check("s4_rechain_onto_flattened_chain", r.returncode == 0 and vt == tree("k2"), "rc=%d view=%s want=%s %s"
+          % (r.returncode, vt, tree("k2"), r.stderr[-300:]))
+    f2 = create(e, "--name", "s4-k2")
+    rec = record(e, f2["id"])
+    vt = view_tree(e, f2)
+    check("s4_new_folder_on_flattened_chain", vt == tree("k2") and len(rec["lowers"]) == 2,
+          "view=%s want=%s lowers=%s" % (vt, tree("k2"), rec["lowers"]))
+    for f in (fk, fk1, f2):
+        e.bs("folder", "release", f["id"], check_rc=False)
+    # Control: with no folder left, the sweep reclaims the flattened k+1 layer (what the folders kept).
+    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    after = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
+    check("s4_control_sweep_reclaims_unreferenced", "p.1.git-" + line[1] not in after, "left=%s" % sorted(after))
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4"))
+    # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
+    a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write
     # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
@@ -631,6 +671,8 @@ def main():
             s2(e)
         if a.only == "kill":
             kills(e)
+        if a.only == "s4":
+            s4(e)
     finally:
         if not a.keep:
             e.teardown()
