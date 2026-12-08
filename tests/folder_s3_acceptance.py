@@ -192,7 +192,10 @@ def kill_tests(e):
         views = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-%s-" % fid)]
         units = [u for u in (fa.SVC + "-folder@%s.service" % fid, fa.SVC + "-folder-git@%s.service" % fid)
                  if e.as_svc("systemctl", "--user", "is-active", u, check_rc=False).stdout.strip() == "active"]
-        check("kill_create_%s" % point, killed and left and r.returncode != 0 and stayed == [] and views == [] and units == [],
+        # folder-create-repo is in the job unit: the job dies, the create sees it fail and undoes
+        # itself at once (the journal goes with it); every other point kills the create itself and
+        # leaves the journal to the recovery pass.
+        check("kill_create_%s" % point, killed and (left or point == "folder-create-repo") and r.returncode != 0 and stayed == [] and views == [] and units == [],
               "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s" % (killed, left, r.returncode, stayed, views, units))
     # After all of it a create works.
     e.stop_daemon()
