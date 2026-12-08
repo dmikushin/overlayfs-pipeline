@@ -11764,6 +11764,19 @@ def review_r7_recovery_failure_serves(tmp):
     f.p.socket.parent.chmod(0o700)
     wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not start its plugin server on retry', 30)
     print('PASS: plugin server failing: the control socket stays, status ends with 75 naming it; the retry serves', flush=True)
+    # The plugin server listens but fails before it serves (its metadata store is missing while snapshots/ holds
+    # directories: waitServing gets its error): the daemon keeps the control socket, refuses naming it, and retries.
+    f.d.stop()
+    db = f.p.backend / 'metadata.db'
+    db.rename(f.p.backend / 'metadata.db.aside')
+    assert any((f.p.backend / 'snapshots').iterdir())
+    restart_daemon(f)
+    r = f.d.client('status')
+    assert r.returncode == 75 and 'missing or empty' in r.stderr and 'refused until a start attempt succeeds' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert f.d.proc.poll() is None and f.d.control.exists()
+    (f.p.backend / 'metadata.db.aside').rename(db)
+    wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not serve once the metadata store was back', 30)
+    print('PASS: plugin server failing after it listened: the control socket stays, status ends with 75 naming it; the retry serves', flush=True)
     # A start that hangs (a hung filesystem) is named after the deadline.
     f.d.stop()
     lose_store(f, [f.warm, f.tmp / 'warm-u'])
