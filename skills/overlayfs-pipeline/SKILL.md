@@ -194,7 +194,7 @@ worktree.py reads a client's settings from the environment of its process; `buil
 | `WTP_IDLE_REAP_HOURS` | 0: 24 | `worktree.idle_reap_hours`. |
 | `WTP_DURABLE_REFS` | empty: none | `worktree.durable_refs`, as a JSON list. |
 | `WTP_TRASH_HOURS` | 0: 24 | `worktree.trash_hours`; a `0` the project file gives arrives as 24 and cannot turn the trash off. |
-| `WTP_TRASH_MAX_BYTES` | 0: 1 GiB | The trash bound the client mounts with. The daemon renders `worktree.trash_max_bytes` as a number of bytes and worktree.py parses it as one (`int()`), so the project's size string (`"2GiB"`) does not parse as an `int()` and the client exits with a `ValueError`. It crosses the engine's file-descriptor limit when checks a worktree must do anyway pass, and then every managed worktree with a removable file cannot mount (this is a defect I found, not a documented rule; not fixed here). |
+| `WTP_TRASH_MAX_BYTES` | 0: 1 GiB | The trash bound the client mounts with: the daemon renders `worktree.trash_max_bytes` as decimal bytes and worktree.py parses it with `int()` (measured: with a size string it exits with a `ValueError`). |
 | `WTP_DISCARD_HOURS` | empty: 24 | `worktree.discard_hours`. |
 | `WTP_REAP_INTERVAL` | 0: 60 | Config `worktree_reap_interval_seconds`. |
 | `WTP_LAST_SWEEP` | 0 | The mtime of the service's maintenance stamp (`state/maintenance.stamp`): a parked discard expires only after a sweep ran past its expiry. |
