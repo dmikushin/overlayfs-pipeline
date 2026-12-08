@@ -3462,7 +3462,7 @@ class Client:
 
     def remove_locked(self, name, discard, legacy):
         wt, upper = self.wt_path(name), self.upper_dir(name)
-        settled = self.settle_name(name)
+        settled = self.settle_name(name, legacy)
         meta = self.meta(name)
         if meta is None and not os.path.lexists(wt) and not os.path.lexists(upper):
             # Only a registration is left (its upper is gone): end it.
@@ -4370,12 +4370,13 @@ class Client:
             self.audit('settle', **done[-1])
         return done
 
-    def settle_name(self, name):
+    def settle_name(self, name, legacy=False):
         """Finish or undo what a crash left of operations on NAME, from their
         records (the caller holds NAME's lock, or takes it here).  Returns
-        what was done ([] when nothing was recorded)."""
+        what was done ([] when nothing was recorded).  LEGACY: NAME is an
+        older client's name the rules now refuse (remove --legacy-name)."""
         out = []
-        self.name_lock(name, 60)
+        self.name_lock(name, 60, legacy=legacy)
         try:
             j = self.read_op(name, 'creating')
             if j is not None:
@@ -4448,6 +4449,12 @@ class Client:
                     return f'remove abandoned ({e})'
                 os.remove(self.op_journal(name, 'removing'))
                 return 'remove completed'
+        elif not j.get('discard') and os.path.isdir(upper):
+            # A remove without --discard deletes only through remove_frozen's
+            # decision; killed before it (its frozen copy put back by
+            # restore_reaping, RS-3), the worktree stays: the watcher remounts it.
+            os.remove(self.op_journal(name, 'removing'))
+            return 'remove abandoned (not decided on a frozen copy)'
         if state in ('mounted', 'stale'):
             # As remove: the upper is deleted only once the daemon is gone; a
             # refusal keeps the record for the next pass.
