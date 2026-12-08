@@ -315,7 +315,12 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 	showRuntime(cfg, name, "restoring", missing)
 	logger.Warn("restoring the project's runtime (restart policy)", "project", name, "missing", missing)
 	go func() {
+		// One restore at a time (after a whole store loss every project
+		// needs one; they would compete for space and CPU). The seed itself
+		// runs the adapter's build, which goes through admission like any.
+		restoreSlot <- struct{}{}
 		err := restoreProject(ctx, cfg, name)
+		<-restoreSlot
 		restorer.Lock()
 		s.running = false
 		if errors.Is(err, errUpBusy) {
@@ -343,6 +348,9 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 }
 
 var errUpBusy = errors.New("an up, down or restore holds the project")
+
+// restoreSlot lets one restore run at a time.
+var restoreSlot = make(chan struct{}, 1)
 
 // restoreProject recreates what the project's runtime lacks, under its up
 // lock (an operator's up waits): the landing path and cache directories, and

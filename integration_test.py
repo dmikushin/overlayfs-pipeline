@@ -7448,7 +7448,7 @@ def review_r7_runtime_dirs_lost(tmp):
 
 @scenario
 def review_r7_restore_lifecycle(tmp):
-    """R7 restore: while it runs, land and exec end with 75 "restoring since T", read-only requests work, down and up end with 75 at once naming the restore (red team 2: never a wait on the up lock); a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
+    """R7 restore: restores run one at a time; while one runs, land and exec end with 75 "restoring since T", read-only requests work, down and up end with 75 at once naming the restore (red team 2: never a wait on the up lock); a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=2)
     hold, fail = f.io('q') / 'restore-hold', f.io('q') / 'restore-fail'
     qfile = policy_project(f, 'q', 'unless-stopped', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
@@ -7479,8 +7479,12 @@ def review_r7_restore_lifecycle(tmp):
         assert proc.returncode == 75 and 'restoring since' in err and 'pid' in err, (argv[0], proc.returncode, err[-300:])
     assert 'restoring, pid' in good(f.d.client('ps'))
     assert rejection_logs(f, 'q') == [] and f.git(f.projects / 'q.git', 'rev-parse', 'refs/heads/published') == published
+    # One restore at a time: u waits behind q's (held) restore.
+    time.sleep(2)
+    assert not generation_back(f, 'u'), 'u was restored while q\'s restore ran'
     hold.unlink()
     wait_for(lambda: generation_back(f, 'q'), 'q was not restored', 120)
+    wait_for(lambda: generation_back(f, 'u'), 'u was not restored after q', 120)
     print(f'PASS: restoring: land and exec 75 "restoring since T"; read-only requests work; down and up 75 at once ({took}), ps shows the restore', flush=True)
     # Failed, retried, up as the way out.
     fail.touch()

@@ -419,7 +419,11 @@ MUTANTS = {
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
+    'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
 }
+
+
+SCENARIO_LIMIT = int(os.environ.get('NEGATIVE_CONTROLS_SCENARIO_LIMIT', '900'))
 
 
 def run(name, work, src, binary_dir):
@@ -467,8 +471,13 @@ def run(name, work, src, binary_dir):
                 r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', '.'], cwd=tree,
                                    stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
             else:
-                r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
-                                   stdout=out, stderr=subprocess.STDOUT, env=tenv)
+                # A scenario that hangs under a mutant proves nothing: it is
+                # reported as HUNG (not as held) after SCENARIO_LIMIT seconds.
+                try:
+                    r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
+                                       stdout=out, stderr=subprocess.STDOUT, env=tenv, timeout=SCENARIO_LIMIT)
+                except subprocess.TimeoutExpired:
+                    return name, 'HUNG', f'{scenario} did not end within {SCENARIO_LIMIT} s (log {log})'
             if r.returncode:
                 failed.append(scenario)
     if failed:

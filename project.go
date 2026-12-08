@@ -1335,7 +1335,7 @@ func (p *project) exec(ctx context.Context, args []string) error {
 	err = cmd.Wait()
 	select {
 	case <-wentDown:
-		return refusal{fmt.Errorf("project %s went down; exec cancelled", p.name)}
+		return refusal{fmt.Errorf("project %s is down; exec cancelled", p.name)}
 	default:
 	}
 	return err
