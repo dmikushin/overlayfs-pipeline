@@ -565,7 +565,9 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	// A session of its own (and so a process group of its own): a signal a
+	// project's code sends to its group (kill(0)) never reaches the daemon.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := cmd.Start(); err != nil {

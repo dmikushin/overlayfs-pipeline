@@ -67,6 +67,7 @@ func superviseRequest(args []string) error {
 			GidMappings: []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
 			AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN},
 			Pdeathsig:   syscall.SIGKILL,
+			Setsid:      true, // kill(0) of the request stays inside it
 		}
 		// Pdeathsig fires when the creating OS thread exits; keep it.
 		runtime.LockOSThread()
@@ -115,7 +116,9 @@ func superviseRequest(args []string) error {
 	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
 		return fmt.Errorf("request-supervisor: clear ambient capabilities: %w", err)
 	}
-	command, err := os.StartProcess(lookPath(args[2]), args[2:], &os.ProcAttr{Files: append([]*os.File{os.Stdin, os.Stdout, os.Stderr}, files...)})
+	// The command in a session of its own: its kill(0) cannot reach this init.
+	command, err := os.StartProcess(lookPath(args[2]), args[2:], &os.ProcAttr{Files: append([]*os.File{os.Stdin, os.Stdout, os.Stderr}, files...),
+		Sys: &syscall.SysProcAttr{Setsid: true}})
 	if err != nil {
 		return fmt.Errorf("request-supervisor: start %s: %w", args[2], err)
 	}

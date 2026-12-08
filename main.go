@@ -580,6 +580,7 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *is
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: gid, Size: 1}},
 		GidMappingsEnableSetgroups: false,
 		Pdeathsig:                  syscall.SIGKILL,
+		Setsid:                     true, // the build's kill(0) cannot reach `run`
 	}
 	cmd.ExtraFiles = leases
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -670,6 +671,9 @@ func mounted(ctx context.Context, args []string) error {
 	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.
 	cmd := exec.CommandContext(ctx, args[3], args[4:]...)
+	// The build command in a session (and process group) of its own: a
+	// kill(0) by the project's code stays inside the build.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if isolate != nil {
 		// A build gets a user namespace of its own (root mapped to root):
 		// the mounts it inherits across that boundary are locked, so it
@@ -678,6 +682,7 @@ func mounted(ctx context.Context, args []string) error {
 			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},
 			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},
+			Setsid:      true,
 		}
 	}
 	cmd.Dir = path

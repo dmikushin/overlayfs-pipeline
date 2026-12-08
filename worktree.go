@@ -237,7 +237,8 @@ func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op 
 	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = cfg.cleanupTimeout() + 5*time.Second
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	// A session of its own: its kill(0) cannot reach the daemon.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	out, err := cmd.CombinedOutput()

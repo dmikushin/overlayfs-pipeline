@@ -428,6 +428,9 @@ MUTANTS = {
     'te_no_store_recheck': ('overlay-land.sh', '        if (( status == 79 )); then\n            if ! inventory=', '        if false; then\n            if ! inventory=', ['train_verify_store_unreadable_after_hook']),
     'te_publish_lock_as_moved': ('overlay-land.sh', '; not published"\n                exit 74', '; not published"\n                exit 75', ['train_publish_lock_timeout']),
     'te_prepare_failure_ignored': ('train.go', '\t\tif unprepared != nil {\n\t\t\tl.log.Warn("prepare failed', '\t\tif false {\n\t\t\tl.log.Warn("prepare failed', ['train_prepare_failure_not_verdict']),
+    # kill(0) by a project's code must stay inside the build.
+    'te_request_without_setsid': ('daemon.go', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}', ['kill_group0_stays_in_build']),
+    'te_build_without_setsid': ('main.go', '\t\t\tGidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},\n\t\t\tSetsid:      true,\n', '\t\t\tGidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},\n', ['kill_group0_stays_in_build']),
 }
 
 

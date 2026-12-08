@@ -6405,6 +6405,65 @@ def train_prepare_failure_not_verdict(tmp):
     f.d.stop()
 
 
+def descendants(root):
+    """(pid, pgrp, session) of every descendant of ROOT, from the host's /proc."""
+    kids, stat = {}, {}
+    for q in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            f = open(f'/proc/{q}/stat').read().rsplit(')', 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        kids.setdefault(int(f[1]), []).append(int(q))
+        stat[int(q)] = (int(f[2]), int(f[3]))
+    out, todo = [], [root]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            todo.append(c)
+            out.append((c, *stat[c]))
+    return out
+
+
+@scenario
+def kill_group0_stays_in_build(tmp):
+    """A project's code running kill -9 0 (verify hook, exec) never reaches the daemon or the harness: every process the
+    daemon starts for a client is in a session of its own; the build command leads its own session. The landing is
+    infrastructure (75, no rejection log) and the next landing is served."""
+    f = project_fixture(tmp, maintenance_every=1000, daemon_env=pause_env(tmp, 'train-before-verify'))
+    seeded(f)
+    release(tmp, 'train-before-verify')
+    (Path(tmp) / 'train-before-verify.release').unlink()
+    (Path(tmp) / 'train-before-verify.reached').unlink(missing_ok=True)
+    daemon = f.d.proc.pid
+    dstat = open(f'/proc/{daemon}/stat').read().rsplit(')', 1)[1].split()
+    dgroup, dsession = int(dstat[2]), int(dstat[3])
+    rejected = f.projects / 'p.rejected'
+    tip = f.main()
+    proc = f.start(hook_change(f, 'kill0', text='#!/bin/sh\nkill -9 0\n'), 'src/a.c')
+    try:
+        wait_for(lambda: reached(tmp, 'train-before-verify') or proc.poll() is not None, 'the landing did not pause before verify', 30)
+        shared = [d for d in descendants(daemon) if d[1] == dgroup or d[2] == dsession]
+        assert not shared, f'processes the daemon started share its process group {dgroup} or session {dsession}: {shared}'
+    finally:
+        release(tmp, 'train-before-verify')
+    code, err = finish(proc)
+    assert f.d.proc.poll() is None, 'the daemon was killed'
+    assert code == 75 and 'killed by signal 9 (SIGKILL)' in err and 'not a verdict' in err, (code, err[-1500:])
+    assert not rejected.exists() or not list(rejected.iterdir()), sorted(rejected.iterdir())
+    assert f.main() == tip
+    print('PASS: no process the daemon starts for a client shares its process group or session; a verify hook\'s kill -9 0 is 75, not a verdict; the daemon lives', flush=True)
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', 'kill -9 0')
+    assert r.returncode != 0 and f.d.proc.poll() is None, (r.returncode, r.stderr[-800:])
+    out = f.exec_out('read -r _ _ _ _ pgrp sid _ < /proc/self/stat; echo "$$ $pgrp $sid" > "$OVERLAY_LAND_OUT/ids"')
+    pid, pgrp, sid = (out / 'ids').read_text().split()
+    # Ids as the build's PID namespace sees them: 0 is a leader outside the build, 1 the mount worker.
+    assert pgrp == sid and sid not in ('0', '1'), ('the build command does not lead its own session', pid, pgrp, sid)
+    print('PASS: an exec\'s kill -9 0 leaves the daemon alive; the build command leads its own session', flush=True)
+    good(f.run_land(f.side('src/b.c', 'after kill0\n', 'after kill0'), 'src/b.c'))
+    assert f.main() != tip
+    print('PASS: the next landing is served', flush=True)
+    f.d.stop()
+
+
 @scenario
 def build_ends_with_its_command(tmp):
     """When a build's command ends, every process it left behind is killed (gpt's probe): the exec returns at once and the leftover never runs on."""
