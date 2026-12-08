@@ -426,18 +426,30 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 
 // refuseAll answers every client with exit 75 and reason until the daemon
 // is stopped: the service stays reachable and says why it does no work.
-// The refusal is written as soon as a connection is accepted, before the
-// request is read, and no client slot is taken: idle or flooding clients
-// (each dropped after request_timeout_seconds) cannot keep another client
-// from its answer.
+// The refusal is written as soon as a connection is accepted. At most
+// max_clients connections stay open (each until its request is read or
+// request_timeout_seconds pass, so the client's send cannot fail before it
+// reads the answer); beyond them a connection is answered and closed at
+// once. When the process is out of descriptors (EMFILE, ENFILE) a reserved
+// one is freed to accept, answer and close the next connection, so the
+// daemon keeps answering; that state is logged at most once a second.
 func refuseAll(ctx context.Context, cfg *Config, listener *net.UnixListener, reason error) error {
-	logger.Info("daemon listening (refusing every request)", "control", listener.Addr().String(), "reason", reason.Error())
+	logger.Info("daemon listening (refusing every request)", "control", listener.Addr().String(), "reason", reason.Error(),
+		"max_clients", cfg.MaxClients)
 	go func() {
 		<-ctx.Done()
 		listener.Close()
 	}()
 	data, _ := json.Marshal(controlReply{Exit: exitTempfail, Error: reason.Error()})
 	data = append(data, '\n')
+	refuseNow := func(conn *net.UnixConn) {
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_, _ = conn.Write(data)
+		conn.Close()
+	}
+	spare, _ := os.Open("/dev/null")
+	var lastLog time.Time
+	slots := make(chan struct{}, cfg.MaxClients)
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
@@ -447,16 +459,33 @@ func refuseAll(ctx context.Context, cfg *Config, listener *net.UnixListener, rea
 			if errors.Is(err, net.ErrClosed) {
 				return fmt.Errorf("daemon: accept: %w", err)
 			}
-			// EMFILE and the like: the connection stays queued; retry.
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+				if time.Since(lastLog) >= time.Second {
+					logger.Warn("out of descriptors; answering with the reserved one", "error", err)
+					lastLog = time.Now()
+				}
+				if spare != nil {
+					spare.Close()
+					if c, err := listener.AcceptUnix(); err == nil {
+						refuseNow(c)
+					}
+					spare, _ = os.Open("/dev/null")
+					continue
+				}
+			}
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			refuseNow(conn) // over max_clients: answered and closed at once
+			continue
+		}
 		go func() {
-			defer conn.Close()
+			defer func() { conn.Close(); <-slots }()
 			_ = conn.SetDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
 			_, _ = conn.Write(data)
-			// The request is read (and its descriptors closed) only so the
-			// client's send does not fail before it reads the answer.
 			req, files, _ := readRequest(conn)
 			for _, f := range files {
 				f.Close()
@@ -725,9 +754,12 @@ func call(ctx context.Context, argv []string, stdin, stdout, stderr *os.File, ex
 	for _, f := range extra {
 		fds = append(fds, int(f.Fd()))
 	}
-	if _, _, err := conn.WriteMsgUnix(append(data, '\n'), unix.UnixRights(fds...), nil); err != nil {
+	if _, _, err := conn.WriteMsgUnix(append(data, '\n'), unix.UnixRights(fds...), nil); err != nil &&
+		!errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
 		return 0, fmt.Errorf("client: send request to %s: %w", path, err)
 	}
+	// EPIPE/ECONNRESET: a daemon at its connection cap answers and closes
+	// before reading; its answer is still to be read below.
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	line, err := bufio.NewReader(conn).ReadBytes('\n')

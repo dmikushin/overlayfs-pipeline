@@ -8001,6 +8001,77 @@ def hygiene_selftest_missing_binary(tmp):
     print(f'PASS: the selftest without a built bs exits {r.returncode}: {r.stderr.strip()}', flush=True)
 
 
+@scenario
+def hygiene_refusal_flood(tmp):
+    """On a state format this release cannot read, the daemon's refusals stay reachable and its descriptors bounded:
+    2000 idle clients hold at most max_clients connections, and out of descriptors (RLIMIT_NOFILE 64) it still
+    answers a new client with 75 and the cause, and stays alive."""
+    p = Pipeline(tmp)
+    (p.state / 'format_version').write_text('2\n')
+
+    def refused_within(d, seconds=3):
+        started = time.monotonic()
+        proc = d.client('status', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            _, err = proc.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # its pipes travel with its queued request: not waited for
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+            err = f'(no answer within {seconds} s)'
+        took = time.monotonic() - started
+        assert proc.returncode == 75 and 'state format 2 is not supported by this release' in err, (proc.returncode, round(took, 2), err[-300:])
+        return took
+
+    d = Daemon(p, binary)
+    idle = []
+    for _ in range(2000):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(d.control))
+        idle.append(s)
+    time.sleep(0.5)  # the daemon accepts the backlog
+    fds = len(os.listdir(f'/proc/{d.proc.pid}/fd'))
+    took = refused_within(d)
+    assert d.proc.poll() is None, 'daemon died under 2000 idle clients'
+    for s in idle:
+        s.close()
+    d.stop()
+    assert fds <= 256 + 64, f'daemon holds {fds} descriptors under 2000 idle clients (max_clients 256)'
+    print(f'PASS: 2000 idle clients: the daemon holds {fds} descriptors and answers a new client with 75 in {took:.2f}s', flush=True)
+
+    err_path = p.root / 'daemon-nofile.err'
+    with open(err_path, 'w') as err:
+        proc = subprocess.Popen(['/usr/bin/prlimit', '--nofile=64:64', binary, 'daemon', '-config', p.config], stderr=err, env=p.env)
+    servers.append(proc)
+    deadline = time.monotonic() + 5
+    while 'daemon listening' not in err_path.read_text():
+        assert proc.poll() is None and time.monotonic() < deadline, err_path.read_text()[-400:]
+        time.sleep(0.01)
+    d.proc = proc
+    idle = []
+    for _ in range(300):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.setblocking(False)
+        try:
+            s.connect(str(d.control))
+        except BlockingIOError:
+            s.close()
+            continue
+        idle.append(s)
+    time.sleep(0.5)
+    took = refused_within(d)
+    alive = proc.poll() is None
+    for s in idle:
+        s.close()
+    proc.terminate()
+    proc.wait()
+    text = err_path.read_text()
+    assert alive, 'daemon died out of descriptors'
+    assert 'out of descriptors' in text, text[-400:]
+    print(f'PASS: out of descriptors ({len(idle)} idle clients, RLIMIT_NOFILE 64) the daemon answers with 75 in {took:.2f}s and stays alive', flush=True)
+
+
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
 swept_dirs, swept_mounts = fixture_guard.sweep('/dev/shm/bs-*')

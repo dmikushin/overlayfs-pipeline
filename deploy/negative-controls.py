@@ -424,6 +424,8 @@ MUTANTS = {
     'hy_no_forward_migration': ('identity.go', '\t\tif err := steps[v](cfg); err != nil {', '\t\tif err := error(nil); err != nil {', ['go:TestStateFormatMigration']),
     'hy_record_before_format_check': ('daemon.go', '\t// An older state is migrated before anything reads it.', '\t_ = writeDaemonRecord(cfg)\n\t// An older state is migrated before anything reads it.', ['hygiene_identity']),
     'hy_refusals_serialised': ('daemon.go', '\t\tgo func() {\n\t\t\tdefer conn.Close()\n\t\t\t_ = conn.SetDeadline', '\t\tfunc() {\n\t\t\tdefer conn.Close()\n\t\t\t_ = conn.SetDeadline', ['hygiene_identity']),
+    'hy_refusals_uncapped': ('daemon.go', '\tslots := make(chan struct{}, cfg.MaxClients)\n\tfor {', '\tslots := make(chan struct{}, 1<<20)\n\tfor {', ['hygiene_refusal_flood']),
+    'hy_no_spare_descriptor': ('daemon.go', '\tspare, _ := os.Open("/dev/null")\n\tvar lastLog', '\tvar spare *os.File\n\tvar lastLog', ['hygiene_refusal_flood']),
 }
 
 
