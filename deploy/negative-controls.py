@@ -434,6 +434,7 @@ MUTANTS = {
     'ho_no_follow_draining': ('handover.go', '\t\tserving = rec.NewPID\n', '\t\tbreak\n', ['handover_activation']),
     'ho_release_sums_unchecked': ('handover.go', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want {', '\t\tif got := fmt.Sprintf("%x", sha256.Sum256(data)); got != want && false {', ['handover_activation']),
     'ho_no_handover_probe': ('handover.go', '\tif !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {', '\tif len(out) < 0 {', ['handover_activation']),
+    'ho_record_after_close': ('daemon.go', "\t\t\tif err := writeAtomic(control+\".handover\", append(data, '\\n')); err != nil {", "\t\t\tif err := func() error {\n\t\t\t\tif rec.Outcome == \"handed over\" {\n\t\t\t\t\thandedOver.Store(true)\n\t\t\t\t\tlistener.Close()\n\t\t\t\t\ttime.Sleep(200 * time.Millisecond)\n\t\t\t\t}\n\t\t\t\treturn writeAtomic(control+\".handover\", append(data, '\\n'))\n\t\t\t}(); err != nil {", ['handover_activation']),
 }
 
 

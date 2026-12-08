@@ -416,19 +416,21 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 					logger.Error("handover: restore pid file", "path", pidFile, "error", err)
 				}
 			} else {
-				handedOver.Store(true)
-				listener.Close()
 				rec.Outcome = "handed over"
 			}
 			rec.InFlight = inFlight.Load()
 			rec.Time = time.Now().UTC().Format(time.RFC3339Nano)
-			if rec.Outcome == "handed over" {
-				logger.Info("handed over: no longer accepting; finishing the requests in flight, then exiting",
-					"new_pid", pid, "new_exe", exe, "in_flight", rec.InFlight)
-			}
+			// The record is written before the listener closes: a daemon
+			// without requests exits right after, and `handover` waits for it.
 			data, _ := json.Marshal(rec)
 			if err := writeAtomic(control+".handover", append(data, '\n')); err != nil {
 				logger.Error("handover: write record", "error", err)
+			}
+			if rec.Outcome == "handed over" {
+				logger.Info("handed over: no longer accepting; finishing the requests in flight, then exiting",
+					"new_pid", pid, "new_exe", exe, "in_flight", rec.InFlight)
+				handedOver.Store(true)
+				listener.Close()
 			}
 			if handedOver.Load() {
 				// Later SIGUSR2s: `handover` follows the record to the successor.
