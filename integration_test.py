@@ -6909,7 +6909,7 @@ out['resumed'] = (r.returncode, r.stdout[-600:], r.stderr[-300:])
 out['upper_left'] = os.path.exists(os.path.join(small, 'uppers', n))
 out['journal_left'] = os.path.exists(os.path.join(small, 'uppers', n + '.reaping.json'))
 out['free_after'] = free()
-out['audit_tail'] = [json.loads(l) for l in open(log).read().splitlines()[-3:]]
+out['audit_tail'] = [json.loads(l) for l in open(log).read().splitlines()[-12:]]
 out['status_after'] = run('status').stdout[-300:]
 print(json.dumps(out))
 '''
