@@ -322,7 +322,7 @@ type asyncWriter struct {
 const keptLines = 64
 
 func newAsyncWriter(name string, out io.Writer, depth int) *asyncWriter {
-	if n, err := strconv.Atoi(os.Getenv("BUILD_SNAPSHOTTER_TEST_QUEUE")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(testHook("QUEUE")); err == nil && n > 0 {
 		depth = n // tests only: make overflow reachable
 	}
 	w := &asyncWriter{name: name, out: out, queue: make(chan []byte, depth), done: make(chan struct{})}

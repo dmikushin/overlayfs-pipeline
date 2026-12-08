@@ -143,7 +143,7 @@ func modulePacks(repoDir, commit, old string) (*os.File, func() error, error) {
 	done := make(chan error, 1)
 	go func() {
 		tw := tar.NewWriter(w)
-		if d, err := time.ParseDuration(os.Getenv("BUILD_SNAPSHOTTER_TEST_PACK_DELAY")); err == nil {
+		if d, err := time.ParseDuration(testHook("PACK_DELAY")); err == nil {
 			time.Sleep(d) // test hook: a slow preparation of the submodule packs
 		}
 		err := collectModulePacks(tw, gitDir, commit, old, "")

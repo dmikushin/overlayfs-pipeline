@@ -8,6 +8,7 @@ a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
 import re
+import shlex
 import fcntl
 import json
 import os
@@ -25,6 +26,12 @@ import traceback
 import types
 
 binary = Path(sys.argv[1]).resolve(strict=True)
+# The scenarios drive test hooks: the binary must be the test build
+# (go build -tags testhooks); a release build has none (hooks_release.go).
+_version = subprocess.run([binary, '-version'], capture_output=True, text=True).stdout
+if 'testhooks=on' not in _version:
+    sys.exit(f'integration_test: {binary} is not a test build (-version: {_version.strip() or "none"}); '
+             'build it with `go build -tags testhooks`')
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
 # --via-daemon: every Pipeline runs `daemon` instead of `serve`, and its CLI
 # calls of the client commands go through the control socket.
@@ -4079,9 +4086,15 @@ class WorktreeFixture:
         self.git(u, 'commit', '-q', '-m', 'base')
         self.base = self.git(u, 'rev-parse', 'HEAD')
 
-    def wt(self, *args, check=True, env=None, cwd=None):
-        r = subprocess.run([self.bs, 'worktree', *args], env={**self.wenv, **(env or {})}, text=True,
-                           capture_output=True, cwd=cwd or self.user)
+    def wt(self, *args, check=True, env=None, cwd=None, hook_free=None):
+        if hook_free is not None:
+            set_free_bytes_hook(self, hook_free)
+        try:
+            r = subprocess.run([self.bs, 'worktree', *args], env={**self.wenv, **(env or {})}, text=True,
+                               capture_output=True, cwd=cwd or self.user)
+        finally:
+            if hook_free is not None:
+                set_free_bytes_hook(self, None)
         if check:
             assert r.returncode == 0, (args, r.returncode, r.stdout, r.stderr)
         return r
@@ -4970,8 +4983,7 @@ def review2_base_on_line_and_capacity(tmp):
         r = f.wt('import', str(m2), '--wt-config', str(cfg), '--dry-run')
         cap = json.loads(r.stdout.splitlines()[0])
         assert cap['lower_bytes'] >= 300_000 and cap['shortfall_bytes'] == 0, cap
-        r = f.wt('import', str(m2), '--wt-config', str(cfg), '--dry-run', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '1000'},
-                 check=False)
+        r = f.wt('import', str(m2), '--wt-config', str(cfg), '--dry-run', check=False, hook_free=1000)
         assert r.returncode == 75 and 'short by' in r.stderr, (r.returncode, r.stderr[-400:])
         print('PASS: the plan fails and names the shortfall when the new layers and uppers do not fit', flush=True)
     finally:
@@ -5539,8 +5551,7 @@ def review4_plan_prices_uncommitted(tmp):
         cfg, legacy = legacy_fixture(f)
         m1 = legacy_m(f, legacy, 'm1')
         (m1 / 'work.bin').write_bytes(os.urandom(300_000))
-        r = f.wt('import', str(m1), '--wt-config', str(cfg), '--dry-run', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '400000'},
-                 check=False)
+        r = f.wt('import', str(m1), '--wt-config', str(cfg), '--dry-run', check=False, hook_free=400000)
         assert r.returncode == 75 and 'short by' in r.stderr, (r.returncode, r.stdout[:300], r.stderr[-300:])
         print('PASS: 300 KB of uncommitted work does not fit 400 KB (layer file + upper): the plan says so', flush=True)
     finally:
@@ -6255,7 +6266,7 @@ def space_create_admission(tmp):
     """S3: worktree create is refused (75) when the worktree root's free space is under min_free_bytes, naming the free bytes and the remedy; nothing is left."""
     f = WorktreeFixture(tmp)
     try:
-        r = f.wt('create', 'nospace', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '1000'}, check=False)
+        r = f.wt('create', 'nospace', check=False, hook_free=1000)
         assert r.returncode == 75 and '1000 bytes free, under min_free_bytes' in r.stderr and 'reap' in r.stderr, (r.returncode, r.stderr[-300:])
         assert not f.path('nospace').exists() and 'nospace' not in {e['name'] for e in f.chain('list')}
         f.wt('create', 'space')
@@ -7891,6 +7902,212 @@ def harness_fixture_guard(tmp):
     # that it is gone, with its mount, is the property.
     assert r.returncode == 0 and not stale.exists(), (r.stdout[-300:], stale.exists())
     print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
+
+
+# ------------------------------------------------- hygiene: test hooks, identity, loud prerequisites
+def set_free_bytes_hook(f, value):
+    """The test build's FREE_BYTES hook: a file next to the fixture's disposable config
+    (hooks_test_build.go); None removes it."""
+    hook = Path(f.p.config).parent / 'test-hooks' / 'FREE_BYTES'
+    if value is None:
+        hook.unlink(missing_ok=True)
+    else:
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'{value}\n')
+
+
+@scenario
+def hygiene_client_env_admission(tmp):
+    """A client's OVERLAYFS_PIPELINE_TEST_FREE_BYTES (or any *_TEST_* variable) does not change
+    worktree admission: only the service's view of free space counts."""
+    f = WorktreeFixture(tmp)
+    try:
+        r = f.wt('create', 'envzero', env={'OVERLAYFS_PIPELINE_TEST_FREE_BYTES': '0'}, check=False)
+        assert r.returncode == 0, ('a client environment changed admission', r.returncode, r.stderr[-300:])
+        print('PASS: create with OVERLAYFS_PIPELINE_TEST_FREE_BYTES=0 in the client environment is admitted', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def hygiene_identity(tmp):
+    """`-version` names commit and build date; status reports release, daemon pid, uptime and state
+    format version; a state with a future format version is refused, not misread."""
+    r = subprocess.run([binary, '-version'], capture_output=True, text=True)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    fields = dict(kv.split('=', 1) for kv in r.stdout.split()[1:])
+    assert re.fullmatch(r'[0-9a-f]{12}(\+dirty)?|unknown', fields.get('commit', '')) and fields.get('built'), r.stdout
+    assert fields.get('state_format') == '1', r.stdout
+    print(f'PASS: -version prints {r.stdout.strip()}', flush=True)
+    p = Pipeline(tmp)
+    assert (p.state / 'format_version').read_text().strip() == '1', 'init did not record the state format'
+    d = Daemon(p, binary)
+    s = json.loads(good(d.client('status', '-json')))
+    assert s.get('daemon_pid') == d.proc.pid, (s.get('daemon_pid'), d.proc.pid)
+    assert isinstance(s.get('daemon_uptime_seconds'), int) and s['daemon_uptime_seconds'] >= 0, s
+    assert s.get('release') == fields['commit'] and s.get('daemon_release') == fields['commit'], s
+    assert s.get('state_format_version') == 1, s
+    print(f'PASS: status reports release={s["release"]} daemon_pid={s["daemon_pid"]} uptime={s["daemon_uptime_seconds"]}s state_format_version=1', flush=True)
+    d.stop()
+    journal = p.state / 'format_migrations.log'
+    assert not journal.exists(), 'a state already in this format was migrated'
+    (p.state / 'format_version').write_text('2\n')
+    r = subprocess.run([binary, 'status', '-config', p.config], capture_output=True, text=True, env=p.env)
+    assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert 'state_format_version=2' in r.stdout and 'state_format_supported=1' in r.stdout and 'release=' in r.stdout, r.stdout
+    print('PASS: operator status on a state of format 2 exits 75, printing release and both formats', flush=True)
+    def tree(root):
+        return {str(q.relative_to(root)): (q.stat().st_mtime_ns, q.stat().st_size) for q in root.rglob('*')}
+    before = tree(p.state)
+    d = Daemon(p, binary)  # it must come up and listen, not exit
+    for args in (['status'], ['ps']):
+        r = d.client(*args)
+        assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (args, r.returncode, r.stderr[-400:])
+    # A flood of idle clients (more than max_clients) does not keep a new
+    # client from the refusal.
+    idle = []
+    for _ in range(300):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(d.control))
+        idle.append(s)
+    # The refusal is due at once: a client still waiting after 3 s is
+    # queued behind the idle ones (the failure), and is ended by this test.
+    started = time.monotonic()
+    proc = d.client('status', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=3)
+    except subprocess.TimeoutExpired:
+        # Its stdout and stderr travel with its queued request (the daemon
+        # holds them), so they reach EOF only when the daemon reads it.
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+        err = '(no answer within 3 s)'
+    took = time.monotonic() - started
+    for s in idle:
+        s.close()
+    assert proc.returncode == 75 and 'state format 2 is not supported by this release' in err and took < 3, \
+        (proc.returncode, round(took, 2), err[-300:])
+    assert d.proc.poll() is None, 'daemon exited on a state of format 2'
+    d.stop()
+    after = tree(p.state)
+    assert before == after, ('the daemon wrote into a state it cannot read',
+                             {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)})
+    print(f'PASS: with 300 idle clients connected, a new client gets the 75 refusal in {took:.2f}s', flush=True)
+    print('PASS: the daemon on a state of format 2 stays up and answers every request with 75 naming the format; the state is untouched', flush=True)
+
+
+@scenario
+def hygiene_unit_verifies_release(tmp):
+    """The unit's ExecStartPre checks the release against SHA256SUMS: it passes on an intact
+    release and fails on a modified one."""
+    unit = (Path(__file__).resolve().parent / 'deploy/overlayfs-pipeline.service').read_text()
+    prefix = Path(tmp) / 'prefix'
+    pre = [l.split('=', 1)[1] for l in unit.splitlines() if l.startswith('ExecStartPre=') and 'SHA256SUMS' in l]
+    assert len(pre) == 1, f'no ExecStartPre verifying SHA256SUMS in the unit: {pre}'
+    argv = shlex.split(pre[0].lstrip('+-!@:').replace('@PREFIX@', str(prefix)).replace('@NAME@', 'svc'))
+    assert '$' not in pre[0] and '%' not in pre[0], 'systemd would expand $ or % in the command line'
+    release = prefix / 'releases' / 'r1'
+    release.mkdir(parents=True)
+    (release / 'build-snapshotter').write_bytes(b'binary\n')
+    subprocess.run(['sh', '-c', 'sha256sum build-snapshotter > SHA256SUMS'], cwd=release, check=True)
+    (prefix / 'current').symlink_to('releases/r1')
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode == 0, ('intact release refused', r.stdout, r.stderr)
+    (release / 'build-snapshotter').write_bytes(b'modified\n')
+    r = subprocess.run(argv, capture_output=True, text=True)
+    assert r.returncode != 0 and 'refusing to start' in r.stderr and 'does not match its SHA256SUMS' in r.stderr \
+        and 'build-snapshotter: FAILED' in r.stdout + r.stderr, ('a modified release passed the unit check, or silently', r.stdout, r.stderr)
+    print('PASS: the unit starts an intact release and refuses a modified one', flush=True)
+
+
+@scenario
+def hygiene_selftest_missing_binary(tmp):
+    """tests/selftest-worktree-crossuid.sh with no built bs in TREE exits non-zero and names the
+    missing prerequisite, before it creates anything."""
+    tree = Path(tmp) / 'tree'
+    tree.mkdir()
+    (tree / 'worktree.py').write_text('')
+    (tree / 'worktree.py').chmod(0o755)
+    script = Path(__file__).resolve().parent / 'tests/selftest-worktree-crossuid.sh'
+    r = subprocess.run(['bash', script, tree], capture_output=True, text=True,
+                       env=dict(os.environ, XUID_FUSE_LOG=str(Path(tmp) / 'fuse.log')))
+    assert r.returncode != 0 and 'missing prerequisite' in r.stderr and str(tree / 'bs') in r.stderr, \
+        (r.returncode, r.stdout[-300:], r.stderr[-300:])
+    assert 'total=' not in r.stdout, r.stdout[-300:]
+    print(f'PASS: the selftest without a built bs exits {r.returncode}: {r.stderr.strip()}', flush=True)
+
+
+@scenario
+def hygiene_refusal_flood(tmp):
+    """On a state format this release cannot read, the daemon's refusals stay reachable and its descriptors bounded:
+    2000 idle clients hold at most max_clients connections, and out of descriptors (RLIMIT_NOFILE 64) it still
+    answers a new client with 75 and the cause, and stays alive."""
+    p = Pipeline(tmp)
+    (p.state / 'format_version').write_text('2\n')
+
+    def refused_within(d, seconds=3):
+        started = time.monotonic()
+        proc = d.client('status', background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            _, err = proc.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # its pipes travel with its queued request: not waited for
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+            err = f'(no answer within {seconds} s)'
+        took = time.monotonic() - started
+        assert proc.returncode == 75 and 'state format 2 is not supported by this release' in err, (proc.returncode, round(took, 2), err[-300:])
+        return took
+
+    d = Daemon(p, binary)
+    idle = []
+    for _ in range(2000):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(d.control))
+        idle.append(s)
+    time.sleep(0.5)  # the daemon accepts the backlog
+    fds = len(os.listdir(f'/proc/{d.proc.pid}/fd'))
+    took = refused_within(d)
+    assert d.proc.poll() is None, 'daemon died under 2000 idle clients'
+    for s in idle:
+        s.close()
+    d.stop()
+    assert fds <= 256 + 64, f'daemon holds {fds} descriptors under 2000 idle clients (max_clients 256)'
+    print(f'PASS: 2000 idle clients: the daemon holds {fds} descriptors and answers a new client with 75 in {took:.2f}s', flush=True)
+
+    err_path = p.root / 'daemon-nofile.err'
+    with open(err_path, 'w') as err:
+        proc = subprocess.Popen(['/usr/bin/prlimit', '--nofile=64:64', binary, 'daemon', '-config', p.config], stderr=err, env=p.env)
+    servers.append(proc)
+    deadline = time.monotonic() + 5
+    while 'daemon listening' not in err_path.read_text():
+        assert proc.poll() is None and time.monotonic() < deadline, err_path.read_text()[-400:]
+        time.sleep(0.01)
+    d.proc = proc
+    idle = []
+    for _ in range(300):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.setblocking(False)
+        try:
+            s.connect(str(d.control))
+        except BlockingIOError:
+            s.close()
+            continue
+        idle.append(s)
+    time.sleep(0.5)
+    took = refused_within(d)
+    alive = proc.poll() is None
+    for s in idle:
+        s.close()
+    proc.terminate()
+    proc.wait()
+    text = err_path.read_text()
+    assert alive, 'daemon died out of descriptors'
+    assert 'out of descriptors' in text, text[-400:]
+    print(f'PASS: out of descriptors ({len(idle)} idle clients, RLIMIT_NOFILE 64) the daemon answers with 75 in {took:.2f}s and stays alive', flush=True)
 
 
 # Fixtures are directories this harness creates and must reclaim (engine goal

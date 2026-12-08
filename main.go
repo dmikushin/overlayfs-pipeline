@@ -32,6 +32,8 @@ import (
 
 const usage = `usage: build-snapshotter <command> [-config FILE] [flags]
 
+  build-snapshotter -version   print the release commit, build date, state format and whether test hooks are built in
+
 Every command except init reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
 
   init      create a config and its private directories
@@ -123,6 +125,10 @@ func exitCode(err error) int {
 }
 
 func dispatch(ctx context.Context, args []string) (err error) {
+	if len(args) > 0 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version") {
+		printVersion()
+		return nil
+	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "help" || args[0] == "--help" {
 		fmt.Fprint(os.Stderr, usage)
 		if len(args) == 0 {
@@ -230,6 +236,19 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return err
 	}
 	audit := setupLogging(cfg, command)
+	// The daemon migrates an older state at its start, or serves refusals;
+	// every other command needs the state in this release's format.
+	if command != "daemon" {
+		if found, ferr := checkStateFormat(cfg); ferr != nil {
+			if command == "status" {
+				commit, _ := releaseID()
+				fmt.Fprintf(clientStdout, "release=%s\nstate_format_version=%d\nstate_format_supported=%d\nstate_format_error=%s\n",
+					commit, found, stateFormatVersion, ferr)
+			}
+			audit.Close()
+			return ferr
+		}
+	}
 	defer func() {
 		// The final error goes to the audit log before it is closed: refusals
 		// (exit 75) and failures were otherwise visible only on the caller's
@@ -446,7 +465,7 @@ func (b backend) repairWorkdirs() {
 // without).
 func (b backend) Remove(ctx context.Context, key string) error {
 	// Tests only: a slow (or hung) removal RPC.
-	if os.Getenv(testFaultEnv) == "slow-remove" {
+	if testHook("FAULT") == "slow-remove" {
 		time.Sleep(time.Second)
 	}
 	if mounts, err := b.Snapshotter.Mounts(ctx, key); err == nil {
@@ -754,7 +773,7 @@ func buildExecGate(args []string) error {
 // descriptor marked close-on-exec (all of them above stderr, set above).
 func leaveOldNamespace(child, gate int) error {
 	// Test hook: a slow join (as under load), so the order is what decides.
-	if ms, err := strconv.Atoi(os.Getenv("BUILD_SNAPSHOTTER_TEST_JOIN_DELAY_MS")); err == nil {
+	if ms, err := strconv.Atoi(testHook("JOIN_DELAY_MS")); err == nil {
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 	// Every descriptor the worker holds into the host tree (the lease: `run`
@@ -769,7 +788,7 @@ func leaveOldNamespace(child, gate int) error {
 // nsenterPath is util-linux nsenter on the host (reached through the
 // minimal root's /usr); a test names another path to see the refusal.
 func nsenterPath() string {
-	if p := os.Getenv("BUILD_SNAPSHOTTER_TEST_NSENTER"); p != "" {
+	if p := testHook("NSENTER"); p != "" {
 		return p
 	}
 	return "/usr/bin/nsenter"

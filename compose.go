@@ -302,7 +302,7 @@ func preparePath(path string) error {
 // at the n-th pass of this process through NAME: it creates
 // DIR/NAME.reached-n and waits for DIR/NAME.go-n.
 func testStep(name string) {
-	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_STEP"), ":")
+	at, dir, ok := strings.Cut(testHook("STEP"), ":")
 	if !ok || at != name {
 		return
 	}
@@ -325,7 +325,7 @@ var stepCount int
 // DIR/NAME.<pid>.reached, while any test pause is configured
 // (BUILD_SNAPSHOTTER_TEST_PAUSE=...:DIR); inert otherwise.
 func testMark(name string) {
-	_, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_PAUSE"), ":")
+	_, dir, ok := strings.Cut(testHook("PAUSE"), ":")
 	if !ok {
 		return
 	}
@@ -336,7 +336,7 @@ func testMark(name string) {
 // creates NAME.reached waits; any other passes at once (a barrier that holds
 // one request inside a section while others run on).
 func testPauseFirst(name string) {
-	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_PAUSE"), ":")
+	at, dir, ok := strings.Cut(testHook("PAUSE"), ":")
 	if !ok || at != name {
 		return
 	}
@@ -354,7 +354,7 @@ func testPauseFirst(name string) {
 }
 
 func testPause(name string) {
-	at, dir, ok := strings.Cut(os.Getenv("BUILD_SNAPSHOTTER_TEST_PAUSE"), ":")
+	at, dir, ok := strings.Cut(testHook("PAUSE"), ":")
 	if !ok || at != name {
 		return
 	}

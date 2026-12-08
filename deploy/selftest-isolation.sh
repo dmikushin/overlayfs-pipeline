@@ -133,7 +133,10 @@ if planted "$src/install.sh" --activate "$prefix" >"$work/install.log" 2>&1; the
     install_ok=1
 else
     install_ok=""
-    "$src/install.sh" --activate "$prefix" >/dev/null 2>&1 || true
+    # The plain retry installs the release the later checks need; its output
+    # is kept, and without a release nothing below can run.
+    "$src/install.sh" --activate "$prefix" 2>&1 | tee "$work/install-retry.log" >&2 ||
+        { say "install.sh failed with and without planted tools ($work/install.log, $work/install-retry.log): no release to test"; exit 1; }
 fi
 layers_dir=/var/lib/$name-layers
 planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot"

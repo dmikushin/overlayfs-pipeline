@@ -78,7 +78,7 @@ func measure(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) (headro
 		if err != nil {
 			return h, fmt.Errorf("space check: read user quota of uid %d on %s (user_quota=%s): %w", os.Getuid(), cfg.Root, cfg.UserQuota, err)
 		}
-		if os.Getenv("BUILD_SNAPSHOTTER_TEST_QUOTA_LIMIT_ZERO") != "" {
+		if testHook("QUOTA_LIMIT_ZERO") != "" {
 			limit = 0 // test hook: the quota as a reboot leaves it on tmpfs
 		}
 		if limit == 0 && cfg.QuotaBytes > 0 {

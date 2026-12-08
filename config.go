@@ -372,6 +372,9 @@ func initPipeline(args []string) error {
 			return fmt.Errorf("init: create log directory: %w", err)
 		}
 	}
+	if err := migrateState(&cfg); err != nil { // a new state: records this release's format
+		return fmt.Errorf("init: %w", err)
+	}
 	// R7: the store's identity, compared by the daemon at every start.
 	if err := writeStoreID(&cfg); err != nil {
 		return fmt.Errorf("init: %w", err)

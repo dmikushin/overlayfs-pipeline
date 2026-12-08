@@ -25,6 +25,11 @@ ExecStartPre=-+/usr/bin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
 # Worktree layers (provision.sh -L): setgid in the clients' group, recreated
 # when on tmpfs; without setgid a client's mount fails with EACCES.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@
+# The release must match the SHA256SUMS install.sh wrote: a release changed
+# after installation is refused here, not started (the daemon execs its
+# children from the same release). The reason is the unit's last log line,
+# so `systemctl status @NAME@` shows it.
+ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS || { echo "@NAME@: refusing to start: release @PREFIX@/current does not match its SHA256SUMS (files listed above); install and activate an intact release" >&2; exit 1; }'
 ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json
 # SIGTERM to the daemon only: it terminates the client commands it runs
 # (cleanup_timeout_seconds each), then systemd kills what is left.

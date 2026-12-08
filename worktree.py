@@ -304,6 +304,8 @@ class Chain:
         at = env.get('WTP_TEST_KILL_AT', '')
         self._kill_at, self._kill_n, self._kill_seen = at.split(':')[0], int((at.split(':') + ['1'])[1]), 0
         self.min_free = int(env.get('WTP_MIN_FREE') or 0)
+        # Set only by a test build of build-snapshotter (a release sends it empty).
+        self.test_free_bytes = env.get('WTP_TEST_FREE_BYTES', '')
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
         self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
@@ -813,7 +815,8 @@ class Chain:
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
-                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state}]
+                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state,
+                 'test_free_bytes': self.test_free_bytes}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -1776,8 +1779,10 @@ class Client:
         st = os.statvfs(self.info['root'])
         free = st.f_bavail * st.f_frsize
         need = int(self.info.get('min_free') or 0)
-        if os.environ.get('OVERLAYFS_PIPELINE_TEST_FREE_BYTES'):
-            free = int(os.environ['OVERLAYFS_PIPELINE_TEST_FREE_BYTES'])
+        # The service decides the test override (a test build's hook file),
+        # never this client's environment.
+        if self.info.get('test_free_bytes'):
+            free = int(self.info['test_free_bytes'])
         if free < need:
             raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
                           'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
@@ -2801,7 +2806,7 @@ class Client:
     def free_bytes(self):
         """Free bytes where new layers and uppers go (the smaller, if they are
         on different filesystems)."""
-        test = os.environ.get('OVERLAYFS_PIPELINE_TEST_FREE_BYTES')
+        test = None if self.standalone else self.info.get('test_free_bytes')
         if test:
             return int(test)
         paths = [self.uppers if not self.standalone else self.legacy_root]

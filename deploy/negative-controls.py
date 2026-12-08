@@ -420,6 +420,16 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # Hygiene slice: no test hooks in a release, a verified release at start, loud selftest prerequisites.
+    'hy_env_not_stripped': ('hooks_release.go', '\t\tif !strings.Contains(name, "_TEST_") {', '\t\tif name != "" || true {', ['go:TestScrubEnvStripsTestVariables']),
+    'hy_checksum_check_removed': ('deploy/overlayfs-pipeline.service', "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --strict -c SHA256SUMS ||", "ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && true ||", ['hygiene_unit_verifies_release']),
+    'hy_selftest_ignores_missing_binary': ('tests/selftest-worktree-crossuid.sh', '    [[ -x $(readlink -f "$f") ]] || die "missing prerequisite', '    [[ -x $(readlink -f "$f") ]] || echo "missing prerequisite', ['hygiene_selftest_missing_binary']),
+    'hy_state_format_bricks': ('daemon.go', '\tif formatErr != nil {\n\t\treturn refuseAll(ctx, cfg, listener, formatErr)', '\tif formatErr != nil {\n\t\treturn formatErr', ['hygiene_identity']),
+    'hy_no_forward_migration': ('identity.go', '\t\tif err := steps[v](cfg); err != nil {', '\t\tif err := error(nil); err != nil {', ['go:TestStateFormatMigration']),
+    'hy_record_before_format_check': ('daemon.go', '\t// An older state is migrated before anything reads it.', '\t_ = writeDaemonRecord(cfg)\n\t// An older state is migrated before anything reads it.', ['hygiene_identity']),
+    'hy_refusals_serialised': ('daemon.go', '\t\tgo func() {\n\t\t\tdefer func() { conn.Close(); <-slots }()', '\t\tfunc() {\n\t\t\tdefer func() { conn.Close(); <-slots }()', ['hygiene_identity']),
+    'hy_refusals_uncapped': ('daemon.go', '\tslots := make(chan struct{}, cfg.MaxClients)\n\tfor {', '\tslots := make(chan struct{}, 1<<20)\n\tfor {', ['hygiene_refusal_flood']),
+    'hy_no_spare_descriptor': ('daemon.go', '\tspare, _ := os.Open("/dev/null")\n\tvar lastLog', '\tvar spare *os.File\n\tvar lastLog', ['hygiene_refusal_flood']),
 }
 
 
@@ -451,7 +461,7 @@ def run(name, work, src, binary_dir):
     subprocess.run(f'git init -q . && git add -A && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
     log = work / f'{name}.log'
     with open(log, 'w') as out:
-        build = subprocess.run(['go', 'build', '-o', tree / 'bs', '.'], cwd=tree, stdout=out, stderr=out,
+        build = subprocess.run(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', '.'], cwd=tree, stdout=out, stderr=out,
                                env=dict(os.environ, GO111MODULE='on'))
         if build.returncode:
             return name, 'ERROR', f'build failed, see {log}'
