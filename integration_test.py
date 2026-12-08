@@ -8356,7 +8356,22 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'restore': 'review_r7_restore_state_persists',
                 'daemon-purge': 'review_r4_daemon_kill_points', 'daemon-project': 'review_r4_project_kill_points',
                 'daemon-up-existing': 'review_r4_existing_up_kill_points', 'daemon-store': 'review_r4_store_kill_points',
-                'daemon-pins': 'review_r4_pins_kill_points', 'daemon-rejection': 'review_r4_rejection_and_log_kill_points'}
+                'daemon-pins': 'review_r4_pins_kill_points', 'daemon-rejection': 'review_r4_rejection_and_log_kill_points',
+                'client-create': 'review_r4_client_kill_points',
+                'client-remove': 'review_r4_client_kill_points',
+                'client-rechain': 'review_r4_client_kill_points',
+                'client-undelete': 'review_r4_client_kill_points',
+                'client-reap': 'review_r4_client_kill_points',
+                'client-trash': 'review_r4_client_kill_points',
+                'client-rollback': 'review_r4_import_kill_points',
+                'client-commit': 'review_r4_import_kill_points',
+                'client-unimport': 'review_r4_import_kill_points',
+                'client-reclaim': 'review_r4_import_kill_points',
+                'client-settle': 'review_r4_client_settle_kills',
+                'client-orphan-discard': 'review_r4_client_settle_kills',
+                'client-fuse-selftest': 'review_r4_client_settle_kills',
+                'client-stray': 'review_r4_client_settle_kills',
+                'client-recover': 'review_r4_client_settle_kills'}
 
 
 def journal_points():
@@ -8422,6 +8437,9 @@ def source_kill_hooks():
         hooks.setdefault((env, point), set()).add(site)
 
     def visit(node, site):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'kill_at' and node.args \
+                and isinstance(node.args[0], ast.Constant):
+            add('WT_TEST_KILL_AT', node.args[0].value, site)  # slice r4-client (CLIENT_KILL_POINTS)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             args = [a.value for a in node.args if isinstance(a, ast.Constant)]
             if node.func.attr == 'kill_point' and args:
@@ -12606,6 +12624,383 @@ def harness_fixture_guard(tmp):
     # that it is gone, with its mount, is the property.
     assert r.returncode == 0 and not stale.exists(), (r.stdout[-300:], stale.exists())
     print('PASS: a fixture whose owner is gone (with a mount) is swept at the start of the next run', flush=True)
+
+
+def r4_auto_passes(f):
+    """The only recovery R4 admits: the daemon restarted (its start and
+    first maintenance round), one mount-watcher pass, one reaper pass.  No
+    `worktree recover`, no remove by hand."""
+    f.d.proc.kill()
+    f.d.proc.wait()
+    f.d = Daemon(f.p, f.bs)
+    passes = []
+    for args in (('reap', '--mounts-only', '--apply'), ('reap', '--apply')):
+        r = f.wt(*args, check=False)
+        passes.append((args[1], r.returncode, r.stdout[-600:], r.stderr[-600:]))
+    return passes
+
+
+def r4_records(f, name):
+    return sorted(p.name for p in f.uppers.glob(f'{name}.*.json'))
+
+
+def r4_terminal(f, name, passes):
+    """'removed' or 'present', asserting the whole of it; never a ghost."""
+    reg = {e['name']: e for e in f.chain('list')}
+    assert f'{name}.rechain' not in reg, (name, 'a held .rechain survived', passes)
+    assert not r4_records(f, name), (name, r4_records(f, name), passes)
+    gitwt = f.git(f.user, 'worktree', 'list', '--porcelain')
+    if not (f.uppers / name).exists():
+        assert name not in reg, (name, 'ghost registration pins', reg.get(name), passes)
+        assert not f.path(name).exists() or not os.listdir(f.path(name)), (name, os.listdir(f.path(name)))
+        assert str(f.path(name)) not in gitwt, (name, gitwt)
+        # The name can be created again (and is cleaned up again).
+        f.wt('create', name)
+        assert f.status(name)['health'] == 'ok'
+        f.wt('remove', name, '--discard')
+        assert name not in {e['name'] for e in f.chain('list')} and not (f.uppers / name).exists()
+        return 'removed'
+    st = f.status(name)
+    assert st['health'] == 'ok', (name, st, passes)
+    assert name in reg and reg[name]['chain'] == st['chain'], (name, reg.get(name), st['chain'])
+    assert (f.path(name) / 'top.txt').read_text() == 'top\n'
+    return 'present'
+
+
+def r4_killed(r, point):
+    assert r.returncode < 0, (point, 'not killed', r.returncode, r.stdout[-300:], r.stderr[-300:])
+
+
+@scenario
+def review_r4_client_kill_points(tmp):
+    """R4 for the client lifecycle: create, remove, rechain (name switch), undelete, the reaper's frozen view and trash expiry, each SIGKILLed at every point of its CLIENT_KILL_POINTS family, end after only the automatic passes (daemon restart, one mount-watcher round, one reaper round) in one terminal state: fully removed and unregistered (the name can be created again) or fully present and usable; never a ghost registration or a held .rechain."""
+    # The exported client-* families this scenario kills at are worktree.py's CLIENT_KILL_POINTS (KILL_DRIVERS).
+    assert kill_points('client-create') == list(_wtmod().CLIENT_KILL_POINTS['create']), 'create'
+    assert kill_points('client-remove') == list(_wtmod().CLIENT_KILL_POINTS['remove']), 'remove'
+    assert kill_points('client-rechain') == list(_wtmod().CLIENT_KILL_POINTS['rechain']), 'rechain'
+    assert kill_points('client-undelete') == list(_wtmod().CLIENT_KILL_POINTS['undelete']), 'undelete'
+    assert kill_points('client-reap') == list(_wtmod().CLIENT_KILL_POINTS['reap']), 'reap'
+    assert kill_points('client-trash') == list(_wtmod().CLIENT_KILL_POINTS['trash']), 'trash'
+    wt = _wtmod()
+    exported = {}
+    for line in subprocess.run([binary, 'journal-points'], capture_output=True, text=True, check=True).stdout.splitlines():
+        fam, point, env, _ = line.split('\t')
+        if fam.startswith('client-'):
+            exported.setdefault(fam[len('client-'):], []).append(point)
+    assert exported == {k: list(v) for k, v in wt.CLIENT_KILL_POINTS.items()}, exported
+    covered = set()
+    f = WorktreeFixture(tmp)
+    try:
+        for i, point in enumerate(wt.CLIENT_KILL_POINTS['create']):
+            n = f'c{i}'
+            r4_killed(f.wt('create', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            got = r4_terminal(f, n, r4_auto_passes(f))
+            assert got == 'removed', (point, got)
+            covered.add(point)
+            print(f'PASS: create killed at {point}: the automatic passes undo it; the name is created again', flush=True)
+        for i, point in enumerate(wt.CLIENT_KILL_POINTS['remove']):
+            n = f'r{i}'
+            f.wt('create', n)
+            r4_killed(f.wt('remove', n, '--discard', env={'WT_TEST_KILL_AT': point}, check=False), point)
+            got = r4_terminal(f, n, r4_auto_passes(f))
+            assert got == 'removed', (point, got)
+            covered.add(point)
+            print(f'PASS: remove killed at {point}: the automatic passes complete it; no registration pins its chain', flush=True)
+        # Decided without --discard, then work appears before the passes: kept.
+        f.wt('create', 'rw')
+        r4_killed(f.wt('remove', 'rw', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False), 'remove-journaled')
+        (f.path('rw') / 'late.txt').write_text('work after the crash\n')
+        assert r4_terminal(f, 'rw', r4_auto_passes(f)) == 'present'
+        assert (f.path('rw') / 'late.txt').read_text() == 'work after the crash\n'
+        f.wt('remove', 'rw', '--discard')
+        print('PASS: remove killed at remove-journaled, work written before the passes: abandoned, the work kept', flush=True)
+        for i, point in enumerate(wt.CLIENT_KILL_POINTS['rechain']):
+            n = f'h{i}'
+            f.wt('create', n)
+            # Over 5% of the base: compaction gives a new base to rechain onto.
+            f.publish(lambda u: (u / f'h{i}.bin').write_bytes(os.urandom(2 << 20)), f'h{i}')
+            assert f.chain('compact')[0]['compacted'], point
+            r4_killed(f.wt('remount', n, '--rechain', env={'WT_TEST_KILL_AT': point}, check=False), point)
+            # Held while the passes run: the reaper's own rechain (which
+            # needs it unheld) cannot mask what settle left.
+            holder = subprocess.Popen(['sleep', '600'], cwd=f.path(n))
+            try:
+                got = r4_terminal(f, n, r4_auto_passes(f))
+                assert got == 'present', (point, got)
+                lowers = json.loads((f.uppers / n / 'meta.json').read_text())['lowers']
+                assert wt.Client.mounted_lowers(str(f.path(n))) == lowers, (point, 'mount and meta disagree')
+            finally:
+                holder.kill()
+                holder.wait()
+            f.wt('remove', n, '--discard')
+            covered.add(point)
+            print(f'PASS: rechain killed at {point}: one chain, meta, registry and mount agree; nothing held', flush=True)
+        f.wt('create', 'u')
+        payload = os.urandom(3 << 20)
+        for i, point in enumerate(wt.CLIENT_KILL_POINTS['undelete']):
+            (f.path('u') / f'big{i}.bin').write_bytes(payload)
+            os.remove(f.path('u') / f'big{i}.bin')
+            r4_killed(f.wt('undelete', 'u', f'big{i}.bin', env={'WT_TEST_KILL_AT': point}, check=False), point)
+            assert r4_terminal(f, 'u', r4_auto_passes(f)) == 'present'
+            assert (f.path('u') / f'big{i}.bin').read_bytes() == payload, (point, (f.path('u') / f'big{i}.bin').stat().st_size)
+            covered.add(point)
+            print(f'PASS: undelete killed at {point}: the automatic passes complete the file from the trash', flush=True)
+        f.wt('remove', 'u', '--discard')
+    finally:
+        f.finish()
+    # The reaper's own removals and trash expiry: idle worktrees are reaped.
+    tmp2 = Path(tmp) / 'idle'
+    tmp2.mkdir()
+    f = WorktreeFixture(tmp2, yml_extra='  idle_reap_hours: 0.0001\n  trash_hours: 0.00001\n')
+    try:
+        f.wt('create', 'v')
+        time.sleep(0.5)
+        r = f.wt('reap', '--apply', env={'WT_TEST_KILL_AT': 'reaping-view'}, check=False)
+        r4_killed(r, 'reaping-view')
+        got = r4_terminal(f, 'v', r4_auto_passes(f))
+        assert not list(f.uppers.glob('*.view')), list(f.uppers.glob('*.view'))
+        assert not fixture_guard.mounts_under(str(f.uppers)), fixture_guard.mounts_under(str(f.uppers))
+        covered.add('reaping-view')
+        print(f'PASS: reaper killed at reaping-view: the next passes detach its view and end {got}', flush=True)
+        f.wt('create', 't')
+        for k in range(3):
+            (f.path('t') / f'x{k}.txt').write_text(f'{k}\n')
+            os.remove(f.path('t') / f'x{k}.txt')
+        (f.path('t') / 'keep.txt').write_text('work keeps it\n')
+        time.sleep(0.2)
+        r4_killed(f.wt('reap', '--apply', env={'WT_TEST_KILL_AT': 'trash-expiring'}, check=False), 'trash-expiring')
+        assert r4_terminal(f, 't', r4_auto_passes(f)) == 'present'
+        trash = f.uppers / 't/trash'
+        assert not trash.exists() or not os.listdir(trash), os.listdir(trash)
+        covered.add('trash-expiring')
+        print('PASS: reaper killed at trash-expiring: the next pass expires the rest', flush=True)
+    finally:
+        f.finish()
+    mine = {p for fam in ('create', 'remove', 'rechain', 'undelete', 'reap', 'trash') for p in wt.CLIENT_KILL_POINTS[fam]}
+    assert covered == mine, mine - covered
+
+
+@scenario
+def review_r4_import_kill_points(tmp):
+    """R4 for the import family: an import killed at each journaled phase, and rollback, commit, unimport and reclaim killed at each point of their CLIENT_KILL_POINTS families, end after only the automatic passes (no `worktree recover`) in a final journal phase with the worktree mounted and its view and git state unchanged."""
+    # The exported client-* families this scenario kills at are worktree.py's CLIENT_KILL_POINTS (KILL_DRIVERS).
+    assert kill_points('client-rollback') == list(_wtmod().CLIENT_KILL_POINTS['rollback']), 'rollback'
+    assert kill_points('client-commit') == list(_wtmod().CLIENT_KILL_POINTS['commit']), 'commit'
+    assert kill_points('client-unimport') == list(_wtmod().CLIENT_KILL_POINTS['unimport']), 'unimport'
+    assert kill_points('client-reclaim') == list(_wtmod().CLIENT_KILL_POINTS['reclaim']), 'reclaim'
+    wt = _wtmod()
+    covered = set()
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+
+        def final(n, m, before, want, passes):
+            ph = journal_phase(f, n)
+            assert ph in want, (n, ph, want, passes)
+            assert Client_mount_state(m) == 'mounted', (n, passes)
+            assert view_and_git(m) == before, (n, 'view or git state changed')
+            reg = {e['name'] for e in f.chain('list')}
+            if ph == 'committed':
+                assert f.status(n)['health'] == 'ok' and n in reg
+            else:
+                assert n not in reg and not (f.uppers / n).exists(), (n, ph)
+            return ph
+
+        for phase in ('preparing', 'staged', 'detaching', 'frozen', 'mounted'):
+            n = 'i-' + phase
+            m = legacy_m(f, legacy, n)
+            before = view_and_git(m)
+            r4_killed(f.wt('import', str(m), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': phase}, check=False), phase)
+            ph = final(n, m, before, ('committed',) if phase == 'mounted' else ('rolled-back',), r4_auto_passes(f))
+            print(f'PASS: import killed at {phase}: the automatic passes end it {ph}', flush=True)
+        for point in wt.CLIENT_KILL_POINTS['rollback']:
+            n = 'rb-' + point.split('-', 1)[1]
+            m = legacy_m(f, legacy, n)
+            before = view_and_git(m)
+            r4_killed(f.wt('import', str(m), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': 'frozen'}, check=False), 'frozen')
+            # The watcher's own rollback is killed too.
+            r4_killed(f.wt('reap', '--mounts-only', '--apply', env={'WT_TEST_KILL_AT': point}, check=False), point)
+            final(n, m, before, ('rolled-back',), r4_auto_passes(f))
+            covered.add(point)
+            print(f'PASS: rollback killed at {point}: the next passes finish it', flush=True)
+        for point in wt.CLIENT_KILL_POINTS['commit']:
+            n = 'cm-' + point.split('-', 1)[1]
+            m = legacy_m(f, legacy, n)
+            before = view_and_git(m)
+            r4_killed(f.wt('import', str(m), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': point}, check=False), point)
+            final(n, m, before, ('committed',), r4_auto_passes(f))
+            assert (f.tmp / f'oldupper/{n}/meta.imported.json').exists()
+            covered.add(point)
+            print(f'PASS: commit killed at {point}: the automatic passes complete it', flush=True)
+        for point in ('unimporting', 'unimport-frozen', 'unimport-mounting') + wt.CLIENT_KILL_POINTS['unimport']:
+            n = 'ui-' + point
+            m = legacy_m(f, legacy, n)
+            before = view_and_git(m)
+            f.wt('import', str(m), '--wt-config', str(cfg))
+            r4_killed(f.wt('unimport', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            ph = final(n, m, before, ('committed',) if point == 'unimporting' else ('unimported',), r4_auto_passes(f))
+            assert ph == 'committed' or (f.tmp / f'oldupper/{n}/meta.json').exists()
+            covered.add(point)
+            print(f'PASS: unimport killed at {point}: the automatic passes finish it', flush=True)
+        for point in wt.CLIENT_KILL_POINTS['reclaim']:
+            n = 'rc-' + point.split('-', 1)[1]
+            m = legacy_m(f, legacy, n)
+            before = view_and_git(m)
+            f.wt('import', str(m), '--wt-config', str(cfg))
+            f.wt('import', str(m), '--wt-config', str(cfg), '--confirm')
+            kept = json.loads((f.uppers / f'{n}.import/journal.json').read_text())['old_lower_kept']
+            r4_killed(f.wt('reclaim', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            final(n, m, before, ('committed',), r4_auto_passes(f))
+            j = json.loads((f.uppers / f'{n}.import/journal.json').read_text())
+            assert j.get('reclaimed') and not os.path.exists(kept) and not (f.tmp / f'oldupper/{n}').exists(), j
+            covered.add(point)
+            print(f'PASS: reclaim killed at {point}: the automatic passes finish it', flush=True)
+    finally:
+        f.finish()
+    mine = {p for fam in ('rollback', 'commit', 'unimport', 'reclaim') for p in wt.CLIENT_KILL_POINTS[fam]}
+    assert mine <= covered, mine - covered
+
+
+@scenario
+def review_r4_client_settle_kills(tmp):
+    """R4, second round: the automatic pass itself killed inside its recovery (undo of a create, completion of a remove, settle of a rechain, recover of a lost chain, clear_mountpoint, a parked orphan's discard, the fuse self-test) and then run again ends in one terminal state; a remove whose worktree git cannot check (corrupt index) or that a process holds after the decision keeps the worktree."""
+    # The exported client-* families this scenario kills at are worktree.py's CLIENT_KILL_POINTS (KILL_DRIVERS).
+    assert kill_points('client-settle') == list(_wtmod().CLIENT_KILL_POINTS['settle']), 'settle'
+    assert kill_points('client-orphan-discard') == list(_wtmod().CLIENT_KILL_POINTS['orphan-discard']), 'orphan-discard'
+    assert kill_points('client-fuse-selftest') == list(_wtmod().CLIENT_KILL_POINTS['fuse-selftest']), 'fuse-selftest'
+    assert kill_points('client-stray') == list(_wtmod().CLIENT_KILL_POINTS['stray']), 'stray'
+    assert kill_points('client-recover') == list(_wtmod().CLIENT_KILL_POINTS['recover']), 'recover'
+    wt = _wtmod()
+    f = WorktreeFixture(tmp)
+
+    def killed_pass(point, mounts_only=True):
+        args = ('reap', '--mounts-only', '--apply') if mounts_only else ('reap', '--apply')
+        r4_killed(f.wt(*args, env={'WT_TEST_KILL_AT': point}, check=False), f'pass at {point}')
+
+    try:
+        # Status that git cannot produce is never "clean".
+        f.wt('create', 'sg')
+        r4_killed(f.wt('remove', 'sg', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False), 'remove-journaled')
+        admin = Path(f.git(f.path('sg'), 'rev-parse', '--absolute-git-dir'))
+        good_index = (admin / 'index').read_bytes()
+        (admin / 'index').write_bytes(b'DIRC garbage, not an index')
+        passes = r4_auto_passes(f)
+        assert (f.uppers / 'sg/upper').is_dir() and Client_mount_state(f.path('sg')) == 'mounted', passes
+        assert r4_records(f, 'sg') == ['sg.removing.json'], (r4_records(f, 'sg'), passes)
+        assert 'could not be checked for work' in passes[0][2], passes
+        (admin / 'index').write_bytes(good_index)
+        assert r4_terminal(f, 'sg', r4_auto_passes(f)) == 'removed'
+        print('PASS: a remove whose worktree git cannot read (corrupt index) is kept and retried; decided once git reads it', flush=True)
+        # A holder that appeared after the decision keeps the worktree.
+        f.wt('create', 'hd')
+        r4_killed(f.wt('remove', 'hd', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False), 'remove-journaled')
+        holder = subprocess.Popen(['sleep', '600'], cwd=f.path('hd'))
+        try:
+            assert r4_terminal(f, 'hd', r4_auto_passes(f)) == 'present'
+            assert os.path.realpath(f'/proc/{holder.pid}/cwd') == str(f.path('hd'))
+        finally:
+            holder.kill()
+            holder.wait()
+        f.wt('remove', 'hd', '--discard')
+        print('PASS: a remove that a process holds after the decision is abandoned; the worktree stays usable', flush=True)
+        # settle killed while it undoes a create.
+        for i, point in enumerate(('create-undo-pruned', 'create-undo-unregistered')):
+            n = f'cu{i}'
+            r4_killed(f.wt('create', n, env={'WT_TEST_KILL_AT': 'create-mounted'}, check=False), 'create-mounted')
+            killed_pass(point)
+            assert r4_terminal(f, n, r4_auto_passes(f)) == 'removed'
+            print(f'PASS: the pass undoing a create killed at {point}: the next passes finish the undo', flush=True)
+        # settle killed while it completes a remove.
+        for i, point in enumerate(('remove-unmounted', 'remove-pruned', 'remove-upper-gone', 'remove-unregistered')):
+            n = f'ru{i}'
+            f.wt('create', n)
+            r4_killed(f.wt('remove', n, '--discard', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False), 'remove-journaled')
+            killed_pass(point)
+            assert r4_terminal(f, n, r4_auto_passes(f)) == 'removed'
+            print(f'PASS: the pass completing a remove killed at {point}: the next passes complete it', flush=True)
+        # settle killed while it settles a rechain (forward, then back).
+        for i, (first, point) in enumerate((('rechain-switched', 'rechain-settle-switched'),
+                                            ('rechain-reserved', 'rechain-settle-released'))):
+            n = f'hs{i}'
+            f.wt('create', n)
+            f.publish(lambda u: (u / f'hs{i}.bin').write_bytes(os.urandom(2 << 20)), f'hs{i}')
+            assert f.chain('compact')[0]['compacted'], point
+            r4_killed(f.wt('remount', n, '--rechain', env={'WT_TEST_KILL_AT': first}, check=False), first)
+            holder = subprocess.Popen(['sleep', '600'], cwd=f.path(n))
+            try:
+                killed_pass(point)
+                assert r4_terminal(f, n, r4_auto_passes(f)) == 'present'
+                lowers = json.loads((f.uppers / n / 'meta.json').read_text())['lowers']
+                assert wt.Client.mounted_lowers(str(f.path(n))) == lowers, (point, 'mount and meta disagree')
+            finally:
+                holder.kill()
+                holder.wait()
+            f.wt('remove', n, '--discard')
+            print(f'PASS: the pass settling a rechain killed at {point}: the next passes agree on one chain', flush=True)
+        # Client.recover of a worktree whose lowers are gone, killed.
+        for i, point in enumerate(wt.CLIENT_KILL_POINTS['recover']):
+            n = f'rv{i}'
+            f.wt('create', n)
+            subprocess.run(['fusermount3', '-u', '-z', f.path(n)], check=True)
+            meta = json.loads((f.uppers / n / 'meta.json').read_text())
+            meta['lowers'] = [str(f.tmp / 'gone-layer')]
+            (f.uppers / n / 'meta.json').write_text(json.dumps(meta))
+            killed_pass(point)
+            assert r4_terminal(f, n, r4_auto_passes(f)) == 'present'
+            f.wt('remove', n, '--discard')
+            print(f'PASS: recover of a lost chain killed at {point}: the next passes remount it on a registered chain', flush=True)
+        # The fuse self-test killed while its probe mount stands.
+        for marker in f.uppers.glob('.fuse-selftest-*'):
+            marker.unlink()
+        r4_killed(f.wt('create', 'st', env={'WT_TEST_KILL_AT': 'fuse-selftest-mounted'}, check=False), 'fuse-selftest-mounted')
+        assert list(f.uppers.glob('.fuse-selftest.*')), 'the kill left no self-test directory'
+        assert r4_terminal(f, 'st', r4_auto_passes(f)) == 'removed'
+        assert not list(f.uppers.glob('.fuse-selftest.*')), list(f.uppers.glob('.fuse-selftest.*'))
+        assert not fixture_guard.mounts_under(str(f.uppers)), fixture_guard.mounts_under(str(f.uppers))
+        print('PASS: fuse self-test killed with its probe mounted: the next pass unmounts and removes it', flush=True)
+        # clear_mountpoint killed between two stray entries (inside the
+        # watcher's rollback of a killed import).
+        cfg, legacy = legacy_fixture(f)
+        m = legacy_m(f, legacy, 'sm')
+        before = view_and_git(m)
+        r4_killed(f.wt('import', str(m), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': 'frozen'}, check=False), 'frozen')
+        assert Client_mount_state(m) != 'mounted'
+        for k in ('s1', 's2'):
+            (m / f'{k}.txt').write_text(f'stray {k}\n')
+        killed_pass('stray-moved')
+        r4_auto_passes(f)
+        assert journal_phase(f, 'sm') == 'rolled-back' and Client_mount_state(m) == 'mounted'
+        assert view_and_git(m) == before, 'view or git state changed'
+        kept = {p.name: p.read_text() for p in f.uppers.glob('sm.stray-*/*')}
+        assert kept == {'s1.txt': 'stray s1\n', 's2.txt': 'stray s2\n'}, kept
+        print('PASS: clear_mountpoint killed between stray entries: the next pass keeps both and restores the mount', flush=True)
+    finally:
+        f.finish()
+    # A parked orphan's discard killed (orphans need the reaper's idle removal).
+    tmp2 = Path(tmp) / 'orphan'
+    tmp2.mkdir()
+    f = WorktreeFixture(tmp2, yml_extra='  idle_reap_hours: 0.0001\n')
+    try:
+        for i, point in enumerate(wt.CLIENT_KILL_POINTS['orphan-discard']):
+            n = f'o{i}'
+            f.wt('create', n)
+            time.sleep(0.5)
+            r4_killed(f.wt('reap', '--apply', env={'WT_TEST_KILL_AT': 'reaping-frozen'}, check=False), 'reaping-frozen')
+            aside = json.loads((f.uppers / f'{n}.reaping.json').read_text())['aside']
+            Path(aside, 'upper/note.txt').write_text('frozen work\n')
+            f.wt('remove', n, '--discard')
+            f.wt('create', n)
+            done = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
+            orphan = os.path.basename(next(e['parked'] for e in done if e['name'] == n and 'parked' in e))
+            r4_killed(f.wt('orphan-discard', orphan, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            # Half-deleted meanwhile: not offered as an orphan to restore from.
+            assert orphan not in f.wt('ls').stdout, (point, 'a half-discarded orphan is listed')
+            r4_terminal(f, n, r4_auto_passes(f))
+            assert not (f.uppers / orphan).exists() and not (f.uppers / f'{orphan}.reaping.json').exists(), list(f.uppers.iterdir())
+            assert orphan not in f.wt('ls').stdout
+            print(f'PASS: orphan-discard killed at {point}: the next pass finishes the discard; the worktree {n} is untouched', flush=True)
+    finally:
+        f.finish()
 
 
 # ------------------------------------------------- hygiene: test hooks, identity, loud prerequisites

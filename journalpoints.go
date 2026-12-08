@@ -89,6 +89,12 @@ func journalPoints() []journalPoint {
 	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
 	add("daemon-rejection", envKill, []string{"train.go:keepRejection"}, "rejection-tmp", "rejection-evicting")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
+	// The client lifecycle (worktree.py CLIENT_KILL_POINTS): each family is
+	// one operation; Client.settle, run by every mount-watcher and reaper
+	// pass, finishes or undoes it.
+	for _, f := range clientKillPoints {
+		add("client-"+f.op, envImport, f.sites, f.points...)
+	}
 	return out
 }
 
@@ -101,4 +107,35 @@ func printJournalPoints(w io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// clientKillPoints mirrors worktree.py CLIENT_KILL_POINTS (the scenario
+// review_r4_client_kill_points checks that both list the same points).
+var clientKillPoints = []struct {
+	op     string
+	sites  []string
+	points []string
+}{
+	// One row per group of points that share their sites, in the order of
+	// the family in CLIENT_KILL_POINTS.
+	{"create", []string{"worktree.py:Client.create"}, []string{"create-journaled", "create-ensured", "create-registered", "create-mounted", "create-meta"}},
+	{"remove", []string{"worktree.py:Client.remove_locked"}, []string{"remove-journaled"}},
+	{"remove", []string{"worktree.py:Client.remove_locked", "worktree.py:Client.settle_remove"}, []string{"remove-unmounted"}},
+	{"remove", []string{"worktree.py:Client.finish_remove"}, []string{"remove-pruned", "remove-upper-gone", "remove-unregistered"}},
+	{"rechain", []string{"worktree.py:Client.rechain"}, []string{"rechain-journaled", "rechain-reserved", "rechain-remounted", "rechain-switched"}},
+	{"rollback", []string{"worktree.py:Client.rollback"}, []string{"rollback-legacy-mounted", "rollback-upper-gone"}},
+	{"commit", []string{"worktree.py:Client.commit"}, []string{"commit-lower-kept", "commit-meta-moved"}},
+	{"unimport", []string{"worktree.py:Client.unimport_finish"}, []string{"unimport-kept"}},
+	{"reclaim", []string{"worktree.py:Client.reclaim"}, []string{"reclaim-marked", "reclaim-partial"}},
+	{"reap", []string{"worktree.py:Client.frozen_unfinished_work"}, []string{"reaping-view"}},
+	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-journaled"}},
+	{"undelete", []string{"worktree.py:Client.copy_rest"}, []string{"undelete-partial"}},
+	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-written"}},
+	{"trash", []string{"worktree.py:Client.expire_trash"}, []string{"trash-expiring"}},
+	{"settle", []string{"worktree.py:Client.undo_create"}, []string{"create-undo-pruned", "create-undo-unregistered"}},
+	{"settle", []string{"worktree.py:Client.settle_rechain"}, []string{"rechain-settle-switched", "rechain-settle-released"}},
+	{"orphan-discard", []string{"worktree.py:Client.discard_orphan_locked"}, []string{"orphan-discard-marked", "orphan-discard-deleted"}},
+	{"fuse-selftest", []string{"worktree.py:Client.fuse_selftest"}, []string{"fuse-selftest-mounted"}},
+	{"stray", []string{"worktree.py:Client.clear_mountpoint"}, []string{"stray-moved"}},
+	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
 }
