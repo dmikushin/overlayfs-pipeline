@@ -933,23 +933,29 @@ def run(name, work, src, binary_dir):
         for scenario in scenarios:
             if STOP.is_set():
                 return name, 'SKIPPED', 'the run stopped on a setup failure'
+            slog = work / f'{name}.{scenario.replace(":", "_")}.log'
             if scenario.startswith('go:'):
                 # A Go unit test of the mutated tree (go:TestName).
-                r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', './cmd/build-snapshotter'], cwd=tree,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, GO111MODULE='on'))
+                with open(slog, 'w') as so:
+                    r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', './cmd/build-snapshotter'], cwd=tree,
+                                       stdout=so, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
             else:
                 # A scenario that hangs under a mutant proves nothing: it is
                 # reported as HUNG (not as held) after SCENARIO_LIMIT seconds.
+                # Output to a file, never a pipe: a daemon a scenario leaves
+                # behind under a mutant keeps a pipe open and the read never ends.
                 try:
-                    r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=tenv, timeout=SCENARIO_LIMIT)
-                except subprocess.TimeoutExpired as e:
-                    out.write(e.stdout.decode(errors='replace') if isinstance(e.stdout, bytes) else (e.stdout or ''))
+                    with open(slog, 'w') as so:
+                        r = subprocess.run([sys.executable, tree / 'integration_test.py', tree / 'bs', '-k', scenario], cwd=tree,
+                                           stdout=so, stderr=subprocess.STDOUT, env=tenv, timeout=SCENARIO_LIMIT)
+                except subprocess.TimeoutExpired:
+                    out.write(slog.read_text(errors='replace'))
                     return name, 'HUNG', f'{scenario} did not end within {SCENARIO_LIMIT} s (log {log})'
-            out.write(r.stdout)
+            text = slog.read_text(errors='replace')
+            out.write(text)
             out.flush()
             if r.returncode:
-                hit = next((sig for sig in SETUP_SIGNATURES if re.search(sig, r.stdout)), None)
+                hit = next((sig for sig in SETUP_SIGNATURES if re.search(sig, text)), None)
                 if hit:
                     STOP.set()
                     return name, 'ERROR', f'setup: {scenario} failed with the setup-failure signature {hit!r}, not at its assertions (log {log})'
