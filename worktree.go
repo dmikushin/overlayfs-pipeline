@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -188,8 +190,22 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 	if failed != "" {
 		cmd.Args = append(cmd.Args, "--failed", failed)
 	}
+	// R5: the FUSE mounts under the worktree root in every mount namespace.
+	// The daemon's maintenance scans before it enters the request
+	// supervisor (whose /proc shows only its own PID namespace) and passes
+	// the file; an operator's direct call scans here. A client's request
+	// gets none: worktree.py then knows only its own namespace's mounts and
+	// treats that as incomplete.
+	if os.Getenv(mountScanEnv) == "" && os.Getenv(peerUIDEnv) == "" {
+		path, err := writeMountScan(filepath.Join(cfg.WorktreeLayers, name), p.file.Worktree.Root)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(path)
+		cmd.Env = append(cmd.Env, mountScanEnv+"="+path)
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", cmd.Env[len(cmd.Env)-1])
+	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", os.Getenv(peerUIDEnv))
 	return cmd.Run()
 }
 
@@ -234,11 +250,176 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
 		"WTP_STORE_LOSSES_FILE="+lossJournalPath(cfg), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
-		"WTP_PEER_PID="+os.Getenv(peerPIDEnv), "WTP_PEER_UID="+uid,
 		// Test builds only: the free space worktree admission and import
 		// planning see (always empty in a release).
-		"WTP_TEST_FREE_BYTES="+testHookFile(cfg, "FREE_BYTES"))
+		"WTP_TEST_FREE_BYTES="+testHookFile(cfg, "FREE_BYTES"),
+		"WTP_PEER_PID="+os.Getenv(peerPIDEnv), "WTP_PEER_UID="+uid)
 	return cmd, nil
+}
+
+const mountScanEnv = "WTP_MOUNT_SCAN"
+
+// fuseMount is one FUSE mount under a worktree root as some mount namespace
+// shows it; Lowers is the lowerdir of the fuse-overlayfs process serving that
+// path, when one is found.
+type fuseMount struct {
+	Mountpoint string   `json:"mountpoint"`
+	UID        int      `json:"uid"`
+	Lowers     []string `json:"lowers,omitempty"`
+}
+
+// scanFuseMounts reads the mountinfo of every mount namespace (one process
+// per namespace, as worktree.py's copies_elsewhere does: a namespace whose
+// ns link is unreadable is told apart by its mountinfo) and returns the FUSE
+// mounts at or below ROOT, with the lowerdir of the fuse-overlayfs serving
+// each path. It must run in the host's PID namespace. complete is false when
+// some namespace may have been missed: /proc hides other users' processes
+// (hidepid), or a process's mountinfo could not be read for any reason other
+// than the process being gone.
+func scanFuseMounts(root string) (_ []fuseMount, complete bool, _ error) {
+	complete = !procHidesPids()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, false, err
+	}
+	seen := map[string]bool{}
+	type key struct {
+		mp  string
+		uid int
+	}
+	found := map[key]bool{}
+	lowers := map[string][]string{}
+	for _, e := range entries {
+		pid := e.Name()
+		if _, err := strconv.Atoi(pid); err != nil {
+			continue
+		}
+		if cmdline, err := os.ReadFile("/proc/" + pid + "/cmdline"); err == nil {
+			if mp, l := fuseOverlayfsArgs(cmdline); mp != "" {
+				lowers[filepath.Clean(mp)] = l
+			}
+		}
+		text, err := os.ReadFile("/proc/" + pid + "/mountinfo")
+		if err != nil {
+			// Gone (ENOENT, ESRCH) or a zombie (EINVAL: it holds no
+			// namespace any more, measured); anything else leaves its
+			// namespace unknown.
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, syscall.EINVAL) {
+				complete = false
+			}
+			continue
+		}
+		ns, err := os.Readlink("/proc/" + pid + "/ns/mnt")
+		if err != nil {
+			ns = string(text)
+		}
+		if seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		for _, line := range strings.Split(string(text), "\n") {
+			f := strings.Fields(line)
+			sep := slices.Index(f, "-")
+			if sep < 5 || sep+3 >= len(f) || !strings.HasPrefix(f[sep+1], "fuse") || f[sep+1] == "fusectl" {
+				continue
+			}
+			mp := unescapeMountinfo(f[4])
+			if mp != root && !strings.HasPrefix(mp, root+"/") {
+				continue
+			}
+			uid := -1
+			for _, opt := range strings.Split(f[sep+3], ",") {
+				if v, ok := strings.CutPrefix(opt, "user_id="); ok {
+					uid, _ = strconv.Atoi(v)
+				}
+			}
+			found[key{mp, uid}] = true
+		}
+	}
+	out := []fuseMount{}
+	for k := range found {
+		out = append(out, fuseMount{Mountpoint: k.mp, UID: k.uid, Lowers: lowers[k.mp]})
+	}
+	slices.SortFunc(out, func(a, b fuseMount) int { return strings.Compare(a.Mountpoint, b.Mountpoint) })
+	return out, complete, nil
+}
+
+// procHidesPids reports whether this process's /proc is mounted with hidepid
+// (any value but 0/off): then other users' processes, and the namespaces only
+// they hold, are not listed at all.
+func procHidesPids() bool {
+	text, err := os.ReadFile("/proc/self/mountinfo")
+	return err != nil || hidepidIn(string(text))
+}
+
+// hidepidIn reports whether mountinfo TEXT mounts /proc with hidepid.
+func hidepidIn(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		f := strings.Fields(line)
+		sep := slices.Index(f, "-")
+		if sep < 5 || sep+3 >= len(f) || f[4] != "/proc" || f[sep+1] != "proc" {
+			continue
+		}
+		for _, opt := range strings.Split(f[sep+3], ",") {
+			if v, ok := strings.CutPrefix(opt, "hidepid="); ok && v != "0" && v != "off" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fuseOverlayfsArgs returns the mountpoint and lowerdir (top first) of a
+// fuse-overlayfs command line, or "" when it is not one.
+func fuseOverlayfsArgs(cmdline []byte) (string, []string) {
+	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	if len(args) < 2 || !strings.HasPrefix(filepath.Base(args[0]), "fuse-overlayfs") {
+		return "", nil
+	}
+	var lowers []string
+	mp := ""
+	for i := 1; i < len(args); i++ {
+		if args[i] == "-o" && i+1 < len(args) {
+			i++
+			for _, opt := range strings.Split(args[i], ",") {
+				if v, ok := strings.CutPrefix(opt, "lowerdir="); ok {
+					lowers = strings.Split(v, ":")
+				}
+			}
+		} else if !strings.HasPrefix(args[i], "-") {
+			mp = args[i]
+		}
+	}
+	return mp, lowers
+}
+
+// writeMountScan writes the scan of ROOT into DIR (the project's layers,
+// which the service owns) and returns the file's path.
+func writeMountScan(dir, root string) (string, error) {
+	mounts, complete, err := scanFuseMounts(filepath.Clean(root))
+	if err != nil {
+		return "", fmt.Errorf("scan FUSE mounts under %s: %w", root, err)
+	}
+	if !complete {
+		logger.Warn("worktree mount scan incomplete (hidepid on /proc, or a mountinfo unreadable): gc removes no chain", "root", root)
+	}
+	data, err := json.Marshal(map[string]any{"complete": complete, "mounts": mounts})
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, ".mount-scan-*.json")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 // flagValue returns the value of -name (or --name) in args, "" when absent.
@@ -341,6 +522,16 @@ func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op 
 		self, "wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)
 	cmd := exec.CommandContext(cctx, self, argv...)
 	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
+	// The mounts of every namespace, scanned here: inside the supervisor
+	// /proc shows only the step's own PID namespace (R5).
+	if p, err := loadProject(cfg, name); err == nil && p.file.Worktree != nil {
+		scan, err := writeMountScan(filepath.Join(cfg.WorktreeLayers, name), p.file.Worktree.Root)
+		if err != nil {
+			return nil, err, false
+		}
+		defer os.Remove(scan)
+		cmd.Env = append(cmd.Env, mountScanEnv+"="+scan)
+	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = cfg.cleanupTimeout() + 5*time.Second
 	// A session of its own: its kill(0) cannot reach the daemon.

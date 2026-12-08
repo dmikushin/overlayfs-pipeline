@@ -205,7 +205,7 @@ MUTANTS = {
     'wt_recover_ignores_orphan': ('worktree.py', "        if admin is None:\n            raise WtError(f'{wt} has no git registration", "        if False:\n            raise WtError(f'{wt} has no git registration", ['worktree_lifecycle']),
     'wt_selftest_subdir_only': ('worktree.py', "for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):", "for d in (os.path.join(root, 'm/d'),):", ['worktree_lifecycle']),
     'wt_no_squash': ('worktree.py', "    if squash:\n", "    if False:\n", ['worktree_squash_foreign_lower']),
-    'wt_gc_ignores_registry': ('worktree.py', "            keep = {e['chain'] for e in reg.values()}", "            keep = set()", ['worktree_gc_and_compaction']),
+    'wt_gc_ignores_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = set()", ['worktree_gc_and_compaction']),
     'wt_no_compaction_by_size': ('worktree.py', "        return base['bytes'] > 0 and deltas > MAX_DELTA_FRACTION * base['bytes']", "        return False", ['worktree_gc_and_compaction']),
     'wt_no_depth_limit': ('worktree.py', "        if len(layers) >= MAX_DEPTH:\n            return True\n", "", ['worktree_gc_and_compaction']),
     'wt_no_recheck_on_handout': ('worktree.py', '            self.verify_view(self.lowers(found[1]), oid, content_paths=[], recorded=self.top_gitlinks(found[1]))\n', '', ['worktree_gc_and_compaction']),
@@ -616,6 +616,13 @@ MUTANTS = {
     'rp4_watch_off': ('daemon.go', '\tstartRegistrationWatch(ctx, cfg)\n', '', ['worktree_reaper_timer']),
     'rp4_stale_at_once': ('worktree.py', "            if e is None or age <= 2 * self.reap_interval:\n", "            if e is None:\n", ['worktree_reaper_timer']),
     'rp5_git_not_hardened': ('worktree.py', "        if args.cmd == 'reap':\n            harden_git_for_reaper()\n", "", ['worktree_reaper_timer']),
+    # R5: the service's in-use record, not the clients' registry.json, decides gc roots.
+    'r5_gc_trusts_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = {e['chain'] for e in self.registry().values()}", ['r5_inuse_record_authority']),
+    'r5_inuse_kept_on_remove': ('worktree.py', "            self.inuse_drop(args.name)\n", "", ['r5_inuse_record_authority']),
+    'r5_inuse_not_rebuilt_at_start': ('worktree.py', "            self.reconcile()\n", "", ['r5_inuse_record_authority']),
+    'r5_gc_ignores_unattributed': ('worktree.py', "                          for mp in self.unattributed(inuse or {}, mounts)]", "                          for mp in []]", ['r5_inuse_record_authority']),
+    'r5_scan_own_process_only': ('worktree.go', "\t\tif _, err := strconv.Atoi(pid); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", "\t\tif pid != strconv.Itoa(os.Getpid()) {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", ['r5_inuse_record_authority']),
+    'r5_reaper_keeps_lost': ('worktree.py', "            out += self.unregister_lost(apply)\n", "", ['r5_stale_registration_unpins']),
 }
 
 
