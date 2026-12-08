@@ -56,8 +56,8 @@ var (
 type requestSchema struct {
 	bools  []string                  // flags without a value
 	values map[string]*regexp.Regexp // flags with a value, and the value's pattern
-	// checks: rules on a value beyond its pattern; a non-empty result is the reason it is refused.
-	checks map[string]func(string) string
+	// check: rules across the parsed flag values (VALS) beyond their patterns.
+	check func(vals map[string]string, seen map[string]bool) error
 	needs  []string                  // flags that must be present
 	// positional checks the arguments after the flags; nil allows none.
 	positional func([]string) error
@@ -122,7 +122,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry}, checks: map[string]func(string) string{"name": worktreeNameProblem}, needs: []string{"project", "op"}},
+		"entry": trashEntry}, bools: []string{"legacy-name"}, check: checkWtchainRequest, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -137,7 +137,7 @@ func checkRequest(argv []string, extra int) error {
 	if allowed := append([]int{}, schema.extra...); !slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {
 		return fmt.Errorf("%s through the control socket takes %v descriptors after stdio, got %d (not allowed)", argv[0], allowed, extra)
 	}
-	seen := map[string]bool{}
+	seen, vals := map[string]bool{}, map[string]string{}
 	args := argv[1:]
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		arg := args[0]
@@ -157,11 +157,7 @@ func checkRequest(argv []string, extra int) error {
 			if len(args) == 0 || !pattern.MatchString(args[0]) {
 				return fmt.Errorf("%s: -%s needs a value matching %s (not allowed otherwise)", argv[0], name, pattern)
 			}
-			if check := schema.checks[name]; check != nil {
-				if why := check(args[0]); why != "" {
-					return fmt.Errorf("%s: -%s %q refused: %s", argv[0], name, args[0], why)
-				}
-			}
+			vals[name] = args[0]
 			args = args[1:]
 		default:
 			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)
@@ -181,6 +177,11 @@ func checkRequest(argv []string, extra int) error {
 			if seen[name] && !seen[other] {
 				return fmt.Errorf("%s: -%s requires -%s (not allowed without it)", argv[0], name, other)
 			}
+		}
+	}
+	if schema.check != nil {
+		if err := schema.check(vals, seen); err != nil {
+			return fmt.Errorf("%s: %w", argv[0], err)
 		}
 	}
 	if schema.fdFlags != nil {

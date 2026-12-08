@@ -9,6 +9,7 @@ directory is removed afterwards. Nothing outside that directory is touched.
 """
 import re
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7080,7 +7081,7 @@ def review_names(tmp):
         for n in ('x.lock', 'a..b', 'x.orphan-1', 'x.reaping.json'):
             for op in ('info', 'ensure', 'register', 'unregister', 'rechain', 'switch'):
                 reply = f.d.raw(['wtchain', '-project', f.name, '-op', op, '-name', n, '-base', f.base])
-                assert reply['exit'] == 2 and f'-name "{n}" refused' in reply['error'], (n, op, reply)
+                assert reply['exit'] == 2 and f'refused: invalid worktree name "{n}"' in reply['error'], (n, op, reply)
         print('PASS: the daemon refuses wtchain -name x.lock, a..b, x.orphan-1, x.reaping.json for every client op', flush=True)
         f.wt('create', 'ok-1.v2_b')
         assert f.status('ok-1.v2_b')['health'] == 'ok'
@@ -7148,46 +7149,69 @@ def review_names_orphan_discard(tmp):
                 (args, r.stdout[-600:])
         assert (f.path(live) / 'top.txt').exists()
         print(f'PASS: reaper passes report {live} as invalid, leave it alone and complete', flush=True)
-        script.write_text(legacy)
-        try:
-            f.wt('remove', live, '--discard', check=False)  # its unregister is refused by the daemon now
-        finally:
-            script.write_text(current)
+        for args in (('recover', live), ('remount', live), ('undelete', live)):
+            r = f.wt(*args, check=False)
+            assert r.returncode != 0 and f'invalid worktree name {live!r}' in r.stdout + r.stderr, (args, r.stdout[-300:], r.stderr[-300:])
+        f.wt('remove', live, '--discard', '--legacy-name')
+        assert live not in {e['name'] for e in f.chain('list')} and not (f.uppers / live).exists()
+        print(f'PASS: recover/remount/undelete refuse {live}; remove --legacy-name removes it', flush=True)
     finally:
         f.finish()
 
 
 @scenario
 def review_names_commit_loss(tmp):
-    """Red-team finding 7: removing a worktree named a..b or x.lock (made by an older client) must not unlock and unmount it and then fail to keep its unsaved commit: the name is refused before anything changes."""
+    """Red-team finding 7 and the owner's ruling of 2026-12-08: a worktree named a..b or x.lock (made by an older client) is refused by remove before anything is unlocked or unmounted; `remove --legacy-name` removes it, audited, keeping its unsaved commit under a sanitized lost ref and dropping its registration; a valid name is removed as before."""
     f = WorktreeFixture(tmp)
     try:
         script = f.bs.parent / 'worktree.py'
         current = script.read_text()
         legacy = _legacy_client(current)
+        registry = f.layers / 'registry.json'
+
+        def lost_refs():
+            return dict(l.split() for l in f.git(f.user, 'for-each-ref', '--format=%(refname) %(objectname)',
+                                                  'refs/overlayfs-pipeline/lost/').splitlines())
         for n in ('a..b', 'x.lock'):
             script.write_text(legacy)
             try:
                 f.wt('create', n)
             finally:
                 script.write_text(current)
+            # Its registration, as the older daemon recorded it.
+            reg = json.loads(registry.read_text()) if registry.exists() else {}
+            chain = f.status(n)['chain']
+            reg[f'{os.getuid()}/{n}'] = {'uid': str(os.getuid()), 'name': n, 'base': f.base, 'chain': chain, 'registered': 'x'}
+            registry.write_text(json.dumps(reg))
             wt = f.path(n)
             f.git(wt, 'commit', '-q', '--allow-empty', '-m', f'unsaved work of {n}')
             head = f.git(wt, 'rev-parse', 'HEAD')
             r = f.wt('remove', n, '--discard', check=False)
             listing = f.git(f.user, 'worktree', 'list', '--porcelain')
             block = next(b for b in listing.split('\n\n') if f'worktree {wt}' in b)
-            lost = f.git(f.user, 'for-each-ref', '--format=%(refname)', 'refs/overlayfs-pipeline/lost/')
             state = dict(rc=r.returncode, stderr=r.stderr.strip()[-300:], locked='locked' in block,
-                         mounted=(wt / 'top.txt').exists(), lost_refs=lost, head_reachable_from_lost=bool(lost))
+                         mounted=(wt / 'top.txt').exists(), lost_refs=lost_refs())
             assert r.returncode != 0 and f'invalid worktree name {n!r}' in r.stderr and state['locked'] and state['mounted'] \
                 and f.git(wt, 'rev-parse', 'HEAD') == head, state
             print(f'PASS: remove {n} refused before unlock/unmount; registration locked, mounted, HEAD {head[:12]} kept', flush=True)
-            script.write_text(legacy)
-            try:
-                f.wt('remove', n, '--discard', check=False)
-            finally:
-                script.write_text(current)
+            f.wt('remove', n, '--discard', '--legacy-name')
+            ref = f'refs/overlayfs-pipeline/lost/{hashlib.sha256(n.encode()).hexdigest()[:12]}/{head[:12]}'
+            assert lost_refs().get(ref) == head, (ref, lost_refs())
+            assert not wt.exists() and not (f.uppers / n).exists() and n not in {e['name'] for e in f.chain('list')}
+            assert f'worktree {wt}' not in f.git(f.user, 'worktree', 'list', '--porcelain')
+            recs = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
+            said = [e for e in recs if e.get('op') == 'legacy-name-remove' and e.get('name') == n]
+            assert len(said) == 1 and said[0]['pid'] > 0 and said[0]['caller_cmdline'] and said[0]['cmdline'], said
+            print(f'PASS: remove {n} --legacy-name: removed and unregistered, audited (pid, cmdline), commit kept as {ref}', flush=True)
+        # A valid name: unchanged, its lost ref under its own name.
+        f.wt('create', 'v1')
+        f.git(f.path('v1'), 'commit', '-q', '--allow-empty', '-m', 'unsaved work of v1')
+        head = f.git(f.path('v1'), 'rev-parse', 'HEAD')
+        f.wt('remove', 'v1', '--discard')
+        assert lost_refs().get(f'refs/overlayfs-pipeline/lost/v1/{head[:12]}') == head, lost_refs()
+        r = f.wt('remove', 'v2', '--legacy-name', check=False)
+        assert r.returncode != 0 and 'no worktree v2' in r.stderr, r.stderr[-300:]
+        print('PASS: a valid name is removed as before (lost ref under its name)', flush=True)
     finally:
         f.finish()
 

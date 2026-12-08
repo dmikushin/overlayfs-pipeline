@@ -237,9 +237,26 @@ func TestWorktreeNameRules(t *testing.T) {
 	}
 	// wtchain refuses before it loads anything, for every op that takes -name.
 	for _, op := range []string{"info", "ensure", "register", "unregister", "rechain", "switch", "event", "recover"} {
-		err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, "trash-evicted", "", "")
+		err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, false, "trash-evicted", "", "")
 		if err == nil || !strings.Contains(err.Error(), "invalid worktree name") {
 			t.Errorf("wtchain -op %s -name x.lock: %v", op, err)
+		}
+		// -legacy-name opens unregister only (the owner's ruling of 2026-12-08).
+		req := []string{"wtchain", "-project", "p", "-op", op, "-name", "x.lock", "-legacy-name"}
+		if err := checkRequest(req, 0); (err == nil) != (op == "unregister") {
+			t.Errorf("checkRequest %v: %v", req, err)
+		}
+		if op != "unregister" {
+			if err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, true, "trash-evicted", "", ""); err == nil ||
+				!strings.Contains(err.Error(), "-legacy-name is accepted only with -op unregister") {
+				t.Errorf("wtchain -op %s -legacy-name: %v", op, err)
+			}
+		}
+	}
+	// Even with -legacy-name the pattern holds: no separators, no leading dot.
+	for _, n := range []string{"../x", ".x", "a/b", ""} {
+		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "unregister", "-name", n, "-legacy-name"}, 0); err == nil {
+			t.Errorf("-legacy-name accepted -name %q", n)
 		}
 	}
 }

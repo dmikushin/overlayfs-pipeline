@@ -115,6 +115,15 @@ def name_problem(name, _seen={}):
     return why
 
 
+def lost_ref_dir(name):
+    """refs/overlayfs-pipeline/lost/<component>: the name itself when it is
+    valid; for a legacy name the rules refuse (removed with --legacy-name),
+    the first 12 hex of its sha256, which check-ref-format always accepts, so
+    the update-ref that keeps its commits cannot fail after the unlock."""
+    part = name if name_problem(name) is None else hashlib.sha256(name.encode()).hexdigest()[:12]
+    return f'refs/overlayfs-pipeline/lost/{part}'
+
+
 def check_name(name):
     why = name_problem(name)
     if why:
@@ -144,6 +153,15 @@ def proc_start(pid):
         with open(f'/proc/{pid}/stat') as f:
             return int(f.read().rsplit(')', 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_cmdline(pid):
+    """Command line of process PID as a list, or None if gone."""
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return [a.decode(errors='replace') for a in f.read().split(b'\0') if a]
+    except OSError:
         return None
 
 
@@ -1373,8 +1391,8 @@ class Client:
         self._held = {}
 
     # -- infrastructure
-    def svc(self, op, **kw):
-        cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op]
+    def svc(self, op, flags=(), **kw):
+        cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op, *flags]
         for k, v in kw.items():
             if v:
                 cmd += [f'-{k}', v]
@@ -1821,8 +1839,21 @@ class Client:
             raise Refusal(f'{self.info["root"]} has {free} bytes free, under min_free_bytes {need}: no new worktree '
                           'now; free space with `build-snapshotter worktree reap --apply` or `worktree remove NAME`')
 
-    @holding_name_lock(60)
-    def remove(self, name, discard=False):
+    def remove(self, name, discard=False, legacy_name=False):
+        """LEGACY_NAME (--legacy-name, the owner's ruling of 2026-12-08): a
+        worktree an older client created under a name the rules now refuse
+        stays removable, audited with the caller's pid and command line."""
+        legacy = bool(legacy_name and name_problem(name))
+        self.name_lock(name, 60, legacy=legacy)
+        try:
+            if legacy:
+                self.audit('legacy-name-remove', name=name, why=name_problem(name), discard=discard, pid=os.getpid(),
+                           cmdline=sys.argv, ppid=os.getppid(), caller_cmdline=proc_cmdline(os.getppid()))
+            return self.remove_locked(name, discard, legacy)
+        finally:
+            self.name_unlock(name)
+
+    def remove_locked(self, name, discard, legacy):
         wt, upper = self.wt_path(name), self.upper_dir(name)
         meta = self.meta(name)
         if meta is None and not os.path.lexists(wt):
@@ -1868,7 +1899,7 @@ class Client:
         shutil.rmtree(upper, ignore_errors=True)
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
-        self.svc('unregister', name=name)
+        self.svc('unregister', flags=['-legacy-name'] if legacy else [], name=name)
         self.audit('remove', name=name, discard=discard, prior_state=state)
 
     def status(self, name):
@@ -2275,7 +2306,7 @@ class Client:
             if any(subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', c, d],
                                   capture_output=True).returncode == 0 for d in durable):
                 continue
-            ref = f'refs/overlayfs-pipeline/lost/{name}/{c[:12]}'
+            ref = f'{lost_ref_dir(name)}/{c[:12]}'
             self.git('update-ref', ref, c)
             refs.append(ref)
         if refs:
@@ -2581,7 +2612,7 @@ class Client:
         why = name_problem(name)
         if why:
             out.append({'name': name, 'action': None,
-                        'invalid': f'invalid worktree name: {why}; copy its work out and remove it with the client that created it'})
+                        'invalid': f'invalid worktree name: {why}; remove it with `worktree remove {name} --legacy-name`'})
         return bool(why)
 
     def reap_one(self, name, hours, apply):
@@ -3256,12 +3287,16 @@ class Client:
                 os.utime(os.path.join(dest, m.name), ns=(int(ns), int(ns)), follow_symlinks=False)
 
     # -- the import transaction ------------------------------------------
-    def name_lock(self, name, wait=0):
+    def name_lock(self, name, wait=0, legacy=False):
         """The per-worktree lock every state transition holds (create, remove,
         recover, remount, reaper removals, the mount watcher, import,
         unimport). Reentrant within this process. WAIT seconds for it, then
-        refused (exit 75); the returned value goes to name_unlock."""
-        check_name(name)
+        refused (exit 75); the returned value goes to name_unlock. LEGACY
+        (remove --legacy-name only): a name an older client created that the
+        rules now refuse is accepted if it still matches the pattern (no
+        separator, no leading dot), so the lock file stays inside the uppers."""
+        if not (legacy and NAME_RE.match(name)):
+            check_name(name)
         if name in self._held:
             self._held[name][1] += 1
             return name
@@ -4040,6 +4075,8 @@ def client_main(argv):
     p = sub.add_parser('reclaim'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('create'); p.add_argument('name'); p.add_argument('--base')
     p = sub.add_parser('remove'); p.add_argument('name'); p.add_argument('--discard', action='store_true')
+    p.add_argument('--legacy-name', action='store_true',
+                   help='accept a name an older client created that the name rules now refuse (audited)')
     sub.add_parser('ls')
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
@@ -4084,7 +4121,7 @@ def client_main(argv):
             wt, base, chain = c.create(args.name, args.base)
             print(f'worktree={wt} base={base} chain={chain["chain"]} depth={len(chain["layers"])}')
         elif args.cmd == 'remove':
-            c.remove(args.name, args.discard)
+            c.remove(args.name, args.discard, args.legacy_name)
             print(f'removed {args.name}')
         elif args.cmd in ('ls', 'status'):
             names = [args.name] if getattr(args, 'name', None) else c.names()
@@ -4100,7 +4137,7 @@ def client_main(argv):
                     print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
-                                              f'refs/overlayfs-pipeline/lost/{n}/<oid12>)'}, sort_keys=True))
+                                              f'{lost_ref_dir(n)}/<oid12>)'}, sort_keys=True))
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},

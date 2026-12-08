@@ -428,11 +428,16 @@ MUTANTS = {
     'names_discard_mounted': ('worktree.py', "        if own or self.mount_state(self.wt_path(orphan)) != 'absent':", "        if own:", ['review_names_orphan_discard']),
     'names_discard_unlocked': ('worktree.py', "        self.name_lock(owner, 0)\n        try:\n            self.discard_orphan_locked", "        try:\n            self.discard_orphan_locked", ['review_names_orphan_discard']),
     'names_journal_unchecked': ('worktree.py', "            except (OSError, ValueError, WtError) as err:\n                done.append({'journal': e,", "            except ZeroDivisionError as err:\n                done.append({'journal': e,", ['review_names_journal']),
-    'names_daemon_schema_unchecked': ('daemon.go', 'checks: map[string]func(string) string{"name": worktreeNameProblem}, ', '', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_daemon_schema_unchecked': ('daemon.go', 'check: checkWtchainRequest, ', '', ['go:TestWorktreeNameRules', 'review_names']),
     'names_daemon_wtchain_unchecked': ('worktree.go', "\tif wtName != \"\" {\n\t\tif why := worktreeNameProblem(wtName); why != \"\" {", "\tif false {\n\t\tif why := worktreeNameProblem(wtName); why != \"\" {", ['go:TestWorktreeNameRules']),
     'names_daemon_ref_rules': ('worktree.go', '\tcase strings.Contains(name, ".."):', '\tcase false:', ['go:TestWorktreeNameRules', 'review_names']),
     'names_reaper_lock_invalid': ('worktree.py', "        why = name_problem(name)\n        if why:\n            out.append({'name': name, 'action': None,", "        why = None\n        if why:\n            out.append({'name': name, 'action': None,", ['review_names_orphan_discard']),
     'names_remove_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['review_names_commit_loss']),
+    # Owner's ruling of 2026-12-08: remove --legacy-name.
+    'names_legacy_no_lost_ref': ('worktree.py', "        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted\n        self.keep_unsaved_head(name, wt)", "        test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted\n        if not legacy:\n            self.keep_unsaved_head(name, wt)", ['review_names_commit_loss']),
+    'names_legacy_lost_ref_unsanitized': ('worktree.py', "    part = name if name_problem(name) is None else hashlib.sha256(name.encode()).hexdigest()[:12]", "    part = name", ['review_names_commit_loss']),
+    'names_legacy_any_op': ('worktree.go', '\tcase legacy && op != "unregister":', '\tcase false:', ['go:TestWorktreeNameRules']),
+    'names_legacy_unaudited': ('worktree.py', "            if legacy:\n                self.audit('legacy-name-remove',", "            if False:\n                self.audit('legacy-name-remove',", ['review_names_commit_loss']),
 }
 
 
