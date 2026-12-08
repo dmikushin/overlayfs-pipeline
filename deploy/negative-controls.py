@@ -420,6 +420,17 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # I1: release activation hands the sockets over.
+    'ho_no_sigusr2': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)',
+                      'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)', ['handover_activation']),
+    'ho_install_no_handover': ('install.sh', '    "${sudo[@]}" "$release/build-snapshotter" handover "$prefix" ||', '    true ||', ['handover_activation']),
+    'ho_old_cuts_requests': ('daemon.go', '\t\t\t\tstopBackground()\n\t\t\t\trunning.Wait()', '\t\t\t\tcancel()\n\t\t\t\trunning.Wait()', ['handover_activation']),
+    'ho_listener_file_blocking': ('handover.go', '\treturn os.NewFile(uintptr(fd), name), nil', '\tunix.Close(fd)\n\treturn l.File()', ['handover_activation']),
+    'ho_socket_unlinked': ('daemon.go', '\t\tlistener.SetUnlinkOnClose(false)\n\t\tplugin.SetUnlinkOnClose(false)\n', '', ['handover_activation']),
+    'ho_store_opened_after_stop': ('main.go', '\tcase <-ctx.Done():\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {',
+                                   '\tcase <-make(chan struct{}):\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {', ['handover_activation']),
+    'ho_no_mainpid': ('daemon.go', '\t\tstate = fmt.Sprintf("MAINPID=%d\\nREADY=1", os.Getpid())', '\t\t_ = fmt.Sprintf', ['handover_activation']),
+    'ho_broken_release_taken': ('handover.go', '\t\tif s == "ready" {', '\t\tif true {', ['handover_activation']),
 }
 
 
