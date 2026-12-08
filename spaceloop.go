@@ -262,14 +262,19 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 	l.mu.Lock()
 	past := slices.Clone(l.history[kind+"/"+project])
 	l.mu.Unlock()
-	if len(past) != 0 {
-		if m := slices.Max(past); m > 0 {
-			return m, "measured"
-		}
-	}
 	floor := l.defaultReserve
 	if kind == "worktree" && l.defaultWorktree != 0 {
 		floor = l.defaultWorktree
+	}
+	// The default is a floor, never undercut by a measurement: shmem + anon
+	// is polled (every 200 ms), so a short job's peak can be missed, and a
+	// job of the same kind may do more next time (measured: an exec measured
+	// at 15 MiB reserved 30 MiB, and the next exec of the project, a tar
+	// export, was OOM-killed at memory.max = 59 MiB).
+	if len(past) != 0 {
+		if m := slices.Max(past); m > floor {
+			return m, "measured"
+		}
 	}
 	if w := l.warm(kind, project); w > floor {
 		return w, "warm tree"

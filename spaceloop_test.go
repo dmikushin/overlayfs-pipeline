@@ -106,6 +106,7 @@ func TestSpaceReservationRefuses(t *testing.T) {
 	if !strings.Contains(strings.Join(order, ","), "worktrees") {
 		t.Fatalf("refused before reclaim ran every step: %v", order)
 	}
+	l.defaultReserve = 15 * mib // a floor below what was measured
 	l.finish(j1, 10*mib)
 	l.finish(j2, 20*mib)
 	j, err := l.admit(ctx, "exec", "p", "")
@@ -416,5 +417,18 @@ func TestJobCgroupAccounting(t *testing.T) {
 	}
 	if !exceeded(1, 3, 0) || !exceeded(137, 0, 2) || exceeded(1, 0, 0) {
 		t.Fatal("exceeded: a failed charge or a kill must name the reservation; a plain failure must not")
+	}
+}
+
+// A measurement below the default never lowers the reservation under it.
+func TestSpaceDefaultIsFloor(t *testing.T) {
+	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	l.defaultReserve = 64 * mib
+	j, _ := l.admit(context.Background(), "exec", "p", "")
+	l.finish(j, 15*mib)
+	if r, basis := l.reservation("exec", "p"); r != 64*mib || basis != "default" {
+		t.Fatalf("after measuring 15 MiB the reservation is %d (%s), want the 64 MiB floor", r, basis)
 	}
 }

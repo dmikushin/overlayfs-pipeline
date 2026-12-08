@@ -7926,6 +7926,8 @@ def spaceloop_reclaim_idle(tmp):
         wait_for(lambda: fs.free() >= fs.high, f'free stayed {fs.free()} < HIGH {fs.high} with no build arriving', 30)
         print(f'PASS: free {free} < LOW {fs.low} rose to {fs.free()} >= HIGH {fs.high} in {time.monotonic() - t0:.1f} s, no build arrived', flush=True)
         assert 'junk1' not in f.p.names()
+        # The audit log is written asynchronously: wait for the step records.
+        wait_for(lambda: audit_lines(f, 'reclaim finished'), 'no reclaim finished record', 15)
         steps = [r['step'] for r in audit_lines(f, 'reclaim step')]
         assert steps and steps[0] == 'garbage' and 'worktrees' not in steps, steps
         print(f'PASS: reclaim ran {steps} and stopped at HIGH', flush=True)
@@ -7938,20 +7940,20 @@ def spaceloop_reclaim_idle(tmp):
 def spaceloop_outside_writer(tmp):
     """B3: an outside writer fills the filesystem: a new exec is refused (75) with the measured numbers and the largest
     consumer named, while the admitted exec's reservation stays writable."""
-    fs = SmallFS(tmp, '1g')
+    fs = SmallFS(tmp, '2g')
     try:
-        f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
+        f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=96 << 20)
         io = f.io()
-        # A first exec writes 30 MiB: its cgroup's memory.peak becomes the reservation of the next.
-        good(f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 30M /dev/zero > big'))
+        # A first exec writes 80 MiB (with its processes' ~90 MiB, over the 96 MiB default): its shmem + anon becomes the reservation of the next.
+        good(f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 80M /dev/zero > big'))
         held = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec',
-                          f'touch {io}/held.started; while [ ! -e {io}/held ]; do sleep 0.05; done; head -c 30M /dev/zero > big; echo wrote > {io}/held.done',
+                          f'touch {io}/held.started; while [ ! -e {io}/held ]; do sleep 0.05; done; head -c 80M /dev/zero > big; echo wrote > {io}/held.done',
                           background=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         servers.append(held)
         wait_for(lambda: (io / 'held.started').exists() or held.poll() is not None, 'the held exec did not start', 30)
         assert held.poll() is None, held.communicate()
         jobs = [j for j in (f.p.status()['space']['jobs'] or []) if j['Kind'] == 'exec']
-        assert len(jobs) == 1 and jobs[0]['Basis'] == 'measured' and jobs[0]['Reserve'] >= 30 << 20, jobs
+        assert len(jobs) == 1 and jobs[0]['Basis'] == 'measured' and jobs[0]['Reserve'] > 96 << 20, jobs
         reserve = jobs[0]['Reserve']
         # Room for the held job's 2 x reservation, not for another: free = LOW + E + 3 x reservation.
         free = fs.fill_to(fs.low + fs.e + 3 * reserve)
@@ -7963,7 +7965,7 @@ def spaceloop_outside_writer(tmp):
         (io / 'held').touch()
         out, err = held.communicate(timeout=120)
         assert held.returncode == 0 and (io / 'held.done').exists(), (held.returncode, err[-400:])
-        print('PASS: the admitted exec wrote its 30 MiB reservation after the refusal', flush=True)
+        print('PASS: the admitted exec wrote its 80 MiB after the refusal', flush=True)
         f.d.stop()
     finally:
         fs.umount()
@@ -8059,6 +8061,8 @@ def spaceloop_cache_trim(tmp):
         left = sorted(p.name for p in junk.iterdir())
         assert left == ['e14'], left
         assert (f.io() / 'keep').exists()
+        # The audit log is written asynchronously: wait for the step records.
+        wait_for(lambda: audit_lines(f, 'reclaim finished'), 'no reclaim finished record', 15)
         steps = [r['step'] for r in audit_lines(f, 'reclaim step')]
         assert steps[:2] == ['garbage', 'caches'] and 'worktrees' not in steps, steps
         print(f'PASS: junk cut to {left} (soft_bytes 8M, oldest first), testio kept, steps {steps}', flush=True)
