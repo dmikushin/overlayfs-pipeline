@@ -460,7 +460,7 @@ func (p *project) environ(epoch int) ([]string, error) {
 	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
 		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
 		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
-	// Test builds only: the harness's I/O volume `testio` stays writable in
+	// Test builds only: the harness's I/O volume `testio` stays shared in
 	// verification folders (isolation.go), so its gates can report.
 	if io, ok := l.Caches["testio"]; ok && testHooksBuilt {
 		env = append(env, "OVERLAY_LAND_TEST_IO="+io.Path)

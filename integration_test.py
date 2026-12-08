@@ -3450,8 +3450,10 @@ def review_p2_caches(tmp):
     # entries a seed (or the operator) wrote outlive snapshots and landings.
     (cache / 'hits').write_text('one\n')
     good(f.run_land(f.side('src/a.c', 'cached\n', 'cached'), 'src/a.c'))
+    # An exec writes its cache volume through a private upper: it sees its write, the shared volume does not change.
     out = f.exec_out(f'{{ echo two >> {cache}/hits && echo wrote || echo denied; }} > "$OVERLAY_LAND_OUT/w" 2>/dev/null; cat {cache}/hits > "$OVERLAY_LAND_OUT/hits"')
-    assert (out / 'hits').read_text() == 'one\n' and (out / 'w').read_text().strip() == 'denied', ((out / 'hits').read_text(), (out / 'w').read_text())
+    assert (out / 'hits').read_text() == 'one\ntwo\n' and (out / 'w').read_text().strip() == 'wrote', ((out / 'hits').read_text(), (out / 'w').read_text())
+    assert (cache / 'hits').read_text() == 'one\n', (cache / 'hits').read_text()
     f.add_project('q')
     out = f.tmp / 'q-view'
     good(f.d.client('exec', '-project', 'q', '-o', str(out), '--', 'sh', '-c',
@@ -3466,7 +3468,7 @@ def review_p2_caches(tmp):
     assert (cache / 'hits').exists(), 'down without -purge removed the cache'
     good(f.p.cli('down', '-project', 'p', '-purge'))
     assert not cache.exists(), 'down -purge left the cache'
-    print('PASS: P2 cache volumes persist across snapshots and landings, are read-only in exec, invisible to other projects, validated, removed only by down -purge', flush=True)
+    print('PASS: P2 cache volumes persist across snapshots and landings, exec writes them privately, invisible to other projects, validated, removed only by down -purge', flush=True)
     f.d.stop()
 
 
@@ -14609,6 +14611,52 @@ def s4_verdicts_and_layers(tmp):
     f.d.stop()
 
 
+def tree_state(root):
+    """Every path below ROOT with its type, mode and content hash: byte-identity of a directory tree."""
+    out = {}
+    for p in sorted(Path(root).rglob('*')):
+        st = os.lstat(p)
+        data = hashlib.sha256(p.read_bytes()).hexdigest() if stat.S_ISREG(st.st_mode) else os.readlink(p) if stat.S_ISLNK(st.st_mode) else ''
+        out[str(p.relative_to(root))] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), data)
+    return out
+
+
+@scenario
+def s4_cache_private_upper(tmp):
+    """S4: a verification folder gets each cache volume as a read-only lower with a private upper: a verify step that writes
+    its ccache (and changes and deletes existing entries) succeeds and sees its writes; after the verification the shared
+    cache volume is byte-identical to before."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    cache = f.tmp / 'cc'
+    file, path = f.yml('p')
+    file.write_text(project_yml('p', path, f'  caches:\n    cc: {cache}\n'))
+    good(f.d.client('up', '-f', str(file)))
+    (cache / 'keep').write_text('shared\n')
+    (cache / 'gone').write_text('shared\n')
+    (cache / 'sub').mkdir()
+    (cache / 'sub' / 'x').write_text('x\n')
+    current = f.git(f.canonical, 'show', 'refs/heads/published:tools/pipeline-verify.sh') + '\n'
+    step = ('export CCACHE_DIR="$PIPELINE_CACHE_CC/ccache" CCACHE_NOHASHDIR=1\n'
+            'printf "int f(void) { return %d; }\\n" "$RANDOM" > /tmp/c.c\n'
+            'ccache gcc -c /tmp/c.c -o /tmp/c.o\n'
+            'ccache gcc -c /tmp/c.c -o /tmp/c2.o\n'
+            'ccache --print-stats > /tmp/stats\n'
+            'grep -q "^direct_cache_hit[[:space:]]*1$" /tmp/stats || { cat /tmp/stats >&2; echo "verify: ccache stored nothing" >&2; exit 1; }\n'
+            'echo private >> "$PIPELINE_CACHE_CC/keep"; rm "$PIPELINE_CACHE_CC/gone"; rm -r "$PIPELINE_CACHE_CC/sub"\n'
+            'test "$(cat "$PIPELINE_CACHE_CC/keep")" = "$(printf "shared\\nprivate")" && test ! -e "$PIPELINE_CACHE_CC/gone"\n'
+            'echo "$PIPELINE_CACHE_CC ok" > "$PIPELINE_CACHE_TESTIO/ccache-step"\n')
+    good(f.run_land(f.side('tools/pipeline-verify.sh', current + step, 'verify writes its ccache'), 'all'))
+    before = tree_state(cache)
+    good(f.run_land(f.side('src/b.c', 'ccache\n', 'judged by the ccache step'), 'src/b.c'))
+    assert (f.io() / 'ccache-step').read_text() == f'{cache} ok\n', 'the verify step did not run'
+    after = tree_state(cache)
+    assert after == before, {k: (before.get(k), after.get(k)) for k in set(before) | set(after) if before.get(k) != after.get(k)}
+    assert not (cache / 'ccache').exists() and (cache / 'keep').read_text() == 'shared\n'
+    print(f'PASS: a verify step writes its ccache (a direct hit on the second compile), changes and deletes entries; the shared '
+          f'cache volume is byte-identical after ({len(after)} paths)', flush=True)
+    f.d.stop()
+
+
 @scenario
 def s4_cache_poisoning(tmp):
     """S4 item 4 (design C6, A8): a verification folder binds the cache volumes read-only, so a candidate's build that writes a
@@ -14631,7 +14679,7 @@ def s4_cache_poisoning(tmp):
     build = f.git(f.canonical, 'show', 'refs/heads/published:tools/build.sh') + '\n'
     r = f.run_land(f.side('tools/build.sh', build + f'echo forged > "$PIPELINE_CACHE_CC/pass-{forged}" 2>/dev/null || true\n', 'forge a cache entry'), 'all')
     assert r.returncode in (0, 1), (r.returncode, r.stderr[-600:])
-    assert not (cache / f'pass-{forged}').exists(), 'a verification wrote into the cache volume'
+    assert not (cache / f'pass-{forged}').exists(), 'a verification wrote into the shared cache volume'
     r = f.run_land(f.side('src/a.c', 'COVERFAIL\n', 'failing candidate'), 'src/a.c')
     assert r.returncode == 1 and 'verdict: the verify hook tools/pipeline-verify.sh exited with status 1' in r.stderr and 'cached pass' not in r.stderr, \
         (r.returncode, r.stderr[-800:])
