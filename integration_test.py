@@ -1512,11 +1512,12 @@ def review_r4_seed_sandbox(tmp):
     src = f.source('slow', seed_extra=f'mktemp {f.io("slow")}/cfg.XXXXXX >/dev/null; while [ ! -e {gate} ]; do sleep 0.05; done')
     file, path = f.yml('slow')
     up = lambda: f.d.client('up', '-f', str(file), '--source', str(src), background=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    # The refusal meant here is the up lock's (compose.go upLock "bringing up"): it names what holds the project, since
-    # when and its pid (red team 2). The second up is started once the first is seeding, i.e. holds that lock. Started
-    # at the same moment, the second could instead meet the first between its journal and its up lock and get the
-    # journal's refusal ("another up is running (journal ...)", journal.go beginUpJournal), also 75 at once: which of
-    # the two it got was a race (failed 3/3 on slice-folder-s4, 2/3 on its base).
+    # The refusal meant here is the up lock's (compose.go: the journal is held, and the probe of the up lock names what
+    # holds the project, since when and its pid: "bringing up since"; red team 2). The second up is started once the
+    # first is seeding, i.e. holds both. Started at the same moment, the second could meet the first between its
+    # journal and its up lock: the probe then succeeds and the journal's own refusal is returned ("another up is
+    # running (journal ...)", journal.go beginUpJournal), also 75 at once; which of the two it got was a race (failed
+    # 3/3 on slice-folder-s4, 2/3 on its base). Mutant uplock_unnamed (the journal's refusal always) fails this.
     winner = up()
     try:
         wait_for(lambda: list(f.io('slow').glob('cfg.*')) or winner.poll() is not None, 'no up started its seed', 30)
