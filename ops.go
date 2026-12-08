@@ -57,6 +57,34 @@ var invocationID string
 func setupLogging(cfg *Config, op string) io.Closer {
 	invocation := newID()[:12]
 	invocationID = invocation
+	// One request id per client request: the daemon chooses it and passes
+	// it down; every invocation the request starts (train, phases, nested
+	// commands) records it next to its own invocation id. A command run
+	// without the daemon is its own request.
+	requestID = os.Getenv(requestEnv)
+	topOfRequest := requestID != "" && os.Getenv(requestTopEnv) == ""
+	if requestID == "" {
+		requestID = invocation
+	}
+	// The daemon serves many requests: its records name each one
+	// themselves (handle), not a request of its own.
+	requestAttr := []any{"request", requestID}
+	if op == "daemon" {
+		requestAttr = nil
+	}
+	if topOfRequest {
+		// The first process of a daemon request tells the client its id
+		// and keeps the request's transcript; its descendants do neither.
+		// The id line is written before the transcript exists, so a
+		// request that prints nothing else leaves no transcript file.
+		os.Setenv(requestTopEnv, "1")
+		if os.Getenv(requestQuietEnv) == "" {
+			fmt.Fprintf(clientStderr, "build-snapshotter: request %s (explain: build-snapshotter explain %s)\n", requestID, requestID)
+		}
+		if cfg != nil && cfg.LogFile != "" {
+			requestTranscript = newTranscript(cfg, requestID)
+		}
+	}
 	// The client's copy of the log never blocks the logging caller, which may
 	// hold the maintenance lock or a project's state lock: lines are queued
 	// and written by one goroutine; when the queue is full (a client that
@@ -75,11 +103,11 @@ func setupLogging(cfg *Config, op string) io.Closer {
 			// callers, lock holders included.
 			audit := slog.NewJSONHandler(file, nil)
 			handler = slog.NewMultiHandler(stderr, audit)
-			auditLogger = slog.New(audit).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
+			auditLogger = slog.New(audit).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 			closer = file
 		}
 	}
-	logger = slog.New(handler).With("component", componentName, "op", op, "invocation", invocation, "pid", os.Getpid())
+	logger = slog.New(handler).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 	return closer
 }
 
@@ -87,10 +115,10 @@ func setupLogging(cfg *Config, op string) io.Closer {
 // time under a lock, so the file is bounded by log_max_bytes plus the output
 // of the invocations that opened it before it crossed the limit.
 func openRotating(cfg *Config) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0750); err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(cfg.LogFile+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(cfg.LogFile+".lock", os.O_CREATE|os.O_RDWR, 0640)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +135,17 @@ func openRotating(cfg *Config) (*os.File, error) {
 		}
 		_ = os.Remove(fmt.Sprintf("%s.%d", cfg.LogFile, cfg.LogKeep+1))
 	}
-	return os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	file, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, auditLogMode)
+	if err != nil {
+		return nil, err
+	}
+	// The audit log is the group's (the project's clients) to read:
+	// explain and logs answer from it, and an operator reads it without
+	// sudo. A log created by an older release (0600) is opened up here.
+	if info, err := file.Stat(); err == nil && info.Mode().Perm() != auditLogMode {
+		_ = file.Chmod(auditLogMode)
+	}
+	return file, nil
 }
 
 // flockWithin takes a flock, polling until the deadline. On timeout it names
@@ -317,6 +355,8 @@ type asyncWriter struct {
 	partial  []byte
 	decisive [][]byte
 	closed   bool // set by flush under mu: a later Write queues nothing
+	// transcribe: every complete line also goes to the request's transcript.
+	transcribe bool
 }
 
 const keptLines = 64
@@ -349,6 +389,9 @@ func (w *asyncWriter) Write(p []byte) (int, error) {
 		}
 		line := bytes.Clone(w.partial[:i+1])
 		w.partial = w.partial[i+1:]
+		if w.transcribe {
+			requestTranscript.write(line)
+		}
 		if isDecisive(line) {
 			w.decisive = append(w.decisive, line)
 			if len(w.decisive) > keptLines {
@@ -400,7 +443,7 @@ func (w *asyncWriter) flush() {
 // auditLogger writes to the audit log only (set by setupLogging).
 var auditLogger = slog.New(slog.DiscardHandler)
 
-var clientStderr = newAsyncWriter("the log", os.Stderr, 256)
+var clientStderr = transcribed(newAsyncWriter("the log", os.Stderr, 256))
 
 // clientStdout holds everything a command prints for its client; it is
 // written when the process ends, after every lock is released, so a client
@@ -431,7 +474,12 @@ func (b *lockedBuffer) flush() {
 // verify build among them) to the client without ever blocking the train,
 // which holds a ticket every later landing waits for. It drops and counts
 // only beyond 65536 queued writes.
-var buildOutput = newAsyncWriter("build output", os.Stderr, 65536)
+var buildOutput = transcribed(newAsyncWriter("build output", os.Stderr, 65536))
+
+func transcribed(w *asyncWriter) *asyncWriter {
+	w.transcribe = true
+	return w
+}
 
 // flushClient writes what the client is owed; called when no lock is held.
 // A client that never reads gets flushWait to start reading; then the
@@ -450,6 +498,7 @@ func flushClient() {
 	case <-time.After(flushWait):
 		auditLogger.Warn("client did not read its output; exiting without it", "waited", flushWait)
 	}
+	requestTranscript.close()
 }
 
 const flushWait = 10 * time.Second

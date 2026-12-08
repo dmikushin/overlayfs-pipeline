@@ -1,0 +1,20 @@
+PASS: a rejected landing prints its request id first and in its refusal; explain by id and by commit names outcome and cause
+Traceback (most recent call last):
+  File "/home/marcusmae/scratch/overlayfs-pipeline/wt-explain/integration_test.py", line 7970, in <module>
+    fn(tmp)
+    ~~^^^^^
+  File "/home/marcusmae/scratch/overlayfs-pipeline/wt-explain/integration_test.py", line 6257, in explain_refused_landing
+    assert field(out, 'outcome') == 'refused' and 'bogus' in field(out, 'cause'), out
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: request     582680178f4e
+who         uid 1000 pid 3848001
+when        2026-12-08T02:11:56.103071189+01:00 .. 2026-12-08T02:11:56.103071189+01:00
+command     logs -project -project p -bogus
+phase       admission
+outcome     refused
+cause       logs: -project needs a value matching ^[a-z0-9][a-z0-9-]*$ (not allowed otherwise)
+log         build-snapshotter logs 582680178f4e (1 audit records)
+
+-- explain_refused_landing: FAIL 0.8s
+leaked_mounts=0
+total=1 passed=0 failed=1 fail1=explain_refused_landing

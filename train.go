@@ -395,7 +395,9 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			if kerr != nil {
 				l.log.Error("keeping the rejected candidate's output failed", "error", kerr)
 			}
-			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept)
+			// verify_last_line: the verify's own last word, so explain names
+			// the cause without the kept file.
+			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine())
 			if kept != "" {
 				return fmt.Errorf("%w; verify output kept in %s", verdict, kept)
 			}
@@ -510,6 +512,25 @@ func (b *tailBuffer) tail() ([]byte, int64) {
 		return b.data[over:], b.dropped + over
 	}
 	return b.data, b.dropped
+}
+
+// verifyLastLine returns the last non-empty line the project's verify
+// printed (the engine's own log lines in the same output skipped).
+func (l *lander) verifyLastLine() string {
+	if l.verifyOutput == nil {
+		return ""
+	}
+	l.verifyOutput.mu.Lock()
+	kept, _ := l.verifyOutput.tail()
+	lines := strings.Split(string(kept), "\n")
+	l.verifyOutput.mu.Unlock()
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" && !strings.Contains(line, " component="+componentName+" ") {
+			return line
+		}
+	}
+	return ""
 }
 
 // keepRejection writes the rejected candidate's verification output (its

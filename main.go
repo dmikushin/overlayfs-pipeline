@@ -55,7 +55,8 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   down      close the project's train and release its snapshots: down PROJECT (operator: -project P -purge also deletes it)
   ps        one line per project
   config    print the stored project file: config [PROJECT]
-  logs      audit records about a project: logs [PROJECT]
+  logs      audit records about a project: logs [-project P] (the last 200); logs REQUEST (every record and the transcript of one request)
+  explain   what happened to a request: explain REQUEST|COMMIT (who, when, phase, outcome, cause; a landing's ticket, candidate, base, snapshot)
   land      land one commit on the project's published line: land -project P COMMIT [ARG...] (ARGs go to its verify script)
   exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
   project   print the project's canonical repository and published ref: project -project P
@@ -160,6 +161,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
+	case "explain":
 	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
@@ -247,7 +249,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		audit.Close()
 	}()
 	positional := flags.Args()
-	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "land", "exec"}, command) && len(positional) != 0 {
+	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "land", "exec", "logs", "explain"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
 	switch command {
@@ -276,7 +278,15 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "config":
 		return showConfig(cfg, projectFlag)
 	case "logs":
+		if len(positional) == 1 && projectFlag == "" && requestIDPattern.MatchString(positional[0]) {
+			return logsOfRequest(cfg, positional[0])
+		}
+		if len(positional) != 0 {
+			return usageError{errors.New("logs takes -project P (its last 200 records) or one request id (all its records and its transcript)")}
+		}
 		return logs(cfg, projectFlag)
+	case "explain":
+		return explain(cfg, positional)
 	case "head":
 		head, err := readHead(cfg.State)
 		if err == nil {

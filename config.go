@@ -368,7 +368,8 @@ func initPipeline(args []string) error {
 		return fmt.Errorf("init: view %s must be an empty directory (err=%v)", cfg.View, err)
 	}
 	if cfg.LogFile != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0700); err != nil {
+		// 0750: the group (the clients) reads the audit log (explain, logs).
+		if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0750); err != nil {
 			return fmt.Errorf("init: create log directory: %w", err)
 		}
 	}

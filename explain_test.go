@@ -1,0 +1,70 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func records(t *testing.T, lines ...string) []auditRecord {
+	var out []auditRecord
+	for _, l := range lines {
+		var f map[string]any
+		if err := json.Unmarshal([]byte(l), &f); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, auditRecord{raw: l, fields: f})
+	}
+	return out
+}
+
+// A rejected landing: the cause is the verify's verdict and last line, not
+// the relayed exit statuses every process of the request repeats.
+func TestSummarizeRejected(t *testing.T) {
+	s := summarize("abcdefabcdef", records(t,
+		`{"time":"t1","msg":"client request started","op":"daemon","request":"abcdefabcdef","peer_uid":1000,"peer_pid":7,"argv":["land","-project","p"]}`,
+		`{"time":"t2","msg":"attempt","op":"train","invocation":"i1","train":"p","ticket":3,"n":1,"base":"b"}`,
+		`{"time":"t3","level":"WARN","msg":"rejected","op":"train","invocation":"i1","train":"p","ticket":3,"base":"b","candidate":"c","error":"exit status 1","verify_last_line":"cover: no"}`,
+		`{"time":"t4","level":"ERROR","msg":"exit status 1","op":"land","invocation":"i2"}`,
+		`{"time":"t5","msg":"client request finished","op":"daemon","request":"abcdefabcdef","exit":1}`))
+	if s.outcome != "rejected (exit 1)" || s.cause != "verify failed (exit status 1): cover: no" || s.ticket != "3" ||
+		s.candidate != "c" || s.who != "uid 1000 pid 7" || s.phase != "verify" {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestSummarizeUnfinished(t *testing.T) {
+	s := summarize("abcdefabcdef", records(t, `{"time":"t1","msg":"client request started","op":"daemon"}`))
+	if !strings.HasPrefix(s.outcome, "unfinished") {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// Transcripts stay within the byte bound and the file-count bound.
+func TestPruneTranscripts(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{LogFile: filepath.Join(dir, "audit.jsonl"), LogMaxBytes: 100, LogKeep: 2}
+	if err := os.MkdirAll(requestsDir(cfg), 0750); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		os.WriteFile(filepath.Join(requestsDir(cfg), fmt.Sprintf("%012d.log", i)), make([]byte, 60), 0640)
+	}
+	pruneTranscripts(cfg)
+	left, _ := os.ReadDir(requestsDir(cfg))
+	if len(left) != 3 {
+		t.Fatalf("byte bound 200: %d files of 60 bytes left, want 3", len(left))
+	}
+	cfg.LogMaxBytes = 1 << 30
+	for i := 0; i < maxTranscripts+3; i++ {
+		os.WriteFile(filepath.Join(requestsDir(cfg), fmt.Sprintf("x%011d.log", i)), nil, 0640)
+	}
+	pruneTranscripts(cfg)
+	left, _ = os.ReadDir(requestsDir(cfg))
+	if len(left) != maxTranscripts-1 {
+		t.Fatalf("count bound: %d files left, want %d", len(left), maxTranscripts-1)
+	}
+}

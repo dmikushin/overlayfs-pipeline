@@ -6201,6 +6201,98 @@ def verify_log_kept_for_rejection(tmp):
     f.d.stop()
 
 
+# ------------------------------------------------- one request id; explain and logs of one request (I2)
+REQUEST_LINE = re.compile(r'build-snapshotter: request ([0-9a-f]{12})')
+
+
+def request_id(stderr):
+    """The request id the daemon's request printed to its client first."""
+    m = REQUEST_LINE.search(stderr)
+    assert m, f'no request id on the client\'s stderr: {stderr[-600:]}'
+    return m.group(1)
+
+
+def explained(f, key):
+    out = good(f.d.client('explain', key))
+    assert len(out.splitlines()) <= 24, f'explain is not one screen: {out}'
+    return out
+
+
+def field(out, name):
+    """The value of one `name   value` line of explain's output."""
+    for line in out.splitlines():
+        if line.split(' ', 1)[0] == name:
+            return line.split(None, 1)[1] if len(line.split(None, 1)) > 1 else ''
+    raise AssertionError(f'explain printed no {name} line: {out}')
+
+
+@scenario
+def explain_refused_landing(tmp):
+    """I2: a landing refused by its verify prints one request id first and in its refusal; explain by that id and by
+    the commit names the outcome and the cause; the audit log is group-readable and status names it."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    bad = f.side('src/a.c', 'COVERFAIL\n', 'rejected change')
+    r = f.run_land(bad, 'src/a.c')
+    assert r.returncode == 1, (r.returncode, r.stderr[-800:])
+    rid = request_id(r.stderr)
+    assert r.stderr.index(f'request {rid}') < r.stderr.index('cover: the change contains COVERFAIL'), r.stderr[-800:]
+    final = [line for line in r.stderr.splitlines() if 'level=ERROR' in line]
+    assert final and all(f'request={rid}' in line for line in final), final
+    out = explained(f, rid)
+    assert field(out, 'outcome').startswith('rejected'), out
+    assert field(out, 'cause') == 'verify failed (exit status 1): cover: the change contains COVERFAIL', out
+    assert field(out, 'phase') == 'verify' and field(out, 'base') == f.main() and field(out, 'ticket'), out
+    assert field(out, 'verify_log').startswith(str(f.projects / 'p.rejected')), out
+    assert bad in field(out, 'command'), out
+    by_commit = explained(f, bad)
+    lines = [line for line in by_commit.splitlines() if line.startswith(rid)]
+    assert len(lines) == 1 and '| rejected' in lines[0] and 'cause: verify failed (exit status 1): cover: the change contains COVERFAIL' in lines[0], by_commit
+    print('PASS: a rejected landing prints its request id first and in its refusal; explain by id and by commit names outcome and cause', flush=True)
+    # A refusal by the daemon itself carries the id too, and explains as refused with its cause.
+    r = f.d.client('logs', '-bogus')
+    assert r.returncode == 2 and 'daemon refused logs (request ' in r.stderr, r.stderr
+    rid2 = r.stderr.split('daemon refused logs (request ', 1)[1][:12]
+    out = explained(f, rid2)
+    assert field(out, 'outcome') == 'refused' and 'bogus' in field(out, 'cause'), out
+    print('PASS: a daemon refusal carries the request id; explain reports refused and its cause', flush=True)
+    log = f.p.log
+    assert stat.S_IMODE(log.stat().st_mode) == 0o640 and stat.S_IMODE(log.parent.stat().st_mode) == 0o750, \
+        (oct(log.stat().st_mode), oct(log.parent.stat().st_mode))
+    status = good(f.d.client('status'))
+    assert f'audit_log={log}' in status, status
+    print('PASS: the audit log is 0640 in a 0750 directory; status prints its path', flush=True)
+    f.d.stop()
+
+
+@scenario
+def explain_published_landing(tmp):
+    """I2: a published landing explains as published with its ticket, candidate, base and snapshot; logs ID of a
+    chatty build (a seed) returns every line (not the last 200)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    tip = seeded(f)
+    change = f.side('src/b.c', 'b2\n', 'good change')
+    r = f.run_land(change, 'src/b.c')
+    assert r.returncode == 0, r.stderr[-800:]
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    assert field(out, 'outcome').startswith('published'), out
+    assert field(out, 'ticket') and field(out, 'base') == tip and field(out, 'candidate') == f.main(), out
+    assert f.main() in field(out, 'snapshot'), out
+    print('PASS: a published landing explains as published with ticket, candidate, base and snapshot', flush=True)
+    # A chatty build: a new project whose seed prints 300 lines.
+    src = f.source('chatty', seed_extra='i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo "chatty $i" >&2; done')
+    file, _ = f.yml('chatty')
+    r = f.d.client('up', '-f', str(file), '--source', str(src))
+    assert r.returncode == 0, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    logs = good(f.d.client('logs', rid)).splitlines()
+    chatty = [line for line in logs if line.startswith('chatty ')]
+    assert len(logs) > 200 and len(chatty) == 300 and chatty[-1] == 'chatty 300', (len(logs), len(chatty), logs[-3:])
+    assert any(f'"request":"{rid}"' in line for line in logs), logs[:5]
+    print(f'PASS: logs {rid} returns all {len(logs)} lines of a chatty build', flush=True)
+    f.d.stop()
+
 
 @scenario
 def build_ends_with_its_command(tmp):
