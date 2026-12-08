@@ -239,12 +239,22 @@ if [[ ${1:-} == --phase ]]; then
             exit 75
         fi
         say "verifying candidate=$candidate on snapshot ${snap}$gen"
-        # exec: the train cancels this phase with SIGTERM, which `pin` passes
-        # on to `run`, which then removes its active snapshot. The build's
-        # output goes to stderr: stdout carries only the published OID.
-        exec "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
-            path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6
-            shift 6
+        # Exit status of this phase (train.go): 0 verified; 79 the project's
+        # verify hook ran to its end and rejected the candidate (a verdict,
+        # the only one); anything else is a failure of the pipeline around
+        # the hook (no snapshot, plugin, lease, admission, mount, fetch, a
+        # hook that could not be run or did not complete, the store changing
+        # under the hook) and judges nothing. Only the wrapper below exits
+        # 79: when the hook exited by itself with status 1..125, or left the
+        # tree dirty; it reports that on its verdict line. 126 and 127 (the
+        # hook could not be run) and death by a signal are not verdicts.
+        # The train cancels this phase with SIGTERM: it is passed on to
+        # `pin`, which passes it on to `run`, which then removes its active
+        # snapshot. The build's output goes to stderr: stdout carries only
+        # the published OID.
+        "$bs" pin "${snap}$gen" -- "$bs" run -generation "${snap}$gen" -commit "${snap}$candidate" -- bash -euc '
+            path=$1 repo=$2 candidate=$3 gen=$4 base=$5 verify=$6 rejected=$7
+            shift 7
             # Check out the submodules of the tree in the current directory from
             # the service mirrors only (no network, no credentials): each
             # submodule URL is set to its mirror, recursively.
@@ -274,10 +284,54 @@ if [[ ${1:-} == --phase ]]; then
             git checkout -q --detach "$candidate"
             modules . ""
             test -z "$(git status --porcelain --ignore-submodules=none)"
-            PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$verify" "$@"
+            # The hook runs in a process group of its own (job control), so
+            # a hook that kills its group does not take this wrapper along.
+            set -m
+            PIPELINE_BASE=$base PIPELINE_CANDIDATE=$candidate "./$verify" "$@" &
+            hook=$!
+            set +m
+            status=0
+            wait "$hook" || status=$?
+            if [ "$status" -ge 1 ] && [ "$status" -le 125 ]; then
+                printf "overlay-land: verdict: the verify hook %s exited with status %d; candidate %s rejected\n" "$verify" "$status" "$candidate" >&2
+                exit "$rejected"
+            elif [ "$status" -eq 126 ] || [ "$status" -eq 127 ]; then
+                printf "overlay-land: the verify hook %s could not be run (status %d: %s); not a verdict\n" "$verify" "$status" \
+                    "$([ "$status" -eq 127 ] && echo "missing from the tree, or its interpreter missing from the build" || echo "not executable, or its interpreter not executable")" >&2
+                exit 69
+            elif [ "$status" -gt 128 ]; then
+                printf "overlay-land: the verify hook %s was killed by signal %d (SIG%s) and did not complete; not a verdict\n" \
+                    "$verify" $((status - 128)) "$(kill -l $((status - 128)) 2>/dev/null || echo "?")" >&2
+                exit 69
+            elif [ "$status" -ne 0 ]; then
+                printf "overlay-land: the verify hook %s ended with status %d, outside 1..125; not a verdict\n" "$verify" "$status" >&2
+                exit 69
+            fi
             dirty=$(git status --porcelain --ignore-submodules=none)
-            test -z "$dirty" || { printf "overlay-land: verify left changes in the tree:\n%s\n" "$dirty" >&2; exit 1; }
-        ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" "$@"
+            test -z "$dirty" || {
+                printf "overlay-land: verify left changes in the tree:\n%s\n" "$dirty" >&2
+                printf "overlay-land: verdict: the verify hook %s left the tree dirty; candidate %s rejected\n" "$verify" "$candidate" >&2
+                exit "$rejected"
+            }
+        ' land "$path" "$repo" "$candidate" "$gen" "$base" "$OVERLAY_LAND_VERIFY" 79 "$@" &
+        child=$!
+        trap 'kill -TERM "$child" 2>/dev/null || true' TERM
+        status=0
+        wait "$child" || status=$?
+        while kill -0 "$child" 2>/dev/null; do  # woken by the TERM trap
+            status=0
+            wait "$child" || status=$?
+        done
+        trap - TERM
+        # A verdict stands only if the store still holds what the hook built
+        # on: a store loss or a sweep during the hook fails the hook too.
+        if (( status == 79 )); then
+            if ! inventory=$("$bs" list) || ! has_generation "$gen"; then
+                say "the store changed while the verify hook ran: snapshot ${snap}$gen is gone or the store is unreadable; the hook's failure is not a verdict"
+                exit 75
+            fi
+        fi
+        exit "$status"
         ;;
     publish)
         # A compare-and-swap of the published line, under the project's state
@@ -292,8 +346,8 @@ if [[ ${1:-} == --phase ]]; then
         # pins the candidate, or reads the new tip.
         (
             flock -s -w "$OVERLAY_LAND_LOCK_TIMEOUT" 7 || {
-                say "the maintenance lock stayed busy for $OVERLAY_LAND_LOCK_TIMEOUT s (lock_timeout_seconds); publication retried"
-                exit 75
+                say "the maintenance lock stayed busy for $OVERLAY_LAND_LOCK_TIMEOUT s (lock_timeout_seconds); not published"
+                exit 74
             }
             flock 9
             [[ -z ${OVERLAY_LAND_TEST_SAY_IN_PUBLISH:-} ]] || say "$OVERLAY_LAND_TEST_SAY_IN_PUBLISH"  # test hook
@@ -379,6 +433,10 @@ status=0
 "$bs" train -name "$OVERLAY_LAND_TRAIN" "${train_flags[@]}" -- "$0" --phase "$commit" "$@" || status=$?
 if (( status == 76 )); then
     say "the project was reseeded while this landing verified; land again"
+    exit 75
+fi
+if (( status == 74 )); then
+    say "publication timed out on the maintenance lock; not published, not a verdict; land again"
     exit 75
 fi
 if (( status == 77 )); then

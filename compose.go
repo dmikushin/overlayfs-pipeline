@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -370,7 +369,7 @@ func testPause(name string) {
 func (p *project) fileBytes() []byte { return []byte(p.state.File) }
 
 func gitText(dir string, args ...string) (string, error) {
-	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	out, err := sessionCommand("git", append([]string{"-C", dir}, args...)...).Output()
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -388,7 +387,7 @@ func createCanonical(repo string, objects *os.File, tip string) error {
 		{"-C", staging, "config", "core.sharedRepository", "0640"},
 		{"-C", staging, "symbolic-ref", "HEAD", publishedRef},
 	} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		if out, err := sessionCommand("git", args...).CombinedOutput(); err != nil {
 			objects.Close()
 			return fmt.Errorf("up: git %s: %w: %s", strings.Join(args, " "), err, out)
 		}
@@ -396,7 +395,7 @@ func createCanonical(repo string, objects *os.File, tip string) error {
 	if err := receiveObjects(staging, objects); err != nil {
 		return err
 	}
-	if out, err := exec.Command("git", "-C", staging, "update-ref", publishedRef, tip, "").CombinedOutput(); err != nil {
+	if out, err := sessionCommand("git", "-C", staging, "update-ref", publishedRef, tip, "").CombinedOutput(); err != nil {
 		return fmt.Errorf("up: publish the first commit %s: %w: %s", tip, err, out)
 	}
 	return os.Rename(staging, repo)

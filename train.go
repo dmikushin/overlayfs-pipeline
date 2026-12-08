@@ -43,11 +43,19 @@ import (
 //	tip      print the current tip of the published ref
 //	prepare  print "CANDIDATE SNAPSHOT": the change applied to BASE and the
 //	         snapshot verify commits for it; print nothing when BASE already
-//	         contains the change; fail when it does not apply
-//	verify   build CANDIDATE and commit SNAPSHOT; a non-zero status rejects
-//	         it. Cancelled with SIGTERM when BASE is invalidated.
+//	         contains the change; fail when it does not apply. A failure
+//	         is final with its status and never a verdict (no rejection kept).
+//	verify   build CANDIDATE and commit SNAPSHOT. Exit 0 verifies it; exit 79
+//	         (exitRejected) is the verdict of the project's own check and
+//	         rejects it; any other status is a failure of the
+//	         infrastructure around that check (no snapshot, plugin, lock,
+//	         admission), which judges nothing: no rejection is kept, the
+//	         landing gives its ticket up with exit 75 and the cause.
+//	         Cancelled with SIGTERM when BASE is invalidated.
 //	publish  compare-and-swap the ref from BASE to CANDIDATE; exit 75 when
-//	         the ref is no longer BASE (the landing is rebuilt)
+//	         the ref is no longer BASE (the landing is rebuilt; only this
+//	         status rebuilds); exit 78 when the update failed with the ref
+//	         unmoved (retried); any other status is final, unchanged
 //	discard  reclaim the SNAPSHOT of an unpublished CANDIDATE
 //
 // The train holds a shared lease on SNAPSHOT from prepare until it exits, so
@@ -58,6 +66,9 @@ const (
 	candidateEnv = "BUILD_SNAPSHOTTER_CANDIDATE"
 	trainPoll    = 50 * time.Millisecond
 	trainPrefix  = "train-"
+	// exitRejected is the verify phase's only verdict status: the project's
+	// verify check ran and rejected the candidate.
+	exitRejected = 79
 	trainSuffix  = ".queue"
 )
 
@@ -145,6 +156,7 @@ func (l *lander) advertise(base, candidate string) error {
 
 func (l *lander) phaseCmd(phase, base, candidate string, stdout io.Writer) *exec.Cmd {
 	cmd := exec.Command(l.command[0], l.command[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 	cmd.Env = append(os.Environ(), phaseEnv+"="+phase, baseEnv+"="+base, candidateEnv+"="+candidate)
 	cmd.Stdout, cmd.Stderr = stdout, os.Stderr
 	return cmd
@@ -214,7 +226,7 @@ func (l *lander) verify(base, candidate string) (invalidated bool, err error) {
 	cmd.Stderr = io.MultiWriter(cmd.Stderr, l.verifyOutput)
 	// The verification dies with the train process, so a killed train does
 	// not leave a build running for a ticket nobody holds.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
 	started, done := make(chan error, 1), make(chan error, 1)
 	go func() {
 		// Pdeathsig fires when the creating OS thread exits; keep it until
@@ -339,9 +351,12 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			}
 		}
 		l.log.Info("attempt", "n", attempt, "base", base, "ahead", p.ahead)
-		out, verdict := l.output("prepare", base, "")
+		// A failed prepare (the change does not apply to base, or the
+		// adapter failed) is never a verdict of the project's check.
+		out, unprepared := l.output("prepare", base, "")
+		var verdict error
 		candidate = base // transparent until a candidate verifies
-		if verdict == nil && out != "" {
+		if unprepared == nil && out != "" {
 			fields := strings.Fields(out)
 			if len(fields) != 2 {
 				return fmt.Errorf("train: prepare printed %q; expected \"CANDIDATE SNAPSHOT\"", out)
@@ -357,6 +372,7 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 		if err := l.advertise(base, candidate); err != nil {
 			return err
 		}
+		var broken error // the verify phase failed without a verdict
 		if snapshot != "" {
 			invalidated, err := l.verify(base, candidate)
 			if err != nil && l.ctx.Err() != nil {
@@ -371,8 +387,15 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 				drop()
 				continue
 			}
-			if verdict = err; verdict != nil {
-				// Tentatively rejected: the landings behind rebuild without it.
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() == exitRejected {
+				verdict = fmt.Errorf("candidate %s rejected by the project's verify check (see its verdict line)", candidate)
+			} else if err != nil {
+				broken = err
+			}
+			if verdict != nil || broken != nil {
+				// Tentatively rejected or not verifiable now: the landings
+				// behind rebuild without it.
 				if err := l.advertise(base, base); err != nil {
 					return err
 				}
@@ -389,6 +412,16 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			}
 			drop()
 			continue
+		}
+		if unprepared != nil {
+			l.log.Warn("prepare failed; not a verdict", "base", base, "error", unprepared)
+			return fmt.Errorf("%w; the change was not verified (not a verdict of the project's verify check)", unprepared)
+		}
+		if broken != nil {
+			// Not a verdict on the change: no rejection is kept, the ticket
+			// is given up (the landings behind already rebuild without it).
+			l.log.Warn("verify phase failed in the infrastructure, not in the project's check; no verdict", "base", base, "candidate", candidate, "error", broken)
+			return refusal{fmt.Errorf("train phase verify (base %s candidate %s) failed without a verdict of the project's verify check: %w; not a verdict on the change (see the cause above); land again", base, candidate, broken)}
 		}
 		if verdict != nil {
 			kept, kerr := l.keepRejection(base, candidate, verdict)

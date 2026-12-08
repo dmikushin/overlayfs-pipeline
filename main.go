@@ -137,6 +137,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return nil
 	}
 	command, args := args[0], args[1:]
+	// Test hook: the named command SIGKILLs its own process group at once,
+	// as a project's code running `kill -9 0` would.
+	if testHook("KILL_GROUP") == command {
+		_ = unix.Kill(0, unix.SIGKILL)
+	}
 	// Without a config the client commands go to the daemon.
 	if slices.Contains(clientCommands, command) && !flagBefore(args, "config") && os.Getenv(configEnv) == "" {
 		setupLogging(nil, command)
@@ -409,7 +414,7 @@ func pin(ctx context.Context, cfg *Config, name string, command []string) error 
 		return err
 	}
 	defer lease.Close()
-	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd := sessionCommandContext(ctx, command[0], command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// A cancelled pin passes SIGTERM on, so a pinned `run` removes its active
 	// snapshot itself instead of being SIGKILLed and leaving it to a sweep.
@@ -599,6 +604,7 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *is
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: gid, Size: 1}},
 		GidMappingsEnableSetgroups: false,
 		Pdeathsig:                  syscall.SIGKILL,
+		Setsid:                     true, // the build's kill(0) cannot reach `run`
 	}
 	cmd.ExtraFiles = leases
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -689,6 +695,9 @@ func mounted(ctx context.Context, args []string) error {
 	}
 	// The namespace ends before execute returns; manual unmounting here would race descendants.
 	cmd := exec.CommandContext(ctx, args[3], args[4:]...)
+	// The build command in a session (and process group) of its own: a
+	// kill(0) by the project's code stays inside the build.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if isolate != nil {
 		// A build gets a user namespace of its own (root mapped to root):
 		// the mounts it inherits across that boundary are locked, so it
@@ -697,6 +706,7 @@ func mounted(ctx context.Context, args []string) error {
 			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},
 			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},
+			Setsid:      true,
 		}
 	}
 	cmd.Dir = path

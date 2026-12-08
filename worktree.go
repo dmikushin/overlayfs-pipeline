@@ -123,6 +123,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		args = append(args, "--apply")
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
@@ -240,7 +241,8 @@ func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op 
 	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(os.Getuid()))
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = cfg.cleanupTimeout() + 5*time.Second
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	// A session of its own: its kill(0) cannot reach the daemon.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	out, err := cmd.CombinedOutput()

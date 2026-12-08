@@ -107,8 +107,8 @@ MUTANTS = {
                                  ['review_s7_mirror_lacks_old']),
     'modules_unlocked': ('modules.go', '\tlock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)\n\tif err != nil {\n\t\tif modules != nil {', '\tlock, err := os.Open(os.DevNull)\n\tif err != nil {\n\t\tif modules != nil {',
                          ['review_s5_concurrent_mirror_fill']),
-    'streams_read_under_lock': ('compose.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
-                                '\tlock, err := upLock(cfg, spec.Project)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
+    'streams_read_under_lock': ('compose.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
+                                '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
                                 ['review_s4_slow_modules_stream']),
     'claims_unchecked': ('compose.go', '\t\t\t\t} else if overlaps(dir, their) {', '\t\t\t\t} else if false && overlaps(dir, their) {', ['review_s1_path_claims']),
     'claims_unlocked': ('compose.go', '\tlock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")', '\tlock, err := os.Open(os.DevNull)', ['review_s1_path_claims']),
@@ -146,7 +146,7 @@ MUTANTS = {
     'hook_dotdot_allowed': ('project.go', ' || slices.Contains(strings.Split(hook.value, "/"), "..")', '', ['compose_project_file']),
     'worktree_without_layers': ('project.go', '\t\tif cfg.WorktreeLayers == "" {', '\t\tif false {', ['compose_project_file', 'worktree_project_file']),
     'path_overlap_allowed': ('project.go', '\tfor _, own := range pipelineDirs(cfg) {\n\t\tif overlapsDir(dir, own) {\n\t\t\tproblems = append(problems, fmt.Sprintf("%s %q overlaps', '\tfor _, own := range []string{} {\n\t\tif overlapsDir(dir, own) {\n\t\t\tproblems = append(problems, fmt.Sprintf("%s %q overlaps', ['compose_project_file']),
-    'up_unlocked': ('compose.go', '\tlock, err := upLock(cfg, spec.Project)', '\tlock, err := os.Open(os.DevNull)', ['review_r4_seed_sandbox']),
+    'up_unlocked': ('compose.go', '\tlock, err := upLock(cfg, spec.Project, "bringing up")', '\tlock, err := os.Open(os.DevNull)', ['review_r4_seed_sandbox']),
     'no_reseed_on_change': ('compose.go', '\t\t\tepoch, fresh = epoch+1, true', '\t\t\tepoch, fresh = epoch, fresh', ['compose_project_file']),
     'down_train_stays_open': ('train.go', '\tif _, err := os.Stat(l.closed); err == nil {', '\tif _, err := os.Stat(l.closed); err == nil && false {', ['compose_project_file']),
     'down_keeps_snapshots': ('compose.go', '\tremoved, err := releaseProjectSnapshots(ctx, cfg, name)', '\tremoved, err := 0, error(nil)', ['compose_project_file']),
@@ -159,7 +159,7 @@ MUTANTS = {
     'activation_ignores_ref': ('compose.go', 'if fresh && spec.Landing != nil && now != current {', 'if false {', ['review_w1a_epoch_switch']),
     'seed_not_leased': ('compose.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
                         'if lease, err = os.Open(os.DevNull); err != nil {', ['review_w1c_seed_kept_until_active']),
-    'down_without_up_lock': ('compose.go', 'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := upLock(cfg, name)',
+    'down_without_up_lock': ('compose.go', 'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := upLock(cfg, name, "going down")',
                              'func down(ctx context.Context, cfg *Config, name string, purge bool) error {\n\tlock, err := os.Open(os.DevNull)', ['review_w1d_down_during_up']),
     'exec_not_cancelled': ('project.go', '\t\t\tif isDown() {\n\t\t\t\tclose(wentDown)', '\t\t\tif isDown() && false {\n\t\t\t\tclose(wentDown)', ['review_w2_down_stops_exec']),
     'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
@@ -180,7 +180,7 @@ MUTANTS = {
     'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
     # Round 9.
     'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
-    'generation_git_unbounded': ('project.go', 'out, err := exec.CommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := exec.Command("git", "-C", p.repo, "rev-list"',
+    'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list"',
                                  ['review_z2_sweep_hung_git']),
     'bounded_sweep_no_stamp': ('gc.go', '\t\t\t_ = writeAtomic(filepath.Join(cfg.State, "maintenance.stamp"), []byte(fmt.Sprintln(os.Getpid())))\n', '',
                                ['review_z3_bounded_sweep_stamp']),
@@ -264,7 +264,7 @@ MUTANTS = {
     'r4_periodic_serial': ('worktree.go', "\t\t\t\tgo extendWorktreeChain(ctx, cfg, self, name)", "\t\t\t\textendWorktreeChain(ctx, cfg, self, name)", ['review4_maintenance_bounded']),
     # Worktree review round 5.
     'r5_step_unsupervised': ('worktree.go', '[]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), "0",\n\t\tself, "wtchain",', '[]string{"wtchain",', ['review5_maintenance_tree_killed']),
-    'r5_step_no_pdeathsig': ('worktree.go', "\tcmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}\n\truntime.LockOSThread()", "\truntime.LockOSThread()", ['review5_maintenance_tree_killed']),
+    'r5_step_no_pdeathsig': ('worktree.go', "\tcmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}\n\truntime.LockOSThread()", "\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}\n\truntime.LockOSThread()", ['review5_maintenance_tree_killed']),
     'r5_reclaim_all_unconfirmed': ('worktree.py', "                if args.all and (j.get('reclaimed') or j.get('phase') != 'committed' or not j.get('confirmed')):", "                if args.all and (j.get('reclaimed') or j.get('phase') in ('rolled-back', 'unimported')):", ['review5_reclaim_all_skips_unconfirmed']),
     # Release review round 1.
     'rel1_layers_not_pipeline_dir': ('project.go', 'cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', 'cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', ['release1_landing_in_layers']),
@@ -439,6 +439,29 @@ MUTANTS = {
     'lr_first_start_resets': ('storeloss.go', "\tif recorded == \"\" {\n\t\t// No boot recorded", "\tif false {\n\t\t// No boot recorded", ['review_r7_boot_reset']),
     'lr_serve_failure_exits': ('daemon.go', "\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
     'lr_no_start_deadline': ('daemon.go', "\t\tcase <-time.After(startDeadline()):", "\t\tcase <-time.After(24 * time.Hour):", ['review_r7_recovery_failure_serves']),
+    # Red-team finding 2 (trainenv): only the project's verify hook gives a verdict; infrastructure failures are 75, no rejection.
+    'te_any_failure_is_verdict': ('train.go', "\t\t\tif errors.As(err, &exit) && exit.ExitCode() == exitRejected {", "\t\t\tif _ = exit; err != nil {",
+                                  ['train_verify_infra_plugin_down', 'train_verify_infra_admission_paused']),
+    'te_infra_not_refused': ('train.go', "\t\tif broken != nil {\n\t\t\t// Not a verdict", "\t\tif false {\n\t\t\t// Not a verdict", ['train_verify_infra_lock_timeout']),
+    'te_hook_status_passed_through': ('overlay-land.sh', '                exit "$rejected"\n            elif', '                exit "$status"\n            elif', ['train_verify_hook_verdict']),
+    'te_no_snapshot_as_verdict': ('overlay-land.sh', "ancestors of $candidate: the project's generation is missing; the service recorded it\"\n            exit 75", "ancestors of $candidate: the project's generation is missing; the service recorded it\"\n            exit 79", ['train_verify_infra_no_snapshot']),
+    # trainenv review T-1..T-5.
+    'te_hook_signal_is_verdict': ('overlay-land.sh', 'if [ "$status" -ge 1 ] && [ "$status" -le 125 ]; then', 'if [ "$status" -ge 1 ]; then', ['train_verify_hook_exit_contract']),
+    'te_hook_shares_group': ('overlay-land.sh', '            set -m\n            PIPELINE_BASE=', '            PIPELINE_BASE=', ['train_verify_hook_exit_contract']),
+    'te_no_store_recheck': ('overlay-land.sh', '        if (( status == 79 )); then\n            if ! inventory=', '        if false; then\n            if ! inventory=', ['train_verify_store_unreadable_after_hook']),
+    'te_publish_lock_as_moved': ('overlay-land.sh', '; not published"\n                exit 74', '; not published"\n                exit 75', ['train_publish_lock_timeout']),
+    'te_prepare_failure_ignored': ('train.go', '\t\tif unprepared != nil {\n\t\t\tl.log.Warn("prepare failed', '\t\tif false {\n\t\t\tl.log.Warn("prepare failed', ['train_prepare_failure_not_verdict']),
+    # kill(0) by a project's code must stay inside the build.
+    'te_request_without_setsid': ('daemon.go', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}', ['kill_group0_stays_in_build']),
+    'te_build_without_setsid': ('main.go', '\t\t\tGidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},\n\t\t\tSetsid:      true,\n', '\t\t\tGidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: 0, Size: 1}},\n', ['kill_group0_stays_in_build']),
+    # Inner layers are masked at run time by the outer ones: the structural test catches them.
+    'te_supervisor_command_without_setsid': ('supervisor.go', ',\n\t\tSys: &syscall.SysProcAttr{Setsid: true}})', '})', ['go:TestSpawnsLeadSessions']),
+    'te_inner_supervisor_without_setsid': ('supervisor.go', '\t\t\tSetsid:      true, // kill(0) of the request stays inside it\n', '', ['go:TestSpawnsLeadSessions']),
+    'te_wtchain_without_setsid': ('worktree.go', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}', 'cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}', ['go:TestSpawnsLeadSessions']),
+    'te_git_inline': ('modules.go', '\t\t\t\tgit := exec.Command("git", args...)\n\t\t\t\tgit.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions\n\t\t\t\tif out, err := git.CombinedOutput(); err != nil {', '\t\t\t\tif out, err := exec.Command("git", args...).CombinedOutput(); err != nil {', ['go:TestSpawnsLeadSessions']),
+    'te_adapter_plain_exec': ('project.go', '\tcmd := sessionCommand(script, args...)', '\tcmd := exec.Command(script, args...)', ['go:TestSpawnsLeadSessions']),
+    'te_session_helper_no_setsid': ('ops.go', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{}', ['go:TestSpawnsLeadSessions']),
+    'te_gate_attr_not_copied': ('main.go', '\tgated.SysProcAttr, gated.Dir, gated.ExtraFiles = cmd.SysProcAttr, cmd.Dir, []*os.File{gateR}', '\tgated.Dir, gated.ExtraFiles = cmd.Dir, []*os.File{gateR}', ['go:TestSpawnsLeadSessions']),
 }
 
 

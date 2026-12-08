@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -34,6 +35,7 @@ var oidLine = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 
 func gitIn(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -108,6 +110,7 @@ func collectModulePacks(tw *tar.Writer, gitDir, commit, old, prefix string) erro
 		revs := l.commit + "\n"
 		previous := before[l.path]
 		pack := exec.Command("git", "-C", moduleDir, "pack-objects", "--stdout", "--revs", "-q")
+		pack.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 		pack.Stdin = strings.NewReader(revs)
 		var data bytes.Buffer
 		pack.Stdout, pack.Stderr = &data, os.Stderr
@@ -205,7 +208,9 @@ func (p *project) receiveModules(stream *os.File) error {
 				{"-C", mirror, "config", "core.sharedRepository", "0640"},
 				{"-C", mirror, "config", "uploadpack.allowAnySHA1InWant", "true"},
 			} {
-				if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+				git := exec.Command("git", args...)
+				git.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
+				if out, err := git.CombinedOutput(); err != nil {
 					return fmt.Errorf("receive submodules: git %s: %w: %s", strings.Join(args, " "), err, out)
 				}
 			}
