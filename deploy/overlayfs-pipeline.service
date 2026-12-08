@@ -5,7 +5,11 @@ Description=overlayfs-pipeline snapshot, build and landing service (@NAME@)
 After=local-fs.target
 
 [Service]
-Type=simple
+# notify: the daemon reports READY=1 once it accepts. NotifyAccess=all: a
+# daemon started by a handover is not the main process yet when it reports
+# MAINPID= (its own pid) and READY=1.
+Type=notify
+NotifyAccess=all
 User=@NAME@
 Group=@NAME@
 # Canonical repositories are group-readable (core.sharedRepository=0640);
@@ -26,6 +30,11 @@ ExecStartPre=-+/usr/bin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
 # when on tmpfs; without setgid a client's mount fails with EACCES.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@
 ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json
+# reload = socket handover (install.sh --activate does the same through
+# `build-snapshotter handover @PREFIX@`): the daemon starts the release
+# @PREFIX@/current names now on the same sockets, finishes its requests in
+# flight and exits; nothing is cut. restart/stop still terminate requests.
+ExecReload=/bin/kill -USR2 $MAINPID
 # SIGTERM to the daemon only: it terminates the client commands it runs
 # (cleanup_timeout_seconds each), then systemd kills what is left.
 KillMode=mixed

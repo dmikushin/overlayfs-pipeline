@@ -164,12 +164,12 @@ func startSuccessor(control *net.UnixListener, controlLock *os.File, plugin *net
 	if !filepath.IsAbs(path) {
 		return 0, "", fmt.Errorf("the daemon was started as %q, not by an absolute path (PREFIX/current/build-snapshotter), so the new release cannot be found", path)
 	}
-	controlFile, err := control.File()
+	controlFile, err := dupListener(control, "control")
 	if err != nil {
 		return 0, "", err
 	}
 	defer controlFile.Close()
-	pluginFile, err := plugin.File()
+	pluginFile, err := dupListener(plugin, "plugin")
 	if err != nil {
 		return 0, "", err
 	}
@@ -212,6 +212,26 @@ func startSuccessor(control *net.UnixListener, controlLock *os.File, plugin *net
 		<-exited
 		return 0, exe, fmt.Errorf("new daemon pid %d (%s) did not accept within %s; killed", pid, exe, handoverReadyTimeout)
 	}
+}
+
+// dupListener duplicates a listener's descriptor for a successor. Not
+// (*UnixListener).File: that switches the shared socket to blocking mode,
+// after which this daemon's accept is a blocking system call that Close
+// cannot interrupt (it waits for the next client, which this daemon then
+// takes instead of the successor).
+func dupListener(l *net.UnixListener, name string) (*os.File, error) {
+	raw, err := l.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	fd, derr := -1, error(nil)
+	if err := raw.Control(func(s uintptr) { fd, derr = unix.FcntlInt(s, unix.F_DUPFD_CLOEXEC, 0) }); err != nil {
+		return nil, err
+	}
+	if derr != nil {
+		return nil, fmt.Errorf("dup %s listener: %w", name, derr)
+	}
+	return os.NewFile(uintptr(fd), name), nil
 }
 
 // handoverCommand is `build-snapshotter handover PREFIX`: it asks the serving

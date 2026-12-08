@@ -7950,8 +7950,9 @@ def handover_activation(tmp):
         assert f'handover {f.d.control}: pid {first}' in r.stderr and f'pid {second}' in r.stderr and 'serving' in r.stderr, r.stderr
         assert any(f'MAINPID={second}' in n for n in notes), notes
         print('PASS: install.sh --activate handed the control socket to a new daemon of the new release, 20 requests still in flight on the old', flush=True)
-        quick_exec('during1')
-        assert served_by('during1') == second
+        for k in range(4):
+            quick_exec(f'during1x{k}')
+            assert served_by(f'during1x{k}') == second, k
         good(f.d.client('status'))
         print('PASS: a client connecting during the handover is served by the new daemon', flush=True)
 
@@ -8011,7 +8012,12 @@ def handover_activation(tmp):
             if _alive(pid):
                 os.kill(pid, signal.SIGTERM)
         for pid in later:
-            wait_for(lambda: not _alive(pid), f'daemon {pid} did not stop', 30)
+            try:
+                wait_for(lambda: not _alive(pid), f'daemon {pid} did not stop', 30)
+            except AssertionError:
+                os.kill(pid, signal.SIGQUIT)  # its goroutines go to daemon.err (kept with INTEGRATION_KEEP)
+                time.sleep(0.5)
+                raise
         notify.close()
 
 
