@@ -964,6 +964,9 @@ class Chain:
         """Drop the caller's held rechain registration of NAME (NAME.rechain,
         made by op_rechain): the suffix is the service's own, never a name the
         client sends (`.rechain` is reserved in client names)."""
+        if not args.name:
+            raise WtError('release needs --name (the worktree whose held rechain registration is dropped)')
+        check_name(args.name)
         fd = self.lock()
         try:
             reg = self.registry()

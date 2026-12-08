@@ -442,6 +442,8 @@ MUTANTS = {
     'names_release_suffix_from_client': ('worktree.py', "            gone = reg.pop(f'{self.uid}/{args.name}.rechain', None)\n            write_json(os.path.join(self.root, 'registry.json'), reg)\n        finally:\n            os.close(fd)\n        return [{'released'", "            gone = reg.pop(f'{self.uid}/{args.name}', None)\n            write_json(os.path.join(self.root, 'registry.json'), reg)\n        finally:\n            os.close(fd)\n        return [{'released'", ['space_rechain']),
     'names_newline_accepted': ('worktree.py', "        if not (legacy and NAME_RE.fullmatch(name)):", "        if not (legacy and re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', name)):", ['review_names_commit_loss']),
     'names_go_newline_accepted': ('worktree.go', "{0,63}\\z`)", "{0,63}(?m)$`)", ['go:TestWorktreeNameRules']),
+    'names_release_without_name_daemon': ('worktree.go', '\tcase name == "" && op == "release":', '\tcase false:', ['go:TestWorktreeNameRules', 'review_names']),
+    'names_release_without_name_service': ('worktree.py', "        if not args.name:\n            raise WtError('release needs --name", "        if False:\n            raise WtError('release needs --name", ['review_names']),
 }
 
 

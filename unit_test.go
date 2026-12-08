@@ -253,6 +253,15 @@ func TestWorktreeNameRules(t *testing.T) {
 			}
 		}
 	}
+	// release drops <uid>/<name>.rechain: never without a name.
+	if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "release"}, 0); err == nil ||
+		!strings.Contains(err.Error(), "-op release needs -name") {
+		t.Errorf("checkRequest release without -name: %v", err)
+	}
+	if err := wtchain(&Config{}, "p", "release", "", "", "", false, false, "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "-op release needs -name") {
+		t.Errorf("wtchain release without -name: %v", err)
+	}
 	// Even with -legacy-name the pattern holds: no separators, no leading dot.
 	for _, n := range []string{"../x", ".x", "a/b", "", "abc\n"} {
 		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "unregister", "-name", n, "-legacy-name"}, 0); err == nil {

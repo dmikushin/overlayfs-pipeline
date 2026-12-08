@@ -7083,6 +7083,17 @@ def review_names(tmp):
                 reply = f.d.raw(['wtchain', '-project', f.name, '-op', op, '-name', n, '-base', f.base])
                 assert reply['exit'] == 2 and f'refused: invalid worktree name "{n}"' in reply['error'], (n, op, reply)
         print('PASS: the daemon refuses wtchain -name x.lock, a..b, x.orphan-1, x.reaping.json for every client op', flush=True)
+        # release without -name: refused by the daemon and by the service itself.
+        reg = f.layers / 'registry.json'
+        reg.write_text(json.dumps({**(json.loads(reg.read_text()) if reg.exists() else {}), f'{os.getuid()}/None.rechain': {'name': 'None.rechain'}}))
+        reply = f.d.raw(['wtchain', '-project', f.name, '-op', 'release'])
+        assert reply['exit'] == 2 and '-op release needs -name' in reply['error'], reply
+        env = dict(f.p.env, WTP_LAYERS=str(f.layers), WTP_PEER_UID=str(os.getuid()), WTP_PROJECT=f.name, WTP_REPO=str(f.canonical),
+                   WTP_REF='refs/heads/published', WTP_ROOT=str(f.root), WTP_NAME='w-{name}-src')
+        r = subprocess.run([sys.executable, f.bs.parent / 'worktree.py', 'service', 'release'], env=env, capture_output=True, text=True)
+        assert r.returncode != 0 and 'release needs --name' in r.stderr, (r.returncode, r.stderr[-400:])
+        assert f'{os.getuid()}/None.rechain' in json.loads(reg.read_text())
+        print('PASS: release without -name refused by the daemon and by worktree.py service; nothing dropped', flush=True)
         f.wt('create', 'ok-1.v2_b')
         assert f.status('ok-1.v2_b')['health'] == 'ok'
         f.wt('remove', 'ok-1.v2_b', '--discard')

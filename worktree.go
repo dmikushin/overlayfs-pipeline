@@ -90,6 +90,8 @@ func wtchainNameProblem(op, name string, legacy bool) string {
 		return fmt.Sprintf("-legacy-name is accepted only with -op unregister, not %q", op)
 	case legacy && name == "":
 		return "-legacy-name needs -name"
+	case name == "" && op == "release":
+		return "-op release needs -name (the worktree whose held rechain registration is dropped)"
 	case name == "":
 		return ""
 	case legacy:
