@@ -43,6 +43,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -84,8 +85,9 @@ type folderRecord struct {
 }
 
 type folderPending struct {
-	Op        string   `json:"op"` // prepare, rechain, remove
+	Op        string   `json:"op"` // prepare, rechain, settle, remove
 	Base      string   `json:"base,omitempty"`
+	OldBase   string   `json:"old_base,omitempty"`
 	NewLowers []string `json:"new_lowers,omitempty"`
 }
 
@@ -224,10 +226,12 @@ func folderClient(ctx context.Context, args []string) error {
 		if *project == "" || len(positional) != 0 {
 			return usageError{errors.New("folder create --project P [--name N] [--base REV] [--json]")}
 		}
-		argv = append(argv, "-project", *project)
-		if *name != "" {
-			argv = append(argv, "-id", *name)
+		// The id is chosen here, so the daemon books the folder's cap in its
+		// ledger under the id `folder release` names.
+		if *name == "" {
+			*name = *project + "-" + newID()[:8]
 		}
+		argv = append(argv, "-project", *project, "-id", *name)
 	case "release", "rechain":
 		if len(positional) != 1 {
 			return usageError{fmt.Errorf("folder %s takes one folder id", op)}
@@ -281,8 +285,9 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
-	if !folderOps.MatchString(*op) || flags.NArg() != 0 {
-		return usageError{errors.New("folder -op create|release|ls|rechain [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json]")}
+	// recover: the operator's and the daemon's (recoveryPass), never a client's.
+	if !(folderOps.MatchString(*op) || *op == "recover" && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 {
+		return usageError{errors.New("folder -op create|release|ls|rechain|recover [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json]")}
 	}
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
@@ -307,6 +312,8 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return folderRelease(ctx, cfg, uid, *id)
 	case "rechain":
 		return folderRechain(ctx, cfg, uid, *id, *base, *asJSON)
+	case "recover":
+		return folderRecover(ctx, cfg, *id)
 	}
 	return folderList(cfg, uid, *asJSON)
 }
@@ -417,6 +424,9 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	if !folderID.MatchString(id) {
 		return usageError{fmt.Errorf("folder id %q must match %s", id, folderID)}
 	}
+	if err := checkLinger(); err != nil {
+		return err
+	}
 	lock, err := lockFolder(cfg, id)
 	if err != nil {
 		return err
@@ -518,6 +528,24 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	return printFolder(cfg, r, asJSON)
 }
 
+// lingerDir: systemd-logind's record of users whose manager runs without a
+// login session.
+const lingerDir = "/var/lib/systemd/linger"
+
+// checkLinger refuses a folder when the service user's systemd user manager
+// is not lingering: its folder units would be stopped with the manager when
+// the user's last session ends (or never started without one).
+func checkLinger() error {
+	u, err := user.LookupId(strconv.Itoa(os.Geteuid()))
+	if err != nil {
+		return fmt.Errorf("folder: look up the service user (uid %d): %w", os.Geteuid(), err)
+	}
+	if _, err := os.Stat(filepath.Join(lingerDir, u.Username)); err != nil {
+		return fmt.Errorf("folder: the service user %s does not linger (%v): its systemd user manager, which runs the folder units, stops with its last session; the operator runs `loginctl enable-linger %s` (deploy/provision.sh does)", u.Username, err, u.Username)
+	}
+	return nil
+}
+
 func jsonStrings(v any) []string {
 	var out []string
 	if list, ok := v.([]any); ok {
@@ -541,9 +569,16 @@ func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map
 	if err != nil {
 		return err
 	}
-	cmd := userManager("systemd-run", "--wait", "--pipe", "--quiet", "--collect",
-		"--unit="+cfg.folderJobUnit(r.ID), "-p", "Description=overlayfs-pipeline folder "+r.ID+" "+pending.Op,
-		self, "folder-job", "-config", cfg.path, "-id", r.ID)
+	args := []string{"--wait", "--pipe", "--quiet", "--collect",
+		"--unit=" + cfg.folderJobUnit(r.ID), "-p", "Description=overlayfs-pipeline folder " + r.ID + " " + pending.Op}
+	// Test builds only: the kill hooks reach the job (journal-points,
+	// family folder-rechain); a release names none.
+	for _, name := range []string{"KILL_AT", "KILL_ONCE"} {
+		if v := testHook(name); v != "" {
+			args = append(args, "-E", testHookPrefix+name+"="+v)
+		}
+	}
+	cmd := userManager("systemd-run", append(args, self, "folder-job", "-config", cfg.path, "-id", r.ID)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -680,40 +715,36 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 	if base == r.Base {
 		return printFolder(cfg, r, asJSON)
 	}
-	view := fmt.Sprintf("folder-%s-%d", id, r.Views+1)
-	newLowers, err := chainLowers(ctx, cfg, sn, gen, view)
-	if err != nil {
+	// R4: the journal names the new view before it exists, so a kill at any
+	// later step is finished or undone by folderRecover (recoveryPass).
+	j := &folderJournal{Base: base, OldBase: r.Base, Generation: gen, View: fmt.Sprintf("folder-%s-%d", id, r.Views+1),
+		OldView: r.View, Started: time.Now().UTC().Format(time.RFC3339)}
+	if err := saveJournal(cfg, id, j); err != nil {
 		return err
 	}
+	killPoint("folder-journaled")
+	if j.Lowers, err = chainLowers(ctx, cfg, sn, gen, j.View); err != nil {
+		_ = os.Remove(folderJournalPath(cfg, id))
+		return err
+	}
+	if err := saveJournal(cfg, id, j); err != nil {
+		return err
+	}
+	killPoint("folder-view")
 	if err := stopFolderMount(cfg, r); err != nil {
-		_ = sn.Remove(ctx, view)
-		return err
+		return rollBackRechain(ctx, cfg, sn, r, j, err)
 	}
-	var report map[string]any
-	if err := folderJob(cfg, r, &folderPending{Op: "rechain", Base: base, NewLowers: newLowers}, &report); err != nil {
-		// The old chain is still whole: the folder comes back on it.
-		_ = sn.Remove(ctx, view)
-		r.Pending = nil
-		_ = saveFolder(cfg, r)
-		if serr := startFolderMount(cfg, r); serr != nil {
-			return fmt.Errorf("%w; and the folder could not be mounted again: %v", err, serr)
+	killPoint("folder-stopped")
+	report, err := runRechainJob(cfg, r, j)
+	if err != nil {
+		if _, perr := os.Stat(filepath.Join(r.planDir(), "plan.json")); perr == nil {
+			// The upper may be half written: only finishing is safe; the
+			// next recovery pass retries it.
+			return fmt.Errorf("%w; the rechain's plan exists, so the next recovery pass finishes it", err)
 		}
-		return err
+		return rollBackRechain(ctx, cfg, sn, r, j, err)
 	}
-	oldView := r.View
-	r.Views++
-	r.View, r.Lowers, r.Base, r.Generation, r.GenCommit = view, newLowers, base, gen, base
-	r.Head, _ = report["head"].(string)
-	r.Conflicts = jsonStrings(report["conflicts"])
-	r.Rechains++
-	r.Pending = nil
-	if err := saveFolder(cfg, r); err != nil {
-		return err
-	}
-	if err := sn.Remove(ctx, oldView); err != nil {
-		logger.Warn("folder: old view not removed", "folder", id, "view", oldView, "error", err)
-	}
-	if err := startFolderMount(cfg, r); err != nil {
+	if err := finishRechain(ctx, cfg, sn, r, j, report); err != nil {
 		return err
 	}
 	logger.Info("folder rechained", "folder", id, "base", base, "head", r.Head, "conflicts", len(r.Conflicts),
@@ -725,6 +756,203 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 	return printFolder(cfg, r, false)
+}
+
+// folderJournal is <state>/folders/<id>.rechain: a rechain in progress.
+// Before the job's plan exists (<store>/rechain-plan/plan.json) nothing in
+// the upper has changed and a recovery rolls back (drops the new view,
+// mounts the old chain); from the plan on the job is idempotent and a
+// recovery rolls forward (reruns it, records the new chain, drops the old
+// view, mounts).
+type folderJournal struct {
+	Base       string   `json:"base"`
+	OldBase    string   `json:"old_base"`
+	Generation string   `json:"generation"`
+	View       string   `json:"view"`
+	OldView    string   `json:"old_view"`
+	Lowers     []string `json:"lowers,omitempty"`
+	Started    string   `json:"started"`
+}
+
+func folderJournalPath(cfg *Config, id string) string {
+	return filepath.Join(cfg.folderStateDir(), id+".rechain")
+}
+func (r *folderRecord) planDir() string { return filepath.Join(r.Store, "rechain-plan") }
+
+func saveJournal(cfg *Config, id string, j *folderJournal) error {
+	data, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(folderJournalPath(cfg, id), append(data, '\n'))
+}
+
+func loadJournal(cfg *Config, id string) (*folderJournal, error) {
+	data, err := os.ReadFile(folderJournalPath(cfg, id))
+	if err != nil {
+		return nil, err
+	}
+	var j folderJournal
+	if err := json.Unmarshal(data, &j); err != nil {
+		return nil, fmt.Errorf("folder %s: parse its rechain journal: %w", id, err)
+	}
+	return &j, nil
+}
+
+func runRechainJob(cfg *Config, r *folderRecord, j *folderJournal) (map[string]any, error) {
+	var report map[string]any
+	err := folderJob(cfg, r, &folderPending{Op: "rechain", Base: j.Base, OldBase: j.OldBase, NewLowers: j.Lowers}, &report)
+	return report, err
+}
+
+// finishRechain records the new chain, drops the old view and mounts; each
+// step is idempotent (a recovery of a journal whose record already names
+// the new view resumes after the record).
+func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, j *folderJournal, report map[string]any) error {
+	if r.View != j.View {
+		r.Views++
+		r.View, r.Lowers, r.Base, r.Generation, r.GenCommit = j.View, j.Lowers, j.Base, j.Generation, j.Base
+		r.Head, _ = report["head"].(string)
+		r.Conflicts = jsonStrings(report["conflicts"])
+		r.Rechains++
+		r.Pending = nil
+		if err := saveFolder(cfg, r); err != nil {
+			return err
+		}
+	}
+	killPoint("folder-recorded")
+	if err := sn.Remove(ctx, j.OldView); err != nil && !errdefs.IsNotFound(err) {
+		logger.Warn("folder: old view not removed", "folder", r.ID, "view", j.OldView, "error", err)
+	}
+	killPoint("folder-old-view-removed")
+	if err := ensureFolderMount(cfg, r); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(r.planDir()); err != nil {
+		return err
+	}
+	return os.Remove(folderJournalPath(cfg, r.ID))
+}
+
+// rollBackRechain undoes a rechain whose plan does not exist: the upper is
+// untouched, so the folder comes back on its old chain.
+func rollBackRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, j *folderJournal, cause error) error {
+	if err := folderJob(cfg, r, &folderPending{Op: "settle"}, nil); err != nil {
+		return fmt.Errorf("%w; rolling back: %v", cause, err)
+	}
+	if err := sn.Remove(ctx, j.View); err != nil && !errdefs.IsNotFound(err) {
+		return fmt.Errorf("%w; rolling back: remove view %s: %v", cause, j.View, err)
+	}
+	r.Pending = nil
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	if err := ensureFolderMount(cfg, r); err != nil {
+		return fmt.Errorf("%w; and the folder could not be mounted again: %v", cause, err)
+	}
+	if err := os.Remove(folderJournalPath(cfg, r.ID)); err != nil {
+		return err
+	}
+	return cause
+}
+
+func ensureFolderMount(cfg *Config, r *folderRecord) error {
+	if folderUnitState(cfg, r.ID) == "active" {
+		return nil
+	}
+	return startFolderMount(cfg, r)
+}
+
+// folderRecover ends every rechain a kill interrupted (ID "": all), rolled
+// back before its plan exists, rolled forward from it. A folder whose lock is
+// held (a rechain still running) is left to the next pass.
+func folderRecover(ctx context.Context, cfg *Config, id string) error {
+	ids := []string{id}
+	if id == "" {
+		files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.rechain"))
+		if err != nil {
+			return err
+		}
+		ids = nil
+		for _, f := range files {
+			ids = append(ids, strings.TrimSuffix(filepath.Base(f), ".rechain"))
+		}
+	}
+	var errs []error
+	for _, id := range ids {
+		if err := recoverOne(ctx, cfg, id); err != nil {
+			errs = append(errs, fmt.Errorf("folder %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func recoverOne(ctx context.Context, cfg *Config, id string) error {
+	lock, err := lockFile(cfg, "folder-"+id, unix.LOCK_EX, 0, "folder "+id)
+	if err != nil {
+		logger.Info("folder recovery deferred: the folder is busy", "folder", id, "error", err)
+		return nil
+	}
+	defer lock.Close()
+	j, err := loadJournal(cfg, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	sn, closeSn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeSn()
+	switch {
+	case r.View == j.View:
+		logger.Info("folder rechain recovered: rolled forward from the record", "folder", id, "base", j.Base)
+		return finishRechain(ctx, cfg, sn, r, j, nil)
+	case len(j.Lowers) > 0 && fileExists(filepath.Join(r.planDir(), "plan.json")):
+		if err := stopFolderMount(cfg, r); err != nil {
+			return err
+		}
+		report, err := runRechainJob(cfg, r, j)
+		if err != nil {
+			return err
+		}
+		logger.Info("folder rechain recovered: rolled forward from its plan", "folder", id, "base", j.Base)
+		return finishRechain(ctx, cfg, sn, r, j, report)
+	}
+	cause := fmt.Errorf("folder %s: rechain onto %s interrupted before its plan", id, j.Base)
+	if err := rollBackRechain(ctx, cfg, sn, r, j, cause); err != cause {
+		return err
+	}
+	logger.Info("folder rechain recovered: rolled back", "folder", id, "base", j.Base)
+	return nil
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// recoverFolders is recoveryPass's step for folders: `folder -op recover`
+// as a child, so a hung job cannot stop the pass's other steps for long.
+func recoverFolders(ctx context.Context, cfg *Config) {
+	files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.rechain"))
+	if len(files) == 0 {
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return
+	}
+	out, err := sessionCommandContext(ctx, self, "folder", "-config", cfg.path, "-op", "recover").CombinedOutput()
+	if err != nil {
+		logger.Warn("folder recovery failed; retried next pass", "error", err, "output", strings.TrimSpace(string(out)))
+	}
 }
 
 func folderView(cfg *Config, r *folderRecord) map[string]any {
@@ -821,6 +1049,17 @@ func folderUnitCommand(command string, args []string) error {
 			return err
 		}
 		return runRechainScript(r, fov, "rechain", filepath.Join(p.repo, "objects"), r.Lowers, r.Pending.NewLowers, r.Pending.Base)
+	case "settle":
+		// A rollback: the private mounts and scratch of a killed job go.
+		for _, m := range []string{"view", "mnt"} {
+			_ = exec.Command("fusermount3", "-u", "-z", filepath.Join(r.scratch(), m)).Run()
+		}
+		for _, dir := range []string{r.scratch(), r.planDir() + ".tmp", r.planDir()} {
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "remove":
 		return folderRemove(r)
 	}
@@ -894,7 +1133,10 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 	if err != nil {
 		return err
 	}
-	return runRechainScript(r, fov, "materialize", filepath.Join(p.repo, "objects"), r.Lowers, r.Lowers, r.Pending.Base)
+	if err := runRechainScript(r, fov, "materialize", filepath.Join(p.repo, "objects"), r.Lowers, r.Lowers, r.Pending.Base); err != nil {
+		return err
+	}
+	return os.RemoveAll(r.planDir())
 }
 
 func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string) error {
@@ -905,13 +1147,39 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	args := []string{filepath.Join(filepath.Dir(self), "folder_rechain.py"), "--mode", mode,
 		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
 		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
-		"--scratch", r.scratch(), "--fov", fov}
+		"--scratch", r.scratch(), "--plan", r.planDir(), "--fov", fov}
+	if mode == "rechain" {
+		args = append(args, "--old-base", r.Pending.OldBase)
+	}
+	// Test builds: the script's kill points (folder-planned, -applying,
+	// -written, -applied), claimed once like killPoint's.
+	if point := testHook("KILL_AT"); slices.Contains(rechainScriptKillPoints, point) && killOnceClaim(point) {
+		args = append(args, "--kill-at", point)
+	}
 	if r.SentObjects != "" {
 		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+// rechainScriptKillPoints: folder_rechain.py's kill points (kill_point).
+var rechainScriptKillPoints = []string{"folder-planned", "folder-applying", "folder-written", "folder-applied"}
+
+// killOnceClaim: killPoint's once-only rule (KILL_ONCE) for a point another
+// process acts on: true when this caller may pass the point on.
+func killOnceClaim(point string) bool {
+	dir := testHook("KILL_ONCE")
+	if dir == "" {
+		return true
+	}
+	f, err := os.OpenFile(filepath.Join(dir, point+".killed"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
 }
 
 func folderRemove(r *folderRecord) error {

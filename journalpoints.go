@@ -89,6 +89,13 @@ func journalPoints() []journalPoint {
 	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
 	add("daemon-rejection", envKill, []string{"train.go:keepRejection"}, "rejection-tmp", "rejection-evicting")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
+	// A folder's rechain (folder.go): journal <state>/folders/<id>.rechain,
+	// ended by folderRecover in recoveryPass: rolled back before the job's
+	// plan exists, rolled forward from it.
+	add("folder-rechain", envKill, []string{"folder.go:folderRechain"}, "folder-journaled", "folder-view", "folder-stopped")
+	add("folder-rechain", envKill, []string{"folder_rechain.py:main"}, "folder-planned")
+	add("folder-rechain", envKill, []string{"folder_rechain.py:apply"}, "folder-applying", "folder-written", "folder-applied")
+	add("folder-rechain", envKill, []string{"folder.go:finishRechain"}, "folder-recorded", "folder-old-view-removed")
 	// Slice discard: `worktree remove --discard` parks the upper under
 	// <uppers>/.discarded (journal <entry>.discarding.json, finished by
 	// Client.restore_discarding in every reaper and watcher pass) and

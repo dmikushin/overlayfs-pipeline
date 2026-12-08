@@ -55,6 +55,7 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	sweepMountPoints(cfg)
 	sweepAtomicTemps(cfg)
 	sweepGitLocks(cfg)
+	recoverFolders(ctx, cfg)
 }
 
 // --- down -purge ---------------------------------------------------------

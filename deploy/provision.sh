@@ -25,6 +25,8 @@
 #                                            reads), <project>.yml and <project>.state (`up`)
 #   STORE/NAME               0700 NAME:NAME  backend/, view/, warm trees
 #   /run/NAME/control.sock   0660 NAME:NAME  clients = members of group NAME
+#   /run/NAME/folders/<id>   0700 NAME:NAME + ACL u:<agent>:x  agent folders (folder.go)
+#   /var/lib/systemd/linger/NAME             the user's manager lingers (folder units)
 # A client's existing processes get the new group only with a new login
 # session (or `sudo -u USER ...`, which initialises the groups again).
 set -euo pipefail
@@ -82,6 +84,12 @@ if ! id -u "$name" >/dev/null 2>&1; then
     "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/bin/nologin "$name"
     say "user $name created"
 fi
+# Agent folders run in units of the service user's own systemd user manager
+# (folder.go): it must linger, or it stops (with every folder) when the
+# user's last session ends, and never starts without one. Idempotent.
+"${S[@]}" loginctl enable-linger "$name"
+linger=$("${S[@]}" loginctl show-user "$name" -P Linger 2>/dev/null || true)
+[[ $linger == yes ]] || { say "error: loginctl enable-linger $name did not take effect (Linger=${linger:-unknown}); folders need the user's manager"; exit 1; }
 for client in "${clients[@]}"; do
     if ! id -nG "$client" | tr ' ' '\n' | grep -qx "$name"; then
         "${S[@]}" usermod -aG "$name" "$client"

@@ -1183,8 +1183,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	var jobCg *jobCgroup
 	if kind != "" && theLedger != nil {
 		var err error
-		job, err = theLedger.admit(ctx, kind, flags["project"], worktreeKey)
-		if err == nil && kind != "worktree" {
+		key := worktreeKey
+		if kind == "folder" {
+			key = flags["id"]
+		}
+		job, err = theLedger.admit(ctx, kind, flags["project"], key)
+		if err == nil && kind != "worktree" && kind != "folder" {
 			jobCg, err = theCgroups.create(job.id, reservationFactor*job.reserve)
 			if err != nil {
 				theLedger.finish(job, 0)
@@ -1285,6 +1289,9 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	}
 	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
 		theLedger.dropWorktree(flags["project"], worktreeKey)
+	}
+	if req.Argv[0] == "folder" && flags["op"] == "release" && code == 0 && theLedger != nil {
+		theLedger.dropFolder(flags["id"])
 	}
 	if req.Argv[0] == "up" && code == 0 {
 		// An operator's up may have re-seeded a project whose automatic

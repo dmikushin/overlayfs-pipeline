@@ -121,7 +121,7 @@ func (s spaceSample) memoryShort() bool {
 
 type spaceJob struct {
 	id      uint64
-	kind    string // land, exec, worktree
+	kind    string // land, exec, worktree, folder
 	project string
 	key     string // worktree: "<uid>/<name>"
 	reserve uint64
@@ -139,6 +139,9 @@ type spaceJob struct {
 // booked is what j holds back from free space: Q x its reservation, less
 // what a worktree has already written.
 func (j *spaceJob) booked() uint64 {
+	if j.kind == "folder" {
+		return j.reserve // the cap itself: the fork refuses growth beyond it
+	}
 	b := satMul(reservationFactor, j.reserve)
 	if j.kind == "worktree" {
 		b -= min(b, j.upper)
@@ -193,6 +196,8 @@ type spaceLedger struct {
 	// whose warm tree is unknown or smaller (never 0); defaultWorktree the
 	// same for a worktree.
 	defaultReserve, defaultWorktree uint64
+	// folderCap: a folder's booking, its project's upper cap (folder.go).
+	folderCap func(project string) uint64
 	// fsSize is the size of the filesystem a job kind of a project writes:
 	// the bound of any reported upper size.
 	fsSize func(kind, project string) uint64
@@ -237,6 +242,11 @@ func admissionKind(argv []string) string {
 	switch argv[0] {
 	case "land", "exec":
 		return argv[0]
+	case "folder":
+		// A folder books its upper cap from its create to its release.
+		if flags := flagPairs(argv[1:]); flags["op"] == "create" {
+			return "folder"
+		}
 	case "wtchain":
 		if flags := flagPairs(argv[1:]); flags["op"] == "ensure" && flags["name"] != "" {
 			return "worktree"
@@ -262,6 +272,9 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 	l.mu.Lock()
 	past := slices.Clone(l.history[kind+"/"+project])
 	l.mu.Unlock()
+	if kind == "folder" && l.folderCap != nil {
+		return max(l.folderCap(project), 1), "folder cap"
+	}
 	floor := l.defaultReserve
 	if kind == "worktree" && l.defaultWorktree != 0 {
 		floor = l.defaultWorktree
@@ -309,7 +322,7 @@ func (l *spaceLedger) sums(dev uint64, upTo *spaceJob) (uint64, int) {
 // fits decides B3 for j against s; why names the failing check with its
 // measured numbers, and the filesystem whose consumers should be named.
 func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, short *fsView) {
-	if j.kind == "worktree" && s.FuseMountMax > 0 {
+	if (j.kind == "worktree" || j.kind == "folder") && s.FuseMountMax > 0 {
 		creating := 0
 		for _, o := range l.live {
 			if o.kind == "worktree" && !o.created {
@@ -538,6 +551,28 @@ func (l *spaceLedger) dropWorktree(project, key string) {
 	l.cond.Broadcast()
 	l.mu.Unlock()
 	l.publish()
+}
+
+// dropFolder releases a folder's booking (`folder release`).
+func (l *spaceLedger) dropFolder(id string) {
+	l.mu.Lock()
+	for k, j := range l.live {
+		if j.kind == "folder" && j.key == id && j.created {
+			delete(l.live, k)
+		}
+	}
+	l.cond.Broadcast()
+	l.mu.Unlock()
+	l.publish()
+}
+
+// bookFolder books a folder found at daemon start (B2), at its recorded cap.
+func (l *spaceLedger) bookFolder(project, id string, cap uint64) {
+	dev := l.devOf("folder", project)
+	l.mu.Lock()
+	l.nextID++
+	l.live[l.nextID] = &spaceJob{id: l.nextID, kind: "folder", project: project, key: id, reserve: max(cap, 1), basis: "folder cap", dev: dev, created: true}
+	l.mu.Unlock()
 }
 
 // bookWorktree books a registered worktree found at daemon start (B2: the
@@ -1323,6 +1358,21 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	for _, name := range worktreeProjects(cfg) {
 		for key := range registeredWorktrees(cfg, name) {
 			l.bookWorktree(name, key)
+		}
+	}
+	l.folderCap = func(project string) uint64 {
+		p, err := loadProject(cfg, project)
+		if err != nil {
+			return 0
+		}
+		capBytes, _ := p.folderCaps(cfg)
+		return capBytes
+	}
+	if files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json")); err == nil {
+		for _, f := range files {
+			if r, err := loadFolder(cfg, strings.TrimSuffix(filepath.Base(f), ".json")); err == nil {
+				l.bookFolder(r.Project, r.ID, r.MaxUpperBytes)
+			}
 		}
 	}
 	l.sample = l.measure()
