@@ -1649,7 +1649,10 @@ class Client:
                 raise Refusal(f'{wt} is detached here, but its daemon {pid} still serves a copy that is in use by '
                               f'{", ".join(held)}; its upper {upper_dir} is kept; run the command again once they '
                               'are gone')
-            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            except ProcessLookupError:
+                return  # it exited after the settle wait
             if not poller.poll(int(timeout * 1000)):
                 raise Refusal(f'the daemon {pid} of {wt} (idle copies only) did not exit within {timeout} s of SIGTERM; '
                               f'its upper {upper_dir} is kept')
@@ -3545,7 +3548,9 @@ class Client:
             # (2) Freeze: no process may hold the worktree (liveness only: a
             # holder the scan cannot see changes nothing below); the
             # registration is locked; detach and wait for the old daemon.
-            held = self.in_use(wt)
+            # Users at the worktree path only (as before): the import deletes no
+            # upper, and a copy elsewhere is reported by the detach's timeout.
+            held = worktree_holders.holders(wt, None, exclude=[self.daemon_of(wt)])
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
             if not self.registration(wt)[1]:
