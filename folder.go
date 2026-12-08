@@ -218,9 +218,6 @@ func folderClient(ctx context.Context, args []string) error {
 		}
 	}
 	argv := []string{"folder", "-op", op}
-	if *asJSON {
-		argv = append(argv, "-json")
-	}
 	switch op {
 	case "create":
 		if *project == "" || len(positional) != 0 {
@@ -243,6 +240,9 @@ func folderClient(ctx context.Context, args []string) error {
 		}
 	}
 	if *base == "" || op == "release" || op == "ls" {
+		if *asJSON {
+			argv = append(argv, "-json")
+		}
 		return relay(ctx, argv)
 	}
 	if op == "rechain" {
@@ -255,7 +255,11 @@ func folderClient(ctx context.Context, args []string) error {
 			}
 			commit = *base
 		}
-		return relay(ctx, append(argv, "-base", commit))
+		argv = append(argv, "-base", commit)
+		if *asJSON {
+			argv = append(argv, "-json")
+		}
+		return relay(ctx, argv)
 	}
 	// create --base REV: the commit and what it needs beyond the published
 	// line go as a pack (as exec -commit sends them); the service keeps them
@@ -266,7 +270,11 @@ func folderClient(ctx context.Context, args []string) error {
 	}
 	modules.Close()
 	defer objects.Close()
-	return relay(ctx, append(argv, "-base", commit, "-objects-fd", "3"), objects)
+	argv = append(argv, "-base", commit, "-objects-fd", "3")
+	if *asJSON {
+		argv = append(argv, "-json")
+	}
+	return relay(ctx, argv, objects)
 }
 
 // ---------------------------------------------------------------- service

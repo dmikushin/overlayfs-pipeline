@@ -244,22 +244,37 @@ func admissionKind(argv []string) string {
 		return argv[0]
 	case "folder":
 		// A folder books its upper cap from its create to its release.
-		if flags := flagPairs(argv[1:]); flags["op"] == "create" {
+		if flags := flagPairs(argv); flags["op"] == "create" {
 			return "folder"
 		}
 	case "wtchain":
-		if flags := flagPairs(argv[1:]); flags["op"] == "ensure" && flags["name"] != "" {
+		if flags := flagPairs(argv); flags["op"] == "ensure" && flags["name"] != "" {
 			return "worktree"
 		}
 	}
 	return ""
 }
 
-// flagPairs reads "-flag value" pairs of a checked request up to "--".
-func flagPairs(args []string) map[string]string {
+// flagPairs reads the flags of a checked request ARGV up to "--": "-flag
+// value" pairs, and the schema's bool flags ("true"), which take no value
+// (read as pairs, a bool before -project shifted every later flag: a folder
+// create with -json first was booked under no project and no id).
+func flagPairs(argv []string) map[string]string {
+	schema := requestSchemas[argv[0]]
 	out := map[string]string{}
-	for i := 0; i+1 < len(args) && args[i] != "--"; i += 2 {
-		out[strings.TrimLeft(args[i], "-")] = args[i+1]
+	args := argv[1:]
+	for i := 0; i < len(args) && args[i] != "--"; {
+		name := strings.TrimLeft(args[i], "-")
+		if slices.Contains(schema.bools, name) {
+			out[name] = "true"
+			i++
+			continue
+		}
+		if i+1 >= len(args) {
+			break
+		}
+		out[name] = args[i+1]
+		i += 2
 	}
 	return out
 }

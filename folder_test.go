@@ -56,3 +56,17 @@ func TestMountLowers(t *testing.T) {
 		t.Error("a view without lowerdir accepted")
 	}
 }
+
+// TestFlagPairsSkipsBools: the daemon's ledger reads -project and -id of a
+// request whose bool flag comes first (a folder create with -json first was
+// booked under no project and no id).
+func TestFlagPairsSkipsBools(t *testing.T) {
+	got := flagPairs([]string{"folder", "-op", "create", "-json", "-project", "p", "-id", "w1"})
+	if got["op"] != "create" || got["project"] != "p" || got["id"] != "w1" || got["json"] != "true" {
+		t.Errorf("flagPairs: %v", got)
+	}
+	got = flagPairs([]string{"exec", "-project", "p", "-tar-out", "--", "-x", "y"})
+	if got["project"] != "p" || got["x"] != "" {
+		t.Errorf("flagPairs stops at --: %v", got)
+	}
+}

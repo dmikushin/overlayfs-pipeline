@@ -1148,7 +1148,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	// read its upper) goes into the ledger, shown by status.
 	// (Flags read pairwise: flagValue would take the value "event" of -op
 	// for the flag -event.)
-	flags := flagPairs(req.Argv[1:])
+	flags := flagPairs(req.Argv)
 	worktreeKey := fmt.Sprintf("%d/%s", cred.Uid, flags["name"])
 	if req.Argv[0] == "wtchain" && flags["op"] == "event" && theLedger != nil {
 		if n, err := strconv.ParseUint(flags["bytes"], 10, 64); err == nil {

@@ -109,23 +109,38 @@ class Env:
         for f in ("bwrap.so", "libbwrap.so.0"):
             self.root("install", "-m", "0755", os.path.join(self.a.bwrap, f), os.path.join(self.bin, "py", f))
         self.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, self.svc, self.bp)
-        self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, RUN, self.svc + "/projects")  # as provision.sh
+        self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, self.svc + "/projects")  # as provision.sh
         self.root("install", "-d", "-m", "0700", "-o", AGENT, self.home)
         self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
                     "-socket", self.svc + "/run/p.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
                     "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl")
-        self.as_svc("systemd-run", "--user", "--quiet", "--collect", "--unit=" + self.daemon_unit,
-                    "-p", "Delegate=yes", os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
+        self.start_daemon()
+        self.fixture()
+
+    def start_daemon(self, env=()):
+        """The daemon as a system service with the properties of deploy/overlayfs-pipeline.service
+        that matter to folders: User, RuntimeDirectory (/run/<name>, removed at every stop),
+        Delegate, KillMode=control-group. ENV: test hooks (a testhooks build)."""
+        extra = []
+        for kv in env:
+            extra += ["-E", kv]
+        self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
+                  "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
+                  "-p", "KillMode=control-group", *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
+        self.wait_socket()
+
+    def wait_socket(self):
         for _ in range(200):
             if self.root("test", "-S", RUN + "/control.sock", check_rc=False).returncode == 0:
-                break
+                return
             time.sleep(0.05)
-        else:
-            raise SystemExit("folder_acceptance: the daemon made no control socket; journal: " +
-                             self.as_svc("journalctl", "--user", "-u", self.daemon_unit, "-n", "30", "--no-pager", check_rc=False).stdout)
-        self.fixture()
+        raise SystemExit("folder_acceptance: the daemon made no control socket; journal: " +
+                         self.root("journalctl", "-u", self.daemon_unit, "-n", "30", "--no-pager", check_rc=False).stdout)
+
+    def stop_daemon(self):
+        self.root("systemctl", "stop", self.daemon_unit, check_rc=False)
 
     def fixture(self):
         """step1.sh of the experiment, as the agent, then up (seeds k) and two landings."""
@@ -217,11 +232,11 @@ git -C "$P" checkout -q k
     def teardown(self, quiet=False):
         st = os.path.join(self.svc, "state", "folders")
         if self.root("test", "-d", st, check_rc=False).returncode == 0:
-            for f in self.root("ls", st).stdout.split():
+            for f in [x for x in self.root("ls", st).stdout.split() if x.endswith(".json")]:
                 self.root("sudo", "-n", "-u", SVC, "env", "-i", "PATH=/usr/bin", "XDG_RUNTIME_DIR=" + self.xdg,
                           os.path.join(self.bin, "bs"), "folder", "-config", self.config, "-op", "release",
                           "-id", f[:-5], check_rc=False)
-        self.as_svc("systemctl", "--user", "stop", self.daemon_unit, check_rc=False)
+        self.stop_daemon()
         units = self.as_svc("systemctl", "--user", "list-units", "--plain", "--no-legend", "--all", SVC + "-folder*", check_rc=False).stdout
         for line in units.splitlines():
             if line.split():
@@ -258,8 +273,8 @@ def s1(e):
     fid = f["id"]
     store = store_of(e, fid)
     # The agent writes through the mount, from a sandbox; ownership seen inside the user namespace.
-    r = e.sandbox(f, "echo hello > newfile && mkdir newdir && chmod 0600 newfile && stat -c '%u %n' newfile newdir src/f.c "
-                     "&& git config user.name agent && echo GITCONFIG_OK", check_rc=False)
+    r = e.sandbox(f, "echo hello > newfile && mkdir newdir && stat -c '%u %n' newfile newdir src/f.c "
+                     "&& git config user.name agent && sed -i 's/hello/hello/' newfile && echo GITCONFIG_OK", check_rc=False)
     owners = dict((l.split()[1], int(l.split()[0])) for l in r.stdout.splitlines() if len(l.split()) == 2 and l.split()[0].isdigit())
     check("s1_write_through", r.returncode == 0 and "GITCONFIG_OK" in r.stdout, "rc=%d %s %s" % (r.returncode, r.stdout.strip()[-300:], r.stderr.strip()[-300:]))
     check("s1_owner_existing_file", owners.get("src/f.c") == e.agent_uid, "src/f.c uid=%s agent=%d" % (owners.get("src/f.c"), e.agent_uid))
@@ -295,21 +310,43 @@ def s1(e):
     acl = e.root("getfacl", "-cn", f["bind"]["source"]).stdout
     other = e.as_svc("ls", f["mount"], check_rc=False)
     check("s1_parent_owner_only", "user:%d:--x" % e.agent_uid in acl and "group::---" in acl and "other::---" in acl, acl.replace("\n", " "))
+    # The cap is booked in the daemon's ledger (status -json, space.jobs) while the folder lives.
+    def booking():
+        st = e.bs("status", "-json", check_rc=False)
+        try:
+            jobs = json.loads(st.stdout).get("space", {}).get("jobs") or []
+        except ValueError:
+            return "unparsable: " + st.stdout[-200:] + st.stderr[-200:]
+        return [(j["Kind"], j["Key"], j["Booked"]) for j in jobs if j["Kind"] == "folder"]
+    check("s1_cap_booked_at_create", booking() == [("folder", fid, 8388608)], str(booking()))
     # A restart of the service does not kill the folder (its daemon is in its own unit).
     pid = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
-    e.as_svc("systemctl", "--user", "restart", e.daemon_unit)
+    e.root("systemctl", "restart", e.daemon_unit)
+    e.wait_socket()
     time.sleep(0.5)
     pid2 = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     r = e.sandbox(f, "cat newfile", check_rc=False)
     check("s1_service_restart_keeps_folder", pid == pid2 and pid != "0" and r.stdout.strip() == "hello", "pid %s -> %s read=%r" % (pid, pid2, r.stdout.strip()))
+    check("s1_cap_booked_after_restart", booking() == [("folder", fid, 8388608)], str(booking()))
+    # A login session of the service user that ends (a logout) leaves the lingering manager and
+    # the folder unit alone.
+    sess = e.root("systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=" + SVC, "-p", "PAMName=login",
+                  "sh", "-c", "echo session=$XDG_SESSION_ID; loginctl show-user %s -P Sessions" % SVC, check_rc=False)
+    time.sleep(0.5)
+    pid3 = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
+    r = e.sandbox(f, "cat newfile", check_rc=False)
+    linger = e.root("loginctl", "show-user", SVC, "-P", "Linger", check_rc=False).stdout.strip()
+    check("s1_logout_keeps_folder", sess.returncode == 0 and re.search(r"session=\d+", sess.stdout) is not None and pid3 == pid and r.stdout.strip() == "hello" and linger == "yes",
+          "session rc=%d %r; pid %s -> %s; linger=%s read=%r" % (sess.returncode, sess.stdout.strip(), pid, pid3, linger, r.stdout.strip()))
     for _ in range(100):
         if e.root("test", "-S", RUN + "/control.sock", check_rc=False).returncode == 0:
             break
         time.sleep(0.05)
     ls = e.bs("folder", "ls", "--json", check_rc=False)
     check("s1_ls_lists_own", ls.returncode == 0 and any(x["id"] == fid for x in json.loads(ls.stdout)["folders"]), ls.stdout[-300:] + ls.stderr[-300:])
-    # Release: unmounts, removes the unit, the upper and the record.
+    # Release: unmounts, removes the unit, the upper and the record; the booking goes.
     r = e.bs("folder", "release", fid, check_rc=False)
+    check("s1_cap_unbooked_at_release", booking() == [], str(booking()))
     mounts = e.root("cat", "/proc/self/mounts").stdout
     gone = {"rc": r.returncode, "unit": unit_active(e, fid), "mounted": f["mount"] in mounts,
             "store": e.root("test", "-e", store, check_rc=False).returncode == 0,
