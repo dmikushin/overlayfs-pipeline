@@ -14,6 +14,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,12 +25,29 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 import worktree  # noqa: E402
 
+
+def fork_binary(checkout):
+    """The fork's binary at the commit CHECKOUT records (deploy/build-fuse-overlayfs.sh's
+    PREFIX/fuse-overlayfs-<commit>), under $OVERLAYFS_PIPELINE_SCRATCH/fuse-build.
+
+    The bare PREFIX/fuse-overlayfs symlink names whatever was built last and needs no
+    fork options at all: it refused lockfile= (the mount of every worktree), while the
+    binary of the recorded commit accepts it."""
+    scratch = os.environ.get('OVERLAYFS_PIPELINE_SCRATCH') or os.path.join(checkout, '.scratch')
+    recorded = subprocess.run(['git', '-C', checkout, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'],
+                              capture_output=True, text=True, check=True).stdout.split()[2]
+    path = os.path.join(scratch, 'fuse-build', f'fuse-overlayfs-{recorded[:12]}')
+    if not os.access(path, os.X_OK):
+        raise SystemExit(f'{path} is missing: build it once with deploy/build-fuse-overlayfs.sh {scratch}/fuse-build')
+    return path
+
+
 ap = argparse.ArgumentParser()
 ap.add_argument('--mounts', type=int, default=150)
 ap.add_argument('--threads', type=int, default=4)
 ap.add_argument('--files', type=int, default=5000)
 ap.add_argument('--depth', type=int, default=32)
-ap.add_argument('--fuse', default=os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs'))
+ap.add_argument('--fuse', default=fork_binary(HERE))
 args = ap.parse_args()
 
 root = tempfile.mkdtemp(prefix='wt-stress-', dir='/dev/shm')
@@ -78,6 +96,7 @@ try:
     git('add', '-A')
     git('commit', '-qm', 'base')
     for k in range(args.depth - 1):
+        os.makedirs(f'{root}/src/d{k % 50}/s0', exist_ok=True)  # only F>50 made d1..; a small --files needs them
         with open(f'{root}/src/d{k % 50}/s0/change.txt', 'w') as f:
             f.write(f'{k}\n')
         git('add', '-A')
@@ -85,6 +104,10 @@ try:
     subprocess.run(['git', 'init', '-q', '--bare', f'{root}/canon.git'], check=True)
     git('push', '-q', f'{root}/canon.git', 'HEAD:refs/heads/published')
     commits = git('rev-list', '--reverse', 'HEAD').split()
+    # worktree.py's service side makes WTP_LAYERS' parent only when that parent
+    # is setgid (as init and provision.sh -L make it, 0750|S_ISGID): every
+    # directory below stays in the clients' group. Here ROOT is the parent.
+    os.chmod(root, 0o750 | stat.S_ISGID)
     chain_env = dict(WTP_PROJECT='stress', WTP_REPO=f'{root}/canon.git', WTP_REF='refs/heads/published',
                      WTP_LAYERS=f'{root}/layers', WTP_ROOT=root, WTP_NAME='w-{name}', WTP_QUOTA='0',
                      WTP_PEER_UID=str(os.getuid()), WTP_MIN_FREE='0')
