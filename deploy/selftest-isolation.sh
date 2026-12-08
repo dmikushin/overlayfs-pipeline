@@ -40,7 +40,11 @@ for arg; do
 done
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/.." && pwd)
-work=${SELFTEST_WORK:-$HOME/scratch/overlayfs-pipeline/service/selftest}
+# The scratch root is the user's (this script is not run under sudo):
+# $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch, as the Python harness does.
+CHECKOUT=$src
+. "$src/tests/scratch_root.sh"
+work=${SELFTEST_WORK:-$SCRATCH_ROOT/service/selftest}
 # A store root other than the default, as provision.sh -s gives it.
 prefix=/opt/$name home=/var/lib/$name storeroot=/dev/shm/$name-store store=$storeroot/$name
 ctl=/run/$name/control.sock

@@ -4,8 +4,13 @@ The scratch root is $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch
 (ignored by git): no default names a path of one host. Under it:
   fuse-build/   deploy/build-fuse-overlayfs.sh's PREFIX (fuse-overlayfs-<commit>)
   worktree/     fuse-upstream-<commit>, the upstream build the self-test refuses
+                (and the cross-uid selftest's fuse log)
+  service/      deploy/selftest-isolation.sh's working directory
 and it is the default BS_DISK_TMP (a directory on a filesystem without quota
 accounting, beside the checkout).
+
+The shell scripts read the same rule without Python (tests/scratch_root.sh);
+keep the two in step.
 
 python3 tests/scratch_paths.py prints the defaults for this checkout.
 """
@@ -35,9 +40,18 @@ def upstream_fuse(checkout=CHECKOUT):
     return str(scratch_root(checkout) / 'worktree' / 'fuse-upstream-9afb0e41dae1')
 
 
+def xuid_fuse_log(checkout=CHECKOUT):
+    return str(scratch_root(checkout) / 'worktree' / 'xuid-fuse.log')
+
+
+def selftest_work(checkout=CHECKOUT):
+    return str(scratch_root(checkout) / 'service' / 'selftest')
+
+
 def disk_tmp(checkout=CHECKOUT):
     return Path(os.environ.get('BS_DISK_TMP') or scratch_root(checkout))
 
 
 if __name__ == '__main__':
-    print(f'scratch_root={scratch_root()}\nfork_binary={fork_binary()}\nupstream_fuse={upstream_fuse()}\ndisk_tmp={disk_tmp()}')
+    print(f'scratch_root={scratch_root()}\nfork_binary={fork_binary()}\nupstream_fuse={upstream_fuse()}\n'
+          f'xuid_fuse_log={xuid_fuse_log()}\nselftest_work={selftest_work()}\ndisk_tmp={disk_tmp()}')

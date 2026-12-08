@@ -22,6 +22,10 @@ scenarios fail for a reason of the runner's, and the run exits 2.
 
 Nothing runs at import (a tool that loads this module starts no mutant, no
 build and no mount); --list names every mutant without running one.
+
+The fork binaries and cargo home are under the scratch root of the checkout
+($OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch/fuse-build; the trees
+themselves are under WORKDIR).
 """
 import argparse
 import concurrent.futures
@@ -35,6 +39,8 @@ from pathlib import Path
 # The Go daemon's sources live under this directory; mutant entries name the
 # file relative to it.
 GO_DIR = 'cmd/build-snapshotter'
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tests'))
+import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or CHECKOUT/.scratch)
 
 MUTANTS = {
     # name: (file, old text, new text, scenarios)
@@ -900,7 +906,7 @@ def run(name, work, src, binary_dir):
     # edits it; every other mutant runs with the fork binary of that commit.
     fork = 'third_party/fuse-overlayfs'
     recorded = subprocess.run(['git', '-C', src, 'ls-tree', 'HEAD', fork], capture_output=True, text=True, check=True).stdout.split()[2]
-    fuse = Path(os.path.expanduser(f'~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-{recorded[:12]}'))
+    fuse = Path(scratch_paths.scratch_root(src) / 'fuse-build' / f'fuse-overlayfs-{recorded[:12]}')
     subprocess.run(['rm', '-rf', tree / fork], check=True)
     subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', src / fork, tree / fork], check=True)
     subprocess.run(['git', '-C', tree / fork, 'checkout', '-q', '--detach', recorded], check=True)
@@ -931,7 +937,7 @@ def run(name, work, src, binary_dir):
             target = work / 'cargo-target' / name
             build = subprocess.run(['cargo', 'build', '--release', '--locked', '--offline'], cwd=tree / fork, stdout=out, stderr=out,
                                    env=dict(os.environ, CARGO_TARGET_DIR=str(target),
-                                            CARGO_HOME=os.environ.get('CARGO_HOME_OVERRIDE') or os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/cargo-home')))
+                                            CARGO_HOME=os.environ.get('CARGO_HOME_OVERRIDE') or scratch_paths.scratch_root(src) / 'fuse-build' / 'cargo-home'))
             if build.returncode:
                 return name, 'ERROR', f'fork build failed, see {log}'
             fuse = target / 'release/fuse-overlayfs'
