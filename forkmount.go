@@ -158,6 +158,9 @@ func (f *forkFiles) mount(target string) error {
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("mount worker: the fork did not mount the verification folder at %s: %w", target, err)
 	}
+	// The mount worker (the PID namespace's init) killed with the daemon
+	// serving: the namespace and the daemon go with it.
+	killPoint("vfolder-mounted")
 	// Back to private: nothing the build mounts there propagates further.
 	if err := unix.Mount("", target, "", unix.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("mount worker: make %s private again: %w", target, err)

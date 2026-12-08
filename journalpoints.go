@@ -96,6 +96,12 @@ func journalPoints() []journalPoint {
 	add("folder-rechain", envKill, []string{"folder_rechain.py:main"}, "folder-planned")
 	add("folder-rechain", envKill, []string{"folder_rechain.py:apply"}, "folder-applying", "folder-written", "folder-applied")
 	add("folder-rechain", envKill, []string{"folder.go:finishRechain"}, "folder-recorded", "folder-old-view-removed")
+	// A verification folder (forkmount.go, design S4): a build killed at
+	// each point leaves no daemon and no mount (they die with its PID
+	// namespace); the active snapshot goes by the next sweep once the build's
+	// lease is free; the train releases the landing's ticket.
+	add("verify-folder", envKill, []string{"publication.go:runBuild"}, "vfolder-prepared", "vfolder-ran", "vfolder-committed")
+	add("verify-folder", envKill, []string{"forkmount.go:mount"}, "vfolder-mounted")
 	// Slice discard: `worktree remove --discard` parks the upper under
 	// <uppers>/.discarded (journal <entry>.discarding.json, finished by
 	// Client.restore_discarding in every reaper and watcher pass) and
