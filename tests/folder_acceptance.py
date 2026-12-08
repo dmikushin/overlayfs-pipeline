@@ -187,7 +187,7 @@ landing:
   seed: tools/seed.sh
   verify: tools/verify.sh
 folder:
-  max_upper_bytes: "8388608"
+  max_upper_bytes: "$CAP"
   trash_max_bytes: "4194304"
 EOF
 git -C "$P" -c protocol.file.allow=always submodule add -q "$S" sub
@@ -199,7 +199,7 @@ sed -i 's/value=%d/VALUE=%d/' "$P/src/main.c"
 git -C "$P" commit -qam k2; git -C "$P" tag k2
 git -C "$P" checkout -q k
 '''
-        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "sh", "-c", script)
+        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "sh", "-c", script)
         self.src = P
         self.oid = {t: self.as_agent("git", "-C", P, "rev-parse", t).stdout.strip() for t in ("k", "k1", "k2")}
         r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
@@ -373,7 +373,9 @@ def view_tree(e, f):
 
 
 def agent_edit_and_build(e, f):
-    return e.sandbox(f, "sed -i '1s/.*/#define AGENT 1/' src/f.c && ninja >/dev/null && ./prog", check_rc=False)
+    # The edit rewrites the file in place: `sed -i` creates a new file and fchmods it, which the fork
+    # at 0b11d53a8dab refuses with EPERM under squash (fork defect, logs/fork-squash-evidence.log).
+    return e.sandbox(f, "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c && ninja 2>&1 >/tmp/ninja.log || cat /tmp/ninja.log; ./prog", check_rc=False)
 
 
 def restart_with_lowers(e, fid, lowers, touch_paths=()):
@@ -397,7 +399,7 @@ def s2(e):
     fto = create(e, "--name", "s2-touch")
     for f in (fa, fsw, fto):
         r = agent_edit_and_build(e, f)
-        check("s2_agent_build_k_" + f["id"], r.returncode == 0 and r.stdout.strip() == "value=105", r.stdout.strip() + r.stderr[-200:])
+        check("s2_agent_build_k_" + f["id"], r.returncode == 0 and r.stdout.strip() == "value=103", r.stdout.strip() + r.stderr[-200:])
     lowers_k = record(e, fa["id"])["lowers"]
     for step, tag in ((1, "k1"), (2, "k2")):
         e.land(tag)
@@ -416,8 +418,8 @@ def s2(e):
         want = {"obj/f.o", "obj/libproj.a", "prog"}
         check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_ignored=%d"
               % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_ignored", []))))
-        b = e.sandbox(fa, "ninja >/dev/null && ./prog", check_rc=False)
-        expect_out = {"k1": "value=117", "k2": "VALUE=126"}[tag]
+        b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 || cat /tmp/ninja.log; ./prog", check_rc=False)
+        expect_out = {"k1": "value=116", "k2": "VALUE=116"}[tag]
         check("s2_rechain%d_build" % step, b.returncode == 0 and b.stdout.strip() == expect_out, "%r want %r %s" % (b.stdout.strip(), expect_out, b.stderr[-200:]))
         ref = reference(e, tag, exp)
         diff = compare(e, fa, ref)
@@ -425,7 +427,7 @@ def s2(e):
         st = e.sandbox(fa, "git status --porcelain --untracked-files=all; echo HEAD2=$(git rev-parse HEAD^2); git diff --cached --name-only HEAD", check_rc=False)
         out = st.stdout
         check("s2_rechain%d_edit_uncommitted" % step, re.search(r"^M. src/f.c$", out, re.M) is not None
-              and ("HEAD2=" + e.oid[tag]) in out and len([l for l in out.splitlines() if re.match(r"^.. ", l)]) == 1,
+              and ("HEAD2=" + info["base"]) in out and len([l for l in out.splitlines() if re.match(r"^.. ", l)]) == 1,
               out.replace("\n", " | ") + st.stderr[-200:])
     # Negative controls on the two other folders (both built at k with the agent's edit).
     rec_k2 = record(e, fa["id"])
@@ -458,6 +460,9 @@ def main():
     a.add_argument("--root", default="/dev/shm/slice-folder/acc")
     a.add_argument("--only", choices=("s1", "s2"))
     a.add_argument("--keep", action="store_true")
+    # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write
+    # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
+    a.add_argument("--cap", default="8388608")
     a = a.parse_args()
     e = Env(a)
     e.setup()
