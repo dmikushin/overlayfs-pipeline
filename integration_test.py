@@ -1780,6 +1780,44 @@ def review_r9_release_manifest(tmp):
     print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
 
 
+@scenario
+def install_ships_fork_fuse(tmp):
+    """Rehearsal B5: install.sh into a clean prefix builds the fork at the submodule commit HEAD records into the
+    release's bin/fuse-overlayfs (sum in bin/SHA256SUMS); it mounts with lockfile= (the distro build lacks it), and
+    it is worktree.py's default FUSE binary."""
+    import ast
+    here = Path(__file__).resolve().parent
+    prefix = Path(tmp) / 'prefix'
+    r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True)
+    assert r.returncode == 0, (r.returncode, r.stderr[-1500:])
+    release = Path(r.stdout.split()[0]).parent
+    fuse = release / 'bin' / 'fuse-overlayfs'
+    assert fuse.is_file() and os.access(fuse, os.X_OK), sorted(p.name for p in release.rglob('*'))
+    subprocess.run(['sha256sum', '--quiet', '--strict', '-c', 'SHA256SUMS'], cwd=release / 'bin', check=True)
+    recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
+                              text=True, check=True).stdout.split()[2]
+    print(f'PASS: install.sh built bin/fuse-overlayfs for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS', flush=True)
+    work = Path(tmp) / 'mount'
+    for d in ('low', 'up', 'work', 'm'):
+        (work / d).mkdir(parents=True)
+    (work / 'low' / 'f').write_text('lower\n')
+    lock = work / 'mount.lock'
+    r = subprocess.run([fuse, '-o', f'lowerdir={work}/low,upperdir={work}/up,workdir={work}/work,lockfile={lock}', work / 'm'],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+    try:
+        assert (work / 'm' / 'f').read_text() == 'lower\n' and Path(f'{lock}.alive').exists(), sorted(os.listdir(work))
+    finally:
+        subprocess.run(['fusermount3', '-u', work / 'm'], check=True)
+    print('PASS: the release\'s bin/fuse-overlayfs mounts with lockfile= (PATH.alive held) and serves the lower', flush=True)
+    # worktree.py's default: RELEASE_FUSE, evaluated as the release's worktree.py defines it.
+    tree = ast.parse((release / 'worktree.py').read_text())
+    (node,) = [n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'RELEASE_FUSE']
+    default = eval(compile(ast.Expression(node.value), 'worktree.py', 'eval'), {'os': os, '__file__': str(release / 'worktree.py')})
+    assert default == str(fuse), (default, str(fuse))
+    print('PASS: worktree.py\'s default FUSE binary is the release\'s bin/fuse-overlayfs', flush=True)
+
+
 def fake_releases(tmp, *ids):
     """PREFIX/releases/<id> for each id: the binary under test and its scripts with a SHA256SUMS, as install.sh lays them out."""
     prefix = Path(tmp) / 'prefix'

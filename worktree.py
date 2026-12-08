@@ -119,6 +119,10 @@ XATTR_PRIVATE = ('user.fuseoverlayfs.', 'trusted.overlay.', 'user.overlay.', 'se
 # FUSE worker threads per worktree mount (fuse-overlayfs defaults to one per
 # CPU: 91 threads and 96 descriptors per mount on an 88-CPU host).
 FUSE_THREADS = int(os.environ.get('OVERLAYFS_PIPELINE_FUSE_THREADS', '4'))
+# The default FUSE binary: the fork install.sh builds into the release beside
+# this file (bin/fuse-overlayfs, the submodule's recorded commit); a distro
+# fuse-overlayfs lacks lockfile= and fails the self-test (rehearsal B5).
+RELEASE_FUSE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'bin', 'fuse-overlayfs')
 
 
 def read_loss_times(path):
@@ -2880,7 +2884,7 @@ class Client:
             common = run_git(args.repo or os.getcwd(), 'rev-parse', '--path-format=absolute',
                              '--git-common-dir').strip()
             self.repo = os.path.dirname(common) if os.path.basename(common) == '.git' else common
-        self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', 'fuse-overlayfs')
+        self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', RELEASE_FUSE)
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
         if self.owner_pass and not args.fuse and self._uppers:
             # The FUSE binary the owner mounts with, recorded by its client.
@@ -7691,7 +7695,7 @@ def client_main(argv):
     ap.add_argument('--project')
     ap.add_argument('--repo')
     ap.add_argument('--uppers')
-    ap.add_argument('--fuse')
+    ap.add_argument('--fuse', help="the fuse-overlayfs binary (default $OVERLAYFS_PIPELINE_FUSE, else the release's bin/fuse-overlayfs)")
     ap.add_argument('--allow-root', action='store_true', help='run as uid 0 (refused otherwise)')
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('reclaim'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
