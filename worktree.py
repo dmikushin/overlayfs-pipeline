@@ -813,7 +813,28 @@ class Chain:
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
-                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state}]
+                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state,
+                 'trash_bytes': {k: e['trash_bytes'] for k, e in self.registry().items() if 'trash_bytes' in e}}]
+
+    def op_seen(self, args):
+        """The caller's reaper reports its worktree NAME's trash bytes
+        (apparent size, the unit of trash_max): recorded in the registry,
+        returned by info and list (the space ledger consumes them)."""
+        try:
+            n = int(args.bytes)
+        except (TypeError, ValueError):
+            raise WtError(f'seen: -bytes {args.bytes!r} is not a byte count')
+        fd = self.lock()
+        try:
+            reg = self.registry()
+            key = f'{self.uid}/{args.name}'
+            if key not in reg:
+                raise WtError(f'seen: worktree {args.name} of uid {self.uid} is not registered')
+            reg[key].update(trash_bytes=n, trash_seen=datetime.datetime.now().isoformat(timespec='seconds'))
+            write_json(os.path.join(self.root, 'registry.json'), reg)
+            return [reg[key]]
+        finally:
+            os.close(fd)
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -898,7 +919,8 @@ class Chain:
         if key in reg and reg[key]['chain'] != chain:
             raise WtError(f'worktree {name} of uid {self.uid} is registered on chain '
                           f'{reg[key]["chain"]}; unregister it first')
-        reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
+        reg[key] = {**{k: v for k, v in reg.get(key, {}).items() if k in ('trash_bytes', 'trash_seen')},
+                    'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
         write_json(os.path.join(self.root, 'registry.json'), reg)
         return reg[key]
@@ -1233,6 +1255,7 @@ def service_main(argv):
     ap.add_argument('--base')
     ap.add_argument('--name')
     ap.add_argument('--chain')
+    ap.add_argument('--bytes')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -2404,6 +2427,24 @@ class Client:
                     continue
         return out
 
+    def report_trash(self, name):
+        """Report NAME's trash bytes to the service when they changed since
+        the last report (the service's record is the space ledger's source)."""
+        n = file_bytes(os.path.join(self.upper_dir(name), 'trash'))
+        mark = os.path.join(self.upper_dir(name), 'trash.reported')
+        try:
+            if open(mark).read().strip() == str(n):
+                return
+        except OSError:
+            pass
+        try:
+            self.svc('seen', name=name, bytes=str(n))
+        except WtError as e:
+            print(f'worktree: reporting the trash bytes of {name} to the service failed: {e}', file=sys.stderr)
+            return
+        with open(mark, 'w') as fh:
+            fh.write(f'{n}\n')
+
     def forward_evictions(self, name):
         """Evictions the mount made to stay within trash_max (its trash.log):
         recorded in the service's log (the record) and the caller's audit log,
@@ -2437,6 +2478,8 @@ class Client:
                 out += self.restore_reaping()
             for name in self.names():
                 wt = self.wt_path(name)
+                if apply:
+                    self.report_trash(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
                 try:

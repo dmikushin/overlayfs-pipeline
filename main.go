@@ -169,7 +169,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtName, "name", "", "worktree name")
 			flags.StringVar(&wtChain, "chain", "", "chain id")
 			flags.StringVar(&wtEvent, "event", "", "op event: the client event to record (trash-evicted)")
-			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes")
+			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes; op seen: the worktree's trash bytes")
 			flags.StringVar(&wtEntry, "entry", "", "op event: the trash entry")
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 		case "land":

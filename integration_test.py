@@ -7003,6 +7003,35 @@ def review_e1_trash(tmp):
         f.finish()
 
 
+@scenario
+def review_trash_e_bytes_reported(tmp):
+    """Trash accounting for the service: the reaper reports each worktree's trash bytes (apparent size, the unit of trash_max), and `wtchain -op info` and `-op list` return them per worktree; the number equals the trash directory's size."""
+    f = WorktreeFixture(tmp, yml_extra='  trash_max_bytes: 20000000\n')
+    try:
+        f.wt('create', 'e')
+        w = f.path('e')
+        for i, n in enumerate((1000, 3 << 20, 12345)):
+            (w / f'f{i}').write_bytes(b'x' * n)
+            os.remove(w / f'f{i}')
+        trash = f.uppers / 'e/trash'
+        on_disk = sum(p.lstat().st_size for p in trash.rglob('*') if p.is_file())
+        assert on_disk == 1000 + (3 << 20) + 12345, on_disk
+        f.wt('reap', '--mounts-only', '--apply')
+        uid = os.getuid()
+        listed = {e['name']: e for e in f.chain('list')}
+        assert listed['e'].get('trash_bytes') == on_disk, listed['e']
+        info = f.chain('info')[0]
+        assert info.get('trash_bytes', {}).get(f'{uid}/e') == on_disk, info.get('trash_bytes')
+        f.wt('undelete', 'e', 'f1')
+        os.remove(w / 'f1')  # a new entry of the same bytes: 4 entries now
+        f.wt('reap', '--mounts-only', '--apply')
+        on_disk = sum(p.lstat().st_size for p in trash.rglob('*') if p.is_file())
+        assert {e['name']: e for e in f.chain('list')}['e']['trash_bytes'] == on_disk == 1000 + 2 * (3 << 20) + 12345
+        print(f'PASS: the reaper reports trash_bytes={on_disk}, equal to the trash directory; info and list return it per worktree', flush=True)
+    finally:
+        f.finish()
+
+
 def trash_files(trash, name):
     return [p for p in trash.rglob(name) if p.is_file()]
 

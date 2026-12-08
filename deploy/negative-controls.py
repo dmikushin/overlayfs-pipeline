@@ -427,6 +427,7 @@ MUTANTS = {
     'trash_expiry_not_consumed': ('third_party/fuse-overlayfs/src/overlay.rs', "        trash_consume_expired(trash, entries);\n", "", ['review_trash_c_expiry_accounted']),
     'trash_expiry_not_reported': ('worktree.py', "                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\\n')", "                    pass", ['review_trash_c_expiry_accounted']),
     'trash_version_ignored': ('worktree.py', "            if older[rel] < version:", "            if False:", ['review_trash_d_undelete_version']),
+    'trash_bytes_not_reported': ('worktree.py', "                if apply:\n                    self.report_trash(name)\n", "", ['review_trash_e_bytes_reported']),
 }
 
 

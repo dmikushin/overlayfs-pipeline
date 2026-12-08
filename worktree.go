@@ -38,8 +38,8 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|seen)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|seen|recover)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost)$`)
@@ -114,7 +114,10 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		trashMax, _ = parseSize(w.TrashMaxBytes)
 	}
 	args := []string{script, "service", op}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}} {
+	if op == "seen" && (!worktreeName.MatchString(wtName) || bytes == "") {
+		return usageError{fmt.Errorf("wtchain -op seen needs -name and -bytes (the worktree's trash bytes)")}
+	}
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--bytes", bytes}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}
