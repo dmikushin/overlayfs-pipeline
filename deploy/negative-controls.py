@@ -76,7 +76,7 @@ MUTANTS = {
     'request_no_pdeathsig': ('supervisor.go', '\t\tPdeathsig:   syscall.SIGKILL,\n', '', ['review_s5_supervisor_killed']),
     'daemon_without_supervisor': ('daemon.go', '\targv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),\n\t\tself, req.Argv[0]',
                                   '\t_ = strconv.Itoa\n\targv := append([]string{req.Argv[0]', ['daemon_project']),
-    'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
+    'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tabandoned = !terminate(cfg, cmd, done)\n\t\tcode = 128 + int(syscall.SIGKILL)\n',
                            '', ['daemon_project']),
     # R6: daemon lifetime and limits.
     'no_shutdown_close': ('daemon.go', '\t\tfor conn := range conns {\n\t\t\tconn.Close()\n\t\t}\n', '', ['review_r6_daemon_lifetime']),
@@ -439,7 +439,7 @@ MUTANTS = {
     'rp_no_recovery': ('daemon.go', "	if err := recoverStore(cfg); err != nil {", "	if err := error(nil); err != nil {", ['review_r7_recovery_kill_points']),
     'rp_policy_ignored': ('storeloss.go', "	return p.file.Restart == \"unless-stopped\"\n", "	return true\n", ['review_r7_restart_policy']),
     'rp_no_restore_at_start': ('storeloss.go', "		case p.restarts():\n			startRestore(ctx, cfg, name, missing)\n", "		case p.restarts():\n", ['review_r7_restart_policy', 'review_r7_restore_lifecycle']),
-    'rp_gate_off': ('storeloss.go', "	if reason := gateReason(name); reason != \"\" {\n		return reason\n	}\n	p, err := loadProject(cfg, name)", "	p, err := loadProject(cfg, name)", ['review_r7_restore_lifecycle']),
+    'rp_gate_off': ('storeloss.go', "\tif reason := gateReason(name); reason != \"\" {\n\t\treturn reason\n\t}\n\t// The project load is bounded", "\t// The project load is bounded", ['review_r7_restore_lifecycle']),
     'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
     'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
     'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
@@ -507,7 +507,8 @@ MUTANTS = {
     # Review G-1: a restore the gate starts runs on the daemon's lifetime, not the request's.
     'gate_restore_on_request_ctx': ('storeloss.go', '\t\tstartRestore(daemonCtx, cfg, name, missing)\n', '\t\tstartRestore(ctx, cfg, name, missing)\n', ['review_gate_restore_survives']),
     # Review G-2: hung filesystem calls are bounded and coalesced per operation.
-    'fs_call_unbounded': ('fsguard.go', '\tcase <-time.After(time.Until(c.started.Add(timeout))):\n', '\tcase <-make(chan time.Time):\n', ['go:TestBoundedFSHung']),
+    # slice-hygiene3 review H11: the fsguard of a read-only command is the fs-read helper's timeout (fsread.go).
+    'fs_call_unbounded': ('fsread.go', '\tcase <-ctx.Done():\n\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', '\tcase <-make(chan struct{}):\n\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', ['go:TestStatusHungHeadRead', 'go:TestStatusHungReadGroups']),
     'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
     # I1: release activation hands the sockets over.
     'ho_no_sigusr2': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)',
@@ -795,7 +796,7 @@ MUTANTS = {
     'discard_not_resumed': ('worktree.py', "        out = []\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n                out += self.restore_discarding()\n", "        out = []\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n", ['review_discard_killed']),
     # The full pass (reap --apply) resumes a killed discard as well.
     'discard_not_resumed_full_pass': ('worktree.py', "24)\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n                out += self.restore_discarding()\n", "24)\n        reaper = self.reaper_lock() if apply else None\n        try:\n            if apply:\n                out += self.restore_reaping()\n", ['review_discard_killed']),
-    'discard_not_counted': ('status.go', "\t\tfacts[\"discarded_bytes\"] = n", "\t\tfacts[\"discarded_bytes\"] = n - n", ['review_discard_parks']),
+    'discard_not_counted': ('status.go', "\t\tst.DiscardedBytes, st.DiscardedRecords = n, recs", "\t\tst.DiscardedBytes, st.DiscardedRecords = n-n, recs", ['review_discard_parks']),
     # Slice discard, gaps D-1 and D-4: journaled undelete --discarded, selectable entry.
     'undelete_not_rolled_back': ('worktree.py', "                    self.undelete_rollback(j)\n                    what =", "                    pass\n                    what =", ['review_discard_undelete_killed']),
     'undelete_rollback_keeps_new_git': ('worktree.py', "            if os.path.lexists(aside):\n                if os.path.lexists(top):", "            if False:\n                if os.path.lexists(top):", ['review_discard_undelete_killed']),
@@ -805,7 +806,7 @@ MUTANTS = {
     'dur_canonical_no_fsync': ('compose.go', '\t\t{"-C", staging, "config", "core.fsync", gitFsync},\n', '', ['review_b9_git_fsync']),
     'dur_no_ref_flush': ('overlay-land.sh', '            sync -- "$reffile" "$(dirname -- "$reffile")" || {', '            true || {', ['review_b9_git_fsync']),
     'dur_not_enforced': ('storeloss.go', '\tenforceGitFsync(cfg)\n', '', ['review_b9_git_fsync']),
-    'dur_status_silent': ('status.go', 'facts["repos_without_fsync"] = strings.Join(reposWithoutFsync(cfg), ",")', 'facts["repos_without_fsync"] = ""', ['review_b9_git_fsync']),
+    'dur_status_silent': ('status.go', 'p.ReposWithoutFsync = reposWithoutFsync(cfg)', 'p.ReposWithoutFsync = nil', ['review_b9_git_fsync']),
     'dur_covers_lax': ('durable.go', '\treturn set["reference"] && set["loose-object"] && set["pack"]', '\treturn true', ['review_b9_git_fsync']),
     'quota_mount_unchecked': ('durable.go', '\tif enabled {\n\t\treturn nil\n\t}\n\tline, err := fstabWithQuota(path)', '\tif enabled || true {\n\t\treturn nil\n\t}\n\tline, err := fstabWithQuota(path)', ['review_b9_quota_mount_precondition']),
     'quota_unit_no_check': ('deploy/overlayfs-pipeline.service', 'ExecStartPre=@PREFIX@/current/build-snapshotter check-quota-mount @QUOTAFS@\n', '', ['review_b9_quota_mount_precondition']),
@@ -910,7 +911,8 @@ MUTANTS = {
     'reservation_uncapped': ('spaceloop.go', '\t\tif c, why := l.ceiling(kind, project); c != 0 && r > c {', '\t\tif c, why := l.ceiling(kind, project); false && c != 0 && r > c {',
                              ['go:TestSpaceReservationCeiling', 'spaceloop_job_bound']),
     # slice hygiene3: status reads and the gate's project load go through the fsguard; the lost-worktree list is pruned.
-    'hy3_status_head_unbounded': ('status.go', 'boundedFSUntil("read generation head in "+cfg.State, cfg.fsTimeout(), deadline, func() (string, error) { return readHead(cfg.State) })', 'readHead(cfg.State)', ['go:TestStatusHungHeadRead']),
+    'hy3_fsread_no_inflight_mark': ('fsread.go', '\t\tif errors.Is(err, unix.EADDRINUSE) {\n', '\t\tif errors.Is(err, unix.EADDRINUSE) && false {\n', ['go:TestFSReadOneInFlight']),
+    'hy3_status_format_unbounded': ('fsread.go', '\tvar found int\n\terr := fsRead(cfg, cfg.path, "format", cfg.fsTimeout(), &found)\n', '\tfound, err := checkStateFormat(cfg)\n', ['go:TestStateFormatHungBounded']),
     'hy3_gate_load_unbounded': ('storeloss.go', 'boundedFS("load project "+name+" (its record and file in "+cfg.Projects+")", cfg.fsTimeout(), func() (*project, error) { return loadProject(cfg, name) })', 'loadProject(cfg, name)', ['go:TestRuntimeGateHungProjectLoad']),
     'hy3_lost_list_not_pruned': ('maintenance.go', '\tif err := pruneWorktreesLost(cfg); err != nil {', '\tif err := error(nil); err != nil {', ['go:TestMaintenancePrunesWorktreesLost']),
 }
