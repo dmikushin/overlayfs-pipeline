@@ -430,7 +430,7 @@ MUTANTS = {
     'ho_store_opened_after_stop': ('main.go', '\tcase <-ctx.Done():\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {',
                                    '\tcase <-make(chan struct{}):\n\t\tgo func() {\n\t\t\tif o := <-open; o.err == nil {', ['handover_activation']),
     'ho_no_mainpid': ('daemon.go', '\t\tstate = fmt.Sprintf("MAINPID=%d\\nREADY=1", os.Getpid())', '\t\t_ = fmt.Sprintf', ['handover_activation']),
-    'ho_broken_release_taken': ('handover.go', '\t\tif s == "ready" {', '\t\tif true {', ['handover_activation']),
+    'ho_broken_release_taken': ('handover.go', '\t\tif s == "ready" {', '\t\tif s == "ready" || true {', ['handover_activation']),
 }
 
 

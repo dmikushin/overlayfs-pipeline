@@ -7883,7 +7883,7 @@ def handover_activation(tmp):
         rel.mkdir()
         files = ['build-snapshotter', 'overlay-land.sh', 'worktree.py']
         for name_ in files:
-            shutil.copy2(f.bs.parent / name_, rel / name_)
+            shutil.copy2(f.bs if name_ == 'build-snapshotter' else f.bs.parent / name_, rel / name_)
         sums = subprocess.run(['sha256sum', *files], cwd=rel, check=True, capture_output=True, text=True).stdout
         (rel / 'SHA256SUMS').write_text(sums)
         return rel
