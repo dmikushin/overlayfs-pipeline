@@ -186,9 +186,10 @@ func fsRead(cfg *Config, path, group string, bound time.Duration, out any) error
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
 	cmd.ExtraFiles = []*os.File{markFile}
 	cmd.Env = append(os.Environ(), fsReadHelperEnv+"=1")
-	// A group of its own, killed as one (a group may run git or wtchain);
+	// A session (and so a process group) of its own, killed as one (a group
+	// may run git or wtchain); a kill(0) in it cannot reach this process;
 	// it dies with this process too.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		stdoutW.Close()
