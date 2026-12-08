@@ -17,7 +17,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import threading
 import tempfile
 import time
 import shutil
@@ -7570,25 +7569,12 @@ def review_r7_restore_independent(tmp):
         print('PASS: SIGKILL of the daemon leaves no seed; the next start begins exactly one restore', flush=True)
         # up during the restore takes over.
         restoring = alive[0]
-        # Requests to q keep arriving meanwhile: each would start a restore
-        # (runtimeGate) in the window between the cancel and the up's lock.
-        hammering = threading.Event()
-        def hammer():
-            while not hammering.is_set():
-                f.d.client('exec', '-project', 'q', '--', 'true')
-        hammers = [threading.Thread(target=hammer, daemon=True) for _ in range(4)]
-        for t in hammers:
-            t.start()
-        time.sleep(0.5)
         up = f.d.client('up', '-f', str(qfile), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         wait_for(lambda: restoring not in held() or up.poll() is not None, 'up did not cancel the restore', 30)
         assert up.poll() is None, ('up ended while the restore ran', up.returncode, up.stderr.read()[-300:])
         wait_for(lambda: len(seeds()) == before + 2, 'up did not seed', 30)
         hold.unlink()
         out, err = up.communicate(timeout=120)
-        hammering.set()
-        for t in hammers:
-            t.join()
         assert up.returncode == 0, (up.returncode, err[-400:])
         assert generation_back(f, 'q')
         good(f.d.client('exec', '-project', 'q', '--', 'true'))

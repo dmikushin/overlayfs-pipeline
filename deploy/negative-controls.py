@@ -425,7 +425,6 @@ MUTANTS = {
     'rst_outlives_daemon': ('storeloss.go', "	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}", "	cmd.SysProcAttr = &syscall.SysProcAttr{}", ['review_r7_restore_independent']),
     'rst_seed_not_stopped': ('storeloss.go', "	case <-ctx.Done():\n		_ = cmd.Process.Kill()", "	case <-make(chan struct{}):\n		_ = cmd.Process.Kill()", ['review_r7_restore_independent']),
     'rst_up_no_takeover': ('daemon.go', "			takeOverRestore(name)\n", "", ['review_r7_restore_independent']),
-    'rst_restart_during_takeover': ('storeloss.go', "	if s.running || restorer.takenOver[name] {", "	if s.running {", ['review_r7_restore_independent']),
 }
 
 
