@@ -118,8 +118,13 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	if oldErr == nil {
 		epoch, fresh = old.state.Epoch, old.state.Down
 		if spec.Landing != nil {
-			hooksChanged = old.file.Landing == nil || old.file.Landing.Seed != spec.Landing.Seed || old.file.Landing.Verify != spec.Landing.Verify ||
-				(old.state.Hooks != (hookState{}) && old.state.Hooks != hooks)
+			was := old.state.Hooks
+			if was == (hookState{}) && old.file.Landing != nil {
+				// A record from before hooks were recorded: its hooks' paths
+				// at the current tip (a content change is not knowable).
+				was = hooksAt(p.repo, publishedRef, old.file.Landing)
+			}
+			hooksChanged = old.file.Landing == nil || was != hooks
 			if hooksChanged || old.file.Landing == nil || old.file.Landing.Path != spec.Landing.Path {
 				epoch, fresh = epoch+1, true
 			}
@@ -250,9 +255,8 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		}
 		if hooksChanged {
 			pid, uid, cmdline := caller()
-			was := hookState{}
+			was := old.state.Hooks
 			if old.file.Landing != nil {
-				was = old.state.Hooks
 				was.SeedPath, was.VerifyPath = old.file.Landing.Seed, old.file.Landing.Verify
 			}
 			logger.Warn("project hooks changed", "project", p.name, "epoch", epoch,

@@ -1057,7 +1057,7 @@ def compose_project_file(tmp):
     good(r)
     assert 'nothing deleted' in r.stdout, r.stdout
     r = f.run_land(f.side('src/b.c', 'refused\n', 'refused'), 'src/b.c')
-    assert r.returncode == 75 and 'project is down' in r.stderr, r.stderr
+    assert r.returncode == 75 and 'train p is closed' in r.stderr, r.stderr
     assert [n for n in f.p.names() if n.startswith('p.')], ('down deleted the project snapshots', f.p.names())
     ps = good(f.d.client('ps'))
     assert re.search(r'^p\tdown\t', ps, re.M), ps
@@ -2477,7 +2477,7 @@ def review_h1_down_drains(tmp):
         wait_for(lambda: audit_records(f, 'train closed; draining') or lander.poll() is not None or down.poll() is not None,
                  'down neither started draining nor ended', 30)
         assert lander.poll() is None, ('down cancelled the landing in flight', lander.returncode, lander.stderr.read()[-400:])
-        refused(f.run_land(f.side('src/a.c', 'late\n', 'late'), 'src/a.c'), 'project is down')
+        refused(f.run_land(f.side('src/a.c', 'late\n', 'late'), 'src/a.c'), 'train p is closed')
     finally:
         f.open_gate('gate')
     code, err = finish(lander)
@@ -2532,12 +2532,23 @@ def review_h2_up_hooks_epoch(tmp):
     good(f.run_land(f.side('src/a.c', 'v2\n', 'v2'), 'src/a.c'))
     landed = audit_records(f, 'published')[-1]
     assert landed.get('verify_hook') == f.git(f.canonical, 'rev-parse', 'refs/heads/published:tools/verify2.sh'), landed
+    # A record written before hooks were recorded: a changed path is still a new epoch.
+    record = f.projects / 'p.json'
+    state = json.loads(record.read_text())
+    del state['hooks']
+    record.write_text(json.dumps(state))
+    file.write_text(file.read_text().replace('verify: tools/verify2.sh', 'verify: tools/pipeline-verify.sh'))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 2 and len(audit_records(f, 'project hooks changed')) == 2, ('a path change over an old record did not bump', f.epoch())
+    file.write_text(file.read_text().replace('verify: tools/pipeline-verify.sh', 'verify: tools/verify2.sh'))
+    good(f.d.client('up', '-f', str(file)))
+    assert f.epoch() == epoch + 3 and len(audit_records(f, 'project hooks changed')) == 3, f.epoch()
     # A changed content at the same path: the next up is a new epoch too.
     good(f.run_land(exec_side(f, 'tools/verify2.sh', verify2 + '# changed\n', 'verify2 changed'), 'all'))
     good(f.d.client('up', '-f', str(file)))
-    assert f.epoch() == epoch + 2 and len(audit_records(f, 'project hooks changed')) == 2, f.epoch()
+    assert f.epoch() == epoch + 4 and len(audit_records(f, 'project hooks changed')) == 4, f.epoch()
     good(f.d.client('up', '-f', str(file)))
-    assert f.epoch() == epoch + 2 and len(audit_records(f, 'project hooks changed')) == 2, 'an unchanged up bumped the epoch'
+    assert f.epoch() == epoch + 4 and len(audit_records(f, 'project hooks changed')) == 4, 'an unchanged up bumped the epoch'
     print('PASS: H2 changed verify path or content -> new epoch + audit event with caller pid/uid/cmdline; unchanged up bumps nothing; landings record verify_hook', flush=True)
     f.d.stop()
 

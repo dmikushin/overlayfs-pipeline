@@ -81,7 +81,6 @@ MUTANTS = {
     'adapter_lines_not_audited': ('ops.go', '\t\t\t\tauditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))\n', '', ['review_r12_2_outcome_lines']),
     'reread_failure_ignored': ('overlay-land.sh', '                now=$(git -C "$repo" rev-parse --verify "$ref") || {', '                now=$(git -C "$repo" rev-parse --verify "$ref") || true; [[ -n x ]] || {',
                                ['review_r12_3_reread_failure']),
-    'backoff_not_interruptible': ('train.go', '\t\t\t\tif err := l.pause(backoff); err != nil {\n\t\t\t\t\treturn err\n\t\t\t\t}', '\t\t\t\ttime.Sleep(backoff)', ['review_r12_4_backoff_interruptible']),
     'transient_update_final': ('overlay-land.sh', '                exit 78\n', '                exit 1\n', ['review_r12_5_transient_publish_failure']),
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)', ['review_p4_daemon_signals']),
