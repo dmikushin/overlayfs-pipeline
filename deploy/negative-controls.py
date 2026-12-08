@@ -453,6 +453,10 @@ MUTANTS = {
     'gs_purge_keeps_shadow': ('compose.go', "\t\t\tcfg.shadowRepo(name), cfg.shadowRepo(name) + \".lock\"}", "\t\t}", ['review_gs_shadow_bounded']),
     'gs_pack_read_first': ('worktree.py', "        self.registered_here(args.name, 'gitstate')\n        pack = self.read_bounded(", "        pack0 = sys.stdin.buffer.read()\n        self.registered_here(args.name, 'gitstate')\n        pack = pack0 or self.read_bounded(", ['review_gs_private_repo']),
     'gs_create_fails_on_sync': ('worktree.py', "            print(f'worktree: engine state of {name} not recorded yet ({e}); the next `worktree gitstate` sends it',\n                  file=sys.stderr)", "            raise", ['review_gs_create_sync_fails']),
+    # Owner follow-up: engine-copy entries listed with pid and time; restore --at.
+    'gs_restore_at_ignored': ('worktree.py', "            if args.at:\n                picked", "            if False:\n                picked", ['review_gs_restore_at']),
+    'gs_entries_not_listed': ('worktree.py', "        if info:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", "        if False:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", ['review_gs_restore_at']),
+    'gs_entry_pid_not_recorded': ('worktree.py', "'uid': self.uid, 'pid': self.peer_pid, 'refs'", "'uid': self.uid, 'refs'", ['review_gs_restore_at']),
 }
 
 

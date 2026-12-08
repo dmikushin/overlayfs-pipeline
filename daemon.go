@@ -120,7 +120,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry}, needs: []string{"project", "op"}},
+		"entry": trashEntry, "at": regexp.MustCompile(`^[0-9]{1,12}$`)}, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -554,7 +554,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	cmd := exec.Command(self, argv...)
 	// The worktree registry records who registered a worktree; the peer's
 	// uid comes from the kernel (SO_PEERCRED), never from the request.
-	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)))
+	cmd.Env = append(os.Environ(), peerUIDEnv+"="+strconv.Itoa(int(cred.Uid)), peerPIDEnv+"="+strconv.Itoa(int(cred.Pid)))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}

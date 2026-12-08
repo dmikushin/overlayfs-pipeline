@@ -503,6 +503,7 @@ class Chain:
         self.name_pattern = env['WTP_NAME']
         self.quota = int(env.get('WTP_QUOTA') or 0)
         self.uid = int(env['WTP_PEER_UID'])
+        self.peer_pid = env.get('WTP_PEER_PID', '')
         self.fault = env.get('WTP_TEST_FAULT', '')
         at = env.get('WTP_TEST_KILL_AT', '')
         self._kill_at, self._kill_n, self._kill_seen = at.split(':')[0], int((at.split(':') + ['1'])[1]), 0
@@ -1267,8 +1268,8 @@ class Chain:
                 parents = []
                 for o in list(dict.fromkeys(list(refs.values()) + reflog)):
                     parents += ['-p', o]
-                msg = json.dumps({'name': args.name, 'uid': self.uid, 'refs': refs, 'reflog': reflog, 'admin': admin,
-                                  'time': now}, sort_keys=True)
+                msg = json.dumps({'name': args.name, 'uid': self.uid, 'pid': self.peer_pid, 'refs': refs, 'reflog': reflog,
+                                  'admin': admin, 'time': now}, sort_keys=True)
                 env = dict(os.environ, GIT_AUTHOR_NAME='overlayfs-pipeline', GIT_AUTHOR_EMAIL='overlayfs-pipeline@localhost',
                            GIT_COMMITTER_NAME='overlayfs-pipeline', GIT_COMMITTER_EMAIL='overlayfs-pipeline@localhost')
                 commit = run_git(repo, 'commit-tree', empty, *parents, input=msg, env=env).strip()
@@ -1282,10 +1283,10 @@ class Chain:
         return [{'gitstate': args.name, 'added': added, 'checked': now}]
 
     def engine_summary(self, name):
-        """(repo, newest states (up to 5), stamp) of NAME; the caller holds
-        private_lock."""
+        """(repo, every valid state newest first, stamp) of NAME; the caller
+        holds private_lock."""
         repo = self.private_repo()
-        states = engine_states(repo, name, limit=5)
+        states = engine_states(repo, name)
         try:
             with open(self.stamp_path(name)) as f:
                 stamp = json.load(f)
@@ -1293,9 +1294,15 @@ class Chain:
             stamp = {}
         return repo, states, stamp
 
+    @staticmethod
+    def entry_of(st):
+        return {'seq': st['seq'], 'time': st.get('time'), 'pid': st.get('pid'), 'head': st['refs']['HEAD'],
+                'branch': next((k[len('branch/'):] for k in st['refs'] if k.startswith('branch/')), None)}
+
     def op_gitinfo(self, args):
-        """Whether the caller's worktree NAME has an engine state: its newest
-        state and when it was last checked (no objects)."""
+        """Whether the caller's worktree NAME has an engine state: its
+        entries (newest first: seq, time, pid of the appending request,
+        HEAD, branch) and when it was last checked (no objects)."""
         engine_ref_base(args.name or '')
         self.registered_here(args.name, 'gitinfo')
         fd = self.private_lock()
@@ -1304,17 +1311,25 @@ class Chain:
         finally:
             os.close(fd)
         return [{'name': args.name, 'state': states[0] if states else None, 'states': len(states),
-                 'checked': stamp.get('checked')}]
+                 'entries': [self.entry_of(st) for st in states], 'checked': stamp.get('checked')}]
 
     def op_gitread(self, args):
         """The caller's engine state of NAME for restore: one JSON line
         {"state", "history", "stamp"} on stdout, then a pack of the
-        recorded commits beyond the published line."""
+        recorded commits beyond the published line. "state" is the newest
+        valid entry, or with -at SEQ that entry (the owner's way back from a
+        bogus append)."""
         engine_ref_base(args.name or '')
         self.registered_here(args.name, 'gitread')
         fd = self.private_lock()
         try:
             repo, states, stamp = self.engine_summary(args.name)
+            if args.at:
+                picked = [st for st in states if st['seq'] == int(args.at)]
+                if not picked:
+                    raise WtError(f'gitread: {args.name} has no engine entry {args.at} (entries: '
+                                  f'{[st["seq"] for st in states]})')
+                states = picked + [st for st in states if st is not picked[0]]
             pack = b''
             if states:
                 tip = self.published()
@@ -1327,7 +1342,7 @@ class Chain:
                 pack = p.stdout
         finally:
             os.close(fd)
-        hist = [{k: st.get(k) for k in ('seq', 'time', 'refs')} for st in states]
+        hist = [self.entry_of(st) for st in states[:10]]
         sys.stdout.buffer.write(json.dumps({'state': states[0] if states else None, 'history': hist,
                                             'stamp': stamp}).encode() + b'\n' + pack)
         sys.stdout.buffer.flush()
@@ -1701,6 +1716,7 @@ def service_main(argv):
     ap.add_argument('--base')
     ap.add_argument('--name')
     ap.add_argument('--chain')
+    ap.add_argument('--at')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -2330,12 +2346,13 @@ class Client:
         return {'name': name, 'gitstate': 'checked' if refs else None,
                 'skipped': None if refs else 'no readable registration'}
 
-    def engine_read(self, name, strict=False):
-        """(newest state, history, stamp) of NAME from the service (gitread),
-        its commits unpacked into the user's repository; (None, [], {}) when
-        there is none or (not STRICT) the service cannot say."""
+    def engine_read(self, name, strict=False, at=None):
+        """(state, history, stamp) of NAME from the service (gitread): the
+        newest valid entry, or entry AT; its commits unpacked into the
+        user's repository; (None, [], {}) when there is none or (not STRICT)
+        the service cannot say."""
         try:
-            data = self.svc('gitread', name=name, raw=True)
+            data = self.svc('gitread', name=name, raw=True, at=str(at) if at is not None else None)
         except WtError:
             if strict:
                 raise
@@ -2349,6 +2366,19 @@ class Client:
                 raise WtError(f'unpacking the engine state of {name} into {self.repo} failed: '
                               f'{p.stderr.decode(errors="replace").strip()}')
         return got.get('state'), got.get('history') or [], got.get('stamp') or {}
+
+    @staticmethod
+    def entry_text(st):
+        return f'entry {st.get("seq")} appended at {st.get("time")} by pid {st.get("pid") or "?"}'
+
+    def engine_copy(self, info):
+        """`engine-copy: N entries, newest appended at T by pid P` and the
+        entries themselves, for ls and status."""
+        e = info.get('entries') or []
+        if not e:
+            return None, []
+        return (f'{len(e)} entries, newest appended at {e[0].get("time")} by pid {e[0].get("pid") or "?"}',
+                [{k: x.get(k) for k in ('seq', 'time', 'pid', 'head', 'branch')} for x in e[:10]])
 
     def engine_info(self, name):
         """The service's record of NAME's engine state (gitinfo), or None
@@ -2522,6 +2552,7 @@ class Client:
             info = self.engine_info(name)
             if info:
                 rec['engine_state'] = {'head': info['state']['refs']['HEAD'], 'checked': info.get('checked')}
+                rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)
                 rec['health'] = (f'restorable: git registration gone; `worktree restore {name}` (or `worktree recover '
                                  f'{name}`) rebuilds it from the engine state of {info.get("checked")}')
             else:
@@ -2569,6 +2600,9 @@ class Client:
         rec['upper_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'upper'))
         rec['trash_bytes'] = dir_bytes(os.path.join(self.upper_dir(name), 'trash'))
         rec['engine_state_repo'] = self.info.get('private_repo')
+        info = self.engine_info(name)
+        if info:
+            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)
         healthy = rec['mount'] == 'mounted' and rec['lowers'] == 'complete' and admin is not None
         rec['health'] = (RESTORED if m.get('restored') else 'ok') if healthy else 'needs-recover'
         if m.get('restored'):
@@ -3335,7 +3369,7 @@ class Client:
         return f'remounted (was {state})'
 
     @holding_name_lock(60)
-    def restore(self, name):
+    def restore(self, name, at=None):
         """Rebuild the git registration of worktree NAME (its admin directory
         <repo>/.git/worktrees/<id>: gitdir, commondir, HEAD, lock,
         refs/worktree/*, a fresh index) from its engine refs when the admin
@@ -3360,7 +3394,7 @@ class Client:
         if admin is not None and run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}',
                                          check=False).strip():
             raise WtError(f'the git registration of {wt} ({admin}) is intact; nothing to restore')
-        state, history, stamp = self.engine_read(name, strict=True)
+        state, history, stamp = self.engine_read(name, strict=True, at=at)
         if not state or not NAME_RE.match(state.get('admin') or ''):
             raise WtError(f'{name} has no engine state in the service; its git state cannot be rebuilt')
         engine = state['refs']
@@ -3456,7 +3490,7 @@ class Client:
                     moved[ref] = {'tip': tip, 'reflog_after': after[-5:],
                                   'commits_not_in_restored_head': self.git('rev-list', '--max-count=100', tip, f'^{now}').split()}
         when_text = stamp.get('checked') or 'an unknown time'
-        rec = {'name': name, 'restored': RESTORED, 'admin': target, 'head': now, 'engine_head': head, 'branch': branch,
+        rec = {'name': name, 'restored': RESTORED, 'entry': self.entry_text(state), 'admin': target, 'head': now, 'engine_head': head, 'branch': branch,
                'branch_note': branch_note, 'worktree_refs': sorted(l for l in engine if l.startswith('refs/worktree/')),
                'as_of': when_text,
                'state': f'state as of {when_text} (the last engine check); changes after it are lost except as reported '
@@ -4825,6 +4859,7 @@ def client_main(argv):
     p = sub.add_parser('status'); p.add_argument('name', nargs='?')
     p = sub.add_parser('recover'); p.add_argument('name', nargs='?')
     p = sub.add_parser('restore'); p.add_argument('name')
+    p.add_argument('--at', type=int, help='rebuild from this engine-copy entry (worktree status lists them) instead of the newest')
     p = sub.add_parser('gitstate', help='record the git state of NAME (or --all) as an engine state (its own timer)')
     p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('remount'); p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
@@ -4899,7 +4934,7 @@ def client_main(argv):
                 print(json.dumps(rec, sort_keys=True))
             return 1 if bad and args.cmd == 'status' else 0
         elif args.cmd == 'restore':
-            print(json.dumps(c.restore(args.name), sort_keys=True))
+            print(json.dumps(c.restore(args.name, at=args.at), sort_keys=True))
         elif args.cmd == 'gitstate':
             if bool(args.all) == bool(args.name):
                 raise WtError('gitstate takes either NAME or --all')

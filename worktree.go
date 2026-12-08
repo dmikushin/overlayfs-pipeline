@@ -33,6 +33,10 @@ import (
 
 const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
 
+// peerPIDEnv: the requesting process (SO_PEERCRED), recorded with each
+// engine-copy entry so an owner can tell who appended it.
+const peerPIDEnv = "BUILD_SNAPSHOTTER_PEER_PID"
+
 var (
 	worktreeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -73,7 +77,7 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry, at string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
@@ -105,6 +109,10 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	if uid == "" {
 		uid = strconv.Itoa(os.Getuid()) // an operator's direct call
 	}
+	pid := os.Getenv(peerPIDEnv)
+	if pid == "" {
+		pid = strconv.Itoa(os.Getppid())
+	}
 	quota := uint64(0)
 	if w.Quota != "" {
 		quota, _ = parseSize(w.Quota)
@@ -118,7 +126,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 		trashMax, _ = parseSize(w.TrashMaxBytes)
 	}
 	args := []string{script, "service", op}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}} {
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--at", at}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}
@@ -129,7 +137,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	cmd := exec.Command("/usr/bin/python3", args...)
 	cmd.Env = append(os.Environ(), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+cfg.shadowRepo(name), "WTP_SHADOW_MAX_BYTES="+strconv.FormatUint(shadowMax, 10), "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
-		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
+		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid, "WTP_PEER_PID="+pid,
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.IdleReapHours, 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),

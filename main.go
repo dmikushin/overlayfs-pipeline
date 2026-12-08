@@ -156,7 +156,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
 	var speculation, queueMax int
-	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry string
+	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry, wtAt string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
@@ -171,6 +171,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtEvent, "event", "", "op event: the client event to record (trash-evicted)")
 			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes")
 			flags.StringVar(&wtEntry, "entry", "", "op event: the trash entry")
+			flags.StringVar(&wtAt, "at", "", "op gitread: the engine-copy entry (default: the newest)")
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 		case "land":
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
@@ -258,7 +259,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
-		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, wtEvent, wtBytes, wtEntry)
+		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, wtEvent, wtBytes, wtEntry, wtAt)
 	case "land", "exec", "project":
 		return projectCommand(ctx, cfg, command, projectFlag, tarOut, execCommit, objectsFD, modulesFD, positional)
 	case "up":

@@ -8001,6 +8001,42 @@ def review_gs_pointer_untrusted(tmp):
 
 
 @scenario
+def review_gs_restore_at(tmp):
+    """Owner follow-up to GS-A: a same-uid client can append a bogus newest engine entry (HEAD=base) and restore rebuilds there. ls and status list the entries (`engine-copy: N entries, newest appended at T by pid P`, each with seq, time, pid, HEAD), and `worktree restore NAME --at SEQ` rebuilds from the chosen one; without --at the newest is used."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'a')
+        a = f.path('a')
+        (a / 'real.txt').write_text('real\n')
+        f.git(a, 'add', 'real.txt')
+        f.git(a, 'commit', '-q', '-m', 'real')
+        c = f.git(a, 'rev-parse', 'HEAD')
+        f.wt('gitstate', 'a')
+        bogus = subprocess.Popen([f.bs, 'wtchain', '-project', f.name, '-op', 'gitstate', '-name', 'a'], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=f.wenv, cwd=f.user)
+        out, err = bogus.communicate(json.dumps({'refs': {'HEAD': f.base}, 'admin': 'w-a-src'}).encode() + b'\n')
+        assert bogus.returncode == 0, err[-300:]
+        ls = next(e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('name') == 'a')
+        entries = ls['engine_entries']
+        assert ls['engine_copy'].startswith(f'{len(entries)} entries, newest appended at ') and \
+            ls['engine_copy'].endswith(f'by pid {bogus.pid}'), ls['engine_copy']
+        assert entries[0]['head'] == f.base and entries[0]['pid'] == str(bogus.pid) and entries[0]['time'], entries
+        real = next(e for e in entries if e['head'] == c)
+        assert real['pid'] and real['time'] and real['seq'] < entries[0]['seq'], entries
+        print(f'PASS: ls shows the bogus newest entry and the real one with pid and time: {ls["engine_copy"]}', flush=True)
+        shutil.rmtree(_admin_of(a))
+        rec = json.loads(f.wt('restore', 'a').stdout.splitlines()[-1])
+        assert f.git(a, 'rev-parse', 'HEAD') == f.base and rec['entry'].startswith(f'entry {entries[0]["seq"]} '), rec
+        shutil.rmtree(_admin_of(a))
+        rec = json.loads(f.wt('restore', 'a', '--at', str(real['seq'])).stdout.splitlines()[-1])
+        assert f.git(a, 'rev-parse', 'HEAD') == c and rec['entry'].startswith(f'entry {real["seq"]} '), rec
+        assert f.git(a, 'status', '--porcelain') == '', f.git(a, 'status', '--porcelain')
+        print('PASS: restore without --at uses the newest (bogus) entry; restore --at <the real one> rebuilds the real state', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_gs_admin_gone_advice(tmp):
     """gpt GS-A (independent review F1): with the admin directory deleted, status, recover and reap all advised `worktree remove --discard`, which then dropped the engine copy and left the unpublished commit in no ref. With an engine state, status says restorable, recover restores it, the reaper restores it, and a discard keeps the engine's commits as lost refs."""
     f = WorktreeFixture(tmp)
