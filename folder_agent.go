@@ -381,14 +381,14 @@ func folderPack(r *folderRecord, oid string) (*os.File, error) {
 }
 
 // folderPaths: undelete's paths, relative, without "." or ".." components.
-var folderPathPattern = regexp.MustCompile(`^[^/\x00-\x1f-][^\x00-\x1f]{0,1023}$`)
+var folderPathPattern = regexp.MustCompile(`^[^/\x00-\x1f-][^\x00-\x1f]*$`)
 
 func folderPaths(args []string) error {
 	if len(args) > 64 {
 		return fmt.Errorf("at most 64 paths, got %d", len(args))
 	}
 	for _, p := range args {
-		if !folderPathPattern.MatchString(p) {
+		if len(p) > 1024 || !folderPathPattern.MatchString(p) {
 			return fmt.Errorf("path %q must be relative and must not start with '-'", clipClient(p))
 		}
 		for _, c := range strings.Split(p, "/") {

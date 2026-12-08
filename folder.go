@@ -1167,6 +1167,7 @@ func folderUnitCommand(command string, args []string) error {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	id := flags.String("id", "", "folder id")
+	gitMount := flags.Bool("git", false, "folder-mount: the folder's repository, not its tree")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
@@ -1186,6 +1187,9 @@ func folderUnitCommand(command string, args []string) error {
 		return err
 	}
 	if command == "folder-mount" {
+		if *gitMount {
+			return folderGitMount(r, fov)
+		}
 		return folderMount(r, fov)
 	}
 	if r.Pending == nil {
@@ -1199,7 +1203,14 @@ func folderUnitCommand(command string, args []string) error {
 		if err != nil {
 			return err
 		}
+		if r.Repo != "" {
+			if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+				return err
+			}
+		}
 		return runRechainScript(r, fov, "rechain", filepath.Join(p.repo, "objects"), r.Lowers, r.Pending.NewLowers, r.Pending.Base)
+	case "undelete":
+		return folderUndelete(r)
 	case "settle":
 		// A rollback: the private mounts and scratch of a killed job go.
 		for _, m := range []string{"view", "mnt"} {
