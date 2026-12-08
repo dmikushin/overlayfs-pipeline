@@ -6297,6 +6297,114 @@ def train_verify_hook_verdict(tmp):
     f.d.stop()
 
 
+def hook_change(f, msg, text=None, mode=None):
+    """A commit on the published tip that replaces (TEXT), chmods (MODE) or, with neither, deletes the project's verify hook."""
+    f.git(f.user, '-c', f'safe.directory={f.canonical}', 'fetch', '-q', f.canonical, '+refs/heads/published:refs/remotes/canon/published')
+    f.branch += 1
+    f.git(f.user, 'checkout', '-q', '-B', f'w{f.branch}', 'refs/remotes/canon/published')
+    hook = f.user / 'tools/pipeline-verify.sh'
+    if text is None and mode is None:
+        f.git(f.user, 'rm', '-q', 'tools/pipeline-verify.sh')
+    else:
+        if text is not None:
+            hook.write_text(text)
+        if mode is not None:
+            hook.chmod(mode)
+        f.git(f.user, 'add', 'tools/pipeline-verify.sh')
+    f.git(f.user, 'commit', '-qm', msg)
+    return f.git(f.user, 'rev-parse', 'HEAD')
+
+
+@scenario
+def train_verify_hook_exit_contract(tmp):
+    """Review T-1/T-4: only the hook's own exit 1..125 is a verdict. Killed by a signal (also by killing its own
+    process group), missing (127) or not executable (126): exit 75 naming it, no rejection log. Hook exits 2 and 75 are verdicts."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    rejected = f.projects / 'p.rejected'
+    logs = lambda: sorted(rejected.glob('*.log')) if rejected.exists() else []
+    tip = f.main()
+    for msg, kw, cause in (('signal', dict(text='#!/bin/sh\nkill -9 $$\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
+                           ('group', dict(text='#!/bin/sh\nkill -9 0\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
+                           ('missing', dict(), 'could not be run (status 127'),
+                           ('noexec', dict(mode=0o644), 'could not be run (status 126')):
+        r = f.run_land(hook_change(f, msg, **kw), 'src/a.c')
+        assert r.returncode == 75 and cause in r.stderr and 'not a verdict' in r.stderr, (msg, r.returncode, r.stderr[-1500:])
+        assert 'verify output kept in' not in r.stderr and logs() == [] and f.main() == tip, (msg, logs())
+        print(f'PASS: hook {msg}: exit 75, {cause!r}, no rejection log', flush=True)
+    for code in (2, 75):
+        r = f.run_land(hook_change(f, f'exit{code}', text=f'#!/bin/sh\nexit {code}\n'), 'src/a.c')
+        assert r.returncode == 1 and f'verdict: the verify hook tools/pipeline-verify.sh exited with status {code}' in r.stderr, (code, r.returncode, r.stderr[-1500:])
+        assert len(logs()) == 1, logs()
+        logs()[0].unlink()
+        assert f.main() == tip
+    print('PASS: hook exit 2 and exit 75 are verdicts: exit 1, verdict line, rejection log', flush=True)
+    good(f.run_land(f.side('src/b.c', 'good\n', 'good'), 'src/b.c'))
+    assert f.main() != tip
+    print('PASS: the train stays usable', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_verify_store_unreadable_after_hook(tmp):
+    """Review T-5: the hook fails while the store became unreadable under it (plugin socket gone): not a verdict, 75, no rejection log."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    rejected = f.projects / 'p.rejected'
+    tip = f.main()
+    proc = f.start(f.side('src/b.c', 'store\n', 'store'), 'failgate')
+    f.wait_started('failgate', proc)
+    away = f.p.socket.with_name('plugin.sock.away')
+    f.p.socket.rename(away)
+    try:
+        f.open_gate('failgate')
+        code, err = finish(proc)
+    finally:
+        away.rename(f.p.socket)
+    assert code == 75 and 'the store changed while the verify hook ran' in err and 'not a verdict' in err, (code, err[-1500:])
+    assert not rejected.exists() or not list(rejected.iterdir()), sorted(rejected.iterdir())
+    assert f.main() == tip
+    (f.io() / 'failgate').unlink()
+    good(f.run_land(f.side('src/b.c', 'good\n', 'good'), 'src/b.c'))
+    print('PASS: a hook failure with the store unreadable afterwards is not a verdict: 75, no rejection log; next ticket publishes', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_publish_lock_timeout(tmp):
+    """Review T-3: publication timing out on the maintenance lock ends the landing with 75 at once: one attempt, no re-verification."""
+    f = project_fixture(tmp, maintenance_every=1000, lock_timeout=1, daemon_env=pause_env(tmp, 'train-before-publish'))
+    seeded(f)
+    tip = f.main()
+    proc = f.start(f.side('src/b.c', 'pub\n', 'pub'), 'src/b.c')
+    wait_for(lambda: reached(tmp, 'train-before-publish') or proc.poll() is not None, 'the landing did not pause before publish', 30)
+    assert proc.poll() is None, proc.communicate()
+    with open(f.p.state / 'locks' / 'maintenance.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        release(tmp, 'train-before-publish')
+        code, err = finish(proc)
+    assert code == 75 and 'timed out on the maintenance lock' in err, (code, err[-1500:])
+    assert err.count('msg=attempt') == 1 and 'gave up after' not in err, err.count('msg=attempt')
+    assert f.main() == tip
+    good(f.run_land(f.side('src/b.c', 'good\n', 'good'), 'src/b.c'))
+    print('PASS: a publication lock timeout is 75 after one attempt, not a rebuild loop; the next ticket publishes', flush=True)
+    f.d.stop()
+
+
+@scenario
+def train_prepare_failure_not_verdict(tmp):
+    """Review T-2: a prepare failure (the change conflicts) is not a verdict: its own status and cause, said to be no verdict, no rejection log."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    good(f.run_land(f.side('src/a.c', 'moved\n', 'moved'), 'src/a.c'))
+    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~1'))
+    r = f.run_land(conflict, 'src/a.c')
+    assert r.returncode == 1 and 'conflict: src/a.c' in r.stderr and 'not a verdict' in r.stderr, (r.returncode, r.stderr[-1500:])
+    assert 'msg=rejected' not in r.stderr and not (f.projects / 'p.rejected').exists()
+    print('PASS: a conflicting change fails in prepare: exit 1 with the conflict, not a verdict, no rejection', flush=True)
+    f.d.stop()
+
+
 @scenario
 def build_ends_with_its_command(tmp):
     """When a build's command ends, every process it left behind is killed (gpt's probe): the exec returns at once and the leftover never runs on."""

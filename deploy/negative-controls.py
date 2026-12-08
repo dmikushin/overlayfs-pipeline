@@ -422,6 +422,12 @@ MUTANTS = {
     'te_infra_not_refused': ('train.go', "\t\tif broken != nil {\n\t\t\t// Not a verdict", "\t\tif false {\n\t\t\t// Not a verdict", ['train_verify_infra_lock_timeout']),
     'te_hook_status_passed_through': ('overlay-land.sh', '                exit "$rejected"\n            fi', '                exit "$status"\n            fi', ['train_verify_hook_verdict']),
     'te_no_snapshot_as_verdict': ('overlay-land.sh', "ancestors of $candidate; run up to seed the project\"\n            exit 1", "ancestors of $candidate; run up to seed the project\"\n            exit 79", ['train_verify_infra_no_snapshot']),
+    # trainenv review T-1..T-5.
+    'te_hook_signal_is_verdict': ('overlay-land.sh', 'if [ "$status" -ge 1 ] && [ "$status" -le 125 ]; then', 'if [ "$status" -ge 1 ]; then', ['train_verify_hook_exit_contract']),
+    'te_hook_shares_group': ('overlay-land.sh', '            set -m\n            PIPELINE_BASE=', '            PIPELINE_BASE=', ['train_verify_hook_exit_contract']),
+    'te_no_store_recheck': ('overlay-land.sh', '        if (( status == 79 )); then\n            if ! inventory=', '        if false; then\n            if ! inventory=', ['train_verify_store_unreadable_after_hook']),
+    'te_publish_lock_as_moved': ('overlay-land.sh', '; not published"\n                exit 74', '; not published"\n                exit 75', ['train_publish_lock_timeout']),
+    'te_prepare_failure_ignored': ('train.go', '\t\tif unprepared != nil {\n\t\t\tl.log.Warn("prepare failed', '\t\tif false {\n\t\t\tl.log.Warn("prepare failed', ['train_prepare_failure_not_verdict']),
 }
 
 

@@ -43,7 +43,8 @@ import (
 //	tip      print the current tip of the published ref
 //	prepare  print "CANDIDATE SNAPSHOT": the change applied to BASE and the
 //	         snapshot verify commits for it; print nothing when BASE already
-//	         contains the change; fail when it does not apply
+//	         contains the change; fail when it does not apply. A failure
+//	         is final with its status and never a verdict (no rejection kept).
 //	verify   build CANDIDATE and commit SNAPSHOT. Exit 0 verifies it; exit 79
 //	         (exitRejected) is the verdict of the project's own check and
 //	         rejects it; any other status is a failure of the
@@ -52,7 +53,9 @@ import (
 //	         landing gives its ticket up with exit 75 and the cause.
 //	         Cancelled with SIGTERM when BASE is invalidated.
 //	publish  compare-and-swap the ref from BASE to CANDIDATE; exit 75 when
-//	         the ref is no longer BASE (the landing is rebuilt)
+//	         the ref is no longer BASE (the landing is rebuilt; only this
+//	         status rebuilds); exit 78 when the update failed with the ref
+//	         unmoved (retried); any other status is final, unchanged
 //	discard  reclaim the SNAPSHOT of an unpublished CANDIDATE
 //
 // The train holds a shared lease on SNAPSHOT from prepare until it exits, so
@@ -347,9 +350,12 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			}
 		}
 		l.log.Info("attempt", "n", attempt, "base", base, "ahead", p.ahead)
-		out, verdict := l.output("prepare", base, "")
+		// A failed prepare (the change does not apply to base, or the
+		// adapter failed) is never a verdict of the project's check.
+		out, unprepared := l.output("prepare", base, "")
+		var verdict error
 		candidate = base // transparent until a candidate verifies
-		if verdict == nil && out != "" {
+		if unprepared == nil && out != "" {
 			fields := strings.Fields(out)
 			if len(fields) != 2 {
 				return fmt.Errorf("train: prepare printed %q; expected \"CANDIDATE SNAPSHOT\"", out)
@@ -406,11 +412,15 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			drop()
 			continue
 		}
+		if unprepared != nil {
+			l.log.Warn("prepare failed; not a verdict", "base", base, "error", unprepared)
+			return fmt.Errorf("%w; the change was not verified (not a verdict of the project's verify check)", unprepared)
+		}
 		if broken != nil {
 			// Not a verdict on the change: no rejection is kept, the ticket
 			// is given up (the landings behind already rebuild without it).
 			l.log.Warn("verify phase failed in the infrastructure, not in the project's check; no verdict", "base", base, "candidate", candidate, "error", broken)
-			return refusal{fmt.Errorf("train phase verify (base %s candidate %s) failed before the project's verify check reached a verdict: %w; not a verdict on the change (see the cause above); land again", base, candidate, broken)}
+			return refusal{fmt.Errorf("train phase verify (base %s candidate %s) failed without a verdict of the project's verify check: %w; not a verdict on the change (see the cause above); land again", base, candidate, broken)}
 		}
 		if verdict != nil {
 			kept, kerr := l.keepRejection(base, candidate, verdict)
