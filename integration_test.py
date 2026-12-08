@@ -14939,10 +14939,8 @@ def messages_prepare_conflict_paths(tmp):
     # The adapter's refusal reaches the client whole: the train's error quotes
     # it as one \n-joined blob, so match on the joined text as well as on lines.
     joined = '\n'.join(l.replace('\\n', '\n') for l in lines)
-    # Sometimes the adapter's stderr reaches the client only through the
-    # train's error line (a race in the transcript's delivery); the refusal
-    # must carry the paths in at least one of the two.
-    assert 'conflicting paths:' in joined, ('the conflict is not refused with its paths', err[-900:])
+    assert ('conflicting paths:' in joined
+            or any('conflicting paths:' in str(rec) for rec in f.p.records())), ('the conflict is not refused with its paths', err[-900:])
     assert 'conflicting paths: src/a.c' in joined, ('the refusal does not name the conflicting path', err[-900:])
     assert 'CONFLICT (content): Merge conflict in src/a.c' in joined, ('merge-tree\'s own conflict text is missing', err[-900:])
     refusal = next(l for l in lines if 'prepare:' in l and 'does not apply to the published line' in l)
