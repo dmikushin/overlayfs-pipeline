@@ -11,8 +11,8 @@ package main
 // hold the same sockets and locks, so no third daemon can start, no client
 // connecting meanwhile is refused (the kernel queues it on the one socket)
 // and the socket files are never removed. Once the new daemon accepts, it
-// tells systemd it is the main process (MAINPID=, READY=1, then BARRIER=1,
-// so the change is processed before the old process can exit) and writes
+// tells systemd it is the main process (MAINPID=, READY=1; the unit is
+// Type=simple with NotifyAccess=all, so no confirmation is awaited) and writes
 // one line to the old daemon's pipe; the old daemon then stops accepting,
 // finishes every request it has (its commands run unchanged), stops its
 // plugin server (graceful: running calls finish; clients reconnect to the
@@ -107,8 +107,10 @@ func inheritedFiles() (*inherited, error) {
 }
 
 // sdNotify sends state to systemd's notify socket ($NOTIFY_SOCKET; nothing
-// when unset) and waits until systemd has processed it (BARRIER=1: systemd
-// closes the descriptor sent with it after handling every earlier message).
+// when unset). No BARRIER=1 wait: its descriptor-passing write failed on
+// every start and handover against systemd's abstract socket ("use of
+// WriteTo with pre-connected connection", activation rehearsal N1), so it
+// never confirmed anything and only logged an error.
 func sdNotify(state string) error {
 	path := os.Getenv("NOTIFY_SOCKET")
 	if path == "" {
@@ -124,23 +126,6 @@ func sdNotify(state string) error {
 	defer conn.Close()
 	if _, err := conn.Write([]byte(state)); err != nil {
 		return fmt.Errorf("notify %q: %w", state, err)
-	}
-	var pipe [2]int
-	if err := unix.Pipe2(pipe[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	r := os.NewFile(uintptr(pipe[0]), "barrier-r")
-	defer r.Close()
-	_, _, err = conn.WriteMsgUnix([]byte("BARRIER=1"), unix.UnixRights(pipe[1]), nil)
-	unix.Close(pipe[1])
-	if err != nil {
-		return fmt.Errorf("notify BARRIER=1: %w", err)
-	}
-	_ = r.SetReadDeadline(time.Now().Add(30 * time.Second))
-	var one [1]byte
-	// EOF: systemd closed its copy of the write end.
-	if _, err := r.Read(one[:]); errors.Is(err, os.ErrDeadlineExceeded) {
-		return fmt.Errorf("notify: systemd did not confirm %q within 30s", state)
 	}
 	return nil
 }

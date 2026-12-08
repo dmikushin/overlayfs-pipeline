@@ -13130,15 +13130,15 @@ def handover_activation(tmp):
     """I1: activating a release hands the control socket over. 20 landings/execs in flight on the old daemon all
     finish with their own outcome; clients that connect during the handover are served by the new daemon; the old
     daemon exits after its last request; a second activation right after loses nothing; systemd learns each new
-    main pid (READY=1, MAINPID=) before the old daemon may exit."""
+    main pid (READY=1, MAINPID=), and no notification fails."""
     import socket as socketmod
     import threading
     tmp = Path(tmp)
     here = Path(__file__).resolve().parent
-    # A fake systemd notify socket: records every message and answers BARRIER=1 by closing the descriptor sent.
-    notify_path = tmp / 'notify.sock'
+    # A fake systemd notify socket in the abstract namespace, as systemd's own ($NOTIFY_SOCKET=@...): records every message.
+    notify_name = f'overlayfs-pipeline-test-notify-{os.getpid()}-{tmp.name}'
     notify = socketmod.socket(socketmod.AF_UNIX, socketmod.SOCK_DGRAM)
-    notify.bind(str(notify_path))
+    notify.bind('\0' + notify_name)
     notes = []
 
     def listen():
@@ -13186,7 +13186,7 @@ def handover_activation(tmp):
     point_current('a' * 12)
     f.d.stop()
     genv = {k: v for k, v in f.d.env.items() if k.startswith('GIT_')}
-    f.d = Daemon(f.p, prefix / 'current' / 'build-snapshotter', {'NOTIFY_SOCKET': str(notify_path)})
+    f.d = Daemon(f.p, prefix / 'current' / 'build-snapshotter', {'NOTIFY_SOCKET': '@' + notify_name})
     f.d.env.update(genv)
     f.d.bs = f.bs  # clients run a fixed binary; only the daemon follows PREFIX/current
     first = f.d.proc.pid
@@ -13257,6 +13257,8 @@ def handover_activation(tmp):
         assert len({first, second, third}) == 3 and all(map(_alive, (first, second, third)))
         assert exe(third) == str(prefix / 'releases' / ('c' * 12) / 'build-snapshotter')
         assert any(f'MAINPID={third}' in n for n in notes), notes
+        # Every notification reached the socket: the journal of a start or handover holds no notify error.
+        assert 'systemd notification failed' not in f.d.err.read_text(), [l for l in f.d.err.read_text().splitlines() if 'notification' in l][:3]
         quick_exec('during2')
         assert served_by('during2') == third
 
