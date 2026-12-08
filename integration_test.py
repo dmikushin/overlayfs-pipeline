@@ -708,7 +708,7 @@ def release_dir(tmp):
     release = Path(tmp) / 'release'
     release.mkdir()
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'overlay-land.sh', here / 'worktree.py'):
+    for src in (binary, here / 'overlay-land.sh', here / 'worktree.py', here / 'worktree_holders.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     return release / binary.name
@@ -4403,6 +4403,299 @@ def worktree_project_file(tmp):
     f.finish()
 
 
+def foreign_holder(prop, script):
+    """A process in a new mount namespace (user namespace + `unshare -m
+    --propagation PROP`) running SCRIPT; returned once it is running `sleep`."""
+    p = subprocess.Popen(['unshare', '-rm', '--propagation', prop, 'sh', '-c', script])
+    wait_for(lambda: os.readlink(f'/proc/{p.pid}/exe').endswith('sleep'), 'the foreign holder did not start', 10)
+    return p
+
+
+def foreign_write(holder, path):
+    return subprocess.run(['nsenter', '-t', str(holder.pid), '-U', '-m', '--preserve-credentials', 'sh', '-c',
+                           f'echo x > {path}'], capture_output=True, text=True)
+
+
+@scenario
+def holders_cross_ns(tmp):
+    """redteam-concurrency finding 3: a process USING the worktree in another mount namespace (cwd through a peer copy, cwd or a memory map through a private copy) refuses remove, reap and unimport naming its pid, the upper kept; an idle copy refuses nothing and is left unusable; a plain remove still works."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    holders = []
+    try:
+        # libc mmap, not Python's (which keeps a dup of the fd): only the map remains.
+        mmap_py = ("import ctypes, os, time; c = ctypes.CDLL(None); c.mmap.restype = ctypes.c_void_p; "
+                   "fd = os.open('m.bin', os.O_RDWR); "
+                   "c.mmap(None, 4096, 3, 1, fd, ctypes.c_long(0)); os.close(fd); os.chdir('/'); time.sleep(600)")
+        for kind, prop, script in (('peer-cwd', 'unchanged', 'cd {wt} && exec sleep 600'),
+                                   ('private-cwd', 'private', 'cd {wt} && exec sleep 600'),
+                                   ('private-mmap', 'private', 'cd {wt} && exec python3 -c "{py}"')):
+            name = 'h' + kind.replace('-', '')
+            f.wt('create', name)
+            wt = f.path(name)
+            (wt / 'm.bin').write_bytes(b'0' * 4096)
+            h = subprocess.Popen(['unshare', '-rm', '--propagation', prop, 'sh', '-c', script.format(wt=wt, py=mmap_py)])
+            holders.append(h)
+            wait_for(lambda: any(str(wt) in l and 'm.bin' in l for l in open(f'/proc/{h.pid}/maps'))
+                     and os.readlink(f'/proc/{h.pid}/cwd') == '/' if kind == 'private-mmap' else os.readlink(f'/proc/{h.pid}/exe').endswith('sleep'),
+                     'the foreign holder did not start', 10)
+            if kind == 'private-mmap':
+                assert os.readlink(f'/proc/{h.pid}/cwd') == '/' and not any(
+                    'm.bin' in os.readlink(f'/proc/{h.pid}/fd/{fd}') for fd in os.listdir(f'/proc/{h.pid}/fd'))
+            r = f.wt('remove', name, '--discard', check=False)
+            assert r.returncode == 75 and f'{h.pid}:' in r.stderr, (kind, r.returncode, r.stderr[-500:])
+            assert (f.uppers / name / 'upper').is_dir(), f'{kind}: the upper was deleted although refused'
+            assert Client_mount_state(wt) == 'mounted', f'{kind}: a refused remove left {wt} unmounted'
+            w = foreign_write(h, f'{wt}/held.txt')
+            assert w.returncode == 0 and (f.uppers / name / 'upper/held.txt').exists(), (kind, w.stderr)
+            h.kill()
+            h.wait()
+            holders.remove(h)
+            f.wt('remove', name, '--discard')
+            assert not os.path.exists(wt) and not (f.uppers / name).exists(), f'{kind}: not removed after the holder left'
+            print(f'PASS: {kind}: remove refused naming the holder pid, upper kept and written through; removed once it was gone', flush=True)
+        # An idle private copy: not a user. remove succeeds while it lives, and
+        # the copy can no longer reach anything (its daemon is gone).
+        f.wt('create', 'hidle')
+        wt = f.path('hidle')
+        h = foreign_holder('private', 'exec sleep 600')
+        holders.append(h)
+        assert str(wt) in open(f'/proc/{h.pid}/mountinfo').read()
+        f.wt('remove', 'hidle', '--discard')
+        assert not (f.uppers / 'hidle').exists() and h.poll() is None
+        w = foreign_write(h, f'{wt}/late.txt')
+        assert w.returncode != 0, 'the idle copy still writes after remove'
+        print(f'PASS: an idle private copy does not block remove; afterwards it cannot write ({w.stderr.strip()[-80:]})', flush=True)
+        # A user arriving in a peer copy after remove's holder check: the plain
+        # unmount fails, the worktree stays mounted (and locked) with its upper.
+        f.wt('create', 'hrace')
+        wt = f.path('hrace')
+        barrier = f.tmp / 'barrier-hrace'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'remove', 'hrace', '--discard'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = None
+        while proc.poll() is None:
+            for reached in barrier.glob('*.reached'):
+                key = reached.name[:-len('.reached')]
+                if key == 'hrace.remove-checked' and late is None:
+                    late = foreign_holder('unchanged', f'cd {wt} && exec sleep 600')
+                    holders.append(late)
+                (barrier / (key + '.release')).touch()
+            time.sleep(0.05)
+        out, err = proc.communicate()
+        assert late is not None and proc.returncode == 75 and f'{late.pid}:' in err, (proc.returncode, err[-400:])
+        assert Client_mount_state(wt) == 'mounted' and (f.uppers / 'hrace/upper').is_dir(), 'a refused remove took the mount away'
+        assert 'locked' in f.git(f.user, 'worktree', 'list', '--porcelain').split(f'worktree {wt}\n')[1].split('\n\n')[0]
+        late.kill()
+        late.wait()
+        holders.remove(late)
+        f.wt('remove', 'hrace', '--discard')
+        print('PASS: a user arriving after the holder check: the plain unmount refuses, mount, lock and upper stay', flush=True)
+        # The same at remount (detach_and_wait): a user arriving after remount's
+        # check keeps the old mount; a lazy detach would take it from under it.
+        f.wt('create', 'hrem')
+        wt = f.path('hrem')
+        other = f.tmp / 'fuse-copy-hrem' / 'fuse-overlayfs'
+        other.parent.mkdir()
+        shutil.copy2(os.path.realpath(WT_FUSE), other)
+        barrier = f.tmp / 'barrier-hrem'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'remount', 'hrem'],
+                                env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier), OVERLAYFS_PIPELINE_FUSE=str(other)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = None
+        old_daemon = fuse_pid(wt)
+        while proc.poll() is None:
+            for reached in barrier.glob('*.reached'):
+                key = reached.name[:-len('.reached')]
+                if key == 'hrem.remount-checked' and late is None:
+                    late = foreign_holder('unchanged', f'cd {wt} && exec sleep 600')
+                    holders.append(late)
+                (barrier / (key + '.release')).touch()
+            time.sleep(0.05)
+        out, err = proc.communicate()
+        assert late is not None and proc.returncode == 1 and f'{late.pid}:' in out and 'stays mounted' in out, (proc.returncode, out[-400:], err[-200:])
+        assert Client_mount_state(wt) == 'mounted' and fuse_pid(wt) == old_daemon, 'a refused remount took the mount away'
+        assert foreign_write(late, f'{wt}/still.txt').returncode == 0 and (f.uppers / 'hrem/upper/still.txt').exists()
+        late.kill()
+        late.wait()
+        holders.remove(late)
+        f.wt('remove', 'hrem', '--discard')
+        print('PASS: a user arriving after remount\'s check: the plain unmount refuses, the old mount keeps serving it', flush=True)
+        f.wt('create', 'hplain')
+        f.wt('remove', 'hplain')
+        assert not os.path.exists(f.path('hplain')) and not (f.uppers / 'hplain').exists()
+        print('PASS: a single-namespace remove still removes', flush=True)
+        # The reaper's freeze: an idle-reapable worktree used from another namespace stays.
+        f.wt('create', 'hreap')
+        wt = f.path('hreap')
+        h = foreign_holder('private', f'cd {wt} && exec sleep 600')
+        holders.append(h)
+        time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
+        done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+        assert done['hreap'].get('result') != 'removed' and f'{h.pid}:' in json.dumps(done['hreap']), done['hreap']
+        assert (f.uppers / 'hreap' / 'upper').is_dir() and Client_mount_state(wt) == 'mounted', done['hreap']
+        h.kill()
+        h.wait()
+        holders.remove(h)
+        done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+        assert done['hreap'].get('result') == 'removed' and not (f.uppers / 'hreap').exists(), done['hreap']
+        print('PASS: reap keeps an idle worktree used from another namespace (naming the pid); removes it once unused', flush=True)
+        # A user that appears after the reaper's plan: the freeze step itself refuses.
+        f.wt('create', 'hreap2')
+        wt = f.path('hreap2')
+        time.sleep(1)
+        barrier = f.tmp / 'barrier-hreap2'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = None
+        while proc.poll() is None:
+            for reached in barrier.glob('*.reached'):
+                key = reached.name[:-len('.reached')]
+                if key == 'hreap2.plan' and late is None:
+                    late = foreign_holder('private', f'cd {wt} && exec sleep 600')
+                    holders.append(late)
+                (barrier / (key + '.release')).touch()
+            time.sleep(0.05)
+        out, _ = proc.communicate()
+        done = {e['name']: e for e in map(json.loads, out.splitlines())}
+        assert late is not None and f'{late.pid}:' in json.dumps(done['hreap2']), done.get('hreap2')
+        assert (f.uppers / 'hreap2' / 'upper').is_dir() and Client_mount_state(wt) == 'mounted', done['hreap2']
+        late.kill()
+        late.wait()
+        holders.remove(late)
+        f.wt('remove', 'hreap2', '--discard')
+        print('PASS: a user appearing after the reaper planned the removal stops it at the freeze (naming the pid)', flush=True)
+        # unimport: the same check before the new upper is moved aside.
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        h = foreign_holder('private', f'cd {m1} && exec sleep 600')
+        holders.append(h)
+        r = f.wt('unimport', 'm1', check=False)
+        assert r.returncode != 0 and f'{h.pid}:sleep' in r.stdout + r.stderr, (r.returncode, r.stdout[-300:], r.stderr[-300:])
+        assert journal_phase(f, 'm1') == 'committed' and Client_mount_state(m1) == 'mounted'
+        h.kill()
+        h.wait()
+        holders.remove(h)
+        f.wt('unimport', 'm1')
+        assert journal_phase(f, 'm1') == 'unimported'
+        print('PASS: unimport refuses while the worktree is used from another namespace (naming the pid); proceeds once unused', flush=True)
+        # import: a user in a PRIVATE copy is not reached by the unmount (it
+        # succeeds here) and would keep the old daemon alive; the import's own
+        # check refuses before the detach, the old mount stays.
+        m2 = legacy_m(f, legacy, 'm2')
+        h = foreign_holder('private', f'cd {m2} && exec sleep 600')
+        holders.append(h)
+        r = f.wt('import', str(m2), '--wt-config', str(cfg), '--detach-timeout', '2', check=False)
+        assert r.returncode != 0 and f'{h.pid}:sleep' in r.stdout + r.stderr, (r.returncode, r.stdout[-400:], r.stderr[-300:])
+        assert Client_mount_state(m2) == 'mounted', 'a refused import left the old mount detached'
+        h.kill()
+        h.wait()
+        holders.remove(h)
+        print('PASS: import refuses a user in a private copy before the detach (naming the pid); the old mount stays', flush=True)
+    finally:
+        for h in holders:
+            h.kill()
+            h.wait()
+        f.finish()
+
+
+@scenario
+def holders_other_uid_mmap(tmp):
+    """finding 3, busy lock: a process of ANOTHER uid holding only an mmap of a worktree file (opened through a private copy of the mount whose namespace is gone: no fd, no cwd, /proc unreadable) refuses remove; the /proc scan alone cannot see it; after munmap remove succeeds and the upper goes."""
+    user = f'overlayfs-pipeline-selftest-{os.getpid() & 0xffff:04x}'
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for a disposable user')
+    f = WorktreeFixture(tmp)
+    sudo_retrying_passwd_lock(['/usr/bin/useradd', '-r', '-M', '-s', '/usr/bin/nologin', user])
+    mapper = None
+    try:
+        f.wt('create', 'om')
+        wt = f.path('om')
+        (wt / 'm.bin').write_bytes(b'0' * 4096)
+        sock_dir = f.tmp / 'mapsock'
+        sock_dir.mkdir()
+        sock_dir.chmod(0o1777)
+        f.tmp.chmod(f.tmp.stat().st_mode | 0o011)  # traversable for the user, to reach the socket only
+        sock = sock_dir / 'sock'
+        here = Path(__file__).resolve().parent
+        # Its source on the command line: the user cannot traverse this tree or the fixture's.
+        mapper = subprocess.Popen(['sudo', '-n', '-u', user, sys.executable, '-c', (here / 'tests/fd_mapper.py').read_text(), str(sock)],
+                                  stdin=subprocess.DEVNULL)
+        wait_for(sock.exists, 'the mapper did not listen', 10)
+        # The sender opens the file through its own private copy of the mount and exits: the
+        # mapping is all that keeps that copy (and the daemon) alive.
+        send = ("import os, socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
+                "fd = os.open(sys.argv[2], os.O_RDWR); socket.send_fds(s, [b'x'], [fd]); os.close(fd); "
+                "print(s.recv(64).decode().strip())")
+        r = subprocess.run(['unshare', '-rm', '--propagation', 'private', sys.executable, '-c', send, str(sock), str(wt / 'm.bin')],
+                           capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.startswith('mapped '), (r.stdout, r.stderr[-400:])
+        pid = int(r.stdout.split()[1])
+        try:
+            open(f'/proc/{pid}/maps').read()
+            raise AssertionError('the mapper\'s /proc/PID/maps is readable: not another uid')
+        except PermissionError:
+            pass
+        here_mod = str(f.bs.parent)
+        scan = subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {here_mod!r}); import worktree_holders as h; '
+                               f'print(h.holders({str(wt)!r}, {str(f.uppers / "om")!r}, exclude=[{fuse_pid(wt)}]))'], capture_output=True, text=True)
+        assert scan.stdout.strip() == '[]', ('control: the /proc scan alone sees the mapper', scan.stdout, scan.stderr)
+        r = f.wt('remove', 'om', '--discard', check=False)
+        assert r.returncode == 75 and '.busy' in r.stderr, (r.returncode, r.stderr[-500:])
+        assert (f.uppers / 'om/upper/m.bin').exists() and Client_mount_state(wt) == 'mounted', 'refused, but not kept'
+        print('PASS: another uid\'s mmap (no fd, no cwd, /proc unreadable, scan control empty) refuses remove by the busy lock', flush=True)
+        subprocess.run(['sudo', '-n', 'kill', str(pid)], check=True)
+        mapper.wait()
+        mapper = None
+        f.wt('remove', 'om', '--discard')
+        assert not (f.uppers / 'om').exists() and not wt.exists()
+        print('PASS: after the mapping is gone remove succeeds', flush=True)
+    finally:
+        if mapper is not None:
+            for pid in subprocess.run(['pgrep', '-u', user], capture_output=True, text=True).stdout.split():
+                subprocess.run(['sudo', '-n', 'kill', pid], check=False)  # the disposable user's own processes, by pid
+            mapper.wait()
+        sudo_retrying_passwd_lock(['/usr/bin/userdel', user], check=False)
+        f.finish()
+
+
+@scenario
+def holders_upper_on_recover(tmp):
+    """finding 3: recover never renames or deletes a held upper: unimport_finish (recover after SIGKILL at unimport-frozen) and rollback (recover after SIGKILL at frozen) refuse, naming the pid, while a process holds the new upper; finish once it is gone."""
+    f = WorktreeFixture(tmp)
+    holder = None
+    try:
+        cfg, legacy = legacy_fixture(f)
+        for n, kill, verb, want in (('uf', 'unimport-frozen', 'unimport', 'unimported'), ('rb', 'frozen', 'import', 'rolled-back')):
+            m = legacy_m(f, legacy, n)
+            if verb == 'unimport':
+                f.wt('import', str(m), '--wt-config', str(cfg))
+                r = f.wt('unimport', n, env={'WT_TEST_KILL_AT': kill}, check=False)
+            else:
+                r = f.wt('import', str(m), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': kill}, check=False)
+            assert r.returncode < 0 and journal_phase(f, n) == kill, (n, r.returncode, journal_phase(f, n))
+            upper = f.uppers / n
+            holder = subprocess.Popen(['sleep', '600'], cwd=upper / 'upper')
+            r = f.wt('recover', n, check=False)
+            assert r.returncode != 0 and f'{holder.pid}:sleep' in r.stdout + r.stderr, (n, r.returncode, r.stdout[-300:], r.stderr[-300:])
+            assert (upper / 'upper').is_dir(), f'{n}: the held upper was renamed or deleted'
+            holder.kill()
+            holder.wait()
+            holder = None
+            r = f.wt('recover', n, check=False)
+            assert r.returncode == 0 and journal_phase(f, n) == want, (n, r.returncode, r.stderr[-300:], journal_phase(f, n))
+            assert not upper.exists(), f'{n}: the upper is still in place after {want}'
+            print(f'PASS: recover after SIGKILL at {kill} keeps a held new upper (naming the pid) and reaches {want} once it is free', flush=True)
+    finally:
+        if holder is not None:
+            holder.kill()
+            holder.wait()
+        f.finish()
+
+
 @scenario
 def worktree_lifecycle(tmp):
     """create/status/commit/share/remove/recover/lock/rm -rf/rename-save (taken over from wt)."""
@@ -4466,11 +4759,13 @@ def worktree_lifecycle(tmp):
         try:
             plain = subprocess.run(['fusermount3', '-u', str(b)], capture_output=True, text=True)
             assert plain.returncode != 0 and 'busy' in plain.stderr.lower(), f'control did not reproduce EBUSY: {plain.stderr}'
-            f.wt('remove', 'beta', '--discard')
-            assert not os.path.exists(b), 'worktree still present after remove'
+            r = f.wt('remove', 'beta', '--discard', check=False)
+            assert r.returncode == 75 and str(holder.pid) in r.stderr, (r.returncode, r.stderr[-400:])
         finally:
             holder.wait()
-        print('PASS: a busy copy in another mount namespace does not block remove (EBUSY control reproduced)', flush=True)
+        f.wt('remove', 'beta', '--discard')
+        assert not os.path.exists(b), 'worktree still present after remove'
+        print('PASS: a busy copy in another mount namespace refuses remove until it is gone (EBUSY control reproduced)', flush=True)
 
         # Recover after the daemon's death.
         f.wt('create', 'eps')
@@ -5270,8 +5565,10 @@ def review2_detach_timeout(tmp):
         before = view_and_git(m1)
         x = f.tmp / 'bindx'
         x.mkdir()
+        # An idle bind copy keeps the old daemon alive; a process USING it would
+        # refuse the import before the detach (finding 3: holders_cross_ns).
         holder = subprocess.Popen(['unshare', '-rm', '--propagation', 'unchanged', 'sh', '-c',
-                                   f'mount --bind {m1}/a {x} && cd {x} && exec sleep 60'])
+                                   f'mount --bind {m1}/a {x} && exec sleep 60'])
         wait_for(lambda: str(x) in open(f'/proc/{holder.pid}/mountinfo').read(), 'the holder did not bind its copy', 10)
         r = f.wt('import', str(m1), '--wt-config', str(cfg), '--detach-timeout', '2', check=False)
         rec = import_recs(r).get('w-m1-src', {})
