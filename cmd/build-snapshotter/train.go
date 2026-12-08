@@ -160,10 +160,18 @@ func (l *lander) advertise(base, candidate string) error {
 }
 
 func (l *lander) phaseCmd(phase, base, candidate string, stdout io.Writer) *exec.Cmd {
+	return l.phaseCmdStderr(phase, base, candidate, stdout, os.Stderr)
+}
+
+// phaseCmdStderr is phaseCmd with the phase's stderr to the given writer: the
+// train captures it for the prepare phase, so a refusal built from the
+// adapter's own words reaches the client deterministically instead of racing
+// the inherited stderr (I2).
+func (l *lander) phaseCmdStderr(phase, base, candidate string, stdout, stderr io.Writer) *exec.Cmd {
 	cmd := exec.Command(l.command[0], l.command[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 	cmd.Env = append(os.Environ(), phaseEnv+"="+phase, baseEnv+"="+base, candidateEnv+"="+candidate)
-	cmd.Stdout, cmd.Stderr = stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	return cmd
 }
 
@@ -184,8 +192,7 @@ func (l *lander) output(phase, base, candidate string) (string, error) {
 // the confirmed cause).
 func (l *lander) outputWithStderr(phase, base, candidate string) (string, string, error) {
 	var out, errbuf bytes.Buffer
-	cmd := l.phaseCmd(phase, base, candidate, &out)
-	cmd.Stderr = &errbuf
+	cmd := l.phaseCmdStderr(phase, base, candidate, &out, &errbuf)
 	if err := cmd.Run(); err != nil {
 		return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("train phase %s (base %s candidate %s): %w", phase, base, candidate, err)
 	}
