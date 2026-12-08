@@ -6325,7 +6325,7 @@ def train_verify_hook_exit_contract(tmp):
     logs = lambda: sorted(rejected.glob('*.log')) if rejected.exists() else []
     tip = f.main()
     for msg, kw, cause in (('signal', dict(text='#!/bin/sh\nkill -9 $$\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
-                           ('group', dict(text='#!/bin/sh\nkill -9 0\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
+                           ('group', dict(text='#!/bin/sh\n# kill its own group only if it leads one: in the wrapper\'s group this would kill the harness\nread -r _ _ _ _ pgid _ < /proc/$$/stat\n[ "$pgid" = $$ ] || exit 3\nkill -9 0\n'), 'was killed by signal 9 (SIGKILL) and did not complete'),
                            ('missing', dict(), 'could not be run (status 127'),
                            ('noexec', dict(mode=0o644), 'could not be run (status 126')):
         r = f.run_land(hook_change(f, msg, **kw), 'src/a.c')
