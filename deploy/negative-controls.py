@@ -508,7 +508,7 @@ MUTANTS = {
     'gate_restore_on_request_ctx': ('storeloss.go', '\t\tstartRestore(daemonCtx, cfg, name, missing)\n', '\t\tstartRestore(ctx, cfg, name, missing)\n', ['review_gate_restore_survives']),
     # Review G-2: hung filesystem calls are bounded and coalesced per operation.
     # slice-hygiene3 review H11: the fsguard of a read-only command is the fs-read helper's timeout (fsread.go).
-    'fs_call_unbounded': ('fsread.go', '\tcase <-ctx.Done():\n\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', '\tcase <-make(chan struct{}):\n\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', ['go:TestStatusHungHeadRead', 'go:TestStatusHungReadGroups']),
+    'fs_call_unbounded': ('fsread.go', '\t\tcase <-deadline.C:\n\t\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', '\t\tcase <-make(chan time.Time):\n\t\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', ['go:TestStatusHungHeadRead', 'go:TestStatusHungReadGroups', 'go:TestReadOnlyCommandHelper']),
     'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
     # I1: release activation hands the sockets over.
     'ho_no_sigusr2': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)',

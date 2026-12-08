@@ -14,6 +14,11 @@
 #            answers without the stuck request supervisor and frees the slot);
 #            the later ones find the group's helper in flight and are refused
 #            at once without a new helper;
+#   commands head, list, ps, logs, config, explain through the daemon are
+#            refused with 75 naming the command within their bound; the
+#            second head is refused at once (its helper is in flight);
+#   gate     `exec -project q` through the daemon is refused with 75 by the
+#            runtime gate within the bound (+ 0.5 s gate grace);
 #   format   `status` with a FIFO at format_version (another state, no
 #            device) exits 75 in < 4 s.
 # BINARY must be a testhooks build: the hook FS_READ_WRITE_PROBE=state makes
@@ -97,8 +102,10 @@ helpers_in_d() { # count fs-read helpers with a thread in D state
 
 # --- direct, with a serve for the plugin socket
 $BS init -config $W/c.json -root $W/root -socket $W/sock/s.sock -state $MNT/state -view $W/view \
-  -request-timeout $BOUND -user-quota off -control $W/ctl.sock -read-only-clients 1 -max-clients-per-uid 64 >/dev/null
+  -request-timeout $BOUND -readonly-plugin-timeout 1 -projects $MNT/projects -user-quota off -control $W/ctl.sock \
+  -read-only-clients 1 -max-clients-per-uid 64 >/dev/null
 echo seed > $MNT/state/head
+mkdir -p $MNT/projects && echo '{}' > $MNT/projects/q.json  # a record the gate's load reads
 $BS serve -config $W/c.json 2>$W/serve.log & SP=$!
 for i in $(seq 50); do [ -S $W/sock/s.sock ] && break; sleep 0.1; done
 $BS status -config $W/c.json > $W/warm.out 2>&1; check warm $? "status before the suspend exit=$?"
@@ -127,11 +134,14 @@ check direct-helpers-gone $([ "$(helpers_in_d)" = 0 ] && echo 0 || echo 1) "no f
 kill $SP; wait $SP 2>/dev/null; SP=
 
 # --- through the daemon
+# Every read-only command's helper opens a file for writing first (stuck
+# where SIGKILL does not reach once the filesystem is frozen).
+export BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE=state,cmd-head,cmd-list,cmd-ps,cmd-logs,cmd-config,cmd-explain
 $BS daemon -config $W/c.json 2>$W/daemon.log & DP=$!
 export BUILD_SNAPSHOTTER_CONTROL=$W/ctl.sock
 for i in $(seq 100); do [ -S $W/ctl.sock ] && [ -S $W/sock/s.sock ] && break; sleep 0.1; done
 $BS status > $W/dwarm.out 2>&1; check daemon-warm $? "status through the daemon before the suspend"
-sync; uncache $MNT/state
+sync; uncache $MNT/state; uncache $MNT/projects
 cat $MNT/state/format_version >/dev/null  # cached: the hang is in status's own groups
 sudo dmsetup suspend $DEV
 for n in 1 2 3; do
@@ -142,6 +152,23 @@ grep -q '^head=unknown (.*earlier command has not returned' $W/daemon3.out
 check daemon-one-in-flight $? "$(grep '^head=' $W/daemon3.out | cut -c1-160)"
 d=$(helpers_in_d)
 check daemon-helpers $([ $d = 1 ] && echo 0 || echo 1) "fs-read helpers in D state after 3 requests: $d (one: the state group's, in flight)"
+# The other read-only commands, each through the daemon: refused with 75
+# naming the command within its bound (list and ps: + the plugin deadline).
+for c in head list ps logs config "explain 0123456789ab"; do
+  name=${c%% *}
+  lim=$LIMIT_MS; case $name in list|ps) lim=$((LIMIT_MS + 1000)) ;; esac
+  bounded $W/cmd-$name.out $W/cmd-$name.err resume_dev $BS $c
+  grep -q "filesystem unresponsive: $name (" $W/cmd-$name.err; found=$?
+  check cmd-$name $([ $t -lt $lim ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) \
+    "$c through the daemon exited $rc after ${t} ms (limit $lim): $(grep -o 'filesystem unresponsive.*' $W/cmd-$name.err | head -1 | cut -c1-110)"
+done
+bounded $W/cmd-head2.out $W/cmd-head2.err resume_dev $BS head
+grep -q "earlier command has not returned" $W/cmd-head2.err; found=$?
+check cmd-head-one-in-flight $([ $t -lt 1000 ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) "second head exited $rc after ${t} ms"
+# The runtime gate (H6): exec of project q, whose record the gate cannot read.
+bounded $W/gate.out $W/gate.err resume_dev $BS exec -project q -- true
+grep -q "runtime gate of project q" $W/gate.err; found=$?
+check gate $([ $t -lt $LIMIT_MS ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) "exec -project q exited $rc after ${t} ms: $(grep -o 'runtime gate.*' $W/gate.err | head -1 | cut -c1-140)"
 sudo dmsetup resume $DEV
 unset BUILD_SNAPSHOTTER_CONTROL
 
