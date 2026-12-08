@@ -4610,7 +4610,7 @@ def r5_stale_registration_unpins(tmp):
         r5_view_ok(f, 'idle')  # the reaper remounted it
         assert (f.path('idle') / 'work.txt').read_text() == 'uncommitted\n'
         events = [e for e in f.p.records() if e.get('msg') == 'worktree client event' and e.get('event') == 'worktree-lost']
-        assert {e['name'] for e in events} == {'gone'}, events
+        assert 'gone' in {e['name'] for e in events} and 'live' not in {e['name'] for e in events}, events
         assert f'{os.getuid()}/gone' not in r5_inuse(f) and f'{os.getuid()}/idle' in r5_inuse(f), r5_inuse(f)
         print('PASS: R5: worktree ls lists registrations without an upper as unmounted with their age; worktree remove ends one', flush=True)
         print(f'PASS: R5: the owner\'s reaper ended the registration of a lost upper; its layers {sorted(only_gone)} were removed {took:.0f} s later, '

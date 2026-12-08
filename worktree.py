@@ -521,7 +521,7 @@ class Chain:
         cache, chains = self.registry_cache() or {}, self.chains()
         for m in mounts:
             name = self.name_at(m['mountpoint'])
-            if name is None:
+            if name is None or self.foreign(m):
                 continue
             key = f'{m["uid"]}/{name}'
             e = entries.get(key)
@@ -535,6 +535,12 @@ class Chain:
                             'chain': chain, 'mountpoint': m['mountpoint'], 'state': 'mounted', 'seen': now,
                             'discovered': True}
 
+    def foreign(self, m):
+        """A mount whose lowerdir is known and reads nothing of this store
+        (an overlay-worktree mount before its import): not this store's
+        concern."""
+        return bool(m.get('lowers')) and not any(l.startswith(self.layer_dir('') + '/') for l in m['lowers'])
+
     def unattributed(self, entries, mounts):
         """Mounts under the root (any namespace) the record does not account
         for: a worktree-named mount with no entry of its owner's uid and name
@@ -545,6 +551,8 @@ class Chain:
         out = []
         for m in mounts:
             name = self.name_at(m['mountpoint'])
+            if self.foreign(m):
+                continue
             if name is not None:
                 e = entries.get(f'{m["uid"]}/{name}')
                 ok = e is not None and e.get('chain') in chains
@@ -1128,7 +1136,7 @@ class Chain:
         chains = self.chains()
         return [{'uid': e['uid'], 'name': e['name'], 'base': e.get('base'), 'chain': e.get('chain'),
                  'state': e.get('state'), 'discovered': bool(e.get('discovered')), 'seen': e.get('seen'), 'depth': len(chains.get(e.get('chain'), {}).get('layers', []))}
-                for _, e in sorted((self.inuse() or {}).items())]
+                for _, e in sorted((self.inuse() or {}).items()) if not e.get('discovered')]
 
     def op_extend(self, args):
         """One delta layer per published commit since the newest chained one."""
@@ -2746,7 +2754,7 @@ class Client:
             # again, so no mount stays unattributed past one reaper pass.
             m = self.meta(name)
             e = mine.get(name)
-            if (m is None or (e is not None and e.get('chain') == m.get('chain') and not e.get('discovered'))
+            if (m is None or (e is not None and e.get('chain') == m.get('chain'))
                     or self.mount_state(self.wt_path(name)) != 'mounted'
                     or not all(os.path.exists(l + '.json') for l in m['lowers'])):
                 continue
@@ -2759,6 +2767,8 @@ class Client:
                 self.audit('reap-register', **entry)
             out.append(entry)
         for e in listed:
+            # `list` holds registrations only (a discovered entry is the
+            # service's own observation; recover drops it with its mount).
             if e['uid'] != os.getuid():
                 continue
             name = e['name'].removesuffix('.rechain')
