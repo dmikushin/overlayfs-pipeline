@@ -6,18 +6,32 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // TestMain also serves as the fs-read helper (fsRead execs this test binary):
 // FSREAD_TEST_HANG=GROUP,... blocks those groups forever (a hung read),
 // FSREAD_TEST_DELAY=DURATION delays every group (a slow but healthy read).
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] != "fs-read" && os.Getenv(fsReadHelperEnv) == "1" {
+		// A read-only command's helper (runCommandHelper).
+		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
+			if g == "cmd-"+os.Args[1] {
+				select {}
+			}
+		}
+		err := dispatch(context.Background(), os.Args[1:])
+		flushClient()
+		if err != nil {
+			os.Stderr.WriteString(err.Error() + "\n")
+			os.Exit(exitCode(err))
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "fs-read" && os.Getenv(fsReadHelperEnv) == "1" {
 		var req fsReadRequest
 		data, _ := os.ReadFile("/dev/stdin")
@@ -29,6 +43,10 @@ func TestMain(m *testing.M) {
 		}
 		if d, err := time.ParseDuration(os.Getenv("FSREAD_TEST_DELAY")); err == nil {
 			time.Sleep(d)
+		}
+		if req.Group == "records" { // no plugin in these tests: no records
+			os.Stdout.WriteString(`{"value":{"total":0,"kinds":{},"managed":0}}` + "\n")
+			os.Exit(0)
 		}
 		os.Stdin = mustPipe(data)
 		os.Exit(fsReadMain())
@@ -46,15 +64,10 @@ func mustPipe(data []byte) *os.File {
 	return r
 }
 
-// walkOnly is a snapshotter with no records; status calls only its Walk.
-type walkOnly struct{ snapshots.Snapshotter }
-
-func (walkOnly) Walk(context.Context, snapshots.WalkFunc, ...string) error { return nil }
-
 func statusFixture(t *testing.T) *Config {
 	dir := t.TempDir()
 	cfg := &Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
-		LockTimeoutSeconds: 3, RequestTimeoutSeconds: 1, path: filepath.Join(dir, "config.json")}
+		LockTimeoutSeconds: 3, RequestTimeoutSeconds: 1, ReadonlyPluginTimeoutSeconds: 1, path: filepath.Join(dir, "config.json")}
 	for _, d := range []string{cfg.Root, cfg.State, cfg.View} {
 		if err := os.MkdirAll(d, 0700); err != nil {
 			t.Fatal(err)
@@ -72,7 +85,7 @@ func runStatus(t *testing.T, cfg *Config) (map[string]any, time.Duration) {
 	defer func() { clientStdout = saved }()
 	done := make(chan error, 1)
 	start := time.Now()
-	go func() { done <- status(context.Background(), cfg, walkOnly{}, true) }()
+	go func() { done <- status(context.Background(), cfg, true) }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -160,6 +173,7 @@ func TestStatusHungReadGroups(t *testing.T) {
 		"breakdown": {"space_breakdown"},
 		"quota":     {"quota"},
 		"space":     {"fs_avail_bytes", "quota_checked", "admission_space"},
+		"records":   {"records", "records_transient"},
 	}
 	all := []string{}
 	for g := range groups {
@@ -174,7 +188,11 @@ func TestStatusHungReadGroups(t *testing.T) {
 			cfg := statusFixture(t)
 			t.Setenv("FSREAD_TEST_HANG", strings.Join(hung, ","))
 			facts, took := runStatus(t, cfg)
-			if took > 1500*time.Millisecond {
+			limit := 1500 * time.Millisecond // the bound, 1 s, and slack
+			if slices.Contains(hung, "records") {
+				limit += time.Second // its bound adds the plugin deadline, 1 s
+			}
+			if took > limit {
 				t.Fatalf("status took %s with %d groups hung at a 1 s bound", took, len(hung))
 			}
 			errs, _ := facts["errors"].(map[string]any)
@@ -247,5 +265,51 @@ func TestStateFormatHungBounded(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the format read did not return within 5 s (bound 1 s)")
+	}
+}
+
+// The other read-only commands run whole in a helper: head answers through
+// it, and with its helper hung it is refused (75) within the bound naming
+// the command, and the next one is refused at once (one in flight).
+func TestReadOnlyCommandHelper(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := initPipeline([]string{"-config", path, "-root", filepath.Join(dir, "root"), "-socket", filepath.Join(dir, "run", "plugin.sock"),
+		"-state", filepath.Join(dir, "state"), "-view", filepath.Join(dir, "view"), "-control", filepath.Join(dir, "run", "control.sock"),
+		"-request-timeout", "1", "-user-quota", "off"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.State, "head"), []byte("seed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := clientStdout
+	clientStdout = &lockedBuffer{}
+	defer func() { clientStdout = saved }()
+	if err := runCommandHelper(cfg, "head", []string{"-config", cfg.path}); err != nil {
+		t.Fatalf("head through its helper: %v", err)
+	}
+	if out := clientStdout.buf.String(); out != "seed\n" {
+		t.Fatalf("head printed %q", out)
+	}
+	t.Setenv("FSREAD_TEST_HANG", "cmd-head")
+	first := make(chan error, 1)
+	start := time.Now()
+	go func() { first <- runCommandHelper(cfg, "head", []string{"-config", cfg.path}) }()
+	time.Sleep(300 * time.Millisecond)
+	if err := runCommandHelper(cfg, "head", nil); err == nil || !strings.Contains(err.Error(), "earlier command") {
+		t.Fatalf("second head while the first helper hangs: %v", err)
+	}
+	select {
+	case err := <-first:
+		var refused refusal
+		if !errors.As(err, &refused) || !strings.Contains(err.Error(), "filesystem unresponsive: head (") || time.Since(start) > 2*time.Second {
+			t.Fatalf("hung head: %v after %s", err, time.Since(start))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("head did not answer within 5 s (bound 1 s)")
 	}
 }

@@ -28,7 +28,7 @@ import (
 // JSON (its reason in "errors") and "unknown (reason)" in the text form.
 // The plugin calls (the walk of records, backend usage) are bounded by the
 // plugin deadline (readonly_plugin_timeout_seconds).
-func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON bool) error {
+func status(ctx context.Context, cfg *Config, asJSON bool) error {
 	facts := map[string]any{
 		"config": cfg.path, "audit_log": cfg.LogFile, "root": cfg.Root, "socket": cfg.Socket, "state": cfg.State, "view": cfg.View,
 	}
@@ -43,6 +43,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		space    []*spaceFS
 		quota    string
 		measured statusSpaceFacts
+		records  statusRecordFacts
 	)
 	groups := []struct {
 		name   string
@@ -56,6 +57,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		{"breakdown", &space, []string{"space_breakdown"}},
 		{"quota", &quota, []string{"quota"}},
 		{"space", &measured, []string{"fs_avail_bytes", "quota_checked", "admission_space"}},
+		{"records", &records, []string{"records", "records_transient"}},
 	}
 	failed := make([]error, len(groups))
 	var wg sync.WaitGroup
@@ -63,7 +65,11 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			failed[i] = fsRead(cfg, cfg.path, g.name, cfg.fsTimeout(), g.out)
+			bound := cfg.fsTimeout()
+			if g.name == "records" {
+				bound += cfg.readonlyPluginTimeout()
+			}
+			failed[i] = fsRead(cfg, cfg.path, g.name, bound, g.out)
 		}()
 	}
 	wg.Wait()
@@ -113,23 +119,16 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 			facts["audit_records_dropped"] = "unknown (counter missing)"
 		}
 	}
-	kinds := map[string]int{}
-	var managed, total int
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
-		total++
-		kinds[strings.ToLower(info.Kind.String())]++
-		if managedName.MatchString(info.Name) {
-			managed++
+	if failed[len(groups)-1] != nil && !errors.Is(failed[len(groups)-1], errFSUnresponsive) {
+		return fmt.Errorf("status: walk snapshots: %w", failed[len(groups)-1])
+	}
+	if ok["records"] {
+		facts["records"] = records.Total
+		for kind, n := range records.Kinds {
+			facts["records_"+kind] = n
 		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("status: walk snapshots: %w", err)
+		facts["records_transient"] = records.Managed
 	}
-	facts["records"] = total
-	for kind, n := range kinds {
-		facts["records_"+kind] = n
-	}
-	facts["records_transient"] = managed
 	if ok["dirs"] {
 		if dirs.BackendDirs != nil {
 			facts["backend_dirs"] = *dirs.BackendDirs
@@ -156,15 +155,16 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 	}
 	if ok["space"] {
 		h, err := measured.Headroom, error(nil)
-		if measured.Error != "" {
+		switch {
+		case measured.Error != "":
 			err = errors.New(measured.Error)
-		} else if cfg.MaxBackendBytes != 0 {
-			total, berr := backendUsage(ctx, sn)
-			if berr != nil {
-				err = fmt.Errorf("space check: backend usage: %w", berr)
-			} else {
-				h.BackendBytes, h.BackendKnown = total, true
-			}
+		case cfg.MaxBackendBytes == 0:
+		case !ok["records"]:
+			err = fmt.Errorf("space check: backend usage: %s", errs["records"])
+		case records.BackendError != "":
+			err = fmt.Errorf("space check: backend usage: %s", records.BackendError)
+		default:
+			h.BackendBytes, h.BackendKnown = records.BackendBytes, true
 		}
 		delete(facts, "fs_avail_bytes")
 		delete(facts, "quota_checked")
@@ -379,6 +379,45 @@ func readStatusProjects(cfg *Config) statusProjectFacts {
 	p.Reserves = engineReserves(cfg)
 	p.ReposWithoutFsync = reposWithoutFsync(cfg)
 	return p
+}
+
+// statusRecordFacts is the fs-read group "records": the plugin's records
+// and, when max_backend_bytes is set, its backend usage.
+type statusRecordFacts struct {
+	Total        int            `json:"total"`
+	Kinds        map[string]int `json:"kinds"`
+	Managed      int            `json:"managed"`
+	BackendBytes uint64         `json:"backend_bytes"`
+	BackendError string         `json:"backend_error,omitempty"`
+}
+
+func readStatusRecords(cfg *Config) (statusRecordFacts, error) {
+	out := statusRecordFacts{Kinds: map[string]int{}}
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		return out, err
+	}
+	defer closeConn()
+	ctx := context.Background()
+	ro := readOnly{sn, cfg.readonlyPluginTimeout()}
+	if err := ro.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+		out.Total++
+		out.Kinds[strings.ToLower(info.Kind.String())]++
+		if managedName.MatchString(info.Name) {
+			out.Managed++
+		}
+		return nil
+	}); err != nil {
+		return out, err
+	}
+	if cfg.MaxBackendBytes != 0 {
+		if total, err := backendUsage(ctx, ro); err != nil {
+			out.BackendError = err.Error()
+		} else {
+			out.BackendBytes = total
+		}
+	}
+	return out, nil
 }
 
 // statusSpaceFacts is the fs-read group "space": measure without the

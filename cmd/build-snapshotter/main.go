@@ -147,6 +147,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return nil
 	}
 	command, args := args[0], args[1:]
+	rawArgs := args
 	// Test hook: the named command SIGKILLs its own process group at once,
 	// as a project's code running `kill -9 0` would.
 	if testHook("KILL_GROUP") == command {
@@ -274,11 +275,14 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		}
 		return usageError{err}
 	}
-	// status must answer and exit on a hung filesystem: its config and
-	// state format are read by fs-read helpers (fsread.go), and it opens
-	// nothing for writing (no audit log, no transcript; the daemon records
-	// the request in its own log).
-	mustAnswer := command == "status"
+	// The read-only commands must answer and exit on a hung filesystem:
+	// their config and state format are read by fs-read helpers (fsread.go),
+	// status reads the rest by groups in helpers, the others run whole in a
+	// helper; none opens anything for writing (no audit log, no transcript;
+	// the daemon records the request in its own log).
+	readOnlyCmd := command == "status" || readOnlyHelped[command]
+	// The helper itself (fsReadHelperEnv) reads directly: its caller bounds it.
+	mustAnswer := readOnlyCmd && os.Getenv(fsReadHelperEnv) == ""
 	var cfg *Config
 	if mustAnswer {
 		cfg, err = loadConfigBounded(*configPath)
@@ -289,7 +293,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return err
 	}
 	logCfg := cfg
-	if command == "check-state" || mustAnswer {
+	if command == "check-state" || readOnlyCmd {
 		// Read-only: run as root by install.sh --rollback, it must not create
 		// the audit log or its lock (root-owned files the service cannot open).
 		logCfg = nil
@@ -317,7 +321,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		// The final error goes to the audit log before it is closed: refusals
 		// (exit 75) and failures were otherwise visible only on the caller's
 		// stderr.
-		if err != nil {
+		if err != nil && !helperRelayed {
 			if ctx.Err() != nil {
 				// Stopped on purpose (a cancelled speculative build, a
 				// client that left, down): not a failure.
@@ -333,7 +337,20 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "land", "exec", "logs", "explain"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
+	if mustAnswer && readOnlyHelped[command] {
+		return runCommandHelper(cfg, command, rawArgs)
+	}
+	if readOnlyHelped[command] && os.Getenv(fsReadHelperEnv) != "" && fsWriteProbe("cmd-"+command) {
+		// Test hook (selftest-fsread-dstate.sh): the command's helper opens
+		// a file for writing first, which on a frozen filesystem sleeps
+		// where SIGKILL does not reach.
+		if f, err := os.Create(filepath.Join(cfg.State, ".fs-read-write-probe")); err == nil {
+			f.Close()
+		}
+	}
 	switch command {
+	case "status":
+		return status(ctx, cfg, asJSON)
 	case "serve":
 		return serve(ctx, cfg)
 	case "daemon":
@@ -441,8 +458,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	}
 	defer closeConn()
 	switch command {
-	case "status":
-		return status(ctx, cfg, readOnly{sn, cfg.readonlyPluginTimeout()}, asJSON)
 	case "list":
 		return list(ctx, readOnly{sn, cfg.readonlyPluginTimeout()}, usageFlag)
 	case "sweep":

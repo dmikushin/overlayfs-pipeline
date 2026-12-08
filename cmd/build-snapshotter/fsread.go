@@ -22,7 +22,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -32,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,6 +68,7 @@ var fsReadGroups = map[string]func(cfg *Config, path string) (any, error){
 	"breakdown": func(cfg *Config, _ string) (any, error) { return spaceBreakdown(cfg), nil },
 	"quota":     func(cfg *Config, _ string) (any, error) { return quotaState(cfg), nil },
 	"space":     func(cfg *Config, _ string) (any, error) { return readStatusSpace(cfg), nil },
+	"records":   func(cfg *Config, _ string) (any, error) { return readStatusRecords(cfg) },
 }
 
 // fsReadMain is the helper (`build-snapshotter fs-read`): one request on
@@ -93,7 +94,7 @@ func fsReadMain() int {
 		cfg.path = req.ConfigPath
 	}
 	logger = slog.New(slog.DiscardHandler)
-	if testHook("FS_READ_WRITE_PROBE") == req.Group && cfg != nil {
+	if fsWriteProbe(req.Group) && cfg != nil {
 		// Test hook (selftest-fsread-dstate.sh): open a file for writing
 		// first, which on a frozen filesystem sleeps uninterruptibly
 		// (mnt_want_write): a helper that SIGKILL cannot end.
@@ -140,101 +141,15 @@ func fsRead(cfg *Config, path, group string, bound time.Duration, out any) error
 		}
 		cfgJSON = data
 	}
-	op := fmt.Sprintf("fs-read %s (%s)", group, key)
-	// The in-flight mark: bound here, inherited by the helper.
-	mark, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("%s: socket for the in-flight mark: %w", op, err)
-	}
-	markFile := os.NewFile(uintptr(mark), "fs-read-mark")
-	defer markFile.Close()
-	if err := unix.Bind(mark, &unix.SockaddrUnix{Name: fsReadName(group, key)}); err != nil {
-		if errors.Is(err, unix.EADDRINUSE) {
-			return fmt.Errorf("%w: %s: the helper of an earlier command has not returned yet (one in flight per group)", errFSUnresponsive, op)
-		}
-		return fmt.Errorf("%s: bind the in-flight mark: %w", op, err)
-	}
 	request, _ := json.Marshal(fsReadRequest{Group: group, ConfigPath: path, Config: cfgJSON})
-	stdinR, stdinW, err := os.Pipe()
+	op := fmt.Sprintf("fs-read %s (%s)", group, key)
+	stdout, stderr, code, err := runHelper(op, fsReadName(group, key), []string{"fs-read"}, request, bound)
 	if err != nil {
 		return err
-	}
-	defer stdinR.Close()
-	if _, err := stdinW.Write(request); err != nil { // far below the pipe's capacity
-		stdinW.Close()
-		return err
-	}
-	stdinW.Close()
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return err
-	}
-	defer stdoutR.Close()
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		stdoutW.Close()
-		return err
-	}
-	defer stderrR.Close()
-	self, err := fsReadSelf()
-	if err != nil {
-		stdoutW.Close()
-		stderrW.Close()
-		return err
-	}
-	cmd := exec.Command(self, "fs-read")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
-	cmd.ExtraFiles = []*os.File{markFile}
-	cmd.Env = append(os.Environ(), fsReadHelperEnv+"=1")
-	// A session (and so a process group) of its own, killed as one (a group
-	// may run git or wtchain); a kill(0) in it cannot reach this process;
-	// it dies with this process too.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
-	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		stdoutW.Close()
-		stderrW.Close()
-		return fmt.Errorf("%s: start the helper: %w", op, err)
-	}
-	stdoutW.Close()
-	stderrW.Close()
-	markFile.Close()
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(exited) }()
-	ctx, cancel := context.WithTimeout(context.Background(), bound)
-	defer cancel()
-	got := make(chan []byte, 1)
-	go func() {
-		data, _ := io.ReadAll(stdoutR)
-		got <- data
-	}()
-	diag := make(chan []byte, 1)
-	go func() {
-		data, _ := io.ReadAll(io.LimitReader(stderrR, 4096))
-		diag <- data
-	}()
-	var data []byte
-	select {
-	case data = <-got:
-	case <-ctx.Done():
-		_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
-		return fmt.Errorf("%w: %s has not returned for %s (bound %s); its helper pid %d is killed and left to die when its I/O returns",
-			errFSUnresponsive, op, time.Since(start).Round(100*time.Millisecond), bound, cmd.Process.Pid)
 	}
 	var reply fsReadReply
-	if err := json.Unmarshal(data, &reply); err != nil {
-		// The helper ended without a reply: wait briefly for its status and
-		// stderr to name why.
-		var why []byte
-		select {
-		case why = <-diag:
-		case <-ctx.Done():
-		}
-		select {
-		case <-exited:
-		case <-ctx.Done():
-		}
-		return fmt.Errorf("%s: the helper gave no reply (%v; exit %v): %s", op, err, cmd.ProcessState, bytes.TrimSpace(why))
+	if err := json.Unmarshal(stdout, &reply); err != nil {
+		return fmt.Errorf("%s: the helper gave no reply (%v; exit %d): %s", op, err, code, bytes.TrimSpace(stderr))
 	}
 	if reply.Value != nil && out != nil {
 		if err := json.Unmarshal(reply.Value, out); err != nil {
@@ -250,6 +165,136 @@ func fsRead(cfg *Config, path, group string, bound time.Duration, out any) error
 			return usageError{err}
 		}
 		return err
+	}
+	return nil
+}
+
+// runHelper starts this program with ARGV in a session of its own, STDIN on
+// its stdin, and its stdout and stderr on pipes of its own (never this
+// process's descriptors), marked in flight under the abstract socket NAME.
+// It returns the helper's output and exit status once both pipes are closed
+// and it has exited, all within BOUND from its start. Past BOUND the
+// helper's session is SIGKILLed and not waited for, and the error wraps
+// errFSUnresponsive naming OP and the time waited; a helper still in flight
+// under NAME (an earlier command's) refuses at once.
+func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration) (stdout, stderr []byte, code int, err error) {
+	mark, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("%s: socket for the in-flight mark: %w", op, err)
+	}
+	markFile := os.NewFile(uintptr(mark), "fs-read-mark")
+	defer markFile.Close()
+	if err := unix.Bind(mark, &unix.SockaddrUnix{Name: name}); err != nil {
+		if errors.Is(err, unix.EADDRINUSE) {
+			return nil, nil, 0, fmt.Errorf("%w: %s: the helper of an earlier command has not returned yet (one in flight per group)", errFSUnresponsive, op)
+		}
+		return nil, nil, 0, fmt.Errorf("%s: bind the in-flight mark: %w", op, err)
+	}
+	var files []*os.File
+	defer func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}()
+	pipe := func() (*os.File, *os.File, error) {
+		r, w, err := os.Pipe()
+		if err == nil {
+			files = append(files, r, w)
+		}
+		return r, w, err
+	}
+	stdinR, stdinW, err := pipe()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if _, err := stdinW.Write(stdin); err != nil { // far below the pipe's capacity
+		return nil, nil, 0, err
+	}
+	stdinW.Close()
+	stdoutR, stdoutW, err := pipe()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	stderrR, stderrW, err := pipe()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	self, err := fsReadSelf()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	cmd := exec.Command(self, argv...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, stderrW
+	cmd.ExtraFiles = []*os.File{markFile}
+	cmd.Env = append(os.Environ(), fsReadHelperEnv+"=1")
+	// A session (and so a process group) of its own, killed as one (a group
+	// may run git or wtchain); a kill(0) in it cannot reach this process;
+	// it dies with this process too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return nil, nil, 0, fmt.Errorf("%s: start the helper: %w", op, err)
+	}
+	stdinR.Close()
+	stdoutW.Close()
+	stderrW.Close()
+	markFile.Close()
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	outCh, errCh := make(chan []byte, 1), make(chan []byte, 1)
+	go func() { data, _ := io.ReadAll(stdoutR); outCh <- data }()
+	go func() { data, _ := io.ReadAll(stderrR); errCh <- data }()
+	deadline := time.NewTimer(bound)
+	defer deadline.Stop()
+	for outCh != nil || errCh != nil || exited != nil {
+		select {
+		case stdout = <-outCh:
+			outCh = nil
+		case stderr = <-errCh:
+			errCh = nil
+		case <-exited:
+			exited = nil
+		case <-deadline.C:
+			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+			return nil, nil, 0, fmt.Errorf("%w: %s has not returned for %s (bound %s); its helper pid %d is killed and left to die when its I/O returns",
+				errFSUnresponsive, op, time.Since(start).Round(100*time.Millisecond), bound, cmd.Process.Pid)
+		}
+	}
+	return stdout, stderr, exitStatusOf(cmd.ProcessState), nil
+}
+
+// readOnlyHelped are the read-only commands that must answer on a hung
+// filesystem besides status (which reads by groups): each runs whole in a
+// helper (`build-snapshotter COMMAND ...` with fsReadHelperEnv set), one in
+// flight per command and state.
+var readOnlyHelped = map[string]bool{"list": true, "ps": true, "head": true, "logs": true, "explain": true, "config": true}
+
+// helperRelayed marks a dispatch whose command ran in a helper: the helper
+// already reported its error on the stderr relayed to the caller.
+var helperRelayed bool
+
+// runCommandHelper runs COMMAND ARGS in a helper and relays its stdout,
+// stderr and exit status. Its bound is request_timeout_seconds, plus
+// readonly_plugin_timeout_seconds for the commands that call the plugin
+// (each plugin call has that deadline of its own).
+func runCommandHelper(cfg *Config, command string, args []string) error {
+	bound := cfg.fsTimeout()
+	if command == "list" || command == "ps" {
+		bound += cfg.readonlyPluginTimeout()
+	}
+	op := fmt.Sprintf("%s (%s)", command, cfg.State)
+	stdout, stderr, code, err := runHelper(op, fsReadName("cmd-"+command, cfg.State), append([]string{command}, args...), nil, bound)
+	if errors.Is(err, errFSUnresponsive) {
+		return refusal{fmt.Errorf("%s: %w", command, err)}
+	}
+	if err != nil {
+		return err
+	}
+	clientStdout.Write(stdout)
+	clientStderr.Write(stderr)
+	if code != 0 {
+		helperRelayed = true
+		return exitStatus(code)
 	}
 	return nil
 }
@@ -286,4 +331,15 @@ func checkStateFormatBounded(cfg *Config) (int, error) {
 		return 0, refusal{fmt.Errorf("state format: %w", err)}
 	}
 	return found, err
+}
+
+// fsWriteProbe reports whether the test hook FS_READ_WRITE_PROBE (a comma
+// list of groups, "cmd-COMMAND" for a command's helper) names GROUP.
+func fsWriteProbe(group string) bool {
+	for _, g := range strings.Split(testHook("FS_READ_WRITE_PROBE"), ",") {
+		if g == group {
+			return true
+		}
+	}
+	return false
 }
