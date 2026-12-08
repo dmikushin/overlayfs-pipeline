@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Acceptance of agent folders, slices S1 and S2 (design/one-folder.md).
+
+usage: folder_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only s1|s2] [--keep]
+
+DIR holds a built `bs` (build-snapshotter) and the repository's scripts; BINARY is the fork's
+fuse-overlayfs; --bwrap names the directory with bwrap.so and libbwrap.so.0 (the bubblewrap
+Python module). Needs sudo for the disposable users overlayfs-pipeline-exp (the service; lingering,
+so it has a systemd user manager) and overlayfs-pipeline-exp-agent (the agent, a member of the
+service's group). Everything else lives under --root (default /dev/shm/slice-folder/acc) and
+/run/overlayfs-pipeline-exp (the instance's runtime directory, as the unit's RuntimeDirectory).
+
+The fixture is the feasibility experiment's (slices/onefolder-experiment/step1.sh): a C project
+built with ninja, with a submodule; k+1 changes line 3 of src/f.c and include/lib.h, k+2 changes
+src/main.c; the agent edits line 1 of src/f.c. The published line is made by the engine itself:
+`up` seeds k, `land` verifies and publishes k+1 and k+2, so every lower is a real landing snapshot.
+
+Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+SVC = "overlayfs-pipeline-exp"
+AGENT = "overlayfs-pipeline-exp-agent"
+RUN = "/run/" + SVC
+
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, bool(ok)))
+    print("%s %s: %s" % ("PASS" if ok else "FAIL", name, detail), flush=True)
+    return ok
+
+
+def sh(cmd, check_rc=True, inp=None):
+    p = subprocess.run(cmd, input=inp, capture_output=True, text=True, cwd="/")
+    if check_rc and p.returncode != 0:
+        raise SystemExit("folder_acceptance: %s failed rc=%d\nstdout: %s\nstderr: %s" % (
+            " ".join(map(shlex.quote, cmd)), p.returncode, p.stdout[-3000:], p.stderr[-3000:]))
+    return p
+
+
+def uid_of(name):
+    return int(sh(["id", "-u", name]).stdout)
+
+
+class Env:
+    def __init__(self, a):
+        self.a = a
+        self.X = a.root
+        self.svc_uid = uid_of(SVC)
+        self.agent_uid = uid_of(AGENT)
+        self.bin = os.path.join(self.X, "bin")
+        self.svc = os.path.join(self.X, "svc")
+        self.home = os.path.join(self.X, "agent")
+        self.config = os.path.join(self.svc, "config.json")
+        self.bp = os.path.join(self.X, "bp")
+        self.path = os.path.join(self.bp, "proj")  # landing.path
+        self.daemon_unit = SVC + "-acc-daemon.service"
+        self.xdg = "/run/user/%d" % self.svc_uid
+
+    def root(self, *cmd, **kw):
+        return sh(["sudo", "-n", "/usr/bin/env", "-i", "PATH=/usr/bin"] + list(cmd), **kw)
+
+    def as_svc(self, *cmd, **kw):
+        return sh(["sudo", "-n", "-u", SVC, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=/nonexistent",
+                   "XDG_RUNTIME_DIR=" + self.xdg, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % self.xdg] + list(cmd), **kw)
+
+    def as_agent(self, *cmd, **kw):
+        return sh(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + self.home,
+                   "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, "GIT_CONFIG_NOSYSTEM=1",
+                   "GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent",
+                   "GIT_COMMITTER_EMAIL=agent@x"] + list(cmd), **kw)
+
+    def bs(self, *args, **kw):
+        return self.as_agent(os.path.join(self.bin, "bs"), *args, **kw)
+
+    def sandbox(self, folder, script, extra_binds=(), **kw):
+        """Run SCRIPT (sh -c) as the agent in bwrap, with the folder's parent bound at the build
+        path's directory, the canonical objects and submodule mirrors read-only (design D2)."""
+        binds = ["--bind", folder["bind"]["source"], folder["bind"]["target"]]
+        for d in (os.path.join(self.svc, "projects", "p.git"), os.path.join(self.svc, "projects", "p.modules")):
+            binds += ["--ro-bind", d, d]
+        for src, dst in extra_binds:
+            binds += ["--bind", src, dst]
+        return self.as_agent("env", "BWRAP_PYTHON=" + os.path.join(self.bin, "py"),
+                             "LD_LIBRARY_PATH=" + os.path.join(self.bin, "py"),
+                             "python3", os.path.join(self.bin, "folder_sbx.py"), *binds,
+                             "--chdir", folder["path_in_container"], "--", "sh", "-c", script, **kw)
+
+    # ------------------------------------------------------------ setup
+    def setup(self):
+        self.teardown(quiet=True)
+        self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
+        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py"]
+        for f in files:
+            self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
+        self.root("install", "-m", "0755", self.a.fuse, os.path.join(self.bin, "fuse-overlayfs"))
+        self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.abspath(__file__)), "folder_sbx.py"),
+                  os.path.join(self.bin, "folder_sbx.py"))
+        for f in ("bwrap.so", "libbwrap.so.0"):
+            self.root("install", "-m", "0755", os.path.join(self.a.bwrap, f), os.path.join(self.bin, "py", f))
+        self.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, self.svc, self.bp)
+        self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, RUN)
+        self.root("install", "-d", "-m", "0700", "-o", AGENT, self.home)
+        self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
+        self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
+                    "-socket", self.svc + "/run/p.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
+                    "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
+                    "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl")
+        self.as_svc("systemd-run", "--user", "--quiet", "--collect", "--unit=" + self.daemon_unit,
+                    "-p", "Delegate=yes", os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
+        for _ in range(200):
+            if self.root("test", "-S", RUN + "/control.sock", check_rc=False).returncode == 0:
+                break
+            time.sleep(0.05)
+        else:
+            raise SystemExit("folder_acceptance: the daemon made no control socket; journal: " +
+                             self.as_svc("journalctl", "--user", "-u", self.daemon_unit, "-n", "30", "--no-pager", check_rc=False).stdout)
+        self.fixture()
+
+    def fixture(self):
+        """step1.sh of the experiment, as the agent, then up (seeds k) and two landings."""
+        S, P = self.home + "/subrepo", self.home + "/src"
+        script = r'''
+set -eu
+git init -q -b main "$S"
+printf 'int util_twice(int x) { return 2 * x; }\n' > "$S/util.c"
+git -C "$S" add -A; git -C "$S" commit -qm sub-init
+git init -q -b main "$P"; mkdir -p "$P/include" "$P/src" "$P/tools"
+cat > "$P/include/lib.h" <<'EOF'
+#pragma once
+#define LIBVER 1
+int lib_value(void);
+int f_value(void);
+int util_twice(int x);
+EOF
+cat > "$P/src/f.c" <<'EOF'
+#define AGENT 0
+/* the agent edits line 1, upstream edits line 3 */
+#define UP 0
+#include "lib.h"
+int f_value(void) { return AGENT * 100 + UP * 10 + LIBVER; }
+EOF
+cat > "$P/src/lib.c" <<'EOF'
+#include "lib.h"
+int lib_value(void) { return f_value() + util_twice(LIBVER); }
+EOF
+cat > "$P/src/main.c" <<'EOF'
+#include <stdio.h>
+#include "lib.h"
+int main(void) { printf("value=%d\n", lib_value()); return 0; }
+EOF
+cat > "$P/build.ninja" <<'EOF'
+cflags = -O2 -Iinclude
+rule cc
+  command = gcc $cflags -MD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+rule ar
+  command = rm -f $out && ar rcsD $out $in
+rule link
+  command = gcc $in -o $out
+build obj/f.o: cc src/f.c
+build obj/lib.o: cc src/lib.c
+build obj/util.o: cc sub/util.c
+build obj/main.o: cc src/main.c
+build obj/libproj.a: ar obj/f.o obj/lib.o obj/util.o
+build prog: link obj/main.o obj/libproj.a
+EOF
+printf 'obj/\nprog\n.ninja_log\n.ninja_deps\n' > "$P/.gitignore"
+printf '#!/bin/sh\nexec ninja\n' > "$P/tools/seed.sh"; cp "$P/tools/seed.sh" "$P/tools/verify.sh"
+chmod +x "$P/tools/seed.sh" "$P/tools/verify.sh"
+cat > "$P/overlayfs-pipeline.yml" <<EOF
+version: 1
+project: p
+landing:
+  path: $BP
+  seed: tools/seed.sh
+  verify: tools/verify.sh
+folder:
+  max_upper_bytes: "8388608"
+  trash_max_bytes: "4194304"
+EOF
+git -C "$P" -c protocol.file.allow=always submodule add -q "$S" sub
+git -C "$P" add -A; git -C "$P" commit -qm k; git -C "$P" tag k
+sed -i '3s/.*/#define UP 1/' "$P/src/f.c"
+sed -i 's/#define LIBVER 1/#define LIBVER 2/' "$P/include/lib.h"
+git -C "$P" commit -qam k1; git -C "$P" tag k1
+sed -i 's/value=%d/VALUE=%d/' "$P/src/main.c"
+git -C "$P" commit -qam k2; git -C "$P" tag k2
+git -C "$P" checkout -q k
+'''
+        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "sh", "-c", script)
+        self.src = P
+        self.oid = {t: self.as_agent("git", "-C", P, "rev-parse", t).stdout.strip() for t in ("k", "k1", "k2")}
+        r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
+        if r.returncode != 0:
+            raise SystemExit("folder_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def land(self, tag):
+        r = self.as_agent("sh", "-c", "cd %s && %s land -project p %s" % (self.src, os.path.join(self.bin, "bs"), self.oid[tag]), check_rc=False)
+        if r.returncode != 0:
+            raise SystemExit("folder_acceptance: land %s failed rc=%d: %s %s" % (tag, r.returncode, r.stdout[-2000:], r.stderr[-3000:]))
+
+    def teardown(self, quiet=False):
+        st = os.path.join(self.svc, "state", "folders")
+        if self.root("test", "-d", st, check_rc=False).returncode == 0:
+            for f in self.root("ls", st).stdout.split():
+                self.root("sudo", "-n", "-u", SVC, "env", "-i", "PATH=/usr/bin", "XDG_RUNTIME_DIR=" + self.xdg,
+                          os.path.join(self.bin, "bs"), "folder", "-config", self.config, "-op", "release",
+                          "-id", f[:-5], check_rc=False)
+        self.as_svc("systemctl", "--user", "stop", self.daemon_unit, check_rc=False)
+        units = self.as_svc("systemctl", "--user", "list-units", "--plain", "--no-legend", "--all", SVC + "-folder*", check_rc=False).stdout
+        for line in units.splitlines():
+            if line.split():
+                self.as_svc("systemctl", "--user", "stop", line.split()[0], check_rc=False)
+        self.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % self.X, check_rc=False)
+        self.root("rm", "-rf", self.X, RUN, check_rc=False)
+
+
+def create(e, *extra):
+    r = e.bs("folder", "create", "--project", "p", "--json", *extra, check_rc=False)
+    if r.returncode != 0:
+        raise SystemExit("folder_acceptance: folder create failed rc=%d: %s %s" % (r.returncode, r.stdout, r.stderr))
+    return json.loads(r.stdout)
+
+
+def store_of(e, fid):
+    return os.path.join(e.svc, "backend", "folders", fid)
+
+
+def record(e, fid):
+    return json.loads(e.root("cat", os.path.join(e.svc, "state", "folders", fid + ".json")).stdout)
+
+
+def unit_active(e, fid):
+    return e.as_svc("systemctl", "--user", "is-active", SVC + "-folder@" + fid + ".service", check_rc=False).stdout.strip()
+
+
+# ------------------------------------------------------------------ S1
+def s1(e):
+    f = create(e, "--name", "s1")
+    keys = {"mount", "path_in_container", "base", "head", "caps", "limits", "bind"}
+    check("s1_create_json", keys <= set(f) and f["base"] == e.oid["k"] and f["head"] == e.oid["k"]
+          and f["path_in_container"] == e.path and f["state"] == "active", json.dumps(f)[:400])
+    fid = f["id"]
+    store = store_of(e, fid)
+    # The agent writes through the mount, from a sandbox; ownership seen inside the user namespace.
+    r = e.sandbox(f, "echo hello > newfile && mkdir newdir && chmod 0600 newfile && stat -c '%u %n' newfile newdir src/f.c "
+                     "&& git config user.name agent && echo GITCONFIG_OK", check_rc=False)
+    owners = dict((l.split()[1], int(l.split()[0])) for l in r.stdout.splitlines() if len(l.split()) == 2 and l.split()[0].isdigit())
+    check("s1_write_through", r.returncode == 0 and "GITCONFIG_OK" in r.stdout, "rc=%d %s %s" % (r.returncode, r.stdout.strip()[-300:], r.stderr.strip()[-300:]))
+    check("s1_owner_existing_file", owners.get("src/f.c") == e.agent_uid, "src/f.c uid=%s agent=%d" % (owners.get("src/f.c"), e.agent_uid))
+    check("s1_owner_created_file", owners.get("newfile") == e.agent_uid and owners.get("newdir") == e.agent_uid,
+          "newfile uid=%s newdir uid=%s agent=%d service=%d" % (owners.get("newfile"), owners.get("newdir"), e.agent_uid, e.svc_uid))
+    host = e.as_agent("stat", "-c", "%u", os.path.join(f["mount"], "src/f.c"), check_rc=False)
+    check("s1_owner_host_view", host.stdout.strip() == str(e.agent_uid), "host stat as agent: %s %s" % (host.stdout.strip(), host.stderr.strip()))
+    # Invisible: the sandbox binds only the parent; nothing of the store is there or in mountinfo.
+    r = e.sandbox(f, "cat /proc/self/mountinfo; ls -d %s 2>&1; ls -d %s 2>&1; true" % (store, os.path.join(e.svc, "backend")))
+    check("s1_paths_invisible_in_sandbox", store not in r.stdout.replace("ls: cannot access '%s'" % store, "")
+          and "/backend/snapshots" not in r.stdout and "No such file or directory" in r.stdout, r.stdout[-400:])
+    denied = {}
+    for name in ("upper", "trash", "lock.alive", "lock.busy", "upper/src"):
+        p = e.as_agent("sh", "-c", "ls %s >/dev/null 2>&1 || cat %s 2>&1 >/dev/null" % (os.path.join(store, name), os.path.join(store, name)), check_rc=False)
+        denied[name] = "Permission denied" in p.stdout + p.stderr
+    check("s1_store_eacces_on_host", all(denied.values()), json.dumps(denied))
+    for path in (os.path.join(store, "trash"), os.path.join(store, "lock.alive")):
+        p = e.as_agent("rm", "-rf", path, check_rc=False)
+        check("s1_cannot_remove_" + os.path.basename(path), "Permission denied" in p.stderr, p.stderr.strip()[-200:])
+    # The cap: 8 MiB of upper; a 16 MiB write fails with ENOSPC.
+    r = e.sandbox(f, "dd if=/dev/zero of=big bs=1M count=16 2>&1; echo rc=$?; rm -f big", check_rc=False)
+    check("s1_cap_enforced", "No space left on device" in r.stdout and "rc=0" not in r.stdout, r.stdout.strip()[-300:])
+    # A second writer on the same upper is refused by the lockfile.
+    rec = record(e, fid)
+    e.root("install", "-d", "-o", SVC, os.path.join(e.X, "second"), os.path.join(e.X, "second-work"))
+    p = e.as_svc(os.path.join(e.bin, "fuse-overlayfs"), "-o", "lowerdir=%s,upperdir=%s,workdir=%s,lockfile=%s" % (
+        ":".join(rec["lowers"]), rec["store"] + "/upper", os.path.join(e.X, "second-work"), rec["store"] + "/lock"),
+        os.path.join(e.X, "second"), check_rc=False)
+    if p.returncode == 0:
+        e.as_svc("fusermount3", "-u", os.path.join(e.X, "second"), check_rc=False)
+    check("s1_second_writer_refused", p.returncode != 0 and "held by another process" in p.stderr, "rc=%d %s" % (p.returncode, p.stderr.strip()[-200:]))
+    # Another agent's folder is unreachable: the parent carries an ACL for the owner only.
+    acl = e.root("getfacl", "-cn", f["bind"]["source"]).stdout
+    other = e.as_svc("ls", f["mount"], check_rc=False)
+    check("s1_parent_owner_only", "user:%d:--x" % e.agent_uid in acl and "group::---" in acl and "other::---" in acl, acl.replace("\n", " "))
+    # A restart of the service does not kill the folder (its daemon is in its own unit).
+    pid = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
+    e.as_svc("systemctl", "--user", "restart", e.daemon_unit)
+    time.sleep(0.5)
+    pid2 = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
+    r = e.sandbox(f, "cat newfile", check_rc=False)
+    check("s1_service_restart_keeps_folder", pid == pid2 and pid != "0" and r.stdout.strip() == "hello", "pid %s -> %s read=%r" % (pid, pid2, r.stdout.strip()))
+    for _ in range(100):
+        if e.root("test", "-S", RUN + "/control.sock", check_rc=False).returncode == 0:
+            break
+        time.sleep(0.05)
+    ls = e.bs("folder", "ls", "--json", check_rc=False)
+    check("s1_ls_lists_own", ls.returncode == 0 and any(x["id"] == fid for x in json.loads(ls.stdout)["folders"]), ls.stdout[-300:] + ls.stderr[-300:])
+    # Release: unmounts, removes the unit, the upper and the record.
+    r = e.bs("folder", "release", fid, check_rc=False)
+    mounts = e.root("cat", "/proc/self/mounts").stdout
+    gone = {"rc": r.returncode, "unit": unit_active(e, fid), "mounted": f["mount"] in mounts,
+            "store": e.root("test", "-e", store, check_rc=False).returncode == 0,
+            "parent": e.root("test", "-e", f["bind"]["source"], check_rc=False).returncode == 0,
+            "record": e.root("test", "-e", os.path.join(e.svc, "state", "folders", fid + ".json"), check_rc=False).returncode == 0}
+    check("s1_release", gone == {"rc": 0, "unit": "inactive", "mounted": False, "store": False, "parent": False, "record": False}
+          or (gone["rc"] == 0 and gone["unit"] in ("inactive", "unknown") and not any(gone[k] for k in ("mounted", "store", "parent", "record"))),
+          json.dumps(gone) + " " + r.stderr.strip()[-200:])
+
+
+# ------------------------------------------------------------------ S2
+PLAN_TARGET = re.compile(r"(?:-o (\S+)$|rm -f (\S+) &&)")
+
+
+def plan(e, f):
+    r = e.sandbox(f, "ninja -n -d explain 2>/dev/null", check_rc=False)
+    out = set()
+    for line in r.stdout.splitlines():
+        m = PLAN_TARGET.search(line.strip())
+        if m and line.startswith("["):
+            out.add(m.group(1) or m.group(2))
+    return out, r
+
+
+OUTPUTS = ("obj/f.o", "obj/lib.o", "obj/util.o", "obj/main.o", "obj/libproj.a", "prog")
+
+
+def expected_commit(e, tag):
+    """The tree the folder must show: TAG's tree with the agent's line-1 edit of src/f.c."""
+    script = ('set -eu; cd %s; export GIT_INDEX_FILE=$HOME/idx.%s; git read-tree %s; '
+              'git show %s:src/f.c | sed "1s/.*/#define AGENT 1/" > $HOME/f.%s; '
+              'b=$(git hash-object -w $HOME/f.%s); git update-index --cacheinfo 100644,$b,src/f.c; '
+              't=$(git write-tree); git commit-tree $t -p %s -m expected-%s') % (e.src, tag, tag, tag, tag, tag, tag, tag)
+    return e.as_agent("sh", "-c", script).stdout.strip()
+
+
+def reference(e, tag, commit):
+    """Clean build of COMMIT at the build path in a sandbox (the experiment's ref-k2)."""
+    ref = os.path.join(e.home, "ref-" + tag)
+    e.as_agent("sh", "-c", "set -eu; rm -rf %s; mkdir -p %s; cd %s; git archive %s | tar -x -C %s; "
+               "git -C sub archive $(git ls-tree %s sub | awk '{print $3}') | tar -x -C %s/sub" % (ref, ref, e.src, commit, ref, commit, ref))
+    fake = {"bind": {"source": e.home, "target": e.home}, "path_in_container": e.path}
+    r = e.as_agent("env", "BWRAP_PYTHON=" + os.path.join(e.bin, "py"), "LD_LIBRARY_PATH=" + os.path.join(e.bin, "py"),
+                   "python3", os.path.join(e.bin, "folder_sbx.py"), "--bind", ref, e.path, "--chdir", e.path, "--", "ninja", check_rc=False)
+    if r.returncode != 0:
+        raise SystemExit("folder_acceptance: reference build failed: " + r.stdout + r.stderr)
+    del fake
+    return ref
+
+
+def compare(e, f, ref):
+    diff = []
+    for o in OUTPUTS:
+        p = e.as_agent("cmp", os.path.join(f["mount"], o), os.path.join(ref, o), check_rc=False)
+        if p.returncode != 0:
+            diff.append(o)
+    return diff
+
+
+def view_tree(e, f):
+    """The folder's working tree as a tree id, computed inside the sandbox with a temporary index."""
+    r = e.sandbox(f, "export GIT_INDEX_FILE=/tmp/view.idx; git read-tree HEAD && git add -A && git write-tree", check_rc=False)
+    return r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else "error: " + r.stderr[-300:]
+
+
+def agent_edit_and_build(e, f):
+    return e.sandbox(f, "sed -i '1s/.*/#define AGENT 1/' src/f.c && ninja >/dev/null && ./prog", check_rc=False)
+
+
+def restart_with_lowers(e, fid, lowers, touch_paths=()):
+    """Negative controls: the operator swaps the folder's lowers without the merge rechain."""
+    unit = SVC + "-folder@" + fid + ".service"
+    e.as_svc("systemctl", "--user", "stop", unit)
+    path = os.path.join(e.svc, "state", "folders", fid + ".json")
+    rec = record(e, fid)
+    rec["lowers"] = lowers
+    e.as_svc("python3", "-c", "import json,sys; open(sys.argv[1],'w').write(sys.argv[2])", path, json.dumps(rec))
+    e.as_svc("systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit, "-p", "Type=forking",
+             "-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z " + rec["mount"],
+             os.path.join(e.bin, "bs"), "folder-mount", "-config", e.config, "-id", fid)
+    for p in touch_paths:
+        e.as_agent("touch", os.path.join(rec["mount"], p))
+
+
+def s2(e):
+    fa = create(e, "--name", "s2")
+    fsw = create(e, "--name", "s2-swap")
+    fto = create(e, "--name", "s2-touch")
+    for f in (fa, fsw, fto):
+        r = agent_edit_and_build(e, f)
+        check("s2_agent_build_k_" + f["id"], r.returncode == 0 and r.stdout.strip() == "value=105", r.stdout.strip() + r.stderr[-200:])
+    lowers_k = record(e, fa["id"])["lowers"]
+    for step, tag in ((1, "k1"), (2, "k2")):
+        e.land(tag)
+        r = e.bs("folder", "rechain", fa["id"], "--json", check_rc=False)
+        ok = check("s2_rechain%d" % step, r.returncode == 0, (r.stdout[-300:] + r.stderr[-600:]).replace("\n", " "))
+        if not ok:
+            return
+        info = json.loads(r.stdout)
+        exp = expected_commit(e, tag)
+        exp_tree = e.as_agent("git", "-C", e.src, "rev-parse", exp + "^{tree}").stdout.strip()
+        vt = view_tree(e, fa)
+        check("s2_rechain%d_view_equals_ls_tree" % step, vt == exp_tree, "view=%s expected=%s" % (vt, exp_tree))
+        lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(fa["mount"], "src/f.c")).stdout.split("\n")
+        check("s2_rechain%d_f_has_both_lines" % step, lines[:2] == ["#define AGENT 1", "#define UP 1"], repr(lines[:2]))
+        targets, pr = plan(e, fa)
+        want = {"obj/f.o", "obj/libproj.a", "prog"}
+        check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_ignored=%d"
+              % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_ignored", []))))
+        b = e.sandbox(fa, "ninja >/dev/null && ./prog", check_rc=False)
+        expect_out = {"k1": "value=117", "k2": "VALUE=126"}[tag]
+        check("s2_rechain%d_build" % step, b.returncode == 0 and b.stdout.strip() == expect_out, "%r want %r %s" % (b.stdout.strip(), expect_out, b.stderr[-200:]))
+        ref = reference(e, tag, exp)
+        diff = compare(e, fa, ref)
+        check("s2_rechain%d_outputs_equal_clean_build" % step, not diff, "different: %s" % diff)
+        st = e.sandbox(fa, "git status --porcelain --untracked-files=all; echo HEAD2=$(git rev-parse HEAD^2); git diff --cached --name-only HEAD", check_rc=False)
+        out = st.stdout
+        check("s2_rechain%d_edit_uncommitted" % step, re.search(r"^M. src/f.c$", out, re.M) is not None
+              and ("HEAD2=" + e.oid[tag]) in out and len([l for l in out.splitlines() if re.match(r"^.. ", l)]) == 1,
+              out.replace("\n", " | ") + st.stderr[-200:])
+    # Negative controls on the two other folders (both built at k with the agent's edit).
+    rec_k2 = record(e, fa["id"])
+    lowers_k1 = None
+    # the k1 chain = the k2 chain without its top layer (each landing adds one layer)
+    lowers_k1 = rec_k2["lowers"][1:]
+    if lowers_k1[1:] != lowers_k[0:] and lowers_k1[-len(lowers_k):] != lowers_k:
+        check("s2_negative_chain_shape", False, "k chain %s is not the tail of the k1 chain %s" % (lowers_k, lowers_k1))
+    for f, mode in ((fsw, "swap"), (fto, "touch")):
+        changed1 = e.as_agent("git", "-C", e.src, "diff", "--name-only", e.oid["k"], e.oid["k1"]).stdout.split()
+        changed2 = e.as_agent("git", "-C", e.src, "diff", "--name-only", e.oid["k1"], e.oid["k2"]).stdout.split()
+        restart_with_lowers(e, f["id"], lowers_k1, changed1 if mode == "touch" else ())
+        e.sandbox(f, "ninja >/dev/null", check_rc=False)
+        restart_with_lowers(e, f["id"], rec_k2["lowers"], changed2 if mode == "touch" else ())
+        b = e.sandbox(f, "ninja >/dev/null; ./prog", check_rc=False)
+        line3 = e.as_agent("sed", "-n", "3p", os.path.join(f["mount"], "src/f.c")).stdout.strip()
+        ref = os.path.join(e.home, "ref-k2")
+        diff = compare(e, f, ref)
+        check("s2_negative_%s_loses_work" % mode, line3 != "#define UP 1" or diff,
+              "f.c line 3=%r outputs different from the clean build: %s prog=%r" % (line3, diff, b.stdout.strip()))
+    for f in (fa, fsw, fto):
+        e.bs("folder", "release", f["id"], check_rc=False)
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("--tree", required=True)
+    a.add_argument("--fuse", required=True)
+    a.add_argument("--bwrap", required=True)
+    a.add_argument("--root", default="/dev/shm/slice-folder/acc")
+    a.add_argument("--only", choices=("s1", "s2"))
+    a.add_argument("--keep", action="store_true")
+    a = a.parse_args()
+    e = Env(a)
+    e.setup()
+    try:
+        if a.only in (None, "s1"):
+            s1(e)
+        if a.only in (None, "s2"):
+            s2(e)
+    finally:
+        if not a.keep:
+            e.teardown()
+    passed = sum(1 for _, ok in results if ok)
+    print("total=%d passed=%d failed=%d" % (len(results), passed, len(results) - passed))
+    sys.exit(0 if passed == len(results) else 1)
+
+
+if __name__ == "__main__":
+    main()
