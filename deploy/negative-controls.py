@@ -397,10 +397,6 @@ MUTANTS = {
     'r3a_check_only_mounted': ('worktree.py', "        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):", "        if False:", ['review_r3_remove_unmounted']),
     'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return []\n", "        admin, _ = self.registration(wt)\n        if True:\n            return []\n", ['review_r3_remove_unmounted']),
     # Slice R7: store lost.
-    'r7_no_recovery': ('daemon.go', "	reseed, err := recoverStore(cfg)\n", "	reseed, err := []string(nil), error(nil)\n", ['review_r7_store_lost', 'review_r7_recovery_kill_points']),
-    'r7_no_gate': ('daemon.go', "		if reason := gateReason(name); reason != \"\" {", "		if reason := \"\"; reason != \"\" {", ['review_r7_store_lost']),
-    'r7_no_reseed': ('daemon.go', "		go reseedAfterLoss(ctx, cfg, self, reseed)\n", "		_ = reseed\n", ['review_r7_store_lost', 'review_r7_recovery_kill_points']),
-    'r7_up_keeps_gate': ('daemon.go', "		clearSeededGates(ctx, cfg)\n", "", ['review_r7_store_lost']),
     'r7_quota_zero_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if false {", ['review_r7_quota_fails_closed']),
     'r7_lost_not_listed': ('worktree.py', "                for n, path, head in c.lost():", "                for n, path, head in []:", ['review_r7_lost_worktrees_listed']),
     # glm/gpt on slice R7.
@@ -408,13 +404,18 @@ MUTANTS = {
     'r7_2_reflog_ignored': ('worktree.py', "        if os.path.exists(log):\n            for line in open(log, errors='replace'):", "        if False:\n            for line in open(log, errors='replace'):", ['review_r3_remove_unmounted']),
     'r7_3_status_not_lost': ('worktree.py', "        if admin is not None and locked and not os.path.exists(self.upper_dir(name)) and not m:", "        if False:", ['review_r7_lost_worktrees_listed']),
     'r7_4_auto_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if limit == 0 && cfg.QuotaBytes > 0 && cfg.UserQuota == \"required\" {", ['review_r7_quota_fails_closed']),
-    'r7_5_gate_everything': ('storeloss.go', "	case \"land\", \"exec\", \"generation\":\n		return true", "	case \"land\", \"exec\", \"generation\", \"logs\", \"config\":\n		return true", ['review_r7_store_lost']),
-    'r7_6_adoption_unchecked': ('daemon.go', "		reseed = append(reseed, generationCheck(ctx, cfg, reseed)...)\n", "", ['review_r7_adopted_store_checked', 'review_r7_land_without_generation']),
+    'r7_5_gate_everything': ('storeloss.go', "	case \"land\", \"exec\", \"generation\":\n		return true", "	case \"land\", \"exec\", \"generation\", \"logs\", \"config\":\n		return true", ['review_r7_restore_lifecycle']),
     'r7_8_lost_not_reported': ('worktree.py', "            self.svc('event', name=n, event='worktree-lost', entry='', bytes='')\n", "", ['review_r7_lost_worktrees_listed']),
     # glm/gpt re-review of R7.
-    'r7_11_no_generation_check': ('project.go', "	if generation == \"\" {\n		return refusal{fmt.Errorf(\"project %s: no snapshot of its published line in epoch %d in the store; \"+", "	if generation == \"\" && false {\n		return refusal{fmt.Errorf(\"project %s: no snapshot of its published line in epoch %d in the store; \"+", ['review_r7_land_without_generation']),
-    'r7_7_keep_stale_record': ('storeloss.go', "	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}\n	names, err := upProjects(cfg)\n	if err != nil {\n		return nil, err\n	}\n	loss.Projects, loss.Pending = names, slices.Clone(names)", "	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}\n	if data, err := os.ReadFile(lossRecordPath(cfg)); err == nil {\n		_ = json.Unmarshal(data, &loss)\n	}\n	if loss.Projects == nil {\n		names, err := upProjects(cfg)\n		if err != nil {\n			return nil, err\n		}\n		loss.Projects, loss.Pending = names, slices.Clone(names)\n	}", ['review_r7_loss_records']),
-    'r7_13_down_waits': ('daemon.go', "		if reason := reseedingReason(name); reason != \"\" {\n			reply(controlReply{Exit: exitTempfail, Error: reason})\n			return\n		}", "		_ = reseedingReason", ['review_r7_loss_records']),
+    # R7 restart policy (owner's ruling 2026-12-08).
+    'rp_no_recovery': ('daemon.go', "	if err := recoverStore(cfg); err != nil {", "	if err := error(nil); err != nil {", ['review_r7_recovery_kill_points']),
+    'rp_policy_ignored': ('storeloss.go', "	return p.file.Restart == \"unless-stopped\" || p.file.Restart == \"always\"", "	return true", ['review_r7_restart_policy']),
+    'rp_no_restore_at_start': ('storeloss.go', "		case p.restarts():\n			startRestore(ctx, cfg, name, missing)\n", "		case p.restarts():\n", ['review_r7_restart_policy', 'review_r7_restore_lifecycle']),
+    'rp_gate_off': ('storeloss.go', "	if reason := gateReason(name); reason != \"\" {\n		return reason\n	}\n	p, err := loadProject(cfg, name)", "	p, err := loadProject(cfg, name)", ['review_r7_restore_lifecycle']),
+    'rp_down_waits': ('daemon.go', "		if reason := reseedingReason(name); reason != \"\" {\n			reply(controlReply{Exit: exitTempfail, Error: reason})\n			return\n		}", "		_ = reseedingReason", ['review_r7_restore_lifecycle']),
+    'rp_no_retry': ('storeloss.go', "		busy := s != nil && (s.running || (s.failed != \"\" && time.Now().Before(s.next)))", "		busy := s != nil && (s.running || s.failed != \"\")", ['review_r7_restore_lifecycle']),
+    'rp_dirs_not_recreated': ('storeloss.go', "		logger.Warn(\"project runtime directories recreated (restart policy)\", \"project\", name, \"missing\", missing)\n		return \"\"", "		return \"not recreated\"", ['review_r7_runtime_dirs_lost']),
+    'rp_exec_unchecked': ('project.go', "		if err := p.requireRuntime(ctx); err != nil {\n			return err\n		}\n		args := []string{\"--exec\"}", "		args := []string{\"--exec\"}", ['review_r7_runtime_dirs_lost']),
 }
 
 

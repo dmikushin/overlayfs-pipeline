@@ -6,86 +6,48 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// R7: the store (snapshot backend, views, warm trees) may live on tmpfs and
-// vanish with a reboot, while the state, the canonical repositories and the
-// projects' records survive on disk. The store carries an id written at init
-// (Root/.store-id) and recorded in the state (State/store-id); the daemon
-// compares them before it listens. On a mismatch it records the loss, resets
-// the state that points into the store, reads the quota, gates every request
-// to the affected projects (in memory: never a persisted down), re-seeds each
-// project's published tip and lets the first maintenance round rebuild the
-// worktree layers. The new id is written last, so a daemon killed at any
-// step finds the mismatch again at its next start and repeats the recovery.
+// R7: the store (snapshot backend, views, warm trees, caches) may live on
+// tmpfs and vanish with a reboot, while the state, the canonical repositories
+// and the projects' records survive on disk.
+//
+// Store loss. The store carries an id written at init (Root/.store-id) and
+// recorded in the state (State/store-id); before it listens the daemon
+// compares them. On a mismatch it records the time, resets the state that
+// pointed into the store, reads the quota, and writes the new id last (a
+// daemon killed at any step repeats it at its next start).
+//
+// Restart policy (the docker model). `up` stays the operator's manual action
+// and `down` means "not running, do not bring back". A project file may say
+// `restart: unless-stopped` or `restart: always`; for such a project that is
+// recorded up, the daemon restores what its runtime needs whenever it is
+// missing (at start, every maintenance period, and when a request finds it
+// missing): its landing path and cache directories, and the generation of its
+// published tip. That is the container's start, not `up`: no ref moves, the
+// epoch and the project record do not change. With `restart: no` (the
+// default) nothing is restored: the project's land and exec refuse with 75
+// naming the missing part and `up`. No environment fault reaches the train:
+// no rejection log ever blames a candidate for it.
 
 func storeIDPath(cfg *Config) string    { return filepath.Join(cfg.Root, ".store-id") }
 func recordedIDPath(cfg *Config) string { return filepath.Join(cfg.State, "store-id") }
-func lossRecordPath(cfg *Config) string { return filepath.Join(cfg.State, "store-lost.json") }
 
-// lastLossPath keeps the time of the last store loss after its record is
-// done (worktree ls names it for the worktrees the loss took).
+// lastLossPath keeps the time of the last store loss (worktree ls names it
+// for the worktrees the loss took).
 func lastLossPath(cfg *Config) string { return filepath.Join(cfg.State, "store-lost-at") }
 
-// storeLoss is the loss record kept on disk until every affected project is
-// re-seeded: Pending projects stay gated, also across a daemon restart.
-type storeLoss struct {
-	Time     string            `json:"time"`
-	Projects []string          `json:"projects"`
-	Pending  []string          `json:"pending"`
-	Failed   map[string]string `json:"failed,omitempty"`
-}
-
-// storeGate refuses every request to a project whose store was lost until
-// its re-seed succeeds.
-var storeGate = struct {
-	sync.Mutex
-	reason    map[string]string
-	reseeding map[string]bool // its automatic re-seed is queued or running
-}{reason: map[string]string{}, reseeding: map[string]bool{}}
-
-func setReseeding(name string, on bool) {
-	storeGate.Lock()
-	defer storeGate.Unlock()
-	if on {
-		storeGate.reseeding[name] = true
-	} else {
-		delete(storeGate.reseeding, name)
-	}
-}
-
-// reseedingReason is the refusal of a request that would wait for the
-// project's up lock while the daemon re-seeds it (down: gpt R7-13).
-func reseedingReason(name string) string {
-	storeGate.Lock()
-	defer storeGate.Unlock()
-	if storeGate.reseeding[name] {
-		return storeGate.reason[name]
-	}
-	return ""
-}
-
-func gateReason(name string) string {
-	storeGate.Lock()
-	defer storeGate.Unlock()
-	return storeGate.reason[name]
-}
-
-func setGate(name, reason string) {
-	storeGate.Lock()
-	defer storeGate.Unlock()
-	if reason == "" {
-		delete(storeGate.reason, name)
-	} else {
-		storeGate.reason[name] = reason
-	}
+// runtimeStatePath is where the daemon shows each project's runtime state to
+// request processes (status, worktree ls): display only, never a gate.
+func runtimeStatePath(cfg *Config, name string) string {
+	return filepath.Join(cfg.State, "runtime", name+".json")
 }
 
 // writeStoreID gives the store a new id, in the store and in the state.
@@ -122,41 +84,26 @@ func storeKillPoint(step string) {
 // StoreRecoverySteps are the steps of recoverStore, in order (kill points).
 var StoreRecoverySteps = []string{"record", "reset", "quota", "id"}
 
-// recoverStore runs before the daemon listens. It returns the projects to
-// re-seed (those of a new loss, or still pending from an earlier one).
-func recoverStore(cfg *Config) ([]string, error) {
+// recoverStore runs before the daemon listens. What the projects need back
+// is decided afterwards by the runtime checks, under each project's policy.
+func recoverStore(cfg *Config) error {
 	recorded, current := readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg))
 	if recorded == "" && current == "" {
-		// A pipeline from before store ids, or a fresh one: nothing to
-		// compare with; the store is taken as it is and given an id.
-		if err := writeStoreID(cfg); err != nil {
-			return nil, err
-		}
-		return pendingFromRecord(cfg)
+		// A pipeline from before store ids, or a fresh one: the store is
+		// taken as it is and given an id; the runtime checks find what it
+		// lacks.
+		return writeStoreID(cfg)
 	}
 	if recorded != "" && recorded == current {
-		return pendingFromRecord(cfg)
+		return nil
 	}
-	// (1)-(2) The loss record, on disk first.
-	// Every mismatch is a new loss: Pending is every project that is up
-	// (one re-seeded after an earlier loss is lost again), with a new time.
-	loss := storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}
-	names, err := upProjects(cfg)
-	if err != nil {
-		return nil, err
-	}
-	loss.Projects, loss.Pending = names, slices.Clone(names)
-	data, _ := json.MarshalIndent(loss, "", "  ")
-	if err := writeAtomic(lossRecordPath(cfg), append(data, '\n')); err != nil {
-		return nil, fmt.Errorf("store recovery: write the loss record: %w", err)
-	}
-	if err := writeAtomic(lastLossPath(cfg), []byte(loss.Time+"\n")); err != nil {
-		return nil, fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
+	when := time.Now().UTC().Format(time.RFC3339)
+	if err := writeAtomic(lastLossPath(cfg), []byte(when+"\n")); err != nil {
+		return fmt.Errorf("store recovery: write %s: %w", lastLossPath(cfg), err)
 	}
 	logger.Error("store lost: its id does not match the state's (the store's filesystem was cleared, e.g. a reboot of tmpfs); recovering",
-		"store", cfg.Root, "recorded_id", recorded, "store_id", current, "projects", loss.Projects, "time", loss.Time)
+		"store", cfg.Root, "recorded_id", recorded, "store_id", current, "time", when)
 	storeKillPoint("record")
-	// (3) State that points into the store.
 	_ = os.Remove(filepath.Join(cfg.State, "head"))
 	_ = os.Remove(filepath.Join(cfg.State, "admissions"))
 	for _, dir := range []string{cfg.leaseDir(), cfg.mountDir()} {
@@ -170,125 +117,352 @@ func recoverStore(cfg *Config) ([]string, error) {
 		}
 	}
 	storeKillPoint("reset")
-	// (4) The quota as the filesystem reports it now (the unit re-applies the
-	// configured one before the daemon starts).
 	if h, err := measure(context.Background(), cfg, nil); err != nil {
 		logger.Error("store recovery: quota check fails closed until it is restored", "error", err)
 	} else {
 		logger.Info("store recovery: quota read", "checked", h.QuotaChecked, "limit_bytes", h.QuotaLimit, "used_bytes", h.QuotaUsed)
 	}
 	storeKillPoint("quota")
-	// (5) The new id, last.
 	if err := writeStoreID(cfg); err != nil {
-		return nil, err
+		return err
 	}
 	storeKillPoint("id")
-	return armGates(&loss), nil
+	return nil
 }
 
-// upProjects are the projects that are up with a landing section (those a
-// store holds a generation of).
-func upProjects(cfg *Config) ([]string, error) {
-	names, err := projectNames(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("store recovery: list projects: %w", err)
+// restarts reports the restart policy: unless-stopped and always restore a
+// project that is up. A project that is down (the operator's down) is never
+// brought back: in this engine down is the stop, so the two act alike.
+func (p *project) restarts() bool {
+	return p.file.Restart == "unless-stopped" || p.file.Restart == "always"
+}
+
+// missingRuntime names what of the project's runtime is missing ("" when
+// nothing): its landing path, a cache directory, the generation of its
+// published line (generationMissing). An error means the check itself failed.
+func (p *project) missingRuntime(ctx context.Context) (missing string, generationMissing bool, err error) {
+	if p.file.Landing == nil {
+		return "", false, nil
 	}
-	var out []string
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil || p.state.Down || p.file.Landing == nil {
-			continue
+	var parts []string
+	if _, err := os.Stat(p.file.Landing.Path); errors.Is(err, os.ErrNotExist) {
+		parts = append(parts, "its landing path "+p.file.Landing.Path)
+	} else if err != nil {
+		return "", false, fmt.Errorf("stat landing path %s: %w", p.file.Landing.Path, err)
+	}
+	for name, dir := range p.file.Landing.Caches {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			parts = append(parts, fmt.Sprintf("its cache %s (%s)", name, dir))
+		} else if err != nil {
+			return "", false, fmt.Errorf("stat cache %s: %w", dir, err)
 		}
-		out = append(out, name)
 	}
-	return out, nil
-}
-
-// generationCheck runs at every daemon start, once the plugin serves: every
-// project that is up (and not already being re-seeded) must have its
-// generation in the store; one that has none (a store without an id was
-// adopted, a partial loss, a generation removed) counts as lost: recorded,
-// gated and re-seeded like a detected loss (gpt R7-6, R7-14).
-func generationCheck(ctx context.Context, cfg *Config, skip []string) []string {
-	names, err := upProjects(cfg)
+	sn, closeConn, err := dial(p.cfg)
 	if err != nil {
-		logger.Error("store adoption check", "error", err)
-		return nil
-	}
-	sn, closeConn, err := dial(cfg)
-	if err != nil {
-		logger.Error("store adoption check: dial", "error", err)
-		return nil
+		return "", false, err
 	}
 	records, err := walkRecords(ctx, sn)
 	closeConn()
 	if err != nil {
-		logger.Error("store adoption check: records", "error", err)
-		return nil
+		return "", false, err
 	}
-	var lost []string
+	generation, err := generationOf(ctx, p, records)
+	if err != nil {
+		return "", false, err
+	}
+	if generation == "" {
+		parts = append(parts, fmt.Sprintf("the snapshot of its published line (epoch %d)", p.state.Epoch))
+	}
+	return strings.Join(parts, ", "), generation == "", nil
+}
+
+// restoreState is one restartable project's restore, in the daemon.
+type restoreState struct {
+	since    time.Time // the restore (or its failing series) began
+	running  bool
+	failed   string // the last restore's own error
+	attempts int
+	next     time.Time // a failed restore is retried from then on
+}
+
+var restorer = struct {
+	sync.Mutex
+	state map[string]*restoreState
+	self  string
+}{state: map[string]*restoreState{}}
+
+// gateReason is why a gated request to the project is refused now ("" when
+// it is not): a restore running or failed.
+func gateReason(name string) string {
+	restorer.Lock()
+	defer restorer.Unlock()
+	s := restorer.state[name]
+	switch {
+	case s == nil:
+		return ""
+	case s.running:
+		return fmt.Sprintf("project %s: restoring since %s (its runtime was missing; restart policy); retry when it is done",
+			name, s.since.UTC().Format(time.RFC3339))
+	case s.failed != "":
+		return fmt.Sprintf("project %s: restoring-failed since %s: %s; the daemon retries from %s; `up -f %s.yml` is the manual way",
+			name, s.since.UTC().Format(time.RFC3339), s.failed, s.next.UTC().Format(time.RFC3339), name)
+	}
+	return ""
+}
+
+// reseedingReason refuses down while a restore runs (down would wait for the
+// restore's up lock).
+func reseedingReason(name string) string {
+	restorer.Lock()
+	defer restorer.Unlock()
+	if s := restorer.state[name]; s != nil && s.running {
+		return fmt.Sprintf("project %s: restoring since %s; down is refused until it ends", name, s.since.UTC().Format(time.RFC3339))
+	}
+	return ""
+}
+
+func showRuntime(cfg *Config, name, state, detail string) {
+	_ = os.MkdirAll(filepath.Dir(runtimeStatePath(cfg, name)), 0700)
+	data, _ := json.Marshal(map[string]string{"state": state, "detail": detail, "time": time.Now().UTC().Format(time.RFC3339)})
+	_ = writeAtomic(runtimeStatePath(cfg, name), append(data, '\n'))
+}
+
+// checkRuntimes runs at daemon start and every maintenance period: for each
+// project that is up, what its runtime lacks is restored under the restart
+// policy, or shown (restart: no). A check that fails is logged and shown as
+// `state unknown`, and runs again next period.
+func checkRuntimes(ctx context.Context, cfg *Config) {
+	names, err := projectNames(cfg)
+	if err != nil {
+		logger.Error("runtime check: list projects", "error", err)
+		return
+	}
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
-		if err != nil || slices.Contains(skip, name) {
+		if err != nil {
+			logger.Error("runtime check: read project", "project", name, "error", err)
+			showRuntime(cfg, name, "state unknown", err.Error())
 			continue
 		}
-		if generation, err := generationOf(ctx, p, records); err == nil && generation == "" {
-			lost = append(lost, name)
+		if p.state.Down || p.file.Landing == nil {
+			continue
+		}
+		restorer.Lock()
+		s := restorer.state[name]
+		busy := s != nil && (s.running || (s.failed != "" && time.Now().Before(s.next)))
+		restorer.Unlock()
+		if busy {
+			continue
+		}
+		missing, _, err := p.missingRuntime(ctx)
+		switch {
+		case err != nil:
+			logger.Error("runtime check failed; retried next period", "project", name, "error", err)
+			showRuntime(cfg, name, "state unknown", err.Error())
+		case missing == "":
+			restorer.Lock()
+			delete(restorer.state, name)
+			restorer.Unlock()
+			showRuntime(cfg, name, "up", "")
+		case p.restarts():
+			startRestore(ctx, cfg, name, missing)
+		default:
+			showRuntime(cfg, name, "down (runtime missing)", missing+"; restart policy is no: `up -f "+name+".yml` brings it back")
 		}
 	}
-	if len(lost) == 0 {
-		return nil
-	}
-	lossRecordMu.Lock()
-	var loss storeLoss
-	if data, err := os.ReadFile(lossRecordPath(cfg)); err != nil || json.Unmarshal(data, &loss) != nil || loss.Time == "" {
-		loss = storeLoss{Time: time.Now().UTC().Format(time.RFC3339)}
-	}
-	for _, name := range lost {
-		if !slices.Contains(loss.Projects, name) {
-			loss.Projects = append(loss.Projects, name)
-		}
-		if !slices.Contains(loss.Pending, name) {
-			loss.Pending = append(loss.Pending, name)
-		}
-	}
-	data, _ := json.MarshalIndent(loss, "", "  ")
-	_ = writeAtomic(lossRecordPath(cfg), append(data, '\n'))
-	_ = writeAtomic(lastLossPath(cfg), []byte(loss.Time+"\n"))
-	lossRecordMu.Unlock()
-	logger.Error("projects that are up have no generation in the store (a store without an id adopted, or a partial loss): treated as a store loss",
-		"projects", lost, "time", loss.Time)
-	armGates(&storeLoss{Time: loss.Time, Pending: lost})
-	return lost
 }
 
-func pendingFromRecord(cfg *Config) ([]string, error) {
-	data, err := os.ReadFile(lossRecordPath(cfg))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+// recheckAfterUp: an operator's up may have brought back a project whose
+// restore failed; its failure state goes once its runtime is complete.
+func recheckAfterUp(ctx context.Context, cfg *Config) {
+	restorer.Lock()
+	var failed []string
+	for name, s := range restorer.state {
+		if !s.running {
+			failed = append(failed, name)
+		}
 	}
+	restorer.Unlock()
+	for _, name := range failed {
+		p, err := loadProject(cfg, name)
+		if err != nil {
+			continue
+		}
+		if missing, _, err := p.missingRuntime(ctx); err == nil && missing == "" {
+			restorer.Lock()
+			if s := restorer.state[name]; s != nil && !s.running {
+				delete(restorer.state, name)
+			}
+			restorer.Unlock()
+			showRuntime(cfg, name, "up", "brought back by up")
+		}
+	}
+}
+
+// startRestore starts the project's restore unless one runs.
+func startRestore(ctx context.Context, cfg *Config, name, missing string) {
+	restorer.Lock()
+	s := restorer.state[name]
+	if s == nil {
+		s = &restoreState{since: time.Now()}
+		restorer.state[name] = s
+	}
+	if s.running {
+		restorer.Unlock()
+		return
+	}
+	s.running = true
+	restorer.Unlock()
+	showRuntime(cfg, name, "restoring", missing)
+	logger.Warn("restoring the project's runtime (restart policy)", "project", name, "missing", missing)
+	go func() {
+		err := restoreProject(ctx, cfg, name)
+		restorer.Lock()
+		s.running = false
+		if err != nil {
+			s.attempts++
+			s.failed = err.Error()
+			// Bounded backoff: one maintenance period, doubling, at most 32.
+			s.next = time.Now().Add(time.Duration(cfg.ReapIntervalSeconds) * time.Second * time.Duration(1<<min(s.attempts-1, 5)))
+			next, attempts := s.next, s.attempts
+			restorer.Unlock()
+			logger.Error("restore failed; retried later", "project", name, "error", err, "attempt", attempts, "next", next)
+			showRuntime(cfg, name, "restoring-failed", err.Error())
+			return
+		}
+		delete(restorer.state, name)
+		restorer.Unlock()
+		logger.Info("project runtime restored", "project", name)
+		showRuntime(cfg, name, "up", "restored")
+		go extendWorktreeChain(ctx, cfg, restorer.self, name)
+	}()
+}
+
+// restoreProject recreates what the project's runtime lacks, under its up
+// lock (an operator's up waits): the landing path and cache directories, and
+// the generation of its published tip, seeded as up seeds it. No ref moves;
+// the epoch and the project record do not change.
+func restoreProject(ctx context.Context, cfg *Config, name string) error {
+	lock, err := upLock(cfg, name)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var loss storeLoss
-	if err := json.Unmarshal(data, &loss); err != nil {
-		return nil, fmt.Errorf("store recovery: parse %s: %w", lossRecordPath(cfg), err)
+	defer lock.Close()
+	p, err := loadProject(cfg, name)
+	if err != nil {
+		return err
 	}
-	return armGates(&loss), nil
+	if p.state.Down {
+		return nil // stopped meanwhile: not brought back
+	}
+	if err := preparePath(p.file.Landing.Path); err != nil {
+		return err
+	}
+	for _, dir := range p.file.Landing.Caches {
+		if err := preparePath(dir); err != nil {
+			return err
+		}
+	}
+	_, generationMissing, err := p.missingRuntime(ctx)
+	if err != nil || !generationMissing {
+		return err
+	}
+	if err := p.checkQuota(ctx); err != nil {
+		return err
+	}
+	current, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+	if err != nil {
+		return fmt.Errorf("read the published line: %w", err)
+	}
+	lease, err := acquireLease(cfg, p.prefix(p.state.Epoch)+current, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	cmd, err := p.adapterCmd(p.state.Epoch, "--seed", current)
+	if err != nil {
+		return err
+	}
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		tail := strings.TrimSpace(out.String())
+		if len(tail) > 400 {
+			tail = tail[len(tail)-400:]
+		}
+		return fmt.Errorf("the seed of %s at %s failed (%v): %s", name, current[:12], err, tail)
+	}
+	return nil
 }
 
-func armGates(loss *storeLoss) []string {
-	for _, name := range loss.Pending {
-		setReseeding(name, true)
-		setGate(name, fmt.Sprintf("project %s: its store was lost at %s (the store's filesystem was cleared, e.g. a reboot); "+
-			"the daemon is re-seeding its published tip; retry when it is done", name, loss.Time))
+// runtimeGate is the daemon's check of a gated request, before anything of it
+// runs: a restore running or failed refuses (75); otherwise what the
+// project's runtime lacks is restored under its restart policy (landing path
+// and caches at once; the generation by a restore, refused with 75 while it
+// runs) or the request is refused with the cause (restart: no). Returns the
+// refusal, or "".
+func runtimeGate(ctx context.Context, cfg *Config, name string) string {
+	if reason := gateReason(name); reason != "" {
+		return reason
 	}
-	return slices.Clone(loss.Pending)
+	p, err := loadProject(cfg, name)
+	if err != nil || p.state.Down || p.file.Landing == nil {
+		return "" // the request itself reports these
+	}
+	missing, generationMissing, err := p.missingRuntime(ctx)
+	switch {
+	case err != nil:
+		showRuntime(cfg, name, "state unknown", err.Error())
+		return fmt.Sprintf("project %s: its runtime cannot be checked (%v); nothing was built", name, err)
+	case missing == "":
+		return ""
+	case !p.restarts():
+		showRuntime(cfg, name, "down (runtime missing)", missing)
+		return fmt.Sprintf("project %s is down (runtime missing): %s; its restart policy is no, so it is not restored: run `up -f %s.yml`", name, missing, name)
+	case !generationMissing:
+		lock, err := upLock(cfg, name)
+		if err != nil {
+			return err.Error()
+		}
+		defer lock.Close()
+		for _, dir := range append([]string{p.file.Landing.Path}, mapValues(p.file.Landing.Caches)...) {
+			if err := preparePath(dir); err != nil {
+				return fmt.Sprintf("project %s: recreating %s: %v", name, dir, err)
+			}
+		}
+		logger.Warn("project runtime directories recreated (restart policy)", "project", name, "missing", missing)
+		return ""
+	default:
+		startRestore(ctx, cfg, name, missing)
+		return gateReason(name)
+	}
 }
 
-var lossRecordMu sync.Mutex
+func mapValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
+}
 
-// gatedRequest: the requests a lost store would make fail or mislead
+// requireRuntime is land's and exec's own check (also when run directly
+// with -config, without the daemon): a project whose runtime lacks something
+// is refused with the cause (75), before anything is built and before a
+// landing enters the train.
+func (p *project) requireRuntime(ctx context.Context) error {
+	missing, _, err := p.missingRuntime(ctx)
+	if err != nil {
+		return refusal{fmt.Errorf("project %s: its runtime cannot be checked (%v); nothing was built and no landing entered the train", p.name, err)}
+	}
+	if missing != "" {
+		return refusal{fmt.Errorf("project %s: %s is missing; nothing was built and no landing entered the train: "+
+			"its restart policy restores it, or run `up -f %s.yml`", p.name, missing, p.name)}
+	}
+	return nil
+}
+
+// gatedRequest: the requests a missing runtime would make fail or mislead
 // (landing, exec, the generation, and the worktree operations that build or
 // hand out chains). Read-only ones (status, logs, config, ls, info, list) and
 // up and down stay available.
@@ -303,105 +477,4 @@ func gatedRequest(argv []string) bool {
 		}
 	}
 	return false
-}
-
-// clearSeededGates lifts the gate of every gated project that has a
-// generation again (an operator's up after a failed automatic re-seed), and
-// takes it out of the loss record.
-func clearSeededGates(ctx context.Context, cfg *Config) {
-	storeGate.Lock()
-	names := make([]string, 0, len(storeGate.reason))
-	for name := range storeGate.reason {
-		names = append(names, name)
-	}
-	storeGate.Unlock()
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil {
-			continue
-		}
-		sn, closeConn, err := dial(cfg)
-		if err != nil {
-			continue
-		}
-		records, err := walkRecords(ctx, sn)
-		closeConn()
-		if err != nil {
-			continue
-		}
-		if generation, err := generationOf(ctx, p, records); err == nil && generation != "" {
-			setGate(name, "")
-			lossRecordMu.Lock()
-			var loss storeLoss
-			if data, rerr := os.ReadFile(lossRecordPath(cfg)); rerr == nil && json.Unmarshal(data, &loss) == nil {
-				loss.Pending = slices.DeleteFunc(loss.Pending, func(n string) bool { return n == name })
-				delete(loss.Failed, name)
-				if len(loss.Pending) == 0 {
-					_ = os.Remove(lossRecordPath(cfg))
-				} else if data, merr := json.MarshalIndent(loss, "", "  "); merr == nil {
-					_ = writeAtomic(lossRecordPath(cfg), append(data, '\n'))
-				}
-			}
-			lossRecordMu.Unlock()
-			logger.Info("store recovery: project up again", "project", name)
-		}
-	}
-}
-
-// reseedAfterLoss re-seeds each project as `up` does from its recorded
-// project file, then lets the worktree maintenance rebuild its layers. A
-// project whose seed fails stays gated with the reason.
-func reseedAfterLoss(ctx context.Context, cfg *Config, self string, names []string) {
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil {
-			setGate(name, fmt.Sprintf("project %s: its store was lost and its record cannot be read: %v", name, err))
-			continue
-		}
-		r, w, err := os.Pipe()
-		if err != nil {
-			setGate(name, fmt.Sprintf("project %s: re-seed after the store loss could not start: %v", name, err))
-			continue
-		}
-		cmd := exec.CommandContext(ctx, self, "up", "-config", cfg.path, "-file-fd", "3")
-		cmd.ExtraFiles = []*os.File{r}
-		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-		err = cmd.Start()
-		r.Close()
-		if err == nil {
-			_, _ = w.Write(p.fileBytes())
-			w.Close()
-			err = cmd.Wait()
-		} else {
-			w.Close()
-		}
-		setReseeding(name, false)
-		lossRecordMu.Lock()
-		var loss storeLoss
-		if data, rerr := os.ReadFile(lossRecordPath(cfg)); rerr == nil {
-			_ = json.Unmarshal(data, &loss)
-		}
-		if err != nil {
-			reason := fmt.Sprintf("project %s: its store was lost at %s and the automatic re-seed failed (%v); "+
-				"an operator runs `up -f %s.yml` after fixing the cause", name, loss.Time, err, name)
-			setGate(name, reason)
-			if loss.Failed == nil {
-				loss.Failed = map[string]string{}
-			}
-			loss.Failed[name] = err.Error()
-			logger.Error("store recovery: re-seed failed", "project", name, "error", err)
-		} else {
-			setGate(name, "")
-			loss.Pending = slices.DeleteFunc(loss.Pending, func(n string) bool { return n == name })
-			delete(loss.Failed, name)
-			logger.Info("store recovery: project re-seeded", "project", name)
-			go extendWorktreeChain(ctx, cfg, self, name)
-		}
-		if len(loss.Pending) == 0 {
-			_ = os.Remove(lossRecordPath(cfg))
-		} else if data, merr := json.MarshalIndent(loss, "", "  "); merr == nil {
-			_ = writeAtomic(lossRecordPath(cfg), append(data, '\n'))
-		}
-		lossRecordMu.Unlock()
-	}
 }

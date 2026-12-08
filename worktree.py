@@ -310,6 +310,10 @@ class Chain:
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self.store_lost_at = env.get('WTP_STORE_LOST_AT', '')
+        try:
+            self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
+        except ValueError:
+            self.project_state = {}
         self._path_times = {}
         os.umask(0o022)
         # worktree_layers is setgid (init, provision.sh -L, the unit's
@@ -809,7 +813,7 @@ class Chain:
                  'root': self.mount_root, 'name': self.name_pattern, 'layers': self.root, 'min_free': self.min_free,
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
-                 'store_lost_at': self.store_lost_at}]
+                 'store_lost_at': self.store_lost_at, 'project_state': self.project_state}]
 
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
@@ -4001,6 +4005,12 @@ def client_main(argv):
             print(f'removed {args.name}')
         elif args.cmd in ('ls', 'status'):
             names = [args.name] if getattr(args, 'name', None) else c.names()
+            ps = c.info.get('project_state') or {}
+            if args.cmd == 'ls' and ps.get('state') not in (None, 'up'):
+                # R7: the project's runtime (restoring, restoring-failed with
+                # the seed's error, down (runtime missing), state unknown).
+                print(json.dumps({'project': c.project, 'health': ps['state'], 'detail': ps.get('detail', ''),
+                                  'since': ps.get('time', '')}, sort_keys=True))
             if args.cmd == 'ls':
                 when = c.info.get('store_lost_at') or 'an unknown time'
                 for n, path, head in c.lost():
@@ -4015,6 +4025,8 @@ def client_main(argv):
             bad = 0
             for n in names:
                 rec = c.status(n)
+                if ps.get('state') not in (None, 'up'):
+                    rec['project_state'] = ps
                 bad += rec['health'] != 'ok'
                 print(json.dumps(rec, sort_keys=True))
             return 1 if bad and args.cmd == 'status' else 0

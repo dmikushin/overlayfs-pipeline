@@ -274,8 +274,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
 	// R7: a lost store is recovered before any client is served.
-	reseed, err := recoverStore(cfg)
-	if err != nil {
+	if err := recoverStore(cfg); err != nil {
 		return fmt.Errorf("daemon: store recovery: %w", err)
 	}
 	if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -302,14 +301,22 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err != nil {
 		return err
 	}
-	// At every start the store must hold every generation that is up (a
-	// store adopted without an id, a partial loss): one missing is a loss.
-	if os.Getenv("BUILD_SNAPSHOTTER_TEST_SKIP_GENERATION_CHECK") == "" { // test hook: reach land's own check
-		reseed = append(reseed, generationCheck(ctx, cfg, reseed)...)
-	}
-	if len(reseed) > 0 {
-		go reseedAfterLoss(ctx, cfg, self, reseed)
-	}
+	// At start and every maintenance period, what a project's runtime lacks
+	// is restored under its restart policy (R7), or shown.
+	restorer.self = self
+	checkRuntimes(ctx, cfg)
+	go func() {
+		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				checkRuntimes(ctx, cfg)
+			}
+		}
+	}()
 	reap := startReaper(ctx, cfg)
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
@@ -526,7 +533,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		}
 	}
 	if name := flagValue(req.Argv[1:], "project"); name != "" && gatedRequest(req.Argv) {
-		if reason := gateReason(name); reason != "" {
+		if reason := runtimeGate(ctx, cfg, name); reason != "" {
 			log.Warn("client request refused: store lost", "argv", req.Argv, "project", name)
 			reply(controlReply{Exit: exitTempfail, Error: reason})
 			return
@@ -603,7 +610,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	if req.Argv[0] == "up" && code == 0 {
 		// An operator's up may have re-seeded a project whose automatic
 		// re-seed failed: its gate goes once its generation exists.
-		clearSeededGates(ctx, cfg)
+		recheckAfterUp(ctx, cfg)
 	}
 	if req.Argv[0] == "land" && code == 0 {
 		// A publication appends the published commit's delta layer to the

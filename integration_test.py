@@ -7355,168 +7355,166 @@ def lose_store(f, extra=()):
     f.p.view.mkdir()
 
 
-@scenario
-def review_r7_store_lost(tmp):
-    """R7: the store lost (tmpfs cleared) while the state survives. Before it listens the daemon detects it, records the loss, gates the project: land and exec end with 75 naming the cause and time, no landing enters the train and no rejection log is written; it re-seeds the published tip by itself and the gate goes; a seed that fails keeps the gate with its reason until an operator's up."""
-    f = project_fixture(tmp, maintenance_every=1000)
-    hold = f.io('q') / 'reseed-hold'  # the seed sees project q's test I/O volume
-    fail = f.io('q') / 'reseed-fail'
-    src = f.source('q', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
-    file, _ = f.yml('q')
-    f.io('q').mkdir(parents=True, exist_ok=True)
-    good(f.d.client('up', '-f', str(file), '--source', str(src)))
-    f.name, f.canonical = 'q', f.projects / 'q.git'
-    f.user = f.tmp / 'user-q'
-    subprocess.run(['git', 'clone', '-q', f.canonical, f.user], env=f.genv, check=True)
-    good(f.run_land(f.side('src/a.c', 'a2\n', 'before the loss'), 'src/a.c'))
-    published = f.main()
-    hold.touch()
-    lose_store(f, [f.tmp / 'warm-q'])
-    f.d = Daemon(f.p, f.bs)
-    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
-    rejected = f.projects / 'q.rejected'
-    before = sorted(rejected.glob('*.log')) if rejected.exists() else []
-    r = f.run_land(f.side('src/b.c', 'b2\n', 'during the re-seed'), 'src/b.c')
-    assert r.returncode == 75 and 'store was lost at' in r.stderr and 're-seeding' in r.stderr, (r.returncode, r.stderr[-400:])
-    r2 = f.d.client('exec', '-project', 'q', '--', 'true')
-    assert r2.returncode == 75 and 'store was lost' in r2.stderr, (r2.returncode, r2.stderr[-300:])
-    assert (sorted(rejected.glob('*.log')) if rejected.exists() else []) == before, 'a rejection log was written'
-    for argv in (('logs', 'q'), ('config', 'q'), ('status',)):  # gpt R7-5: read-only requests stay available
-        good(f.d.client(*argv))
-    assert f.main() == published and not f.depth()
-    record = json.loads((f.p.state / 'store-lost.json').read_text())
-    assert 'q' in record['pending'] and record['time'], record
-    print('PASS: store lost: land and exec end with 75 naming the cause and time; no landing entered the train, no rejection log', flush=True)
-    hold.unlink()
-    wait_for(lambda: f.p.cli('generation', '-project', 'q').returncode == 0, 'the re-seed did not bring the generation back', 120)
-    wait_for(lambda: f.run_land(f.side('src/b.c', 'b3\n', 'after'), 'src/b.c').returncode == 0, 'land after the re-seed', 60)
-    assert f.main() != published and not (f.p.state / 'store-lost.json').exists()
-    print('PASS: the daemon re-seeded the published tip by itself; the gate went; landing works again', flush=True)
-    # A re-seed that fails keeps the gate, with its reason, until an operator's up.
-    fail.touch()
-    lose_store(f, [f.tmp / 'warm-q'])
-    f.d = Daemon(f.p, f.bs)
-    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
-    wait_for(lambda: (f.p.state / 'store-lost.json').exists() and 'q' in json.loads((f.p.state / 'store-lost.json').read_text()).get('failed', {}),
-             'the failed re-seed was not recorded', 120)
-    r = f.d.client('exec', '-project', 'q', '--', 'true')
-    assert r.returncode == 75 and 're-seed failed' in r.stderr and 'up -f q.yml' in r.stderr, (r.returncode, r.stderr[-400:])
-    fail.unlink()
-    good(f.d.client('up', '-f', str(file)))
-    good(f.d.client('exec', '-project', 'q', '--', 'true'))
-    assert not (f.p.state / 'store-lost.json').exists()
-    print('PASS: a failed re-seed keeps the gate with its reason; an operator\'s up lifts it', flush=True)
-    f.d.stop()
-
-
-def project_with_seed_flags(f, name):
-    """Project NAME whose seed waits while io/NAME/reseed-hold exists and fails
-    while io/NAME/reseed-fail exists; returns (yml, hold, fail)."""
-    hold, fail = f.io(name) / 'reseed-hold', f.io(name) / 'reseed-fail'
-    f.io(name).mkdir(parents=True, exist_ok=True)
-    src = f.source(name, seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
-    file, _ = f.yml(name)
-    good(f.d.client('up', '-f', str(file), '--source', str(src)))
-    return file, hold, fail
-
-
 def restart_daemon(f, env=None):
     f.d = Daemon(f.p, f.bs, env)
     f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
 
 
+def policy_project(f, name, policy, seed_extra=''):
+    """Project NAME with `restart: POLICY` (None: no key), its seed running
+    SEED_EXTRA first; brought up; returns its project file."""
+    f.io(name).mkdir(parents=True, exist_ok=True)
+    src = f.source(name, seed_extra=seed_extra)
+    file, _ = f.yml(name)
+    if policy:
+        file.write_text(file.read_text() + f'restart: {policy}\n')
+    good(f.d.client('up', '-f', str(file), '--source', str(src)))
+    return file
+
+
+def land_on(f, name, path, text, msg):
+    """A landing of a change of PATH on project NAME (its own user clone)."""
+    user = f.tmp / f'user-{name}'
+    if not user.exists():
+        subprocess.run(['git', 'clone', '-q', f.projects / f'{name}.git', user], env=f.genv, check=True)
+    canonical = f.projects / f'{name}.git'
+    f.git(user, '-c', f'safe.directory={canonical}', 'fetch', '-q', canonical, '+refs/heads/published:refs/remotes/canon/published')
+    f.git(user, 'checkout', '-q', '-B', msg, 'refs/remotes/canon/published')
+    (user / path).write_text(text)
+    f.git(user, 'commit', '-qam', msg)
+    return f.d.client('land', '-project', name, f.git(user, 'rev-parse', 'HEAD'), path, cwd=user)
+
+
+def rejection_logs(f, name):
+    d = f.projects / f'{name}.rejected'
+    return sorted(d.glob('*.log')) if d.exists() else []
+
+
+def generation_back(f, name):
+    return f.p.cli('generation', '-project', name).returncode == 0
+
+
 @scenario
-def review_r7_land_without_generation(tmp):
-    """glm R7-11: a project whose published generation is gone (a partial loss the start's check did not see): land and exec end with 75 naming `up` before anything is built; no landing enters the train and no rejection log is written."""
+def review_r7_restart_policy(tmp):
+    """R7 restart policy (the docker model): projects with restart no (and no key), unless-stopped and always, after a whole store loss, a partial loss (the id kept) and an adopted store (no id on either side). unless-stopped and always are restored by the daemon (generation, landing path): no ref moves, the epoch and the record stay; no and no-key are not restored: land and exec end with 75 naming the cause and up, no rejection log, nothing in the train."""
     f = project_fixture(tmp, maintenance_every=1000)
-    published = f.main()
-    # The store emptied with its id kept (a partial loss); the start's
-    # generation check (which would gate and re-seed) is skipped by a test
-    # hook, so the land path itself is what is tested.
-    store_id = (f.p.backend / '.store-id').read_text()
-    lose_store(f, [f.warm])
-    f.p.backend.mkdir()
-    (f.p.backend / '.store-id').write_text(store_id)
-    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_SKIP_GENERATION_CHECK': '1'})
-    assert f.p.cli('generation', '-project', 'p').returncode != 0
-    rejected = f.projects / 'p.rejected'
-    before = sorted(rejected.glob('*.log')) if rejected.exists() else []
-    r = f.run_land(f.side('src/a.c', 'a9\n', 'no generation'), 'src/a.c')
-    assert r.returncode == 75 and 'no snapshot of its published line' in r.stderr and 'up -f p.yml' in r.stderr, (r.returncode, r.stderr[-400:])
-    r = f.d.client('exec', '-project', 'p', '--', 'true')
-    assert r.returncode == 75 and 'up -f p.yml' in r.stderr, (r.returncode, r.stderr[-300:])
-    assert (sorted(rejected.glob('*.log')) if rejected.exists() else []) == before and f.main() == published and not f.depth()
-    print('PASS: no generation: land and exec end with 75 naming up; nothing built, no train entry, no rejection log', flush=True)
-    # gpt R7-14: the check at every start (store id intact) finds it and re-seeds.
-    f.d.stop()
-    restart_daemon(f)
-    wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, 'the start did not re-seed the missing generation', 120)
-    good(f.run_land(f.side('src/a.c', 'a10\n', 'after the start check'), 'src/a.c'))
-    print('PASS: the next start finds the missing generation (store id intact) and re-seeds it; landing works', flush=True)
+    policies = {'pn': None, 'po': 'no', 'pu': 'unless-stopped', 'pa': 'always'}
+    files = {n: policy_project(f, n, pol) for n, pol in policies.items()}
+    warms = [f.tmp / f'warm-{n}' for n in policies] + [f.warm]
+    for cause in ('store lost', 'partial loss', 'adopted store'):
+        before = {n: (f.git(f.projects / f'{n}.git', 'rev-parse', 'refs/heads/published'),
+                      (f.projects / f'{n}.json').read_text()) for n in policies}
+        store_id = (f.p.backend / '.store-id').read_text()
+        lose_store(f, warms)
+        if cause == 'partial loss':
+            f.p.backend.mkdir()
+            (f.p.backend / '.store-id').write_text(store_id)
+        if cause == 'adopted store':
+            (f.p.state / 'store-id').unlink()
+        restart_daemon(f)
+        for n in ('pu', 'pa'):
+            wait_for(lambda: generation_back(f, n), f'{cause}: {n} ({policies[n]}) was not restored', 120)
+            ref, record = before[n]
+            assert f.git(f.projects / f'{n}.git', 'rev-parse', 'refs/heads/published') == ref
+            assert (f.projects / f'{n}.json').read_text() == record, f'{cause}: the restore rewrote the record of {n}'
+            good(land_on(f, n, 'src/a.c', f'{n} {cause}\n', f'{n}-{cause.split()[0]}'))
+        for n in ('pn', 'po'):
+            logs = rejection_logs(f, n)
+            r = land_on(f, n, 'src/a.c', f'{n} {cause}\n', f'{n}-{cause.split()[0]}')
+            assert r.returncode == 75 and 'restart policy is no' in r.stderr and f'up -f {n}.yml' in r.stderr, (cause, n, r.returncode, r.stderr[-400:])
+            r2 = f.d.client('exec', '-project', n, '--', 'true')
+            assert r2.returncode == 75 and 'restart policy is no' in r2.stderr, (cause, n, r2.returncode, r2.stderr[-300:])
+            assert rejection_logs(f, n) == logs and not generation_back(f, n)
+            good(f.d.client('up', '-f', str(files[n])))  # the operator's manual up brings it back
+            assert generation_back(f, n)
+        print(f'PASS: {cause}: unless-stopped and always restored (refs, epoch, record unchanged; landing works); no and no-key refused with 75 naming up, no rejection log, back after up', flush=True)
     f.d.stop()
 
 
 @scenario
-def review_r7_loss_records(tmp):
-    """R7-7 (glm R7-10, gpt R7-15): a stale loss record (pending []) does not hide a new loss; a second loss after a partly failed recovery has its own time and re-seeds every project that is up. gpt R7-13: down during a re-seed ends with 75 at once instead of waiting for the seed."""
+def review_r7_runtime_dirs_lost(tmp):
+    """glm S1: only the landing path is lost (the generation intact), while the daemon runs: with unless-stopped it is recreated and the landing publishes; with no, land ends with 75 naming the cause before the train; never a rejection log."""
     f = project_fixture(tmp, maintenance_every=1000)
-    published = f.main()
-    # glm: a stale record with nothing pending, then a loss.
-    lose_store(f, [f.warm])
-    (f.p.state / 'store-lost.json').write_text(json.dumps({'time': '2000-01-01T00:00:00Z', 'projects': ['p'], 'pending': []}))
+    policy_project(f, 'pu', 'unless-stopped')
+    policy_project(f, 'pn', None)
+    for n in ('pu', 'pn'):
+        subprocess.run(['rm', '-rf', str(f.tmp / f'warm-{n}')], check=True)
+    logs = rejection_logs(f, 'pu') + rejection_logs(f, 'pn')
+    good(land_on(f, 'pu', 'src/a.c', 'u2\n', 'u2'))
+    r = land_on(f, 'pn', 'src/a.c', 'n2\n', 'n2')
+    assert r.returncode == 75 and 'landing path' in r.stderr and 'restart policy is no' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert rejection_logs(f, 'pu') + rejection_logs(f, 'pn') == logs
+    # The same check without the daemon (an operator's direct -config run).
+    r = f.p.cli('exec', '-project', 'pn', '--', 'true')
+    assert r.returncode == 75 and 'landing path' in r.stderr, (r.returncode, r.stderr[-300:])
+    print('PASS: landing path lost: recreated under unless-stopped (land publishes); refused with 75 under no; no rejection log', flush=True)
+    f.d.stop()
+
+
+@scenario
+def review_r7_restore_lifecycle(tmp):
+    """R7 restore: while it runs, land and exec end with 75 "restoring since T", read-only requests work, down ends with 75 at once and up waits for it; a failed restore keeps the gate with the seed's own error, shows restoring-failed, is retried every maintenance period, and up is the manual way out. A second loss after a partly failed first one restores again."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=2)
+    hold, fail = f.io('q') / 'restore-hold', f.io('q') / 'restore-fail'
+    qfile = policy_project(f, 'q', 'unless-stopped', seed_extra=f'while [ -e {hold} ]; do sleep 0.05; done; test ! -e {fail}')
+    policy_project(f, 'u', 'unless-stopped')
+    warms = [f.tmp / 'warm-q', f.tmp / 'warm-u', f.warm]
+    published = f.git(f.projects / 'q.git', 'rev-parse', 'refs/heads/published')
+    # Running.
+    hold.touch()
+    lose_store(f, warms)
     restart_daemon(f)
-    wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, 'p was not re-seeded after a stale record', 60)
-    wait_for(lambda: not (f.p.state / 'store-lost.json').exists(), 'the loss record stayed', 30)
-    print('PASS: a stale loss record (pending []) does not hide a new loss: p re-seeded, the record gone', flush=True)
-    # gpt: loss 1 re-seeds p and fails q; loss 2 follows.
-    qfile, qhold, qfail = project_with_seed_flags(f, 'q')
-    qfail.touch()
-    lose_store(f, [f.warm, f.tmp / 'warm-q'])
-    restart_daemon(f)
-    wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, 'loss 1: p was not re-seeded', 120)
-    wait_for(lambda: (f.p.state / 'store-lost.json').exists() and 'q' in json.loads((f.p.state / 'store-lost.json').read_text()).get('failed', {}),
-             'loss 1: the failed q was not recorded', 120)
-    t1 = json.loads((f.p.state / 'store-lost.json').read_text())['time']
-    time.sleep(1.1)
-    lose_store(f, [f.warm, f.tmp / 'warm-q'])
-    restart_daemon(f)
-    t2 = (f.p.state / 'store-lost-at').read_text().strip()
-    assert t2 != t1, (t1, t2)
-    wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, 'loss 2: p was not re-seeded', 120)
-    good(f.run_land(f.side('src/a.c', 'a4\n', 'after loss 2'), 'src/a.c'))
-    assert f.main() != published
-    print('PASS: loss 2 after a partly failed loss 1: new time, p re-seeded, land publishes', flush=True)
-    # gpt R7-13: down while q re-seeds.
-    qfail.unlink()
-    qhold.touch()
-    lose_store(f, [f.warm, f.tmp / 'warm-q'])
-    restart_daemon(f)
+    r = land_on(f, 'q', 'src/b.c', 'during\n', 'during')
+    assert r.returncode == 75 and 'restoring since' in r.stderr, (r.returncode, r.stderr[-400:])
+    r = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r.returncode == 75 and 'restoring since' in r.stderr, (r.returncode, r.stderr[-300:])
+    for argv in (('logs', 'q'), ('config', 'q'), ('status',)):
+        good(f.d.client(*argv))
     t0 = time.monotonic()
     r = f.d.client('down', 'q')
     took = time.monotonic() - t0
-    assert r.returncode == 75 and 're-seeding' in r.stderr and took < 10, (r.returncode, took, r.stderr[-300:])
-    qhold.unlink()
-    wait_for(lambda: f.p.cli('generation', '-project', 'q').returncode == 0, 'q was not re-seeded', 120)
-    good(f.d.client('down', 'q'))
-    print(f'PASS: down during a re-seed ends with 75 in {took:.1f} s; after it, down works', flush=True)
+    assert r.returncode == 75 and 'restoring since' in r.stderr and took < 10, (r.returncode, took, r.stderr[-300:])
+    up = f.d.client('up', '-f', str(qfile), background=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(1)
+    assert up.poll() is None, 'up did not wait for the restore'
+    assert rejection_logs(f, 'q') == [] and f.git(f.projects / 'q.git', 'rev-parse', 'refs/heads/published') == published
+    hold.unlink()
+    assert up.wait(120) == 0, up.stderr.read()[-300:]
+    wait_for(lambda: generation_back(f, 'q'), 'q was not restored', 120)
+    print(f'PASS: restoring: land and exec 75 "restoring since T"; read-only requests work; down 75 in {took:.1f} s; up waited for it', flush=True)
+    # Failed, retried, up as the way out.
+    fail.touch()
+    lose_store(f, warms)
+    restart_daemon(f)
+    wait_for(lambda: 'restoring-failed' in f.d.client('exec', '-project', 'q', '--', 'true').stderr, 'the restore did not fail', 120)
+    r = f.d.client('exec', '-project', 'q', '--', 'true')
+    assert r.returncode == 75 and 'restoring-failed' in r.stderr and 'the seed of q' in r.stderr, r.stderr[-400:]
+    state = json.loads((f.p.state / 'runtime' / 'q.json').read_text())
+    assert state['state'] == 'restoring-failed' and state['detail'], state
+    wait_for(lambda: (f.d.err.read_text().count('restore failed; retried later')) >= 2, 'the failed restore was not retried', 60)
+    wait_for(lambda: generation_back(f, 'u'), 'u was not restored', 120)
+    good(land_on(f, 'u', 'src/a.c', 'u after\n', 'u-after'))
+    fail.unlink()
+    good(f.d.client('up', '-f', str(qfile)))
+    good(f.d.client('exec', '-project', 'q', '--', 'true'))
+    print('PASS: a failed restore keeps the gate with the seed\'s error, shows restoring-failed, is retried; the other project is restored and lands; up brings it back', flush=True)
     f.d.stop()
 
 
 @scenario
 def review_r7_recovery_kill_points(tmp):
-    """R7: the daemon killed at every step of the store recovery (record, reset, quota, id) finds the loss again at its next start and finishes: the project is re-seeded."""
+    """R7: the daemon killed at every step of the store recovery (record, reset, quota, id) finds the loss again at its next start and finishes: a project with restart: unless-stopped is restored."""
     f = project_fixture(tmp, maintenance_every=1000)
-    published = f.main()
+    policy_project(f, 'u', 'unless-stopped')
     for step in ('record', 'reset', 'quota', 'id'):
-        lose_store(f, [f.warm])
+        lose_store(f, [f.warm, f.tmp / 'warm-u'])
         proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
                               capture_output=True, text=True, timeout=60)
         assert proc.returncode == -9, (step, proc.returncode, proc.stderr[-300:])
-        f.d = Daemon(f.p, f.bs)
-        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
-        wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, f'{step}: no re-seed after the restart', 120)
-        assert not (f.p.state / 'store-lost.json').exists() and f.main() == published
-        print(f'PASS: killed at {step}: the next start recovered and re-seeded', flush=True)
+        restart_daemon(f)
+        wait_for(lambda: generation_back(f, 'u'), f'{step}: no restore after the restart', 120)
+        assert (f.p.state / 'store-id').read_text() == (f.p.backend / '.store-id').read_text()
+        print(f'PASS: killed at {step}: the next start recovered and restored', flush=True)
     f.d.stop()
 
 
@@ -7540,25 +7538,6 @@ def review_r7_quota_fails_closed(tmp):
     r = f.d.client('exec', '-project', 'p', '--', 'true')
     assert r.returncode == 75 and 'quota_bytes=' in r.stderr, (r.returncode, r.stderr[-400:])
     print('PASS: a quota that reads no limit with quota_bytes configured fails closed (75, names the cause), required and auto; the daemon started', flush=True)
-    f.d.stop()
-
-
-@scenario
-def review_r7_adopted_store_checked(tmp):
-    """gpt R7-6: a pipeline from before store ids (no id on either side) whose store was lost: the daemon adopts the store, finds a project that is up without its generation, and treats it as a loss (gate, re-seed) instead of letting a landing fail as a rejection."""
-    f = project_fixture(tmp, maintenance_every=1000)
-    published = f.main()
-    lose_store(f, [f.warm])
-    (f.p.state / 'store-id').unlink()
-    f.d = Daemon(f.p, f.bs)
-    f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
-    rejected = f.projects / 'p.rejected'
-    before = sorted(rejected.glob('*.log')) if rejected.exists() else []
-    wait_for(lambda: f.p.cli('generation', '-project', 'p').returncode == 0, 'the adopted store was not re-seeded', 120)
-    assert (sorted(rejected.glob('*.log')) if rejected.exists() else []) == before and f.main() == published
-    assert 'have no generation in the store' in f.d.err.read_text()
-    good(f.run_land(f.side('src/a.c', 'a3\n', 'after adoption'), 'src/a.c'))
-    print('PASS: an adopted store without the generation is treated as lost and re-seeded; landing works', flush=True)
     f.d.stop()
 
 

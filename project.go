@@ -53,6 +53,9 @@ type projectFile struct {
 	Project  string        `yaml:"project"`
 	Landing  *landingSpec  `yaml:"landing"`
 	Worktree *worktreeSpec `yaml:"worktree"`
+	// Restart is the restart policy (as compose's restart:): no (default),
+	// unless-stopped or always; see storeloss.go.
+	Restart string `yaml:"restart"`
 }
 
 // worktreeSpec declares worktree mode: development trees mounted by clients
@@ -140,6 +143,13 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 	var problems []string
 	if file.Version != 1 {
 		problems = append(problems, fmt.Sprintf("version must be 1, got %d", file.Version))
+	}
+	switch file.Restart {
+	case "":
+		file.Restart = "no"
+	case "no", "unless-stopped", "always":
+	default:
+		problems = append(problems, fmt.Sprintf("restart must be no, unless-stopped or always, got %q", file.Restart))
 	}
 	if !projectName.MatchString(file.Project) {
 		problems = append(problems, fmt.Sprintf("project %q must match %s", file.Project, projectName))
@@ -477,7 +487,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		if len(positional) == 0 {
 			return usageError{errors.New("exec requires -project P -- command [args...]")}
 		}
-		if err := p.requireGeneration(ctx); err != nil {
+		if err := p.requireRuntime(ctx); err != nil {
 			return err
 		}
 		args := []string{"--exec"}
@@ -493,7 +503,7 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 	if len(positional) < 1 {
 		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
 	}
-	if err := p.requireGeneration(ctx); err != nil {
+	if err := p.requireRuntime(ctx); err != nil {
 		return err
 	}
 	if err := p.checkQuota(ctx); err != nil {
@@ -528,31 +538,6 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 		return err
 	}
 	return p.adapter(ctx, append([]string{"--land"}, positional...)...)
-}
-
-// requireGeneration refuses (75) a landing or an exec of a project whose
-// published line has no snapshot (a partial store loss, a generation
-// removed): before anything is built and before a landing enters the train,
-// so no rejection log blames the candidate for it (glm R7-11).
-func (p *project) requireGeneration(ctx context.Context) error {
-	sn, closeConn, err := dial(p.cfg)
-	if err != nil {
-		return err
-	}
-	records, err := walkRecords(ctx, sn)
-	closeConn()
-	if err != nil {
-		return err
-	}
-	generation, err := generationOf(ctx, p, records)
-	if err != nil {
-		return err
-	}
-	if generation == "" {
-		return refusal{fmt.Errorf("project %s: no snapshot of its published line in epoch %d in the store; "+
-			"run `up -f %s.yml` to seed it (nothing was built and no landing entered the train)", p.name, p.state.Epoch, p.name)}
-	}
-	return nil
 }
 
 // client runs a client command through the daemon.
