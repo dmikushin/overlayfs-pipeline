@@ -14906,6 +14906,109 @@ def review_b9_quota_mount_precondition(tmp):
     p.stop()
 
 
+# ---------------------------------------------- refusal wording (I2, slice messages)
+# Every refusal names the component that refused, the operation and the confirmed cause; it never
+# guesses intent and never blames the caller. These four scenarios pin the wording, not what is
+# accepted or refused.
+
+def audit_refusals(f):
+    """The daemon's refusal records (its audit log), oldest first."""
+    return [r for r in f.p.records() if 'refused' in r.get('msg', '')]
+
+
+def wait_refusal(f, count, what):
+    wait_for(lambda: len(audit_refusals(f)) >= count, what, 15)
+    return audit_refusals(f)
+
+
+@scenario
+def messages_prepare_conflict_paths(tmp):
+    """I2: a landing whose change conflicts with the line fails in the adapter's prepare phase with merge-tree's own
+    conflict text and every conflicting path, line by line, and the train's refusal keeps all of it."""
+    f = project_fixture(tmp)
+    base = f.main()
+    for path in ('src/a.c', 'src/b.c'):
+        good(f.run_land(f.side(path, f'{path} at the base\n', f'base {path}'), path))
+    published = f.main()
+    f.side('src/a.c', 'conflicting\n', 'conflict a', base=base)
+    (f.user / 'src/b.c').write_text('also conflicting\n')
+    f.git(f.user, 'commit', '-qam', 'conflict b')
+    conflict = f.git(f.user, 'rev-parse', 'HEAD')
+    r = f.run_land(conflict, 'src/a.c')
+    err, lines = r.stderr, r.stderr.splitlines()
+    assert r.returncode == 1, (r.returncode, err[-600:])
+    assert len([l for l in lines if 'conflicting paths:' in l]) == 1, ('the conflict is not refused in one line', err[-900:])
+    assert any(l.strip().endswith('conflicting paths: src/a.c src/b.c') for l in lines), ('the refusal does not name every conflicting path', err[-900:])
+    for path in ('src/a.c', 'src/b.c'):
+        assert any(l.endswith(f'CONFLICT (content): Merge conflict in {path}') for l in lines), (f'merge-tree\'s own text for {path} is missing', err[-900:])
+    refusal = next(l for l in lines if 'prepare:' in l and 'does not apply to the published line' in l)
+    assert f'adapter overlay-land.sh phase prepare refused merge-tree of {conflict} onto {published}' in refusal, (published, refusal)
+    assert 'not a verdict' in refusal and 'rebase' not in err.lower(), ('the refusal guesses intent or misses the verdict', err[-900:])
+    assert any(l.strip() == 'conflict: src/a.c' for l in lines) and any(l.strip() == 'conflict: src/b.c' for l in lines), \
+        ('the familiar conflict lines are not kept', err[-900:])
+    assert f.main() == published
+    print('PASS: a prepare conflict fails with merge-tree\'s conflict text and every conflicting path, in one refusal line and the train\'s error', flush=True)
+    f.d.stop()
+
+
+@scenario
+def messages_client_git_stderr(tmp):
+    """I2: a client that fails on git's own error before its request names the operation, where it ran and what git said."""
+    f = project_fixture(tmp)
+    elsewhere = f.tmp / 'elsewhere'
+    (elsewhere / 'not-a-repository').mkdir(parents=True)
+    r = f.run_land(f.main(), 'src/a.c', cwd=elsewhere / 'not-a-repository')
+    assert r.returncode != 0, r.stderr
+    assert f'client worktree.py: resolving the commit to land in {elsewhere / "not-a-repository"}' in r.stderr, r.stderr[-800:]
+    assert 'not a git repository' in r.stderr, ('git\'s own stderr is not in the refusal', r.stderr[-800:])
+    print('PASS: a client failure before its request names the operation, the directory it ran in and git\'s own stderr', flush=True)
+    f.d.stop()
+
+
+@scenario
+def messages_candidate_only(tmp):
+    """I2: "already contained" says whether the commit that contains the change is the published tip or only a train candidate."""
+    f = project_fixture(tmp)
+    moved = f.git(f.canonical, 'commit-tree', f'{f.main()}^{{tree}}', '-p', f.main(), '-m', 'candidate only')
+    base = f.main()
+    f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, base)
+    tip = f.main()
+    dup = f.side('src/a.c', 'a1\n', 'duplicate of the base', base=base)
+    r = f.run_land(dup, 'src/a.c')
+    good(r)
+    assert 'is already contained in' in r.stderr and f.main() == tip and r.stdout.strip() == tip, r.stderr[-600:]
+    assert f'the published tip {tip}' in r.stderr, ('an already contained change does not say the containing commit is the published tip', r.stderr[-600:])
+    f.d.stop()
+
+
+@scenario
+def messages_request_line(tmp):
+    """I2: a request line closed before it was complete and one longer than the limit are refused differently, with the bytes received."""
+    import socket
+    f = project_fixture(tmp)
+    with open(os.devnull, 'r+b') as null:
+        closed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        closed.connect(str(f.d.control))
+        socket.send_fds(closed, [b'{"argv": ["stat'], [null.fileno()] * 3)
+        closed.shutdown(socket.SHUT_WR)
+        reply_closed = closed.makefile().readline()
+        closed.close()
+        over = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        over.connect(str(f.d.control))
+        socket.send_fds(over, [b' ' * (64 << 10 + 1000)], [null.fileno()] * 3)
+        reply_over = over.makefile().readline()
+        over.close()
+    closed_reply, over_reply = json.loads(reply_closed), json.loads(reply_over)
+    assert closed_reply['exit'] == 2 and over_reply['exit'] == 2, (closed_reply, over_reply)
+    assert 'closed after 15 bytes' in closed_reply['error'] and 'limit' in closed_reply['error'] and 'too long' not in closed_reply['error'], closed_reply
+    assert 'too long' in over_reply['error'] and f'{64 << 10 + 1000} bytes' in over_reply['error'] and 'closed' not in over_reply['error'], over_reply
+    refused = wait_refusal(f, 2, 'the daemon did not log the refused request lines')
+    logged = ' '.join(str(r.get('error', '')) for r in refused)
+    assert 'closed after 15 bytes' in logged and f'{64 << 10 + 1000} bytes' in logged, refused[-2:]
+    print('PASS: a request line closed early and one over the limit are refused as different causes, each logging the bytes received', flush=True)
+    f.d.stop()
+
+
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
 swept_dirs, swept_mounts = fixture_guard.sweep(f'{TEST_ROOT}/bs-*')

@@ -198,13 +198,46 @@ if [[ ${1:-} == --phase ]]; then
         ;;
     prepare)
         parent=$(git -C "$repo" rev-parse "$commit^")
+        # Exit 1: the change does not apply (the conflict refusal below).
+        # merge-tree's output: the tree, then [paths] conflicting paths, a
+        # blank line, then [informational] messages (git-merge-tree(1)). Any
+        # other failure has no such output and is told with git's own words.
         if ! tree=$(git -C "$repo" merge-tree --write-tree --name-only --merge-base="$parent" "$base" "$commit"); then
-            say "$commit conflicts with the published line at $base; rebase it and retry:"
-            printf '%s\n' "$tree" | sed -n '2,/^$/p' | sed '/^$/d; s/^/  conflict: /' >&2
+            # merge-tree writes the tree, then one line per conflicting path,
+            # a blank line, then its own message about them (CONFLICT
+            # (content): Merge conflict in PATH). Both lists are read by the
+            # count [paths] the tree line carries, never by where the blank
+            # line falls. The form this replaced ran `sed -n '2,/^$/p'`, which
+            # stops reading at the first line shorter than two characters and
+            # so lost the second and later paths (2026-12-08).
+            paths=$(printf '%s\n' "$tree" | head -n 1 | grep -o '[0-9]\+$')
+            if ! [[ ${paths:-} =~ ^[0-9]+$ ]] || (( paths == 0 )); then
+                say "overlay-land: prepare: merge-tree of $commit onto $base failed, naming no conflicting path (not a conflict of the change with the line); nothing was built; not a verdict of the project's verify hook: $(head -c 600 <<<"$tree" | tr '\n' ' ')"
+                exit 1
+            fi
+            pathlist=$(printf '%s\n' "$tree" | sed -n "2,$((paths + 1))p")
+            detail=$(printf '%s\n' "$tree" | sed -n "$((paths + 3)),\$p")
+            # The refusal in one line each (I2): the component and phase, the
+            # change, the line it does not apply to, and the confirmed cause
+            # (merge-tree's paths and its own lines for them). It goes to stderr
+            # (the transcript) and to stdout (the train's prepare output, which
+            # the daemon recites in its own refusal). The familiar
+            # "  conflict: PATH" lines follow, once.
+            refusal() {
+                printf '%s\n' "overlay-land: prepare: $commit does not apply to the published line at $base; merge-tree named the conflicting paths below" \
+                    "overlay-land: prepare: conflicting paths: $(printf '%s\n' "$pathlist" | paste -sd' ' -)" \
+                    "overlay-land: prepare: the change $commit does not apply to the line at $base and was not built; nothing was published; not a verdict of the project's verify hook"
+                if [[ -n $detail ]]; then
+                    printf '%s\n' "$detail" | grep -v '^$' | sed 's/^/overlay-land: prepare: merge-tree: /'
+                fi
+            }
+            refusal >&2
+            printf '%s\n' "$pathlist" | sed 's/^/  conflict: /' >&2
+            refusal
             exit 1
         fi
         if [[ $tree == "$(git -C "$repo" rev-parse "$base^{tree}")" ]]; then
-            say "the change of $commit (its diff against $parent) is already contained in $base; nothing to land"
+            say "overlay-land: prepare: already contained: the diff of $commit against its parent $parent is already contained in $base, which is the published tip; nothing to land"
             exit 0
         fi
         # The committer is the change's own committer unless the environment
