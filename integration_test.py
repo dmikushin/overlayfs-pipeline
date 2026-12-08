@@ -11263,7 +11263,7 @@ def folder_create_kill_points(tmp):
     if not (tree / 'bs').exists():
         (tree / 'bs').symlink_to(binary.name)
     r = subprocess.run([sys.executable, str(HERE / 'tests/folder_s3_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
-                        '--bwrap', bwrap, '--only', 'kill', '--root', '/dev/shm/slice-folder/acc-it-create'], capture_output=True, text=True)
+                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-create')], capture_output=True, text=True)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
     missing = [p for p in points if 'kill_create_' + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
