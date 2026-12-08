@@ -2667,7 +2667,7 @@ def review_h2_up_hooks_epoch(tmp):
     events = audit_records(f, 'project hooks changed')
     assert len(events) == 1, events
     e = events[0]
-    assert e.get('caller_pid') == proc.pid and e.get('caller_uid') == os.getuid() and ' up ' in f" {e.get('caller_cmdline', '')} ", e
+    assert e.get('caller_pid') == proc.pid and e.get('caller_uid') == os.getuid() and e.get('caller_cmdline', {}).get('ref'), e
     assert e.get('verify_path') == 'tools/verify2.sh' and e.get('epoch') == epoch + 1, e
     # The landing records the hash of the hook it ran: the new one.
     good(f.run_land(f.side('src/a.c', 'v2\n', 'v2'), 'src/a.c'))
@@ -6544,7 +6544,9 @@ def explain_refused_landing(tmp):
     assert final and all(f'request={rid}' in line for line in final), final
     out = explained(f, rid)
     assert field(out, 'outcome').startswith('rejected'), out
-    assert field(out, 'cause') == 'verify failed (exit status 1): cover: the change contains COVERFAIL', out
+    # The verdict's wording is trainenv's (the verify hook's verdict); the
+    # cause ends with the verify's own last line.
+    assert field(out, 'cause').startswith('verify failed (') and field(out, 'cause').endswith('): cover: the change contains COVERFAIL'), out
     assert field(out, 'phase') == 'verify' and field(out, 'base') == f.main() and field(out, 'ticket'), out
     assert field(out, 'verify_log').startswith(str(f.projects / 'p.rejected')), out
     head = Path(field(out, 'verify_log')).read_text().partition('\n\n')[0]
@@ -6994,7 +6996,7 @@ def kill_group0_from_request_command(tmp):
     r = f.d.client('head')
     assert r.returncode == 137, (r.returncode, r.stderr[-800:])
     assert f.d.proc.poll() is None, 'the daemon was killed'
-    finished = [x for x in f.p.records() if x.get('msg') == 'client request finished' and x.get('argv', [''])[0] == 'head']
+    finished = [x for x in f.p.records() if x.get('msg') == 'client request finished' and x.get('argv', {}).get('command') == 'head']
     assert finished and finished[-1].get('exit') == 137 and finished[-1].get('supervisor_signal') == '', finished[-1:]
     print('PASS: a request command\'s kill -9 0 kills only the command: the supervisor relays 137 unsignalled, the daemon lives', flush=True)
     good(f.d.client('status'))
@@ -9279,8 +9281,12 @@ def handover_activation(tmp):
             assert (out / 'r').read_text() == f'{n}\n'
 
         def served_by(marker):
-            lines = [l for l in f.d.err.read_text().splitlines() if 'client request started' in l and marker in l]
-            assert len(lines) == 1, lines
+            # explain keeps command lines out of the logs: the request is
+            # found by the ref its argv has in the service's argv file.
+            side = f.p.log.parent / 'audit-argv.jsonl'
+            refs = {r['ref'] for r in map(json.loads, side.read_text().splitlines()) if r.get('key') == 'argv' and any(marker in a for a in r['argv'])}
+            lines = [l for l in f.d.err.read_text().splitlines() if 'client request started' in l and any(f'argv.ref={ref}' in l for ref in refs)]
+            assert len(lines) == 1, (lines, refs)
             return int(re.search(r'daemon_pid=(\d+)', lines[0]).group(1))
 
         landings = []

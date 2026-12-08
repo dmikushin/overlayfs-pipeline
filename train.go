@@ -574,7 +574,9 @@ func (l *lander) verifyLastLine() string {
 	l.verifyOutput.mu.Unlock()
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if line != "" && !strings.Contains(line, " component="+componentName+" ") {
+		// The engine's own lines (its log records, the adapter's overlay-land:
+		// lines such as the verdict line) are not the verify's word.
+		if line != "" && !strings.Contains(line, " component="+componentName+" ") && !strings.HasPrefix(line, "overlay-land:") {
 			return line
 		}
 	}
