@@ -430,6 +430,7 @@ MUTANTS = {
     'rs_repo_unchecked': ('worktree.py', "        if recorded and os.path.realpath(recorded) != os.path.realpath(self.repo):", "        if False:", ['removesafe_recorded_repo']),
     'rs_lock_reason_unchecked': ('worktree.py', "        if meta is None and admin is not None and self.lock_reason(wt) != LOCK_REASON:", "        if False:", ['removesafe_recorded_repo']),
     'rs_watcher_no_restore': ('worktree.py', "                out += self.restore_reaping()\n            for name in self.names():", "                pass\n            for name in self.names():", ['removesafe_frozen_decision']),
+    'rs_reflog_first_old_ignored': ('worktree.py', "                if logged:\n                    cands += g('rev-parse'", "                if False:\n                    cands += g('rev-parse'", ['removesafe_lost_refs_reftable']),
 }
 
 

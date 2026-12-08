@@ -2251,7 +2251,13 @@ class Client:
         cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()
         for log in g('reflog', 'list').split():
             if log == 'HEAD' or log.startswith(own):
-                cands += g('reflog', 'show', '--format=%H', log, '--').split()
+                logged = g('reflog', 'show', '--format=%H', log, '--').split()
+                cands += logged
+                # The commit the oldest kept entry moved away from (after a
+                # reset and an expiry it can be the only record of a commit):
+                # <ref>@{<count>} is that entry's old value.
+                if logged:
+                    cands += g('rev-parse', '--verify', '-q', f'{log}@{{{len(logged)}}}').split()
         cands = [c for c in dict.fromkeys(cands)
                  if subprocess.run(['git', '-C', self.repo, 'cat-file', '-e', f'{c}^{{commit}}'], capture_output=True).returncode == 0]
         if not cands:

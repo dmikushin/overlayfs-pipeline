@@ -7874,6 +7874,20 @@ def removesafe_lost_refs_reftable(tmp):
         refs = f.git(f.user, 'for-each-ref', '--format=%(objectname)', 'refs/overlayfs-pipeline/lost/x').split()
         assert c in refs and not unreachable_in(f, c), refs
         print('PASS: reftable repository: remove --discard keeps a commit only refs/worktree/* held', flush=True)
+        # Follow-up: a commit only the old value of the oldest kept HEAD
+        # reflog entry records (commit, reset away, older entries expired).
+        f.wt('create', 'y')
+        w = f.path('y')
+        f.git(w, 'commit', '-q', '--allow-empty', '-m', 'y')
+        c = f.git(w, 'rev-parse', 'HEAD')
+        f.git(w, 'reset', '-q', '--hard', 'HEAD~1')
+        while len(f.git(w, 'reflog', 'show', '--format=%H', 'HEAD').split()) > 1:
+            f.git(w, 'reflog', 'delete', 'HEAD@{1}')
+        assert c not in f.git(w, 'reflog', 'show', '--format=%H', 'HEAD') and f.git(w, 'rev-parse', 'HEAD@{1}') == c
+        f.wt('remove', 'y', '--discard')
+        refs = f.git(f.user, 'for-each-ref', '--format=%(objectname)', 'refs/overlayfs-pipeline/lost/y').split()
+        assert c in refs and not unreachable_in(f, c), refs
+        print('PASS: reftable repository: remove --discard keeps the commit the oldest kept reflog entry moved away from', flush=True)
     finally:
         f.finish()
 
