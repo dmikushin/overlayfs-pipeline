@@ -2752,7 +2752,9 @@ class Client:
             try:
                 self.detach_for_delete(wt, upper, dev)
             except Refusal:
-                if self.mount_state(wt) == 'mounted':
+                # removesafe: remove never unlocks the registration, so it is
+                # normally still locked here (holders re-locked after an unlock).
+                if self.mount_state(wt) == 'mounted' and not self.registration(wt)[1]:
                     self.lock_worktree(wt)
                 raise
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
