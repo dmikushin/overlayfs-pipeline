@@ -99,6 +99,11 @@ type Config struct {
 	// its owner's reap has not seen for 2 periods is listed as
 	// stale-registration (status, worktree ls); 0: 60.
 	WorktreeReapIntervalSeconds int `json:"worktree_reap_interval_seconds,omitempty"`
+	// ReaperCgroup is the cgroup of an owner's reaper pass, with {user} for
+	// the owner's user name: only a peer in it may report a pass (`wtchain
+	// -op seen`). "": /system.slice/NAME-reap@{user}.service, NAME the
+	// control socket's directory name (deploy/provision.sh).
+	ReaperCgroup string `json:"reaper_cgroup,omitempty"`
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
 	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
@@ -339,6 +344,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
+	flags.StringVar(&cfg.ReaperCgroup, "reaper-cgroup", "", "cgroup of an owner's reaper pass ({user}: its user name); empty: /system.slice/NAME-reap@{user}.service")
 	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "period of the clients' reaper timers; a registration unseen by its owner's reap for 2 periods is a stale-registration")
 	var protect, projectPaths, allowedMounts stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")

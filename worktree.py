@@ -119,7 +119,7 @@ def fsync_dir(path):
 def idle_enough(idle, hours):
     """Whether an upper unchanged for IDLE hours is idle under
     worktree.idle_reap_hours HOURS (the only idle test: status and the
-    daemon's reaper both use it)."""
+    reaper pass both use it)."""
     return idle >= hours
 
 
@@ -914,8 +914,8 @@ class Chain:
         reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
         if uppers:
-            # Where the owner keeps this worktree's upper: the daemon's reaper
-            # runs the owner's reap there (reaper.go, reapWorktrees).
+            # Where the owner keeps this worktree's upper: its reaper pass
+            # reports the names it found there (op_seen).
             reg[key]['uppers'] = uppers
         write_json(os.path.join(self.root, 'registry.json'), reg)
         return reg[key]
@@ -931,19 +931,37 @@ class Chain:
         return [{'unregistered': args.name, 'was': gone}]
 
     def op_seen(self, args):
-        """The caller's reaper pass ended: every registration of the caller
-        is marked seen now (stale_registrations)."""
+        """The caller's reaper pass over --uppers ended (the daemon accepts
+        this only from the reaper unit's cgroup, daemon.go): the caller's
+        registrations named in --names whose recorded uppers is that
+        directory are marked seen now; a registration in that directory the
+        pass did not find stays unseen (its upper is gone). With --failed the
+        pass failed: nothing is marked seen, and the reason is recorded on
+        the caller's registrations of that directory (stale_registrations
+        shows it)."""
+        if not args.uppers:
+            raise WtError('seen requires -uppers')
+        names = set(filter(None, (args.names or '').split(',')))
         fd = self.lock()
         try:
             reg = self.registry()
             now = time.time()
-            seen = [k for k, e in reg.items() if e.get('uid') == self.uid]
-            for k in seen:
-                reg[k]['seen'] = now
+            done = 0
+            for k, e in reg.items():
+                if e.get('uid') != self.uid or k.endswith('.rechain') or (e.get('uppers') or args.uppers) != args.uppers:
+                    continue
+                if args.failed:
+                    e['pass_error'] = args.failed
+                    e['pass_error_at'] = now
+                elif e['name'] in names:
+                    e['seen'] = now
+                    e.pop('pass_error', None)
+                    e.pop('pass_error_at', None)
+                    done += 1
             write_json(os.path.join(self.root, 'registry.json'), reg)
         finally:
             os.close(fd)
-        return [{'seen': len(seen), 'uid': self.uid}]
+        return [{'seen': done, 'uid': self.uid, 'uppers': args.uppers, 'failed': args.failed or ''}]
 
     def op_stale(self, args):
         """The caller's stale registrations (an operator's call: every uid's)."""
@@ -973,8 +991,9 @@ class Chain:
                 continue
             layers = chains.get(e['chain'], {}).get('layers', [])
             pinned = sum((self.layer_record(l) or {}).get('bytes', 0) for l in layers)
+            why = f'owner pass failed: {e["pass_error"]}' if e.get('pass_error') else ''
             out.append({'uid': e['uid'], 'name': e['name'], 'health': 'stale-registration', 'age_seconds': int(age),
-                        'chain': e['chain'], 'layers': len(layers), 'pinned_bytes': pinned,
+                        'chain': e['chain'], 'layers': len(layers), 'pinned_bytes': pinned, 'pass': why,
                         'hint': f'not seen by its owner\'s reaper for {int(age)} s (period {self.reap_interval} s): '
                                 f'is {e.get("uppers") or "the owner\'s uppers"} gone or the owner\'s reap timer stopped?'})
         return out
@@ -1300,6 +1319,8 @@ def service_main(argv):
     ap.add_argument('--name')
     ap.add_argument('--chain')
     ap.add_argument('--uppers')
+    ap.add_argument('--names')
+    ap.add_argument('--failed')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -1414,7 +1435,9 @@ class Client:
     # -- infrastructure
     def svc(self, op, **kw):
         cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op]
-        if op == 'ensure' and kw.get('name'):
+        if op == 'seen':
+            pass  # uppers given by reap_all
+        elif op == 'ensure' and kw.get('name'):
             kw['uppers'] = os.path.abspath(self.uppers)
             self.record_client()
         for k, v in kw.items():
@@ -1440,7 +1463,7 @@ class Client:
         return self._uppers
 
     def record_client(self):
-        """<uppers>/.client.json: what the daemon's reaper, running this
+        """<uppers>/.client.json: what the owner's reaper pass (reap_all), running this
         user's reap, needs besides the uppers (the FUSE binary). The
         reaper's journal reserve is created here too."""
         rec = {'fuse': shutil.which(self.fuse) or self.fuse}
@@ -2224,10 +2247,15 @@ class Client:
         (its worktree cannot be told); a HEAD not contained in a durable ref
         (the published ref or worktree.durable_refs), checked by OID."""
         env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
-        st = self.git('status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+        # Submodules are read one by one (submodule_checkout_work): a
+        # recursive status follows their core.worktree, which names the
+        # mounted path, not the frozen copy the reaper checks.
+        st = self.git('status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=all',
                       cwd=wt, env=env)
         if st.strip():
             return f'{len(st.splitlines())} changed, untracked or ignored paths'
+        if subprocess.run(['git', '-C', wt, 'diff', '--cached', '--quiet', '--ignore-submodules=none'], env=env).returncode:
+            return 'a staged change (a submodule pointer)'
         hidden = []
         stage = {l.split('\t', 1)[1]: l.split()[1] for l in self.git('ls-files', '-s', '-z', cwd=wt, env=env).split('\0') if '\t' in l}
         for entry in self.git('ls-files', '-v', '-z', cwd=wt, env=env).split('\0'):
@@ -2239,6 +2267,9 @@ class Client:
         if hidden:
             return f'{len(hidden)} edits hidden by assume-unchanged or skip-worktree, e.g. {hidden[:3]}'
         gitdir = self.git('rev-parse', '--absolute-git-dir', cwd=wt).strip()
+        work = self.submodule_checkout_work(wt, gitdir, env)
+        if work:
+            return work
         busy = [n for n in ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
                 if os.path.exists(os.path.join(gitdir, n))]
         if busy:
@@ -2306,6 +2337,48 @@ class Client:
                     if r.returncode or r.stdout.strip():
                         return (f'a commit {(r.stdout.strip() or local[0])[:12]} of the submodule repository {rel} '
                                 f'is not on its remote ({url or "none"})')
+        return ''
+
+    def submodule_checkout_work(self, wt, gitdir, env):
+        """Work inside the worktree's checked-out submodules (recursively),
+        which the superproject's status (--ignore-submodules=all) does not
+        show (review RP-3): a submodule HEAD other than the recorded gitlink,
+        a changed, untracked or ignored file, any stash, a note on its HEAD.
+        Each submodule is read through GIT_DIR=<gitdir>/modules/<path> and
+        GIT_WORK_TREE=<wt>/<path>, never through its .git file or
+        core.worktree: those name the mounted path, and the reaper checks a
+        frozen copy mounted elsewhere. A checked-out submodule whose
+        repository is not there is work (it cannot be checked). Commits its
+        refs or reflog reach are checked against its remote by
+        unfinished_work (the modules/ walk)."""
+        todo = [('', gitdir)]
+        while todo:
+            top, topdir = todo.pop()
+            tenv = dict(env, GIT_DIR=topdir, GIT_WORK_TREE=os.path.join(wt, top) if top else wt)
+            for entry in run_git(tenv['GIT_WORK_TREE'], 'ls-files', '-s', '-z', env=tenv).split('\0'):
+                if not (entry.startswith('160000 ') and '\t' in entry):
+                    continue
+                path = entry.split('\t', 1)[1]
+                rel = os.path.join(top, path)
+                if not os.path.lexists(os.path.join(wt, rel, '.git')):
+                    continue  # never checked out: no files of its own
+                subdir = os.path.join(topdir, 'modules', path)
+                if not os.path.isfile(os.path.join(subdir, 'HEAD')):
+                    return f'the submodule {rel} is checked out but its repository {subdir} is not there'
+                senv = dict(env, GIT_DIR=subdir, GIT_WORK_TREE=os.path.join(wt, rel))
+                head = run_git(senv['GIT_WORK_TREE'], 'rev-parse', '--verify', '-q', 'HEAD', env=senv, check=False).strip()
+                if head != entry.split()[1]:
+                    return f'the submodule {rel} is at {head[:12] or "no commit"}, not at its recorded {entry.split()[1][:12]}'
+                st = run_git(senv['GIT_WORK_TREE'], 'status', '--porcelain', '--untracked-files=all', '--ignored=matching',
+                             '--ignore-submodules=all', env=senv, check=False)
+                if st.strip():
+                    return f'{len(st.splitlines())} changed, untracked or ignored paths in the submodule {rel}'
+                if run_git(senv['GIT_WORK_TREE'], 'stash', 'list', '--format=%H', env=senv, check=False).strip():
+                    return f'a stash in the submodule {rel}'
+                if subprocess.run(['git', 'notes', 'list', head], capture_output=True, env=senv,
+                                  cwd=senv['GIT_WORK_TREE']).stdout.strip():
+                    return f'a note on HEAD of the submodule {rel}'
+                todo.append((rel, subdir))
         return ''
 
     def durable_oids(self):
@@ -4170,15 +4243,29 @@ def reap_all(args):
         mine = [e for e in base.svc('list') if e.get('uid') == os.getuid()]
         for uppers in sorted({e.get('uppers') or base.uppers for e in mine}):
             c = Client(argparse.Namespace(**{**vars(ns), 'uppers': uppers}))
+            found, why = [], ''
             try:
+                found = c.names() if os.path.isdir(uppers) else []
                 entries = c.reap_owner(args.apply)
             except (WtError, OSError) as e:
-                entries = [{'project': project, 'uppers': uppers, 'action': None, 'error': str(e)}]
+                why = f'{type(e).__name__}: {e}'
+                entries = [{'uppers': uppers, 'action': None, 'error': str(e)}]
             for entry in entries:
                 failed += 'error' in entry
                 print(json.dumps({'project': project, **entry}, sort_keys=True), flush=True)
-        if args.apply and mine:
-            base.svc('seen')
+            if not args.apply:
+                continue
+            # Seen only after a pass that ran to its end, and only what it
+            # found in this directory (review RP-1, RP-2).
+            try:
+                if why:
+                    base.svc('seen', uppers=uppers, failed=re.sub(r'[^ -~]', '?', why)[:512])
+                else:
+                    base.svc('seen', uppers=uppers, names=','.join(found))
+            except WtError as e:
+                failed += 1
+                print(json.dumps({'project': project, 'uppers': uppers, 'action': None,
+                                  'error': f'reporting the pass failed: {e}'}, sort_keys=True), flush=True)
     return 1 if failed else 0
 
 

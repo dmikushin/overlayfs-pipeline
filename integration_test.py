@@ -7,8 +7,10 @@ Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
+import pwd
 import re
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
@@ -6285,10 +6287,23 @@ def worktree_reaper_timer(tmp):
     lists as idle-with-work one with an untracked file, a stash or an unpushed commit, keeps an idle one a
     process holds, keeps a clean saved one whose upper changed within idle_reap_hours; registrations no pass
     has seen for 2 periods are listed as stale-registration (worktree ls, status) and nothing removes them;
-    idle_reap_hours defaults to 24; a project without a worktree section is skipped."""
+    idle_reap_hours defaults to 24; a project without a worktree section is skipped.
+    Review of 8c82048e5685: RP-1 only the reaper unit's cgroup may report a pass (`wtchain -op seen`), and a pass
+    the owner blocks (its reaper lock held) marks nothing seen and is shown as `owner pass failed`; RP-2 a pass
+    over one uppers directory does not mark another (deleted) directory's registrations seen; RP-3 an ignored
+    file, a stash or a note inside a checked-out submodule keeps the worktree through a full pass."""
+    tag = f'wtreap{os.getpid()}'
+    me = pwd.getpwuid(os.getuid()).pw_name
+    # The reaper unit's cgroup here: a user scope the pass runs in (systemd-run --user --scope); in production
+    # /system.slice/NAME-reap@{user}.service (deploy/provision.sh).
+    # One scope per pass: a pass that remounts leaves the FUSE daemon in its scope.
+    cgroup = f'/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{tag}-*-{{user}}.scope'
+    passes = itertools.count()
+    subs = ('subclean', 'subign', 'substash', 'subnote')
+    durable = ', '.join(['refs/heads/stashbase'] + [f'refs/heads/sb-{n}' for n in subs])
     # 0.001 h = 3.6 s: each worktree gets its state right after its create, before it is idle.
-    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.001\n  durable_refs: [refs/heads/stashbase]\n',
-                        settings={'worktree_reap_interval': 5})
+    f = WorktreeFixture(tmp, yml_extra=f'  idle_reap_hours: 0.001\n  durable_refs: [{durable}]\n',
+                        settings={'worktree_reap_interval': 5, 'reaper_cgroup': cgroup})
     holder = None
     stop = threading.Event()
     touched = []
@@ -6322,30 +6337,69 @@ def worktree_reaper_timer(tmp):
         (f.path('lost') / 'wip.txt').write_text('work\n')  # work: after the remount it stays
         subprocess.run(['fusermount3', '-u', '-z', str(f.path('lost'))], check=True)
         assert Client_mount_state(f.path('lost')) != 'mounted'
+        # RP-3: a checked-out submodule (its commit on its remote, the superproject commit in a durable ref);
+        # work only inside it: an ignored file, a stash, a note. subclean is the control: it is reaped.
+        remote = f.tmp / 'sub-remote.git'
+        f.git(f.tmp, 'init', '-q', '--bare', '-b', 'main', str(remote))
+        seed = f.tmp / 'sub-seed'
+        f.git(f.tmp, 'init', '-q', '-b', 'main', str(seed))
+        (seed / 'lib.c').write_text('int lib;\n')
+        f.git(seed, 'add', '-A')
+        f.git(seed, 'commit', '-q', '-m', 'sub base')
+        f.git(seed, 'push', '-q', str(remote), 'main')
+        for n in subs:
+            f.wt('create', n)
+            w = f.path(n)
+            f.git(w, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(remote), 'sm')
+            f.git(w, 'commit', '-q', '-m', 'with a submodule')
+            f.git(w, 'push', '-q', str(f.canonical), f'HEAD:refs/heads/sb-{n}')
+            sm = w / 'sm'
+            if n == 'subign':
+                Path(f.git(sm, 'rev-parse', '--absolute-git-dir'), 'info').mkdir(exist_ok=True)
+                Path(f.git(sm, 'rev-parse', '--absolute-git-dir'), 'info/exclude').write_text('*.o\n')
+                (sm / 'build.o').write_text('ignored but unsaved\n')
+            elif n == 'substash':
+                (sm / 'lib.c').write_text('int lib = 1;\n')
+                f.git(sm, 'stash', '-q')
+            elif n == 'subnote':
+                f.git(sm, 'notes', 'add', '-m', 'a note', 'HEAD')
+            assert f.git(w, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching') == '', n
+            shutil.rmtree(f.uppers / n / 'trash')  # what git replaced (index, HEAD): only the submodule's state may keep it
+            (f.uppers / n / 'trash').mkdir()
         f.wt('create', 'idle')
-        # The timer's environment: no project, no uppers override, cwd /.
+        # The timer's environment: no project, no uppers override, cwd /, in the reaper unit's cgroup.
         tenv = {k: v for k, v in f.wenv.items() if k not in ('OVERLAYFS_PIPELINE_PROJECT', 'OVERLAYFS_PIPELINE_WT_UPPERS')}
 
-        def timer_pass():
-            r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=tenv, cwd='/', text=True, capture_output=True)
-            assert r.returncode == 0, (r.returncode, r.stdout[-1500:], r.stderr[-1500:])
-            return [json.loads(l) for l in r.stdout.splitlines()]
-        deadline = time.monotonic() + 30
-        while f.path('idle').exists() or Client_mount_state(f.path('lost')) != 'mounted':
-            assert time.monotonic() < deadline, 'the timer pass did not remove the idle worktree and remount the lost one'
-            timer_pass()
+        def timer_pass(env=None, ok=True):
+            r = subprocess.run(['systemd-run', '--user', '--scope', '--quiet', f'--unit={tag}-{next(passes)}-{me}', f.bs, 'worktree', 'reap',
+                                '--apply'], env={**tenv, **(env or {})}, cwd='/', text=True, capture_output=True)
+            if ok:
+                assert r.returncode == 0, (r.returncode, r.stdout[-1500:], r.stderr[-1500:])
+            return [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+        deadline, out = time.monotonic() + 40, []
+        while f.path('idle').exists() or f.path('subclean').exists() or Client_mount_state(f.path('lost')) != 'mounted':
+            assert time.monotonic() < deadline, ('the timer pass did not remove the idle worktrees and remount the lost one',
+                                                 [e for e in out if e.get('name') in ('idle', 'subclean', 'lost')])
+            out = timer_pass()
             time.sleep(0.5)
         for _ in range(4):  # more passes, every worktree now past 3.6 s: nothing else goes
             time.sleep(1)
             out = timer_pass()
         assert not [e for e in out if e.get('error')], out
         assert f.path('fresh').exists() and f.status('fresh')['health'] == 'ok', 'a recently changed worktree was reaped'
-        for n in set(names) - {'idle'}:
+        names = names + subs
+        gone = {'idle', 'subclean'}
+        for n in set(names) - gone:
             assert f.status(n)['health'] == 'ok', (n, f.status(n))
-        assert {e['name'] for e in f.chain('list')} == set(names) - {'idle'}, f.chain('list')
+        assert {e['name'] for e in f.chain('list')} == set(names) - gone, f.chain('list')
         ls = {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') != 'stale-registration'}
         assert ls['untracked']['idle'].startswith('idle-with-work') and 'untracked' in ls['untracked']['idle'], ls['untracked']
         assert 'stash' in ls['stash']['idle'] and 'durable ref' in ls['unpub']['idle'], (ls['stash'], ls['unpub'])
+        why = {n: ls[n].get('idle') or '' for n in subs[1:]}
+        assert 'ignored paths in the submodule sm' in why['subign'] and 'a stash in the submodule sm' in why['substash'] \
+            and 'a note on HEAD of the submodule sm' in why['subnote'], why
+        print('PASS: RP-3: an ignored file, a stash and a note inside a submodule keep the worktree through a full pass; '
+              'the clean one with a submodule is reaped', flush=True)
         audit = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
         assert any(a['op'] == 'remove' and a.get('reaped') == 'idle' and a['name'] == 'idle' for a in audit), audit[-5:]
         assert any(a['op'] == 'reap' and a.get('action') == 'remove-idle' and a['name'] == 'idle' for a in audit)
@@ -6356,15 +6410,42 @@ def worktree_reaper_timer(tmp):
         def stale():
             return {e['name']: e for e in map(json.loads, f.wt('ls').stdout.splitlines()) if e.get('health') == 'stale-registration'}
         assert not stale(), stale()
+        # RP-2: a worktree in a second uppers directory that is then deleted.
+        up2 = f.tmp / 'uppers2'
+        f.wt('create', 'other', env={'OVERLAYFS_PIPELINE_WT_UPPERS': str(up2)})
+        subprocess.run(['fusermount3', '-u', '-z', str(f.path('other'))], check=True)
+        shutil.rmtree(up2)
+        names = names + ('other',)
+        # RP-1: the owner's other processes cannot report a pass.
+        r = f.d.client('wtchain', '-project', 'wp', '-op', 'seen', '-uppers', str(f.uppers), '-names', 'fresh')
+        assert r.returncode == 2 and "reaper unit's only" in r.stderr, (r.returncode, r.stderr)
         time.sleep(11)
         st = stale()
-        assert set(st) == set(names) - {'idle'} and all(e['age_seconds'] > 10 and e['pinned_bytes'] > 0 for e in st.values()), st
+        assert set(st) == set(names) - gone and all(e['age_seconds'] > 10 and e['pinned_bytes'] > 0 for e in st.values()), st
         status = good(f.d.client('status'))
         line = next(l for l in status.splitlines() if l.startswith('stale_registrations='))
         assert all(f'wp/{os.getuid()}/{n} age=' in line for n in st), line
-        assert {e['name'] for e in f.chain('list')} == set(names) - {'idle'}, 'a stale registration was removed'
+        assert {e['name'] for e in f.chain('list')} == set(names) - gone, 'a stale registration was removed'
         out = timer_pass()
-        assert not stale(), (stale(), out)
+        assert set(stale()) == {'other'}, (stale(), out)
+        print('PASS: RP-2: a pass over one uppers directory leaves the deleted directory\'s registration stale', flush=True)
+        # RP-1: the owner holds its reaper lock: the pass fails, nothing is marked seen, the failure is shown.
+        lock = os.open(f.uppers / '.reaper.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            time.sleep(11)
+            out = timer_pass(env={'WT_REAPER_LOCK_WAIT': '1'}, ok=False)
+            st = stale()
+            assert set(st) == set(names) - gone, (st, out)
+            assert all('owner pass failed' in st[n]['pass'] and str(os.getpid()) in st[n]['pass'] for n in set(st) - {'other'}), st
+            line = next(l for l in good(f.d.client('status')).splitlines() if l.startswith('stale_registrations='))
+            assert f'wp/{os.getuid()}/fresh age=' in line and 'owner pass failed' in line, line
+        finally:
+            os.close(lock)
+        out = timer_pass()
+        assert set(stale()) == {'other'}, (stale(), out)
+        print('PASS: RP-1: `seen` from outside the reaper unit is refused; a pass blocked by the owner\'s lock marks '
+              'nothing seen and is listed as owner pass failed with the holder pid', flush=True)
         print('PASS: registrations unseen for 2 periods are listed as stale-registration (ls, status), kept, and cleared by a pass', flush=True)
         # Default 24 h; 0 keeps it off.
         (f.tmp / 'wq.yml').write_text(wt_yml('wq', f.root).replace('w-{name}-src', 'q-{name}-src'))

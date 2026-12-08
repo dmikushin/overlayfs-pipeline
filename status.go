@@ -124,7 +124,7 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 // staleRegistrations lists, for every project with a worktree section, the
 // registrations no reaper pass of their owner has seen for 2 reaper periods
 // (worktree.py stale_registrations): "project/uid/name age=Ns layers=N
-// pinned_bytes=B", comma-separated. Reported only; nothing is removed.
+// pinned_bytes=B [pass="owner pass failed: ..."]", comma-separated. Reported only; nothing is removed.
 func staleRegistrations(cfg *Config) string {
 	names, err := projectNames(cfg)
 	if err != nil || cfg.WorktreeLayers == "" {
@@ -153,9 +153,14 @@ func staleRegistrations(cfg *Config) string {
 				AgeSeconds  int64  `json:"age_seconds"`
 				Layers      int    `json:"layers"`
 				PinnedBytes int64  `json:"pinned_bytes"`
+				Pass        string `json:"pass"`
 			}
 			if json.Unmarshal([]byte(line), &e) == nil && e.Name != "" {
-				out = append(out, fmt.Sprintf("%s/%d/%s age=%ds layers=%d pinned_bytes=%d", name, e.UID, e.Name, e.AgeSeconds, e.Layers, e.PinnedBytes))
+				entry := fmt.Sprintf("%s/%d/%s age=%ds layers=%d pinned_bytes=%d", name, e.UID, e.Name, e.AgeSeconds, e.Layers, e.PinnedBytes)
+				if e.Pass != "" {
+					entry += fmt.Sprintf(" pass=%q", e.Pass)
+				}
+				out = append(out, entry)
 			}
 		}
 	}

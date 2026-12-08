@@ -156,7 +156,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge bool
 	var protect stringList
 	var speculation, queueMax int
-	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry, wtUppers string
+	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
@@ -171,7 +171,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtEvent, "event", "", "op event: the client event to record (trash-evicted)")
 			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes")
 			flags.StringVar(&wtEntry, "entry", "", "op event: the trash entry")
-			flags.StringVar(&wtUppers, "uppers", "", "op ensure with -name: the caller's uppers directory, where the daemon's reaper runs its reap")
+			flags.StringVar(&wtUppers, "uppers", "", "op ensure with -name: the caller's uppers directory (its reaper pass reports it with op seen); op seen: the directory the pass covered")
+			flags.StringVar(&wtNames, "names", "", "op seen: comma-separated worktree names the reaper pass found in -uppers")
+			flags.StringVar(&wtFailed, "failed", "", "op seen: why the reaper pass failed (nothing is marked seen)")
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 		case "land":
 			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
@@ -259,7 +261,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
-		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, wtEvent, wtBytes, wtEntry, wtUppers)
+		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed)
 	case "land", "exec", "project":
 		return projectCommand(ctx, cfg, command, projectFlag, tarOut, execCommit, objectsFD, modulesFD, positional)
 	case "up":

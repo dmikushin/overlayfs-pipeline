@@ -38,7 +38,7 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|seen|stale)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|rechain|switch|event|seen|stale)$`) // seen: the reaper unit's only (daemon.go)
 	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
@@ -47,6 +47,10 @@ var (
 	// An absolute path without control characters or "..": where the
 	// owner's reaper timer finds this worktree's upper.
 	uppersPath = regexp.MustCompile(`^(/[^/\x00-\x1f]+)+$`)
+	// op seen: the worktree names an owner pass found in -uppers, and why
+	// the pass failed (then nothing is marked seen).
+	seenNames   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(,[A-Za-z0-9][A-Za-z0-9._-]{0,63})*$`) // bounded by the 64 KiB request
+	seenFailure = regexp.MustCompile(`^[ -~]{1,512}$`)
 )
 
 func worktreeScript() (string, error) {
@@ -76,7 +80,7 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry, uppers string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, event, bytes, entry, uppers, names, failed string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
@@ -102,6 +106,12 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply bool, even
 	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers)
 	if err != nil {
 		return err
+	}
+	if names != "" {
+		cmd.Args = append(cmd.Args, "--names", names)
+	}
+	if failed != "" {
+		cmd.Args = append(cmd.Args, "--failed", failed)
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", cmd.Env[len(cmd.Env)-1])

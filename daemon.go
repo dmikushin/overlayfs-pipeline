@@ -120,7 +120,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry, "uppers": uppersPath}, needs: []string{"project", "op"}},
+		"entry": trashEntry, "uppers": uppersPath, "names": seenNames, "failed": seenFailure}, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -542,6 +542,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 	// An up request's declared mounts are checked here, outside any request
 	// namespace, where root's ownership is visible as uid 0 (inside, every
 	// unmapped owner looks the same): the child then reads the same bytes.
+	// `wtchain -op seen` clears a registration's stale-registration report:
+	// only the owner's reaper pass may send it, told apart from the owner's
+	// other processes (same uid) by its cgroup, the root-owned reaper unit's
+	// (reaper.go, reaperPassPeer).
+	if req.Argv[0] == "wtchain" && flagValue(req.Argv[1:], "op") == "seen" {
+		if err := reaperPassPeer(cfg, cred); err != nil {
+			log.Warn("client request refused", "argv", req.Argv, "error", err)
+			reply(controlReply{Exit: exitUsage, Error: err.Error()})
+			return
+		}
+	}
 	if req.Argv[0] == "up" && len(files) > 3 {
 		if err := strictMountOwners(cfg, files); err != nil {
 			log.Warn("client request refused", "argv", req.Argv, "error", err)
