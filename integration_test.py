@@ -1184,10 +1184,14 @@ def compose_land(tmp):
 
     tip = f.main()
     good(f.p.build('true', '-generation', f.snap(tip), '-commit', 'p.unpublished'))
-    held = subprocess.run([binary, 'pin', '-config', f.p.config, 'p.unpublished', '--', binary, 'sweep', '-config', f.p.config, '-apply'],
+    # The names are read while the pin is held: once it ends, the daemon's
+    # background maintenance (breakdown) may sweep the snapshot at any time.
+    held = subprocess.run([binary, 'pin', '-config', f.p.config, 'p.unpublished', '--', 'sh', '-ec',
+                           f'"$0" sweep -config {shlex.quote(str(f.p.config))} -apply >&2; "$0" list -config {shlex.quote(str(f.p.config))}', binary],
                           env=f.p.env, text=True, capture_output=True)
     good(held)
-    assert 'p.unpublished' in f.p.names() and f.snap(tip) in f.p.names()
+    names = {line.split('\t')[0] for line in held.stdout.splitlines()}
+    assert 'p.unpublished' in names and f.snap(tip) in names, (held.stderr[-1500:], names)
     good(f.p.cli('sweep', '-apply'))
     assert 'p.unpublished' not in f.p.names() and f.snap(tip) in f.p.names(), f.p.names()
     f.p.consistent_with(f.d.err)
