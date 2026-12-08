@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh [--activate] [--tool NAME]... PREFIX -- install the committed
 # state of this repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,overlay-land.sh,worktree.py,SHA256SUMS}, plus each
+# {build-snapshotter,overlay-land.sh,worktree.py,worktree_holders.py,SHA256SUMS}, plus each
 # optional tool named (`--tool nmcensus`: nmcensus.sh and nmcensus.py, a
 # link census of a project's build tree; not part of the engine);
 # --activate then verifies the release against its SHA256SUMS and points
@@ -44,7 +44,7 @@ prefix=$1
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")
+files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py "${tools[@]}")
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 

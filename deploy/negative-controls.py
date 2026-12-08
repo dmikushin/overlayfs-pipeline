@@ -198,9 +198,8 @@ MUTANTS = {
     'wt_no_worktree_lock': ('worktree.py', "'--detach', '--lock', '--reason', LOCK_REASON, wt, base)", "'--detach', wt, base)", ['worktree_lifecycle', 'review3_prune_race']),
     'wt_remove_ignores_dirty': ('worktree.py', "            if dirty:\n                raise WtError(f'{wt} has uncommitted changes", "            if False:\n                raise WtError(f'{wt} has uncommitted changes", ['worktree_lifecycle']),
     'wt_remove_ignores_unlanded': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = ''\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
-    'wt_remove_ignores_holders': ('worktree.py', "            held = self.holders(wt)\n            if held:", "            held = self.holders(wt)\n            if False:", ['worktree_lifecycle']),
-    'wt_no_lazy_detach': ('worktree.py', "            p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)\n            if p.returncode:\n                raise WtError(f'unmount of {wt} failed ({p.returncode})",
-                          "            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n            if p.returncode:\n                raise WtError(f'unmount of {wt} failed ({p.returncode})", ['worktree_lifecycle']),
+    'wt_remove_ignores_holders': ('worktree.py', "        held = self.in_use(wt, upper, dev)\n        if held:", "        held = self.in_use(wt, upper, dev)\n        if False:", ['worktree_lifecycle']),
+    'wt_no_lazy_detach': ('worktree.py', "                p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)\n                if p.returncode:\n                    raise WtError(f'unmount of {wt} failed: {p.stderr.strip()}')\n            if pidfd is None:", "                p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n                if p.returncode:\n                    raise WtError(f'unmount of {wt} failed: {p.stderr.strip()}')\n            if pidfd is None:", ['worktree_lifecycle', 'holders_cross_ns']),
     'wt_recover_ignores_orphan': ('worktree.py', "        if admin is None:\n            raise WtError(f'{wt} has no git registration", "        if False:\n            raise WtError(f'{wt} has no git registration", ['worktree_lifecycle']),
     'wt_selftest_subdir_only': ('worktree.py', "for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):", "for d in (os.path.join(root, 'm/d'),):", ['worktree_lifecycle']),
     'wt_no_squash': ('worktree.py', "    if squash:\n", "    if False:\n", ['worktree_squash_foreign_lower']),
@@ -212,7 +211,7 @@ MUTANTS = {
     'wt_no_opaque': ('worktree.py', '            touch(p, OPAQUE)\n', '', ['worktree_chain_depth']),
     'wt_verifier_merges_through_files': ('worktree.py', "                    else:\n                        seen[n][3] = True  # a non-directory below ends the merge", "                    else:\n                        pass", ['worktree_chain_depth']),
     'wt_import_no_manifest_check': ('worktree.py', "        if diff:\n            raise WtError(f'new view differs from", "        if False:\n            raise WtError(f'new view differs from", ['worktree_import']),
-    'wt_import_ignores_holders': ('worktree.py', '            held = self.holders_any_ns(wt)\n            if held:\n                raise Refusal(f\'{wt} is in use by {", ".join(held)}; stop it first\')\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, \'detaching\')', "            held = self.holders_any_ns(wt)\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", ['worktree_import']),
+    'wt_import_ignores_holders': ('worktree.py', '            held = self.in_use(wt)\n            if held:\n                raise Refusal(f\'{wt} is in use by {", ".join(held)}; stop it first\')\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, \'detaching\')', "            held = self.in_use(wt)\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", ['worktree_import']),
     'wt_import_no_restore': ('worktree.py', "            if self.mount_state(wt) == 'absent':\n                self.clear_mountpoint(j, wt)\n                self.mount_legacy(j, wt)", '            pass', ['worktree_import']),
     'wt_import_no_lock_before_swap': ('worktree.py', "            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", "            self.phase(j, 'detaching')", ['worktree_import']),
     'wt_import_no_wait_old_daemon': ('worktree.py', '            self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)', "            subprocess.run(['fusermount3', '-u', '-z', wt])", ['worktree_import']),
@@ -387,7 +386,7 @@ MUTANTS = {
     'b1b_upper_remembered_ino': ('third_party/fuse-overlayfs/src/overlay.rs', "            } else {\n                st.st_ino = private_upper_ino(real_ino, real_dev, self.ino_passthrough) as _;\n            }", "            } else {\n                let _ = (real_ino, real_dev, private_upper_ino);\n            }", ['review_p2_private_links']),
     'r4_mark_temp_kept': ('worktree.py', "            for n in temps:\n                os.remove(os.path.join(self.root, n))\n", "", ['review_store_kill_points']),
     # Part 3 (glm audit): optional nmcensus, deny-list.
-    'p3_nmcensus_always': ('install.sh', 'files=(build-snapshotter overlay-land.sh worktree.py "${tools[@]}")', 'files=(build-snapshotter overlay-land.sh worktree.py nmcensus.sh nmcensus.py "${tools[@]}")', ['review_r9_release_manifest']),
+    'p3_nmcensus_always': ('install.sh', 'files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py "${tools[@]}")', 'files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py nmcensus.sh nmcensus.py "${tools[@]}")', ['review_r9_release_manifest']),
     'p3_engine_names_ninja': ('worktree.py', "def proc_start(pid):\n", "# a ninja build tree\ndef proc_start(pid):\n", ['engine_has_no_project_identifiers']),
     # gpt on a5c8978: P1 the mark of a refused build, P2 a write racing the flush.
     'p1_mark_kept_on_refusal': ('worktree.py', "        if not getattr(self, '_marked', False):\n            return\n        self._marked = False\n", "        if not getattr(self, '_marked', False) or sys.exc_info()[0] is not None:\n            return\n        self._marked = False\n", ['review_p1_refused_build_unmarked']),
@@ -424,6 +423,13 @@ MUTANTS = {
     'holders_remove_unchecked': ('worktree.py', "        held, copies = self.ns_holders(wt, upper, dev, peers)\n        if held:", "        held, copies = self.ns_holders(wt, upper, dev, peers)\n        if False:", ['holders_cross_ns']),
     'holders_foreign_copy_ignored': ('worktree.py', "                    if not tags & peers:", "                    if False:", ['holders_cross_ns']),
     'holders_foreign_process_ignored': ('worktree.py', "            under = roots.get(ns, []) + [upper_dir]", "            under = ([wt] if ns == own else []) + [upper_dir]", ['holders_cross_ns']),
+    # redteam-concurrency finding 3: a process USING the worktree in any mount namespace blocks deleting its upper.
+    'holders_remove_unchecked': ('worktree.py', "        held = self.in_use(wt, upper, dev)\n        if held:", "        held = self.in_use(wt, upper, dev)\n        if False:", ['holders_cross_ns']),
+    'holders_own_ns_only': ('worktree_holders.py', "            roots = roots_of[ns] + ([wt] if ns == own else [])", "            roots = ([wt] if ns == own else [])", ['holders_cross_ns']),
+    'holders_maps_ignored': ('worktree_holders.py', "            with open(f'{base}/maps') as f:\n                links += [l.split(None, 5)[5].rstrip('\\n') for l in f if len(l.split(None, 5)) == 6]\n", "", ['holders_cross_ns']),
+    'holders_idle_daemon_kept': ('worktree.py', "            signal.pidfd_send_signal(pidfd, signal.SIGTERM)\n", "", ['holders_cross_ns']),
+    'holders_reap_unchecked': ('worktree.py', "            raise WtError(f'not removed: in use by {\", \".join(held)}')\n        if was_mounted:", "            pass\n        if was_mounted:", ['holders_cross_ns']),
+    'holders_unimport_unchecked': ('worktree.py', "            held = self.in_use(wt, self.upper_dir(name), dev)\n            if held:", "            held = self.in_use(wt, self.upper_dir(name), dev)\n            if False:", ['holders_cross_ns']),
 }
 
 

@@ -43,6 +43,7 @@ import json
 import os
 import re
 import select
+import signal
 import shutil
 import stat
 import subprocess
@@ -50,6 +51,8 @@ import sys
 import tarfile
 import tempfile
 import time
+
+import worktree_holders  # installed next to this script
 
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 # `git worktree lock` makes `git worktree remove --force` (single force) and
@@ -1579,22 +1582,6 @@ class Client:
                  trash=f'{upper_dir}/trash', trash_max=int(self.info.get('trash_max_bytes') or 1 << 30))
 
     @staticmethod
-    def holders_any_ns(path):
-        """Processes in ANY mount namespace whose cwd, root or fds lie under PATH."""
-        found, prefix = [], path + '/'
-        for pid in filter(str.isdigit, os.listdir('/proc')):
-            base = f'/proc/{pid}'
-            try:
-                links = [os.readlink(f'{base}/cwd'), os.readlink(f'{base}/root')]
-                links += [os.readlink(f'{base}/fd/{fd}') for fd in os.listdir(f'{base}/fd')]
-                comm = open(f'{base}/comm').read().strip()
-            except OSError:
-                continue
-            if any(l == path or l.startswith(prefix) for l in links):
-                found.append(f'{pid}:{comm}')
-        return found
-
-    @staticmethod
     def copies_elsewhere(wt):
         """Pids (one per foreign mount namespace) whose namespace mounts WT.
         A namespace of another uid (its ns link is unreadable) is identified
@@ -1624,103 +1611,51 @@ class Client:
 
     @staticmethod
     def mount_of(wt):
-        """(st_dev 'major:minor', peer group ids) of the mount at WT in this
-        mount namespace, or (None, set()) when nothing is mounted there."""
+        """st_dev 'major:minor' of the mount at WT in this mount namespace, or
+        None when nothing is mounted there."""
         with open('/proc/self/mountinfo') as f:
             lines = [l.split() for l in f]
-        for l in reversed(lines):  # the topmost mount at WT
-            if l[4] == wt:
-                opt = l[6:l.index('-')]
-                return l[2], {o.split(':', 1)[1] for o in opt if o.startswith('shared:')}
-        return None, set()
+        return next((l[2] for l in reversed(lines) if l[4] == wt), None)  # the topmost mount at WT
 
-    def ns_holders(self, wt, upper_dir, dev=None, peers=frozenset()):
-        """Everything, in ANY mount namespace, that can still reach the
-        worktree WT or its upper UPPER_DIR once WT is lazily detached here
-        (redteam-concurrency finding 3: remove looked only in its own
-        namespace, then deleted the upper under a foreign copy).
-
-        - a mount of the same FUSE file system (st_dev DEV, or at WT) in a
-          foreign namespace that our detach does not reach: not a peer or
-          slave of our mount's peer groups PEERS;
-        - a process (any namespace, the FUSE daemon excepted) whose cwd,
-          root or fd lies under WT, under one of its foreign copies, or
-          under UPPER_DIR.
-        Returns ('pid:comm (reason)' strings, empty when nothing holds it;
-        the mountpoints of the file system's copies, for confirm_released)."""
+    def in_use(self, wt, upper_dir=None, dev=None):
+        """Processes using the worktree WT (or holding files under UPPER_DIR)
+        in any mount namespace, its FUSE daemon excepted: worktree_holders."""
         if dev is None:
-            dev, peers = self.mount_of(wt)
-        own = os.readlink('/proc/self/ns/mnt')
-        daemon = self.daemon_of(wt)
-        found, roots, seen = [], {own: [wt]}, set()
-        pids = list(filter(str.isdigit, os.listdir('/proc')))
-        for pid in pids:
-            try:
-                try:
-                    ns = os.readlink(f'/proc/{pid}/ns/mnt')
-                except PermissionError:
-                    ns = None
-                if ns == own or (ns is not None and ns in seen):
-                    continue
-                with open(f'/proc/{pid}/mountinfo') as f:
-                    text = f.read()
-                key = ns or hashlib.sha1(text.encode()).hexdigest()
-                if key in seen:
-                    continue
-                seen.add(key)
-                for l in text.splitlines():
-                    l = l.split()
-                    if l[4] != wt and (dev is None or l[2] != dev):
-                        continue
-                    roots.setdefault(key, []).append(l[4])
-                    tags = {o.split(':', 1)[1] for o in l[6:l.index('-')] if ':' in o}
-                    if not tags & peers:
-                        owner = os.stat(f'/proc/{pid}').st_uid
-                        found.append(f'{pid} (uid {owner}): a copy of the mount at {l[4]} in its mount namespace '
-                                     'that the detach does not reach')
-            except (OSError, ValueError):
-                continue
-        for pid in pids:
-            if daemon is not None and int(pid) == daemon:
-                continue
-            base = f'/proc/{pid}'
-            try:
-                ns = os.readlink(f'{base}/ns/mnt')
-                links = [os.readlink(f'{base}/cwd'), os.readlink(f'{base}/root')]
-                links += [os.readlink(f'{base}/fd/{fd}') for fd in os.listdir(f'{base}/fd')]
-                comm = open(f'{base}/comm').read().strip()
-            except OSError:
-                continue
-            under = roots.get(ns, []) + [upper_dir]
-            if any(l == p or l.startswith(p + '/') for l in links for p in under):
-                found.append(f'{pid}:{comm}' + ('' if ns == own else ' (another mount namespace)'))
-        return found, {p for ps in roots.values() for p in ps}
+            dev = self.mount_of(wt)
+        return worktree_holders.holders(wt, upper_dir, dev, exclude=[self.daemon_of(wt)])
 
-    def confirm_released(self, wt, dev, copies):
-        """After the detach and the daemon's exit: no mount at WT, and no
-        mount of the file system DEV at one of its known COPIES mountpoints,
-        may remain in any namespace before its upper is deleted (DEV alone is
-        not proof: an anonymous device number is reused once the file system
-        is gone). Raises Refusal naming the namespaces' pids."""
-        left, seen = [], set()
-        for pid in filter(str.isdigit, os.listdir('/proc')):
-            try:
-                try:
-                    ns = os.readlink(f'/proc/{pid}/ns/mnt')
-                except PermissionError:
-                    ns = None  # another uid's namespace: read its mountinfo
-                if ns is not None and ns in seen:
-                    continue
-                seen.add(ns)
-                with open(f'/proc/{pid}/mountinfo') as f:
-                    if any(l.split()[4] == wt or (l.split()[2] == dev and l.split()[4] in copies) for l in f):
-                        left.append(int(pid))
-            except OSError:
-                continue
-        daemon = self.daemon_of(wt)
-        if left or daemon:
-            raise Refusal(f'{wt} is detached but still mounted in the mount namespaces of pids {left[:20]} '
-                          f'(daemon {daemon}); its upper is kept; `worktree remove` again once they are gone')
+    def detach_for_delete(self, wt, upper_dir, dev, settle=2, timeout=30):
+        """Detach WT and make sure its FUSE daemon is gone before UPPER_DIR is
+        deleted or moved (finding 3). The detach reaches peer and slave copies
+        in other namespaces; a private copy keeps the daemon alive. If after
+        SETTLE s the daemon still runs, nothing may be using any copy (else
+        Refusal, the upper kept): the daemon is then terminated, which makes
+        every idle copy unusable (ENOTCONN), so nothing can write the upper."""
+        pid = self.daemon_of(wt)
+        pidfd = os.pidfd_open(pid) if pid else None
+        try:
+            if self.mount_state(wt) != 'absent':
+                p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)
+                if p.returncode:
+                    raise WtError(f'unmount of {wt} failed: {p.stderr.strip()}')
+            if pidfd is None:
+                return
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            if poller.poll(int(settle * 1000)):
+                return
+            held = worktree_holders.holders(wt, upper_dir, dev, exclude=[pid])
+            if held:
+                raise Refusal(f'{wt} is detached here, but its daemon {pid} still serves a copy that is in use by '
+                              f'{", ".join(held)}; its upper {upper_dir} is kept; run the command again once they '
+                              'are gone')
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            if not poller.poll(int(timeout * 1000)):
+                raise Refusal(f'the daemon {pid} of {wt} (idle copies only) did not exit within {timeout} s of SIGTERM; '
+                              f'its upper {upper_dir} is kept')
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
 
     @staticmethod
     def daemon_of(wt):
@@ -1882,8 +1817,8 @@ class Client:
             if work:
                 raise WtError(f'{wt} holds unsaved work ({work}); save it (commit and land, or push to a durable '
                               'ref) or pass --discard')
-        dev, peers = self.mount_of(wt)
-        held, copies = self.ns_holders(wt, upper, dev, peers)
+        dev = self.mount_of(wt)
+        held = self.in_use(wt, upper, dev)
         if held:
             raise Refusal(f'{wt} is in use by {", ".join(held)}; leave it first (nothing was removed)')
         # Unlock while the registration still resolves: once unmounted, the
@@ -1896,10 +1831,8 @@ class Client:
             # (an OverlayFS build layer created while it existed) is a peer of
             # this shared mount, and a busy peer makes a plain unmount fail
             # with EBUSY although no process of this namespace holds it.
-            # The upper is deleted only once the daemon is gone and no copy of
-            # the mount remains in any namespace (finding 3).
-            self.detach_and_wait(wt)
-        self.confirm_released(wt, dev, copies)
+            # The upper is deleted only once the daemon is gone (finding 3).
+            self.detach_for_delete(wt, upper, dev)
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
         self.keep_unsaved_head(name, wt)
         self.git('worktree', 'remove', '--force', wt, check=False)
@@ -2315,18 +2248,12 @@ class Client:
         m = self.meta(name) or {}
         test_barrier(name, 'plan')  # test hook: work may appear after the plan
         was_mounted = self.mount_state(wt) != 'absent'
-        dev, peers = self.mount_of(wt)
-        held, copies = self.ns_holders(wt, upper_dir, dev, peers)
+        dev = self.mount_of(wt)
+        held = self.in_use(wt, upper_dir, dev)
         if held:
-            raise WtError(f'not removed: held by {", ".join(held)}')
+            raise WtError(f'not removed: in use by {", ".join(held)}')
         if was_mounted:
-            self.detach_and_wait(wt)
-        try:
-            self.confirm_released(wt, dev, copies)
-        except Refusal:
-            if was_mounted and self.mount_state(wt) == 'absent' and not self.daemon_of(wt):
-                self.mount(wt, m['lowers'], upper_dir)
-            raise
+            self.detach_for_delete(wt, upper_dir, dev)
         aside = f'{upper_dir}.reaping-{os.getpid()}'
         # Journaled before the move (T7, R4): a reaper killed at any point is
         # finished or undone by the next one (restore_reaping).
@@ -2604,11 +2531,11 @@ class Client:
         elif rec['mount'] in ('stale', 'absent') and rec['registered']:
             action = 'remount'
         elif rec.get('idle') == 'idle: reapable':
-            held = self.holders_any_ns(wt)
+            held = self.in_use(wt, self.upper_dir(name))
             action = 'remove-idle' if not held else None
             if held:
                 rec['idle'] = f'idle but held by {", ".join(held)}'
-        if action is None and health == 'ok' and not self.holders_any_ns(wt):
+        if action is None and health == 'ok' and not self.in_use(wt, self.upper_dir(name)):
             action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
         entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
         if rec.get('damaged'):
@@ -2762,7 +2689,7 @@ class Client:
             raise WtError(f'{wt} is not mounted; use worktree recover {name}')
         if self.registration(wt)[0] is None:
             raise WtError(f'{wt} has no git registration; worktree remove --discard {name}')
-        held = self.holders_any_ns(wt)
+        held = self.in_use(wt, self.upper_dir(name))
         if held:
             raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
         if rechain:
@@ -3457,14 +3384,12 @@ class Client:
                 self.mount_legacy(j, wt)
         for d in ('.verify', '.frozen', '.final'):
             mp = self.upper_dir(name) + d
-            dev, peers = self.mount_of(mp)
-            held, copies = self.ns_holders(mp, self.upper_dir(name), dev, peers)
+            dev = self.mount_of(mp)
+            held = self.in_use(mp, self.upper_dir(name), dev)
             if held:
-                raise Refusal(f'{name}: the new upper {self.upper_dir(name)} is held by {", ".join(held)}; '
+                raise Refusal(f'{name}: the new upper {self.upper_dir(name)} is in use by {", ".join(held)}; '
                               f'it is kept; run `worktree recover {name}` once they are gone')
-            if self.mount_state(mp) != 'absent':
-                self.detach_and_wait(mp)
-            self.confirm_released(mp, dev, copies)
+            self.detach_for_delete(mp, self.upper_dir(name), dev)
             if os.path.isdir(mp) and not os.listdir(mp):
                 os.rmdir(mp)
         shutil.rmtree(self.upper_dir(name), ignore_errors=True)
@@ -3620,7 +3545,7 @@ class Client:
             # (2) Freeze: no process may hold the worktree (liveness only: a
             # holder the scan cannot see changes nothing below); the
             # registration is locked; detach and wait for the old daemon.
-            held = self.holders_any_ns(wt)
+            held = self.in_use(wt)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
             if not self.registration(wt)[1]:
@@ -3767,15 +3692,15 @@ class Client:
             if j.get('confirmed'):
                 raise WtError(f'{name}: the import was confirmed; the old layers may be gone')
             wt = j['worktree']
-            held = self.ns_holders(wt, self.upper_dir(name))[0]
+            dev = self.mount_of(wt)
+            held = self.in_use(wt, self.upper_dir(name), dev)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; stop it first')
             if not self.registration(wt)[1]:
                 self.lock_worktree(wt)
             j['unimport_discard_new'] = discard_new
             self.phase(j, 'unimporting')
-            if self.mount_state(wt) != 'absent':
-                self.detach_and_wait(wt, timeout=detach_timeout)
+            self.detach_for_delete(wt, self.upper_dir(name), dev, timeout=detach_timeout)
             self.phase(j, 'unimport-frozen')
             return self.unimport_finish(j)
         finally:
@@ -3800,6 +3725,10 @@ class Client:
         imported = os.path.join(os.path.dirname(j['old_upper']), 'meta.imported.json')
         if os.path.exists(imported):
             os.rename(imported, os.path.join(os.path.dirname(j['old_upper']), 'meta.json'))
+        held = self.in_use(upper_dir, upper_dir)  # recover reaches here too (finding 3)
+        if held:
+            raise Refusal(f'{upper_dir} is in use by {", ".join(held)}; it stays in place; run `worktree recover {name}` '
+                          'once they are gone')
         if os.path.isdir(upper_dir):
             kept = f'{upper_dir}.unimported-{datetime.datetime.now():%Y%m%d-%H%M%S}'
             os.rename(upper_dir, kept)

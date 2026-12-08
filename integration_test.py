@@ -731,7 +731,8 @@ def release_dir(tmp):
     release = Path(tmp) / 'release'
     release.mkdir()
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'overlay-land.sh', here / 'nmcensus.sh', here / 'nmcensus.py', here / 'worktree.py'):
+    for src in (binary, here / 'overlay-land.sh', here / 'nmcensus.sh', here / 'nmcensus.py', here / 'worktree.py',
+                here / 'worktree_holders.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     return release / binary.name
@@ -4165,42 +4166,106 @@ def worktree_project_file(tmp):
     f.finish()
 
 
+def foreign_holder(prop, script):
+    """A process in a new mount namespace (user namespace + `unshare -m
+    --propagation PROP`) running SCRIPT; returned once it is running `sleep`."""
+    p = subprocess.Popen(['unshare', '-rm', '--propagation', prop, 'sh', '-c', script])
+    wait_for(lambda: os.readlink(f'/proc/{p.pid}/exe').endswith('sleep'), 'the foreign holder did not start', 10)
+    return p
+
+
+def foreign_write(holder, path):
+    return subprocess.run(['nsenter', '-t', str(holder.pid), '-U', '-m', '--preserve-credentials', 'sh', '-c',
+                           f'echo x > {path}'], capture_output=True, text=True)
+
+
 @scenario
 def holders_cross_ns(tmp):
-    """redteam-concurrency finding 3: remove refuses, naming the pid, while another mount namespace holds a copy of the worktree's mount (busy peer, or a private copy the detach cannot reach); succeeds once it is gone; a plain remove still works."""
-    f = WorktreeFixture(tmp)
-    holder = None
+    """redteam-concurrency finding 3: a process USING the worktree in another mount namespace (cwd through a peer copy, cwd or a memory map through a private copy) refuses remove, reap and unimport naming its pid, the upper kept; an idle copy refuses nothing and is left unusable; a plain remove still works."""
+    f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n')
+    holders = []
     try:
-        for kind, prop, script in (('busy-peer', 'unchanged', 'cd {wt} && exec sleep 600'),
-                                   ('private-copy', 'private', 'exec sleep 600')):
+        # libc mmap, not Python's (which keeps a dup of the fd): only the map remains.
+        mmap_py = ("import ctypes, os, time; c = ctypes.CDLL(None); c.mmap.restype = ctypes.c_void_p; "
+                   "fd = os.open('m.bin', os.O_RDWR); "
+                   "c.mmap(None, 4096, 3, 1, fd, ctypes.c_long(0)); os.close(fd); os.chdir('/'); time.sleep(600)")
+        for kind, prop, script in (('peer-cwd', 'unchanged', 'cd {wt} && exec sleep 600'),
+                                   ('private-cwd', 'private', 'cd {wt} && exec sleep 600'),
+                                   ('private-mmap', 'private', 'cd {wt} && exec python3 -c "{py}"')):
             name = 'h' + kind.replace('-', '')
             f.wt('create', name)
             wt = f.path(name)
-            holder = subprocess.Popen(['unshare', '-rm', '--propagation', prop, 'sh', '-c', script.format(wt=wt)])
-            wait_for(lambda: str(wt) in open(f'/proc/{holder.pid}/mountinfo').read()
-                     and os.readlink(f'/proc/{holder.pid}/exe').endswith('sleep'), 'the holder did not start', 10)
+            (wt / 'm.bin').write_bytes(b'0' * 4096)
+            h = subprocess.Popen(['unshare', '-rm', '--propagation', prop, 'sh', '-c', script.format(wt=wt, py=mmap_py)])
+            holders.append(h)
+            wait_for(lambda: any(str(wt) in l and 'm.bin' in l for l in open(f'/proc/{h.pid}/maps'))
+                     and os.readlink(f'/proc/{h.pid}/cwd') == '/' if kind == 'private-mmap' else os.readlink(f'/proc/{h.pid}/exe').endswith('sleep'),
+                     'the foreign holder did not start', 10)
+            if kind == 'private-mmap':
+                assert os.readlink(f'/proc/{h.pid}/cwd') == '/' and not any(
+                    'm.bin' in os.readlink(f'/proc/{h.pid}/fd/{fd}') for fd in os.listdir(f'/proc/{h.pid}/fd'))
             r = f.wt('remove', name, '--discard', check=False)
-            assert r.returncode == 75 and str(holder.pid) in r.stderr, (kind, r.returncode, r.stderr[-500:])
+            assert r.returncode == 75 and f'{h.pid}:' in r.stderr, (kind, r.returncode, r.stderr[-500:])
             assert (f.uppers / name / 'upper').is_dir(), f'{kind}: the upper was deleted although refused'
             assert Client_mount_state(wt) == 'mounted', f'{kind}: a refused remove left {wt} unmounted'
-            # The foreign copy writes through the live daemon into the kept upper.
-            w = subprocess.run(['nsenter', '-t', str(holder.pid), '-U', '-m', '--preserve-credentials', 'sh', '-c',
-                                f'echo x > {wt}/held.txt'], capture_output=True, text=True)
+            w = foreign_write(h, f'{wt}/held.txt')
             assert w.returncode == 0 and (f.uppers / name / 'upper/held.txt').exists(), (kind, w.stderr)
-            holder.kill()
-            holder.wait()
-            holder = None
+            h.kill()
+            h.wait()
+            holders.remove(h)
             f.wt('remove', name, '--discard')
             assert not os.path.exists(wt) and not (f.uppers / name).exists(), f'{kind}: not removed after the holder left'
-            print(f'PASS: {kind}: remove refused naming the holder pid, upper kept; removed once it was gone', flush=True)
+            print(f'PASS: {kind}: remove refused naming the holder pid, upper kept and written through; removed once it was gone', flush=True)
+        # An idle private copy: not a user. remove succeeds while it lives, and
+        # the copy can no longer reach anything (its daemon is gone).
+        f.wt('create', 'hidle')
+        wt = f.path('hidle')
+        h = foreign_holder('private', 'exec sleep 600')
+        holders.append(h)
+        assert str(wt) in open(f'/proc/{h.pid}/mountinfo').read()
+        f.wt('remove', 'hidle', '--discard')
+        assert not (f.uppers / 'hidle').exists() and h.poll() is None
+        w = foreign_write(h, f'{wt}/late.txt')
+        assert w.returncode != 0, 'the idle copy still writes after remove'
+        print(f'PASS: an idle private copy does not block remove; afterwards it cannot write ({w.stderr.strip()[-80:]})', flush=True)
         f.wt('create', 'hplain')
         f.wt('remove', 'hplain')
         assert not os.path.exists(f.path('hplain')) and not (f.uppers / 'hplain').exists()
         print('PASS: a single-namespace remove still removes', flush=True)
+        # The reaper's freeze: an idle-reapable worktree used from another namespace stays.
+        f.wt('create', 'hreap')
+        wt = f.path('hreap')
+        h = foreign_holder('private', f'cd {wt} && exec sleep 600')
+        holders.append(h)
+        time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
+        done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+        assert done['hreap'].get('result') != 'removed' and f'{h.pid}:' in json.dumps(done['hreap']), done['hreap']
+        assert (f.uppers / 'hreap' / 'upper').is_dir() and Client_mount_state(wt) == 'mounted', done['hreap']
+        h.kill()
+        h.wait()
+        holders.remove(h)
+        done = {e['name']: e for e in map(json.loads, f.wt('reap', '--apply', check=False).stdout.splitlines())}
+        assert done['hreap'].get('result') == 'removed' and not (f.uppers / 'hreap').exists(), done['hreap']
+        print('PASS: reap keeps an idle worktree used from another namespace (naming the pid); removes it once unused', flush=True)
+        # unimport: the same check before the new upper is moved aside.
+        cfg, legacy = legacy_fixture(f)
+        m1 = legacy_m(f, legacy, 'm1')
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        h = foreign_holder('private', f'cd {m1} && exec sleep 600')
+        holders.append(h)
+        r = f.wt('unimport', 'm1', check=False)
+        assert r.returncode != 0 and f'{h.pid}:sleep' in r.stdout + r.stderr, (r.returncode, r.stdout[-300:], r.stderr[-300:])
+        assert journal_phase(f, 'm1') == 'committed' and Client_mount_state(m1) == 'mounted'
+        h.kill()
+        h.wait()
+        holders.remove(h)
+        f.wt('unimport', 'm1')
+        assert journal_phase(f, 'm1') == 'unimported'
+        print('PASS: unimport refuses while the worktree is used from another namespace (naming the pid); proceeds once unused', flush=True)
     finally:
-        if holder is not None:
-            holder.kill()
-            holder.wait()
+        for h in holders:
+            h.kill()
+            h.wait()
         f.finish()
 
 
