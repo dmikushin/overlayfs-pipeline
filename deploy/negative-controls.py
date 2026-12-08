@@ -863,7 +863,6 @@ SETUP_SIGNATURES = (
     r'third_party/fuse-overlayfs has local changes',
     r'no cargo for user',
     r'is not a test build',
-    r'fuse-overlayfs binary \S+ not found',
     r'needs passwordless sudo',
 )
 
@@ -934,6 +933,11 @@ def run(name, work, src, binary_dir):
             if build.returncode:
                 return name, 'ERROR', f'fork build failed, see {log}'
             fuse = target / 'release/fuse-overlayfs'
+        if not fuse.is_file():
+            # The harness's FUSE binary (a missing FUSE binary inside a
+            # scenario can be the mechanism under test, so it is no signature).
+            STOP.set()
+            return name, 'ERROR', f'setup: the fork binary {fuse} for the scenarios is missing'
         tenv = dict(os.environ, WT_TEST_FUSE=str(fuse))
         failed = []
         for scenario in scenarios:
