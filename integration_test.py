@@ -7884,8 +7884,7 @@ def worktree_reaper_timer(tmp):
         started = time.monotonic()
         while 'other' not in stale():
             assert time.monotonic() - started < 30, ('no stale-registration for the gone worktree', ls_lines())
-            forge()
-            timer_pass()
+            forge()  # forged reports only: the owner's pass (below) would end the registration
             time.sleep(1)
         assert time.monotonic() - started > 10, 'stale before 2 periods'
         st = stale()
@@ -7914,6 +7913,13 @@ def worktree_reaper_timer(tmp):
         timer_pass()
         assert not owner_pass()['failed'], owner_pass()
         print('PASS: a pass blocked by the owner\'s lock is listed as failed with the holder pid; the next one clears it', flush=True)
+        # The owner's pass proved the upper gone (chains L3, coordinator's ruling): the registration is ended
+        # and recorded as worktree-lost; ls lists it once more as lost from the service's list, not stale.
+        assert 'other' not in {e['name'] for e in f.chain('list')}, f.chain('list')
+        assert 'other' not in stale(), stale()
+        lost = [e for e in ls_lines() if e.get('name') == 'other']
+        assert len(lost) == 1 and lost[0]['health'].startswith('lost (') and lost[0].get('registered') is False, lost
+        print('PASS: after the owner\'s pass the gone worktree is unregistered and listed once as lost', flush=True)
         # Default 24 h; 0 keeps it off.
         (f.tmp / 'wq.yml').write_text(wt_yml('wq', f.root).replace('w-{name}-src', 'q-{name}-src'))
         good(f.d.client('up', '-f', str(f.tmp / 'wq.yml'), '--source', str(f.user)))

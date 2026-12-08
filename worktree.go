@@ -46,6 +46,9 @@ var (
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
+	// eventEntry: a trash entry, or "unregistered" with worktree-lost (the
+	// owner's pass ended the registration: the service lists it as lost).
+	eventEntry = regexp.MustCompile(`^([0-9]{1,24}-[0-9]{1,10}|unregistered)$`)
 	// An absolute path without control characters or "..": where the
 	// owner's reaper timer finds this worktree's upper.
 	uppersPath = regexp.MustCompile(`^(/[^/\x00-\x1f]+)+$`)
@@ -168,6 +171,14 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 		uid := os.Getenv(peerUIDEnv)
 		logger.Info("worktree client event", "project", name, "peer_uid", uid, "name", wtName, "event", event,
 			"entry", entry, "bytes", bytes)
+		if event == "worktree-lost" && entry == "unregistered" {
+			// The service's list of lost worktrees (lossrecord's loss record
+			// extended to worktrees): `worktree ls` lists each once its
+			// registration is gone; kept 30 days.
+			if err := recordWorktreeLost(cfg, name, uid, wtName); err != nil {
+				return fmt.Errorf("wtchain: record the lost worktree %s: %w", wtName, err)
+			}
+		}
 		if event != "trash-bytes" {
 			return nil
 		}
@@ -263,7 +274,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
 		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
 		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
-		"WTP_STORE_LOSSES_FILE="+lossJournalPath(cfg), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
+		"WTP_STORE_LOSSES_FILE="+lossJournalPath(cfg), "WTP_WORKTREES_LOST_FILE="+worktreesLostPath(cfg), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
 		// Test builds only: the free space worktree admission and import
 		// planning see (always empty in a release).
 		"WTP_TEST_FREE_BYTES="+testHookFile(cfg, "FREE_BYTES"),

@@ -746,6 +746,7 @@ class Chain:
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self.store_losses = read_loss_times(env.get('WTP_STORE_LOSSES_FILE') or '')
+        self.worktrees_lost_file = env.get('WTP_WORKTREES_LOST_FILE') or ''
         self.reap_interval = int(env.get('WTP_REAP_INTERVAL') or 60)
         self.peer_pid = int(env.get('WTP_PEER_PID') or 0) or None
         try:
@@ -1457,9 +1458,26 @@ class Chain:
                  'idle_reap_hours': self.idle_reap_hours, 'durable_refs': self.durable_refs,
                  'trash_hours': self.trash_hours, 'trash_max_bytes': self.trash_max_bytes,
                  'store_losses': self.store_losses, 'project_state': self.project_state,
-                 'test_free_bytes': self.test_free_bytes,
+                 'test_free_bytes': self.test_free_bytes, 'worktrees_lost': self.worktrees_lost(),
                  'private_repo': self.private, 'shadow_max_bytes': self.shadow_max_bytes,
                  'trash_bytes': {k: e['trash_bytes'] for k, e in self.registry().items() if 'trash_bytes' in e}}]
+
+    def worktrees_lost(self):
+        """The caller's entries of this project in the service's list of lost
+        worktrees (storeloss.go recordWorktreeLost): [{name, time}]."""
+        out = []
+        try:
+            lines = open(self.worktrees_lost_file).read().splitlines() if self.worktrees_lost_file else []
+        except OSError:
+            return out
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get('project') == self.project and str(e.get('uid')) == str(self.uid):
+                out.append({'name': e.get('name'), 'time': e.get('time')})
+        return out
 
     def op_trashbytes(self, args):
         """The caller's report of its worktree NAME's trash bytes (apparent
@@ -4294,7 +4312,7 @@ class Client:
                          'reason': f'upper {self.upper_dir(name)} is gone and {self.wt_path(name)} is not mounted'}
                 if apply:
                     self.svc('unregister', name=e['name'])
-                    self.svc('event', name=name, event='worktree-lost', entry='', bytes='')
+                    self.svc('event', name=name, event='worktree-lost', entry='unregistered', bytes='')
                     self.audit('reap-unregister', **entry)
                 out.append(entry)
             finally:
@@ -6222,13 +6240,26 @@ def client_main(argv):
                 only = c.registered_only()
                 for rec in only:
                     print(json.dumps(rec, sort_keys=True))
+                shown = {r['name'] for r in only}
+                unregistered = {e['name']: e['time'] for e in c.info.get('worktrees_lost') or []}
                 for n, path, head, when in c.lost():
+                    shown.add(n)
                     if any(r['name'] == n for r in only):
                         continue  # shown above, with its registration
-                    print(json.dumps({'name': n, 'health': f'lost (store cleared at {when})', 'worktree': path, 'head': head,
+                    health = f'lost ({unregistered[n]})' if n in unregistered else f'lost (store cleared at {when})'
+                    print(json.dumps({'name': n, 'health': health, 'worktree': path, 'head': head,
+                                      **({'registered': False} if n in unregistered else {}),
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
                                               f'{lost_ref_dir(n)}/<oid12>)'}, sort_keys=True))
+                # Unregistered since (the owner's pass proved its upper gone):
+                # listed once more from the service's list of lost worktrees.
+                for e in c.info.get('worktrees_lost') or []:
+                    if e['name'] not in shown and e['name'] not in names:
+                        print(json.dumps({'name': e['name'], 'health': f'lost ({e["time"]})', 'registered': False,
+                                          'hint': 'its upper is gone and its registration ended; commits it alone recorded '
+                                                  f'are kept as {lost_ref_dir(e["name"])}/<oid12> in its repository'},
+                                         sort_keys=True))
                 try:
                     stale = c.svc('stale')
                 except WtError as e:

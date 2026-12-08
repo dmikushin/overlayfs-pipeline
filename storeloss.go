@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -934,3 +935,51 @@ func dropStaleLeases(ctx context.Context, cfg *Config) {
 		file.Close()
 	}
 }
+
+// worktreesLostPath is the service's list of lost worktrees: one JSON line
+// per worktree an owner's pass unregistered because its upper is gone, or a
+// store loss took ({"time", "project", "uid", "name"}); entries older than
+// worktreesLostKeep are dropped at the next append. It pins no chain.
+func worktreesLostPath(cfg *Config) string { return filepath.Join(cfg.State, "worktrees-lost.jsonl") }
+
+const worktreesLostKeep = 30 * 24 * time.Hour
+
+type worktreeLost struct {
+	Time    string `json:"time"`
+	Project string `json:"project"`
+	UID     string `json:"uid"`
+	Name    string `json:"name"`
+}
+
+// recordWorktreeLost appends one entry (one per project, uid and name: a
+// repeated report keeps the first time) and drops the expired ones.
+func recordWorktreeLost(cfg *Config, project, uid, name string) error {
+	lock, err := lockFile(cfg, "worktrees-lost.lock", unix.LOCK_EX, cfg.lockTimeout(), "lost worktrees")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	now := time.Now().UTC()
+	var keep []worktreeLost
+	if data, err := os.ReadFile(worktreesLostPath(cfg)); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			var e worktreeLost
+			if json.Unmarshal([]byte(line), &e) != nil {
+				continue
+			}
+			if t, err := time.Parse(time.RFC3339, e.Time); err == nil && now.Sub(t) <= worktreesLostKeep {
+				keep = append(keep, e)
+			}
+		}
+	}
+	if !slices.ContainsFunc(keep, func(e worktreeLost) bool { return e.Project == project && e.UID == uid && e.Name == name }) {
+		keep = append(keep, worktreeLost{Time: now.Format(time.RFC3339), Project: project, UID: uid, Name: name})
+	}
+	var out []byte
+	for _, e := range keep {
+		line, _ := json.Marshal(e)
+		out = append(append(out, line...), '\n')
+	}
+	return writeAtomic(worktreesLostPath(cfg), out)
+}
+
