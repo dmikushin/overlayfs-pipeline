@@ -14932,14 +14932,11 @@ def messages_prepare_conflict_paths(tmp):
     a = f.side('src/a.c', 'change a\n', 'change a', base=published)
     b = f.side('src/a.c', 'change b\n', 'change b', base=published)
     good(f.run_land(a, 'src/a.c'))
+    # Land a change in another file first, so the line moves away from the
+    # base in a way that makes the second change to src/a.c conflict.
+    good(f.run_land(f.side('src/b.c', 'line b\n', 'line b', base=published), 'src/b.c'))
     r = f.run_land(b, 'src/a.c')
     conflict, published_after = b, f.main()
-    if r.returncode == 0:
-        # The change applied cleanly (3-way merge of identical context): make
-        # the base move in the file so a later run conflicts deterministically.
-        good(f.run_land(f.side('src/b.c', 'line b\n', 'line b', base=published), 'src/b.c'))
-        r = f.run_land(b, 'src/a.c')
-        conflict, published_after = b, f.main()
     assert r.returncode == 1, (r.returncode, r.stderr[-600:])
     err, lines = r.stderr, r.stderr.splitlines()
     assert r.returncode == 1, (r.returncode, err[-600:])
