@@ -336,6 +336,16 @@ class Reserve:
             os.close(fd)
 
 
+def idle_enough(idle, hours):
+    """Whether an upper unchanged for IDLE hours is idle under
+    worktree.idle_reap_hours HOURS (the only idle test: status and the
+    reaper pass both use it)."""
+    return idle >= hours
+
+
+CLIENT_RECORD = '.client.json'
+
+
 def write_json(path, obj, kill_at=False, reserve=None):
     """Replace PATH atomically. KILL_AT (test hook): SIGKILL once the
     temporary is written. With RESERVE (a Reserve on PATH's filesystem) the
@@ -545,11 +555,14 @@ class Chain:
         # Set only by a test build of build-snapshotter (a release sends it empty).
         self.test_free_bytes = env.get('WTP_TEST_FREE_BYTES', '')
         self.lock_timeout = int(env.get('WTP_LOCK_TIMEOUT') or 600)
-        self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 0)
+        # Unset: 24 h (the daemon passes the project's value; 0 turns it off).
+        self.idle_reap_hours = float(env.get('WTP_IDLE_REAP_HOURS') or 24)
         self.durable_refs = json.loads(env.get('WTP_DURABLE_REFS') or '[]')
         self.trash_hours = float(env.get('WTP_TRASH_HOURS') or 0) or 24.0
         self.trash_max_bytes = int(env.get('WTP_TRASH_MAX_BYTES') or 0) or (1 << 30)
         self.store_losses = read_loss_times(env.get('WTP_STORE_LOSSES_FILE') or '')
+        self.reap_interval = int(env.get('WTP_REAP_INTERVAL') or 60)
+        self.peer_pid = int(env.get('WTP_PEER_PID') or 0) or None
         try:
             self.project_state = json.loads(env.get('WTP_PROJECT_STATE') or '{}')
         except ValueError:
@@ -1065,7 +1078,7 @@ class Chain:
         try:
             cid, c = self.ensure(oid)
             if args.name:
-                self.register(args.name, oid, cid)
+                self.register(args.name, oid, cid, uppers=args.uppers)
         finally:
             os.close(fd)
         return [{'chain': cid, 'oid': oid, 'layers': c['layers'], 'lowers': self.lowers(c)}]
@@ -1130,7 +1143,7 @@ class Chain:
         finally:
             os.close(fd)
 
-    def register(self, name, base, chain):
+    def register(self, name, base, chain, uppers=None):
         """Record the caller's worktree NAME on CHAIN (under the chain lock)."""
         c = self.chains().get(chain)
         if c is None or c['oid'] != base or not all(self.layer_record(l) for l in c['layers']):
@@ -1142,6 +1155,10 @@ class Chain:
                           f'{reg[key]["chain"]}; unregister it first')
         reg[key] = {'uid': self.uid, 'name': name, 'base': base, 'chain': chain,
                     'registered': datetime.datetime.now().isoformat(timespec='seconds')}
+        if uppers:
+            # Where the owner keeps this worktree's upper: its reaper pass
+            # reports the names it found there (op_seen).
+            reg[key]['uppers'] = uppers
         write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
         return reg[key]
 
@@ -1170,6 +1187,81 @@ class Chain:
         finally:
             os.close(fd)
         return [{'unregistered': args.name, 'was': gone}]
+
+    def op_seen(self, args):
+        """A reaper pass of the caller over --uppers ended: recorded as
+        information only (<layers>/owner-passes.json, "uid:uppers" -> time,
+        peer pid, names found, failure), shown as `owner-pass: last at T` by
+        `worktree ls` and `status`. Any caller may send it; it changes no
+        staleness (stale_registrations uses only the daemon's own watch).
+        With --failed the pass did not run to its end."""
+        if not args.uppers:
+            raise WtError('seen requires -uppers')
+        names = sorted(filter(None, (args.names or '').split(',')))
+        rec = {'uid': self.uid, 'uppers': args.uppers, 'at': time.time(), 'pid': self.peer_pid,
+               'names_found': len(names), 'failed': args.failed or ''}
+        fd = self.lock()
+        try:
+            path = os.path.join(self.root, 'owner-passes.json')
+            try:
+                with open(path) as f:
+                    passes = json.load(f)
+            except (OSError, ValueError):
+                passes = {}
+            passes[f'{self.uid}:{args.uppers}'] = rec
+            write_json(path, passes)
+        finally:
+            os.close(fd)
+        return [rec]
+
+    def op_stale(self, args):
+        """The caller's stale registrations and owner passes (an operator's
+        call: every uid's)."""
+        everyone = self.uid == os.getuid()
+        out = [e for e in self.stale_registrations() if everyone or e['uid'] == self.uid]
+        return out + [p for p in self.owner_passes() if everyone or p['uid'] == self.uid]
+
+    def owner_passes(self):
+        try:
+            with open(os.path.join(self.root, 'owner-passes.json')) as f:
+                passes = json.load(f)
+        except (OSError, ValueError):
+            return []
+        out = []
+        for p in sorted(passes.values(), key=lambda p: (p['uid'], p['uppers'])):
+            when = datetime.datetime.fromtimestamp(p['at']).isoformat(timespec='seconds')
+            out.append({**p, 'name': None, 'health': 'owner-pass',
+                        'owner_pass': f'last at {when}' + (f' (failed: {p["failed"]})' if p['failed'] else '')})
+        return out
+
+    def stale_registrations(self):
+        """Registrations the daemon's registration watch (reaper.go) has
+        found missing for more than 2 periods (worktree_reap_interval_seconds):
+        the mountpoint directory absent and mounted in no mount namespace.
+        Only the daemon's own observation counts, never a client's report.
+        Only reported (status, worktree ls); the service removes nothing.
+        pinned_bytes: bytes of the chain's layers (shared layers counted in
+        full: a hint, not what removal would free)."""
+        try:
+            with open(os.path.join(self.root, 'missing.json')) as f:
+                missing = json.load(f)
+        except (OSError, ValueError):
+            return []
+        out, now = [], time.time()
+        chains = self.chains()
+        reg = self.registry()
+        for key, m in sorted(missing.items()):
+            e = reg.get(key)
+            age = now - m['missing_since']
+            if e is None or age <= 2 * self.reap_interval:
+                continue
+            layers = chains.get(e['chain'], {}).get('layers', [])
+            pinned = sum((self.layer_record(l) or {}).get('bytes', 0) for l in layers)
+            out.append({'uid': e['uid'], 'name': e['name'], 'health': 'stale-registration', 'age_seconds': int(age),
+                        'chain': e['chain'], 'layers': len(layers), 'pinned_bytes': pinned, 'mountpoint': m['mountpoint'],
+                        'hint': f'{m["mountpoint"]} absent and mounted in no mount namespace for {int(age)} s '
+                                f'(period {self.reap_interval} s); its owner unregisters it with `worktree remove`'})
+        return out
 
     def op_list(self, args):
         chains = self.chains()
@@ -1510,6 +1602,9 @@ def service_main(argv):
     ap.add_argument('--base')
     ap.add_argument('--name')
     ap.add_argument('--chain')
+    ap.add_argument('--uppers')
+    ap.add_argument('--names')
+    ap.add_argument('--failed')
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -1599,7 +1694,11 @@ class Client:
         self.fault = os.environ.get('WT_TEST_FAULT', '')
         self._info = None
         self.standalone = getattr(args, 'published', None) is not None
-        if not self.standalone:
+        # The reaper timer's pass (`reap` without a project, reap_all): no
+        # repository from the cwd; each worktree's own (meta.json `repo`).
+        self.owner_pass = bool(getattr(args, 'owner_pass', False))
+        self.repo = None
+        if not self.standalone and not self.owner_pass:
             if not self.project:
                 raise WtError('no project: pass --project P or set $OVERLAYFS_PIPELINE_PROJECT')
             common = run_git(args.repo or os.getcwd(), 'rev-parse', '--path-format=absolute',
@@ -1607,12 +1706,24 @@ class Client:
             self.repo = os.path.dirname(common) if os.path.basename(common) == '.git' else common
         self.fuse = args.fuse or os.environ.get('OVERLAYFS_PIPELINE_FUSE', 'fuse-overlayfs')
         self._uppers = args.uppers or os.environ.get('OVERLAYFS_PIPELINE_WT_UPPERS')
+        if self.owner_pass and not args.fuse and self._uppers:
+            # The FUSE binary the owner mounts with, recorded by its client.
+            try:
+                with open(os.path.join(self._uppers, CLIENT_RECORD)) as f:
+                    self.fuse = json.load(f).get('fuse') or self.fuse
+            except (OSError, ValueError):
+                pass
         self._uppers_default = False
         self._held = {}
 
     # -- infrastructure
     def svc(self, op, flags=(), **kw):
         cmd = [self.bs, 'wtchain', '-project', self.project, '-op', op, *flags]
+        if op == 'seen':
+            pass  # uppers given by reap_all
+        elif op == 'ensure' and kw.get('name'):
+            kw['uppers'] = os.path.abspath(self.uppers)
+            self.record_client()
         for k, v in kw.items():
             if v:
                 cmd += [f'-{k}', v]
@@ -1634,6 +1745,23 @@ class Client:
             self._uppers_default = True
             self._uppers = os.path.join(self.info['root'], f'.overlayfs-pipeline-wt-{os.getuid()}', self.project)
         return self._uppers
+
+    def record_client(self):
+        """<uppers>/.client.json: what the owner's reaper pass (reap_all), running this
+        user's reap, needs besides the uppers (the FUSE binary). The
+        reaper's journal reserve is created here too."""
+        rec = {'fuse': shutil.which(self.fuse) or self.fuse}
+        path = os.path.join(self.ensure_uppers(), CLIENT_RECORD)
+        try:
+            with open(path) as f:
+                if json.load(f) == rec:
+                    return
+        except (OSError, ValueError):
+            pass
+        try:
+            write_json(path, rec)
+        except OSError as e:
+            print(f'worktree: recording {path}: {e}', file=sys.stderr)
 
     def ensure_uppers(self):
         """The caller's private area: created 0700 by the caller, or refused
@@ -2261,7 +2389,7 @@ class Client:
         if healthy and hours:
             idle = self.idle_hours(name)
             rec['idle_hours'] = round(idle, 4)
-            if idle >= hours:
+            if idle_enough(idle, hours):
                 work = self.unfinished_work(wt) or self.trash_work_at(os.path.join(self.upper_dir(name), 'trash'))
                 rec['idle'] = f'idle-with-work: {work}' if work else 'idle: reapable'
         return rec
@@ -2466,10 +2594,15 @@ class Client:
         (its worktree cannot be told); a HEAD not contained in a durable ref
         (the published ref or worktree.durable_refs), checked by OID."""
         env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')
-        st = self.git('status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+        # Submodules are read one by one (submodule_checkout_work): a
+        # recursive status follows their core.worktree, which names the
+        # mounted path, not the frozen copy the reaper checks.
+        st = self.git('status', '--porcelain', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=all',
                       cwd=wt, env=env)
         if st.strip():
             return f'{len(st.splitlines())} changed, untracked or ignored paths'
+        if subprocess.run(['git', '-C', wt, 'diff', '--cached', '--quiet', '--ignore-submodules=none'], env=env).returncode:
+            return 'a staged change (a submodule pointer)'
         hidden = []
         stage = {l.split('\t', 1)[1]: l.split()[1] for l in self.git('ls-files', '-s', '-z', cwd=wt, env=env).split('\0') if '\t' in l}
         for entry in self.git('ls-files', '-v', '-z', cwd=wt, env=env).split('\0'):
@@ -2481,6 +2614,9 @@ class Client:
         if hidden:
             return f'{len(hidden)} edits hidden by assume-unchanged or skip-worktree, e.g. {hidden[:3]}'
         gitdir = self.git('rev-parse', '--absolute-git-dir', cwd=wt).strip()
+        work = self.submodule_checkout_work(wt, gitdir, env)
+        if work:
+            return work
         busy = [n for n in ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
                 if os.path.exists(os.path.join(gitdir, n))]
         if busy:
@@ -2548,6 +2684,48 @@ class Client:
                     if r.returncode or r.stdout.strip():
                         return (f'a commit {(r.stdout.strip() or local[0])[:12]} of the submodule repository {rel} '
                                 f'is not on its remote ({url or "none"})')
+        return ''
+
+    def submodule_checkout_work(self, wt, gitdir, env):
+        """Work inside the worktree's checked-out submodules (recursively),
+        which the superproject's status (--ignore-submodules=all) does not
+        show (review RP-3): a submodule HEAD other than the recorded gitlink,
+        a changed, untracked or ignored file, any stash, a note on its HEAD.
+        Each submodule is read through GIT_DIR=<gitdir>/modules/<path> and
+        GIT_WORK_TREE=<wt>/<path>, never through its .git file or
+        core.worktree: those name the mounted path, and the reaper checks a
+        frozen copy mounted elsewhere. A checked-out submodule whose
+        repository is not there is work (it cannot be checked). Commits its
+        refs or reflog reach are checked against its remote by
+        unfinished_work (the modules/ walk)."""
+        todo = [('', gitdir)]
+        while todo:
+            top, topdir = todo.pop()
+            tenv = dict(env, GIT_DIR=topdir, GIT_WORK_TREE=os.path.join(wt, top) if top else wt)
+            for entry in run_git(tenv['GIT_WORK_TREE'], 'ls-files', '-s', '-z', env=tenv).split('\0'):
+                if not (entry.startswith('160000 ') and '\t' in entry):
+                    continue
+                path = entry.split('\t', 1)[1]
+                rel = os.path.join(top, path)
+                if not os.path.lexists(os.path.join(wt, rel, '.git')):
+                    continue  # never checked out: no files of its own
+                subdir = os.path.join(topdir, 'modules', path)
+                if not os.path.isfile(os.path.join(subdir, 'HEAD')):
+                    return f'the submodule {rel} is checked out but its repository {subdir} is not there'
+                senv = dict(env, GIT_DIR=subdir, GIT_WORK_TREE=os.path.join(wt, rel))
+                head = run_git(senv['GIT_WORK_TREE'], 'rev-parse', '--verify', '-q', 'HEAD', env=senv, check=False).strip()
+                if head != entry.split()[1]:
+                    return f'the submodule {rel} is at {head[:12] or "no commit"}, not at its recorded {entry.split()[1][:12]}'
+                st = run_git(senv['GIT_WORK_TREE'], 'status', '--porcelain', '--untracked-files=all', '--ignored=matching',
+                             '--ignore-submodules=all', env=senv, check=False)
+                if st.strip():
+                    return f'{len(st.splitlines())} changed, untracked or ignored paths in the submodule {rel}'
+                if run_git(senv['GIT_WORK_TREE'], 'stash', 'list', '--format=%H', env=senv, check=False).strip():
+                    return f'a stash in the submodule {rel}'
+                if subprocess.run(['git', 'notes', 'list', head], capture_output=True, env=senv,
+                                  cwd=senv['GIT_WORK_TREE']).stdout.strip():
+                    return f'a note on HEAD of the submodule {rel}'
+                todo.append((rel, subdir))
         return ''
 
     def durable_oids(self):
@@ -2621,7 +2799,8 @@ class Client:
         # Journaled before the move (T7, R4): a reaper killed at any point is
         # finished or undone by the next one (restore_reaping).
         journal = f'{upper_dir}.reaping.json'
-        write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt}, reserve=self.reserve)
+        write_json(journal, {'name': name, 'aside': aside, 'phase': 'frozen', 'worktree': wt, 'repo': self.repo},
+                   reserve=self.reserve)
         os.rename(upper_dir, aside)
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-frozen':
             os.kill(os.getpid(), 9)
@@ -2646,7 +2825,8 @@ class Client:
                 self.clear_mountpoint({'name': name}, wt, into_upper=os.path.join(upper_dir, 'upper'))
                 self.mount(wt, m['lowers'], upper_dir)
             raise WtError(f'not removed: {work}')
-        write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt}, reserve=self.reserve)
+        write_json(journal, {'name': name, 'aside': aside, 'phase': 'deleting', 'worktree': wt, 'repo': self.repo},
+                   reserve=self.reserve)
         test_barrier(name, 'decided')  # test hook: writes by path after the decision
         if os.environ.get('WT_TEST_KILL_AT') == 'reaping-deleting':
             os.kill(os.getpid(), 9)
@@ -2702,6 +2882,8 @@ class Client:
                 self.audit('reaping-journal-skipped', **done[-1])
                 continue
             name, aside, upper_dir = j['name'], j['aside'], self.upper_dir(j['name'])
+            if j.get('repo'):
+                self.repo = j['repo']  # the journaled worktree's repository
             try:
                 self.name_lock(name, 0)  # the name's lock too (order: reaper lock, then the name's)
             except Refusal:
@@ -2800,7 +2982,7 @@ class Client:
                 print(f'worktree: recording an eviction in the service log failed: {e}', file=sys.stderr)
         os.remove(log)
 
-    def reap_mounts(self, apply):
+    def reap_mounts(self, apply, only=None):
         """The cheap part of the reaper (every 60 s): no git, no walk of an
         upper; only mountinfo and a statvfs probe. A registered worktree whose
         mount is gone or whose FUSE daemon died (ENOTCONN) is remounted. A
@@ -2812,6 +2994,8 @@ class Client:
             if apply:
                 out += self.restore_reaping()
             for name in self.names():
+                if only is not None and name not in only:
+                    continue  # another repository's (reap_owner)
                 wt = self.wt_path(name)
                 if self.mount_state(wt) == 'mounted' and not os.path.exists(os.path.join(self.upper_dir(name), 'trash.log')):
                     continue
@@ -2919,7 +3103,7 @@ class Client:
                         'invalid': f'invalid worktree name: {why}; remove it with `worktree remove {name} --legacy-name`'})
         return bool(why)
 
-    def reap_one(self, name, hours, apply):
+    def reap_one(self, name, hours, apply, owner_pass=False):
         if apply:
             self.expire_trash(name, hours)
             self.forward_evictions(name)
@@ -2942,8 +3126,13 @@ class Client:
             action = 'remove-idle' if not held else None
             if held:
                 rec['idle'] = f'idle but held by {", ".join(held)}'
-        if action is None and health == 'ok' and not self.holders_any_ns(wt):
+        if action is None and health == 'ok' and not owner_pass and not self.holders_any_ns(wt):
             action = 'rechain'  # onto the newest base, only if nothing served changes (S4)
+        if owner_pass and action not in (None, 'remove-idle'):
+            # The timer's pass removes only idle worktrees under R3; mounts
+            # are its reap_mounts' (remount, never delete); a damaged upper
+            # stays for its owner.
+            action = None
         entry = {'name': name, 'health': health, 'idle': rec.get('idle'), 'action': action}
         if rec.get('damaged'):
             entry['damaged'] = rec['damaged']
@@ -2964,6 +3153,60 @@ class Client:
                 entry['refused' if action == 'rechain' else 'error'] = str(e)
             self.audit('reap', **entry)
         return entry
+
+    def reap_owner(self, apply):
+        """One pass of the caller's reaper timer over its worktrees of this
+        project in these uppers (`worktree reap --apply` without a project,
+        run by <name>-reap@<user>.timer, deploy/provision.sh), as the owner:
+        per repository of its worktrees (meta.json `repo`), gone and dead
+        mounts are remounted (reap_mounts, never a deletion); then each
+        worktree whose upper did not change for worktree.idle_reap_hours goes
+        through reap_one: removed only under the R3 proof on a frozen copy
+        (reap_remove), otherwise listed as idle-with-work or held. A damaged
+        upper is left for its owner. Every action is audited."""
+        if apply:
+            self.reserve.fill()  # E: room for the pass's journal and audit lines at a full filesystem
+        hours = float(self.info.get('idle_reap_hours') or 0)
+        trash_hours = float(self.info.get('trash_hours') if self.info.get('trash_hours') is not None else 24)
+        groups = {}
+        for n in self.names():
+            groups.setdefault((self.meta(n) or {}).get('repo'), []).append(n)
+        out = []
+        for repo, names in sorted(groups.items(), key=lambda kv: kv[0] or ''):
+            if not repo or not os.path.isdir(repo):
+                out += [{'name': n, 'action': None, 'error': f'its repository {repo!r} is gone'} for n in names]
+                continue
+            self.repo = repo
+            out += self.reap_mounts(apply, only=names)
+            if not hours:
+                continue
+            reaper = self.reaper_lock() if apply else None
+            try:
+                for name in names:
+                    try:
+                        if not idle_enough(self.idle_hours(name), hours):
+                            continue
+                        if apply:
+                            self.name_lock(name, 0)
+                    except Refusal:
+                        out.append({'name': name, 'action': None, 'busy': 'an operation on it is running'})
+                        continue
+                    try:
+                        if self.meta(name) is None:
+                            continue
+                        out.append(self.reap_one(name, trash_hours, apply, owner_pass=True))
+                    except Exception as e:  # one worktree never stops the pass
+                        entry = {'name': name, 'action': None, 'error': f'{type(e).__name__}: {e}'}
+                        if apply:
+                            self.audit('reap', **entry)
+                        out.append(entry)
+                    finally:
+                        if apply:
+                            self.name_unlock(name)
+            finally:
+                if reaper is not None:
+                    os.close(reaper)
+        return out
 
     def reaper_units(self, interval, mounts_interval='60s'):
         """systemd user units for this project, as the caller: a cheap one
@@ -4373,6 +4616,69 @@ def dir_bytes(path):
     return total
 
 
+def harden_git_for_reaper():
+    """Every git the reaper pass runs (here and in its children) gets
+    core.fsmonitor=false and core.hooksPath=/dev/null at command-line scope
+    (GIT_CONFIG_COUNT), over anything the worktree's repository configures:
+    no agent-configured fsmonitor or hook runs inside the pass (review
+    RP-5)."""
+    n = int(os.environ.get('GIT_CONFIG_COUNT') or 0)
+    for key, value in (('core.fsmonitor', 'false'), ('core.hooksPath', '/dev/null')):
+        os.environ[f'GIT_CONFIG_KEY_{n}'] = key
+        os.environ[f'GIT_CONFIG_VALUE_{n}'] = value
+        n += 1
+    os.environ['GIT_CONFIG_COUNT'] = str(n)
+
+
+def reap_all(args):
+    """`worktree reap [--apply]` without a project: what the reaper timer
+    runs (<name>-reap@<user>.timer, deploy/provision.sh), as the owner. For
+    every project with a worktree section, every uppers directory the
+    caller's registrations name (or the default one) gets reap_owner; then
+    the service marks the caller's registrations seen (stale_registrations).
+    One JSON line per worktree; exit 1 when any action failed."""
+    bs = os.environ.get('BUILD_SNAPSHOTTER', 'build-snapshotter')
+    ps = subprocess.run([bs, 'ps'], capture_output=True, text=True)
+    if ps.returncode:
+        raise WtError(f'listing projects (`{bs} ps`) failed ({ps.returncode}): {ps.stderr.strip()}')
+    projects = [l.split('\t')[0] for l in ps.stdout.splitlines()[1:] if l.strip() and '\tbroken' not in l]
+    failed = 0
+    for project in projects:
+        ns = argparse.Namespace(**{**vars(args), 'project': project, 'repo': None, 'uppers': None, 'owner_pass': True})
+        base = Client(ns)
+        try:
+            base.info
+        except WtError:
+            continue  # no worktree section (or the project is down): nothing of ours to reap
+        mine = [e for e in base.svc('list') if e.get('uid') == os.getuid()]
+        for uppers in sorted({e.get('uppers') or base.uppers for e in mine}):
+            c = Client(argparse.Namespace(**{**vars(ns), 'uppers': uppers}))
+            found, why = [], ''
+            try:
+                found = c.names() if os.path.isdir(uppers) else []
+                entries = c.reap_owner(args.apply)
+            except (WtError, OSError) as e:
+                why = f'{type(e).__name__}: {e}'
+                entries = [{'uppers': uppers, 'action': None, 'error': str(e)}]
+            for entry in entries:
+                failed += 'error' in entry
+                print(json.dumps({'project': project, **entry}, sort_keys=True), flush=True)
+            if not args.apply:
+                continue
+            # Information only (op_seen): what this pass found, or why it
+            # did not finish; staleness is the daemon's own watch.
+            try:
+                if why:
+                    base.svc('seen', uppers=uppers, failed=re.sub(r'[^ -~]', '?', why)[:512])
+                else:
+                    base.svc('seen', uppers=uppers, names=','.join(found))
+            except WtError as e:
+                failed += 1
+                print(json.dumps({'project': project, 'uppers': uppers, 'action': None,
+                                  'error': f'reporting the pass failed: {e}'}, sort_keys=True), flush=True)
+    return 1 if failed else 0
+
+
 def client_main(argv):
     ap = argparse.ArgumentParser(prog='build-snapshotter worktree', description=__doc__.split('\n')[0])
     ap.add_argument('--project')
@@ -4420,8 +4726,12 @@ def client_main(argv):
     try:
         if args.cmd == 'import' and args.published is not None and not args.dry_run:
             raise WtError('--published is for --dry-run only (a real import needs the project)')
+        if args.cmd == 'reap':
+            harden_git_for_reaper()
+        if args.cmd == 'reap' and not (args.project or os.environ.get('OVERLAYFS_PIPELINE_PROJECT')):
+            return reap_all(args)
         c = Client(args)
-        if c.project and args.cmd not in ('import',):
+        if c.project and args.cmd not in ('import',) and not c.owner_pass:
             try:
                 c.report_lost_once()
             except (WtError, OSError) as e:
@@ -4446,6 +4756,13 @@ def client_main(argv):
                                       'hint': f'its uncommitted work is lost; commits stay in the repository; '
                                               f'`worktree remove {n}` unregisters it (every commit only it records is kept as '
                                               f'{lost_ref_dir(n)}/<oid12>)'}, sort_keys=True))
+                try:
+                    stale = c.svc('stale')
+                except WtError as e:
+                    stale = []
+                    print(f'worktree: listing stale registrations failed: {e}', file=sys.stderr)
+                for e in stale:
+                    print(json.dumps(e, sort_keys=True))  # stale-registration lines and owner-pass lines
                 for o in c.orphans():
                     print(json.dumps({'name': o, 'health': 'orphaned-upper', 'path': os.path.join(c.uppers, o),
                                       'hint': f'work a reaper froze while the name was re-created: worktree undelete NAME --orphan {o} [PATH...] restores it; worktree orphan-discard {o} deletes it'},
@@ -4519,6 +4836,11 @@ def client_main(argv):
                 failed += 'error' in entry
                 print(json.dumps(entry, sort_keys=True), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'reaper' and args.what == 'install':
+            # The reaper timer is a root-owned system unit per client user
+            # (deploy/provision.sh); nothing to install. Kept as a no-op.
+            print('worktree reaper install: nothing to install; the reaper timer is provisioned for every client user (deploy/provision.sh, <name>-reap@USER.timer)')
+            return 0
         elif args.cmd == 'reaper':
             units = c.reaper_units(args.interval)
             if args.what == 'print':

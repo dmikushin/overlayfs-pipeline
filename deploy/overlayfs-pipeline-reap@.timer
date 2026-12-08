@@ -1,0 +1,14 @@
+# Rendered by deploy/provision.sh into /etc/systemd/system/@NAME@-reap@.timer;
+# enabled as @NAME@-reap@USER.timer for each client user. Period: the
+# config's worktree_reap_interval_seconds (a registration unseen by its
+# owner's reap for 2 periods is listed as stale-registration).
+[Unit]
+Description=overlayfs-pipeline worktree reaper timer for %i (@NAME@)
+
+[Timer]
+OnBootSec=@INTERVAL@
+OnUnitInactiveSec=@INTERVAL@
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -135,7 +135,7 @@ var requestSchemas = map[string]requestSchema{
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
 		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": trashEntry}, bools: []string{"legacy-name"}, check: checkWtchainRequest, needs: []string{"project", "op"}},
+		"entry": trashEntry, "uppers": uppersPath, "names": seenNames, "failed": seenFailure}, bools: []string{"legacy-name"}, check: checkWtchainRequest, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -804,6 +804,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	startRegistrationWatch(ctx, cfg)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
 	// Private directories of exec -commit requests killed outright: swept at

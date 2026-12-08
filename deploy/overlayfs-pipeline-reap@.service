@@ -1,0 +1,21 @@
+# Rendered by deploy/provision.sh into /etc/systemd/system/@NAME@-reap@.service
+# (NAME and PREFIX placeholders replaced); one instance per client user (-c USER):
+# @NAME@-reap@USER.timer. Root-owned: a client cannot disable its reaper
+# without sudo. The pass runs AS THE CLIENT (User=%i): R3's proof and the
+# freeze-then-check removal use the owner's own access to its uppers and
+# repositories; the service gains no privilege (no capabilities here or in
+# @NAME@.service).
+[Unit]
+Description=overlayfs-pipeline worktree reaper for %i (@NAME@)
+
+[Service]
+Type=oneshot
+User=%i
+WorkingDirectory=/
+Environment=BUILD_SNAPSHOTTER_CONTROL=/run/@NAME@/control.sock
+ExecStart=@PREFIX@/current/build-snapshotter worktree reap --apply
+TimeoutStartSec=30min
+# A pass that remounts a worktree starts its FUSE daemon, which must outlive
+# the pass (the default control-group kill at the end of a oneshot would
+# unmount the worktree again): only the pass itself is stopped.
+KillMode=process

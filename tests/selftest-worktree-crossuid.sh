@@ -10,7 +10,12 @@
 #      directory to the shared group, as deploy/provision.sh -L does;
 #   2. the service builds a real chain (worktree.py service ensure);
 #   3. the client mounts it as `worktree create` does (squash, 4 workers)
-#      and reads, creates, edits and deletes.
+#      and reads, creates, edits and deletes;
+#   4. the reaper units deploy/provision.sh installs are rendered for the
+#      client (deploy/render-reaper-units.sh) into /run/systemd/system as
+#      overlayfs-pipeline-selftest-reap@.{service,timer}, a daemon runs as
+#      the service, and the client's reap runs once through
+#      overlayfs-pipeline-selftest-reap@CLIENT.service (as the client).
 # Prints PASS/FAIL lines and total=; exit 0 when all pass. Removes everything.
 set -u
 TREE=${1:?usage: selftest-worktree-crossuid.sh TREE}
@@ -30,7 +35,15 @@ R=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
 as() { local u=$1; shift; /usr/bin/sudo -n -u "$u" /usr/bin/env -i PATH=/usr/bin:/bin HOME=/tmp "$@"; }
 total=0 passed=0
 check() { total=$((total + 1)); if [[ $2 == 0 ]]; then passed=$((passed + 1)); echo "PASS $1: $3"; else echo "FAIL $1: $3"; fi; }
+RUNIT=/run/systemd/system/overlayfs-pipeline-selftest-reap@
+DAEMON_PID=""
 cleanup() {
+    [[ -n $DAEMON_PID ]] && "${R[@]}" kill "$DAEMON_PID" 2>/dev/null && wait "$DAEMON_PID" 2>/dev/null
+    if "${R[@]}" test -e "${RUNIT}.service"; then
+        "${R[@]}" rm -f "${RUNIT}.service" "${RUNIT}.timer"
+        "${R[@]}" systemctl daemon-reload
+    fi
+    "${R[@]}" rm -rf /run/overlayfs-pipeline-selftest
     id -u "$C" >/dev/null 2>&1 && as "$C" /usr/bin/fusermount3 -u -z "$X/cli/mnt" 2>/dev/null
     "${R[@]}" rm -rf "$X"
     for u in "$S" "$C"; do id -u "$u" >/dev/null 2>&1 && "${R[@]}" userdel "$u"; done
@@ -86,5 +99,31 @@ lower=$("${R[@]}" stat -c '%U:%G %a' "$X/svc/layers/p/layers/base-$OID/a" 2>&1)
 [[ $lower == "$S:$G 644" ]]; check layer_file_service_group $? "layer file: $lower"
 denied=$(as "$C" sh -c "echo x > $X/svc/layers/p/layers/base-$OID/a" 2>&1)
 [[ $denied == *"Permission denied"* ]]; check layer_read_only $? "client write into a layer: ${denied:-succeeded}"
+
+# 4. the reaper timer's service, rendered as provision.sh renders it, runs
+# the client's reap once as the client against a daemon run by the service.
+"${R[@]}" install -d -m 0755 "$X/prefix"
+"${R[@]}" ln -sfn "$X/bin" "$X/prefix/current"
+"${R[@]}" ln -sfn bs "$X/bin/build-snapshotter"
+"${R[@]}" install -d -m 2770 -o "$S" -g "$G" /run/overlayfs-pipeline-selftest
+as "$S" "$X/bin/bs" init -config "$X/svc/config2.json" -root "$X/svc/backend2" -socket "$X/svc/run2/p.sock" \
+    -state "$X/svc/state2" -view "$X/svc/view2" -projects "$X/svc/projects" -worktree-layers "$X/svc/layers" \
+    -control /run/overlayfs-pipeline-selftest/control.sock -min-free-bytes 0 >/dev/null
+as "$S" sh -c "exec $X/bin/bs daemon -config $X/svc/config2.json 2>$X/svc/daemon.err" &
+DAEMON_PID=$!
+for _ in $(seq 1 100); do "${R[@]}" test -S /run/overlayfs-pipeline-selftest/control.sock && break; sleep 0.1; done
+rendered=$("$TREE/deploy/render-reaper-units.sh" overlayfs-pipeline-selftest "$X/prefix" 60)
+printf '%s\n' "${rendered%%$'\n# ---'*}" | "${R[@]}" tee "${RUNIT}.service" >/dev/null
+printf '%s\n' "${rendered#*$'# ---\n'}" | "${R[@]}" tee "${RUNIT}.timer" >/dev/null
+"${R[@]}" systemctl daemon-reload
+verify=$("${R[@]}" systemd-analyze verify "overlayfs-pipeline-selftest-reap@$C.timer" "overlayfs-pipeline-selftest-reap@$C.service" 2>&1)
+check reaper_units_valid $? "systemd-analyze verify: ${verify:-clean}"
+unit=overlayfs-pipeline-selftest-reap@$C.service
+"${R[@]}" systemctl start "$unit"; rc=$?
+result=$("${R[@]}" systemctl show -P Result "$unit") user=$("${R[@]}" systemctl show -P User "$unit")
+[[ $rc == 0 && $result == success && $user == "$C" ]]
+check reaper_unit_runs_as_client $? "systemctl start $unit: rc=$rc Result=$result User=$user; $("${R[@]}" journalctl -u "$unit" --no-pager -n 3 -o cat 2>&1 | tr '\n' ' ')"
+caps=$(grep -hE '^(AmbientCapabilities|CapabilityBoundingSet|SecureBits)=' "${RUNIT}.service" "$TREE/deploy/overlayfs-pipeline.service")
+[[ -z $caps ]]; check units_grant_no_capabilities $? "${caps:-no capability lines}"
 echo "total=$total passed=$passed failed=$((total - passed))"
 (( passed == total ))

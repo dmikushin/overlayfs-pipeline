@@ -38,12 +38,19 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event|seen|stale)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
 	trashEntry  = regexp.MustCompile(`^[0-9]{1,24}-[0-9]{1,10}$`)
+	// An absolute path without control characters or "..": where the
+	// owner's reaper timer finds this worktree's upper.
+	uppersPath = regexp.MustCompile(`^(/[^/\x00-\x1f]+)+$`)
+	// op seen: the worktree names an owner pass found in -uppers, and why
+	// the pass failed (then nothing is marked seen).
+	seenNames   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(,[A-Za-z0-9][A-Za-z0-9._-]{0,63})*$`) // bounded by the 64 KiB request
+	seenFailure = regexp.MustCompile(`^[ -~]{1,512}$`)
 )
 
 // worktreeNameProblem says why NAME cannot name a worktree ("" when it can).
@@ -141,7 +148,7 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyName bool, event, bytes, entry string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyName bool, event, bytes, entry, uppers, names, failed string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
@@ -165,16 +172,34 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 	if err != nil {
 		return err
 	}
-	w := p.file.Worktree
-	if w == nil {
+	if p.file.Worktree == nil {
 		if op == "extend" || op == "compact" || op == "recover" || op == "gc" && apply {
 			return nil // nothing to maintain for a project without worktree mode
 		}
 		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
 	}
-	script, err := worktreeScript()
+	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers)
 	if err != nil {
 		return err
+	}
+	if names != "" {
+		cmd.Args = append(cmd.Args, "--names", names)
+	}
+	if failed != "" {
+		cmd.Args = append(cmd.Args, "--failed", failed)
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", cmd.Env[len(cmd.Env)-1])
+	return cmd.Run()
+}
+
+// wtchainCommand is `worktree.py service OP` for project P with the
+// project's settings in the environment (the last entry is WTP_PEER_UID).
+func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, apply bool, uppers string) (*exec.Cmd, error) {
+	name, w := p.name, p.file.Worktree
+	script, err := worktreeScript()
+	if err != nil {
+		return nil, err
 	}
 	uid := os.Getenv(peerUIDEnv)
 	if uid == "" {
@@ -189,7 +214,10 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 		trashMax, _ = parseSize(w.TrashMaxBytes)
 	}
 	args := []string{script, "service", op}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}} {
+	if uppers != "" && (!uppersPath.MatchString(uppers) || strings.Contains(uppers, "/../") || strings.HasSuffix(uppers, "/..")) {
+		return nil, usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
+	}
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}
@@ -201,17 +229,16 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
 	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
-		"WTP_QUOTA="+strconv.FormatUint(quota, 10), "WTP_PEER_UID="+uid,
+		"WTP_QUOTA="+strconv.FormatUint(quota, 10),
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
-		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.IdleReapHours, 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
-		"WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
+		"WTP_IDLE_REAP_HOURS="+strconv.FormatFloat(w.idleReapHours(), 'f', -1, 64), "WTP_DURABLE_REFS="+jsonList(w.DurableRefs),
+		"WTP_REAP_INTERVAL="+strconv.Itoa(cfg.worktreeReapInterval()), "WTP_TRASH_HOURS="+strconv.FormatFloat(w.TrashHours, 'f', -1, 64), "WTP_TRASH_MAX_BYTES="+strconv.FormatUint(trashMax, 10),
 		"WTP_STORE_LOSSES_FILE="+lossJournalPath(cfg), "WTP_PROJECT_STATE="+readTrim(runtimeStatePath(cfg, name)),
+		"WTP_PEER_PID="+os.Getenv(peerPIDEnv), "WTP_PEER_UID="+uid,
 		// Test builds only: the free space worktree admission and import
 		// planning see (always empty in a release).
 		"WTP_TEST_FREE_BYTES="+testHookFile(cfg, "FREE_BYTES"))
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	logger.Info("worktree chain operation", "project", name, "op", op, "base", base, "name", wtName, "peer_uid", uid)
-	return cmd.Run()
+	return cmd, nil
 }
 
 // flagValue returns the value of -name (or --name) in args, "" when absent.

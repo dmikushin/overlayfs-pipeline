@@ -58,6 +58,20 @@ type projectFile struct {
 	Restart string `yaml:"restart"`
 }
 
+// defaultIdleReapHours: a worktree whose upper did not change for a day is
+// past an agent's working session (sessions end within hours; a day also
+// spans a night's pause), and R3 still keeps any with unsaved work. With
+// ~150 agents the alternative, 0, leaves every abandoned worktree pinning
+// its layers until someone deletes it by hand (redteam finding 9).
+const defaultIdleReapHours = 24.0
+
+func (w *worktreeSpec) idleReapHours() float64 {
+	if w.IdleReapHours == nil {
+		return defaultIdleReapHours
+	}
+	return *w.IdleReapHours
+}
+
 // worktreeSpec declares worktree mode: development trees mounted by clients
 // (fuse-overlayfs, as themselves) over the service's source-layer chain.
 type worktreeSpec struct {
@@ -65,9 +79,9 @@ type worktreeSpec struct {
 	Name  string `yaml:"name"`  // mountpoint name pattern, exactly one {name}, no "/"
 	Quota string `yaml:"quota"` // optional: bytes of the project's lower layers
 	// IdleReapHours: a worktree nobody holds whose upper did not change for
-	// that long and that has no uncommitted or unpublished work is removed by
-	// its owner's reaper (`worktree reap`); 0: never.
-	IdleReapHours float64 `yaml:"idle_reap_hours"`
+	// that long and that holds no unsaved work (R3) is removed by its owner's
+	// reaper timer (deploy/provision.sh); absent: defaultIdleReapHours; 0: never.
+	IdleReapHours *float64 `yaml:"idle_reap_hours"`
 	// DurableRefs: refs of the canonical repository (besides the published
 	// one) whose history counts as saved: an idle worktree whose HEAD is
 	// contained in one may be reaped (R3).
@@ -243,7 +257,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		if w.TrashHours < 0 {
 			problems = append(problems, "worktree.trash_hours must not be negative (0: the default, 24)")
 		}
-		if w.IdleReapHours < 0 {
+		if w.IdleReapHours != nil && *w.IdleReapHours < 0 {
 			problems = append(problems, "worktree.idle_reap_hours must not be negative (0: never)")
 		}
 	}

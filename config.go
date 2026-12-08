@@ -117,6 +117,12 @@ type Config struct {
 	// transient snapshots whose lease is free (it also runs at start and after
 	// every request).
 	ReapIntervalSeconds int `json:"reap_interval_seconds"`
+	// WorktreeReapIntervalSeconds is the period of each client's reaper timer
+	// (deploy/provision.sh renders it into <name>-reap@.timer) and of the
+	// daemon's registration watch (reaper.go): a registration whose mountpoint
+	// is absent and mounted in no mount namespace for 2 periods is listed as
+	// stale-registration (status, worktree ls); 0: 60.
+	WorktreeReapIntervalSeconds int `json:"worktree_reap_interval_seconds,omitempty"`
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
 	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
@@ -236,6 +242,13 @@ func (c *Config) defaultWorktreeReservation() uint64 {
 	return c.DefaultWorktreeReservationBytes
 }
 
+func (c *Config) worktreeReapInterval() int {
+	if c.WorktreeReapIntervalSeconds == 0 {
+		return 60
+	}
+	return c.WorktreeReapIntervalSeconds
+}
+
 func (c *Config) validate() error {
 	var problems []string
 	paths := map[string]string{"root": c.Root, "socket": c.Socket, "state": c.State, "view": c.View}
@@ -347,6 +360,9 @@ func (c *Config) validate() error {
 	if c.ReapIntervalSeconds < 1 {
 		problems = append(problems, "reap_interval_seconds must be at least 1")
 	}
+	if c.WorktreeReapIntervalSeconds < 0 {
+		problems = append(problems, "worktree_reap_interval_seconds must not be negative (0: 60)")
+	}
 	if c.RequestTimeoutSeconds < 1 {
 		problems = append(problems, "request_timeout_seconds must be at least 1")
 	}
@@ -405,6 +421,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
+	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "period of the clients' reaper timers and of the daemon's registration watch (stale-registration after 2 periods without mountpoint)")
 	var protect, projectPaths, allowedMounts stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
 	flags.Var(&projectPaths, "project-path", "directory under which project build paths may lie (repeatable)")
