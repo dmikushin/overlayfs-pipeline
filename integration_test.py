@@ -2187,6 +2187,31 @@ def config_restore_timeout_default(tmp):
 
 
 @scenario
+def plugin_readiness_exchange(tmp):
+    """A start attempt counts the plugin server as serving only once it answers a Stat that needs its store open, within
+    request_timeout_seconds. A server that accepts and never answers (test hook PLUGIN_SILENT): the daemon stays up,
+    keeps the control socket and answers 75 naming the missing answer within the bound; a healthy server passes."""
+    f = project_fixture(tmp, request_timeout=2, reap_interval=1)
+    good(f.d.client('status'))
+    f.d.stop()
+    started = time.monotonic()
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT': '1'})
+    wait_for(lambda: 'did not answer a Stat within request_timeout_seconds=2' in f.d.client('status').stderr,
+             'the daemon did not name a plugin server that never answers', 10)
+    elapsed = time.monotonic() - started
+    r = f.d.client('status')
+    assert r.returncode == 75 and 'did not answer a Stat' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert f.d.proc.poll() is None and f.d.control.exists()
+    assert elapsed < 2 + 3, elapsed  # the bound plus one retry period and slack
+    print(f'PASS: a plugin server that accepts and never answers: status 75 naming it after {elapsed:.1f}s (request_timeout_seconds=2); the daemon stays up', flush=True)
+    f.d.stop()
+    restart_daemon(f)
+    r = f.d.client('status')
+    assert r.returncode == 0, (r.returncode, r.stderr[-400:])
+    print('PASS: a healthy plugin server answers the readiness Stat: status serves', flush=True)
+
+
+@scenario
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
@@ -11765,8 +11790,8 @@ def review_r7_recovery_failure_serves(tmp):
     wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not start its plugin server on retry', 30)
     print('PASS: plugin server failing: the control socket stays, status ends with 75 naming it; the retry serves', flush=True)
     # The plugin server listens but fails before it serves (its metadata store is missing while snapshots/ holds
-    # directories; the gate re-arms when the server ends): the daemon keeps the control socket, refuses naming it,
-    # and retries.
+    # directories; waitServing gets the server's error instead of a readiness answer): the daemon keeps the control
+    # socket, refuses naming it, and retries.
     f.d.stop()
     db = f.p.backend / 'metadata.db'
     db.rename(f.p.backend / 'metadata.db.aside')

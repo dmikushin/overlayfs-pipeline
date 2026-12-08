@@ -701,11 +701,37 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 	maintenanceCtx, stopMaintenance := context.WithCancel(ctx)
 	defer stopMaintenance()
 	startStoreMaintenance(maintenanceCtx, cfg, sn)
+	if testHook("PLUGIN_SILENT") != "" {
+		// Test hook: a plugin server that accepts and never answers.
+		return acceptSilently(ctx, listener)
+	}
 	server := grpc.NewServer()
 	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
 	go func() { <-ctx.Done(); server.GracefulStop() }()
 	logger.Info("serving", "root", cfg.Root, "socket", cfg.Socket, "pid", os.Getpid())
 	return server.Serve(listener)
+}
+
+// acceptSilently accepts connections and never answers them until ctx ends
+// (the PLUGIN_SILENT test hook of serveOn).
+func acceptSilently(ctx context.Context, listener *net.UnixListener) error {
+	go func() { <-ctx.Done(); listener.Close() }()
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		held = append(held, conn)
+	}
 }
 
 func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *isolation, args []string, leases ...*os.File) error {

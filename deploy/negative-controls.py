@@ -446,10 +446,12 @@ MUTANTS = {
     'lr_reset_by_store_id': ('storeloss.go', "\trecorded := readTrim(bootIDPath(cfg))\n\tif recorded == boot {\n\t\treturn nil\n\t}", "\trecorded := readTrim(bootIDPath(cfg))\n\tif ids := readTrim(recordedIDPath(cfg)); ids == \"\" || ids == readTrim(storeIDPath(cfg)) {\n\t\treturn nil\n\t}", ['review_r7_boot_reset']),
     'lr_stale_adopt_mark_kept': ('storeloss.go', "\t\tif mark := readTrim(adoptPendingPath(cfg)); mark != \"\" {", "\t\tif mark := readTrim(adoptPendingPath(cfg)); false && mark != \"\" {", ['review_r7_loss_journal']),
     'lr_first_start_resets': ('storeloss.go', "\tif recorded == \"\" {\n\t\t// No boot recorded", "\tif false {\n\t\t// No boot recorded", ['review_r7_boot_reset']),
-    # The pluginListen site. The waitServing site has no mutant: its error return is unreachable, because
-    # waitServing dials the plugin socket, which is already listening (pluginListen), so the dial succeeds before
-    # serveOn can fail (measured: os.Exit there passes review_r7_recovery_failure_serves's after-listen failure).
+    # The pluginListen site; lr_serve_failure_exits_after_listen the waitServing site (reachable since waitServing
+    # waits for a readiness answer, not a connect).
     'lr_serve_failure_exits': ('daemon.go', "\t\t\tplugins.Unlock()\n\t\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "\t\t\tplugins.Unlock()\n\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
+    'lr_serve_failure_exits_after_listen': ('daemon.go', "waitServing(ctx, cfg, served); err != nil {\n\t\treturn nil, fmt.Errorf(\"plugin server: %w\", err)", "waitServing(ctx, cfg, served); err != nil {\n\t\tlogger.Error(\"plugin server\", \"error\", err)\n\t\tos.Exit(1)", ['review_r7_recovery_failure_serves']),
+    # The readiness exchange: a connect-only check reports serving for a plugin server that never answers.
+    'readiness_connect_only': ('daemon.go', "\tgo func() { ready <- pluginAnswers(ctx, cfg) }()", "\tgo func() {\n\t\tc, err := net.Dial(\"unix\", cfg.Socket)\n\t\tif err == nil {\n\t\t\tc.Close()\n\t\t}\n\t\tready <- err\n\t}()", ['plugin_readiness_exchange']),
     'lr_no_start_deadline': ('daemon.go', "\t\tcase <-time.After(startDeadline()):", "\t\tcase <-time.After(24 * time.Hour):", ['review_r7_recovery_failure_serves']),
     # Red-team finding 2 (trainenv): only the project's verify hook gives a verdict; infrastructure failures are 75, no rejection.
     'te_any_failure_is_verdict': ('train.go', "\t\t\tif errors.As(err, &exit) && exit.ExitCode() == exitRejected {", "\t\t\tif _ = exit; err != nil {",

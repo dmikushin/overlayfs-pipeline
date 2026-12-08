@@ -22,7 +22,12 @@ import (
 	"syscall"
 	"time"
 
+	api "github.com/containerd/containerd/api/services/snapshots/v1"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 // The daemon is the pipeline running as its own system user. Clients (the
@@ -919,21 +924,51 @@ func (a *admission) admit(uid uint32, readOnly bool) (func(), string) {
 	}), ""
 }
 
-// waitServing returns once the in-process plugin server accepts connections.
+// waitServing returns once the plugin server answers a request that needs
+// its metadata store open: a Stat of a key no snapshot has, answered NotFound
+// by the store, within request_timeout_seconds. A connect alone proves
+// nothing: the socket listens (pluginListen) before the server has opened
+// the store, or when it never will, so a dial succeeded for a server that
+// then failed and the daemon reported serving. No answer or another error
+// fails the start attempt like a server that did not start: the daemon
+// keeps the control socket and refuses with the cause (75) and retries.
+// During a handover the predecessor's server shares the socket and may be
+// the one that answers; it is ready, so the answer is still a proof.
 func waitServing(ctx context.Context, cfg *Config, served chan error) error {
-	for {
-		if conn, err := net.Dial("unix", cfg.Socket); err == nil {
-			conn.Close()
-			return nil
-		}
-		select {
-		case err := <-served:
-			return fmt.Errorf("daemon: plugin server did not start: %v", err)
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
+	ready := make(chan error, 1)
+	go func() { ready <- pluginAnswers(ctx, cfg) }()
+	select {
+	case err := <-served:
+		return fmt.Errorf("daemon: plugin server did not start: %v", err)
+	case err := <-ready:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+}
+
+// readinessKey is a snapshot key no snapshot has (keys the engine makes never
+// start with a dot).
+const readinessKey = ".readiness-probe"
+
+func pluginAnswers(ctx context.Context, cfg *Config) error {
+	conn, err := grpc.NewClient("unix://"+cfg.Socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("daemon: plugin server %s: connect: %w", cfg.Socket, err)
+	}
+	defer conn.Close()
+	bound := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
+	callCtx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	_, err = api.NewSnapshotsClient(conn).Stat(callCtx, &api.StatSnapshotRequest{Snapshotter: "build-overlay", Key: readinessKey},
+		grpc.WaitForReady(true))
+	if err == nil || grpcstatus.Code(err) == codes.NotFound {
+		return nil
+	}
+	if errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		return fmt.Errorf("daemon: plugin server %s did not answer a Stat within request_timeout_seconds=%d (it accepts but its store is not serving)", cfg.Socket, cfg.RequestTimeoutSeconds)
+	}
+	return fmt.Errorf("daemon: plugin server %s: readiness Stat failed: %v", cfg.Socket, err)
 }
 
 // readRequest reads the request line and the descriptors sent with it.
