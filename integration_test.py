@@ -20,11 +20,14 @@ import sys
 import tempfile
 import time
 import shutil
+import signal
 import socket
 import traceback
 import types
 
 binary = Path(sys.argv[1]).resolve(strict=True)
+# BS_FIXTURE_ROOT: where the private bs-* fixture directories are made (default /dev/shm).
+FIXTURE_ROOT = os.environ.get('BS_FIXTURE_ROOT', '/dev/shm')
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
 # --via-daemon: every Pipeline runs `daemon` instead of `serve`, and its CLI
 # calls of the client commands go through the control socket.
@@ -7835,6 +7838,183 @@ def trash_alias_copy(tmp):
     finally:
         f.finish()
 
+def _alive(pid):
+    """The process exists and is not a zombie."""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    except OSError:
+        return False
+
+
+@scenario
+def handover_activation(tmp):
+    """I1: activating a release hands the control socket over. 20 landings/execs in flight on the old daemon all
+    finish with their own outcome; clients that connect during the handover are served by the new daemon; the old
+    daemon exits after its last request; a second activation right after loses nothing; systemd learns each new
+    main pid (READY=1, MAINPID=) before the old daemon may exit."""
+    import socket as socketmod
+    import threading
+    tmp = Path(tmp)
+    here = Path(__file__).resolve().parent
+    # A fake systemd notify socket: records every message and answers BARRIER=1 by closing the descriptor sent.
+    notify_path = tmp / 'notify.sock'
+    notify = socketmod.socket(socketmod.AF_UNIX, socketmod.SOCK_DGRAM)
+    notify.bind(str(notify_path))
+    notes = []
+
+    def listen():
+        while True:
+            try:
+                data, fds, _, _ = socketmod.recv_fds(notify, 4096, 4)
+            except OSError:
+                return
+            notes.append(data.decode())
+            for fd in fds:
+                os.close(fd)
+    threading.Thread(target=listen, daemon=True).start()
+
+    f = project_fixture(tmp, max_clients=64)
+    io = f.io()
+    prefix = tmp / 'prefix'
+    (prefix / 'releases').mkdir(parents=True)
+
+    def make_release(name):
+        rel = prefix / 'releases' / name
+        rel.mkdir()
+        files = ['build-snapshotter', 'overlay-land.sh', 'worktree.py']
+        for name_ in files:
+            shutil.copy2(f.bs.parent / name_, rel / name_)
+        sums = subprocess.run(['sha256sum', *files], cwd=rel, check=True, capture_output=True, text=True).stdout
+        (rel / 'SHA256SUMS').write_text(sums)
+        return rel
+
+    def point_current(name):
+        link = prefix / '.current.test'
+        link.symlink_to(f'releases/{name}')
+        link.rename(prefix / 'current')
+
+    def serving_pid():
+        return int((f.d.control.parent / (f.d.control.name + '.pid')).read_text())
+
+    def exe(pid):
+        return os.readlink(f'/proc/{pid}/exe')
+
+    make_release('a' * 12)
+    point_current('a' * 12)
+    f.d.stop()
+    genv = {k: v for k, v in f.d.env.items() if k.startswith('GIT_')}
+    f.d = Daemon(f.p, prefix / 'current' / 'build-snapshotter', {'NOTIFY_SOCKET': str(notify_path)})
+    f.d.env.update(genv)
+    f.d.bs = f.bs  # clients run a fixed binary; only the daemon follows PREFIX/current
+    first = f.d.proc.pid
+    later = []
+    try:
+        def gated_exec(n, gate):
+            out = tmp / f'out-{n}'
+            script = f'touch {io}/{n}.started; while [ ! -e {io}/{gate} ]; do sleep 0.05; done; echo {n} > "$OVERLAY_LAND_OUT/r"'
+            proc = f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-c', script, background=True,
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            servers.append(proc)
+            return n, out, proc
+
+        def quick_exec(n):
+            out = tmp / f'out-{n}'
+            good(f.d.client('exec', '-project', 'p', '-o', str(out), '--', 'sh', '-c', f'echo {n} > "$OVERLAY_LAND_OUT/r"'))
+            assert (out / 'r').read_text() == f'{n}\n'
+
+        def served_by(marker):
+            lines = [l for l in f.d.err.read_text().splitlines() if 'client request started' in l and marker in l]
+            assert len(lines) == 1, lines
+            return int(re.search(r'daemon_pid=(\d+)', lines[0]).group(1))
+
+        landings = []
+        for i, gate in enumerate(('g5', 'g6', 'g7', 'g8')):
+            change = f.side(f'h{i}.txt', f'h{i}\n', f'handover-{i}')
+            landings.append((f'handover-{i}', f.start(change, gate)))
+        execs = [gated_exec(f'e{i}', 'go') for i in range(16)]
+        for (_, proc), gate in zip(landings, ('g5', 'g6', 'g7', 'g8')):
+            f.wait_started(gate, proc)
+        for n, _, proc in execs:
+            wait_for(lambda: (io / f'{n}.started').exists() or proc.poll() is not None, f'{n} did not start', 30)
+            assert proc.poll() is None, (n, proc.returncode, proc.stderr.read())
+
+        # Activation 1 through install.sh: the release for HEAD exists, so --activate verifies, flips and hands over.
+        head = subprocess.run(['git', '-C', here, 'rev-parse', '--short=12', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        make_release(head)
+        r = subprocess.run([here / 'install.sh', '--activate', prefix], capture_output=True, text=True)
+        assert r.returncode == 0 and f'handover {f.d.control}: pid {first}' in r.stderr, (r.returncode, r.stderr)
+        second = serving_pid()
+        assert second != first and _alive(second) and _alive(first), (first, second)
+        later.append(second)
+        assert exe(second) == str(prefix / 'releases' / head / 'build-snapshotter'), exe(second)
+        assert f'handover {f.d.control}: pid {first}' in r.stderr and f'pid {second}' in r.stderr and 'serving' in r.stderr, r.stderr
+        assert any(f'MAINPID={second}' in n for n in notes), notes
+        print('PASS: install.sh --activate handed the control socket to a new daemon of the new release, 20 requests still in flight on the old', flush=True)
+        quick_exec('during1')
+        assert served_by('during1') == second
+        good(f.d.client('status'))
+        print('PASS: a client connecting during the handover is served by the new daemon', flush=True)
+
+        execs2 = [gated_exec(f'f{i}', 'go2') for i in range(5)]
+        for n, _, proc in execs2:
+            wait_for(lambda: (io / f'{n}.started').exists() or proc.poll() is not None, f'{n} did not start', 30)
+            assert proc.poll() is None, (n, proc.returncode, proc.stderr.read())
+        # Activation 2 right after, while both older daemons still have requests in flight.
+        make_release('c' * 12)
+        point_current('c' * 12)
+        r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stderr)
+        third = serving_pid()
+        later.append(third)
+        assert len({first, second, third}) == 3 and all(map(_alive, (first, second, third)))
+        assert exe(third) == str(prefix / 'releases' / ('c' * 12) / 'build-snapshotter')
+        assert any(f'MAINPID={third}' in n for n in notes), notes
+        quick_exec('during2')
+        assert served_by('during2') == third
+
+        for gate in ('go', 'go2', 'g5', 'g6', 'g7', 'g8'):
+            (io / gate).touch()
+        for n, out, proc in execs + execs2:
+            code, err = finish(proc)
+            assert code == 0 and (out / 'r').read_text() == f'{n}\n', (n, code, err)
+            assert 'connect' not in err.lower(), (n, err)
+        for subject, proc in landings:
+            code, err = finish(proc)
+            assert code == 0, (subject, code, err)
+        published = f.subjects(f.git(f.canonical, 'rev-list', '--max-parents=0', 'refs/heads/published'))
+        assert all(f'handover-{i}' in published for i in range(4)), published
+        print('PASS: all 25 in-flight requests finished with their own outcome across two activations', flush=True)
+        wait_for(lambda: not _alive(first) and not _alive(second), 'old daemons did not exit after their last request', 30)
+        assert f.d.proc.wait() == 0, f.d.proc.returncode
+        assert _alive(third) and serving_pid() == third
+        # The plugin server moved too: the newest daemon serves it once the older ones are gone.
+        wait_for(lambda: f'pid={third}' in ''.join(l for l in f.d.err.read_text().splitlines() if 'msg=serving' in l), 'plugin server not taken over', 30)
+        quick_exec('after')
+        assert served_by('after') == third
+        f.p.consistent_with(f.d.err)
+        print('PASS: the old daemons exited after their last request; the newest serves control and plugin sockets', flush=True)
+
+        # A release whose daemon cannot start: the handover fails, the serving daemon keeps serving.
+        broken = make_release('d' * 12)
+        (broken / 'build-snapshotter').unlink()
+        (broken / 'build-snapshotter').write_text('#!/bin/sh\necho broken release >&2\nexit 3\n')
+        (broken / 'build-snapshotter').chmod(0o755)
+        point_current('d' * 12)
+        r = subprocess.run([prefix / 'releases' / ('c' * 12) / 'build-snapshotter', 'handover', prefix], capture_output=True, text=True)
+        assert r.returncode != 0 and f'pid {third} keeps serving' in r.stderr and 'exited before it accepted' in r.stderr, (r.returncode, r.stderr)
+        assert serving_pid() == third and _alive(third)
+        quick_exec('afterbroken')
+        assert served_by('afterbroken') == third
+        print('PASS: a release whose daemon does not start is refused; the serving daemon keeps serving', flush=True)
+    finally:
+        for pid in later:
+            if _alive(pid):
+                os.kill(pid, signal.SIGTERM)
+        for pid in later:
+            wait_for(lambda: not _alive(pid), f'daemon {pid} did not stop', 30)
+        notify.close()
+
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
 import fixture_guard  # noqa: E402
 
@@ -7880,7 +8060,7 @@ def harness_fixture_guard(tmp):
     assert r.returncode == 1 and 'leaked_mounts=1' in r.stdout and 'fail1=leaked_mounts' in r.stdout, r.stdout[-300:]
     assert not d.exists() and not fixture_guard.mounts_under(d)
     print('PASS: a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; the mount is then removed', flush=True)
-    stale = Path(tempfile.mkdtemp(prefix='bs-', dir='/dev/shm'))
+    stale = Path(tempfile.mkdtemp(prefix='bs-', dir=FIXTURE_ROOT))
     _probe_mount(stale / 'x')
     dead = subprocess.Popen(['true'])
     dead.wait()
@@ -7895,14 +8075,14 @@ def harness_fixture_guard(tmp):
 
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
-swept_dirs, swept_mounts = fixture_guard.sweep('/dev/shm/bs-*')
+swept_dirs, swept_mounts = fixture_guard.sweep(FIXTURE_ROOT + '/bs-*')
 if swept_dirs:
     print(f'swept_fixtures={swept_dirs} swept_mounts={swept_mounts}', flush=True)
 failed = []
 leaked_total = 0
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
 for fn in selected:
-    tmp = tempfile.mkdtemp(prefix='bs-', dir='/dev/shm')
+    tmp = tempfile.mkdtemp(prefix='bs-', dir=FIXTURE_ROOT)
     with open(os.path.join(tmp, '.owner'), 'w') as fh:
         json.dump({'pid': os.getpid(), 'start': fixture_guard.start_time(os.getpid()),
                    'suite': os.environ.get('BS_SUITE_ID', '')}, fh)

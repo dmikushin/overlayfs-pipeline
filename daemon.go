@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -244,11 +245,21 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	}()
 	// SIGHUP (a terminal or session that went away) does not stop the
 	// service; SIGTERM and SIGINT stop it, logged with their name.
+	// SIGUSR2 asks for a handover to the release os.Args[0] names now
+	// (handover.go).
+	handoverRequests := make(chan struct{}, 1)
 	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)
 	defer signal.Stop(signals)
 	go func() {
 		for sig := range signals {
+			if sig == syscall.SIGUSR2 {
+				select {
+				case handoverRequests <- struct{}{}:
+				default:
+				}
+				continue
+			}
 			if sig == syscall.SIGHUP {
 				logger.Warn("SIGHUP ignored: the daemon keeps running (stop it with SIGTERM)")
 				continue
@@ -265,8 +276,16 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if !absolute(control) {
 		return usageError{fmt.Errorf("daemon requires an absolute -control socket path, got %q", control)}
 	}
-	lock, err := os.OpenFile(control+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	// A daemon started by a handover gets its predecessor's sockets and
+	// locks (the same open files: the locks stay held throughout).
+	inh, err := inheritedFiles()
 	if err != nil {
+		return err
+	}
+	lock := (*os.File)(nil)
+	if inh != nil {
+		lock = inh.controlLock
+	} else if lock, err = os.OpenFile(control+".lock", os.O_CREATE|os.O_RDWR, 0600); err != nil {
 		return fmt.Errorf("daemon: open control lock: %w", err)
 	}
 	defer lock.Close()
@@ -277,23 +296,44 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := recoverStore(cfg); err != nil {
 		return fmt.Errorf("daemon: store recovery: %w", err)
 	}
-	if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("daemon: remove stale control socket: %w", err)
-	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: control, Net: "unix"})
-	if err != nil {
-		return fmt.Errorf("daemon: listen on %s: %w", control, err)
+	var listener, plugin *net.UnixListener
+	var pluginLock *os.File
+	if inh != nil {
+		listener, plugin, pluginLock = inh.control, inh.plugin, inh.pluginLock
+	} else {
+		if err := os.Remove(control); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("daemon: remove stale control socket: %w", err)
+		}
+		if listener, err = net.ListenUnix("unix", &net.UnixAddr{Name: control, Net: "unix"}); err != nil {
+			return fmt.Errorf("daemon: listen on %s: %w", control, err)
+		}
+		// Clients are the members of the service's group.
+		if err := os.Chmod(control, 0660); err != nil {
+			listener.Close()
+			return fmt.Errorf("daemon: chmod control socket: %w", err)
+		}
+		if pluginLock, plugin, err = pluginListen(cfg); err != nil {
+			listener.Close()
+			return err
+		}
+		// The socket files may be shared with a successor: closing never
+		// removes them (a later start replaces a stale one).
+		listener.SetUnlinkOnClose(false)
+		plugin.SetUnlinkOnClose(false)
 	}
 	defer listener.Close()
-	// Clients are the members of the service's group.
-	if err := os.Chmod(control, 0660); err != nil {
-		return fmt.Errorf("daemon: chmod control socket: %w", err)
-	}
+	defer pluginLock.Close()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// The plugin server stops after the last request (its own context), the
+	// background work at a handover.
+	pluginCtx, stopPlugin := context.WithCancel(ctx)
+	defer stopPlugin()
+	background, stopBackground := context.WithCancel(ctx)
+	defer stopBackground()
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, cfg) }()
+	go func() { served <- serveOn(pluginCtx, cfg, plugin) }()
 	if err := waitServing(ctx, cfg, served); err != nil {
 		return err
 	}
@@ -310,17 +350,17 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-background.Done():
 				return
 			case <-ticker.C:
-				checkRuntimes(ctx, cfg)
+				checkRuntimes(background, cfg)
 			}
 		}
 	}()
-	reap := startReaper(ctx, cfg)
+	reap := startReaper(background, cfg)
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
-	startWorktreeMaintenance(ctx, cfg, self)
+	startWorktreeMaintenance(background, cfg, self)
 	// Private directories of exec -commit requests killed outright: swept at
 	// start and every reap interval (and by the next exec -commit).
 	sweepExecDirs(cfg)
@@ -329,14 +369,72 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-background.Done():
 				return
 			case <-ticker.C:
 				sweepExecDirs(cfg)
 			}
 		}
 	}()
-	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients)
+	logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients, "pid", os.Getpid())
+	// This daemon serves: CONTROL.pid names it (for `handover`), systemd
+	// learns it is the main process before the predecessor may exit.
+	pidFile := control + ".pid"
+	if err := writeAtomic(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n")); err != nil {
+		return fmt.Errorf("daemon: write %s: %w", pidFile, err)
+	}
+	state := "READY=1"
+	if inh != nil {
+		state = fmt.Sprintf("MAINPID=%d\nREADY=1", os.Getpid())
+	}
+	if err := sdNotify(state); err != nil {
+		logger.Warn("systemd notification failed", "state", state, "error", err)
+	}
+	if inh != nil {
+		_, err := inh.ready.WriteString("ready\n")
+		inh.ready.Close()
+		if err != nil {
+			return fmt.Errorf("daemon: handover: report readiness: %w", err)
+		}
+	}
+	var handedOver atomic.Bool
+	var inFlight atomic.Int64
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-handoverRequests:
+			}
+			logger.Info("handover requested: starting the daemon of the release os.Args[0] names now", "path", os.Args[0])
+			pid, exe, err := startSuccessor(listener, lock, plugin, pluginLock)
+			rec := handoverRecord{OldPID: os.Getpid(), NewPID: pid, NewExe: exe}
+			if err != nil {
+				logger.Error("handover failed; this daemon keeps serving", "error", err)
+				rec.Outcome = "failed: " + err.Error()
+				if err := writeAtomic(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n")); err != nil {
+					logger.Error("handover: restore pid file", "path", pidFile, "error", err)
+				}
+			} else {
+				handedOver.Store(true)
+				listener.Close()
+				rec.Outcome = "handed over"
+			}
+			rec.InFlight = inFlight.Load()
+			rec.Time = time.Now().UTC().Format(time.RFC3339Nano)
+			if rec.Outcome == "handed over" {
+				logger.Info("handed over: no longer accepting; finishing the requests in flight, then exiting",
+					"new_pid", pid, "new_exe", exe, "in_flight", rec.InFlight)
+			}
+			data, _ := json.Marshal(rec)
+			if err := writeAtomic(control+".handover", append(data, '\n')); err != nil {
+				logger.Error("handover: write record", "error", err)
+			}
+			if handedOver.Load() {
+				return
+			}
+		}
+	}()
 	// Shutdown closes the listener and every connection, idle or not, so no
 	// peer keeps a stopped daemon alive.
 	var mu sync.Mutex
@@ -357,6 +455,18 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
+			if handedOver.Load() && ctx.Err() == nil {
+				// Requests in flight finish; then the plugin server stops
+				// (running calls finish, clients reconnect to the successor).
+				stopBackground()
+				running.Wait()
+				stopPlugin()
+				if err := <-served; err != nil {
+					logger.Warn("plugin server stopped", "error", err)
+				}
+				logger.Info("handover complete: the last request finished; exiting")
+				return nil
+			}
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -395,8 +505,10 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			conn.Close()
 		}
 		running.Add(1)
+		inFlight.Add(1)
 		go func() {
 			defer running.Done()
+			defer inFlight.Add(-1)
 			defer func() {
 				mu.Lock()
 				delete(conns, conn)
@@ -494,7 +606,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, r
 		logger.Error("client request refused: no peer credentials")
 		return
 	}
-	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "request", newID()[:12])
+	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "request", newID()[:12], "daemon_pid", os.Getpid())
 	// Written within a deadline, so a client that never reads its reply
 	// (which may quote the client's own oversized request) cannot hold this
 	// handler and its slot.
