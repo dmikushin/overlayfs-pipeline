@@ -1656,12 +1656,20 @@ class Client:
         pidfd = os.pidfd_open(pid) if pid else None
         try:
             if self.mount_state(wt) != 'absent':
-                # Not lazy: every user found above has refused already, so a
-                # busy mount here is a user this scan cannot see (another
-                # uid's process): EBUSY keeps the upper.
+                # Not lazy (-z), unlike detach_and_wait: the callers refused every
+                # user they found, and an idle copy elsewhere (peer, slave or
+                # private, with mounts of its own on top) does not make a plain
+                # unmount fail (measured 2026-12-08 10:29). EBUSY therefore means
+                # a user that came after that check, or one it cannot see (a
+                # cwd-only user of another uid): the mount stays where it is and
+                # the upper is kept. A lazy detach would have taken the mount
+                # away from that user before the refusal (holders_cross_ns,
+                # mutant wt_no_lazy_detach).
                 p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
                 if p.returncode:
-                    raise Refusal(f'unmount of {wt} failed: {p.stderr.strip()}; its upper {upper_dir} is kept')
+                    held = self.in_use(wt, upper_dir, dev)
+                    raise Refusal(f'{wt} is in use{" by " + ", ".join(held) if held else ""} (unmount: '
+                                  f'{p.stderr.strip()}); it stays mounted and its upper {upper_dir} is kept')
             if pidfd is None:
                 return
             poller = select.poll()
@@ -1854,12 +1862,14 @@ class Client:
         # survive the removal (measured 22:58).
         self.git('worktree', 'unlock', wt, check=False)
         if state in ('mounted', 'stale'):
-            # Lazy detach: a copy of this mount inside another mount namespace
-            # (an OverlayFS build layer created while it existed) is a peer of
-            # this shared mount, and a busy peer makes a plain unmount fail
-            # with EBUSY although no process of this namespace holds it.
             # The upper is deleted only once the daemon is gone (finding 3).
-            self.detach_for_delete(wt, upper, dev)
+            test_barrier(name, 'remove-checked')  # test hook: a user arriving after the check
+            try:
+                self.detach_for_delete(wt, upper, dev)
+            except Refusal:
+                if self.mount_state(wt) == 'mounted':
+                    self.lock_worktree(wt)
+                raise
         test_barrier(name, 'remove-unmounted')  # test hook: a watcher pass while unmounted
         self.keep_unsaved_head(name, wt)
         self.git('worktree', 'remove', '--force', wt, check=False)

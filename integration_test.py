@@ -4228,6 +4228,32 @@ def holders_cross_ns(tmp):
         w = foreign_write(h, f'{wt}/late.txt')
         assert w.returncode != 0, 'the idle copy still writes after remove'
         print(f'PASS: an idle private copy does not block remove; afterwards it cannot write ({w.stderr.strip()[-80:]})', flush=True)
+        # A user arriving in a peer copy after remove's holder check: the plain
+        # unmount fails, the worktree stays mounted (and locked) with its upper.
+        f.wt('create', 'hrace')
+        wt = f.path('hrace')
+        barrier = f.tmp / 'barrier-hrace'
+        barrier.mkdir()
+        proc = subprocess.Popen([f.bs, 'worktree', 'remove', 'hrace', '--discard'], env=dict(f.wenv, WT_TEST_REAP_BARRIER=str(barrier)),
+                                cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = None
+        while proc.poll() is None:
+            for reached in barrier.glob('*.reached'):
+                key = reached.name[:-len('.reached')]
+                if key == 'hrace.remove-checked' and late is None:
+                    late = foreign_holder('unchanged', f'cd {wt} && exec sleep 600')
+                    holders.append(late)
+                (barrier / (key + '.release')).touch()
+            time.sleep(0.05)
+        out, err = proc.communicate()
+        assert late is not None and proc.returncode == 75 and f'{late.pid}:' in err, (proc.returncode, err[-400:])
+        assert Client_mount_state(wt) == 'mounted' and (f.uppers / 'hrace/upper').is_dir(), 'a refused remove took the mount away'
+        assert 'locked' in f.git(f.user, 'worktree', 'list', '--porcelain').split(f'worktree {wt}\n')[1].split('\n\n')[0]
+        late.kill()
+        late.wait()
+        holders.remove(late)
+        f.wt('remove', 'hrace', '--discard')
+        print('PASS: a user arriving after the holder check: the plain unmount refuses, mount, lock and upper stay', flush=True)
         f.wt('create', 'hplain')
         f.wt('remove', 'hplain')
         assert not os.path.exists(f.path('hplain')) and not (f.uppers / 'hplain').exists()
@@ -4311,20 +4337,22 @@ def holders_other_uid_mmap(tmp):
         sock_dir = f.tmp / 'mapsock'
         sock_dir.mkdir()
         sock_dir.chmod(0o1777)
+        f.tmp.chmod(f.tmp.stat().st_mode | 0o011)  # traversable for the user, to reach the socket only
         sock = sock_dir / 'sock'
         here = Path(__file__).resolve().parent
-        mapper = subprocess.Popen(['sudo', '-n', '-u', user, sys.executable, str(here / 'tests/fd_mapper.py'), str(sock)],
+        # Its source on the command line: the user cannot traverse this tree or the fixture's.
+        mapper = subprocess.Popen(['sudo', '-n', '-u', user, sys.executable, '-c', (here / 'tests/fd_mapper.py').read_text(), str(sock)],
                                   stdin=subprocess.DEVNULL)
         wait_for(sock.exists, 'the mapper did not listen', 10)
         # The sender opens the file through its own private copy of the mount and exits: the
         # mapping is all that keeps that copy (and the daemon) alive.
         send = ("import os, socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); "
                 "fd = os.open(sys.argv[2], os.O_RDWR); socket.send_fds(s, [b'x'], [fd]); os.close(fd); "
-                "assert s.recv(16) == b'mapped\\n'")
+                "print(s.recv(64).decode().strip())")
         r = subprocess.run(['unshare', '-rm', '--propagation', 'private', sys.executable, '-c', send, str(sock), str(wt / 'm.bin')],
                            capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr[-400:]
-        pid = int(subprocess.run(['pgrep', '-u', user, '-f', 'fd_mapper'], capture_output=True, text=True).stdout.split()[0])
+        assert r.returncode == 0 and r.stdout.startswith('mapped '), (r.stdout, r.stderr[-400:])
+        pid = int(r.stdout.split()[1])
         try:
             open(f'/proc/{pid}/maps').read()
             raise AssertionError('the mapper\'s /proc/PID/maps is readable: not another uid')
@@ -4332,7 +4360,7 @@ def holders_other_uid_mmap(tmp):
             pass
         here_mod = str(f.bs.parent)
         scan = subprocess.run([sys.executable, '-c', f'import sys; sys.path.insert(0, {here_mod!r}); import worktree_holders as h; '
-                               f'print(h.holders({str(wt)!r}, {str(f.uppers / "om")!r}))'], capture_output=True, text=True)
+                               f'print(h.holders({str(wt)!r}, {str(f.uppers / "om")!r}, exclude=[{fuse_pid(wt)}]))'], capture_output=True, text=True)
         assert scan.stdout.strip() == '[]', ('control: the /proc scan alone sees the mapper', scan.stdout, scan.stderr)
         r = f.wt('remove', 'om', '--discard', check=False)
         assert r.returncode == 75 and '.busy' in r.stderr, (r.returncode, r.stderr[-500:])
