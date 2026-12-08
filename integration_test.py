@@ -7,6 +7,7 @@ Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
+import errno
 import re
 import fcntl
 import json
@@ -6997,6 +6998,139 @@ def review_e1_trash(tmp):
         assert sorted(e.get('entry') for e in svc) == sorted(e['evicted'] for e in evicted), (svc, evicted)
         assert not log.exists()
         print(f'PASS: E1: the watcher forwarded {len(svc)} of {len(evicted)} evictions into the service log', flush=True)
+    finally:
+        f.finish()
+
+
+def trash_files(trash, name):
+    return [p for p in trash.rglob(name) if p.is_file()]
+
+
+@scenario
+def review_trash_a_oversize_refused(tmp):
+    """Red-team 9a (R6): an upper-only file larger than trash_max cannot be kept, so its unlink and a rename over it fail with ENOSPC and the file stays; nothing is evicted for it."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n')
+    try:
+        f.wt('create', 'a')
+        w = f.path('a')
+        (w / 'small.txt').write_text('small\n')
+        os.remove(w / 'small.txt')
+        (w / 'big.dat').write_bytes(b'\3' * (cap + (1 << 20)))
+        (w / 'x').write_text('x')
+        for op in (lambda: os.remove(w / 'big.dat'), lambda: os.rename(w / 'x', w / 'big.dat')):
+            try:
+                op()
+                raise AssertionError('a file larger than trash_max was removed although the trash could not keep it')
+            except OSError as e:
+                assert e.errno == errno.ENOSPC, e
+        assert (w / 'big.dat').stat().st_size == cap + (1 << 20)
+        assert not (f.uppers / 'a/trash.log').exists(), (f.uppers / 'a/trash.log').read_text()
+        assert trash_files(f.uppers / 'a/trash', 'small.txt'), 'the refusal evicted a kept entry'
+        print('PASS: 9a: unlink and rename-over of a file larger than trash_max fail with ENOSPC; the file and the trash stay', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_b_tracked_kept(tmp):
+    """Red-team 9b (R6): eviction takes git-ignored entries first (largest first), then untracked ones; a tracked changed file is never evicted, and a tracked one the trash cannot hold is refused with ENOSPC before anything is evicted."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n')
+    try:
+        f.wt('create', 'b')
+        w = f.path('b')
+        (w / 'src').mkdir()
+        (w / 'build').mkdir()
+        (w / '.gitignore').write_text('build/\n')
+        srcs = [f'src/s{i}.c' for i in range(3)]
+        for rel in srcs + ['big.dat']:
+            (w / rel).write_text('committed\n')
+        f.git(w, 'add', '.gitignore', 'big.dat', *srcs)
+        f.git(w, 'commit', '-qm', 'sources')
+        for i, rel in enumerate(srcs):  # tracked, changed, larger than every build file
+            (w / rel).write_bytes(bytes([65 + i]) * (3 << 20))
+        (w / 'notes.txt').write_bytes(b'n' * (2 << 20))  # untracked
+        for i in range(20):
+            (w / f'build/o{i}.o').write_bytes(b'\0' * (1 << 20))  # ignored
+        shutil.rmtree(w / 'src')
+        os.remove(w / 'notes.txt')
+        try:
+            shutil.rmtree(w / 'build')
+        except OSError:
+            print('DEBUGLOG', (f.uppers / 'b/fuse.log').read_text()[-3000:], flush=True)
+            raise
+        trash = f.uppers / 'b/trash'
+        kept = sum(p.stat().st_size for p in trash.rglob('*') if p.is_file())
+        print("DEBUG", sorted((p.relative_to(trash).as_posix(), p.stat().st_size) for p in trash.rglob("*") if p.is_file()), (f.uppers / "b/trash.log").read_text() if (f.uppers / "b/trash.log").exists() else None, flush=True)
+        assert kept <= cap, kept
+        f.wt('undelete', 'b', *srcs, 'notes.txt')
+        assert all((w / rel).read_bytes() == bytes([65 + i]) * (3 << 20) for i, rel in enumerate(srcs))
+        assert (w / 'notes.txt').stat().st_size == 2 << 20
+        print(f'PASS: 9b: rm -rf src build (build files smaller than sources): 3 of 3 tracked sources and the untracked file restored, trash {kept} bytes', flush=True)
+        # Fill the trash with tracked changed work, then remove a tracked file it cannot hold.
+        shutil.rmtree(w / 'src')
+        os.remove(w / 'notes.txt')
+        (w / 'big.dat').write_bytes(b'B' * (12 << 20))
+        try:
+            os.remove(w / 'big.dat')
+            raise AssertionError('a tracked changed file the trash cannot hold was removed')
+        except OSError as e:
+            assert e.errno == errno.ENOSPC, e
+        assert (w / 'big.dat').stat().st_size == 12 << 20
+        assert trash_files(trash, 'notes.txt'), 'the refused removal evicted the untracked entry anyway'
+        assert len([p for p in trash.rglob('s*.c') if p.is_file() and p.stat().st_size == 3 << 20]) == 6
+        print('PASS: 9b: a tracked changed file the trash cannot hold is refused (ENOSPC); nothing evicted for it', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_c_expiry_accounted(tmp):
+    """Red-team 9c (R6): trash expiry by the client is reported to the mount's trash accounting, so expired bytes no longer count against trash_max and a later removal is kept without false evictions."""
+    cap = 20000000
+    f = WorktreeFixture(tmp, yml_extra=f'  trash_max_bytes: {cap}\n  trash_hours: 0.0003\n')
+    try:
+        f.wt('create', 'c')
+        w = f.path('c')
+        (w / 'keep.txt').write_text('work in the upper\n')
+        for i in range(3):
+            (w / f'old{i}').write_bytes(b'o' * (5 << 20))
+            os.remove(w / f'old{i}')
+        time.sleep(1.2)  # trash_hours 0.0003 = 1.08 s
+        f.wt('reap', '--apply')
+        trash = f.uppers / 'c/trash'
+        assert not list(trash.iterdir()), 'the trash did not expire'
+        (w / 'new.dat').write_bytes(b'N' * (8 << 20))
+        os.remove(w / 'new.dat')
+        log = f.uppers / 'c/trash.log'
+        assert not log.exists(), log.read_text()
+        f.wt('undelete', 'c', 'new.dat')
+        assert (w / 'new.dat').read_bytes() == b'N' * (8 << 20)
+        print('PASS: 9c: after expiry the mount counts only live trash: an 8 MB removal is kept, no eviction logged', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_trash_d_undelete_version(tmp):
+    """Red-team 9d (R6): `: > f; rm f` keeps the truncated (empty) version as its own entry; `undelete --version N` restores the content before the truncation, the default the newest."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'd')
+        w = f.path('d')
+        (w / 'f.txt').write_text('precious\n')
+        open(w / 'f.txt', 'w').close()
+        os.remove(w / 'f.txt')
+        f.wt('undelete', 'd', 'f.txt')
+        assert (w / 'f.txt').read_text() == '', 'the default is not the newest version'
+        os.remove(w / 'f.txt')
+        f.wt('undelete', 'd', '--version', '3', 'f.txt')
+        assert (w / 'f.txt').read_text() == 'precious\n', (w / 'f.txt').read_text()
+        os.remove(w / 'f.txt')
+        r = f.wt('undelete', 'd', '--version', '9', 'f.txt', check=False)
+        assert r.returncode == 2 and 'version' in r.stderr, r.stderr
+        print('PASS: 9d: the truncated version is its own entry; undelete --version N restores the content before `: > f`', flush=True)
     finally:
         f.finish()
 

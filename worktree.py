@@ -1973,17 +1973,24 @@ class Client:
         self.audit('orphan-discarded', orphan=orphan)
 
     @holding_name_lock(60)
-    def undelete(self, name, paths, orphan=None):
+    def undelete(self, name, paths, orphan=None, version=1):
         """Restore files removed through the mount from the trash: the newest
         kept version of each PATH (all paths when none given) that is not in
-        the worktree now, written through the mount. With ORPHAN, from that
-        parked orphan instead (its upper's files, then its trash)."""
+        the worktree now, written through the mount; with VERSION N the N-th
+        newest (`: > f; rm f` keeps the content before the truncation as
+        version 2). With ORPHAN, from that parked orphan instead (its upper's
+        files, then its trash)."""
         wt = self.wt_path(name)
         if self.mount_state(wt) != 'mounted':
             raise WtError(f'{wt} is not mounted; `worktree recover {name}` first')
-        done, seen, refused = [], set(), []
+        if version < 1:
+            raise WtError(f'--version {version}: versions count from 1 (the newest)')
+        done, seen, refused, older = [], set(), [], {}
         for ns, rel, full in (self.orphan_entries(orphan) if orphan else self.trash_entries(name)):
             if rel in seen or (paths and rel not in paths):
+                continue
+            older[rel] = older.get(rel, 0) + 1
+            if older[rel] < version:
                 continue
             seen.add(rel)
             # Every component below the worktree root is opened without
@@ -2016,13 +2023,17 @@ class Client:
             finally:
                 os.close(d)
             done.append(rel)
-        missing = sorted(set(paths) - seen) if paths else []
+        short = sorted(r for r in older if r not in seen)
+        missing = sorted(set(paths) - seen - set(short)) if paths else []
         self.audit('undelete', name=name, restored=done, not_in_trash=missing, refused=refused,
                    **({'orphan': orphan} if orphan else {}))
         if refused:
             raise WtError(f'refused (a symlink or a missing directory in the path): {refused}; restored {len(done)}')
         if missing:
             raise WtError(f'not in the trash of {name}: {missing}; restored {len(done)}')
+        if short:
+            raise WtError(f'fewer than {version} kept versions in the trash of {name}: '
+                          f'{[f"{r} ({older[r]})" for r in short]}; restored {len(done)}')
         return done
 
     def expire_trash(self, name, hours):
@@ -2039,7 +2050,14 @@ class Client:
                 for ns, rel, full in [(0, os.path.relpath(os.path.join(d, n), os.path.join(top, stamp)), None)
                                       for d, _, fs in os.walk(os.path.join(top, stamp)) for n in fs]:
                     gone.append(rel)
-                shutil.rmtree(os.path.join(top, stamp), ignore_errors=True)
+                entry = os.path.join(top, stamp)
+                before = file_bytes(entry)
+                shutil.rmtree(entry, ignore_errors=True)
+                # The mount owns the trash accounting (trash_max): it consumes
+                # the bytes reported here at its next keep, so expired entries
+                # stop counting and are not "evicted" again.
+                with open(f'{top}.expired', 'a') as fh:
+                    fh.write(json.dumps({'expired': stamp, 'bytes': before - file_bytes(entry)}) + '\n')
         if gone:
             self.audit('trash-expired', name=name, paths=gone[:50], count=len(gone))
         return gone
@@ -3935,6 +3953,19 @@ def write_json_text(path, text):
     os.rename(tmp, path)
 
 
+def file_bytes(path):
+    """Apparent bytes (st_size) of the files below PATH: the unit of the
+    mount's trash accounting."""
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for fn in filenames:
+            try:
+                total += os.lstat(os.path.join(dirpath, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
 def dir_bytes(path):
     total = 0
     for dirpath, _, filenames in os.walk(path):
@@ -3969,6 +4000,7 @@ def client_main(argv):
     p.add_argument('--mounts-only', action='store_true', help='only remount gone or dead mounts (cheap; every 60 s)')
     p = sub.add_parser('undelete'); p.add_argument('name'); p.add_argument('paths', nargs='*')
     p.add_argument('--orphan', help='restore from this parked orphan (worktree ls) instead of the trash')
+    p.add_argument('--version', type=int, default=1, help='restore the N-th newest kept version (default 1: the newest)')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
     p.add_argument('--interval', default='15min')
@@ -4078,7 +4110,7 @@ def client_main(argv):
                     print(json.dumps({'name': n, 'error': str(e)}), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'undelete':
-            for rel in c.undelete(args.name, args.paths, orphan=args.orphan):
+            for rel in c.undelete(args.name, args.paths, orphan=args.orphan, version=args.version):
                 print(rel)
             return 0
         elif args.cmd == 'orphan-discard':
