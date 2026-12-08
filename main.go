@@ -160,7 +160,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon":
-	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain":
+	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain", "restore-runtime":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
 		case "wtchain":
@@ -271,6 +271,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			return usageError{errors.New("down requires -project P")}
 		}
 		return down(ctx, cfg, projectFlag, purge)
+	case "restore-runtime":
+		if projectFlag == "" {
+			return usageError{errors.New("restore-runtime: -project is required")}
+		}
+		return restoreRuntime(ctx, cfg, projectFlag)
 	case "ps":
 		return ps(ctx, cfg)
 	case "config":

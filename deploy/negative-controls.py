@@ -419,7 +419,14 @@ MUTANTS = {
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
-    'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # Restores per project, supervised, bounded, cancelled by up (slice restore).
+    'rst_restores_serial': ('storeloss.go', "	go func() {\n		// Each project's restore on its own", "	func() {\n		// Each project's restore on its own", ['review_r7_restore_independent', 'review_r7_restore_lifecycle']),
+    'rst_no_deadline': ('storeloss.go', "	tctx, cancel := context.WithTimeout(ctx, cfg.restoreTimeout())", "	tctx, cancel := context.WithCancel(ctx)", ['review_r7_restore_independent']),
+    'rst_outlives_daemon': ('storeloss.go', "	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}", "	cmd.SysProcAttr = &syscall.SysProcAttr{}", ['review_r7_restore_independent']),
+    'rst_seed_not_stopped': ('storeloss.go', "	case <-ctx.Done():\n		_ = cmd.Process.Kill()", "	case <-make(chan struct{}):\n		_ = cmd.Process.Kill()", ['review_r7_restore_independent']),
+    'rst_up_no_takeover': ('daemon.go', "			takeOverRestore(name)\n", "", ['review_r7_restore_independent']),
+    'rst_cancel_is_failure': ('storeloss.go', "		if errors.Is(err, errUpBusy) || s.cancelled || ctx.Err() != nil {", "		if errors.Is(err, errUpBusy) || ctx.Err() != nil {", ['review_r7_restore_independent']),
+    'rst_restart_during_takeover': ('storeloss.go', "	if s.running || restorer.takenOver[name] {", "	if s.running {", ['review_r7_restore_independent']),
 }
 
 

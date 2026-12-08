@@ -97,6 +97,10 @@ type Config struct {
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
 	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
+	// RestoreTimeoutSeconds bounds one project's restore after a store loss
+	// (its seed): past it the restore is killed, the project stays gated
+	// with that error, and the next maintenance round retries it.
+	RestoreTimeoutSeconds int `json:"restore_timeout_seconds"`
 	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
 	// in front was rejected); past it the landing exits 75.
 	MaxAttempts int `json:"max_attempts"`
@@ -119,6 +123,10 @@ func (c *Config) lockTimeout() time.Duration {
 
 func (c *Config) publicationWait() time.Duration {
 	return time.Duration(c.PublicationWaitSeconds) * time.Second
+}
+
+func (c *Config) restoreTimeout() time.Duration {
+	return time.Duration(c.RestoreTimeoutSeconds) * time.Second
 }
 
 func (c *Config) cleanupTimeout() time.Duration {
@@ -269,6 +277,9 @@ func (c *Config) validate() error {
 	if c.SweepTimeoutSeconds < 1 {
 		problems = append(problems, "sweep_timeout_seconds must be at least 1")
 	}
+	if c.RestoreTimeoutSeconds < 1 {
+		problems = append(problems, "restore_timeout_seconds must be at least 1")
+	}
 	if c.ReapIntervalSeconds < 1 {
 		problems = append(problems, "reap_interval_seconds must be at least 1")
 	}
@@ -323,6 +334,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
+	flags.IntVar(&cfg.RestoreTimeoutSeconds, "restore-timeout", 1800, "seconds one project's restore (its seed) may run after a store loss before it is killed and retried later")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	var protect, projectPaths, allowedMounts stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
