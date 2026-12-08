@@ -88,9 +88,9 @@ func mountFork(m mount.Mount, target string) error {
 
 // forkFiles is what a project build's verification folder needs once the
 // mount worker has pivoted into the build's minimal root, opened before the
-// host tree goes: the fork's binary; /dev/fuse and the layer directories are
+// host tree goes: /dev/fuse, the fork's binary and the layer directories are
 // bound into the minimal root for the helper (isolation.ForkDevice,
-// ForkLayers).
+// ForkBinary, ForkLayers) and detached once it has mounted.
 //
 // Why after the pivot, from a new namespace: the fork's daemon lives as long
 // as the build. Started in the worker's first mount namespace, it kept that
@@ -108,17 +108,13 @@ func mountFork(m mount.Mount, target string) error {
 // (measured: "failed to load upper layer /proc/self/fd/5: No such file or
 // directory").
 type forkFiles struct {
-	bin     *os.File
+	bin     string
 	layers  []string // bound at forkLayerDir/<index> by the pivot
 	options []string // the fork's options, naming forkLayerDir/<index>
 }
 
 func openForkFiles(m mount.Mount) (*forkFiles, error) {
-	f := &forkFiles{}
-	var err error
-	if f.bin, err = os.Open(m.Source); err != nil {
-		return nil, fmt.Errorf("mount worker: open the fork %s: %w", m.Source, err)
-	}
+	f := &forkFiles{bin: m.Source}
 	// The upper and the workdir are bound as their common parent (the
 	// active snapshot's directory): the fork renames between them, which
 	// across two bind mounts fails with EXDEV (measured: "cannot open
@@ -147,8 +143,6 @@ func openForkFiles(m mount.Mount) (*forkFiles, error) {
 	return f, nil
 }
 
-func (f *forkFiles) close() { f.bin.Close() }
-
 // mount runs in the worker's namespace after the pivot: TARGET (the build's
 // view, bound into the minimal root) becomes a shared mount, so the fork's
 // mount made in the helper's namespace (a peer) appears here too. Then
@@ -159,7 +153,6 @@ func (f *forkFiles) mount(target string) error {
 		return fmt.Errorf("mount worker: make %s shared for the verification folder: %w", target, err)
 	}
 	cmd := exec.Command(workerBinary, "fork-mount-helper", target, strings.Join(f.options, ","))
-	cmd.ExtraFiles = []*os.File{f.bin}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNS}
 	cmd.Stdout, cmd.Stderr, cmd.Dir = os.Stderr, os.Stderr, "/"
 	if err := cmd.Run(); err != nil {
@@ -169,7 +162,7 @@ func (f *forkFiles) mount(target string) error {
 	if err := unix.Mount("", target, "", unix.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("mount worker: make %s private again: %w", target, err)
 	}
-	detach := []string{"/dev/fuse"}
+	detach := []string{"/dev/fuse", forkBinaryPath}
 	for i := range f.layers {
 		detach = append(detach, fmt.Sprintf("%s/%d", forkLayerDir, i))
 	}
@@ -187,11 +180,11 @@ func (f *forkFiles) mount(target string) error {
 
 // forkMountHelper is `fork-mount-helper TARGET OPTIONS`, in a mount namespace
 // of its own copied from the build's minimal root: it executes the fork
-// (fd 3), which mounts at TARGET (shared with the worker) and daemonizes.
+// (bound at forkBinaryPath), which mounts at TARGET (shared with the worker) and daemonizes.
 func forkMountHelper(args []string) error {
 	if len(args) != 2 {
 		return usageError{errors.New("fork-mount-helper TARGET OPTIONS")}
 	}
 	argv := []string{"fuse-overlayfs", "-o", args[1], args[0]}
-	return fmt.Errorf("fork-mount-helper: exec the fork: %w", unix.Exec("/proc/self/fd/3", argv, os.Environ()))
+	return fmt.Errorf("fork-mount-helper: exec the fork: %w", unix.Exec(forkBinaryPath, argv, os.Environ()))
 }

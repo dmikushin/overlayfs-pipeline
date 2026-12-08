@@ -833,7 +833,6 @@ func mounted(ctx context.Context, args []string) error {
 				if deferred, err = openForkFiles(m); err != nil {
 					return err
 				}
-				defer deferred.close()
 				continue
 			}
 			if err := mountFork(m, path); err != nil {
@@ -848,7 +847,7 @@ func mounted(ctx context.Context, args []string) error {
 	// After the snapshot is mounted (its layers live in the backend), so
 	// the build command itself never sees the store.
 	if deferred != nil {
-		isolate.ForkDevice, isolate.ForkLayers = true, deferred.layers
+		isolate.ForkDevice, isolate.ForkLayers, isolate.ForkBinary = true, deferred.layers, deferred.bin
 	}
 	if err := isolate.apply(); err != nil {
 		return err

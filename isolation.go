@@ -42,12 +42,18 @@ type isolation struct {
 	// ForkLayers (the same) are the verification folder's layer directories,
 	// bound at forkLayerDir/<index> for the helper and detached again.
 	ForkLayers []string `json:"-"`
+	// ForkBinary (the same) is the fork's binary, bound at forkBinaryPath:
+	// the daemon executes it from the minimal root, never from the host
+	// tree, whose detached mounts an executable it runs would keep alive.
+	ForkBinary string `json:"-"`
 }
 
 // forkLayerDir holds the verification folder's layers in the minimal root
 // while the fork's helper mounts it (forkFiles.mount).
-const forkLayerDir = "/.overlayfs-pipeline/layers"
-
+const (
+	forkLayerDir   = "/.overlayfs-pipeline/layers"
+	forkBinaryPath = "/.overlayfs-pipeline/fuse-overlayfs"
+)
 
 // systemDirs are bound read-only into a minimal root (symlinks, as /bin on
 // merged-/usr systems, are recreated as symlinks).
@@ -409,6 +415,14 @@ func (iso *isolation) pivot() error {
 		}
 		layers = append(layers, fd)
 	}
+	forkBinary := -1
+	if iso.ForkBinary != "" {
+		var err error
+		if forkBinary, err = open(iso.ForkBinary, true); err != nil {
+			return fmt.Errorf("mount worker: open the fork %s: %w", iso.ForkBinary, err)
+		}
+		layers = append(layers, forkBinary) // closed with them
+	}
 	defer func() {
 		for _, fd := range layers {
 			unix.Close(fd)
@@ -484,6 +498,19 @@ func (iso *isolation) pivot() error {
 				return fmt.Errorf("mount worker: remount %s read-only: %w", src.Dir, err)
 			}
 		}
+	}
+	if forkBinary >= 0 {
+		layers = layers[:len(layers)-1]
+		if err := os.MkdirAll(at(filepath.Dir(forkBinaryPath)), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(at(forkBinaryPath), nil, 0555); err != nil {
+			return err
+		}
+		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", forkBinary), at(forkBinaryPath), "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mount worker: bind the fork %s: %w", iso.ForkBinary, err)
+		}
+		defer unix.Close(forkBinary)
 	}
 	for i, fd := range layers {
 		target := at(fmt.Sprintf("%s/%d", forkLayerDir, i))
