@@ -712,6 +712,9 @@ def release_dir(tmp):
     for src in (binary, here / 'overlay-land.sh', here / 'worktree.py', here / 'worktree_holders.py', here / 'folder_rechain.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
+    # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
+    (release / 'fuse-overlayfs').write_bytes((binary.parent / 'fuse-overlayfs').read_bytes())
+    (release / 'fuse-overlayfs').chmod(0o755)
     return release / binary.name
 
 

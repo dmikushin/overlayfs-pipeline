@@ -276,7 +276,11 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
 	}
 	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
-	err = execute(ctx, cfg.View, mounts, cfg.isolation(), o.args, lease)
+	// A verification folder (forkmount.go): the fork mounts the chain.
+	folder, err := cfg.forkMounts(mounts)
+	if err == nil {
+		err = execute(ctx, cfg.View, folder, cfg.isolation(), o.args, lease)
+	}
 	// Before Commit: a committed snapshot has no mounts to find its workdir by.
 	restoreWorkdirs(mounts)
 	if err != nil {
@@ -508,6 +512,10 @@ func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, pare
 	}
 	maint.Close()
 	if err != nil {
+		return "", err
+	}
+	// The chain is read through the fork, as every folder reads it.
+	if view, err = cfg.forkMounts(view); err != nil {
 		return "", err
 	}
 	payload, err := json.Marshal(view)

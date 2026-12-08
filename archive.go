@@ -48,6 +48,10 @@ func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 		return fmt.Errorf("archive %q: view: %w", name, err)
 	}
 	t.track(t.id + "-view")
+	// The chain is read through the fork, as every folder reads it.
+	if mounts, err = cfg.forkMounts(mounts); err != nil {
+		return err
+	}
 	tmp := output + ".partial-" + t.id
 	defer os.Remove(tmp)
 	if err := execute(ctx, t.mnt, mounts, nil, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", tmp, "."}, t.lease); err != nil {
