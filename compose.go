@@ -529,7 +529,8 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			return unfinished("its mirrors could not be locked, so nothing was purged", err)
 		}
 		defer mods.Close()
-		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name)}
+		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
+			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock"}
 		if p.file.Landing != nil {
 			for _, cache := range p.file.Landing.Caches {
 				paths = append(paths, cache.Path)

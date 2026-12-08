@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Config is the only source of paths, thresholds and operational settings.
@@ -99,6 +101,11 @@ type Config struct {
 	// its group) and the registry of worktrees using them; empty disables the
 	// worktree section of project files.
 	WorktreeLayers string `json:"worktree_layers,omitempty"`
+	// ShadowRoot holds, per project, the service-private repository
+	// <project>.shadow.git of worktree engine state (agents' unpublished
+	// commits; mode 0700). Empty: beside the store (<dir of root>/shadow)
+	// when the store is on disk, else the projects directory.
+	ShadowRoot string `json:"shadow_root,omitempty"`
 	// MaxClients caps the daemon's open client connections; more are
 	// refused with exit 75 at once.
 	MaxClients int `json:"max_clients"`
@@ -195,6 +202,20 @@ func (c *Config) verifyLogKeep() int {
 	return 20
 }
 
+// shadowRepo is project NAME's private repository of worktree engine state
+// (shadow_root, see Config.ShadowRoot).
+func (c *Config) shadowRepo(name string) string {
+	root := c.ShadowRoot
+	if root == "" {
+		root = c.Projects
+		var fs unix.Statfs_t
+		if c.Root != "" && unix.Statfs(c.Root, &fs) == nil && fs.Type != unix.TMPFS_MAGIC {
+			root = filepath.Join(filepath.Dir(c.Root), "shadow")
+		}
+	}
+	return filepath.Join(root, name+".shadow.git")
+}
+
 func (c *Config) lockDir() string    { return filepath.Join(c.State, "locks") }
 func (c *Config) mountDir() string   { return filepath.Join(c.State, "mnt") }
 func (c *Config) maintLock() string  { return filepath.Join(c.lockDir(), "maintenance.lock") }
@@ -272,6 +293,9 @@ func (c *Config) validate() error {
 	}
 	if c.Projects != "" && !absolute(c.Projects) {
 		problems = append(problems, fmt.Sprintf("projects must be absolute or empty, got %q", c.Projects))
+	}
+	if c.ShadowRoot != "" && !absolute(c.ShadowRoot) {
+		problems = append(problems, fmt.Sprintf("shadow_root must be absolute or empty, got %q", c.ShadowRoot))
 	}
 	if c.WorktreeLayers != "" && !absolute(c.WorktreeLayers) {
 		problems = append(problems, fmt.Sprintf("worktree_layers must be absolute or empty, got %q", c.WorktreeLayers))

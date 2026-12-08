@@ -201,7 +201,7 @@ MUTANTS = {
     'wt_remove_ignores_unlanded': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = ''\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
     'wt_remove_ignores_holders': ('worktree.py', '            held = self.in_use(wt, upper, dev)\n            if held:', '            held = self.in_use(wt, upper, dev)\n            if False:', ['worktree_lifecycle', 'holders_cross_ns']),
     'wt_no_lazy_detach': ('worktree.py', "        p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n        if p.returncode:\n            if pidfd is not None:", "        p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)\n        if p.returncode:\n            if pidfd is not None:", ['holders_cross_ns', 'worktree_lifecycle']),
-    'wt_recover_ignores_orphan': ('worktree.py', "        if admin is None:\n            raise WtError(f'{wt} has no git registration", "        if False:\n            raise WtError(f'{wt} has no git registration", ['worktree_lifecycle']),
+    'wt_recover_ignores_orphan': ('worktree.py', "            raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it) and no engine state; '", "            return 'restored'\n            raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it) and no engine state; '", ['worktree_lifecycle']),
     'wt_selftest_subdir_only': ('worktree.py', "for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):", "for d in (os.path.join(root, 'm/d'),):", ['worktree_lifecycle']),
     'wt_no_squash': ('worktree.py', "    if squash:\n", "    if False:\n", ['worktree_squash_foreign_lower']),
     'wt_gc_ignores_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = set()", ['worktree_gc_and_compaction']),
@@ -378,7 +378,7 @@ MUTANTS = {
     'b2_gc_keeps_dead_build': ('worktree.py', "            dead_tmp = sorted(e for e in os.listdir(self.layer_dir(''))", "            dead_tmp = sorted(e for e in [] if os.listdir(self.layer_dir(''))", ['review_store_kill_points']),
     'b3_renamed_layer_not_replaced': ('worktree.py', "            shutil.rmtree(final)  # a build that died between rename and record", "            pass", ['review_store_kill_points']),
     # Part 2b review (glm): B1b copy-up identity, R4 automatic recovery.
-    'r4_no_recover_step': ('worktree.go', 'range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}}', 'range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}}', ['review_store_kill_points']),
+    'r4_no_recover_step': ('worktree.go', 'range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}, {"shadowgc"}}', 'range [][]string{{"extend"}, {"compact"}, {"gc", "-apply"}, {"shadowgc"}}', ['review_store_kill_points']),
     'r4_no_round_at_start': ('worktree.go', "		for first := true; ; first = false {\n			if !first {", "		for first := false; ; first = false {\n			if !first {", ['review_store_kill_points']),
     # gpt on 5463a2d: N1 a build command could end before the worker joined its namespace.
     'n1_no_gate': ('main.go', "	if n, _ := gate.Read(b[:]); n != 1 {", "	if n, _ := len(b), 0; n != 1 {", ['review_n1_short_build_command']),
@@ -395,7 +395,7 @@ MUTANTS = {
     'p3_limit_unnamed': ('worktree.py', "        if 'too many FUSE filesystems mounted' in tail:", "        if False:", ['review_p3_fuse_mount_limit']),
     # Slice R7: R3a/R3b.
     'r3a_check_only_mounted': ('worktree.py', "        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):", "        if False:", ['review_r3_remove_unmounted']),
-    'r3b_no_lost_ref': ('worktree.py', "        admin, _ = self.registration(wt)\n        if admin is None:\n            return []\n", "        admin, _ = self.registration(wt)\n        if True:\n            return []\n", ['review_r3_remove_unmounted']),
+    'r3b_no_lost_ref': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n', '        refs = []\n        if admin is not None:\n', ['review_r3_remove_unmounted']),
     # Slice R7: store lost.
     'r7_quota_zero_unlimited': ('space.go', "		if limit == 0 && cfg.QuotaBytes > 0 {", "		if false {", ['review_r7_quota_fails_closed']),
     'r7_lost_not_listed': ('worktree.py', "                for n, path, head, when in c.lost():", "                for n, path, head, when in []:", ['review_r7_lost_worktrees_listed']),
@@ -624,8 +624,8 @@ MUTANTS = {
     'r5_scan_own_process_only': ('worktree.go', "\t\tif _, err := strconv.Atoi(pid); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", "\t\tif pid != strconv.Itoa(os.Getpid()) {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", ['r5_inuse_record_authority']),
     'r5_reaper_keeps_lost': ('worktree.py', "            out += self.unregister_lost(apply)\n", "", ['r5_stale_registration_unpins']),
     # Slice removesafe (red-team 3, 4, 5, 7, 11).
-    'rs_global_prune': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n        shutil.rmtree(admin)", "        refs = self.keep_unsaved_head(name, admin)\n        self.git('worktree', 'unlock', wt, check=False)\n        self.git('worktree', 'prune')", ['removesafe_parallel_prune']),
-    'rs_refs_after_unregister': ('worktree.py', "        refs = self.keep_unsaved_head(name, admin)\n        shutil.rmtree(admin)", "        shutil.rmtree(admin)\n        refs = []", ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
+    'rs_global_prune': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            shutil.rmtree(admin)', "        refs = self.keep_unsaved_head(name, admin)\n        self.git('worktree', 'unlock', wt, check=False)\n        self.git('worktree', 'prune')\n        if False:\n            shutil.rmtree(admin)", ['removesafe_parallel_prune']),
+    'rs_refs_after_unregister': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            shutil.rmtree(admin)', '        if admin is not None:\n            shutil.rmtree(admin)\n        refs = []\n        if False:\n            pass', ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
     'rs_no_worktree_refs': ('worktree.py', "        cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()\n", "", ['removesafe_lost_refs_every_path', 'removesafe_lost_refs_reftable']),
     'rs_trash_not_work': ('worktree.py', "            work = self.trash_work_at(os.path.join(aside, 'trash'))", "            work = ''", ['removesafe_trash_is_work']),
     'rs_no_freeze': ('worktree.py', "            self.remove_frozen(name, 'manual')\n            return\n", "", ['removesafe_frozen_decision']),
@@ -651,6 +651,43 @@ MUTANTS = {
     'holders_lockdir_group_writable': ('worktree.py', '        os.chmod(d, 0o2710)', '        os.chmod(d, 0o2770)', ['holders_lockfile_service_owned']),
     'holders_lockfile_in_upper': ('worktree.py', "        path = os.path.join(self.info['layers'], 'locks', f'{os.getuid()}-{os.path.basename(upper_dir)}.lock')", "        path = os.path.join(upper_dir, 'mount.lock')\n        self.svc('info')", ['holders_lockfile_service_owned']),
     'git_refs_not_passed': ('worktree.py', '                 lockfile=self.lockfile_for(upper_dir), git_refs=self.git_refs())', '                 lockfile=self.lockfile_for(upper_dir))', ['worktree_git_refs_branch_switch']),
+    # Slice gitstate: engine-owned git state, restore, orphan-discard and unregister refusals.
+    'gs_create_no_sync': ('worktree.py', "        try:\n            self.sync_engine_refs(name, wt)\n        except WtError as e:\n            # Never fails the create", "        try:\n            pass\n        except WtError as e:\n            # Never fails the create", ['review_gs_restore_admin_deleted']),
+    'gs_no_periodic_sync': ('worktree.py', "        refs = self.sync_engine_refs(name, wt)\n        return {'name': name, 'gitstate'", "        refs = None\n        return {'name': name, 'gitstate'", ['review_gs_restore_admin_deleted']),
+    'gs_state_overwritten': ('worktree.py', "                run_git(repo, 'update-ref', added, commit, '0' * len(commit))", "                run_git(repo, 'update-ref', '-d', f'{base}/states/{seq - 1:012d}') if seq > 1 else None\n                run_git(repo, 'update-ref', added, commit)", ['review_gs_private_repo']),
+    'gs_restore_no_worktree_refs': ('worktree.py', "            if leaf.startswith('refs/worktree/'):\n                run_git(self.repo, *gd, 'update-ref', leaf, oid)", "            if False:\n                run_git(self.repo, *gd, 'update-ref', leaf, oid)", ['review_gs_restore_admin_deleted']),
+    'gs_restore_no_branch': ('worktree.py', "            f.write(f'ref: {branch}\\n' if branch else f'{head}\\n')", "            f.write(f'{head}\\n')", ['review_gs_restore_admin_deleted']),
+    'gs_restore_lost_unreported': ('worktree.py', "            lost = [c for c in cands if c in unreached]", "            lost = []", ['review_gs_restore_admin_deleted', 'review_gs_currency']),
+    'gs_orphan_discard_unchecked': ('worktree.py', "        if mounts or held:\n            raise Refusal(f'orphan {orphan} is in use", "        if False:\n            raise Refusal(f'orphan {orphan} is in use", ['review_gs_orphan_discard_in_use']),
+    'gs_orphan_discard_not_held_checked': ('worktree.py', '        held = self.upper_busy(path)\n', '        held = []\n', ['review_gs_orphan_discard_in_use']),
+    'gs_unregister_unchecked': ('worktree.py', "        if f'{self.uid}/{args.name}' in self.registry() and mount_lock_held(base, wt):", "        if False:", ['review_gs_unregister_mounted']),
+    'gs_no_mount_lockfile': ('worktree.py', 'lockfile=self.lockfile_for(upper_dir), git_refs=self.git_refs())', 'lockfile=None, git_refs=self.git_refs())', ['review_gs_unregister_mounted']),
+    'gs_reserved_components_allowed': ('worktree.py', "c.startswith('.') or c in ENGINE_LEAVES for c in name.split('/')", "c.startswith('.') for c in name.split('/')", ['review_gs_engine_ref_names']),
+    'gs_reserved_markers_allowed': ('worktree.py', "    elif any(m in name for m in RESERVED_INFIXES) or name.endswith(RESERVED_SUFFIXES):", "    elif False:", ['review_gs_engine_ref_names']),
+    # glm review of slice gitstate (G-1 .. G-5).
+    'gs_lost_scope_whole_repo': ('worktree.py', "                 if OID_RE.match(c)]\n        lost = []", "                 if OID_RE.match(c)]\n        cands += [l.split()[2] for l in self.git('fsck', '--unreachable', '--no-reflogs', '--no-progress', check=False).splitlines() if l.startswith('unreachable commit ')]\n        lost = []", ['review_gs_currency']),
+    'gs_moved_branches_unreported': ('worktree.py', "                if after and tip:", "                if False:", ['review_gs_currency']),
+    'gs_gitstate_any_name': ('worktree.py', "        self.registered_here(args.name, 'gitstate')\n", "", ['review_gs_private_repo']),
+    'gs_refs_in_canonical': ('worktree.py', "            repo = self.private_repo()\n            if pack:", "            repo = self.repo\n            if pack:", ['review_gs_private_repo']),
+    'gs_pointer_trusted': ('worktree.py', "        if named != target:", "        if False:", ['review_gs_pointer_untrusted']),
+    'gs_foreign_admin_taken': ('worktree.py', "            if owner not in (None, os.path.join(wt, '.git')):", "            if False:", ['review_gs_pointer_untrusted']),
+    'fork_lockfile_ignored': ('third_party/fuse-overlayfs/src/main.rs', "            Ok(fd) => std::mem::forget(fd),", "            Ok(fd) => drop(fd),", ['review_gs_unregister_mounted']),
+    # Independent review of slice gitstate (GS-A .. GS-G).
+    'gs_advice_discard': ('worktree.py', "            info = self.engine_info(name)\n            if info:", "            info = None\n            if info:", ['review_gs_admin_gone_advice']),
+    'gs_recover_no_restore': ('worktree.py', "            if self.engine_info(name):\n                # gpt GS-A", "            if False:\n                # gpt GS-A", ['review_gs_admin_gone_advice']),
+    'gs_discard_drops_engine_commits': ('worktree.py', '            state, _, _ = self.engine_read(name)\n            cands = (', '            state = None\n            cands = (', ['review_gs_admin_gone_advice']),
+    'gs_missing_lockfile_free': ('worktree.py', "    if fd is None:\n        return bool(mounted_anywhere(mountpoint))", "    if fd is None:\n        return False", ['review_gs_lock_robust']),
+    'gs_client_owned_lockfile': ('worktree.py', "        path = os.path.join(self.info['layers'], 'locks', f'{os.getuid()}-{os.path.basename(upper_dir)}.lock')", "        path = os.path.join(upper_dir, 'mount.lock')", ['review_gs_unregister_mounted']),
+    'gs_lockfile_blocking_open': ('worktree.py', "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC\n", "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC\n", ['review_gs_lock_robust']),
+    'gs_gitstate_under_chain_lock': ('worktree.py', "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        fd = self.private_lock()", "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        os.close(self.lock())\n        fd = self.private_lock()", ['review_gs_watcher_cheap']),
+    'gs_shadow_no_cap': ('worktree.py', "            while size > self.shadow_max_bytes:", "            while False:", ['review_gs_shadow_bounded']),
+    'gs_purge_keeps_shadow': ('compose.go', "\t\t\tcfg.shadowRepo(name), cfg.shadowRepo(name) + \".lock\"}", "\t\t}", ['review_gs_shadow_bounded']),
+    'gs_pack_read_first': ('worktree.py', "        self.registered_here(args.name, 'gitstate')\n        pack = self.read_bounded(", "        pack0 = sys.stdin.buffer.read()\n        self.registered_here(args.name, 'gitstate')\n        pack = pack0 or self.read_bounded(", ['review_gs_private_repo']),
+    'gs_create_fails_on_sync': ('worktree.py', "            print(f'worktree: engine state of {name} not recorded yet ({e}); the next `worktree gitstate` sends it',\n                  file=sys.stderr)", "            raise", ['review_gs_create_sync_fails']),
+    # Owner follow-up: engine-copy entries listed with pid and time; restore --at.
+    'gs_restore_at_ignored': ('worktree.py', "            if args.at:\n                picked", "            if False:\n                picked", ['review_gs_restore_at']),
+    'gs_entries_not_listed': ('worktree.py', "        if info:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", "        if False:\n            rec['engine_copy'], rec['engine_entries'] = self.engine_copy(info)", ['review_gs_restore_at']),
+    'gs_entry_pid_not_recorded': ('worktree.py', "'uid': self.uid, 'pid': self.peer_pid, 'refs'", "'uid': self.uid, 'refs'", ['review_gs_restore_at']),
 }
 
 

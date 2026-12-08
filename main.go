@@ -175,7 +175,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge, fullArgv, legacyName bool
 	var protect stringList
 	var speculation, queueMax int
-	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed string
+	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon", "check-state":
@@ -197,6 +197,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtUppers, "uppers", "", "op ensure with -name: the caller's uppers directory (its reaper pass reports it with op seen); op seen: the directory the pass covered")
 			flags.StringVar(&wtNames, "names", "", "op seen: comma-separated worktree names the reaper pass found in -uppers")
 			flags.StringVar(&wtFailed, "failed", "", "op seen: why the reaper pass failed (nothing is marked seen)")
+			flags.StringVar(&wtAt, "at", "", "op gitread: the engine-copy entry (default: the newest)")
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 			flags.BoolVar(&legacyName, "legacy-name", false, "op unregister: accept a name an older client created that the name rules now refuse (audited)")
 		case "land":
@@ -307,7 +308,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
-		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, legacyName, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed)
+		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, legacyName, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt)
 	case "land", "exec", "project":
 		return projectCommand(ctx, cfg, command, projectFlag, tarOut, execCommit, objectsFD, modulesFD, positional)
 	case "up":

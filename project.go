@@ -92,6 +92,9 @@ type worktreeSpec struct {
 	// TrashMaxBytes bounds each worktree's trash (oldest evicted first);
 	// "" : 1 GiB.
 	TrashMaxBytes string `yaml:"trash_max_bytes"`
+	// ShadowMaxBytes caps the project's private repository of engine state
+	// (oldest states dropped first, audited); "" : 8 GiB.
+	ShadowMaxBytes string `yaml:"shadow_max_bytes"`
 }
 
 type landingSpec struct {
@@ -252,6 +255,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		if w.TrashMaxBytes != "" {
 			if _, err := parseSize(w.TrashMaxBytes); err != nil {
 				problems = append(problems, fmt.Sprintf("worktree.trash_max_bytes: %v", err))
+			}
+		}
+		if w.ShadowMaxBytes != "" {
+			if _, err := parseSize(w.ShadowMaxBytes); err != nil {
+				problems = append(problems, fmt.Sprintf("worktree.shadow_max_bytes: %v", err))
 			}
 		}
 		if w.TrashHours < 0 {

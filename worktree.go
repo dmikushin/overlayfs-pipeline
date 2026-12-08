@@ -40,8 +40,8 @@ var (
 	chainID      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	// Operations a client may request; extend (the published line's deltas),
 	// gc -apply and compact are run by the daemon itself or an operator.
-	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event|seen|stale)$`)
-	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale)$`)
+	wtchainClientOps = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|rechain|switch|event|seen|stale|gitstate|gitread|gitinfo)$`)
+	wtchainOps       = regexp.MustCompile(`^(info|ensure|register|unregister|release|list|gc|verify|extend|compact|dedup|rechain|switch|event|recover|seen|stale|gitstate|gitread|gitinfo|shadowgc)$`)
 	// A client's worktree events the service records in its own log (the
 	// record; the client's audit.jsonl is the user's copy).
 	clientEvent = regexp.MustCompile(`^(trash-evicted|worktree-lost|trash-bytes|upper-bytes)$`)
@@ -150,7 +150,7 @@ func worktreeClient(args []string) error {
 }
 
 // wtchain runs one service-side operation of worktree mode as the service.
-func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyName bool, event, bytes, entry, uppers, names, failed string) error {
+func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyName bool, event, bytes, entry, uppers, names, failed, at string) error {
 	if !wtchainOps.MatchString(op) {
 		return usageError{fmt.Errorf("wtchain: -op %q must match %s", op, wtchainOps)}
 	}
@@ -180,7 +180,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 		}
 		return usageError{fmt.Errorf("project %s declares no worktree section", name)}
 	}
-	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers)
+	cmd, err := wtchainCommand(cfg, p, op, base, wtName, chain, apply, uppers, at)
 	if err != nil {
 		return err
 	}
@@ -211,7 +211,7 @@ func wtchain(cfg *Config, name, op, base, wtName, chain string, apply, legacyNam
 
 // wtchainCommand is `worktree.py service OP` for project P with the
 // project's settings in the environment (the last entry is WTP_PEER_UID).
-func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, apply bool, uppers string) (*exec.Cmd, error) {
+func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, apply bool, uppers, at string) (*exec.Cmd, error) {
 	name, w := p.name, p.file.Worktree
 	script, err := worktreeScript()
 	if err != nil {
@@ -221,9 +221,17 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	if uid == "" {
 		uid = strconv.Itoa(os.Getuid()) // an operator's direct call
 	}
+	pid := os.Getenv(peerPIDEnv)
+	if pid == "" {
+		pid = strconv.Itoa(os.Getppid())
+	}
 	quota := uint64(0)
 	if w.Quota != "" {
 		quota, _ = parseSize(w.Quota)
+	}
+	shadowMax := uint64(0)
+	if w.ShadowMaxBytes != "" {
+		shadowMax, _ = parseSize(w.ShadowMaxBytes)
 	}
 	trashMax := uint64(0)
 	if w.TrashMaxBytes != "" {
@@ -233,7 +241,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	if uppers != "" && (!uppersPath.MatchString(uppers) || strings.Contains(uppers, "/../") || strings.HasSuffix(uppers, "/..")) {
 		return nil, usageError{fmt.Errorf("wtchain: -uppers %q must be an absolute path", uppers)}
 	}
-	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}} {
+	for _, kv := range [][2]string{{"--base", base}, {"--name", wtName}, {"--chain", chain}, {"--uppers", uppers}, {"--at", at}} {
 		if kv[1] != "" {
 			args = append(args, kv[0], kv[1])
 		}
@@ -243,7 +251,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 	}
 	cmd := exec.Command("/usr/bin/python3", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions
-	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_REF="+publishedRef,
+	cmd.Env = append(scrubEnv(os.Environ()), "WTP_PROJECT="+name, "WTP_REPO="+p.repo, "WTP_PRIVATE_REPO="+cfg.shadowRepo(name), "WTP_SHADOW_MAX_BYTES="+strconv.FormatUint(shadowMax, 10), "WTP_REF="+publishedRef,
 		"WTP_LAYERS="+filepath.Join(cfg.WorktreeLayers, name), "WTP_ROOT="+w.Root, "WTP_NAME="+w.Name,
 		"WTP_QUOTA="+strconv.FormatUint(quota, 10),
 		"WTP_MIN_FREE="+strconv.FormatUint(cfg.MinFreeBytes, 10), "WTP_LOCK_TIMEOUT="+strconv.Itoa(cfg.LockTimeoutSeconds),
@@ -253,7 +261,7 @@ func wtchainCommand(cfg *Config, p *project, op, base, wtName, chain string, app
 		// Test builds only: the free space worktree admission and import
 		// planning see (always empty in a release).
 		"WTP_TEST_FREE_BYTES="+testHookFile(cfg, "FREE_BYTES"),
-		"WTP_PEER_PID="+os.Getenv(peerPIDEnv), "WTP_PEER_UID="+uid)
+		"WTP_PEER_PID="+pid, "WTP_PEER_UID="+uid)
 	return cmd, nil
 }
 
@@ -482,7 +490,7 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 	// or gc left (R4, without a journal: each is idempotent and this pass is
 	// the automatic rerun). gc -apply removes only chains and layers no
 	// registered worktree uses.
-	for _, op := range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}} {
+	for _, op := range [][]string{{"recover"}, {"extend"}, {"compact"}, {"gc", "-apply"}, {"shadowgc"}} {
 		if ctx.Err() != nil {
 			return
 		}

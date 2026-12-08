@@ -231,6 +231,35 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
 - `worktree ls` and `worktree status` show each worktree a loss took as `lost (store cleared at T)` with its path and HEAD. The first client call after the loss reports each one once to the service's log (`worktree-lost`). `worktree remove NAME` unregisters it. Not detected: a registration removed with `git worktree remove -f -f` or by deleting its admin directory.
 - `worktree remove` without `--discard` refuses (75) while the worktree is unmounted and its upper exists. Before any unregistration every commit only that registration records (its HEAD and the commits of its HEAD reflog that no durable ref contains) is kept as `refs/overlayfs-pipeline/lost/<name>/<oid12>` in the user's repository: one ref per commit, so a reused name never overwrites an earlier one.
 
+### Engine-owned git state and `worktree restore` (red team #8, #10)
+
+- **Engine states (append-only).** The registration's git state lives in `<repo>/.git/worktrees/<id>`, which any agent can delete. That state is HEAD, the branch HEAD is on, `refs/worktree/*` and the HEAD reflog (newest 200).
+  - The service keeps each changed state as a new commit `refs/overlayfs-pipeline/worktrees/<name>/states/<seq>`. Its parents are the recorded commits, so they stay reachable; its message is the state as JSON, with the admin id, uid and time.
+  - These live in the service-private `<shadow_root>/<project>.shadow.git`: mode 0700, objects borrowed from the canonical repository through alternates, env `WTP_PRIVATE_REPO`.
+  - `shadow_root` is a config key. By default it is `<dir of root>/shadow` when the store is not tmpfs, otherwise the projects directory. `worktree status` shows the path as `engine_state_repo`.
+  - The canonical repository never receives the states or the agents' commits.
+- **Sync.** `worktree gitstate [NAME|--all]` runs on its own user timer (`reaper install --gitstate-interval`, default 5min), never in the 60 s mount watcher. Create, recover and restore also sync, and a failed sync never fails them: it stays pending and the next one sends the whole pack.
+  - The service op `wtchain -op gitstate` takes the private repository's own lock, never the chain lock. It refuses a name the caller has not registered (checked before the pack is read; the pack is bounded by `shadow_max_bytes`). It only adds: an unchanged state only refreshes the "last checked" time; a changed one becomes a new ref created against the zero oid. Nothing a client sends deletes or moves a state.
+  - Clients read states only through `gitread` (state, history, pack) and `gitinfo`.
+- **Bounded.** Every daemon maintenance round runs `shadowgc`: `git gc --prune=now`, then, while the repository exceeds `worktree.shadow_max_bytes` (default 8 GiB), the oldest states go first, a name's newest last. Each drop is one line in `<repo>/overlayfs-pipeline/audit.jsonl`. `down -purge` removes the repository.
+- **Registration gone.** `worktree status` says `restorable: ... worktree restore NAME` when an engine state exists. `worktree recover` and the reaper (`reap --apply`) run the restore themselves. `remove --discard` of such a worktree pins the state's commits as `refs/overlayfs-pipeline/lost/<name>/<oid12>`.
+- **`worktree restore NAME`** rebuilds `gitdir`, `commondir`, HEAD (on the branch), the lock and `refs/worktree/*` from the newest valid state, builds a fresh index from HEAD, and remounts. The worktree then shows as `restored-from-engine-refs`.
+  - Its result carries `as_of` (the last check), the `entry` it used and `history` (the last 10 entries).
+  - Every entry records the pid of the request that appended it (SO_PEERCRED). `worktree ls` and `status` show `engine-copy: N entries, newest appended at T by pid P` and the entries (seq, time, pid, HEAD, branch).
+  - A same-uid client can append a bogus newest entry. `worktree restore NAME --at SEQ` rebuilds from the chosen entry; without `--at` restore uses the newest.
+  - `lost` holds only commits THIS registration recorded (HEAD, `refs/worktree/*`, reflog) or that the surviving reflog of its damaged admin directory names, and that no ref and no worktree HEAD reaches. They are kept as lost refs. Other worktrees' commits are never candidates.
+  - `refs_changed_after` lists branches whose reflog moved after `as_of`. These are candidates, because branch reflogs are shared.
+  - Commits recorded nowhere after `as_of` cannot be reported, and restore says so in `unknown_after`.
+  - Restore writes only the admin id the service recorded. It refuses a `.git` pointer (agent-writable) naming anything else, and an id now owned by another worktree.
+  - **What restore writes in the user's repository:** `<common>/worktrees/<recorded id>/`; `<common>/overlayfs-pipeline-damaged/<id>-<ns>`; objects (published line, state commits); `refs/heads/<branch>` if missing; `refs/overlayfs-pipeline/lost/<name>/<oid12>`.
+- **In use, across uids and namespaces.** A worktree's own mount runs with the fork option `lockfile=<worktree_layers>/<project>/mountlocks/<uid>.<name>.mountlock`. The service creates these files at registration (0660, the clients' group, in a directory clients cannot write) and removes them at unregister.
+  - The daemon holds `.alive` for its life and `.busy` while any handle is open.
+  - Service `unregister` refuses (75) while `.alive` is held. If the file is missing or is not a regular file, it refuses while any readable mount table lists the path. The check opens with `O_NONBLOCK|O_NOFOLLOW`, never blocks, and runs before the chain lock.
+  - Other mounts (import views) get client-made lockfiles beside the mountpoint, dropped after their detach.
+  - `remove` waits for the daemon to exit before it unregisters.
+- **`orphan-discard ORPHAN`** takes the lock of the worktree the orphan was parked from. It refuses (75) while the orphan is mounted or held. The holder check is a best-effort `/proc` scan; the count of unreadable processes goes to the audit record.
+- **Names** carrying engine state refuse: a component that is empty, starts with `.`, or is `HEAD`/`branch`/`refs`/`states`; reserved markers; anything `git check-ref-format` rejects.
+
 ### Layer blob store
 
 - Every regular file of a layer is a hard link to `<worktree_layers>/<project>/objects/<644|755>/<blob>-<mtime ns>`. An object is created only from git's blob content, with mode 0644/0755 from git, no xattrs, and the mtime the engine defines for the path: the committer time of the last commit on the layer commit's first-parent line that changed it (merges against their first parent). A delta layer also writes a path whose blob is unchanged but whose last change differs, so every commit's view shows exactly its own times, and a reverted file is never older than the change it reverts.
