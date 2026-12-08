@@ -1275,8 +1275,6 @@ def service_main(argv):
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args(argv)
     try:
-        if args.name and args.op in ('ensure', 'register', 'rechain', 'switch'):
-            check_name(args.name)  # a new registration: the client's name rules (unregister stays open for old names)
         c = Chain()
         for rec in getattr(c, 'op_' + args.op)(args):
             print(json.dumps(rec, sort_keys=True), flush=True)

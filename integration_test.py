@@ -7075,7 +7075,7 @@ def review_names(tmp):
         for op in ('ensure', 'register'):
             r = f.p.cli('wtchain', '-project', f.name, '-op', op, '-name', 'x.lock', '-base', f.base, '-chain', '0' * 16)
             assert r.returncode != 0 and 'invalid worktree name' in r.stderr and 'x.lock' in r.stderr, (op, r.returncode, r.stderr[-400:])
-        print('PASS: the service refuses to register x.lock (ensure, register)', flush=True)
+        print('PASS: wtchain run by the operator refuses x.lock (ensure, register)', flush=True)
         # Through the daemon's socket, as an agent bypassing the client.
         for n in ('x.lock', 'a..b', 'x.orphan-1', 'x.reaping.json'):
             for op in ('info', 'ensure', 'register', 'unregister', 'rechain', 'switch'):

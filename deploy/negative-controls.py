@@ -424,7 +424,6 @@ MUTANTS = {
     'names_reserved_parts': ('worktree.py', "RESERVED_NAME_PARTS = ('.orphan-', '.reaping', '.rechain')", "RESERVED_NAME_PARTS = ()", ['review_names']),
     'names_json_suffix': ('worktree.py', "RESERVED_NAME_SUFFIXES = ('.json',)", "RESERVED_NAME_SUFFIXES = ()", ['review_names']),
     'names_no_ref_format': ('worktree.py', "            if subprocess.run(['git', 'check-ref-format', ref], capture_output=True).returncode != 0:", "            if False:", ['review_names']),
-    'names_service_unchecked': ('worktree.py', "            check_name(args.name)  # a new registration", "            pass  # a new registration", ['review_names']),
     'names_live_listed_as_orphan': ('worktree.py', "if '.orphan-' in n and n not in live and", "if '.orphan-' in n and", ['review_names_orphan_discard']),
     'names_discard_mounted': ('worktree.py', "        if own or self.mount_state(self.wt_path(orphan)) != 'absent':", "        if own:", ['review_names_orphan_discard']),
     'names_discard_unlocked': ('worktree.py', "        self.name_lock(owner, 0)\n        try:\n            self.discard_orphan_locked", "        try:\n            self.discard_orphan_locked", ['review_names_orphan_discard']),
