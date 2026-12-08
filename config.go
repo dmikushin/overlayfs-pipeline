@@ -26,9 +26,12 @@ type Config struct {
 	// View is the stable absolute path at which every build sees its tree.
 	View string `json:"view"`
 	// LogFile receives JSON audit records; empty disables the file log.
-	LogFile     string `json:"log_file"`
-	LogMaxBytes int64  `json:"log_max_bytes"`
-	LogKeep     int    `json:"log_keep"`
+	LogFile string `json:"log_file"`
+	// PreviousLogFile is where the audit log was before log_file moved
+	// (provision.sh records it): explain and logs read its history too.
+	PreviousLogFile string `json:"previous_log_file,omitempty"`
+	LogMaxBytes     int64  `json:"log_max_bytes"`
+	LogKeep         int    `json:"log_keep"`
 	// VerifyLogMaxBytes bounds the output kept for each rejected candidate
 	// (its last bytes; 0: 1 MiB); VerifyLogKeep is how many rejection logs a
 	// project keeps (0: 20).
@@ -260,6 +263,9 @@ func (c *Config) validate() error {
 	if c.WorktreeLayers != "" && !absolute(c.WorktreeLayers) {
 		problems = append(problems, fmt.Sprintf("worktree_layers must be absolute or empty, got %q", c.WorktreeLayers))
 	}
+	if c.PreviousLogFile != "" && !absolute(c.PreviousLogFile) {
+		problems = append(problems, fmt.Sprintf("previous_log_file must be absolute or empty, got %q", c.PreviousLogFile))
+	}
 	if c.LogFile != "" && !absolute(c.LogFile) {
 		problems = append(problems, fmt.Sprintf("log_file must be absolute or empty, got %q", c.LogFile))
 	}
@@ -443,7 +449,8 @@ func initPipeline(args []string) error {
 		return fmt.Errorf("init: view %s must be an empty directory (err=%v)", cfg.View, err)
 	}
 	if cfg.LogFile != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0700); err != nil {
+		// 0750: the group (the clients) reads the audit log (explain, logs).
+		if err := os.MkdirAll(filepath.Dir(cfg.LogFile), 0750); err != nil {
 			return fmt.Errorf("init: create log directory: %w", err)
 		}
 	}

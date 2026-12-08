@@ -1118,11 +1118,18 @@ def compose_land(tmp):
     assert (out / 'a').read_text() == 'a2\n'
     print('PASS: land prints the published OID; the project verify built the landed source\'s output in the snapshot', flush=True)
 
-    args = ['src/b.c', 'with space', '--weird', '-x=1', '']
+    # Targets are checked before the build (owner's ruling on slice explain, option A): a file of the tree, such a path
+    # without its extension or a bare target name; anything else is refused and verify never runs.
+    before = (f.io() / 'verify.args').read_bytes()
+    for bad in ('with space', '--weird', '-x=1', '', 'NAME=VALUE', 'user@host', 'a:b'):
+        r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), 'src/b.c', bad)
+        assert r.returncode == 2 and 'refused: a target is neither' in r.stderr, (bad, r.returncode, r.stderr[-400:])
+    assert (f.io() / 'verify.args').read_bytes() == before, 'verify ran for a refused target'
+    args = ['src/b.c', 'src/a', 'gate-like.target']
     r = f.run_land(f.side('src/b.c', 'b2\n', 'args'), *args)
-    assert r.returncode != 0  # the build does not know '--weird'
+    assert r.returncode != 0  # the build does not know src/a
     assert (f.io() / 'verify.args').read_bytes().split(b'\0')[:-1] == [a.encode() for a in args], (f.io() / 'verify.args').read_bytes()
-    print('PASS: verify receives the landing\'s arguments verbatim and its exit code decides', flush=True)
+    print('PASS: targets that are not files, stems or bare names are refused before the build; accepted ones reach verify verbatim and its exit code decides', flush=True)
 
     tip = f.main()
     r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad'), 'src/b.c')
@@ -1512,7 +1519,9 @@ def review_r1_adapter_mode(tmp):
     for args in (['--exec', '-o', str(planted), '--', 'true'], ['--mirror', str(f.tmp), 'refs/heads/published'], ['--sweep', '-apply', '-everything']):
         r = f.run_land(change, *args)
         assert r.returncode != 0 and not planted.exists() and f.main() == tip, (args, r.returncode, r.stderr[-300:])
-    assert (f.io() / 'verify.args').read_bytes().split(b'\0')[0] == b'--sweep'  # it reached verify as an argument, not as a mode
+    # Mode-like arguments are refused as targets before the build (never a mode; target check, owner's ruling A).
+    r = f.run_land(change, '--sweep', '-apply')
+    assert r.returncode == 2 and 'refused: a target is neither' in r.stderr and not planted.exists(), r.stderr[-400:]
     for argv in (['land', '-project', '-p', tip, 'all'], ['exec', '-project', 'p', '-o', '/x', '--', 'true'], ['seed', '-project', 'p']):
         reply = f.d.raw(argv)
         assert reply['exit'] == 2, (argv, reply)
@@ -1520,7 +1529,7 @@ def review_r1_adapter_mode(tmp):
     r = subprocess.run([f.bs, 'land', '-config', f.p.config, '-project', 'p', '--', '--exec', '--', 'touch', str(planted)],
                        env=f.p.env, text=True, capture_output=True)
     assert r.returncode != 0 and not planted.exists(), ('land ran --exec from its arguments', r.stderr[-500:])
-    print('PASS: R1 land refuses non-OID commits and option-like flags; mode-like arguments reach verify as arguments; exec has no service-side -o', flush=True)
+    print('PASS: R1 land refuses non-OID commits and option-like flags; mode-like arguments are refused as targets, never a mode; exec has no service-side -o', flush=True)
 
 @scenario
 def review_r2_locked_covers(tmp):
@@ -2640,8 +2649,11 @@ def review_h2_up_hooks_epoch(tmp):
     r = good(f.d.client('up', '-f', str(file)))
     assert f.epoch() == epoch and 'up to date' in r, ('an unchanged up bumped the epoch', epoch, f.epoch(), r)
     assert not audit_records(f, 'project hooks changed'), 'an unchanged up wrote a hook event'
-    started = [s for s in audit_records(f, 'client request started') if s['argv'][0] == 'up']
-    assert started and all(s.get('peer_pid') and 'peer_uid' in s and 'up' in s.get('peer_cmdline', '') for s in started), started[-1:]
+    # explain redacts command lines in the audit log: argv and the peer's
+    # command line are {command, args, ref}, the full ones in the argv file.
+    started = [s for s in audit_records(f, 'client request started') if s['argv']['command'] == 'up']
+    assert started and all(s.get('peer_pid') and 'peer_uid' in s and s.get('peer_cmdline', {}).get('ref') and s['peer_cmdline'].get('args', 0) > 0
+                           for s in started), started[-1:]
     # A second verify script lands, then up switches the project to it.
     verify2 = '#!/bin/sh\nexec tools/pipeline-verify.sh "$@"\n'  # its own text must not trip the fixture verify's COVERFAIL check
     good(f.run_land(exec_side(f, 'tools/verify2.sh', verify2, 'verify2'), 'all'))
@@ -6491,6 +6503,225 @@ def verify_log_kept_for_rejection(tmp):
     print('PASS: rejection logs rotate (verify_log_keep=2)', flush=True)
     f.d.stop()
 
+
+# ------------------------------------------------- one request id; explain and logs of one request (I2)
+REQUEST_LINE = re.compile(r'build-snapshotter: request ([0-9a-f]{12})')
+
+
+def request_id(stderr):
+    """The request id the daemon's request printed to its client first."""
+    m = REQUEST_LINE.search(stderr)
+    assert m, f'no request id on the client\'s stderr: {stderr[-600:]}'
+    return m.group(1)
+
+
+def explained(f, key):
+    out = good(f.d.client('explain', key))
+    assert len(out.splitlines()) <= 24, f'explain is not one screen: {out}'
+    return out
+
+
+def field(out, name):
+    """The value of one `name   value` line of explain's output."""
+    for line in out.splitlines():
+        if line.split(' ', 1)[0] == name:
+            return line.split(None, 1)[1] if len(line.split(None, 1)) > 1 else ''
+    raise AssertionError(f'explain printed no {name} line: {out}')
+
+
+@scenario
+def explain_refused_landing(tmp):
+    """I2: a landing refused by its verify prints one request id first and in its refusal; explain by that id and by
+    the commit names the outcome and the cause; the audit log is group-readable and status names it."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    bad = f.side('src/a.c', 'COVERFAIL\n', 'rejected change')
+    r = f.run_land(bad, 'src/a.c')
+    assert r.returncode == 1, (r.returncode, r.stderr[-800:])
+    rid = request_id(r.stderr)
+    assert r.stderr.index(f'request {rid}') < r.stderr.index('cover: the change contains COVERFAIL'), r.stderr[-800:]
+    final = [line for line in r.stderr.splitlines() if 'level=ERROR' in line]
+    assert final and all(f'request={rid}' in line for line in final), final
+    out = explained(f, rid)
+    assert field(out, 'outcome').startswith('rejected'), out
+    assert field(out, 'cause') == 'verify failed (exit status 1): cover: the change contains COVERFAIL', out
+    assert field(out, 'phase') == 'verify' and field(out, 'base') == f.main() and field(out, 'ticket'), out
+    assert field(out, 'verify_log').startswith(str(f.projects / 'p.rejected')), out
+    head = Path(field(out, 'verify_log')).read_text().partition('\n\n')[0]
+    ticket = field(out, 'ticket')
+    assert f'request: {rid}' in head and f'ticket: {ticket}' in head and f'candidate: {field(out, "candidate")}' in head \
+        and f'base: {field(out, "base")}' in head, head
+    by_ticket = explained(f, ticket)
+    assert by_ticket.startswith(f'ticket {ticket}: ') and any(line.startswith(rid) for line in by_ticket.splitlines()), by_ticket
+    assert field(out, 'command').startswith('land -project p ('), out
+    by_commit = explained(f, bad)
+    lines = [line for line in by_commit.splitlines() if line.startswith(rid)]
+    assert len(lines) == 1 and '| rejected' in lines[0] and 'cause: verify failed (exit status 1): cover: the change contains COVERFAIL' in lines[0], by_commit
+    print('PASS: a rejected landing prints its request id first and in its refusal; explain by id, commit and ticket names outcome and cause; the kept verify log names request and ticket', flush=True)
+    # A refusal by the daemon itself carries the id too, and explains as refused with its cause.
+    r = f.d.client('logs', '-bogus')
+    assert r.returncode == 2 and 'daemon refused logs (request ' in r.stderr, r.stderr
+    rid2 = r.stderr.split('daemon refused logs (request ', 1)[1][:12]
+    out = explained(f, rid2)
+    assert field(out, 'outcome') == 'refused' and 'bogus' in field(out, 'cause'), out
+    print('PASS: a daemon refusal carries the request id; explain reports refused and its cause', flush=True)
+    log = f.p.log
+    assert stat.S_IMODE(log.stat().st_mode) == 0o640 and stat.S_IMODE(log.parent.stat().st_mode) == 0o750, \
+        (oct(log.stat().st_mode), oct(log.parent.stat().st_mode))
+    status = good(f.d.client('status'))
+    assert f'audit_log={log}' in status, status
+    print('PASS: the audit log is 0640 in a 0750 directory; status prints its path', flush=True)
+    f.d.stop()
+
+
+@scenario
+def explain_published_landing(tmp):
+    """I2: a published landing explains as published with its ticket, candidate, base and snapshot; logs ID of a
+    chatty build (a seed) returns every line (not the last 200)."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    tip = seeded(f)
+    change = f.side('src/b.c', 'b2\n', 'good change')
+    r = f.run_land(change, 'src/b.c')
+    assert r.returncode == 0, r.stderr[-800:]
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    assert field(out, 'outcome').startswith('published'), out
+    assert field(out, 'ticket') and field(out, 'base') == tip and field(out, 'candidate') == f.main(), out
+    assert f.main() in field(out, 'snapshot'), out
+    print('PASS: a published landing explains as published with ticket, candidate, base and snapshot', flush=True)
+    # A chatty build: a new project whose seed prints 300 lines.
+    src = f.source('chatty', seed_extra='i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo "chatty $i" >&2; done')
+    file, _ = f.yml('chatty')
+    r = f.d.client('up', '-f', str(file), '--source', str(src))
+    assert r.returncode == 0, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    logs = good(f.d.client('logs', rid)).splitlines()
+    chatty = [line for line in logs if line.startswith('chatty ')]
+    assert len(logs) > 200 and len(chatty) == 300 and chatty[-1] == 'chatty 300', (len(logs), len(chatty), logs[-3:])
+    assert any(f'"request":"{rid}"' in line for line in logs), logs[:5]
+    print(f'PASS: logs {rid} returns all {len(logs)} lines of a chatty build', flush=True)
+    f.d.stop()
+
+
+@scenario
+def explain_redaction_and_history(tmp):
+    """I2 review of slice explain: command lines are redacted unless -full-argv (which is audited); logs of an exec
+    says its output is not retained; previous_log_file's history is read; a client killed mid-landing explains
+    as client gone."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', 'echo out; echo err >&2', 'arg0', 'token=SECRET-e2')
+    assert r.returncode == 0, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    assert 'SECRET-e2' not in out and field(out, 'command').startswith('exec -project p ('), out
+    logs = good(f.d.client('logs', rid))
+    assert 'SECRET-e2' not in logs, logs
+    assert "# the command's output went to the client and is not retained" in logs, logs
+    full = good(f.d.client('explain', '-full-argv', rid))
+    assert 'token=SECRET-e2' in field(full, 'command'), full
+    assert any(r.get('event') == 'full_argv' and r.get('subject') == rid for r in f.p.records()), 'no audit event for -full-argv'
+    print('PASS: explain and logs redact command lines; -full-argv shows them and is audited; logs of an exec says its output is not retained', flush=True)
+    # A log_file that moved: the old history stays readable through previous_log_file.
+    old = f.tmp / 'old-log' / 'audit.jsonl'
+    old.parent.mkdir()
+    old.write_text(json.dumps({'time': 't0', 'level': 'INFO', 'msg': 'client request started', 'op': 'daemon',
+                               'request': 'a0a0a0a0a0a0', 'peer_uid': 7, 'peer_pid': 8, 'argv': ['ps']}) + '\n'
+                   + json.dumps({'time': 't1', 'level': 'INFO', 'msg': 'client request finished', 'op': 'daemon',
+                                 'request': 'a0a0a0a0a0a0', 'exit': 0}) + '\n')
+    config = json.loads(Path(f.p.config).read_text())
+    config['previous_log_file'] = str(old)
+    Path(f.p.config).write_text(json.dumps(config))
+    out = explained(f, 'a0a0a0a0a0a0')
+    assert field(out, 'who') == 'uid 7 pid 8' and field(out, 'outcome') == 'succeeded (exit 0)', out
+    print('PASS: explain reads the history at previous_log_file', flush=True)
+    # A client killed while its landing waits on a gate.
+    lander = f.start(f.side('src/b.c', 'gone\n', 'client gone'), 'gate')
+    f.wait_started('gate', lander)
+    lander.kill()
+    lander.wait()
+    def gone():
+        return [r for r in f.p.records() if r.get('event') == 'client_gone']
+    wait_for(lambda: gone() and any(r.get('msg') == 'client request finished' and r.get('request') == gone()[0]['request']
+                                    for r in f.p.records()), 'no client_gone and finished record', 20)
+    out = explained(f, gone()[0]['request'])
+    assert field(out, 'outcome').startswith('cancelled: client gone') and 'client went away' in field(out, 'cause'), out
+    print('PASS: a client killed mid-landing explains as client gone, with the cause', flush=True)
+    f.open_gate('gate')
+    # A land target that is not a file, a path without extension or a bare target name is refused before the build.
+    r = f.run_land(f.side('src/b.c', 'b3\n', 'secret target'), 'src/b.c', 'VTOKEN=SECRETV')
+    assert r.returncode == 2 and 'refused: a target is neither' in r.stderr and 'SECRETV' not in r.stderr, r.stderr[-800:]
+    rid = request_id(r.stderr)
+    assert not any(x.get('request') == rid and x.get('msg') == 'attempt' for x in f.p.records()), 'the train ran'
+    print('PASS: a land target VTOKEN=... is refused before the build, without echoing it', flush=True)
+    # exec arguments: a 6-byte secret and one with a quote appear in no shown line and not in the group-readable audit log.
+    six, quoted = 'zq7wk2', 'tok"en9x'
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', f'echo {six} failed >&2; exit 3', 'x', quoted)
+    assert r.returncode == 3, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    audit = f.p.log.read_text()
+    # Defense in depth, on decoded text: a record that quotes the argument (here planted, as a build tool's error
+    # could carry it) is shown redacted although the JSON line stores the quote escaped.
+    with open(f.p.log, 'a') as log:
+        log.write(json.dumps({'time': 'z', 'level': 'ERROR', 'msg': f'tool failed on {quoted}', 'op': 'exec', 'request': rid}) + '\n')
+    for text in (good(f.d.client('logs', rid)), good(f.d.client('explain', rid))):
+        assert six not in text and 'tok"en' not in text and 'tok\\"en' not in text, text[-1500:]
+    for secret in (six, 'tok\\"en9x', 'token=SECRET-e2', 'arg0'):
+        assert secret not in audit, f'{secret} in the group-readable audit log'
+    side = f.p.log.parent / 'audit-argv.jsonl'
+    assert stat.S_IMODE(side.stat().st_mode) == 0o600 and six in side.read_text(), oct(side.stat().st_mode)
+    full = good(f.d.client('logs', '-full-argv', rid))
+    assert six in full and quoted in full.replace('\\"', '"'), full[-800:]
+    assert sum(x.get('event') == 'full_argv' and x.get('subject') == rid for x in f.p.records()) == 1, 'no audit event'
+    print('PASS: exec arguments (a 6-byte one, one with a quote) are in no shown line and not in the 0640 audit log; '
+          'the 0600 argv file has them; -full-argv shows them and is audited', flush=True)
+    # A missing command (exit 127): its name, an exec argument, is in no shown line and not in the audit log.
+    r = f.d.client('exec', '-project', 'p', '--', 'nosuchcmd-zq7wk3')
+    assert r.returncode != 0, r.stderr[-500:]
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    logs = good(f.d.client('logs', rid))
+    assert 'zq7wk3' not in out and 'zq7wk3' not in logs and 'zq7wk3' not in f.p.log.read_text(), (out, logs[-1200:])
+    print('PASS: a failed exec of a missing command shows its name nowhere (explain, logs, audit log)', flush=True)
+    # -full-argv cuts on rune boundaries.
+    long = '\u00e9' * 150
+    r = f.d.client('exec', '-project', 'p', '--', 'true', 'x' + long)
+    out = subprocess.run([f.d.bs, 'logs', '-full-argv', request_id(r.stderr)], env=f.d.env, capture_output=True)
+    text = out.stdout.decode('utf-8')  # strict: invalid UTF-8 raises
+    assert out.returncode == 0 and 'more bytes)' in text and long not in text, text[-600:]
+    print('PASS: -full-argv cuts a long argument on a rune boundary (valid UTF-8)', flush=True)
+    # The project name is not mangled, even when an exec argument equals it.
+    f.add_project('explainproj')
+    r = f.d.client('exec', '-project', 'explainproj', '--', 'sh', '-c', 'true', 'explainproj')
+    rid = request_id(r.stderr)
+    out = explained(f, rid)
+    logs = good(f.d.client('logs', rid))
+    assert field(out, 'command').startswith('exec -project explainproj (') and '<arg#' not in logs and 'explainproj' in logs, (out, logs[-800:])
+    # A refusal message naming the project (free text) keeps the name when an exec argument equals it.
+    good(f.d.client('down', 'explainproj'))
+    r = f.d.client('exec', '-project', 'explainproj', '--', 'sh', '-c', 'true', 'explainproj')
+    assert r.returncode == 75, r.stderr[-500:]
+    out = explained(f, request_id(r.stderr))
+    assert 'explainproj' in field(out, 'cause') and '<arg#' not in field(out, 'cause'), out
+    print('PASS: the project name stays intact in explain and logs', flush=True)
+    # An exec argument equal to a word of the engine's own fields (component, op, snapshot) leaves them intact (X-3).
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', 'echo build snapshotter >&2; exit 4', 'build', 'snapshotter')
+    rid = request_id(r.stderr)
+    logs = good(f.d.client('logs', rid))
+    records = [json.loads(line) for line in logs.splitlines() if line.startswith('{')]
+    assert records and all(x.get('component') == 'build-snapshotter' for x in records), logs[-1200:]
+    assert any(x.get('op') == 'run' for x in records) and '<arg#' not in ''.join(json.dumps({k: v for k, v in x.items() if k not in ('msg', 'error', 'line')}) for x in records), logs[-1200:]
+    assert 'component=build-snapshotter' in logs.split('# transcript', 1)[-1], logs[-1200:]
+    print('PASS: an exec argument equal to an engine field word leaves every structured field intact', flush=True)
+    # An unreadable file at previous_log_file is skipped with a note.
+    old.chmod(0)
+    if os.access(old, os.R_OK):
+        print('SKIP: running as root, an unreadable legacy log cannot be made', flush=True)
+    else:
+        out = good(f.d.client('explain', rid))
+        assert f'note: previous audit log {old} skipped' in out and field(out, 'request') == rid, out
+        print('PASS: an unreadable previous audit log is skipped with a note', flush=True)
+    f.d.stop()
 
 
 # ------------------------------------------------- infrastructure failures during verify are not verdicts

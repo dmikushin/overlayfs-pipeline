@@ -430,7 +430,9 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			if kerr != nil {
 				l.log.Error("keeping the rejected candidate's output failed", "error", kerr)
 			}
-			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_hook", verifyHook(candidate))
+			// verify_last_line: the verify's own last word, so explain names
+			// the cause without the kept file.
+			l.log.Warn("rejected", "base", base, "candidate", candidate, "error", verdict, "verify_log", kept, "verify_last_line", l.verifyLastLine(), "verify_hook", verifyHook(candidate))
 			if kept != "" {
 				return fmt.Errorf("%w; verify output kept in %s", verdict, kept)
 			}
@@ -560,6 +562,25 @@ func (b *tailBuffer) tail() ([]byte, int64) {
 	return b.data, b.dropped
 }
 
+// verifyLastLine returns the last non-empty line the project's verify
+// printed (the engine's own log lines in the same output skipped).
+func (l *lander) verifyLastLine() string {
+	if l.verifyOutput == nil {
+		return ""
+	}
+	l.verifyOutput.mu.Lock()
+	kept, _ := l.verifyOutput.tail()
+	lines := strings.Split(string(kept), "\n")
+	l.verifyOutput.mu.Unlock()
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" && !strings.Contains(line, " component="+componentName+" ") {
+			return line
+		}
+	}
+	return ""
+}
+
 // keepRejection writes the rejected candidate's verification output (its
 // last verify_log_max_bytes) with candidate, base and exit status into
 // <projects>/<project>.rejected/, group-readable like the canonical
@@ -585,8 +606,8 @@ func (l *lander) keepRejection(base, candidate string, verdict error) (string, e
 	name := filepath.Join(dir, fmt.Sprintf("%s-%s-%d.log", time.Now().UTC().Format("20060102T150405.000000000Z"), short, os.Getpid()))
 	l.verifyOutput.mu.Lock()
 	kept, dropped := l.verifyOutput.tail()
-	header := fmt.Sprintf("project: %s\ncandidate: %s\nbase: %s\nverify: %s\ntime: %s\ninvocation: %s\noutput: last %d bytes (%d earlier bytes dropped)\n\n",
-		l.name, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(kept), dropped)
+	header := fmt.Sprintf("project: %s\nrequest: %s\nticket: %s:%d\ncandidate: %s\nbase: %s\nverify: %s\ntime: %s\ninvocation: %s\noutput: last %d bytes (%d earlier bytes dropped)\n\n",
+		l.name, requestID, l.name, l.t.seq, candidate, base, status, time.Now().UTC().Format(time.RFC3339), invocationID, len(kept), dropped)
 	body := append([]byte(header), kept...)
 	l.verifyOutput.mu.Unlock()
 	if err := os.WriteFile(name+".tmp", body, 0640); err != nil {

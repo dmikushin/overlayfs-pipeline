@@ -29,7 +29,7 @@ MUTANTS = {
     # R1, R3: typed requests.
     'no_allow_list': ('daemon.go', '\tschema, ok := requestSchemas[argv[0]]\n\tif !ok {', '\tschema, ok := requestSchemas[argv[0]]\n\tif !ok && false {',
                       ['daemon_project']),
-    'no_flag_check': ('daemon.go', '\t\t\treturn fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)', '\t\t\tcontinue',
+    'no_flag_check': ('daemon.go', '\t\t\treturn fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], clipClient(arg))', '\t\t\tcontinue',
                       ['daemon_project']),
     'no_descriptor_count': ('daemon.go', '!slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {', 'false {', ['daemon_project']),
     'land_targets_unchecked': ('daemon.go', '\t\t\tif len(args) < 1 || !oidPattern.MatchString(args[0]) {', '\t\t\tif false {',
@@ -47,7 +47,7 @@ MUTANTS = {
     'request_no_pdeathsig': ('supervisor.go', '\t\tPdeathsig:   syscall.SIGKILL,\n', '', ['review_s5_supervisor_killed']),
     'daemon_without_supervisor': ('daemon.go', '\targv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), strconv.Itoa(len(files) - 3),\n\t\tself, req.Argv[0]',
                                   '\t_ = strconv.Itoa\n\targv := append([]string{req.Argv[0]', ['daemon_project']),
-    'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
+    'no_hangup_handling': ('daemon.go', '\tcase <-hangup:\n\t\tlog.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)\n\t\tterminate(cfg, cmd, done)\n',
                            '', ['daemon_project']),
     # R6: daemon lifetime and limits.
     'no_shutdown_close': ('daemon.go', '\t\tfor conn := range conns {\n\t\t\tconn.Close()\n\t\t}\n', '', ['review_r6_daemon_lifetime']),
@@ -557,6 +557,28 @@ MUTANTS = {
     'lb_no_read_only_pool': ('daemon.go', "\tif readOnly && a.readOnly < a.maxRO {", "\tif false {", ['labels_reserved']),
     'lb_unit_no_per_uid': ('daemon.go', "\tif a.generalByUID[uid] >= a.perUID {", "\tif false {", ['go:TestAdmissionCaps']),
     'lb_slot_not_released': ('daemon.go', "\t\ta.general--\n\t\tif a.generalByUID[uid]--; a.generalByUID[uid] == 0 {", "\t\ta.general--\n\t\tif a.generalByUID[uid] += 0; a.generalByUID[uid] == 0 {", ['labels_slots']),
+    # Slice explain (I2): one request id, explain, logs of one request.
+    'i2_explain_omits_cause': ('explain.go', '		line("cause", s.cause)\n', '', ['explain_refused_landing']),
+    'i2_id_not_printed': ('ops.go', '			fmt.Fprintf(clientStderr, "build-snapshotter: request %s (explain: build-snapshotter explain %s)\\n", requestID, requestID)\n', '', ['explain_refused_landing', 'explain_published_landing']),
+    # Review of slice explain (gpt-5.6-sol E-1..E-5).
+    'e1_rejection_log_no_request': ('train.go', '"project: %s\\nrequest: %s\\nticket: %s:%d\\n', '"project: %s\\nrequest: %.0s\\nticket: %s:%d\\n', ['explain_refused_landing']),
+    'e2_argv_unredacted': ('explain.go', '	if full {\n		var words []string', '	if true {\n		var words []string', ['explain_redaction_and_history']),
+    'e3_exec_no_note': ('explain.go', '	if first == "exec" {', '	if first == "exec" && false {', ['explain_redaction_and_history']),
+    'e4_previous_log_ignored': ('explain.go', '		bases = []string{cfg.PreviousLogFile, cfg.LogFile}', '		bases = []string{cfg.LogFile}', ['explain_redaction_and_history']),
+    'e5_client_gone_unrecorded': ('daemon.go', '"event", "client_gone", ', '', ['explain_redaction_and_history']),
+    # Re-review of slice explain: E-2 in log text, -full-argv cut, unreadable legacy log, client gone phase.
+    'e2b_full_not_cut': ('explain.go', '			for i, w := range words {\n				cutWords[i] = truncateArg(w)\n			}\n', '			copy(cutWords, words)\n', ['explain_redaction_and_history']),
+    'e4b_legacy_unreadable_fatal': ('explain.go', '		if err != nil && legacy[path] {', '		if false {', ['explain_redaction_and_history']),
+    'e5b_gone_phase_dropped': ('explain.go', '		if s.phase != "" {\n			s.outcome += " during " + s.phase\n		}\n', '', ['go:TestSummarizeClientGone']),
+    # Third review of slice explain (owner's ruling A): no argv in the readable log, targets checked, decoded redaction.
+    'x2_argv_inline': ('argv.go', '			return slog.Attr{Key: a.Key, Value: redactedArgv(list, ref, a.Key == "argv")}', '			return a', ['explain_redaction_and_history', 'go:TestRedactingHandler']),
+    'x3_targets_unchecked': ('overlay-land.sh', '    [[ $target =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]{0,63}$ ]] && continue', '    continue', ['explain_redaction_and_history', 'compose_land']),
+    'x4_raw_text_redaction': ('explain.go', '		redactFreeText(r.fields, hide)\n', '		_, _ = r, hide\n', ['go:TestRequestSecrets', 'explain_redaction_and_history']),
+    'x4_project_mangled': ('argv.go', ' && a != project {', ' && (a != project || true) {', ['explain_redaction_and_history']),
+    'x5_utf8_cut_by_bytes': ('argv.go', '	for n > 0 && !utf8.RuneStart(s[n]) {', '	for n > 0 && false && !utf8.RuneStart(s[n]) {', ['explain_redaction_and_history', 'go:TestCommandRedaction']),
+    # X-3: redaction only in free-text fields.
+    'x3b_redact_all_fields': ('argv.go', '		if freeText[k] {\n', '		if true {\n', ['explain_redaction_and_history']),
+    'x3b_handler_all_fields': ('argv.go', 'h.hide != nil && freeText[a.Key] && ', 'h.hide != nil && ', ['go:TestRedactingHandler']),
 }
 
 

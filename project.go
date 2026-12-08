@@ -457,7 +457,8 @@ func (p *project) adapter(ctx context.Context, args ...string) error {
 	// hang-up its train and build may still hold the pipes; they end with the
 	// request's PID namespace when this process exits.
 	cmd.WaitDelay = time.Second
-	logger.Info("running landing adapter", "project", p.name, "args", args)
+	// The arguments are not logged: the audit log is the group's to read.
+	logger.Info("running landing adapter", "project", p.name, "arguments", len(args))
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -591,10 +592,12 @@ func client(ctx context.Context, command string, args []string) error {
 	case "up":
 		return clientUp(ctx, args)
 	case "down", "config", "logs":
-		// down [PROJECT], config [PROJECT], logs [PROJECT]
+		// down [PROJECT], config [PROJECT], logs [PROJECT|REQUEST]
 		var argv []string
 		for _, arg := range args {
-			if !strings.HasPrefix(arg, "-") {
+			if command == "logs" && requestIDPattern.MatchString(arg) {
+				argv = append(argv, arg)
+			} else if !strings.HasPrefix(arg, "-") {
 				argv = append(argv, "-project", arg)
 			} else {
 				argv = append(argv, arg)
@@ -707,7 +710,7 @@ func capture(ctx context.Context, argv []string) (string, error) {
 	var out bytes.Buffer
 	read := make(chan struct{})
 	go func() { _, _ = io.Copy(&out, r); close(read) }()
-	code, err := call(ctx, argv, os.Stdin, w, os.Stderr)
+	code, err := callRequest(ctx, controlRequest{Argv: argv, Quiet: true}, os.Stdin, w, os.Stderr)
 	w.Close()
 	<-read
 	r.Close()

@@ -46,7 +46,7 @@ const (
 // before anything runs. Operator-only (sudo -u the service user, with
 // -config): serve, init, run, pin, train, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "project", "status", "list", "head", "sweep", "wtchain"}
+var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -111,7 +111,19 @@ var requestSchemas = map[string]requestSchema{
 	"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	"ps":     {},
 	"config": {values: map[string]*regexp.Regexp{"project": projectName}},
-	"logs":   {values: map[string]*regexp.Regexp{"project": projectName}},
+	"logs": {bools: []string{"full-argv"}, values: map[string]*regexp.Regexp{"project": projectName},
+		positional: func(args []string) error {
+			if len(args) > 1 || len(args) == 1 && !requestIDPattern.MatchString(args[0]) {
+				return errors.New("takes at most one request id (12 hex digits)")
+			}
+			return nil
+		}},
+	"explain": {bools: []string{"full-argv"}, positional: func(args []string) error {
+		if len(args) != 1 || !explainKey(args[0]) {
+			return errors.New("takes one request id (12 hex digits), one full commit id or one ticket TRAIN:N")
+		}
+		return nil
+	}},
 	"status": {bools: []string{"json"}},
 	"list":   {bools: []string{"usage"}},
 	"head":   {},
@@ -131,7 +143,7 @@ func checkRequest(argv []string, extra int) error {
 	}
 	schema, ok := requestSchemas[argv[0]]
 	if !ok {
-		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user with -config", argv[0], strings.Join(clientCommands, " "))
+		return fmt.Errorf("command %q is not allowed through the control socket (allowed: %s); operators run it as the service user with -config", clipClient(argv[0]), strings.Join(clientCommands, " "))
 	}
 	if allowed := append([]int{}, schema.extra...); !slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {
 		return fmt.Errorf("%s through the control socket takes %v descriptors after stdio, got %d (not allowed)", argv[0], allowed, extra)
@@ -158,7 +170,7 @@ func checkRequest(argv []string, extra int) error {
 			}
 			args = args[1:]
 		default:
-			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], arg)
+			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], clipClient(arg))
 		}
 		if seen[name] {
 			return fmt.Errorf("%s: -%s given twice (not allowed)", argv[0], name)
@@ -208,11 +220,15 @@ func checkRequest(argv []string, extra int) error {
 
 type controlRequest struct {
 	Argv []string `json:"argv"`
+	// Quiet: the request's first process does not print the request id to
+	// the client (the client's own internal queries, whose output it reads).
+	Quiet bool `json:"quiet,omitempty"`
 }
 
 type controlReply struct {
-	Exit  int    `json:"exit"`
-	Error string `json:"error,omitempty"`
+	Exit    int    `json:"exit"`
+	Error   string `json:"error,omitempty"`
+	Request string `json:"request,omitempty"`
 }
 
 // exitStatus is the relayed exit status of a command the daemon ran; the
@@ -996,18 +1012,28 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	// R8: no request is authenticated beyond its uid (one uid serves owner and
 	// agents alike), so every request is audited with who sent it.
 	cmdline := peerCmdline(cred.Pid)
-	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "peer_cmdline", cmdline, "request", newID()[:12], "daemon_pid", os.Getpid())
+	// The request's one id: in every record about it, in every refusal, and
+	// (through $requestEnv) in the records of every process it starts.
+	request := newID()[:12]
+	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "peer_cmdline", cmdline, "request", request, "daemon_pid", os.Getpid())
 	// Written within a deadline, so a client that never reads its reply
 	// (which may quote the client's own oversized request) cannot hold this
 	// handler and its slot.
+	var req controlRequest
 	reply := func(r controlReply) {
+		r.Request = request
+		if r.Error != "" {
+			// Every refusal is in the audit log once, under the request's id.
+			log.Warn("client request refused", "argv", req.Argv, "exit", r.Exit, "error", argRedactor(req.Argv).Replace(r.Error))
+		}
 		data, _ := json.Marshal(r)
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
 		_, _ = conn.Write(append(data, '\n'))
 	}
 	// An idle or slow peer holds a client slot for at most this long.
 	_ = conn.SetReadDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
-	req, files, err := readRequest(conn)
+	read, files, err := readRequest(conn)
+	req = read
 	_ = conn.SetReadDeadline(time.Time{})
 	defer func() {
 		for _, f := range files {
@@ -1026,7 +1052,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		err = checkRequest(req.Argv, len(files)-3)
 	}
 	if err != nil {
-		log.Warn("client request refused", "argv", req.Argv, "error", err)
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
@@ -1083,7 +1108,6 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	// unmapped owner looks the same): the child then reads the same bytes.
 	if req.Argv[0] == "up" && len(files) > 3 {
 		if err := strictMountOwners(cfg, files); err != nil {
-			log.Warn("client request refused", "argv", req.Argv, "error", err)
 			code := exitUsage
 			var later refusal
 			if errors.As(err, &later) {
@@ -1158,7 +1182,10 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		peerPIDEnv+"="+strconv.Itoa(int(cred.Pid)), peerCmdlineEnv+"="+cmdline,
 		// status inside the request's PID namespace cannot see the daemon's
 		// pid; the daemon names itself.
-		daemonPIDEnv+"="+strconv.Itoa(os.Getpid()))
+		daemonPIDEnv+"="+strconv.Itoa(os.Getpid()), requestEnv+"="+request)
+	if req.Quiet {
+		cmd.Env = append(cmd.Env, requestQuietEnv+"=1")
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]
 	// A session of its own (and so a process group of its own): a signal a
@@ -1198,7 +1225,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	select {
 	case <-done:
 	case <-hangup:
-		log.Warn("client hung up; terminating its command", "argv", req.Argv, "child", cmd.Process.Pid)
+		log.Warn("client hung up; terminating its command", "event", "client_gone", "argv", req.Argv, "child", cmd.Process.Pid)
 		terminate(cfg, cmd, done)
 	case <-ctx.Done():
 		log.Warn("daemon stopping; terminating client command", "argv", req.Argv, "child", cmd.Process.Pid)
@@ -1275,13 +1302,18 @@ func controlPath() string {
 // exit status. Cancelling ctx closes the connection, which the daemon treats
 // as a hangup.
 func call(ctx context.Context, argv []string, stdin, stdout, stderr *os.File, extra ...*os.File) (int, error) {
+	return callRequest(ctx, controlRequest{Argv: argv}, stdin, stdout, stderr, extra...)
+}
+
+func callRequest(ctx context.Context, request controlRequest, stdin, stdout, stderr *os.File, extra ...*os.File) (int, error) {
+	argv := request.Argv
 	path := controlPath()
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return 0, fmt.Errorf("client: connect to the pipeline daemon at %s (set $%s, or pass -config to run locally): %w", path, controlEnv, err)
 	}
 	defer conn.Close()
-	data, err := json.Marshal(controlRequest{Argv: argv})
+	data, err := json.Marshal(request)
 	if err != nil {
 		return 0, err
 	}
@@ -1309,7 +1341,7 @@ func call(ctx context.Context, argv []string, stdin, stdout, stderr *os.File, ex
 		return 0, fmt.Errorf("client: parse reply %q: %w", line, err)
 	}
 	if reply.Error != "" {
-		fmt.Fprintf(os.Stderr, "build-snapshotter: daemon refused %s: %s\n", argv[0], reply.Error)
+		fmt.Fprintf(os.Stderr, "build-snapshotter: daemon refused %s (request %s): %s\n", argv[0], reply.Request, reply.Error)
 	}
 	return reply.Exit, nil
 }

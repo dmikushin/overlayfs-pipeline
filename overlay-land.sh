@@ -426,6 +426,25 @@ if git -C "$repo" merge-base --is-ancestor "$commit" "$ref"; then
     exit 1
 fi
 [[ $(git -C "$repo" rev-list --parents -1 "$commit" | wc -w) == 2 ]] || { say "expected one non-merge commit"; exit 1; }
+# Every target (the ARGs, passed to verify) is checked before the build: a
+# file of the commit's tree, such a path without its extension, or a bare
+# token of at most 64 characters [A-Za-z0-9][A-Za-z0-9._/+-]* (a build
+# system's target such as `all`). This is a typo guard, not a secret filter:
+# it refuses `NAME=VALUE`, spaces, `@` and `:`, but a secret shaped like a
+# target passes (and argv is visible in the host's process list anyway).
+tree_paths=""
+for target in "$@"; do
+    [[ $target =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]{0,63}$ ]] && continue
+    if [[ -z $tree_paths ]]; then
+        tree_paths=$(git -C "$repo" ls-tree -r --name-only "$commit")
+    fi
+    # (An empty target would match the empty stem of a dotfile.)
+    if [[ -n $target ]] && grep -qxF -- "$target" <<<"$tree_paths" || { [[ -n $target ]] && sed 's/\.[^./]*$//' <<<"$tree_paths" | grep -qxF -- "$target"; }; then
+        continue
+    fi
+    say "refused: a target is neither a file of $commit, such a path without its extension, nor a bare target name ([A-Za-z0-9][A-Za-z0-9._/+-], at most 64 characters); targets are not shown. Pass file paths or target names; pass a secret in a file, never on the command line."
+    exit 2
+done
 # Exit 75: the train is full, closed (project down), or a wait exceeded
 # publication_wait_seconds. On success the published OID (which contains the
 # change) is the only output on stdout.

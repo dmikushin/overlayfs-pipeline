@@ -18,7 +18,9 @@
 #   /var/lib/NAME            0750 root:NAME  home; group members traverse to projects
 #   /var/lib/NAME/config.json 0640 root:NAME  the service reads it; neither it nor
 #                                            anything running as it can change or replace it
-#   /var/lib/NAME/private    0700 NAME:NAME  state/, run/plugin.sock, log/audit.jsonl
+#   /var/lib/NAME/private    0700 NAME:NAME  state/, run/plugin.sock
+#   /var/lib/NAME/log        0750 NAME:NAME  audit.jsonl and requests/ (0640): the group
+#                                            reads them (explain, logs, an operator)
 #   /var/lib/NAME/projects   0750 NAME:NAME  <project>.git (the service writes, the group
 #                                            reads), <project>.yml and <project>.state (`up`)
 #   STORE/NAME               0700 NAME:NAME  backend/, view/, warm trees
@@ -75,7 +77,7 @@ done
 # canonical repositories and stores project files there).
 "${S[@]}" install -d -m 0750 -o root -g "$name" "$home"
 "${S[@]}" test -d "$storeroot" || "${S[@]}" install -d -m 0755 -o root -g root "$storeroot"
-"${S[@]}" install -d -m 0750 -o "$name" -g "$name" "$home/projects"
+"${S[@]}" install -d -m 0750 -o "$name" -g "$name" "$home/projects" "$home/log"
 "${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
 if [[ -n $layers ]]; then
     # Worktree layers: the service writes them, the clients (this group)
@@ -108,12 +110,27 @@ if ! "${S[@]}" test -e "$config"; then
     draft=$home/private/.config-draft.json
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
-        -state "$home/private/state" -view "$store/view" -log-file "$home/private/log/audit.jsonl" \
+        -state "$home/private/state" -view "$store/view" -log-file "$home/log/audit.jsonl" \
         -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${paths[@]}" ${layers:+-worktree-layers "$layers"} >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"
 fi
+# A config from before the group-readable audit log keeps it under private/
+# (0700): log_file moves to $home/log, where the group reads it; the old path
+# is kept as previous_log_file, whose history explain and logs still read
+# (the old files are neither moved nor deleted).
+"${S[@]}" python3 -c 'import json, os, sys
+p, new = sys.argv[1], sys.argv[2]
+c = json.load(open(p))
+if c.get("log_file", "").startswith(os.path.dirname(os.path.dirname(new)) + "/private/"):
+    c["previous_log_file"] = c["log_file"]
+    c["log_file"] = new
+    t = p + ".new"
+    with open(t, "w") as f:
+        json.dump(c, f, indent=2); f.write("\n"); f.flush(); os.fsync(f.fileno())
+    os.chmod(t, 0o640); os.rename(t, p)
+    print("provision: log_file=%s set in %s" % (new, p), file=sys.stderr)' "$config" "$home/log/audit.jsonl"
 "${S[@]}" chown "root:$name" "$config"
 "${S[@]}" chmod 0640 "$config"
 
