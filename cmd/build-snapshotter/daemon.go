@@ -1030,11 +1030,22 @@ func readRequest(conn *net.UnixConn) (controlRequest, []*os.File, error) {
 			return req, files, fmt.Errorf("request carries more than %d descriptors (not allowed)", maxDescriptors)
 		}
 		if err != nil {
+			// A closed connection is its own cause (I2), with the bytes read
+			// before it, not a bare EOF wrapped as a read error.
+			if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {
+				return req, files, fmt.Errorf("request line closed after %d bytes without a newline (limit %d): %w", len(data), maxRequest, err)
+			}
 			return req, files, fmt.Errorf("read request: %w", err)
 		}
 		data = append(data, buf[:n]...)
-		if n == 0 || len(data) > maxRequest {
-			return req, files, errors.New("request line missing or too long")
+		// Two different causes, told apart (I2): the connection closed before
+		// the line was complete (n == 0 with no newline seen) and a line
+		// longer than the limit. Both log the byte count received.
+		if n == 0 {
+			return req, files, fmt.Errorf("request line closed after %d bytes without a newline (limit %d)", len(data), maxRequest)
+		}
+		if len(data) > maxRequest {
+			return req, files, fmt.Errorf("request line too long: %d bytes without a newline (limit %d)", len(data), maxRequest)
 		}
 	}
 	line, _, _ := bytes.Cut(data, []byte{'\n'})

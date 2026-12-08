@@ -14970,15 +14970,36 @@ def messages_client_git_stderr(tmp):
 def messages_candidate_only(tmp):
     """I2: "already contained" says whether the commit that contains the change is the published tip or only a train candidate."""
     f = project_fixture(tmp)
-    moved = f.git(f.canonical, 'commit-tree', f'{f.main()}^{{tree}}', '-p', f.main(), '-m', 'candidate only')
     base = f.main()
-    f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, base)
+    # The published tip already contains the change: land it once, then land
+    # the same diff again from a branch of the old base.
+    first = f.side('src/a.c', 'a2\n', 'change a', base=base)
+    good(f.run_land(first, 'src/a.c'))
     tip = f.main()
-    dup = f.side('src/a.c', 'a1\n', 'duplicate of the base', base=base)
+    dup = f.side('src/a.c', 'a2\n', 'duplicate of the landed change', base=base)
     r = f.run_land(dup, 'src/a.c')
     good(r)
-    assert 'is already contained in' in r.stderr and f.main() == tip and r.stdout.strip() == tip, r.stderr[-600:]
-    assert f'the published tip {tip}' in r.stderr, ('an already contained change does not say the containing commit is the published tip', r.stderr[-600:])
+    joined = r.stderr.replace('\\n', '\n')
+    assert 'is already contained in' in joined and f.main() == tip and r.stdout.strip() == tip, r.stderr[-600:]
+    assert f'already contained in {tip}, the published tip' in joined, ('an already contained change does not say the containing commit is the published tip', r.stderr[-600:])
+    # The other case: a candidate of the landing in front, not the tip. Two
+    # landings queued at once; the second's base is the first's candidate, and
+    # its change is already in that candidate's tree only if the first's diff
+    # covers it -- land the same diff from both, so the second finds it in the
+    # candidate in front.
+    f2 = project_fixture(tmp + '-2')
+    base2 = f2.main()
+    first2 = f2.side('src/a.c', 'a3\n', 'first of two', base=base2)
+    second2 = f2.side('src/a.c', 'a3\n', 'same diff, behind', base=base2)
+    p1 = f2.start(first2, 'src/a.c')
+    wait_for(lambda: f2.depth() >= 1, 'the first landing did not enqueue', 15)
+    r2 = f2.run_land(second2, 'src/a.c')
+    good(r2)
+    joined2 = r2.stderr.replace('\\n', '\n')
+    assert 'is already contained in' in joined2, r2.stderr[-600:]
+    assert 'a train candidate only, not the published tip' in joined2, ('an already contained change does not say the containing commit is only a train candidate', r2.stderr[-600:])
+    finish(p1)
+    f2.d.stop()
     f.d.stop()
 
 
@@ -14996,16 +15017,18 @@ def messages_request_line(tmp):
         closed.close()
         over = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         over.connect(str(f.d.control))
-        socket.send_fds(over, [b' ' * (64 << 10 + 1000)], [null.fileno()] * 3)
+        socket.send_fds(over, [b' ' * ((64 << 10) + 1000)], [null.fileno()] * 3)
         reply_over = over.makefile().readline()
         over.close()
+    closed_line = b'{"argv": ["stat'
+    over_len = (64 << 10) + 1000
     closed_reply, over_reply = json.loads(reply_closed), json.loads(reply_over)
     assert closed_reply['exit'] == 2 and over_reply['exit'] == 2, (closed_reply, over_reply)
-    assert 'closed after 15 bytes' in closed_reply['error'] and 'limit' in closed_reply['error'] and 'too long' not in closed_reply['error'], closed_reply
-    assert 'too long' in over_reply['error'] and f'{64 << 10 + 1000} bytes' in over_reply['error'] and 'closed' not in over_reply['error'], over_reply
+    assert f'closed after {len(closed_line)} bytes' in closed_reply['error'] and 'limit' in closed_reply['error'] and 'too long' not in closed_reply['error'], closed_reply
+    assert 'too long' in over_reply['error'] and f'{over_len} bytes' in over_reply['error'] and 'closed' not in over_reply['error'], over_reply
     refused = wait_refusal(f, 2, 'the daemon did not log the refused request lines')
     logged = ' '.join(str(r.get('error', '')) for r in refused)
-    assert 'closed after 15 bytes' in logged and f'{64 << 10 + 1000} bytes' in logged, refused[-2:]
+    assert f'closed after {len(closed_line)} bytes' in logged and f'{over_len} bytes' in logged, refused[-2:]
     print('PASS: a request line closed early and one over the limit are refused as different causes, each logging the bytes received', flush=True)
     f.d.stop()
 

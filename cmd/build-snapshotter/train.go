@@ -479,7 +479,13 @@ func land(ctx context.Context, cfg *Config, name string, command []string) error
 			return verdict
 		}
 		if snapshot == "" {
-			l.log.Info("nothing to land: the tip already contains the change", "tip", base)
+			// The adapter said whether the containing commit is the published
+			// tip or only a train candidate; recite its words (I2).
+			if prepareErr != "" {
+				l.log.Info("nothing to land", "tip", base, "adapter", prepareErr)
+			} else {
+				l.log.Info("nothing to land: the tip already contains the change", "tip", base)
+			}
 			return nil
 		}
 		testPause("train-before-publish")

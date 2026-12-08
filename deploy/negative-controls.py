@@ -890,8 +890,13 @@ MUTANTS = {
     'msg2_git_stderr_not_quoted': ('project.go', 'return "", strings.TrimSpace(errbuf.String()), fmt.Errorf("client: git %s in %s failed: %w; git said: %s", strings.Join(args, " "), where, err, strings.TrimSpace(errbuf.String()))', 'return "", "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)', ['messages_client_git_stderr']),
     # Slice messages, item 3 (I2): "already contained" says whether the
     # containing commit is the published tip or only a train candidate.
-    'msg3_contained_kind_unsaid': ('overlay-land.sh', 'already contained in $base, the published tip; nothing to land', 'already contained in $base; nothing to land', ['messages_candidate_only']),
-    'msg3_candidate_kind_unsaid': ('overlay-land.sh', 'already contained in $base, a train candidate only, not the published tip; nothing to land', 'already contained in $base; nothing to land', ['messages_candidate_only']),
+    'msg3_contained_kind_unsaid': ('overlay-land.sh', 'already contained in $base, the published tip', 'already contained in $base', ['messages_candidate_only']),
+    'msg3_candidate_kind_unsaid': ('overlay-land.sh', 'already contained in $base, a train candidate only, not the published tip', 'already contained in $base', ['messages_candidate_only']),
+    # Slice messages, item 4 (I2): a request line closed before it was complete
+    # and one over the limit are refused as different causes, each with the
+    # byte count received.
+    'msg4_line_causes_merged': ('daemon.go', 'if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {', 'if false {', ['messages_request_line']),
+    'msg4_over_limit_uncounted': ('daemon.go', 'request line too long: %d bytes without a newline (limit %d)', 'request line missing or too long', ['messages_request_line']),
 }
 
 

@@ -241,7 +241,14 @@ if [[ ${1:-} == --phase ]]; then
             exit 1
         fi
         if [[ $tree == "$(git -C "$repo" rev-parse "$base^{tree}")" ]]; then
-            say "overlay-land: prepare: already contained: the diff of $commit against its parent $parent is already contained in $base, which is the published tip; nothing to land"
+            # $base is what the train gave us: the published tip when this
+            # landing is at the head of the train, the candidate of the landing
+            # in front otherwise. Say which one contains the change (I2).
+            if [[ $base == "$(git -C "$repo" rev-parse --verify "$ref")" ]]; then
+                say "overlay-land: prepare: already contained: the diff of $commit against its parent $parent is already contained in $base, the published tip; nothing to land"
+            else
+                say "overlay-land: prepare: already contained: the diff of $commit against its parent $parent is already contained in $base, a train candidate only, not the published tip; nothing to land"
+            fi
             exit 0
         fi
         # The committer is the change's own committer unless the environment
