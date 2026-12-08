@@ -353,7 +353,7 @@ MUTANTS = {
     't5_trash_not_work': ('worktree.py', "                work = self.unfinished_work(wt) or self.trash_work_at(os.path.join(self.upper_dir(name), 'trash'))", '                work = self.unfinished_work(wt)', ['trash_bounds_and_safety']),
     't6_worktree_refs_ignored': ('worktree.py', "            if not contained(oid):\n                return f'{ref} ({oid[:12]}) is in no durable ref'", "            if False:\n                return f'{ref} ({oid[:12]}) is in no durable ref'", ['trash_bounds_and_safety']),
     't7_no_restore': ('worktree.py', "            if apply:\n                out += self.restore_reaping()\n            for name in self.names():\n                wt = self.wt_path(name)", "            for name in self.names():\n                wt = self.wt_path(name)", ['trash_bounds_and_safety']),
-    'w_lock_name_unchecked': ('worktree.py', "        if not NAME_RE.match(name):\n            raise WtError(f'bad name {name!r}: use [A-Za-z0-9._-], at most 64 characters')\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
+    'w_lock_name_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
     'w3_reaper_lock_unbounded': ('worktree.py', "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", ['reaper_locks']),
     # E1-E3 (review of 107baa7).
     'e1_new_entry_not_candidate': ('third_party/fuse-overlayfs/src/overlay.rs', "            while entries.values().sum::<u64>() + size > self.config.trash_max {\n                if size > entries.values().copied().max().unwrap_or(0) {\n                    trash_log_eviction(trash, &stamp, size);\n                    return Ok(());\n                }\n                self.trash_evict_one(trash, entries);\n            }", "            self.trash_evict(trash, entries, self.config.trash_max.saturating_sub(size));", ['review_e1_trash']),
@@ -420,6 +420,15 @@ MUTANTS = {
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     'rpx_operator_command': ('storeloss.go', "		return fmt.Sprintf(\"project %s is down: %s missing since %s; the service recorded it\", name, missing, since)", "		return fmt.Sprintf(\"project %s is down: %s missing since %s; run `up -f %s.yml`\", name, missing, since, name)", ['review_r7_restart_policy']),
     'rpx_restores_parallel': ('storeloss.go', "		restoreSlot <- struct{}{}\n		err := restoreProject(ctx, cfg, name)\n		<-restoreSlot", "		err := restoreProject(ctx, cfg, name)", ['review_r7_restore_lifecycle']),
+    # Slice names (red-team finding 7): worktree names validated at entry.
+    'names_reserved_parts': ('worktree.py', "RESERVED_NAME_PARTS = ('.orphan-', '.reaping', '.rechain')", "RESERVED_NAME_PARTS = ()", ['review_names']),
+    'names_json_suffix': ('worktree.py', "RESERVED_NAME_SUFFIXES = ('.json',)", "RESERVED_NAME_SUFFIXES = ()", ['review_names']),
+    'names_no_ref_format': ('worktree.py', "            if subprocess.run(['git', 'check-ref-format', ref], capture_output=True).returncode != 0:", "            if False:", ['review_names']),
+    'names_service_unchecked': ('worktree.py', "            check_name(args.name)  # a new registration", "            pass  # a new registration", ['review_names']),
+    'names_live_listed_as_orphan': ('worktree.py', "if '.orphan-' in n and n not in live and", "if '.orphan-' in n and", ['review_names_orphan_discard']),
+    'names_discard_mounted': ('worktree.py', "        if own or self.mount_state(self.wt_path(orphan)) != 'absent':", "        if own:", ['review_names_orphan_discard']),
+    'names_discard_unlocked': ('worktree.py', "        self.name_lock(owner, 0)\n        try:\n            self.discard_orphan_locked", "        try:\n            self.discard_orphan_locked", ['review_names_orphan_discard']),
+    'names_journal_unchecked': ('worktree.py', "            except (OSError, ValueError, WtError) as err:\n                done.append({'journal': e,", "            except ZeroDivisionError as err:\n                done.append({'journal': e,", ['review_names_journal']),
 }
 
 

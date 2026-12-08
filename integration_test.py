@@ -4314,7 +4314,7 @@ def worktree_lifecycle(tmp):
             assert r.returncode == 2 and "resurrects" in r.stderr and "['m']" in r.stderr, r.stderr
             print(f'PASS: upstream {upstream} is refused for the mount-root defect', flush=True)
         r = f.wt('create', '../evil', check=False)
-        assert r.returncode == 2 and 'bad name' in r.stderr, r.stderr
+        assert r.returncode == 2 and "invalid worktree name '../evil'" in r.stderr, r.stderr
     finally:
         f.finish()
 
@@ -7048,6 +7048,106 @@ def review_e2_orphan(tmp):
             print(f'PASS: E2: frozen {n} re-created{" (park killed once)" if kill else ""}: parked as a listed orphan, '
                   'journal kept, audited once, restored by undelete --orphan, deleted only by orphan-discard', flush=True)
             f.wt('remove', n, '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def review_names(tmp):
+    """Red-team finding 7: worktree names are validated at entry (reserved suffixes, git ref rules); orphan-discard never deletes a live worktree; a malformed reaper journal does not wedge the reaper pass."""
+    f = WorktreeFixture(tmp)
+    try:
+        for n in ('x.orphan-1', 'x.reaping.json', 'a..b', 'x.lock', 'x.json', 'x.rechain', 'x.'):
+            r = f.wt('create', n, check=False)
+            assert r.returncode != 0 and f'invalid worktree name {n!r}' in r.stderr, (n, r.returncode, r.stderr[-400:])
+            assert not f.path(n).exists() and not (f.uppers / n).exists(), n
+            print(f'PASS: create {n} refused: {r.stderr.strip().splitlines()[-1]}', flush=True)
+        for op in ('ensure', 'register'):
+            r = f.p.cli('wtchain', '-project', f.name, '-op', op, '-name', 'x.lock', '-base', f.base, '-chain', '0' * 16)
+            assert r.returncode != 0 and "invalid worktree name 'x.lock'" in r.stderr, (op, r.returncode, r.stderr[-400:])
+        print('PASS: the service refuses to register x.lock (ensure, register)', flush=True)
+        f.wt('create', 'ok-1.v2_b')
+        assert f.status('ok-1.v2_b')['health'] == 'ok'
+        f.wt('remove', 'ok-1.v2_b', '--discard')
+        print('PASS: a valid name is created and removed', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_names_orphan_discard(tmp):
+    """Red-team finding 7: orphan-discard never deletes a live worktree whose name looks like an orphan's; commands on a now-invalid name are refused with the create reason."""
+    f = WorktreeFixture(tmp)
+    try:
+        # A worktree an older client created under a now-reserved name: a
+        # client of this tree with the name check removed stands in for it.
+        script = f.bs.parent / 'worktree.py'
+        current = script.read_text()
+        legacy = current.replace('def check_name(name):\n', 'def check_name(name):\n    return name\n', 1)
+        live = 'y.orphan-1'
+
+        def legacy_wt(*args):
+            script.write_text(legacy)
+            try:
+                return f.wt(*args)
+            finally:
+                script.write_text(current)
+        legacy_wt('create', live)
+        assert (f.path(live) / 'top.txt').exists()
+        ls = [json.loads(l) for l in f.wt('ls').stdout.splitlines()]
+        assert not [e for e in ls if e.get('name') == live and e.get('health') == 'orphaned-upper'], ls
+        r = f.wt('orphan-discard', live, check=False)
+        assert r.returncode != 0 and (f.uppers / live / 'upper').is_dir() and (f.path(live) / 'top.txt').exists(), \
+            (r.returncode, r.stderr[-400:])
+        print(f'PASS: the live worktree {live} is not listed as an orphan; orphan-discard refused: {r.stderr.strip().splitlines()[-1]}', flush=True)
+        # Its meta damaged: it is listed as an orphan, but it is mounted.
+        meta = f.uppers / live / 'meta.json'
+        saved = meta.read_text()
+        meta.write_text('{')
+        r = f.wt('orphan-discard', live, check=False)
+        assert r.returncode != 0 and 'mounted' in r.stderr and (f.path(live) / 'top.txt').exists(), (r.returncode, r.stderr[-400:])
+        meta.write_text(saved)
+        print(f'PASS: orphan-discard of the mounted {live} (meta unreadable) refused: {r.stderr.strip().splitlines()[-1]}', flush=True)
+        # A parked orphan whose owner's name lock is held: refused until released.
+        orphan = 'q.orphan-20260101-000000-1'
+        (f.uppers / orphan / 'upper').mkdir(parents=True)
+        (f.uppers / orphan / 'meta.json').write_text('{"name": "q"}')
+        held = os.open(f.uppers / '.q.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        r = f.wt('orphan-discard', orphan, check=False)
+        assert r.returncode == 75 and (f.uppers / orphan).is_dir(), (r.returncode, r.stderr[-400:])
+        os.close(held)
+        f.wt('orphan-discard', orphan)
+        assert not (f.uppers / orphan).exists()
+        print('PASS: orphan-discard refused (75) while the owner name lock is held, done after', flush=True)
+        r = f.wt('remove', live, '--discard', check=False)
+        assert r.returncode != 0 and f'invalid worktree name {live!r}' in r.stderr, r.stderr[-400:]
+        print('PASS: a command on a now-invalid name gets the same refusal', flush=True)
+        legacy_wt('remove', live, '--discard')
+    finally:
+        f.finish()
+
+
+@scenario
+def review_names_journal(tmp):
+    """Red-team finding 7: a malformed reaper journal is skipped and reported; it does not wedge the reaper pass."""
+    f = WorktreeFixture(tmp)
+    try:
+        # Malformed journals: a directory under a journal's name, unparsable
+        # JSON, JSON without the fields. The pass still finishes the rest.
+        f.wt('create', 'k')
+        (f.uppers / 'd.reaping.json').mkdir()
+        (f.uppers / 'g.reaping.json').write_text('{')
+        (f.uppers / 'h.reaping.json').write_text('{"name": "../h"}')
+        (f.uppers / 'i.reaping.json').write_text('{"name": "../i", "aside": "/nonexistent", "phase": "frozen"}')
+        (f.uppers / 'j.reaping.json').write_text('{"name": ["j"], "aside": "/nonexistent", "phase": "frozen"}')
+        r = f.wt('reap', '--mounts-only', '--apply', check=False)
+        assert r.returncode == 0, (r.returncode, r.stderr[-600:])
+        out = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+        skipped = sorted(e['journal'] for e in out if 'malformed' in str(e.get('skipped', '')))
+        assert skipped == ['d.reaping.json', 'g.reaping.json', 'h.reaping.json', 'i.reaping.json', 'j.reaping.json'], out
+        assert f.status('k')['health'] == 'ok'
+        print('PASS: malformed reaper journals are skipped and reported; the pass completes', flush=True)
     finally:
         f.finish()
 
