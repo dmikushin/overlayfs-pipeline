@@ -11765,7 +11765,8 @@ def review_r7_recovery_failure_serves(tmp):
     wait_for(lambda: f.d.client('status').returncode == 0, 'the daemon did not start its plugin server on retry', 30)
     print('PASS: plugin server failing: the control socket stays, status ends with 75 naming it; the retry serves', flush=True)
     # The plugin server listens but fails before it serves (its metadata store is missing while snapshots/ holds
-    # directories: waitServing gets its error): the daemon keeps the control socket, refuses naming it, and retries.
+    # directories; the gate re-arms when the server ends): the daemon keeps the control socket, refuses naming it,
+    # and retries.
     f.d.stop()
     db = f.p.backend / 'metadata.db'
     db.rename(f.p.backend / 'metadata.db.aside')
