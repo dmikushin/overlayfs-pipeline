@@ -224,9 +224,10 @@ if [[ ${1:-} == --phase ]]; then
             # The refusal in one line each (I2): the component and phase, the
             # change, the line it does not apply to, and the confirmed cause
             # (merge-tree's paths and its own lines for them). It goes to stderr
-            # (the transcript) and to stdout (the train's prepare output, which
-            # the daemon recites in its own refusal). The familiar
-            # "  conflict: PATH" lines follow, once.
+            # only: the train captures the prepare phase's stderr and recites it
+            # in its own refusal, so the client gets it once, whole, whether or
+            # not its stderr is read before the request's process ends. The
+            # familiar "  conflict: PATH" lines follow, once.
             refusal() {
                 printf '%s\n' "overlay-land: prepare: $commit does not apply to the published line at $base; merge-tree named the conflicting paths below" \
                     "overlay-land: prepare: conflicting paths: $(printf '%s\n' "$pathlist" | paste -sd' ' -)" \
@@ -237,7 +238,6 @@ if [[ ${1:-} == --phase ]]; then
             }
             refusal >&2
             printf '%s\n' "$pathlist" | sed 's/^/  conflict: /' >&2
-            refusal
             exit 1
         fi
         if [[ $tree == "$(git -C "$repo" rev-parse "$base^{tree}")" ]]; then
