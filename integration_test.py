@@ -8242,6 +8242,8 @@ def review_r4_client_settle_kills(tmp):
             done = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
             orphan = os.path.basename(next(e['parked'] for e in done if e['name'] == n and 'parked' in e))
             r4_killed(f.wt('orphan-discard', orphan, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            # Half-deleted meanwhile: not offered as an orphan to restore from.
+            assert orphan not in f.wt('ls').stdout, (point, 'a half-discarded orphan is listed')
             r4_terminal(f, n, r4_auto_passes(f))
             assert not (f.uppers / orphan).exists() and not (f.uppers / f'{orphan}.reaping.json').exists(), list(f.uppers.iterdir())
             assert orphan not in f.wt('ls').stdout
