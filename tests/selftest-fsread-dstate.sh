@@ -209,7 +209,7 @@ export BUILD_SNAPSHOTTER_CONTROL=$A/ctl.sock
 for i in $(seq 100); do [ -S $A/ctl.sock ] && grep -q 'daemon listening' $A/daemon.log && break; sleep 0.1; done
 $BS status > $A/warm.out 2>&1; check audit-warm $? "status through the audit daemon before the suspend exit=$?"
 grep -q '^audit_records_dropped=0' $A/warm.out; check audit-counter-zero $? "status shows audit_records_dropped=0 before the suspend: $(grep '^audit_records_dropped' $A/warm.out)"
-sync; uncache $LMNT
+sync; uncache $LMNT; uncache $A
 sudo dmsetup suspend $LDEV
 bounded $A/req.out $A/req.err resume_ldev $BS head
 check audit-request $([ $t -lt $LIMIT_MS ] && [ $rc = 0 ] && grep -q '^seed' $A/req.out && echo 0 || echo 1) \
