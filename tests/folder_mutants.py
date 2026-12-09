@@ -50,7 +50,7 @@ MUTANTS = {
     "delete_all_ignored": ("folder_rechain.py", "        for q in build_outputs(o.upper, ignored, o.build_dirs):",
                            "        for q in ignored:", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
     "delete_outside_build_dirs": ("folder_rechain.py", "    out = [q for q in ignored if any(q.startswith(d + \"/\") for d in dirs)]",
-                                  "    out = [q for q in ignored if dirs]", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
+                                  "    out = [q for q in ignored if dirs and not any(q.startswith(d + \"/\") for d in dirs)]", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
     "cleanup_not_reported": ("folder.go", "		r.Cleaned = &folderCleaned{", "		_ = &folderCleaned{",
                              ["--only", "keep"], "keep_cleanup_reported"),
 }
