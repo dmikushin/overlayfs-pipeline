@@ -39,6 +39,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // agentChannelOps: what the proxy forwards.
@@ -529,40 +531,39 @@ func folderUndelete(r *folderRecord) error {
 			continue
 		}
 		seen[e.Path] = true
-		dst := filepath.Join(r.upper(), e.Path)
-		if shown(r, e.Path) {
-			exists = append(exists, e.Path)
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-			return err
-		}
-		removeWhiteout(dst)
-		src := filepath.Join(r.trash(), e.Stamp, e.Path)
-		st, err := os.Lstat(src)
+		// Every operation below runs on the upper and the trash without following a symlink
+		// (ruling F1, folder_safepath.go): the agent shapes its upper.
+		vis, err := shown(r, e.Path)
 		if err != nil {
 			return err
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(src)
+		if vis {
+			exists = append(exists, e.Path)
+			continue
+		}
+		if err := removeWhiteoutNoFollow(r.upper(), e.Path); err != nil {
+			return err
+		}
+		src := filepath.Join(e.Stamp, e.Path)
+		st, err := lstatNoFollow(r.trash(), src)
+		if err != nil {
+			return err
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			target, err := readlinkNoFollow(r.trash(), src)
 			if err != nil {
 				return err
 			}
-			if err := os.Symlink(target, dst); err != nil {
+			if err := symlinkNoFollow(r.upper(), e.Path, target, 0755); err != nil {
 				return err
 			}
 		} else {
-			data, err := os.ReadFile(src)
+			data, err := readFileNoFollow(r.trash(), src)
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(dst+".undelete", data, st.Mode().Perm()); err != nil {
-				return err
-			}
-			if err := os.Chtimes(dst+".undelete", st.ModTime(), st.ModTime()); err != nil {
-				return err
-			}
-			if err := os.Rename(dst+".undelete", dst); err != nil {
+			if err := writeFileNoFollow(r.upper(), e.Path, filepath.Base(e.Path)+".undelete", data, st.Mode&0o777,
+				time.Unix(st.Mtim.Unix()), 0755); err != nil {
 				return err
 			}
 		}
@@ -580,17 +581,22 @@ func folderUndelete(r *folderRecord) error {
 
 // shown: whether the folder shows PATH (upper first, then the lowers top
 // first; a whiteout hides what is below).
-func shown(r *folderRecord, rel string) bool {
+func shown(r *folderRecord, rel string) (bool, error) {
+	parent, base := filepath.Dir(rel), filepath.Base(rel)
 	for _, layer := range append([]string{r.upper()}, r.Lowers...) {
-		st, err := os.Lstat(filepath.Join(layer, rel))
+		st, err := lstatNoFollow(layer, rel)
 		if err == nil {
-			return !isWhiteout(st)
+			return !(st.Mode&unix.S_IFMT == unix.S_IFCHR && st.Rdev == 0), nil
 		}
-		if _, err := os.Lstat(filepath.Join(layer, filepath.Dir(rel), ".wh."+filepath.Base(rel))); err == nil {
-			return false
+		var refused *refusedPathError
+		if errors.As(err, &refused) && layer == r.upper() {
+			return false, err // a symlink of the agent on the way: the undelete would pass it
+		}
+		if _, err := lstatNoFollow(layer, filepath.Join(parent, ".wh."+base)); err == nil {
+			return false, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func isWhiteout(st os.FileInfo) bool {
@@ -601,11 +607,13 @@ func isWhiteout(st os.FileInfo) bool {
 	return ok && sys.Rdev == 0
 }
 
-func removeWhiteout(dst string) {
-	if st, err := os.Lstat(dst); err == nil && isWhiteout(st) {
-		_ = os.Remove(dst)
+func removeWhiteoutNoFollow(upper, rel string) error {
+	if st, err := lstatNoFollow(upper, rel); err == nil && st.Mode&unix.S_IFMT == unix.S_IFCHR && st.Rdev == 0 {
+		if err := removeNoFollow(upper, rel); err != nil {
+			return err
+		}
 	}
-	_ = os.Remove(filepath.Join(filepath.Dir(dst), ".wh."+filepath.Base(dst)))
+	return removeNoFollow(upper, filepath.Join(filepath.Dir(rel), ".wh."+filepath.Base(rel)))
 }
 
 // ---------------------------------------------------------------- client
