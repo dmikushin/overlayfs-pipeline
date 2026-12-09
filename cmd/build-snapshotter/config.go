@@ -39,9 +39,10 @@ type Config struct {
 	// project keeps (0: 20).
 	VerifyLogMaxBytes int64 `json:"verify_log_max_bytes,omitempty"`
 	VerifyLogKeep     int   `json:"verify_log_keep,omitempty"`
-	// ServiceMemoryMaxBytes is the service unit's MemoryMax (MemoryHigh is
-	// 80 % of it), rendered by provision.sh; 0: 16 GiB. The daemon itself
-	// reads its ceiling from its cgroup, not from here.
+	// ServiceMemoryMaxBytes caps the daemon's own memory (and its
+	// maintenance children's): memory.max of its leaf <service>/daemon (no
+	// memory.high: see limitDaemonLeaf); 0: 16 GiB. Jobs are capped by their own
+	// cgroups (Q x reservation); the unit's MemoryMax is only a host backstop.
 	ServiceMemoryMaxBytes int64 `json:"service_memory_max_bytes,omitempty"`
 	// CheckpointDepth: a build whose parent chain reaches this many layers
 	// first flattens the parent into flat-<parent>.
@@ -263,6 +264,14 @@ func loadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("config loader: %s: %w", path, err)
 	}
 	return &cfg, nil
+}
+
+// serviceMemoryMax is the daemon's own memory ceiling (service_memory_max_bytes, 0: 16 GiB).
+func (c *Config) serviceMemoryMax() uint64 {
+	if c.ServiceMemoryMaxBytes == 0 {
+		return 16 << 30
+	}
+	return uint64(c.ServiceMemoryMaxBytes)
 }
 
 func (c *Config) defaultReservation() uint64 {

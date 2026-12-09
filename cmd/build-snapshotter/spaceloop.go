@@ -92,9 +92,13 @@ type spaceSample struct {
 	FS          []fsView
 	MemHeadroom uint64
 	MemSource   string
-	// MemSize is what memory thresholds derive from: the cgroup's
-	// memory.max when it has one, else MemTotal; MemCurrent its usage.
-	MemSize, MemCurrent uint64
+	// MemSize is MemTotal: memory thresholds derive from it. The store is
+	// tmpfs, the host's RAM, so admission reads the host (MemAvailable),
+	// never a cgroup limit.
+	MemSize uint64
+	// DaemonMemMax and DaemonMemCurrent: memory.max and memory.current of
+	// the daemon's own leaf cgroup (status; 0 max: none).
+	DaemonMemMax, DaemonMemCurrent uint64
 	PSIMem      float64
 	PSICPU      float64
 	SwapUsed    uint64
@@ -113,10 +117,9 @@ func (s spaceSample) fs(dev uint64) *fsView {
 	return nil
 }
 
-// memory: thresholds of memory, from the memory the daemon may use (its
-// cgroup's memory.max, else MemTotal), not from the store's filesystem: a
-// daemon under MemoryMax=8G measured headroom 8.5 GB against the 16 GiB LOW
-// of a 500 GB /dev/shm and refused every job.
+// memory: thresholds of memory, from MemTotal, not from the store's
+// filesystem (whose size, on a quota or a small store, says nothing about
+// the RAM jobs write to).
 func (s spaceSample) memory() thresholds { return thresholdsFor(s.MemSize, lowBytesCap) }
 
 // memoryShort: the headroom is below memory's LOW, or PSI memory some avg10
@@ -699,7 +702,7 @@ func (l *spaceLedger) view() map[string]any {
 			"reserved_q": booked, "quota": v.Quota, "quota_limit": v.QuotaLimit, "quota_used": v.QuotaUsed, "error": v.Err})
 	}
 	return map[string]any{"at": l.sample.At.UTC().Format(time.RFC3339), "filesystems": fss, "jobs": jobs,
-		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "mem_limit": l.sample.MemSize, "mem_current": l.sample.MemCurrent, "psi_memory_some_avg10": l.sample.PSIMem,
+		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "mem_total": l.sample.MemSize, "daemon_memory_max": l.sample.DaemonMemMax, "daemon_memory_current": l.sample.DaemonMemCurrent, "psi_memory_some_avg10": l.sample.PSIMem,
 		"psi_cpu_some_avg10": l.sample.PSICPU, "swap_used": l.sample.SwapUsed, "fds": l.sample.FDs, "procs": l.sample.Procs,
 		"fuse_mounts": l.sample.FuseMounts, "fuse_mount_max": l.sample.FuseMountMax, "memory_short": l.sample.memoryShort(),
 		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "jobs_exceeded_memory_limit": l.exceeded, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
@@ -919,7 +922,11 @@ func sampleSpace(ctx context.Context, cfg *Config) spaceSample {
 	if cg == "" {
 		cg = selfCgroup()
 	}
-	s.MemHeadroom, s.MemSource, s.MemSize, s.MemCurrent = memoryHeadroom(cg)
+	s.MemHeadroom, s.MemSource, s.MemSize = meminfo("MemAvailable"), "MemAvailable", meminfo("MemTotal")
+	if s.MemHeadroom == 0 {
+		s.MemSource = ""
+	}
+	s.DaemonMemMax, s.DaemonMemCurrent = cgroupMemory(selfCgroup())
 	s.PSIMem = psiSomeAvg10(cg, "memory")
 	s.PSICPU = psiSomeAvg10(cg, "cpu")
 	s.SwapUsed = meminfo("SwapTotal") - min(meminfo("SwapTotal"), meminfo("SwapFree"))
@@ -982,26 +989,18 @@ func selfCgroup() string {
 	return ""
 }
 
-// memoryHeadroom: the cgroup's memory.max - memory.current when it has a
-// limit, else MemAvailable; with the size thresholds derive from (memory.max,
-// else MemTotal) and the usage (memory.current, else MemTotal - MemAvailable).
-func memoryHeadroom(cg string) (headroom uint64, source string, size, current uint64) {
-	if cg != "" {
-		maxText, err1 := os.ReadFile(filepath.Join(cg, "memory.max"))
-		curText, err2 := os.ReadFile(filepath.Join(cg, "memory.current"))
-		if err1 == nil && err2 == nil && strings.TrimSpace(string(maxText)) != "max" {
-			limit, e1 := strconv.ParseUint(strings.TrimSpace(string(maxText)), 10, 64)
-			cur, e2 := strconv.ParseUint(strings.TrimSpace(string(curText)), 10, 64)
-			if e1 == nil && e2 == nil {
-				return limit - min(limit, cur), "cgroup", limit, cur
-			}
-		}
+// cgroupMemory: memory.max (0: "max" or unreadable) and memory.current of cg.
+func cgroupMemory(cg string) (limit, current uint64) {
+	if cg == "" {
+		return 0, 0
 	}
-	if avail := meminfo("MemAvailable"); avail != 0 {
-		total := meminfo("MemTotal")
-		return avail, "MemAvailable", total, total - min(total, avail)
+	if data, err := os.ReadFile(filepath.Join(cg, "memory.max")); err == nil {
+		limit, _ = strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
 	}
-	return 0, "", 0, 0
+	if data, err := os.ReadFile(filepath.Join(cg, "memory.current")); err == nil {
+		current, _ = strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	}
+	return limit, current
 }
 
 func meminfo(key string) uint64 {

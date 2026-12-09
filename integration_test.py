@@ -79,7 +79,7 @@ servers = []
 # at its limit shows as "oom" in that cgroup's memory.events.local (systemd's
 # scope Result does not: measured "success" for an OOM-killed process in a
 # Delegate=yes scope). @memory_max raises the limit for a scenario that needs
-# more, BS_TEST_MEMORY_MAX changes the default. Without systemd-run, the
+# more, BS_TEST_MEMORY_MAX changes the default ('max': none). Without systemd-run, the
 # fallback is GOMEMLIMIT (soft: nothing is killed).
 MEMORY_MAX = os.environ.get('BS_TEST_MEMORY_MAX', '8G')
 if shutil.which('systemd-run') and not os.environ.get('BS_TEST_HARNESS_SCOPE') and __name__ == '__main__' and \
@@ -113,13 +113,14 @@ def _harness_tree():
 
 HARNESS_TREE = _harness_tree()
 if HARNESS_TREE is None:
-    os.environ.setdefault('GOMEMLIMIT', f'{memory_bytes(MEMORY_MAX)}B')
+    if MEMORY_MAX != 'max':
+        os.environ.setdefault('GOMEMLIMIT', f'{memory_bytes(MEMORY_MAX)}B')
 memory_cgroups = []  # cgroups of the running scenario: H/harness and its daemons'
 
 
 def limit_cgroup(cg):
     """memory.max = MEMORY_MAX and no swap on cg, which joins the scenario's watched cgroups."""
-    (cg / 'memory.max').write_text(str(memory_bytes(MEMORY_MAX)))
+    (cg / 'memory.max').write_text('max' if MEMORY_MAX == 'max' else str(memory_bytes(MEMORY_MAX)))
     (cg / 'memory.swap.max').write_text('0')
     memory_cgroups.append((cg, oom_events(cg)))
 
@@ -137,7 +138,11 @@ def oom_events(cg):
 
 def memory_killed():
     """The scenario's cgroups whose own memory.max killed a process; forgets them and removes the daemons' ones."""
-    killed = [str(cg) for cg, before in memory_cgroups if oom_events(cg) > before]
+    # A delegated daemon caps its own leaf d-<n>/daemon (service_memory_max_bytes): a kill there counts too; its
+    # jobs' cgroups (d-<n>/job-*) do not: a job ended at its own limit is the engine's verdict, not a setup error.
+    killed = [f'{cg} (MemoryMax={MEMORY_MAX})' for cg, before in memory_cgroups if oom_events(cg) > before]
+    killed += [f'{cg}/daemon (the daemon\'s own memory.max={(cg / "daemon" / "memory.max").read_text().strip()}, service_memory_max_bytes)'
+               for cg, _ in memory_cgroups if cg.name.startswith('d-') and oom_events(cg / 'daemon') > 0]
     for cg, _ in memory_cgroups:
         if cg.name.startswith('d-'):
             for sub in sorted(cg.rglob('*'), key=lambda p: -len(p.parts)):
@@ -170,8 +175,8 @@ def memory_setup_error(name):
     at its MemoryMax (None otherwise); consumes the scenario's cgroups."""
     oom = memory_killed()
     if oom:
-        return (f'SETUP ERROR: {name}: a daemon was killed at its memory limit MemoryMax={MEMORY_MAX} '
-                f'(raise it with @memory_max) in {", ".join(oom)}')
+        return (f'SETUP ERROR: {name}: a daemon was killed at its memory limit in {", ".join(oom)} '
+                f'(raise the harness limit with @memory_max)')
     return None
 
 
@@ -9316,7 +9321,6 @@ def r1_r2_mount_cannot_harm(tmp):
 
 
 @scenario
-@memory_max('80G')  # 133 worktrees x Q x 256 MiB booked = 66.5 GiB
 def a0_incident_rm_rf(tmp):
     """A0 (first half): N registered worktrees with unique committed and uncommitted WIP; a reaper runs rm -rf on every mount. .git survives everywhere (EPERM), every worktree still reads its HEAD (the committed WIP) and git restores its tree; no registration is lost or damaged; engine data unchanged."""
     want = int(os.environ.get('A0_WORKTREES', '133'))
@@ -13592,7 +13596,6 @@ def _alive(pid):
 
 
 @scenario
-@memory_max('64G')  # measured: up to 18 concurrent landings x Q x 1 GiB default booked = 36 GiB; at 8G and 40G refused
 def handover_activation(tmp):
     """I1: activating a release hands the control socket over. 20 landings/execs in flight on the old daemon all
     finish with their own outcome; clients that connect during the handover are served by the new daemon; the old
@@ -14809,12 +14812,48 @@ def memory_runaway_capped(tmp):
     code = f.d.proc.poll()
     error = memory_setup_error('memory_runaway_capped')
     assert code == -9, f'the daemon allocating 4 GiB was not killed at MemoryMax={MEMORY_MAX}: exit {code}, peak RSS {peak}'
-    assert error and 'memory_runaway_capped' in error and 'MemoryMax=512M' in error, error
+    assert error and 'memory_runaway_capped' in error and '(MemoryMax=512M)' in error, error
     assert peak <= limit, f'peak RSS {peak} above the limit {limit}'
     # Other processes on the host move MemAvailable too: allowed 1 GiB of noise beside the limit (4 GiB uncapped).
     assert before - lowest <= limit + (1 << 30), f'MemAvailable fell by {before - lowest} (limit {limit})'
     print(f'PASS: a daemon allocating 4 GiB died by SIGKILL at MemoryMax=512M (peak RSS {peak}, MemAvailable fell by '
           f'{max(0, before - lowest)}); the harness reports: {error}', flush=True)
+
+
+@scenario
+def daemon_memory_leaf_limit(tmp):
+    """The daemon caps its own leaf <service>/daemon at service_memory_max_bytes (no memory.high); a job beside it
+    writes more than that limit and succeeds (its own cgroup: Q x reservation); a daemon allocating past the leaf limit
+    dies there, the harness names the scenario; admission reads the host's memory, not the leaf's limit."""
+    f = project_fixture(tmp, maintenance_every=1000, default_reservation_bytes=1 << 30)
+    f.d.stop()
+    config = json.loads(Path(f.p.config).read_text())
+    config['service_memory_max_bytes'] = 1 << 30
+    Path(f.p.config).write_text(json.dumps(config))
+    restart_daemon(f)
+    leaf = Path('/sys/fs/cgroup' + open(f'/proc/{f.d.proc.pid}/cgroup').read().strip().split('::')[-1])
+    assert leaf.name == 'daemon', leaf
+    assert (leaf / 'memory.max').read_text().strip() == str(1 << 30) and (leaf / 'memory.high').read_text().strip() == 'max', \
+        (leaf, (leaf / 'memory.max').read_text(), (leaf / 'memory.high').read_text())
+    status = f.p.status()
+    assert status['memory_limit_bytes'] == 1 << 30 and 0 < status['memory_current_bytes'] < 1 << 30, (status.get('memory_limit_bytes'), status.get('memory_current_bytes'))
+    assert status['space']['mem_source'] == 'MemAvailable', status['space']
+    r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 1400M /dev/zero > big; rm big')
+    assert r.returncode == 0, (r.returncode, r.stderr[-600:])
+    done = audit_lines(f, 'client request finished')[-1]
+    assert done['memory_max'] == 2 << 30 and done['written'] > 1 << 30, done
+    print(f'PASS: daemon leaf memory.max={1 << 30} memory.high=max; an exec beside it wrote {done["written"]} under its own memory.max={done["memory_max"]}', flush=True)
+    f.d.stop()
+    memory_killed()
+    started = time.monotonic()
+    f.d = Daemon(f.p, f.bs, env={'BUILD_SNAPSHOTTER_TEST_ALLOCATE': str(4 << 30)})
+    while f.d.proc.poll() is None and time.monotonic() - started < 60:
+        time.sleep(0.1)
+    took = time.monotonic() - started
+    error = memory_setup_error('daemon_memory_leaf_limit')
+    assert f.d.proc.returncode == -9, f.d.proc.returncode
+    assert error and "/daemon (the daemon's own memory.max=1073741824" in error, error
+    print(f'PASS: a daemon allocating 4 GiB died by SIGKILL at its leaf limit {1 << 30} after {took:.1f}s; the harness reports: {error}', flush=True)
 
 
 @scenario

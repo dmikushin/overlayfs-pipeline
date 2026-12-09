@@ -903,6 +903,8 @@ MUTANTS = {
     # Memory ceiling (incident 2026-12-09): the harness caps every daemon; memory thresholds come from memory;
     # a reservation has an absolute ceiling.
     'harness_no_memory_max': ('integration_test.py', "    (cg / 'memory.max').write_text(str(memory_bytes(MEMORY_MAX)))\n", '', ['memory_runaway_capped']),
+    'daemon_leaf_unlimited': ('daemon.go', '\t} else if err := limitDaemonLeaf(theCgroups.service, cfg.serviceMemoryMax()); err != nil {', '\t} else if err := error(nil); err != nil {',
+                              ['daemon_memory_leaf_limit']),
     'memory_thresholds_from_store': ('spaceloop.go', 'func (s spaceSample) memory() thresholds { return thresholdsFor(s.MemSize, lowBytesCap) }',
                                      'func (s spaceSample) memory() thresholds { return s.FS[0].bytes() }', ['go:TestSpaceMemoryThresholdsFromMemory']),
     'reservation_uncapped': ('spaceloop.go', '\t\tif c, why := l.ceiling(kind, project); c != 0 && r > c {', '\t\tif c, why := l.ceiling(kind, project); false && c != 0 && r > c {',

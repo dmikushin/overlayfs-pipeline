@@ -433,9 +433,9 @@ func TestSpaceDefaultIsFloor(t *testing.T) {
 	}
 }
 
-// Memory thresholds derive from the memory the daemon may use, not from the
-// store's filesystem: a daemon under MemoryMax=8G with 7 GiB headroom on a
-// 500 GiB store admits a job (the store's LOW of 16 GiB refused every one).
+// Memory thresholds derive from MemTotal, not from the store's filesystem:
+// a host of 8 GiB with 7 GiB available and a 500 GiB store admits a job
+// (the store's LOW of 16 GiB refused every one).
 func TestSpaceMemoryThresholdsFromMemory(t *testing.T) {
 	f := &fakeFS{free: 400 << 30, freeInodes: 90000}
 	var order []string
@@ -444,14 +444,14 @@ func TestSpaceMemoryThresholdsFromMemory(t *testing.T) {
 	l.measure = func() spaceSample {
 		s := f.sample()
 		s.FS[0].Size = 500 << 30
-		s.MemHeadroom, s.MemSource, s.MemSize = 7<<30, "cgroup", 8<<30
+		s.MemHeadroom, s.MemSource, s.MemSize = 7<<30, "MemAvailable", 8<<30
 		return s
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
 	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
-		t.Fatalf("job refused under an 8 GiB cgroup with 7 GiB headroom: %v", err)
+		t.Fatalf("job refused on an 8 GiB host with 7 GiB available: %v", err)
 	}
 	if th := l.measure().memory(); th.Low != 8<<30/10 || th.Critical != th.Low/2 {
 		t.Fatalf("memory thresholds %+v, want LOW = 10 %% of 8 GiB", th)

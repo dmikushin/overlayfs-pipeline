@@ -95,6 +95,26 @@ func setupJobCgroups() *jobCgroups {
 	return &jobCgroups{service: service}
 }
 
+// limitDaemonLeaf caps the daemon's own leaf <service>/daemon: memory.max =
+// limit and no swap (incident 2026-12-09: an uncapped build-snapshotter
+// process reached 421 GB), and no memory.high: measured with a 1 GiB leaf
+// and memory.high at 80 %, a daemon allocating without bound was throttled
+// from 897 MB at 8 s to 1020 MB at 118 s without being killed (with no swap
+// nothing can be reclaimed): a stalled daemon for minutes, at 16 GiB about
+// an hour, where memory.max alone kills it at once and the unit's restart
+// policy brings it back. Only the daemon and
+// its maintenance children live there: jobs are siblings with limits of
+// their own, and admission reads the host's memory, not this limit.
+func limitDaemonLeaf(service string, limit uint64) error {
+	leaf := filepath.Join(service, "daemon")
+	for _, w := range [][2]string{{"memory.max", strconv.FormatUint(limit, 10)}, {"memory.swap.max", "0"}} {
+		if err := os.WriteFile(filepath.Join(leaf, w[0]), []byte(w[1]), 0); err != nil {
+			return fmt.Errorf("%s/%s: %w", leaf, w[0], err)
+		}
+	}
+	return nil
+}
+
 // jobCgroup is one job's cgroup, open for CLONE_INTO_CGROUP.
 type jobCgroup struct {
 	dir   string

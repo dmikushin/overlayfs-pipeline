@@ -326,6 +326,8 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	theCgroups = setupJobCgroups()
 	if theCgroups.err != nil {
 		logger.Error("cgroup delegation missing: landings and execs are refused with exit 78 until the unit has Delegate=yes; worktrees are served", "error", theCgroups.err)
+	} else if err := limitDaemonLeaf(theCgroups.service, cfg.serviceMemoryMax()); err != nil {
+		logger.Error("daemon memory limit not applied", "error", err)
 	}
 	// An older state is migrated before anything reads it. A state this
 	// release cannot read (newer, damaged, a failed step) is left untouched
