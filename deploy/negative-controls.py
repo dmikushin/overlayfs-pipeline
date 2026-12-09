@@ -1157,8 +1157,11 @@ def run(name, work, src, binary_dir):
             if scenario.startswith('go:'):
                 # A Go unit test of the mutated tree (go:TestName), from the
                 # test binary compiled above, in the package directory as `go test` runs it.
+                # -test.timeout=10m is `go test`'s default, which a test binary run
+                # directly does not have: without it a test a mutant hangs (fs_call_unbounded:
+                # TestReadOnlyCommandHelper) hangs the run forever instead of failing.
                 with open(slog, 'w') as so:
-                    r = subprocess.run([tree / 'bs.test', '-test.count=1', '-test.run', '^' + scenario[3:] + '$'], cwd=tree / GO_DIR,
+                    r = subprocess.run([tree / 'bs.test', '-test.count=1', '-test.timeout=10m', '-test.run', '^' + scenario[3:] + '$'], cwd=tree / GO_DIR,
                                        stdout=so, stderr=subprocess.STDOUT, env=goenv)
             else:
                 # A scenario that hangs under a mutant proves nothing: it is
