@@ -221,15 +221,17 @@ def take_shadow(o, alternates, base_env, safe):
     shadow_objs = os.path.join(o.shadow_repo, "objects")
     env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
                GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects"), shadow_objs] + alternates))
-    g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
+    # git walks the view where the kernel follows no symlink (folder_safepath.nosymfollow).
+    safe_v = safepath.nosymfollow(view) + safe
+    g = lambda *args, **kw: run(safe_v + list(args), env=env, **kw)
     run([o.fov, "-o", "lowerdir=%s" % masked_lowers(o, o.old_lowers), view])
     try:
         head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
         head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
-        i_tree, w_tree = index_and_tree(o, env, safe)
+        i_tree, w_tree = index_and_tree(o, env, safe_v)
         gitlinks = [l.split("\t", 1)[1] for l in g("ls-tree", "-r", "-z", w_tree).stdout.decode().split("\0")
                     if l.startswith("160000 ")]
-        ignored = ignored_upper(o, env, base_env, safe, gitlinks, view)
+        ignored = ignored_upper(o, env, base_env, safe_v, gitlinks, view)
         build = [b for b in o.build_dirs.split(":") if b]
         globs = [x for x in o.ignored_work.split(":") if x]
         work = [q for q in ignored if any(fnmatch.fnmatchcase(q, x) for x in globs) or not build_path_of(q, build)]
@@ -240,7 +242,7 @@ def take_shadow(o, alternates, base_env, safe):
         s_tree = w_tree
         if stored:
             ienv = dict(env, GIT_INDEX_FILE=os.path.join(o.scratch, "index"))
-            run(safe + ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], env=ienv,
+            run(safe_v + ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], env=ienv,
                 inp="\0".join(stored).encode() + b"\0")
             s_tree = run(safe + ["write-tree"], env=ienv).stdout.decode().strip()
         modes = {}
@@ -249,10 +251,10 @@ def take_shadow(o, alternates, base_env, safe):
             mode = meta.split(" ")[0]
             if mode not in ("100644", "100755"):
                 continue
-            try:
-                perm = stat.S_IMODE(os.lstat(os.path.join(view, path)).st_mode)
-            except FileNotFoundError:
+            st_ = safepath.lstat(view, path)  # no link followed on the way (Refused names it)
+            if st_ is None:
                 continue
+            perm = stat.S_IMODE(st_.st_mode)
             if perm != (0o755 if mode == "100755" else 0o644):
                 modes[path] = "%04o" % perm
     finally:
@@ -329,6 +331,8 @@ def plan(o, alternates, base_env, safe, plan_dir):
     try:
         env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects")] + alternates))
+        if not restore:
+            safe = safepath.nosymfollow(view) + safe  # git walks the view; no link followed on it
         g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
         if restore:
             # The lost folder's state as its shadow recorded it: HEAD, index and working tree.
@@ -431,6 +435,8 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
     run([o.fov, "-o", "lowerdir=%s,upperdir=%s,workdir=%s" % (o.new_lowers, o.upper, o.work), mnt])
     try:
         env["GIT_WORK_TREE"] = mnt
+        safe = safepath.nosymfollow(mnt) + safe  # check-ignore reads .gitignore files on the mount
+        g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
         # The new commits and blobs into the folder's own repository (the agent's git needs them).
         dest = os.path.join(o.git_dir, "objects")
         for srcdir in [objs] + ([o.extra_objects] if o.extra_objects else []):

@@ -109,6 +109,31 @@ def open_file(root, rel, flags=os.O_RDONLY, mode=0o644, create=None):
         os.close(fd)
 
 
+def read_file(root, rel):
+    """The bytes of the regular file ROOT/REL, every component opened without following a symlink;
+    None when it is absent or not a regular file (a symlink at REL itself included: git keeps a
+    link as its target string). Refused for a symlink on the way."""
+    st_ = lstat(root, rel)
+    if st_ is None or not stat.S_ISREG(st_.st_mode):
+        return None
+    fd = open_file(root, rel)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
+
+def nosymfollow(mountpoint):
+    """The argv prefix that runs a command in a private user and mount namespace in which MOUNTPOINT
+    (a private view of a folder: the fork over upper:lowers) is bind-mounted onto itself read-only
+    with MS_NOSYMFOLLOW, so the kernel resolves no symlink on it (ELOOP). An engine git run whose
+    work tree is a view walks it by path, and the view of a mounted folder is live: a link the client
+    places while the walk runs (a directory replaced by `ln -s /elsewhere`) would otherwise be
+    followed between git's lstat and its open. Measured in slices/folder-final: `cat view/a/b.txt`
+    through `a -> <outside>` printed the outside file, under this prefix it fails with ELOOP; the
+    fork's mount needs no allow_other for it."""
+    return ["/usr/bin/unshare", "--map-root-user", "--mount", "--", "/bin/sh", "-c",
+            'mount --bind -o ro,nosymfollow "$0" "$0" && exec "$@"', mountpoint]
+
+
 def remove(root, rel):
     """Remove ROOT/REL (a directory with everything below it, or any other entry; a symlink itself
     is removed, never followed). Absent = nothing to do."""
