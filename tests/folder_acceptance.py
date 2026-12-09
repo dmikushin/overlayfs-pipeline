@@ -623,9 +623,9 @@ def kills(e):
             work = lines[1:2] == [before["commit"]] and lines[2:-1] == before["status"] and lines[-1:] == ["#define UP 1"]
         check("kill_%s" % point, killed and left and r.returncode != 0 and journal_gone and rec["base"] == want and work
               and len(views) == 1 and unit_active(e, f["id"]) == "active",
-              "killed=%s journal_left=%s rc=%d journal_gone=%s base=%s want=%s views=%s unit=%s git=%s"
+              "killed=%s journal_left=%s rc=%d journal_gone=%s base=%s want=%s views=%s unit=%s git=%s rechain_stderr=%r"
               % (killed, left, r.returncode, journal_gone, rec["base"][:12], "rolled-back" if want == k else "rolled-forward",
-                 views, unit_active(e, f["id"]), lines))
+                 views, unit_active(e, f["id"]), lines, r.stderr[-400:]))
         e.bs("folder", "release", f["id"], check_rc=False)
 
 
