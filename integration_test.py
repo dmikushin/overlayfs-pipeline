@@ -12356,6 +12356,62 @@ def r4_none_shadow_killed(tmp):
 
 
 @scenario
+def r4_none_unregister_killed(tmp):
+    """R4 (slice r4-none): unregister takes the admin directory away in one rename, so a kill while it deletes it leaves no half registration git lists; the leftover outside worktrees/ is removed by settle (every watcher and reaper pass). clear_lost_registration (create after a store loss) killed after the unregister and before the registry entry goes is finished by the rerun of create, which also keeps the lost commit."""
+    f = WorktreeFixture(tmp)
+
+    def lose(*names):  # copied from review_r7_recreate_after_loss
+        f.d.proc.kill()
+        f.d.proc.wait()
+        for n in names:
+            subprocess.run(['fusermount3', '-u', '-z', f.path(n)], capture_output=True)
+        time.sleep(1)
+        for n in names:
+            os.rmdir(f.path(n))
+        shutil.rmtree(f.layers)
+        shutil.rmtree(f.uppers)
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+
+    def registered(n):
+        return str(f.path(n)) in f.git(f.user, 'worktree', 'list', '--porcelain')
+
+    try:
+        common = Path(f.git(f.user, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+        aside = common / 'overlayfs-pipeline-unregistered'
+        f.wt('create', 'r')
+        rc = r4n_kill_at_barrier(f, ['remove', 'r'], 'r', 'unregister-aside')
+        assert rc != 0 and not registered('r') and aside.is_dir() and any(aside.iterdir()), (rc, registered('r'))
+        assert 'prunable' not in f.git(f.user, 'worktree', 'list', '--porcelain'), 'a half registration is listed'
+        f.wt('reap', '--mounts-only', '--apply')
+        assert not any(aside.iterdir()) and not f.path('r').exists() and not (f.uppers / 'r').exists(), sorted(aside.iterdir())
+        print('PASS: remove killed inside unregister: no registration listed; settle removed the leftover and finished the remove', flush=True)
+        for point in ('unregister-aside', 'lost-registration-cleared'):
+            n = 'l' + str(len(point))
+            f.wt('create', n)
+            w = f.path(n)
+            (w / 'x.txt').write_text(point)
+            f.git(w, 'add', 'x.txt')
+            f.git(w, 'commit', '-q', '-m', point)
+            head = f.git(w, 'rev-parse', 'HEAD')
+            lose(n)
+            print(f'{point}: registry after the loss: {[e["name"] for e in f.chain("list")]}', flush=True)
+            rc = r4n_kill_at_barrier(f, ['create', n], n, point)
+            assert rc != 0 and not registered(n), (point, rc)
+            print(f'{point}: registry after the kill: {[e["name"] for e in f.chain("list")]}', flush=True)
+            r = f.wt('create', n, check=False)
+            assert r.returncode == 0 and registered(n) and f.path(n).is_dir(), (point, r.returncode, r.stderr[-400:])
+            assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/{n}/{head[:12]}') == head, point
+            f.wt('reap', '--mounts-only', '--apply')
+            assert not any(aside.iterdir()), (point, sorted(aside.iterdir()))
+            print(f'PASS: create after a loss killed at {point}: the rerun of create cleared the registry entry and created; the lost commit is kept', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_r4_store_kill_points(tmp):
     """R4: the daemon's control socket, sweep, remove, builds, the publication queue and single-file records killed at each
     exported point end, after a daemon restart and one round, with no ticket, mount point, temporary or stale lease left

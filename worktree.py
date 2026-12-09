@@ -3709,8 +3709,37 @@ class Client:
         admin, _ = self.registration(wt)
         refs = self.keep_unsaved_head(name, admin)
         if admin is not None:
-            shutil.rmtree(admin)
+            # R4 (slice r4-none): one rename takes the registration away
+            # whole (an rmtree killed midway left a half admin directory git
+            # still lists, which no rerun found again); the directory is then
+            # deleted outside worktrees/, and what a kill leaves there is
+            # removed by sweep_unregistered (every settle).
+            aside_root = self.unregistered_root()
+            os.makedirs(aside_root, exist_ok=True)
+            aside = os.path.join(aside_root, f'{os.path.basename(admin)}-{time.time_ns()}')
+            os.rename(admin, aside)
+            test_barrier(name, 'unregister-aside')
+            shutil.rmtree(aside, ignore_errors=True)
         return refs
+
+    def unregistered_root(self):
+        """<common>/overlayfs-pipeline-unregistered: admin directories of
+        unregistered worktrees being deleted (outside worktrees/, so git
+        never lists them)."""
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        return os.path.join(common, 'overlayfs-pipeline-unregistered')
+
+    def sweep_unregistered(self):
+        """Delete what a killed unregister left in unregistered_root (its
+        registration is already gone; its commits were kept before)."""
+        root = self.unregistered_root()
+        try:
+            entries = os.listdir(root)
+        except FileNotFoundError:
+            return []
+        for e in entries:
+            shutil.rmtree(os.path.join(root, e), ignore_errors=True)
+        return entries
 
     def lock_worktree(self, wt):
         self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)
@@ -4049,6 +4078,7 @@ class Client:
             # Exactly this registration, its commits kept first (unregister:
             # red-team 5, 7, never a global prune).
             kept = self.unregister(name, wt)
+            test_barrier(name, 'lost-registration-cleared')
             if self.registration(wt)[0] is not None:
                 raise WtError(f'stale git registration {admin} of {wt} survived its removal')
         if reg is not None:
@@ -5670,6 +5700,13 @@ class Client:
         an operation whose name lock is held is still running and is left for
         the next pass.  Returns what it did."""
         done = self.sweep_selftests()
+        try:
+            swept = self.sweep_unregistered()
+        except (WtError, OSError) as e:  # never stops the pass
+            swept = []
+            done.append({'name': None, 'action': 'sweep', 'error': f'admin directories of killed unregisters: {e}'})
+        if swept:
+            done.append({'name': None, 'action': 'sweep', 'swept': swept, 'why': 'admin directories of killed unregisters'})
         for name in self.unsettled():
             try:
                 self.name_lock(name, 0)
