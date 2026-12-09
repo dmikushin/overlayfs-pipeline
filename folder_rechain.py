@@ -61,11 +61,12 @@ def is_whiteout(st_):
 
 
 def upper_files(upper):
-    """Files (not directories, not whiteouts) of the raw upper outside the root .git (the engine's
-    `gitdir:` file naming the folder's repository, or a directory)."""
+    """Files (not directories, not whiteouts) of the raw upper outside every `.git` directory (the
+    root's is the engine's; a nested repository under a build directory is hidden from the engine's
+    walks, ruling F10, and one anywhere else was refused by gitfile_mask before this runs)."""
     out = []
     for root, dirs, files in os.walk(upper):
-        if root == upper and ".git" in dirs:
+        if ".git" in dirs:
             dirs.remove(".git")
         for fn in files:
             if fn == ".git":
@@ -107,7 +108,7 @@ def masked_lowers(o, lowers):
     """lowerdir of a read-only view of the folder (upper over LOWERS) in which every `<sub>/.git`
     of the upper resolves inside the git view (folder_safepath.gitfile_mask); raises Refused for
     one that names no submodule of the folder."""
-    mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch)
+    mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch, o.build_dirs)
     return ":".join(([mask] if mask else []) + [o.upper, lowers])
 
 

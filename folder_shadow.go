@@ -768,7 +768,8 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	}
 	args := []string{filepath.Join(filepath.Dir(self), "folder_gitstate.py"), "--git-dir", r.gitView(), "--upper", r.upper(),
 		"--lowers", strings.Join(r.Lowers, ":"), "--fov", fov, "--store", store, "--published", r.Pending.Base,
-		"--shadow-repo", repo, "--folder", r.ID, "--hooks-dir", r.EmptyHooks, "--scratch", r.scratch() + "-gitstate"}
+		"--shadow-repo", repo, "--folder", r.ID, "--hooks-dir", r.EmptyHooks, "--scratch", r.scratch() + "-gitstate",
+		"--build-dirs", strings.Join(r.BuildDirs, ":")}
 	if r.SentObjects != "" {
 		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
 	}

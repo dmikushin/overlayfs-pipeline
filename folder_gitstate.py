@@ -148,6 +148,8 @@ def main():
     a.add_argument("--folder", required=True)
     a.add_argument("--hooks-dir", required=True)
     a.add_argument("--scratch", required=True)
+    a.add_argument("--build-dirs", default="", help="colon list of the declared build and cache paths: a nested "
+                   "`.git` below one is hidden from the walk (ruling F10)")
     o = a.parse_args()
     subprocess.run(["fusermount3", "-u", "-z", os.path.join(o.scratch, "view")], capture_output=True)
     shutil.rmtree(o.scratch, ignore_errors=True)
@@ -169,7 +171,7 @@ def main():
     # Every `<sub>/.git` of the upper resolves inside the git view, never where the client points it
     # (folder_safepath.gitfile_mask; ruling F3).
     try:
-        mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch)
+        mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch, o.build_dirs)
     except safepath.Refused as e:
         sys.stderr.write("folder_gitstate: %s; engine git follows no gitdir the client placed (ruling F3)\n" % e)
         sys.exit(2)
