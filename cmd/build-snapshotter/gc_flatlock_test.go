@@ -90,3 +90,32 @@ func TestSweepAtomicTempsR4Chain(t *testing.T) {
 		t.Fatalf("fresh %s removed", fresh)
 	}
 }
+
+// B6 (slice b6-gaps): sweepAtomicTemps also sweeps the control socket's
+// directory, so a kill between writeAtomic's CreateTemp and Rename in
+// daemon.go:daemon's handover record leaves no
+// run-control/.control.sock.handover-<digits> for the next maintenance round
+// to remove it. On the base branch run-control is not in the list: the stale
+// temporary is kept there and this test fails.
+func TestSweepAtomicTempsHandover(t *testing.T) {
+	runControl := t.TempDir()
+	cfg := &Config{State: t.TempDir(), Control: filepath.Join(runControl, "control.sock")}
+	old := time.Now().Add(-2 * time.Hour)
+	stale := filepath.Join(runControl, ".control.sock.handover-1234")
+	fresh := filepath.Join(runControl, ".control.sock.handover-1235")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sweepAtomicTemps(cfg)
+	if _, err := os.Stat(stale); err == nil {
+		t.Fatalf("stale handover temporary %s kept (base branch behaviour)", stale)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh handover temporary %s removed (a live writer)", fresh)
+	}
+}

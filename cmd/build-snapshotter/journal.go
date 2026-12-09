@@ -556,6 +556,13 @@ func sweepAtomicTemps(cfg *Config) {
 	dirs := []string{cfg.State, cfg.lockDir(), purgeDir(cfg), releaseDir(cfg), filepath.Join(cfg.State, "runtime"),
 		filepath.Join(cfg.State, "restore"), discardedDir(cfg), archiveDir(cfg),
 		filepath.Join(cfg.lockDir(), "publication.queue"), cfg.Root}
+	// daemon.go:daemon writes the handover record (control+".handover") with
+	// writeAtomic beside the control socket (B6, slice b6-gaps): a kill
+	// between CreateTemp and Rename leaves ".control.sock.handover-<digits>"
+	// there, so the control socket's directory is swept too.
+	if cfg.Control != "" {
+		dirs = append(dirs, filepath.Dir(cfg.Control))
+	}
 	if cfg.Projects != "" {
 		dirs = append(dirs, cfg.Projects)
 		mirrors, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.modules", "*.git"))

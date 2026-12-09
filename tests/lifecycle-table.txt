@@ -16,8 +16,8 @@
 #   row], projects/*.git/objects/incoming-* after a kill
 #   (project.go:receiveObjectsFrom; inventory row `none:`), state/.fs-read-write-probe (fsread.go, main.go:dispatch:
 #   test hook FS_READ_WRITE_PROBE of a testhooks build only; never removed), run-control/.control.sock.handover-<digits>
-#   (ops.go:writeAtomic temporary of daemon.go:daemon's handover record: removed by writeAtomic's defer, but a kill
-#   leaves it and run-control is not in journal.go:sweepAtomicTemps' list).
+#   [b6-gaps resolved: journal.go:sweepAtomicTemps sweeps the control socket's directory, so the next maintenance
+#   round removes the temporary; see the row].
 #
 # signed-by:
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
@@ -113,6 +113,7 @@ run-control/control.sock	daemon.go:daemon	daemon lifetime	daemon.go:daemon remov
 run-control/control.sock.lock	daemon.go:daemon	pipeline lifetime	fixed name
 run-control/control.sock.pid	daemon.go:daemon	daemon lifetime	overwritten at every daemon start (fixed name)
 run-control/control.sock.handover	daemon.go:daemon (SIGUSR2 handover record, writeAtomic)	pipeline lifetime	overwritten at every handover (fixed name)
+run-control/.*-[0-9]*	daemon.go:daemon (writeAtomic temporary of the handover record, .control.sock.handover-<digits>)	one handover	removed by writeAtomic's defer; after a kill journal.go:sweepAtomicTemps (recoveryPass) once older than atomicTempAge (the control socket's directory is in its list, slice b6-gaps)
 view	config.go:initPipeline	pipeline lifetime	never; must stay empty
 projects	config.go:initPipeline	pipeline lifetime	never
 projects/.incoming	modules.go:spool	pipeline lifetime	directory; its files are unlinked at creation (anonymous)
