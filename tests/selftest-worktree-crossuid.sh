@@ -132,6 +132,10 @@ for _ in $(seq 1 100); do "${R[@]}" test -S /run/overlayfs-pipeline-selftest/con
 rendered=$("$TREE/deploy/render-reaper-units.sh" overlayfs-pipeline-selftest "$X/prefix" 60)
 printf '%s\n' "${rendered%%$'\n# ---'*}" | "${R[@]}" tee "${RUNIT}.service" >/dev/null
 printf '%s\n' "${rendered#*$'# ---\n'}" | "${R[@]}" tee "${RUNIT}.timer" >/dev/null
+# Root writes the service unit and the calling user reads it in
+# units_grant_no_capabilities; the umask in effect (0077 in the integrator's
+# run) must not take that read permission from the caller.
+"${R[@]}" chmod 0644 "${RUNIT}.service"
 "${R[@]}" systemctl daemon-reload
 verify=$("${R[@]}" systemd-analyze verify "overlayfs-pipeline-selftest-reap@$C.timer" "overlayfs-pipeline-selftest-reap@$C.service" 2>&1)
 check reaper_units_valid $? "systemd-analyze verify: ${verify:-clean}"
