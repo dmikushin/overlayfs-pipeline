@@ -500,8 +500,8 @@ def s2(e):
         check("s2_rechain%d_f_has_both_lines" % step, lines[:2] == ["#define AGENT 1", "#define UP 1"], repr(lines[:2]))
         targets, pr = plan(e, fa)
         want = {"obj/f.o", "obj/libproj.a", "prog"}
-        check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_ignored=%d"
-              % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_ignored", []))))
+        check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_build_outputs=%d"
+              % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_build_outputs", []))))
         b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 || cat /tmp/ninja.log; ./prog", check_rc=False)
         expect_out = {"k1": "value=116", "k2": "VALUE=119"}[tag]
         check("s2_rechain%d_build" % step, b.returncode == 0 and b.stdout.strip() == expect_out, "%r want %r %s" % (b.stdout.strip(), expect_out, b.stderr[-200:]))

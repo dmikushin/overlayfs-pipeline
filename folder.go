@@ -88,8 +88,22 @@ type folderRecord struct {
 	TrashMaxBytes uint64 `json:"trash_max_bytes"`
 	Created       string `json:"created"`
 	Rechains      int    `json:"rechains"`
+	// BuildDirs: the project's folder.build_dirs when the folder was made
+	// (trash_exclude prefixes; the only places a rechain deletes ignored
+	// files). Cleaned: what the last rechain deleted there, so the removal
+	// is shown by ls/status and never silent.
+	BuildDirs []string       `json:"build_dirs,omitempty"`
+	Cleaned   *folderCleaned `json:"cleaned,omitempty"`
 	// Pending is the operation a job unit runs next (folder-job reads it).
 	Pending *folderPending `json:"pending,omitempty"`
+}
+
+// folderCleaned: the ignored build outputs one rechain deleted from the
+// upper (folder_rechain.py's deleted_build_outputs and its byte count).
+type folderCleaned struct {
+	Base  string `json:"base"`
+	Files int    `json:"files"`
+	Bytes uint64 `json:"bytes"`
 }
 
 type folderPending struct {
@@ -426,6 +440,13 @@ func nearestGeneration(ctx context.Context, p *project, repo, commit string, rec
 	return "", "", fmt.Errorf("folder: no snapshot %s<oid> for %s or any of its 256 nearest first-parent ancestors", p.prefix(p.state.Epoch), commit)
 }
 
+func (p *project) folderBuildDirs() []string {
+	if f := p.file.Folder; f != nil {
+		return slices.Clone(f.BuildDirs)
+	}
+	return nil
+}
+
 func (p *project) folderCaps(cfg *Config) (maxUpper, trashMax uint64) {
 	maxUpper = reservationFactor * cfg.defaultWorktreeReservation()
 	trashMax = 1 << 30
@@ -475,7 +496,7 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	maxUpper, trashMax := p.folderCaps(cfg)
 	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id),
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Landing.Path,
-		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
+		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, BuildDirs: p.folderBuildDirs(), Created: time.Now().UTC().Format(time.RFC3339)}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Landing.Path))
 	r.Repo, r.EmptyHooks, r.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
 	r.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
@@ -874,7 +895,7 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		return err
 	}
 	logger.Info("folder rechained", "folder", id, "base", base, "head", r.Head, "conflicts", len(r.Conflicts),
-		"written", len(jsonStrings(report["written"])), "deleted_ignored", len(jsonStrings(report["deleted_ignored"])),
+		"written", len(jsonStrings(report["written"])), "deleted_build_outputs", len(jsonStrings(report["deleted_build_outputs"])),
 		"dropped_same", len(jsonStrings(report["dropped_same_as_new_lower"])))
 	if asJSON {
 		out := folderView(cfg, r)
@@ -940,6 +961,8 @@ func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r
 		r.View, r.Lowers, r.Base, r.Generation, r.GenCommit = j.View, j.Lowers, j.Base, j.Generation, j.Base
 		r.Head, _ = report["head"].(string)
 		r.Conflicts = jsonStrings(report["conflicts"])
+		bytes, _ := report["deleted_build_bytes"].(float64)
+		r.Cleaned = &folderCleaned{Base: j.Base, Files: len(jsonStrings(report["deleted_build_outputs"])), Bytes: uint64(bytes)}
 		r.Rechains++
 		r.Pending = nil
 		if err := saveFolder(cfg, r); err != nil {
@@ -1118,6 +1141,9 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"git_store":    map[string]string{"source": r.Canonical, "target": gitStore},
 		"agent_socket": agentSocketPath(r),
 		"created":      r.Created,
+		// What the last rechain deleted (ignored files under build_dirs).
+		"build_dirs": r.BuildDirs,
+		"cleaned":    r.Cleaned,
 	}
 }
 
@@ -1128,6 +1154,9 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	fmt.Fprintf(os.Stdout, "%s\t%s\t%s\tbase=%s\thead=%s\tconflicts=%d\t%s\n", r.ID, r.Project, r.Mount, r.Base, r.Head, len(r.Conflicts), folderUnitState(cfg, r.ID))
 	for _, c := range r.Conflicts {
 		fmt.Fprintf(os.Stdout, "\tconflict\t%s\n", c)
+	}
+	if r.Cleaned != nil {
+		fmt.Fprintf(os.Stdout, "\tcleaned\tfiles=%d\tbytes=%d\tbuild_dirs=%s\trechain=%s\n", r.Cleaned.Files, r.Cleaned.Bytes, strings.Join(r.BuildDirs, ":"), r.Cleaned.Base)
 	}
 	return nil
 }
@@ -1246,12 +1275,17 @@ func emptyDir(dir string) error {
 }
 
 func folderMountOptions(r *folderRecord) string {
-	return strings.Join([]string{
+	opts := []string{
 		"lowerdir=" + strings.Join(r.Lowers, ":"), "upperdir=" + r.upper(), "workdir=" + r.work(),
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
 		"lockfile=" + r.lock(), "trash=" + r.trash(), "trash_max=" + strconv.FormatUint(r.TrashMaxBytes, 10),
 		"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
-	}, ",")
+	}
+	if len(r.BuildDirs) > 0 {
+		// Build outputs are not trashed (design C4).
+		opts = append(opts, "trash_exclude="+strings.Join(r.BuildDirs, ":"))
+	}
+	return strings.Join(opts, ",")
 }
 
 // folderDirs creates (idempotently) the folder's parent, 0700 with an ACL
@@ -1381,7 +1415,7 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
 		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
 		"--scratch", r.scratch(), "--plan", r.planDir(), "--fov", fov,
-		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks}
+		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks, "--build-dirs", strings.Join(r.BuildDirs, ":")}
 	if mode == "rechain" {
 		args = append(args, "--old-base", r.Pending.OldBase)
 	}
