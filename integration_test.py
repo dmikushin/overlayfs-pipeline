@@ -1640,7 +1640,54 @@ def behaviour_unlanded_parent_refused(tmp):
 def behaviour_dir_name_alias(tmp):
     """worktree remove/recover/ls accept the directory name w-NAME-src as an
     alias of NAME (and NAME where a directory is meant); the daemon still
-    validates the canonical name; an unknown name says which form was tried."""
+    validates the canonical name; the refusal for an unknown name says which
+    form was tried. Fails on main: there `ls w-alias1-src` lists nothing and
+    `recover w-alias1-src` refuses with no worktree w-alias1-src."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'alias1')
+        wt = f.path('alias1')
+        # status with the directory-name alias reaches the worktree under its
+        # canonical name.
+        rec = f.status('w-alias1-src')
+        assert rec['name'] == 'alias1' and rec['worktree'] == str(wt) and rec['health'] == 'ok', rec
+        # ls with the directory-name alias lists the worktree under its name.
+        r = f.wt('ls', 'w-alias1-src')
+        lines = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
+        regs = [l for l in lines if l.get('name') == 'alias1' and 'worktree' in l]
+        assert regs and regs[0]['worktree'] == str(wt), r.stdout
+        assert f.status('alias1')['health'] == 'ok'
+        # recover with the directory-name alias.
+        e = f.path('alias1')
+        os.kill(fuse_pid(e), 9)
+        time.sleep(0.3)
+        assert f.status('alias1')['mount'] == 'stale'
+        assert 'remounted' in f.wt('recover', 'w-alias1-src').stdout
+        assert f.status('alias1')['health'] == 'ok'
+        print('PASS: ls and recover accept w-NAME-src as an alias of NAME', flush=True)
+        # remove with the directory-name alias.
+        f.wt('remove', 'w-alias1-src', '--discard')
+        assert not os.path.exists(f.path('alias1')) and not os.path.exists(f.uppers / 'alias1')
+        print('PASS: remove accepts w-NAME-src as an alias of NAME', flush=True)
+        # NAME is accepted where the directory is meant (ls NAME shown above);
+        # an unknown name in either form says which form was tried: the tried
+        # spelling and, for the directory form, the worktree name it resolves to.
+        for tried, also in (('nosuch', 'nosuch'), ('w-nosuch-src', 'nosuch')):
+            for cmd in (('ls', tried), ('remove', tried, '--discard'), ('recover', tried)):
+                r = f.wt(*cmd, check=False)
+                assert r.returncode != 0 and tried in r.stderr and also in r.stderr, (cmd, r.returncode, r.stderr)
+        # recover resolves the alias before its lock, so its refusal names the
+        # tried form too (checked above through the CLI).
+        print('PASS: the refusal for an unknown name says which form was tried', flush=True)
+        # The daemon still validates the canonical name: a name the rules
+        # refuse is refused even through the alias machinery.
+        f.wt('create', 'ok2')
+        r = f.wt('ls', 'w-ok2-src.reaping-1', check=False)
+        assert r.returncode != 0 and 'invalid worktree name' in r.stderr, (r.returncode, r.stderr)
+        f.wt('remove', 'ok2', '--discard')
+    finally:
+        f.finish()
+    print('PASS: directory-name alias end to end', flush=True)
     f = WorktreeFixture(tmp)
     try:
         f.wt('create', 'alias1')
