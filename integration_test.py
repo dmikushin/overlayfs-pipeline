@@ -12213,6 +12213,16 @@ def review_r4_project_kill_points(tmp):
     r = f.run_land(f.side('src/a.c', 'while down\n', 'while down'), 'src/a.c')
     assert r.returncode == 75 and 'down' in r.stderr, (r.returncode, r.stderr[-300:])
     print('PASS: down killed after its record: the round closes the train; a landing ends with 75', flush=True)
+    # Since R8 (90b1a32) down closes the train before its record says down, so no kill of down leaves the record down
+    # with the train open; that state comes only from the flag going missing (an operator, a partly restored state).
+    # The round closes it again (record wins): without the flag a landing of a down project enters the train and
+    # builds and verifies a candidate before its publication is refused (measured: exit 77 at publish, then 75).
+    closed.unlink()
+    r4_restart(f)
+    assert closed.exists(), 'the train of a down project stayed open: the round did not reconcile it with the record'
+    r = f.run_land(f.side('src/a.c', 'flag gone\n', 'flag gone'), 'src/a.c')
+    assert r.returncode == 75 and 'down' in r.stderr and 'msg=attempt' not in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: a down project whose train flag went missing: the round closes the train; a landing ends with 75 before any attempt', flush=True)
     good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
     good(f.run_land(f.side('src/b.c', 'more\n', 'more'), 'src/b.c'))
     # Only down -purge releases snapshots (a plain down deletes nothing).
