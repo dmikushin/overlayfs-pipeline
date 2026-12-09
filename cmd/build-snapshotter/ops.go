@@ -591,8 +591,8 @@ func (w *asyncWriter) flush() {
 		// A line cut at the bound is decisive: when its marker's queue slot
 		// was dropped, the re-write below repeats it after the count.
 		if n := w.dropped.Load(); n > 0 {
-			auditLogger.Warn("client output dropped", "stream", w.name, "writes", n)
-			fmt.Fprintf(w.out, "build-snapshotter: %d writes of %s were not written to stderr because it was not read in time; the lines that explain the outcome follow again\n", n, w.name)
+			auditLogger.Warn("client output dropped", "stream", w.name, "segments", n)
+			fmt.Fprintf(w.out, "build-snapshotter: %d output segments of %s were not written to stderr because it was not read in time; the lines that explain the outcome follow again\n", n, w.name)
 			w.mu.Lock()
 			for _, line := range w.decisive {
 				_, _ = w.out.Write(line)

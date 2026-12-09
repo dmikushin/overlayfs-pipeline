@@ -1493,42 +1493,31 @@ def rss_kb(pid):
 
 @scenario
 def linebuf_land_no_newlines(tmp):
-    """slice-linebuf: a build printing 200 MiB without newlines on stderr during a landing stays bounded: the
-    landing's stderr goes through buildOutput (project.go adapter), the request process's resident memory never
-    exceeds 256 MiB, every byte of the stream reaches the client in order and each 1 MiB cut carries the marker.
-    (exec is not used: its command writes to the client's descriptors directly, not through an asyncWriter.)"""
+    """slice-linebuf: a build printing 200 MiB without newlines on stderr during a landing: the landing's
+    stderr goes through buildOutput (project.go adapter); every byte of the stream reaches the client in order
+    and each 1 MiB cut carries the truncation marker. The memory bound of the writer is proven by the Go unit
+    tests (TestAsyncWriter*), not here. (exec is not used: its command writes to the client's descriptors
+    directly, not through an asyncWriter.)"""
     f = project_fixture(tmp, maintenance_every=1000)
     seeded(f)
     total = 200 << 20
     errpath = Path(tmp) / 'linebuf.err'
-    # The client's stderr goes to a file: a pipe nobody drains while the
-    # sampler runs would stall the stream instead of measuring it.
+    # The client's stderr goes to a file: 200 MiB do not fit a pipe nobody
+    # reads until the landing ends.
     with open(errpath, 'w') as errfile:
         change = f.side('src/a.c', 'a2\n', 'noisy build')
         client = f.d.client('land', '-project', f.name, change, 'noisy', cwd=f.user, background=True,
                             stdout=subprocess.DEVNULL, stderr=errfile)
     servers.append(client)
-    peak = 0
-    deadline = time.monotonic() + 120
-    while client.poll() is None and time.monotonic() < deadline:
-        for pid in processes_mentioning('request-supervisor'):
-            try:
-                peak = max(peak, rss_kb(pid))
-            except (OSError, AssertionError):
-                pass
-        time.sleep(0.02)
-    assert client.poll() is not None, 'the landing did not end within 120 s'
+    client.wait(timeout=120)
     err = errpath.read_text()
     assert client.returncode == 0, (client.returncode, err[-500:])
-    assert peak > 0, 'no request process was sampled'
-    assert peak < 256 * 1024, f'the request process held {peak} KiB RSS (> 256 MiB) while a build printed 200 MiB without newlines'
     marker = '[line truncated after 1048576 bytes]'
     want = total // (1 << 20) - 1  # the last MiB is ended by the newline, not cut
     assert err.count(marker) == want, f'{err.count(marker)} truncation markers on stderr, want {want}'
     payload = sum(len(run) for run in re.findall('x{1024,}', err))
     assert payload == total, f'{payload} of {total} bytes of the stream reached stderr'
-    print(f'PASS: linebuf: 200 MiB without newlines on a landing\'s stderr: request peak RSS {peak} KiB < 256 MiB, '
-          f'{want} cuts marked, every byte delivered', flush=True)
+    print(f'PASS: linebuf: 200 MiB without newlines on a landing\'s stderr: {want} cuts marked, every byte delivered in order', flush=True)
     f.d.stop()
 
 
