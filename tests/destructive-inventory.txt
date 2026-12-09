@@ -128,7 +128,7 @@ worktree.py:Client.forward_evictions	unlink	idempotent:worktree.py:Client.forwar
 worktree.py:Client.frozen_unfinished_work	unlink	journal
 worktree.py:Client.fuse_selftest	rename,rmtree,unlink	journal
 worktree.py:Client.import_txn	overwrite,rmtree,unlink	journal
-worktree.py:Client.keep_old_lower	rename,rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.keep_old_lower	rename,rmtree	idempotent:worktree.py:Client.recover_import (expose -> commit reruns it after phase mounted; it removes its own old-lower.tmp first, the rename is last; tests/r4_none_unit.py test_keep_old_lower)
 worktree.py:Client.mount_legacy	overwrite,rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
 worktree.py:Client.move_stray	overwrite,rename,rmtree,unlink	idempotent:worktree.py:Client.settle_stray
 worktree.py:Client.new_upper_changed	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)

@@ -38,6 +38,39 @@ def test_write_json_text():
     print('PASS: write_json_text killed before its rename: the rerun removes the dead temporary, keeps a live one, writes the unit')
 
 
+def listing(root):
+    return sorted((str(p.relative_to(root)), p.is_dir(), p.stat().st_ino if p.is_file() else 0) for p in Path(root).rglob('*'))
+
+
+def test_keep_old_lower():
+    """Client.keep_old_lower is rerun by commit (recover_import -> expose ->
+    commit after phase mounted). Killed inside link_tree and at its rename,
+    the rerun ends with old-lower a complete hard-linked copy and no .tmp."""
+    lower = DIR / 'lower'
+    (lower / 'd' / 'e').mkdir(parents=True)
+    for i in range(20):
+        (lower / 'd' / f'f{i}').write_text(str(i))
+    (lower / 'd' / 'e' / 'g').write_text('g')
+    os.symlink('d/f1', lower / 'link')
+    fake = (f'class S: upper_dir = staticmethod(lambda n: {str(DIR / "uppers")!r} + "/" + n)\n'
+            f'j = {{"name": "w", "old_lower": {str(lower)!r}}}\n'
+            f'os.makedirs({str(DIR / "uppers" / "w.import")!r}, exist_ok=True)\n')
+    dst = DIR / 'uppers' / 'w.import' / 'old-lower'
+    kills = {'link_tree, after 7 links': 'n = [0]\nreal = os.link\n'
+             'def link(*a, **k):\n    n[0] += 1\n    if n[0] == 8: os.kill(os.getpid(), 9)\n    return real(*a, **k)\nos.link = link\n',
+             'its rename': 'os.rename = lambda *a: os.kill(os.getpid(), 9)\n'}
+    for what, patch in kills.items():
+        rc = child(fake + patch + 'worktree.Client.keep_old_lower(S(), j)')
+        assert rc == -signal.SIGKILL, (what, rc)
+        assert not dst.exists() and (DIR / 'uppers' / 'w.import' / 'old-lower.tmp').exists(), what
+        for _ in range(2):
+            assert child(fake + 'worktree.Client.keep_old_lower(S(), j)') == 0
+            assert listing(dst) == listing(lower), what
+            assert not (DIR / 'uppers' / 'w.import' / 'old-lower.tmp').exists(), what
+        subprocess.run(['rm', '-rf', str(dst)], check=True)
+        print(f'PASS: keep_old_lower killed in {what}: the rerun removes the partial .tmp and keeps a complete hard-linked copy')
+
+
 for name, fn in list(globals().items()):
     if name.startswith('test_'):
         fn()
