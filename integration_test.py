@@ -12394,6 +12394,33 @@ def r4_none_shadow_killed(tmp):
 
 
 @scenario
+def b6_shadow_staging_reclaimed(tmp):
+    """B6 (slice lists3): the staged snapshot <name>.snap outlived `remove NAME` (signing review signed-lists2, probe-shadow); now remove drops it, and a settle pass (reap --apply) sweeps the .snap and .tmp-* staging of a name without a worktree, leaving a live name's .snap."""
+    f = WorktreeFixture(tmp)
+    try:
+        d = f.root / f'.overlayfs-pipeline-shadow-{os.getuid()}' / f.name
+        for n in ('c', 'd', 'e'):
+            f.wt('create', n)
+            if n != 'd':  # d stays clean: a plain remove takes it
+                (f.path(n) / 'work.txt').write_text(f'{n}\n')
+            rec = json.loads(f.wt('shadow', n).stdout.splitlines()[-1])
+            assert rec.get('commit') or rec.get('unchanged'), rec
+        assert all((d / f'{n}.snap').is_dir() for n in 'cde'), sorted(d.iterdir())
+        f.wt('remove', 'd')
+        assert not (d / 'd.snap').exists(), ('remove left the staged snapshot', sorted(d.iterdir()))
+        f.wt('remove', 'e', '--discard')
+        assert not (d / 'e.snap').exists(), ('remove --discard left the staged snapshot', sorted(d.iterdir()))
+        for orphan in ('gone.snap', 'gone.tmp-abcd1234'):
+            (d / orphan / 'data').mkdir(parents=True)
+        f.wt('reap', '--apply')
+        left = sorted(x.name for x in d.iterdir())
+        assert left == ['c.snap'], ('settle sweep', left)
+        print('PASS: shadow staging: remove and remove --discard dropped d.snap and e.snap; the settle sweep removed the orphans and kept c.snap', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def r4_none_unregister_killed(tmp):
     """R4 (slice r4-none): unregister takes the admin directory away in one rename, so a kill while it deletes it leaves no half registration git lists; the leftover outside worktrees/ is removed by settle (every watcher and reaper pass). clear_lost_registration (create after a store loss) killed after the unregister and before the registry entry goes is finished by the rerun of create, which also keeps the lost commit."""
     f = WorktreeFixture(tmp)

@@ -2415,6 +2415,14 @@ class Chain:
                         full = os.path.join(os.path.dirname(self.private), e)
                         if e.startswith(base) and time.time() - os.lstat(full).st_mtime >= TEMP_AGE_SECONDS:
                             shutil.rmtree(full, ignore_errors=True)
+                # B6 (slice lists3): store_shadow's TemporaryDirectory
+                # (.shadow-*, under private_lock, not this lock) left by a
+                # killed service request: only once unchanged for TEMP_AGE_SECONDS.
+                for e in os.listdir(self.root):
+                    full = os.path.join(self.root, e)
+                    if e.startswith('.shadow-') and os.path.isdir(full) and not os.path.islink(full) \
+                            and time.time() - os.lstat(full).st_mtime >= TEMP_AGE_SECONDS:
+                        shutil.rmtree(full, ignore_errors=True)
                 for e in dead_tmp:
                     shutil.rmtree(self.layer_dir(e))
                 for cid in drop_chains:
@@ -4318,6 +4326,7 @@ class Client:
         kill_at('remove-pruned')
         shutil.rmtree(upper, ignore_errors=True)
         kill_at('remove-upper-gone')
+        self.drop_shadow_staging(name)  # B6 (slice lists3): the staged snapshot goes with the worktree
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', flags=['-legacy-name'] if legacy else [], name=name)
@@ -4340,6 +4349,54 @@ class Client:
                 raise WtError(f'{x} must be a directory owned by uid {os.getuid()} without group or other write; '
                               f'it is mode {oct(st.st_mode & 0o7777)} owned by uid {st.st_uid}; no shadow staged there')
         return d
+
+    def drop_shadow_staging(self, name):
+        """B6 (slice lists3): delete NAME's staging in the caller's shadow
+        area -- <name>.snap (the last snapshot, already consumed by the
+        service: the shadow ref holds it) and the <name>.tmp-XXXXXXXX of a
+        killed take_shadow. The caller holds NAME's lock, so no take_shadow of
+        NAME is live. Returns the entries removed."""
+        d = shadow_root(self.info['root'], os.getuid(), self.project)
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            return []
+        gone = []
+        for e in sorted(entries):
+            if e == f'{name}.snap' or (e.startswith(f'{name}.tmp-') and re.fullmatch(r'[a-z0-9_]{8}', e[len(name) + 5:])):
+                shutil.rmtree(os.path.join(d, e), ignore_errors=True)
+                gone.append(e)
+        return gone
+
+    def sweep_shadow_staging(self):
+        """B6 (slice lists3): the shadow staging of names without a worktree
+        (a remove killed before drop_shadow_staging, an upper lost with the
+        store): dropped by every settle, each under the name's lock taken
+        without waiting (a busy name is left for the next pass)."""
+        d = shadow_root(self.info['root'], os.getuid(), self.project)
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            return []
+        names = set()
+        for e in entries:
+            m = re.fullmatch(r'(.+)(?:\.snap|\.tmp-[a-z0-9_]{8})', e)
+            if m:
+                names.add(m.group(1))
+        gone = []
+        for name in sorted(names):
+            if os.path.lexists(self.upper_dir(name)):
+                continue
+            try:
+                self.name_lock(name, 0, legacy=True)
+            except (Refusal, WtError):
+                continue
+            try:
+                if not os.path.lexists(self.upper_dir(name)):  # not created meanwhile
+                    gone += self.drop_shadow_staging(name)
+            finally:
+                self.name_unlock(name)
+        return gone
 
     @staticmethod
     def upper_changes(top):
@@ -4940,6 +4997,7 @@ class Client:
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', flags=['-legacy-name'] if j.get('legacy') else [], name=name)
+        self.drop_shadow_staging(name)  # B6 (slice lists3): the staged snapshot goes with the worktree
         os.remove(os.path.join(self.discarded_root, f'{j["entry"]}.discarding.json'))
         self.audit('remove', name=name, discard=True, parked=dest, prior_state=j.get('prior_state'),
                    bytes=dir_bytes(dest) if os.path.isdir(dest) else 0)
@@ -5190,12 +5248,17 @@ class Client:
         top = os.path.join(self.upper_dir(name), 'trash')
         entries = self.trash_entries(name)
         freed = file_bytes(top)
-        for stamp in sorted(os.listdir(top)) if os.path.isdir(top) else []:
-            self.drop_trash_entry(top, stamp)
+        # R4 (slice lists3): the "trash full" record goes first. A kill after
+        # it leaves only ordinary trash entries (each drop is whole, journaled
+        # at trash-expiring), which expiry removes as they age and the mount
+        # keeps accounting; a trash still full is recorded again by the
+        # mount's next refusal. No kill point leaves a stale record.
         try:
             os.remove(os.path.join(self.upper_dir(name), 'trash.refused'))
         except FileNotFoundError:
             pass
+        for stamp in sorted(os.listdir(top)) if os.path.isdir(top) else []:
+            self.drop_trash_entry(top, stamp)
         self.audit('trash-emptied', name=name, count=len(entries), bytes=freed,
                    paths=[e[1] for e in entries[:50]])
         return {'name': name, 'emptied': len(entries), 'freed_bytes': freed}
@@ -5688,6 +5751,7 @@ class Client:
         if os.path.isdir(wt) and not os.listdir(wt):
             os.rmdir(wt)
         self.svc('unregister', name=name)
+        self.drop_shadow_staging(name)  # B6 (slice lists3): the staged snapshot goes with the worktree
         os.remove(journal)
         self.reserve.fill()  # the removal freed space: E is whole again
         if kind == 'manual':
@@ -5787,6 +5851,13 @@ class Client:
             done.append({'name': None, 'action': 'sweep', 'error': f'admin directories of killed unregisters: {e}'})
         if swept:
             done.append({'name': None, 'action': 'sweep', 'swept': swept, 'why': 'admin directories of killed unregisters'})
+        try:
+            staged = self.sweep_shadow_staging()
+        except (WtError, OSError) as e:  # never stops the pass
+            staged = []
+            done.append({'name': None, 'action': 'sweep', 'error': f'shadow staging of names without a worktree: {e}'})
+        if staged:
+            done.append({'name': None, 'action': 'sweep', 'swept': staged, 'why': 'shadow staging of names without a worktree'})
         for name in self.unsettled():
             try:
                 self.name_lock(name, 0)
