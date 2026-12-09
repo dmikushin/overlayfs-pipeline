@@ -19,12 +19,13 @@ work = Path(sys.argv[1]).resolve()
 runner = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else here / 'negative-controls.py'
 spec = importlib.util.spec_from_file_location('negative_controls', runner)
 nc = importlib.util.module_from_spec(spec)
-sys.path.insert(0, str(here))
+sys.path.insert(0, str(here.parent / 'tests'))
 spec.loader.exec_module(nc)
 
 FIXTURES = {
     # The package itself does not compile: an undefined identifier.
-    'fixture_no_compile': ('train.go', 'package main\n', 'package main\n\nvar _ = undefinedByFixture\n', ['go:TestTailBuffer']),
+    'fixture_no_compile': ('train.go', 'func trainQueue(cfg *Config, name string) ticketQueue {\n',
+                           'var _ = undefinedByFixture\n\nfunc trainQueue(cfg *Config, name string) ticketQueue {\n', ['go:TestTailBuffer']),
     # Only the test files do not compile: `go build` passes, `go test` fails to build.
     'fixture_test_no_compile': ('spaceloop_test.go', 'func TestSpaceReclaimOrder(t *testing.T) {\n',
                                 'func TestSpaceReclaimOrder(t *testing.T) {\n\tundefinedByFixture()\n', ['go:TestSpaceReclaimOrder']),
