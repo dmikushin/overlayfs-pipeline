@@ -21,16 +21,7 @@ import (
 // helper when it was started as one (it never returns then); unit_test.go's
 // TestMain calls it first.
 func fsReadTestHelper() {
-	if len(os.Args) > 1 && os.Args[1] == "audit-append" && os.Getenv(fsReadHelperEnv) == "1" {
-		// The audit-append helper (auditbound.go): a hung audit filesystem.
-		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
-			if g == "audit-append" {
-				hangLikeD()
-			}
-		}
-		os.Exit(auditAppendMain())
-	}
-	if len(os.Args) > 1 && os.Args[1] != "fs-read" && os.Args[1] != "audit-append" && os.Getenv(fsReadHelperEnv) == "1" {
+	if len(os.Args) > 1 && os.Args[1] != "fs-read" && os.Getenv(fsReadHelperEnv) == "1" {
 		// A read-only command's helper (runCommandHelper).
 		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
 			if g == "cmd-"+os.Args[1] {

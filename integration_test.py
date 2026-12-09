@@ -16679,22 +16679,6 @@ def messages_request_line(tmp):
     f.d.stop()
 
 
-@scenario
-def auditbound_dstate_selftest(tmp):
-    """slice-auditbound: tests/selftest-fsread-dstate.sh runs whole and passes on this tree, its audit
-    section included (a request with the log filesystem frozen answers within one bound and status
-    shows audit_records_dropped=1). The real-hang check the daemon-writes-the-log mutant must fail."""
-    script = Path(__file__).resolve().parent / 'tests/selftest-fsread-dstate.sh'
-    work = Path(tmp) / 'dstate'
-    r = subprocess.run(['bash', script, str(binary), str(work)], capture_output=True, text=True,
-                       env=dict(os.environ, WT_TEST_FUSE=scratch_paths.fork_binary()))
-    tail = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ''
-    assert r.returncode == 0 and tail.startswith('total=') and ' failed=0' in tail, \
-        (r.returncode, tail, r.stdout[-2000:], r.stderr[-500:])
-    assert 'PASS: audit-request' in r.stdout and 'PASS: audit-drop-counted' in r.stdout, r.stdout[-2000:]
-    print(f'PASS: selftest-fsread-dstate.sh on this tree: {tail}', flush=True)
-
-
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
 swept_dirs, swept_mounts = fixture_guard.sweep(f'{TEST_ROOT}/bs-*')

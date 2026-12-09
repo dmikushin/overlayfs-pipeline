@@ -101,10 +101,8 @@ func TestRedactingHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sink := &auditBounded{argvOut: side}
-	h := &redactingHandler{inner: slog.NewJSONHandler(&audit, nil), sink: &argvSink{sink: sink}}
+	h := &redactingHandler{inner: slog.NewJSONHandler(&audit, nil), sink: &argvSink{file: side}}
 	slog.New(h).With("argv", []string{"exec", "-project", "p", "--", "printf", "SECRET9"}).Info("started")
-	sink.flushArgvForTest()
 	side.Close()
 	if strings.Contains(audit.String(), "SECRET9") || !strings.Contains(audit.String(), `"command":"exec"`) {
 		t.Fatal(audit.String())

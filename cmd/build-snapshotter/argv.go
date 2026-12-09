@@ -17,6 +17,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -110,19 +111,20 @@ func redactedArgv(argv []string, ref string, withCommand bool) slog.Value {
 	return slog.GroupValue(attrs...)
 }
 
-// argvSink queues the full command lines (one JSON line per ref) for the
-// service-only argv file, written by the same bounded append helper as the
-// audit log (auditbound.go): no thread of this process writes that file.
+// argvSink writes the full command lines (one JSON line per ref).
 type argvSink struct {
-	sink *auditBounded
+	mu   sync.Mutex
+	file *os.File
 }
 
 func (s *argvSink) write(ref, key string, argv []string) {
-	if s == nil || s.sink == nil {
+	if s == nil || s.file == nil {
 		return
 	}
 	data, _ := json.Marshal(map[string]any{"time": time.Now().Format(time.RFC3339Nano), "request": requestID, "ref": ref, "key": key, "argv": argv})
-	s.sink.enqueueArgv(append(data, '\n'))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.file.Write(append(data, '\n'))
 }
 
 // redactingHandler rewrites argv/args attributes (and secrets in strings)

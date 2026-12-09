@@ -19,20 +19,12 @@
 #            second head is refused at once (its helper is in flight);
 #   gate     `exec -project q` through the daemon is refused with 75 by the
 #            runtime gate within the bound (+ 0.5 s gate grace);
-#   audit    (slice-auditbound) with the LOG filesystem frozen (a second dm
-#            device under the log directory, state on $W): a request through
-#            the daemon answers within about one bound while its audit write
-#            hangs, and `status` shows audit_records_dropped >= 1 (the daemon
-#            has a few records in flight at that point);
 #   format   `status` with a FIFO at format_version (another state, no
 #            device) exits 75 in < 4 s.
 # BINARY must be a testhooks build: the hook FS_READ_WRITE_PROBE=state makes
 # the state group's helper open a file for writing first, which on the frozen
 # filesystem sleeps in mnt_want_write, a wait SIGKILL does not end (measured:
-# a plain read sleeps killably in folio_wait_bit and dies on the kill). For the
-# audit section, FS_READ_WRITE_PROBE=audit-append makes the audit-append
-# helper open a file for writing in the log's directory first (same hang on
-# the frozen log filesystem).
+# a plain read sleeps killably in folio_wait_bit and dies on the kill).
 # Prints PASS/FAIL lines and `total= passed= failed=`; exit 1 on any failure.
 set -u
 BS=$(realpath "$1")
@@ -41,9 +33,6 @@ F=$W/fmt
 DEV=overlayfs-pipeline-selftest-hy3r-$$
 MNT=$W/$DEV-mnt
 IMG=$W/$DEV.img
-LDEV=overlayfs-pipeline-selftest-ab-$$
-LMNT=$W/$LDEV-mnt
-LIMG=$W/$LDEV.img
 BOUND=2
 LIMIT_MS=3500 # bound + 0.2 s two polls of the stuck check + slack
 passed=0 failed=0
@@ -68,24 +57,19 @@ bounded() {
   fi
 }
 resume_dev() { sudo dmsetup resume $DEV; }
-resume_ldev() { sudo dmsetup resume $LDEV; }
 feed_fifo() { : > $F/state/format_version; }
 cleanup() {
   sudo dmsetup resume $DEV 2>/dev/null
-  sudo dmsetup resume $LDEV 2>/dev/null
   [ -n "${DP:-}" ] && kill $DP 2>/dev/null
   [ -n "${SP:-}" ] && kill $SP 2>/dev/null
   wait 2>/dev/null
   sudo umount $MNT 2>/dev/null
-  sudo umount $LMNT 2>/dev/null
   # A process of another mount namespace that copied the mount keeps the
   # device open; it is named, not killed.
-  for d in $DEV $LDEV; do
-    if ! sudo dmsetup remove --retry $d 2>/dev/null; then
-      for f in /proc/[0-9]*/mountinfo; do grep -q "$d" $f 2>/dev/null && echo "cleanup: $d still mounted in the namespace of pid ${f//[^0-9]/}"; done
-    fi
-  done
-  for l in ${LOOP:-} ${LLOOP:-}; do [ -n "$l" ] && sudo losetup -d $l; done
+  if ! sudo dmsetup remove --retry $DEV 2>/dev/null; then
+    for f in /proc/[0-9]*/mountinfo; do grep -q "$DEV" $f 2>/dev/null && echo "cleanup: $DEV still mounted in the namespace of pid ${f//[^0-9]/}"; done
+  fi
+  [ -n "${LOOP:-}" ] && sudo losetup -d $LOOP
 }
 trap cleanup EXIT
 rm -rf "$W"; mkdir -p "$W" "$MNT"
@@ -190,47 +174,6 @@ unset BUILD_SNAPSHOTTER_CONTROL
 # The audit section starts its own daemon in DP: stop this one first, or it
 # outlives the run and cleanup's wait never returns (integrate-g10: two runs
 # hung > 2 h after total=26, the first daemon alive).
-kill $DP 2>/dev/null; wait $DP 2>/dev/null; DP=
-
-# --- audit (slice-auditbound): the LOG filesystem frozen, the state healthy.
-# The daemon logs to $LMNT/log/audit.jsonl on its own suspended dm device; its
-# audit-append helper opens a file for writing there first (the write probe),
-# which on the frozen filesystem sleeps where SIGKILL does not reach. A client
-# request through this daemon must still answer within about one bound, and
-# status must show the drop counter.
-A=$W/audit
-mkdir -p $A $LMNT
-truncate -s 64M $LIMG
-LLOOP=$(sudo losetup -f --show $LIMG)
-echo "0 $(sudo blockdev --getsz $LLOOP) linear $LLOOP 0" | sudo dmsetup create $LDEV
-sudo mkfs.ext4 -q /dev/mapper/$LDEV
-sudo mount /dev/mapper/$LDEV $LMNT && sudo chown "$(id -u):$(id -g)" $LMNT
-$BS init -config $A/c.json -root $A/root -socket $A/sock/s.sock -state $A/state -view $A/view \
-  -request-timeout $BOUND -user-quota off -control $A/ctl.sock -log-file $LMNT/log/audit.jsonl >/dev/null
-echo seed > $A/state/head
-export BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE=audit-append
-$BS daemon -config $A/c.json 2>$A/daemon.log & DP=$!
-export BUILD_SNAPSHOTTER_CONTROL=$A/ctl.sock
-for i in $(seq 100); do [ -S $A/ctl.sock ] && grep -q 'daemon listening' $A/daemon.log && break; sleep 0.1; done
-$BS status > $A/warm.out 2>&1; check audit-warm $? "status through the audit daemon before the suspend exit=$?"
-grep -q '^audit_records_dropped=0' $A/warm.out; check audit-counter-zero $? "status shows audit_records_dropped=0 before the suspend: $(grep '^audit_records_dropped' $A/warm.out)"
-sync; uncache $LMNT; uncache $A
-sudo dmsetup suspend $LDEV
-bounded $A/req.out $A/req.err resume_ldev $BS head
-check audit-request $([ $t -lt $LIMIT_MS ] && [ $rc = 0 ] && grep -q '^seed' $A/req.out && echo 0 || echo 1) \
-  "head through the daemon with the log frozen exited $rc after ${t} ms (limit $LIMIT_MS): $(head -c 120 $A/req.err)"
-# The first status can race the first bounded helper (still within its bound,
-# its drop not yet counted); poll until the counter is non-zero (bounded run).
-drops=0
-for i in $(seq 30); do
-  bounded $A/st.out $A/st.err resume_ldev $BS status
-  drops=$(grep '^audit_records_dropped=' $A/st.out | cut -d= -f2)
-  [ -n "$drops" ] && [ "$drops" -ge 1 ] && break
-  sleep 0.2
-done
-check audit-drop-counted $([ -n "$drops" ] && [ "$drops" -ge 1 ] && echo 0 || echo 1) "status with the log frozen: audit_records_dropped=${drops:-none} (want >= 1), last exited $rc after ${t} ms"
-sudo dmsetup resume $LDEV
-unset BUILD_SNAPSHOTTER_CONTROL BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE
 kill $DP 2>/dev/null; wait $DP 2>/dev/null; DP=
 
 # --- format_version a FIFO (no device)

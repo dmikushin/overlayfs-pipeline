@@ -113,28 +113,34 @@ func setupLogging(cfg *Config, op string) io.Closer {
 	handler := slog.Handler(stderr)
 	var closer io.Closer = io.NopCloser(nil)
 	if cfg != nil && cfg.LogFile != "" {
-		// The append goes through a bounded helper (auditbound.go): a
-		// stalled log filesystem never holds a logging thread or a lock
-		// holder; a record the helper does not deliver within the bound
-		// is dropped and counted in E's preallocated counter, shown by
-		// status. Records are queued and appended in order by one
-		// goroutine, so the non-hung case keeps its ordering.
-		// Command lines reach the audit log (and stderr) only redacted;
-		// the full ones go to the service-only argv file (argv.go) through
-		// the same helper.
-		// Refused records are counted in E's counter (reserve.go).
-		fillReserve(cfg)
-		sink := newAuditSink(cfg)
-		var hide *strings.Replacer
-		if topOfRequest {
-			hide = argRedactor(ownRequestArgv())
+		file, err := openRotating(cfg)
+		if err != nil {
+			slog.New(stderr).Warn("audit log unavailable; logging to stderr only", "component", componentName, "op", op, "path", cfg.LogFile, "error", err)
+		} else {
+			// Synchronous by design: every record reaches the audit log before
+			// the caller goes on. A stalled audit filesystem therefore stalls
+			// callers, lock holders included.
+			// Command lines reach the audit log (and stderr) only redacted;
+			// the full ones go to the service-only argv file (argv.go).
+			sink := &argvSink{}
+			if side, err := openRotatingPath(cfg, argvFile(cfg), argvFileMode); err == nil {
+				sink.file = side
+			} else {
+				slog.New(stderr).Warn("argv file unavailable; full command lines are not kept", "component", componentName, "op", op, "error", err)
+			}
+			var hide *strings.Replacer
+			if topOfRequest {
+				hide = argRedactor(ownRequestArgv())
+			}
+			// Refused records are counted in E's counter (reserve.go).
+			fillReserve(cfg)
+			counted := &auditFile{file: file, drops: auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}}
+			jsonl := slog.NewJSONHandler(counted, nil)
+			audit := &redactingHandler{inner: jsonl, sink: sink, hide: hide}
+			handler = &redactingHandler{inner: slog.NewMultiHandler(stderr, jsonl), sink: sink, hide: hide}
+			auditLogger = slog.New(audit).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
+			closer = counted
 		}
-		jsonl := slog.NewJSONHandler(sink, nil)
-		argv := &argvSink{sink: sink}
-		audit := &redactingHandler{inner: jsonl, sink: argv, hide: hide}
-		handler = &redactingHandler{inner: slog.NewMultiHandler(stderr, jsonl), sink: argv, hide: hide}
-		auditLogger = slog.New(audit).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
-		closer = sink
 	}
 	logger = slog.New(handler).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 	if cfg != nil {
