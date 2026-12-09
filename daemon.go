@@ -813,6 +813,8 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	// S5: folders' shadows, lost-store restore, reaper and ledger charges.
+	defer startFolderPass(ctx, cfg, self)
 	startRegistrationWatch(ctx, cfg)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
@@ -1308,6 +1310,10 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	}
 	if req.Argv[0] == "folder" && flags["op"] == "release" && code == 0 && theLedger != nil {
 		theLedger.dropFolder(flags["id"])
+	}
+	if req.Argv[0] == "folder" && code == 0 && flags["op"] != "ls" {
+		// S5: the folder pass (shadows, ledger charges) catches up now.
+		kickFolderPass()
 	}
 	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "release") && code == 0 {
 		// The folder's agent channel opens with the folder and closes with it.

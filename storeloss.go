@@ -797,6 +797,7 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		logger.Info("project runtime restored", "project", name)
 		showRuntime(cfg, name, "up", "restored")
 		go extendWorktreeChain(ctx, cfg, restorer.self, name)
+		kickFolderPass() // the project's folders are rebuilt on the re-seeded tip
 	}()
 }
 

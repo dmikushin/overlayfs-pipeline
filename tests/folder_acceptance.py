@@ -138,7 +138,12 @@ class Env:
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
-                  "-p", "KillMode=control-group", "-E", "GOMEMLIMIT=6GiB",
+                  "-p", "KillMode=control-group",
+                  # A test daemon never takes the host's memory (one allocated 421 GB on 2026-12-09): the Go
+                  # heap is limited, and the unit too; not below 32G, because the daemon's memory admission
+                  # needs headroom above E (8 GiB) + LOW (16 GiB) + a folder's cap (measured: 8G refused
+                  # every folder create, "headroom - booked - E = -48336896 <= LOW").
+                  "-p", "MemoryMax=32G", "-p", "MemorySwapMax=0", "-E", "GOMEMLIMIT=6GiB",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
         self.wait_socket()
 
@@ -203,7 +208,7 @@ build obj/main.o: cc src/main.c
 build obj/libproj.a: ar obj/f.o obj/lib.o obj/util.o
 build prog: link obj/main.o obj/libproj.a
 EOF
-printf 'obj/\nprog\n.env\nnotes/\n' > "$P/.gitignore"
+printf 'obj/\nprog\n.ninja_log\n.ninja_deps\n.env\nnotes/\n*.local\n' > "$P/.gitignore"
 printf '#!/bin/sh\nexec ninja\n' > "$P/tools/seed.sh"; cp "$P/tools/seed.sh" "$P/tools/verify.sh"
 chmod +x "$P/tools/seed.sh" "$P/tools/verify.sh"
 cat > "$P/overlayfs-pipeline.yml" <<EOF
@@ -216,8 +221,10 @@ landing:
 folder:
   max_upper_bytes: "$CAP"
   trash_max_bytes: "4194304"
-  build_dirs: [obj]
+  build_dirs: [obj, prog, .ninja_log, .ninja_deps]
+  ignored_work: ["obj/*.keep"]
 EOF
+[ -z "$IDLE" ] || printf '  idle_reap_hours: %s\n' "$IDLE" >> "$P/overlayfs-pipeline.yml"
 git -C "$P" -c protocol.file.allow=always submodule add -q "$S" sub
 git -C "$P" add -A; git -C "$P" commit -qm k; git -C "$P" tag k
 sed -i '3s/.*/#define UP 1/' "$P/src/f.c"
@@ -230,7 +237,7 @@ sed -i 's/#define LIBVER 2/#define LIBVER 3/' "$P/include/lib.h"
 git -C "$P" commit -qam k2; git -C "$P" tag k2
 git -C "$P" checkout -q k
 '''
-        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "sh", "-c", script)
+        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "IDLE=" + getattr(self.a, "idle_reap_hours", ""), "sh", "-c", script)
         self.src = P
         self.oid = {t: self.as_agent("git", "-C", P, "rev-parse", t).stdout.strip() for t in ("k", "k1", "k2")}
         r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
@@ -697,7 +704,9 @@ def restart(e):
     st = e.sandbox(f, "git status --porcelain --untracked-files=all", check_rc=False).stdout.splitlines()
     check("rs_a_rechain_onto_generation", r.returncode == 0 and lines[:2] == ["#define AGENT 1", "#define UP 1"] and st == [" M src/f.c"],
           "rc=%d %r %r %s" % (r.returncode, lines[:2], st, r.stderr[-300:].replace("\n", " ")))
-    # (b) store loss
+    # (b) store loss. S5: the folder's state is in its shadow (the folder pass takes it every 60 s and
+    # after a folder request; taken here directly so the test does not depend on that period).
+    shadow_now(e, f["id"])
     e.stop_daemon()
     e.as_svc("systemctl", "--user", "stop", SVC + "-folder@" + f["id"] + ".service", check_rc=False)
     e.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % e.svc, check_rc=False)
@@ -709,6 +718,7 @@ def restart(e):
         time.sleep(0.2)
     g = gen()
     check("rs_b_reseeded_after_store_loss", g.returncode == 0 and g.stdout.strip().endswith(m), g.stdout.strip() + g.stderr[-300:])
+    wait_restored(e, [f["id"]])
     rec = e.root("cat", os.path.join(e.svc, "state", "folders", f["id"] + ".json"), check_rc=False)
     view = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c"), check_rc=False)
     check("rs_b_folder_keeps_view_and_edit", view.returncode == 0 and view.stdout.split("\n")[:2] == ["#define AGENT 1", "#define UP 1"],
@@ -771,7 +781,8 @@ def keep(e):
         check("keep_rechain%d_status_shows_work" % step, {"!! .env", "!! notes/plan.md", "?? scratch.txt"} <= set(st), str(st))
         if step == 1:
             deleted = rep_.get("deleted_build_outputs") or []
-            outside = [q for q in deleted if not q.startswith("obj/")]
+            # Only paths under the fixture's folder.build_dirs (obj, prog, .ninja_log, .ninja_deps).
+            outside = [q for q in deleted if not (q.startswith("obj/") or q in ("prog", ".ninja_log", ".ninja_deps"))]
             check("keep_build_output_removed", "obj/f.o" in deleted and not outside and not in_upper(e, f, "obj/f.o"),
                   "deleted=%s outside=%s f.o in upper=%s" % (deleted, outside, in_upper(e, f, "obj/f.o")))
             cl = cleaned_listed(e, f["id"])
@@ -815,6 +826,184 @@ def keep(e):
           and len(cl) == 1 and cl[0] and cl[0]["files"] == 0, "rc=%d lost=%s deleted=%s cleaned=%s files=%d %s"
           % (r.returncode, lost, deleted, cl, len(before), r.stderr[-1200:]))
     e.bs("folder", "release", g["id"], check_rc=False)
+# ------------------------------------------------------------------ S5
+def svc_folder(e, *args, **kw):
+    """`folder -config C -op ...` as the service (its own ops: shadow, tick)."""
+    return e.as_svc(os.path.join(e.bin, "bs"), "folder", "-config", e.config, *args, **kw)
+
+
+def shadow_now(e, fid):
+    return svc_folder(e, "-op", "shadow", "-id", fid, "-json", check_rc=False)
+
+
+def shadow_repo(e, fid):
+    return os.path.join(e.svc, "projects", "p", "shadows", fid + ".git")
+
+
+def ls_views(e):
+    r = svc_folder(e, "-op", "ls", "-json", check_rc=False)
+    try:
+        return {f["id"]: f for f in json.loads(r.stdout)["folders"] or []}
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def wait_restored(e, ids, secs=240):
+    """Until every folder of IDS is restored or lost after a store loss (the daemon's folder pass,
+    kicked when the project's runtime is restored), at most SECS; returns the ls views."""
+    deadline = time.time() + secs
+    views = {}
+    while time.time() < deadline:
+        views = ls_views(e)
+        if all(views.get(i) and (views[i].get("restored") or views[i].get("lost")) for i in ids):
+            break
+        time.sleep(1)
+    return views
+
+
+def store_loss(e, ids):
+    """As rs_b: daemon and folder units stopped, mounts gone, the backend removed (a tmpfs reboot)."""
+    e.stop_daemon()
+    for i in ids:
+        e.as_svc("systemctl", "--user", "stop", SVC + "-folder@" + i + ".service", check_rc=False)
+    e.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % e.svc, check_rc=False)
+    e.root("rm", "-rf", os.path.join(e.svc, "backend"))
+    e.start_daemon()
+
+
+def s5(e):
+    """S5: the shadow of a folder, and the folder rebuilt from it after a store loss (A4, D1)."""
+    f = create(e, "--name", "s5a")
+    before = e.sandbox(f, "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c "
+                          "&& echo note > notes.txt && chmod 600 notes.txt && echo s > staged.txt && git add staged.txt && echo plan > plan.local "
+                          "&& ninja >/dev/null && git status --porcelain --untracked-files=all", check_rc=False)
+    before_st = before.stdout.splitlines()
+    sh = shadow_now(e, "s5a")
+    rep = json.loads(sh.stdout) if sh.returncode == 0 else {}
+    repo = shadow_repo(e, "s5a")
+    ref = e.as_svc("git", "--git-dir", repo, "rev-parse", "refs/overlayfs-pipeline/shadow/s5a", check_rc=False)
+    names = e.as_svc("git", "--git-dir", repo, "ls-tree", "-r", "--name-only", ref.stdout.strip(), check_rc=False).stdout.split()
+    check("s5_shadow_taken", sh.returncode == 0 and ref.returncode == 0 and ref.stdout.strip() == rep.get("commit")
+          and {"notes.txt", "staged.txt", "src/f.c"} <= set(names),
+          "rc=%d %s ref=%s names=%s" % (sh.returncode, sh.stderr[-300:], ref.stdout.strip(), names[:20]))
+    check("s5_shadow_excludes_build_outputs", names and not any(n.startswith("obj/") or n == "prog" or n.startswith(".ninja") for n in names),
+          str(names))
+    # Out of the agent's reach: on the host (service-private) and from its sandbox (not in its repository).
+    host = e.as_agent("ls", repo, check_rc=False)
+    sb = e.sandbox(f, "git update-ref -d refs/overlayfs-pipeline/shadow/s5a; git for-each-ref refs/overlayfs-pipeline; "
+                      "rm -rf %s 2>&1; ls %s 2>&1; echo done" % (repo, os.path.dirname(repo)), check_rc=False)
+    ref2 = e.as_svc("git", "--git-dir", repo, "rev-parse", "refs/overlayfs-pipeline/shadow/s5a", check_rc=False)
+    check("s5_shadow_out_of_agent_reach", host.returncode != 0 and "Permission denied" in host.stderr
+          and ref2.stdout.strip() == ref.stdout.strip() and ref2.returncode == 0,
+          "host=%r sandbox=%r ref %s -> %s" % (host.stderr.strip()[-120:], sb.stdout.strip()[-200:], ref.stdout.strip(), ref2.stdout.strip()))
+    # The daemon's pass shadows a change by itself (a folder request kicks it; otherwise every 60 s).
+    e.sandbox(f, "echo more >> notes.txt")
+    e.bs("folder", "status", "s5a", check_rc=False)
+    new = None
+    for _ in range(120):
+        new = (ls_views(e).get("s5a") or {}).get("shadow") or {}
+        if new.get("commit") and new["commit"] != rep.get("commit"):
+            break
+        time.sleep(1)
+    check("s5_pass_shadows_changes", new.get("commit") not in (None, rep.get("commit")), "shadow %s -> %s" % (rep.get("commit"), new))
+    # A folder whose shadow is gone.
+    g = create(e, "--name", "s5b")
+    e.sandbox(g, "echo x > lostedit.txt")
+    shadow_now(e, "s5b")
+    e.root("rm", "-rf", shadow_repo(e, "s5b"))
+    e.land("k1")
+    tip = published(e)[-1]
+    store_loss(e, ["s5a", "s5b"])
+    views = wait_restored(e, ["s5a", "s5b"])
+    lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c"), check_rc=False).stdout.split("\n")
+    check("s5_restore_view_and_edit", lines[:2] == ["#define AGENT 1", "#define UP 1"], "%r views=%s" % (lines[:2], json.dumps(views.get("s5a"))[:600]))
+    st = e.sandbox(f, "git status --porcelain --untracked-files=all", check_rc=False).stdout.splitlines()
+    check("s5_restore_status_as_before", before_st and st == before_st, "before=%r after=%r" % (before_st, st))
+    hd = e.sandbox(f, "git merge-base --is-ancestor %s HEAD && echo ON_TIP; git log --oneline -3" % tip, check_rc=False)
+    check("s5_restore_head_on_tip", "ON_TIP" in hd.stdout, hd.stdout.strip()[-300:] + hd.stderr[-200:])
+    md = e.sandbox(f, "stat -c %a notes.txt; cat notes.txt", check_rc=False)
+    check("s5_restore_modes_and_untracked", md.stdout.split() == ["600", "note", "more"], md.stdout.strip() + md.stderr[-200:])
+    # A5: an ignored file outside the build directories is work: kept by the shadow, restored.
+    pl = e.sandbox(f, "cat plan.local; git check-ignore plan.local", check_rc=False)
+    check("s5_restore_keeps_ignored_work", pl.stdout.split() == ["plan", "plan.local"], pl.stdout.strip() + pl.stderr[-200:])
+    b = e.sandbox(f, "ninja >/dev/null && ./prog", check_rc=False)
+    check("s5_restore_build_works", b.returncode == 0 and b.stdout.strip() == "value=116", "rc=%d %r %s" % (b.returncode, b.stdout[-200:], b.stderr[-300:]))
+    rs = (views.get("s5a") or {}).get("restored") or {}
+    check("s5_restore_reports_kept_and_lost", any("build outputs" in x for x in rs.get("lost", []))
+          and any(("after the shadow of " + rs.get("shadow_taken", "?")) in x for x in rs.get("lost", [])) and rs.get("base") == tip,
+          json.dumps(rs)[:600])
+    lv = (views.get("s5b") or {}).get("lost") or {}
+    empty = e.root("ls", "-A", os.path.join(g["mount"]), check_rc=False).stdout.split()
+    human = e.bs("folder", "ls", check_rc=False).stdout
+    check("s5_lost_without_shadow_reported", "no shadow" in lv.get("reason", "") and unit_active(e, "s5b") != "active"
+          and empty == [] and "lost" in human and "s5b" in human, "lost=%s mount=%s ls=%r" % (lv, empty, human[-400:]))
+    for i in ("s5a", "s5b"):
+        e.bs("folder", "release", i, check_rc=False)
+
+
+def audit_lines(e, msg):
+    out = []
+    for l in e.root("cat", os.path.join(e.svc, "audit.jsonl"), check_rc=False).stdout.splitlines():
+        try:
+            rec = json.loads(l)
+        except ValueError:
+            continue
+        if rec.get("msg") == msg:
+            out.append(rec)
+    return out
+
+
+def reap(e):
+    """S5 reaper (A5) with folder.idle_reap_hours = --idle-reap-hours (run with 0.005: 18 s), trash
+    without build outputs (C4), and the ledger's charge of an upper."""
+    scripts = {"rp-build": "ninja >/dev/null && dd if=/dev/zero of=obj/big bs=1M count=2 2>/dev/null",
+               "rp-edit": "ninja >/dev/null && echo x > untracked.txt",
+               "rp-ignored": "ninja >/dev/null && echo x > notes.local",
+               "rp-keepglob": "ninja >/dev/null && echo x > obj/x.keep",
+               # main.o rebuilt into the upper first (the lower's warm copy is no trash candidate).
+               "rp-trash": "touch src/main.c && ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
+    fs = {}
+    for n, script in scripts.items():
+        fs[n] = create(e, "--name", n)
+        r = e.sandbox(fs[n], script, check_rc=False)
+        if r.returncode != 0:
+            raise SystemExit("folder_acceptance: %s: %s %s" % (n, r.stdout[-300:], r.stderr[-300:]))
+    st = e.bs("folder", "status", "rp-trash", check_rc=False)
+    trash = [t["path"] for t in (json.loads(st.stdout).get("trash") or [])] if st.returncode == 0 else ["status rc=%d" % st.returncode]
+    check("s5_trash_excludes_build_dirs", "notes.local" in trash and not any(p.startswith("obj/") for p in trash), str(trash))
+    # The ledger charges the upper (the trash not counted) and books the cap.
+    upper = os.path.join(store_of(e, "rp-build"), "upper")
+    got = None
+    for _ in range(30):
+        e.bs("folder", "status", "rp-build", check_rc=False)  # kicks the pass
+        d = e.root("du", "-s", "--block-size=1", upper, check_rc=False)
+        du = int(d.stdout.split()[0]) if d.returncode == 0 else -1
+        jobs = json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
+        job = [j for j in jobs if j["Kind"] == "folder" and j["Key"] == "rp-build"]
+        fst = e.bs("folder", "status", "rp-build", check_rc=False)
+        space = (json.loads(fst.stdout).get("space") or {}) if fst.returncode == 0 else {}
+        got = (du, job, space)
+        if job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20 and job[0]["Booked"] == space.get("booked") == 8388608:
+            break
+        time.sleep(0.5)
+    du, job, space = got
+    check("s5_ledger_charged_matches_upper", job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20
+          and job[0]["Booked"] == space.get("booked") == 8388608, "du=%s job=%s space=%s" % got)
+    time.sleep(20)
+    t = svc_folder(e, "-op", "tick", "-json", check_rc=False)
+    left = ls_views(e)
+    reaped = [r.get("folder") for r in audit_lines(e, "folder reaped")]
+    kept = {r.get("folder"): r.get("reason", "") for r in audit_lines(e, "folder reaper: idle folder kept")}
+    check("s5_reap_build_outputs_only", "rp-build" not in left and "rp-build" in reaped and unit_active(e, "rp-build") != "active",
+          "left=%s reaped=%s tick=%s %s" % (sorted(left), reaped, t.stdout[-400:], t.stderr[-300:]))
+    check("s5_reap_keeps_uncommitted", "rp-edit" in left and "uncommitted" in kept.get("rp-edit", "") and unit_active(e, "rp-edit") == "active",
+          "kept=%s" % kept)
+    check("s5_reap_keeps_ignored_work", "rp-ignored" in left and "notes.local" in kept.get("rp-ignored", ""), "kept=%s" % kept)
+    check("s5_reap_keeps_ignored_work_glob", "rp-keepglob" in left and "obj/x.keep" in kept.get("rp-keepglob", ""), "kept=%s" % kept)
+    rd = e.sandbox(fs["rp-edit"], "cat untracked.txt", check_rc=False)
+    check("s5_reap_kept_folder_usable", rd.stdout.strip() == "x", rd.stdout + rd.stderr[-200:])
+    for n in fs:
+        e.bs("folder", "release", n, check_rc=False)
 
 
 def main():
@@ -823,10 +1012,12 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/folder-all/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap"))
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
+    # S5 reaper: the project's folder.idle_reap_hours ("" = absent, the default 24 h).
+    a.add_argument("--idle-reap-hours", default="")
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write
     # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
     a.add_argument("--cap", default="8388608")
@@ -846,6 +1037,10 @@ def main():
             restart(e)
         if a.only == "keep":
             keep(e)
+        if a.only == "s5":
+            s5(e)
+        if a.only == "reap":
+            reap(e)
     finally:
         if not a.keep:
             e.teardown()
