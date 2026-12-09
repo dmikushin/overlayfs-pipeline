@@ -55,6 +55,7 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	sweepMountPoints(cfg)
 	sweepAtomicTemps(cfg)
 	sweepGitLocks(cfg)
+	sweepIncoming(cfg)
 }
 
 // --- down -purge ---------------------------------------------------------
@@ -603,4 +604,30 @@ func atomicTempName(n string) bool {
 		}
 	}
 	return true
+}
+
+// --- spool temporaries ---------------------------------------------------
+
+// sweepIncoming removes what a kill of spool (modules.go) between CreateTemp
+// and its immediate unlink leaves in projects/.incoming. A live spool unlinks
+// its file right after creating it, so any name older than atomicTempAge is a
+// killed one; removing it twice is a no-op (R4, slice r4-none).
+func sweepIncoming(cfg *Config) {
+	if cfg.Projects == "" {
+		return
+	}
+	dir := filepath.Join(cfg.Projects, ".incoming")
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || timeSince(info.ModTime()) < atomicTempAge {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, e.Name())) == nil {
+			logger.Info("stale spool file removed", "path", filepath.Join(dir, e.Name()))
+		}
+	}
 }

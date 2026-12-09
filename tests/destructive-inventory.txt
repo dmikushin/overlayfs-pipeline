@@ -51,7 +51,7 @@ main.go:pluginListen	unlink	idempotent:main.go:pluginListen (removes the stale s
 maintenance.go:startStoreMaintenance	unlink	idempotent:maintenance.go:startStoreMaintenance (request marker consumed by the periodic loop)
 modules.go:collectPins	overwrite,unlink	journal
 modules.go:liveCommits	unlink	journal
-modules.go:spool	unlink	none:kill between CreateTemp and Remove leaves a file in projects/.incoming; no pass found (not verified)
+modules.go:spool	unlink	idempotent:journal.go:sweepIncoming (recoveryPass removes projects/.incoming files older than atomicTempAge; TestSweepIncomingAfterKilledSpool)
 modules.go:touchPin	overwrite	idempotent:journal.go:sweepAtomicTemps
 ops.go:openRotatingPath	rename,unlink	journal
 ops.go:writeAtomic	overwrite,rename,unlink	journal
