@@ -12412,6 +12412,26 @@ def r4_none_unregister_killed(tmp):
 
 
 @scenario
+def r4_none_drop_lockfile_rerun(tmp):
+    """R4 (slice r4-none): Chain.drop_lockfile (in the service's op_unregister) killed between its two removals leaves locks/<uid>-<name>.lock.busy. op_unregister is rerun whole by the journaled client operation that called it (here a remove killed before its unregister reached the service, finished by settle), and the rerun removes what is left; tests/r4_none_unit.py kills drop_lockfile itself."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'k')
+        r = f.wt('remove', 'k', '--discard', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False)
+        assert r.returncode < 0, (r.returncode, r.stderr[-300:])
+        lock = f.layers / 'locks' / f'{os.getuid()}-k.lock'
+        # What a kill between drop_lockfile's two removals leaves.
+        Path(str(lock) + '.alive').unlink(missing_ok=True)
+        Path(str(lock) + '.busy').touch()
+        f.wt('reap', '--mounts-only', '--apply')
+        left = sorted(p.name for p in lock.parent.glob('*-k.lock*'))
+        assert not left and not (f.uppers / 'k').exists() and 'k' not in {e['name'] for e in f.chain('list')}, left
+        print('PASS: settle finished the remove; its rerun of op_unregister removed the .busy a killed drop_lockfile left', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_r4_store_kill_points(tmp):
     """R4: the daemon's control socket, sweep, remove, builds, the publication queue and single-file records killed at each
     exported point end, after a daemon restart and one round, with no ticket, mount point, temporary or stale lease left

@@ -1758,7 +1758,14 @@ class Chain:
         except WtError:
             fd = -1
         if fd is None:
-            return None
+            # No .alive: none, or a run killed after removing it (R4, slice
+            # r4-none) left .busy, which this rerun removes (op_unregister
+            # already checked the mount tables through mount_lock_held).
+            try:
+                os.remove(path + '.busy')
+            except FileNotFoundError:
+                return None
+            return 'removed'
         try:
             if fd < 0:
                 raise FileNotFoundError

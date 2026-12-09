@@ -98,6 +98,26 @@ def test_mount_legacy():
     print('PASS: mount_legacy killed between putting the copy back and its marker: the rerun writes the marker and mounts')
 
 
+def test_drop_lockfile():
+    """Chain.drop_lockfile killed between removing .alive and .busy: the
+    rerun (op_unregister rerun whole) removes the rest and says removed."""
+    root = DIR / 'chain'
+    (root / 'locks').mkdir(parents=True)
+    lock = root / 'locks' / '1000-n.lock'
+    for suffix in ('.alive', '.busy'):
+        Path(str(lock) + suffix).touch()
+    fake = f'class S:\n    root = {str(root)!r}\n    uid = 1000\n'
+    rc = child(fake + 'n = [0]\nreal = os.remove\n'
+               'def rm(p):\n    n[0] += 1\n    real(p)\n    if n[0] == 1: os.kill(os.getpid(), 9)\nos.remove = rm\n'
+               'worktree.Chain.drop_lockfile(S(), "n")')
+    assert rc == -signal.SIGKILL, rc
+    assert sorted(p.name for p in lock.parent.iterdir()) == ['1000-n.lock.busy'], sorted(lock.parent.iterdir())
+    for want in ('removed', None):  # the rerun removes the rest; one more is a no-op
+        assert child(fake + f'assert worktree.Chain.drop_lockfile(S(), "n") == {want!r}') == 0, want
+        assert not any(lock.parent.iterdir())
+    print('PASS: drop_lockfile killed between its removals: the rerun removes the .busy left')
+
+
 for name, fn in list(globals().items()):
     if name.startswith('test_'):
         fn()

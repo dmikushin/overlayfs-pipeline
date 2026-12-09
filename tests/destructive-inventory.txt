@@ -94,7 +94,7 @@ worktree.go:writeMountScan	unlink	idempotent:journal.go:sweepAtomicTemps (.mount
 worktree.go:wtchain	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
 worktree.py:Chain.add_layer	overwrite,rename,rmtree	journal
 worktree.py:Chain.build_layer	rmtree	journal
-worktree.py:Chain.drop_lockfile	unlink	none:kill leaves locks/<uid>-<name>.lock; no sweep of layers/*/locks found
+worktree.py:Chain.drop_lockfile	unlink	idempotent:worktree.py:Chain.op_unregister (rerun whole by the journaled client operation that called it, settled by every pass; a rerun now removes a .busy left without .alive; tests/r4_none_unit.py test_drop_lockfile, r4_none_drop_lockfile_rerun, both fail on afdf608)
 worktree.py:Chain.op_dedup	rename	journal
 worktree.py:Chain.op_finished	unlink	idempotent:worktree.py:Chain.op_recover
 worktree.py:Chain.op_gc	rmtree,unlink	journal
