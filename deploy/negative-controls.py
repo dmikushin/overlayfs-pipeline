@@ -983,6 +983,20 @@ MUTANTS = {
     'r4c_gitstate_kept': ('worktree.py', "                if suffix == '.gitstate.json':\n", "                if suffix == '.gitstate.json' and False:\n", ['b6_uppers_sweep']),
     'r4c_mount_scan_kept': ('journal.go', "				if os.Remove(filepath.Join(cfg.WorktreeLayers, n)) == nil {", "				if false {", ['go:TestSweepAtomicTempsR4Chain']),
     'r4c_restore_temps_kept': ('journal.go', '		filepath.Join(cfg.State, "restore"), discardedDir(cfg),\n', '', ['go:TestSweepAtomicTempsR4Chain']),
+    # R4/B6 slice r4-chain (re-applied on main; r4c_* of the old branch renamed r4k_* because main took the r4c_ prefix).
+    'r4k_gc_temp_taken_as_layer': ('worktree.py', "                                 if not e.endswith('.json') and not e.startswith('.') and '.json.tmp-' not in e\n", "                                 if not e.endswith('.json') and not e.startswith('.')\n", ['r4_chain_kill_points']),
+    'r4k_gc_temps_kept': ('worktree.py', '                for t in temps:\n                    os.remove(t)\n', '                for t in []:\n                    os.remove(t)\n', ['r4_chain_kill_points']),
+    'r4k_restore_journal_kept': ('worktree.py', "        os.remove(os.path.join(self.uppers, e))\n        self.audit('reaping-restored', **done[-1])\n", "        self.audit('reaping-restored', **done[-1])\n", ['r4_restore_reaping_kill_points']),
+    'r4k_selftest_markers_kept': ('worktree.py', "            elif e.startswith('.fuse-selftest-') and key and", '            elif False and', ['b6_uppers_sweep']),
+    'r4k_fuse_log_uncapped': ('worktree.py', "            cap_log(os.path.join(self.upper_dir(name), 'fuse.log'), FUSE_LOG_MAX_BYTES)\n", '            pass\n', ['b6_uppers_sweep']),
+    'r4k_flat_locks_kept': ('gc.go', '\t\tif os.Remove(path) == nil {\n\t\t\tremoved++\n\t\t}\n\t\tprobed.Close()', '\t\tprobed.Close()', ['go:TestPruneFlatLocks']),
+    'r4k_b6_every_upper_live': ('integration_test.py', "parts[0] == 'uppers' and parts[1] in live:", "parts[0] == 'uppers':", ['b6_lifecycle_table']),
+    'r4k_lock_inode_unchecked': ('ops.go', 'unix.Stat(path, &current) == nil && held.Ino == current.Ino {\n\t\t\treturn file, nil', 'unix.Stat(path, &current) == nil && held.Ino == current.Ino || true {\n\t\t\treturn file, nil', ['go:TestPruneFlatLocks']),
+    'r4k_lock_files_kept': ('worktree.py', "                        os.remove(full)\n                        done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': 'lock", "                        done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': 'lock", ['b6_uppers_sweep']),
+    'r4k_held_lock_removed': ('worktree.py', '                except BlockingIOError:\n                    os.close(fd)\n                    continue  # an operation on the name is running\n', '                except BlockingIOError:\n                    pass\n', ['b6_uppers_sweep']),
+    'r4k_audit_not_rotated': ('worktree.py', '                while rotate_log(fd, path, AUDIT_MAX_BYTES):', '                while False:', ['b6_uppers_sweep']),
+    'r4k_no_rechain_settle': ('worktree.py', "            j = self.read_op(name, 'rechaining')\n            if j is not None:", '            j = None\n            if j is not None:', ['r4_chain_kill_points']),
+    'r4k_gitstate_of_live_name_removed': ('worktree.py', "                        if not os.path.lexists(os.path.join(self.uppers, name)):\n                            os.remove(full)\n                            done.append({'name': name, 'action': 'sweep', 'swept': e,\n                                         'why': 'gitstate", "                        if True:\n                            os.remove(full)\n                            done.append({'name': name, 'action': 'sweep', 'swept': e,\n                                         'why': 'gitstate", ['b6_uppers_sweep']),
 }
 
 
