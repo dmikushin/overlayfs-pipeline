@@ -151,11 +151,45 @@ type auditBounded struct {
 	drops  auditDrops
 	argvOut *os.File // tests only (TestRedactingHandler): argv lines go direct
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []auditItem
-	closed bool
-	wg     sync.WaitGroup
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     []auditItem
+	closed    bool
+	generation int // queued batches seen
+	drained   int // batches appended (or counted as dropped)
+	wg        sync.WaitGroup
+}
+
+// auditSinkGlobal is the process's one audit sink (set by setupLogging); nil
+// when the log file is disabled.
+var auditSinkGlobal *auditBounded
+
+// flushAudit blocks until every record queued so far has been appended (or
+// counted as dropped), each helper call bounded by request_timeout_seconds.
+// The daemon calls it before answering a refused request, so a refusal is in
+// the audit log before the client sees its reply (a bounded wait; the
+// non-hung case is one quick helper round-trip).
+func flushAudit() {
+	if sink := auditSinkGlobal; sink != nil {
+		sink.flush()
+	}
+}
+
+// flush waits until the queue is drained up to the current generation.
+func (a *auditBounded) flush() {
+	a.mu.Lock()
+	gen := a.generation
+	a.mu.Unlock()
+	deadline := time.Now().Add(a.cfg.fsTimeout() + 2*time.Second)
+	for {
+		a.mu.Lock()
+		done := a.drained >= gen
+		a.mu.Unlock()
+		if done || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // newAuditSink returns the audit log's sink and starts its appending
@@ -165,6 +199,7 @@ func newAuditSink(cfg *Config) *auditBounded {
 	a.cond = sync.NewCond(&a.mu)
 	a.wg.Add(1)
 	go a.run()
+	auditSinkGlobal = a
 	return a
 }
 
@@ -207,6 +242,7 @@ func (a *auditBounded) enqueue(it auditItem) {
 		return
 	}
 	a.queue = append(a.queue, it)
+	a.generation++
 	a.cond.Signal()
 }
 
@@ -224,6 +260,7 @@ func (a *auditBounded) run() {
 		}
 		batch := a.queue
 		a.queue = nil
+		gen := a.generation
 		a.mu.Unlock()
 		var records, argvs []string
 		for _, it := range batch {
@@ -234,6 +271,11 @@ func (a *auditBounded) run() {
 			}
 		}
 		a.appendOnce(records, argvs)
+		a.mu.Lock()
+		if gen > a.drained {
+			a.drained = gen
+		}
+		a.mu.Unlock()
 	}
 }
 
