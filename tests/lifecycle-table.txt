@@ -30,7 +30,7 @@
 #   `idempotent:journal.go:sweepQuarantines`; recoveryPass removes it once unchanged for gitLockAge; see row
 #   projects/*.git/**.]
 #
-# signed-by:
+# signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists3) 2026-12-09 a7ea45a2c1e5
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
 backend/.store-id	storeloss.go:writeStoreID	pipeline lifetime, replaced on store loss	writeAtomic overwrite (one file)
 backend/.*-[0-9]*	ops.go:writeAtomic (temporary of backend/.store-id)	one write	removed by writeAtomic's defer; after a kill by journal.go:sweepAtomicTemps (recoveryPass; cfg.Root is in its list) once older than atomicTempAge
