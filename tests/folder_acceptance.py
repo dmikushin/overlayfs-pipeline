@@ -842,7 +842,7 @@ def main():
             s4(e)
         if a.only == "restart":
             restart(e)
-        if a.only in (None, "keep"):
+        if a.only == "keep":
             keep(e)
     finally:
         if not a.keep:
