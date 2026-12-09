@@ -315,8 +315,8 @@ fi
 unit_max=$("${S[@]}" systemctl show -p MemoryMax --value "$name.service")
 want_max=$(( $(awk '$1 == "MemTotal:" {print $2}' /proc/meminfo) * 1024 / 10 * 9 ))
 main_pid=$("${S[@]}" systemctl show -p MainPID --value "$name.service")
-leaf=/sys/fs/cgroup$(cut -d: -f3 "/proc/$main_pid/cgroup")
-leaf_max=$(cat "$leaf/memory.max") leaf_high=$(cat "$leaf/memory.high")
+leaf=/sys/fs/cgroup$("${S[@]}" cut -d: -f3 "/proc/$main_pid/cgroup")
+leaf_max=$("${S[@]}" cat "$leaf/memory.max") leaf_high=$("${S[@]}" cat "$leaf/memory.high")
 status_max=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("memory_limit_bytes", ""))')
 if [[ $unit_max == "$want_max" && ${leaf##*/} == daemon && $leaf_max == $((16 << 30)) && $leaf_high == max && $status_max == $((16 << 30)) ]]; then
     record memory_limits 0 "unit MemoryMax=$unit_max (90 % of MemTotal); daemon leaf $leaf memory.max=$leaf_max memory.high=$leaf_high; status memory_limit_bytes=$status_max"
