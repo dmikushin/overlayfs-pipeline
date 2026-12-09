@@ -811,6 +811,7 @@ for t in "$@"; do
     src/*.c)
         if grep -q BROKEN "$t"; then echo "build: $t is BROKEN" >&2; exit 1; fi
         mkdir -p build/src; cp "$t" "build/$t.out"; echo "build: $t -> build/$t.out" ;;
+    noisy) head -c 209715200 /dev/zero | tr '\\0' x >&2; echo >&2 ;;
     failgate) touch "$io/failgate.started"; sh -c "while [ ! -e $io/failgate ]; do sleep 0.05; done"; exit 1 ;;
     {gates})
         if [ ! -e "build/$t" ]; then
@@ -1491,19 +1492,22 @@ def rss_kb(pid):
 
 
 @scenario
-def linebuf_exec_no_newlines(tmp):
-    """slice-linebuf: a command printing 200 MiB without newlines through the daemon stays bounded: the
-    request process's resident memory never exceeds 256 MiB, and its output carries the truncation marker."""
+def linebuf_land_no_newlines(tmp):
+    """slice-linebuf: a build printing 200 MiB without newlines on stderr during a landing stays bounded: the
+    landing's stderr goes through buildOutput (project.go adapter), the request process's resident memory never
+    exceeds 256 MiB, every byte of the stream reaches the client in order and each 1 MiB cut carries the marker.
+    (exec is not used: its command writes to the client's descriptors directly, not through an asyncWriter.)"""
     f = project_fixture(tmp, maintenance_every=1000)
     seeded(f)
     total = 200 << 20
-    # head -c prints without a newline; the daemon-side request process holds the stream.
-    script = f'head -c {total} /dev/zero | tr "\\0" "x"; echo; echo done'
-    client = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', script, background=True,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    errpath = Path(tmp) / 'linebuf.err'
+    # The client's stderr goes to a file: a pipe nobody drains while the
+    # sampler runs would stall the stream instead of measuring it.
+    with open(errpath, 'w') as errfile:
+        change = f.side('src/a.c', 'a2\n', 'noisy build')
+        client = f.d.client('land', '-project', f.name, change, 'noisy', cwd=f.user, background=True,
+                            stdout=subprocess.DEVNULL, stderr=errfile)
     servers.append(client)
-    # The request runs under its own supervisor, a child of the daemon: sample
-    # every descendant of the daemon while the exec runs.
     peak = 0
     deadline = time.monotonic() + 120
     while client.poll() is None and time.monotonic() < deadline:
@@ -1513,15 +1517,18 @@ def linebuf_exec_no_newlines(tmp):
             except (OSError, AssertionError):
                 pass
         time.sleep(0.02)
-    out, err = client.communicate()
+    assert client.poll() is not None, 'the landing did not end within 120 s'
+    err = errpath.read_text()
     assert client.returncode == 0, (client.returncode, err[-500:])
     assert peak > 0, 'no request process was sampled'
-    assert peak < 256 * 1024, f'the request process held {peak} KiB RSS (> 256 MiB) while a command printed 200 MiB without newlines'
-    # The memory bound held (the assertion above); the command exited 0, so the
-    # stream was consumed to its end after the cuts.
-    assert len(err) > 0, 'the client got no stderr at all'
-    print(f'PASS: linebuf: 200 MiB without newlines through the daemon: request peak RSS {peak} KiB < 256 MiB, '
-          f'the stream kept going after the cuts', flush=True)
+    assert peak < 256 * 1024, f'the request process held {peak} KiB RSS (> 256 MiB) while a build printed 200 MiB without newlines'
+    marker = '[line truncated after 1048576 bytes]'
+    want = total // (1 << 20) - 1  # the last MiB is ended by the newline, not cut
+    assert err.count(marker) == want, f'{err.count(marker)} truncation markers on stderr, want {want}'
+    payload = sum(len(run) for run in re.findall('x{1024,}', err))
+    assert payload == total, f'{payload} of {total} bytes of the stream reached stderr'
+    print(f'PASS: linebuf: 200 MiB without newlines on a landing\'s stderr: request peak RSS {peak} KiB < 256 MiB, '
+          f'{want} cuts marked, every byte delivered', flush=True)
     f.d.stop()
 
 
