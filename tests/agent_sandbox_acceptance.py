@@ -236,7 +236,7 @@ def main_tests(e, L):
     envkeys = set(out[4].split()) if len(out) > 4 else set()
     expect = {"PATH", "HOME", "BUILD_SNAPSHOTTER_AGENT", "GIT_CONFIG_NOSYSTEM", "LANG", "PWD", "OLDPWD", "SHLVL", "_",
               "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-              # the launcher's config-based post-commit hook `bs agent sync` (slice-folder-n1n2, N1 (e))
+              # Amendment N1: the launcher's config-based post-commit hook (`bs agent sync`).
               "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"}
     check("s6_recipe_properties", r.returncode == 0 and "SOCK" in out and "GITSTORE_RO" in out and out[2].strip() == str(64 << 20)
           and out[3] in ("PID=1", "PID=2") and envkeys <= expect and "NO_USERNS" in out,

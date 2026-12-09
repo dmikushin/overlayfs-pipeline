@@ -913,15 +913,15 @@ func lockShadowObjects(repo string) (*os.File, error) {
 // folder's shadow repository over its cap (amendment N1). Nothing of the
 // pack is kept; a sync may send a smaller pack, a land fails with this.
 type shadowCapError struct {
-	repo                 string
-	held, received, cap uint64
-	whole                bool
+	repo                       string
+	held, added, received, cap uint64
+	whole                      bool
 }
 
 func (e *shadowCapError) Error() string {
-	got := fmt.Sprintf("%d bytes", e.received)
+	got := fmt.Sprintf("%d bytes the shadow does not have yet (of a %d-byte pack)", e.added, e.received)
 	if !e.whole {
-		got = fmt.Sprintf("more than %d bytes (the rest was not read)", e.received)
+		got = fmt.Sprintf("a pack of more than %d bytes, larger than the whole cap (the rest was not read)", e.received-1)
 	}
 	return fmt.Sprintf("refused by the shadow repository's cap: %s holds %d bytes, this delivery brings %s, the cap is %d bytes (the folder's max_upper_bytes); nothing of it was kept",
 		e.repo, e.held, got, e.cap)
@@ -959,42 +959,44 @@ func deliverClientPack(r *folderRecord, view, request string, pack *os.File, tip
 	}
 	limit := r.shadowCap()
 	held := dirBytes(repo)
-	room := uint64(0)
-	if held < limit {
-		room = limit - held
+	// The pack is received into a fresh, empty object directory beside the
+	// repository's own (N1b): only the objects the shadow lacks are charged
+	// to its cap, so a blob a shadow already recorded is never paid twice.
+	// The pack file itself is bounded by the whole cap while it streams in.
+	tmpObj := filepath.Join(repo, "incoming-"+request)
+	defer os.RemoveAll(tmpObj)
+	if err := os.MkdirAll(filepath.Join(tmpObj, "pack"), 0700); err != nil {
+		return err
 	}
-	tmp := filepath.Join(repo, "incoming-"+request+".pack")
+	tmp := filepath.Join(tmpObj, "pack", "incoming.pack")
 	tmpBase := strings.TrimSuffix(tmp, ".pack")
-	defer func() {
-		for _, ext := range []string{".pack", ".idx", ".rev"} {
-			_ = os.Remove(tmpBase + ext)
-		}
-	}()
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(f, io.LimitReader(pack, int64(room)+1))
+	n, err := io.Copy(f, io.LimitReader(pack, int64(limit)+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return fmt.Errorf("receive the pack into %s: %w", tmp, err)
 	}
-	refuse := func(received uint64, whole bool) error {
-		e := &shadowCapError{repo: repo, held: held, received: received, cap: limit, whole: whole}
+	refuse := func(added uint64, whole bool) error {
+		e := &shadowCapError{repo: repo, held: held, added: added, received: uint64(n), cap: limit, whole: whole}
 		logger.Warn("agent channel: delivered pack refused by the shadow repository's cap", "folder", r.ID, "request", request,
-			"owner_uid", r.OwnerUID, "repo", repo, "held_bytes", held, "received_bytes", received, "whole", whole, "cap", limit)
+			"owner_uid", r.OwnerUID, "repo", repo, "held_bytes", held, "new_bytes", added, "received_bytes", n, "whole", whole, "cap", limit)
 		return e
 	}
-	if uint64(n) > room {
+	if uint64(n) > limit {
 		return refuse(uint64(n), false)
 	}
 	empty, err := emptyPackFile(tmp)
 	if err != nil {
 		return err
 	}
+	var added uint64
 	if !empty {
+		// Strict import first: nothing unverified ever enters the shadow.
 		cmd := serviceGit(r, view, "index-pack", "--strict", "-o", tmpBase+".idx", tmp)
 		var stdout, stderr strings.Builder
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -1005,31 +1007,71 @@ func deliverClientPack(r *folderRecord, view, request string, pack *os.File, tip
 		if len(fields) == 0 || !oidPattern.MatchString(fields[len(fields)-1]) {
 			return fmt.Errorf("git index-pack --strict printed no pack name: %q", stdout.String())
 		}
-		// The index counts too: the repository with the received files in it.
-		if total := dirBytes(repo); total > limit {
-			return refuse(total-held, true)
-		}
-		dst := filepath.Join(repo, "objects", "pack")
-		if err := os.MkdirAll(dst, 0700); err != nil {
+		fresh, total, err := shadowMissingObjects(r, repo, tmpBase+".idx")
+		if err != nil {
 			return err
 		}
-		// The delivery is kept whole (a .keep file: the shadow's collection,
-		// repack -a -d, neither repacks nor deletes it) until a shadow
-		// records the folder's state (folderShadowJob drops the keeps then):
-		// a pack holds only what the service lacked, so a shadow refused for
-		// its cap, which collects what no ref reaches, must not drop it
-		// (measured: s5_shadow_cap_refused found the stash undelivered after
-		// such a collection).
-		base := filepath.Join(dst, "pack-"+fields[len(fields)-1])
-		if !fileExists(base + ".idx") {
-			if err := os.WriteFile(base+".keep", []byte(deliveryKeep), 0600); err != nil {
+		if len(fresh) > 0 {
+			// Every object new: the received pack is kept as indexed.
+			name, src := fields[len(fields)-1], tmpBase
+			added = dirBytes(filepath.Join(tmpObj, "pack"))
+			if len(fresh) < total {
+				// Pack exactly the objects the shadow lacks, from the temp
+				// directory alone, and charge the files that would be kept.
+				if err := os.Rename(tmp, filepath.Join(tmpObj, "pack", "pack-in.pack")); err != nil {
+					return err
+				}
+				for _, ext := range []string{".idx", ".rev"} {
+					if fileExists(tmpBase + ext) {
+						if err := os.Rename(tmpBase+ext, filepath.Join(tmpObj, "pack", "pack-in"+ext)); err != nil {
+							return err
+						}
+					}
+				}
+				out := filepath.Join(tmpObj, "out")
+				if err := os.MkdirAll(out, 0700); err != nil {
+					return err
+				}
+				po := serviceGit(r, repo, "pack-objects", "-q", filepath.Join(out, "pack"))
+				po.Env = append(po.Env, "GIT_OBJECT_DIRECTORY="+tmpObj, "GIT_ALTERNATE_OBJECT_DIRECTORIES=")
+				po.Stdin = strings.NewReader(strings.Join(fresh, "\n") + "\n")
+				var poOut, poErr strings.Builder
+				po.Stdout, po.Stderr = &poOut, &poErr
+				if err := po.Run(); err != nil {
+					return fmt.Errorf("git pack-objects of %d new objects: %w: %s", len(fresh), err, strings.TrimSpace(poErr.String()))
+				}
+				name = strings.TrimSpace(poOut.String())
+				if !oidPattern.MatchString(name) {
+					return fmt.Errorf("git pack-objects printed no pack name: %q", poOut.String())
+				}
+				added = dirBytes(out)
+				src = filepath.Join(out, "pack-"+name)
+			}
+			if held+added > limit {
+				return refuse(added, true)
+			}
+			dst := filepath.Join(repo, "objects", "pack")
+			if err := os.MkdirAll(dst, 0700); err != nil {
 				return err
 			}
-			// The index last: git uses a pack once its .idx exists.
-			for _, ext := range []string{".pack", ".rev", ".idx"} {
-				if fileExists(tmpBase + ext) {
-					if err := os.Rename(tmpBase+ext, base+ext); err != nil {
-						return err
+			// The delivery is kept whole (a .keep file: the shadow's collection,
+			// repack -a -d, neither repacks nor deletes it) until a shadow
+			// records the folder's state (folderShadowJob drops the keeps then):
+			// a pack holds only what the service lacked, so a shadow refused for
+			// its cap, which collects what no ref reaches, must not drop it
+			// (measured: s5_shadow_cap_refused found the stash undelivered after
+			// such a collection).
+			base := filepath.Join(dst, "pack-"+name)
+			if !fileExists(base + ".idx") {
+				if err := os.WriteFile(base+".keep", []byte(deliveryKeep), 0600); err != nil {
+					return err
+				}
+				// The index last: git uses a pack once its .idx exists.
+				for _, ext := range []string{".pack", ".rev", ".idx"} {
+					if fileExists(src + ext) {
+						if err := os.Rename(src+ext, base+ext); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1039,7 +1081,7 @@ func deliverClientPack(r *folderRecord, view, request string, pack *os.File, tip
 			return err
 		}
 	}
-	logger.Info("agent channel: pack delivered", "folder", r.ID, "request", request, "bytes", n, "empty", empty,
+	logger.Info("agent channel: pack delivered", "folder", r.ID, "request", request, "bytes", n, "new_bytes", added, "empty", empty,
 		"shadow_bytes", dirBytes(repo), "cap", limit)
 	held2 := heldCommits(func(args ...string) *exec.Cmd { return serviceGit(r, view, args...) }, tips)
 	return writeAtomic(filepath.Join(repo, folderHeadFile), []byte(strings.Join(held2, "\n")+"\n"))
@@ -1154,4 +1196,45 @@ func emptyClientPack() (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// shadowMissingObjects: the objects listed in the pack index IDX that the
+// shadow repository REPO (with the folder's alternates) does not hold, and
+// how many objects the index lists.
+func shadowMissingObjects(r *folderRecord, repo, idx string) ([]string, int, error) {
+	f, err := os.Open(idx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	si := serviceGit(r, repo, "show-index")
+	si.Stdin = f
+	listing, err := si.Output()
+	if err != nil {
+		return nil, 0, fmt.Errorf("git show-index %s: %w", idx, err)
+	}
+	var oids []string
+	for _, line := range strings.Split(string(listing), "\n") {
+		if fl := strings.Fields(line); len(fl) >= 2 {
+			oids = append(oids, fl[1])
+		}
+	}
+	if len(oids) == 0 {
+		return nil, 0, nil
+	}
+	bc := serviceGit(r, repo, "cat-file", "--batch-check=%(objectname)")
+	bc.Stdin = strings.NewReader(strings.Join(oids, "\n") + "\n")
+	var stderr strings.Builder
+	bc.Stderr = &stderr
+	out, err := bc.Output()
+	if err != nil {
+		return nil, 0, fmt.Errorf("git cat-file --batch-check in %s: %w: %s", repo, err, strings.TrimSpace(stderr.String()))
+	}
+	var missing []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if fl := strings.Fields(line); len(fl) == 2 && fl[1] == "missing" {
+			missing = append(missing, fl[0])
+		}
+	}
+	return missing, len(oids), nil
 }

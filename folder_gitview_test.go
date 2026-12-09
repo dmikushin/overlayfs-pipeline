@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -472,9 +473,7 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	held := dirBytes(r.shadowRepo())
 	r.MaxUpperBytes = held + 4096
 	bigData := make([]byte, 1<<20)
-	for i := range bigData {
-		bigData[i] = byte(i*7919 + i>>8)
-	}
+	rand.New(rand.NewSource(1)).Read(bigData) // incompressible: its pack is about 1 MiB
 	bigBlob := gitIn(r.Repo, string(bigData), "hash-object", "-w", "--stdin")
 	bigTree := gitIn(r.Repo, "100644 blob "+bigBlob+"\tbig2\n", "mktree")
 	bigCommit := gitIn(r.Repo, "", "commit-tree", bigTree, "-p", commit, "-m", "big")
@@ -487,6 +486,23 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	}
 	if head := folderHead(r); len(head) != 1 || head[0] != commit {
 		t.Fatalf("folder head after the refused sync: %v, want [%s]", head, commit)
+	}
+	// N1b: once the shadow holds the big blob (as a shadow of the untracked file records it), the same
+	// delivery is charged only for what the shadow lacks (tree and commit) and fits the same room.
+	gitIn(r.shadowRepo(), string(bigData), "hash-object", "-w", "--stdin")
+	// Room for the tree, the commit and their pack's files (dirBytes counts 4 KiB blocks), far below the blob.
+	r.MaxUpperBytes = dirBytes(r.shadowRepo()) + 64<<10
+	if _, _, err := agentTranslate(nil, r, "sync4", []string{"sync"}, []string{bigCommit}, packOf(t, r.Repo, bigCommit+"\n^"+commit+"\n", "--revs", "--local")); err != nil {
+		t.Fatalf("a sync whose big blob the shadow already holds: %v", err)
+	}
+	if after := dirBytes(r.shadowRepo()); after > r.shadowCap() {
+		t.Fatalf("the shadow repository holds %d bytes after the deduplicated sync, cap %d", after, r.shadowCap())
+	}
+	if head := folderHead(r); len(head) != 1 || head[0] != bigCommit {
+		t.Fatalf("folder head after the deduplicated sync: %v, want [%s]", head, bigCommit)
+	}
+	if left, _ := filepath.Glob(filepath.Join(r.shadowRepo(), "incoming-*")); len(left) != 0 {
+		t.Errorf("incoming directories left behind: %v", left)
 	}
 	if views, _ := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), "*.request-*")); len(views) != 0 {
 		t.Errorf("request views left behind: %v", views)
