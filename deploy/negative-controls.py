@@ -921,7 +921,11 @@ SETUP_SIGNATURES = (
     r'no cargo for user',
     r'is not a test build',
     r'needs passwordless sudo',
-    # The host's memory, not the mutant: too many mutants at once (MemAvailable headroom, B3 admission).
+)
+# Only for integration scenarios: their daemons admit on the host's memory, so a refusal there is the host
+# (too many mutants at once, B3 admission). A go: unit test feeds synthetic samples, and the refusal text is
+# what its assertions print (memory_thresholds_from_store fails TestSpaceMemoryThresholdsFromMemory with it).
+SCENARIO_SETUP_SIGNATURES = (
     r'admission refused \(memory\)',
 )
 
@@ -1024,7 +1028,7 @@ def run(name, work, src, binary_dir):
             out.write(text)
             out.flush()
             if r.returncode:
-                hit = next((sig for sig in SETUP_SIGNATURES if re.search(sig, text)), None)
+                hit = next((sig for sig in SETUP_SIGNATURES + (() if scenario.startswith('go:') else SCENARIO_SETUP_SIGNATURES) if re.search(sig, text)), None)
                 if hit:
                     STOP.set()
                     return name, 'ERROR', f'setup: {scenario} failed with the setup-failure signature {hit!r}, not at its assertions (log {log})'
