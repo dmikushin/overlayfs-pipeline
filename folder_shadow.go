@@ -23,12 +23,14 @@ package main
 //     directory) go to the daemon's ledger, which books the rest of the cap.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -39,6 +41,11 @@ import (
 )
 
 const shadowRefPrefix = "refs/overlayfs-pipeline/shadow/"
+
+// shadowHeadRef + <id>: the folder's HEAD as of its last shadow, in its
+// shadow repository: the refs the fork's trash classifier checks a removed
+// file's content against (folderClassifierOptions).
+const shadowHeadRef = "refs/overlayfs-pipeline/head/"
 
 // folderTickPeriod: how often the daemon runs the folder pass (shadows,
 // lost-store restore, reaper, ledger).
@@ -589,3 +596,45 @@ func kickFolderPass() {
 	}
 }
 
+// shadowGit: git on a shadow repository (service-owned, no client ever
+// writes it): no global or system config, no lazy fetch.
+func shadowGit(repo string, args ...string) *exec.Cmd {
+	cmd := sessionCommand("git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
+	cmd.Env = append(scrubEnv(os.Environ()), "GIT_DIR="+repo, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
+	cmd.Dir = "/"
+	return cmd
+}
+
+func shadowGitRun(repo string, args ...string) (string, error) {
+	cmd := shadowGit(repo, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("shadow repository %s: git %s: %w: %s", repo, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// folderShadowJob is the shadow job (folder-job, the folder's lock held by
+// the caller): folder_rechain.py --mode shadow on the folder's git
+// view, then the classifier's HEAD ref. Prints the combined report.
+func folderShadowJob(r *folderRecord, fov string) error {
+	repo := r.shadowRepo()
+	var out bytes.Buffer
+	store := filepath.Join(r.Canonical, "objects")
+	if err := runRechainScriptTo(r, fov, "shadow", store, r.Lowers, r.Lowers, r.Base, &out); err != nil {
+		return err
+	}
+	var report map[string]any
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		return fmt.Errorf("folder %s: folder_rechain.py --mode shadow printed no report: %w: %q", r.ID, err, out.String())
+	}
+	if head, _ := report["head"].(string); head != "" {
+		if _, err := shadowGitRun(repo, "update-ref", shadowHeadRef+r.ID, head); err != nil {
+			return err
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(report)
+}

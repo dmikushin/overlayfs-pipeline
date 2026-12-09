@@ -25,7 +25,7 @@ MUTANTS = {
                   '"allow_other",\n\t\t"lockfile=" + r.lock(), ',
                   ["--only", "s1"], "s1_owner_existing_file"),
     "no_lockfile": ("folder.go", '"lockfile=" + r.lock(), ', "", ["--only", "s1"], "s1_second_writer_refused"),
-    "no_cap": ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",',
+    "no_cap": ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)', '\n\t}, ",") + folderClassifierOptions(r)',
                ["--only", "s1"], "s1_cap_enforced"),
     # setfacl runs through sessionCommand since af1a43e (TestSpawnsLeadSessions).
     "no_acl": ("folder.go", 'sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent)',
@@ -76,7 +76,7 @@ MUTANTS = {
                                     ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_build_outputs_only"),
     "reaper_ignores_ignored_work": ("folder_shadow.go", "\tcase len(s.IgnoredWork) > 0:\n", "\tcase false:\n",
                                     ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_ignored_work"),
-    "no_trash_exclude": ("folder.go", '\t}, ",") + trashExclude(r.BuildDirs)\n', '\t}, ",")\n',
+    "no_trash_exclude": ("folder.go", '\t}, ",") + folderClassifierOptions(r) + trashExclude(r.BuildDirs)\n', '\t}, ",") + folderClassifierOptions(r)\n',
                          ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_trash_excludes_build_dirs"),
     "ledger_not_charged": ("spaceloop.go", "\t\tj.upper = n\n\t}\n\tl.cond.Broadcast()", "\t\t_ = n\n\t}\n\tl.cond.Broadcast()",
                            ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_ledger_charged_matches_upper"),
@@ -84,7 +84,8 @@ MUTANTS = {
                                   "s5_restore_keeps_ignored_work"),
 }
 
-NOCAP = ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",')
+NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',
+         '\n\t}, ",") + folderClassifierOptions(r)')
 
 
 def tree(dest, edits):
