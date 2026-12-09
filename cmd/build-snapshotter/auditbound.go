@@ -263,7 +263,7 @@ func (a *auditBounded) appendOnce(records, argvs []string) string {
 	}
 	// Reported on stderr directly, never through this sink (no recursion).
 	slog.New(slog.NewTextHandler(os.Stderr, nil)).Warn("audit record dropped", "component", componentName,
-		"op", a.cfg.path, "records", len(records), "argvs", len(argvs), "error", err.Error(), "bound_s", bound/time.Second)
+		"op", a.cfg.path, "records", len(records), "argvs", len(argvs), "error", err.Error(), "bound", bound.String())
 	return "dropped"
 }
 
