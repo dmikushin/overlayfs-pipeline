@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 
@@ -274,6 +275,17 @@ def main_case(e):
     gone = e.as_agent("test", "-e", os.path.join(e.uppers(), name), check_rc=False).returncode != 0
     check("adopt_old_worktree_retired", e.wt_path(name) not in reg and '"folder": "%s"' % fid in mark and gone,
           "registered=%s marker=%r upper_gone=%s" % (e.wt_path(name) in reg, mark, gone))
+    # adopt-state waits for the folder's lock within lock_timeout_seconds (slice folder-r4): the folder pass
+    # holds it for seconds right after a restart, and folder-main measured adopt-state answering pending then
+    # (timeout 0), so a client settle left a finished adopt. Here the lock is held for 2 s by another process.
+    lockf = os.path.join(e.svc, "state", "locks", "folder-" + fid)
+    holder = subprocess.Popen(["sudo", "-n", "flock", lockf, "sleep", "2"])
+    time.sleep(0.5)
+    t0 = time.time()
+    held = adopt_state(e, fid)
+    waited = time.time() - t0
+    holder.wait()
+    check("adopt_state_waits_for_lock", held == "adopted" and waited >= 1.0, "state=%s waited=%.1fs" % (held, waited))
     r2 = e.worktree("adopt", name, check_rc=False)
     check("adopt_second_refused", r2.returncode != 0 and ("folder " + fid) in r2.stderr, "rc=%d err=%r" % (r2.returncode, r2.stderr[-400:]))
     # The same refusal at the service for another worktree aimed at the existing folder id.

@@ -118,6 +118,33 @@ def test_drop_lockfile():
     print('PASS: drop_lockfile killed between its removals: the rerun removes the .busy left')
 
 
+def test_settle_adopt():
+    """Client.settle_adopt (slice folder-r4) is rerun by settle while the 'adopting' journal exists, and the
+    journal goes last. Killed inside its rmtree of the adopt work dir and before the journal's removal, the
+    rerun (service state absent: roll back) ends with no work dir and no journal."""
+    uppers = DIR / 'adopt-uppers'
+    work, journal = uppers / '.adopt-w', uppers / 'w.adopting.json'
+    fake = (f'class S:\n    uppers = {str(uppers)!r}\n'
+            '    op_journal = worktree.Client.op_journal\n    adopt_work_dir = worktree.Client.adopt_work_dir\n'
+            '    adopt_state = lambda self, fid: {"state": "absent"}\n    wt_path = lambda self, n: "/nonexistent"\n'
+            '    mount_state = lambda self, wt: "mounted"\n    meta = lambda self, n: None\n'
+            'j = {"folder": "f1"}\n')
+    kills = {'rmtree, after 5 unlinks': 'n = [0]\nreal = os.unlink\n'
+             'def unlink(*a, **k):\n    n[0] += 1\n    if n[0] == 6: os.kill(os.getpid(), 9)\n    return real(*a, **k)\nos.unlink = unlink\n',
+             'the journal removal': 'os.remove = lambda *a: os.kill(os.getpid(), 9)\n'}
+    for what, patch in kills.items():
+        (work / 'd').mkdir(parents=True)
+        for i in range(20):
+            (work / 'd' / f'f{i}').write_text(str(i))
+        journal.write_text('{"folder": "f1"}')
+        rc = child(fake + patch + 'worktree.Client.settle_adopt(S(), "w", j)')
+        assert rc == -signal.SIGKILL, (what, rc)
+        assert journal.exists(), what
+        assert child(fake + 'assert worktree.Client.settle_adopt(S(), "w", j) == "rolled back"') == 0, what
+        assert not work.exists() and not journal.exists(), (what, list(uppers.iterdir()))
+        print(f'PASS: settle_adopt killed in {what}: the journal stayed, the rerun rolled back, nothing left')
+
+
 for name, fn in list(globals().items()):
     if name.startswith('test_'):
         fn()

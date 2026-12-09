@@ -9579,7 +9579,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',
                 'verify-folder': 's4_verify_kill_points',
-                'folder-adopt': 'folder_adopt_kill_points', 'client-adopt': 'folder_adopt_kill_points'}
+                'folder-adopt': 'folder_adopt_kill_points', 'client-adopt': 'folder_adopt_kill_points',
+                'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points'}
 
 
 def journal_points():
@@ -12994,6 +12995,42 @@ def folder_adopt_kill_points(tmp):
     missing = [p for p in points if 'kill_adopt_' + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
     print(f'PASS: folder adopt killed at {len(points)} points, each ending rolled back or adopted', flush=True)
+
+
+def folder_kill_driver(tmp, family, points, script, only, prefix, root):
+    """Runs tests/SCRIPT --only ONLY ($FOLDER_FUSE, $FOLDER_BWRAP and the disposable users of $FOLDER_SVC as
+    folder_create_kill_points) and asserts it passed a check PREFIX<point> for every point of POINTS (FAMILY's)."""
+    fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
+    assert fuse and bwrap, f'{family} kill points need $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
+    tree = release_dir(tmp).parent
+    if not (tree / 'bs').exists():
+        (tree / 'bs').symlink_to(binary.name)
+    r = subprocess.run([sys.executable, str(HERE / 'tests' / script), '--tree', str(tree), '--fuse', fuse,
+                        '--bwrap', bwrap, '--only', only, '--root', os.environ.get('FOLDER_ROOT', root)], capture_output=True, text=True)
+    passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
+    missing = [p for p in points if prefix + p not in passed]
+    assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
+    return points
+
+
+@scenario
+def folder_remove_kill_points(tmp):
+    """R4 for a folder's removal (release): a release SIGKILLed at each exported point of family folder-remove ends,
+    after the next daemon start, with no record, journal, store, repository, shadow repository, view, unit or socket,
+    and a create of the same name works. Runs tests/folder_s3_acceptance.py --only removekill."""
+    points = folder_kill_driver(tmp, 'folder-remove', kill_points('folder-remove'), 'folder_s3_acceptance.py', 'removekill', 'kill_remove_',
+                                '/dev/shm/slice-folder/acc-it-remove')
+    print(f'PASS: folder release killed at {len(points)} points, each finished by the next daemon start', flush=True)
+
+
+@scenario
+def folder_restore_kill_points(tmp):
+    """R4 for a folder's restore after a store loss (S5): a restore SIGKILLed at each exported point of family
+    folder-restore ends, after the next daemon start, restored (mounted, the agent's committed and uncommitted work
+    as the shadow holds it, no journal, one view). Runs tests/folder_acceptance.py --only restorekill."""
+    points = folder_kill_driver(tmp, 'folder-restore', kill_points('folder-restore'), 'folder_acceptance.py', 'restorekill', 'kill_restore_',
+                                '/dev/shm/slice-folder/acc-it-restore')
+    print(f'PASS: folder restore killed at {len(points)} points, each finished by the next daemon start', flush=True)
 
 
 @scenario

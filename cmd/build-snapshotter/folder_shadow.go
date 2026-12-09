@@ -308,10 +308,21 @@ func readShadowRecord(r *folderRecord) (string, map[string]any, string) {
 // folderRestoreLost rebuilds folder R (its lock held), whose store or lowers
 // are gone, on the published tip from its shadow (A4, D1); without a usable
 // shadow it is marked lost.
+//
+// Journal <state>/folders/<id>.restore (restoreJournal), written before the
+// first step: until the record is saved it names the cause and folderRecover
+// runs the whole restore again (every step reruns: a stale view of the next
+// name is removed, the restore job rewrites the upper from the shadow); once
+// the record is saved it also holds the report and recovery only finishes
+// (plan removed, mounted, reported). Kill points: family folder-restore.
 func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why string) (map[string]any, error) {
 	if err := stopFolderMount(cfg, r); err != nil {
 		return nil, err
 	}
+	if err := saveRestoreJournal(cfg, r.ID, &restoreJournal{Why: why}); err != nil {
+		return nil, err
+	}
+	killPoint("folder-restore-journaled")
 	shadow, rec, unusable := readShadowRecord(r)
 	if unusable != "" {
 		r.Lost = &folderLost{At: time.Now().UTC().Format(time.RFC3339), Reason: unusable, Store: why}
@@ -320,6 +331,9 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 		}
 		logger.Error("folder lost with the store: no usable shadow, not recreated", "folder", r.ID, "project", r.Project,
 			"owner_uid", r.OwnerUID, "store", why, "reason", unusable)
+		if err := os.Remove(folderRestorePath(cfg, r.ID)); err != nil {
+			return nil, err
+		}
 		return map[string]any{"id": r.ID, "action": "lost", "reason": unusable, "store": why}, nil
 	}
 	p, err := loadProject(cfg, r.Project)
@@ -351,6 +365,7 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	if err != nil {
 		return nil, err
 	}
+	killPoint("folder-restore-view")
 	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
 		logger.Warn("folder restore: old view not removed", "folder", r.ID, "view", r.View, "error", err)
 	}
@@ -394,15 +409,11 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
 	}
-	if err := os.RemoveAll(r.planDir()); err != nil {
+	if err := saveRestoreJournal(cfg, r.ID, &restoreJournal{Why: why, Restored: res}); err != nil {
 		return nil, err
 	}
-	if err := startFolderMount(cfg, r); err != nil {
-		return nil, err
-	}
-	// Reported restored once it is mounted again.
-	r.Restored = res
-	if err := saveFolder(cfg, r); err != nil {
+	killPoint("folder-restore-recorded")
+	if err := finishRestore(cfg, r, res); err != nil {
 		return nil, err
 	}
 	logger.Warn("folder restored after a store loss", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID, "store", why,
@@ -480,14 +491,27 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
+	if fileExists(folderRestorePath(cfg, id)) {
+		// A restore after a store loss that did not end (a kill, or a step
+		// that failed, e.g. no generation yet): each pass runs it again, as
+		// before it was journaled.
+		if err := recoverRestore(ctx, cfg, id); err != nil {
+			return nil, err
+		}
+		r, err := loadFolder(cfg, id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"id": id, "action": "restored", "restored": r.Restored, "lost": r.Lost}, nil
+	}
 	if r.Pending != nil && r.Pending.Op != "shadow" {
 		return map[string]any{"id": id, "busy": "a " + r.Pending.Op + " is unfinished (the recovery pass ends it)"}, nil
 	}
 	if r.Lost != nil {
 		return map[string]any{"id": id, "lost": r.Lost.Reason}, nil
 	}
-	if fileExists(folderJournalPath(cfg, id)) || fileExists(folderCreatePath(cfg, id)) {
-		return map[string]any{"id": id, "busy": "a rechain or create journal exists (the recovery pass ends it)"}, nil
+	if fileExists(folderJournalPath(cfg, id)) || fileExists(folderCreatePath(cfg, id)) || fileExists(folderRemovePath(cfg, id)) {
+		return map[string]any{"id": id, "busy": "a rechain, create or remove journal exists (the recovery pass ends it)"}, nil
 	}
 	if why := folderLostReason(r); why != "" {
 		return folderRestoreLost(ctx, cfg, r, why)
@@ -602,15 +626,32 @@ func firstN(s []string, n int) []string {
 // (ruling F5: collected at release and reap; the reaper removes only a
 // folder whose proof shows nothing the published line lacks), its view,
 // its record.
+//
+// Journal <state>/folders/<id>.remove (the record as removed), written before
+// the first step and removed after the last: a kill anywhere between leaves it,
+// and folderRecover (recoveryPass) runs removeFolder again from it; every step
+// is idempotent. Kill points: family folder-remove.
 func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(folderRemovePath(cfg, r.ID), append(data, '\n')); err != nil {
+		return err
+	}
+	killPoint("folder-remove-journaled")
 	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
 		return err
 	}
+	killPoint("folder-remove-store-removed")
 	if r.Repo != "" {
 		for _, dir := range []string{r.shadowRepo(), r.gitView()} {
 			if err := os.RemoveAll(dir); err != nil {
 				return fmt.Errorf("folder %s: remove %s: %w", r.ID, dir, err)
 			}
+		}
+		if err := sweepRequestViews(r, true); err != nil {
+			return err
 		}
 	}
 	sn, closeSn, err := dial(cfg)
@@ -621,7 +662,93 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 		logger.Warn("folder view not removed", "folder", r.ID, "view", r.View, "error", err)
 	}
 	closeSn()
-	return os.Remove(folderRecordPath(cfg, r.ID))
+	if err := os.Remove(folderRecordPath(cfg, r.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	killPoint("folder-remove-record-removed")
+	return os.Remove(folderRemovePath(cfg, r.ID))
+}
+
+// restoreJournal: <state>/folders/<id>.restore (folderRestoreLost).
+type restoreJournal struct {
+	Why      string          `json:"why"`
+	Restored *folderRestored `json:"restored,omitempty"`
+}
+
+func folderRestorePath(cfg *Config, id string) string {
+	return filepath.Join(cfg.folderStateDir(), id+".restore")
+}
+
+func saveRestoreJournal(cfg *Config, id string, j *restoreJournal) error {
+	data, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(folderRestorePath(cfg, id), append(data, '\n'))
+}
+
+// finishRestore ends a restore whose record is saved: the plan goes, the
+// folder is mounted, then reported restored, and the journal goes last.
+func finishRestore(cfg *Config, r *folderRecord, res *folderRestored) error {
+	if err := os.RemoveAll(r.planDir()); err != nil {
+		return err
+	}
+	if err := startFolderMount(cfg, r); err != nil {
+		return err
+	}
+	// Reported restored once it is mounted again.
+	r.Restored = res
+	if err := saveFolder(cfg, r); err != nil {
+		return err
+	}
+	return os.Remove(folderRestorePath(cfg, r.ID))
+}
+
+// recoverRestore ends the restore journaled in <id>.restore (its lock held).
+func recoverRestore(ctx context.Context, cfg *Config, id string) error {
+	data, err := os.ReadFile(folderRestorePath(cfg, id))
+	if err != nil {
+		return err
+	}
+	var j restoreJournal
+	if err := json.Unmarshal(data, &j); err != nil {
+		return fmt.Errorf("folder %s: the restore journal %s does not parse: %w", id, folderRestorePath(cfg, id), err)
+	}
+	r, err := loadFolder(cfg, id)
+	if err != nil {
+		return err
+	}
+	if j.Restored != nil && r.Pending == nil {
+		logger.Info("folder restore recovered: finished from its journal", "folder", id)
+		return finishRestore(cfg, r, j.Restored)
+	}
+	logger.Info("folder restore recovered: run again", "folder", id, "store", j.Why)
+	_, err = folderRestoreLost(ctx, cfg, r, j.Why)
+	return err
+}
+
+func folderRemovePath(cfg *Config, id string) string {
+	return filepath.Join(cfg.folderStateDir(), id+".remove")
+}
+
+// recoverRemove finishes the removal journaled in <id>.remove (its lock held).
+func recoverRemove(ctx context.Context, cfg *Config, id string) error {
+	data, err := os.ReadFile(folderRemovePath(cfg, id))
+	if err != nil {
+		return err
+	}
+	var r folderRecord
+	if err := json.Unmarshal(data, &r); err != nil {
+		return fmt.Errorf("folder %s: the remove journal %s does not parse: %w", id, folderRemovePath(cfg, id), err)
+	}
+	if err := stopFolderMount(cfg, &r); err != nil {
+		return err
+	}
+	if err := removeFolder(ctx, cfg, &r); err != nil {
+		return err
+	}
+	logger.Info("folder removal recovered: finished from its journal", "folder", id)
+	return nil
 }
 
 // folderSpace: what the ledger books for the folder (its cap, create to

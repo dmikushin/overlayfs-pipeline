@@ -1132,6 +1132,33 @@ func folderRecover(ctx context.Context, cfg *Config, id string) error {
 		}
 		lock.Close()
 	}
+	// Removals (release, reap) and restores after a store loss, journaled.
+	for _, kind := range []string{"remove", "restore"} {
+		journals, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*."+kind))
+		if err != nil {
+			return err
+		}
+		for _, f := range journals {
+			jid := strings.TrimSuffix(filepath.Base(f), "."+kind)
+			if id != "" && jid != id {
+				continue
+			}
+			lock, err := lockFile(cfg, "folder-"+jid, unix.LOCK_EX, 0, "folder "+jid)
+			if err != nil {
+				logger.Info("folder "+kind+" recovery deferred: the folder is busy", "folder", jid, "error", err)
+				continue
+			}
+			if kind == "remove" {
+				err = recoverRemove(ctx, cfg, jid)
+			} else {
+				err = recoverRestore(ctx, cfg, jid)
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("folder %s: %w", jid, err))
+			}
+			lock.Close()
+		}
+	}
 	if id == "" {
 		files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.rechain"))
 		if err != nil {
@@ -1206,7 +1233,9 @@ func fileExists(path string) bool {
 func recoverFolders(ctx context.Context, cfg *Config) {
 	files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.rechain"))
 	creates, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.create"))
-	if len(files)+len(creates) == 0 {
+	removes, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.remove"))
+	restores, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.restore"))
+	if len(files)+len(creates)+len(removes)+len(restores) == 0 {
 		return
 	}
 	self, err := os.Executable()
@@ -1678,6 +1707,7 @@ func folderRemove(r *folderRecord) error {
 	if err := os.RemoveAll(r.Store); err != nil {
 		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
 	}
+	killPoint("folder-remove-job-store")
 	if r.Repo != "" {
 		for _, dir := range []string{r.Repo + ".tmp", r.Repo, r.repoWork()} {
 			if err := os.RemoveAll(dir); err != nil {

@@ -125,6 +125,16 @@ func journalPoints() []journalPoint {
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdoptJob"}, "folder-adopt-extracted")
 	add("folder-adopt", envKill, []string{"folder_adopt.py:main"}, "folder-adopt-written", "folder-adopt-applied")
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-prepared", "folder-adopt-mounted")
+	// A folder's removal (release, reap; folder_shadow.go removeFolder):
+	// journal <state>/folders/<id>.remove, the record as removed;
+	// folderRecover (recoveryPass) runs the removal again from it.
+	add("folder-remove", envKill, []string{"folder_shadow.go:removeFolder"}, "folder-remove-journaled", "folder-remove-store-removed")
+	add("folder-remove", envKill, []string{"folder.go:folderRemove"}, "folder-remove-job-store")
+	add("folder-remove", envKill, []string{"folder_shadow.go:removeFolder"}, "folder-remove-record-removed")
+	// A folder's restore after a store loss (folder_shadow.go
+	// folderRestoreLost): journal <state>/folders/<id>.restore; the folder
+	// pass and folderRecover run it again, or finish it once recorded.
+	add("folder-restore", envKill, []string{"folder_shadow.go:folderRestoreLost"}, "folder-restore-journaled", "folder-restore-view", "folder-restore-recorded")
 	// A verification folder (forkmount.go, design S4): a build killed at
 	// each point leaves no daemon and no mount (they die with its PID
 	// namespace); the active snapshot goes by the next sweep once the build's

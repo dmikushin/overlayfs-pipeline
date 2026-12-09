@@ -23,6 +23,11 @@
 # Branch folder-main (merge of the folder family into main) added the 34 folder rows derived by r4_destructive_inventory
 # on the merged tree: 8 journal, 5 idempotent, 21 none (gaps: no kill point and no shown recovery).
 # The earlier signature does not cover them; the list is unsigned until the next signing review.
+# Slice folder-r4 (slices/folder-r4/REPORT.md) left no `none:` row: removeFolder/folderRemove (family folder-remove)
+# and folderRestoreLost (family folder-restore) are journaled with kill scenarios; the other 18 are idempotent, each
+# row naming its guard and test; emptyClientPack lost its unlink (O_TMPFILE); sweepRequestViews,
+# sweepDeliveryLeftovers, finishRestore and saveRestoreJournal are new. It found the folders' state directory unswept
+# by sweepAtomicTemps (the rows of saveFolder, saveJournal, saveCreateJournal claimed it) and added it.
 # signed-by:
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
@@ -37,14 +42,14 @@ compose.go:testStep	overwrite	idempotent:test-hook-only (testhooks build; marker
 compose.go:up	unlink	journal
 daemon.go:daemon	overwrite,unlink	journal
 explain.go:pruneTranscripts	unlink	idempotent:explain.go:pruneTranscripts (a bounding pass; rerun at the next request)
-folder.go:chainLowers	gc	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder.go:emptyDir	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:chainLowers	gc	idempotent:the callers' journals remove the view it makes (folderCreate -> undoCreate, folderRechain -> rollBackRechain, folderAdopt -> recoverCreate); folderRestoreLost removes a stale view of the next name first (folder_create_kill_points at folder-create-view, folder_restore_kill_points at folder-restore-view)
+folder.go:emptyDir	rmtree	idempotent:folder.go:folderMount, folderGitMount (empty the workdir again before every mount; TestEmptyDirRerunAfterKill)
 folder.go:finishRechain	gc,rmtree,unlink	journal
 folder.go:folderCreate	rmtree,unlink	journal
-folder.go:folderPrepare	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:folderPrepare	rmtree	idempotent:folder.go:undoCreate (a killed prepare job fails the create, which undoes itself; recoverCreate otherwise; folder_create_kill_points at folder-create-repo, a kill inside this job)
 folder.go:folderRechain	unlink	journal
-folder.go:folderRemove	rmtree,unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder.go:folderUnitCommand	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:folderRemove	rmtree,unlink	journal
+folder.go:folderUnitCommand	rmtree	idempotent:folder.go:recoverOne (the settle job is rollBackRechain's; its journal stays until the rollback ends and recoverOne runs it again; folder_rechain_kill_points at folder-journaled, folder-view, folder-stopped)
 folder.go:rollBackRechain	gc,unlink	idempotent:folder.go:recoverOne (recoverFolders reruns it for a rechain journal without a plan; folder_rechain_kill_points)
 folder.go:saveCreateJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of the folder create journal)
 folder.go:saveFolder	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/folders/<id>.json)
@@ -52,22 +57,25 @@ folder.go:saveJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAto
 folder.go:undoCreate	gc,unlink	idempotent:folder.go:recoverCreate (recoverFolders reruns it for every create journal; each step tolerates absence; folder_create_kill_points, folder_acceptance --only kill)
 folder_adopt.go:folderAdopt	rmtree,unlink	journal
 folder_adopt.go:folderAdoptJob	rmtree,unlink	journal
-folder_agent.go:agentClient	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_agent.go:agentTranslate	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_agent.go:deliverClientPack	overwrite,rename,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_agent.go:dropDeliveryKeeps	unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_agent.go:emptyClientPack	unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_agent.go:listenAgent	unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_gitview.go:buildFolderGitViewAt	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_gitview.go:copyRepoState	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_gitview.go:copyStateDir	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_gitview.go:ensureShadowRepo	overwrite,rename,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_repo.go:applyLayerDir	overwrite,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_agent.go:agentClient	overwrite	idempotent:folder_agent.go:clientDelivery (a truncated head file resolves to the commit it was cut from or is dropped by heldCommits; every request rewrites it; TestTruncatedClientHeadIsDropped)
+folder_agent.go:agentTranslate	rmtree	idempotent:folder_agent.go:sweepRequestViews (request views carry their pid; a dead pid's view is swept by the next request and removeFolder; TestSweepRequestViewsAfterKilledRequest, fails with the sweep disabled)
+folder_agent.go:deliverClientPack	overwrite,rename,rmtree	idempotent:folder_agent.go:sweepDeliveryLeftovers (next delivery, under the objects lock: incoming-*, idx-less delivery packs, writeAtomic temporaries; TestSweepDeliveryLeftovers, fails with the sweep disabled)
+folder_agent.go:dropDeliveryKeeps	unlink	idempotent:folder_shadow.go:folderShadowJob (every shadow job runs it again; TestDropDeliveryKeepsRerun)
+folder_agent.go:listenAgent	unlink	idempotent:folder_agent.go:listenAgent (each open removes a stale socket first; TestListenAgentRerunAfterKill)
+folder_agent.go:sweepDeliveryLeftovers	rmtree,unlink	idempotent:folder_agent.go:deliverClientPack (a sweep; the next delivery runs it again; TestSweepDeliveryLeftovers)
+folder_agent.go:sweepRequestViews	rmtree	idempotent:folder_agent.go:agentTranslate (a sweep; the next request runs it again; TestSweepRequestViewsAfterKilledRequest)
+folder_gitview.go:buildFolderGitViewAt	rmtree	idempotent:folder_gitview.go:buildFolderGitViewAt (removes VIEW before copying, every job; request views: sweepRequestViews; TestFolderGitViewRebuildAfterKill, fails without the removal)
+folder_gitview.go:copyRepoState	overwrite	idempotent:folder_gitview.go:buildFolderGitViewAt (writes only into a view that every build removes first; TestFolderGitViewRebuildAfterKill)
+folder_gitview.go:copyStateDir	overwrite	idempotent:folder_gitview.go:buildFolderGitViewAt (as copyRepoState; TestFolderGitViewRebuildAfterKill)
+folder_gitview.go:ensureShadowRepo	overwrite,rename,rmtree	idempotent:folder_gitview.go:ensureShadowRepo (the next creator removes <repo>.tmp-<pid> of dead pids; the rename is atomic; TestEnsureShadowRepoSweepsKilledCreator, fails with the sweep disabled)
+folder_repo.go:applyLayerDir	overwrite,rmtree	idempotent:folder_repo.go:buildFolderRepo (writes only into <repo>.tmp, removed before every build and by undoCreate; folder_create_kill_points at folder-create-repo)
 folder_repo.go:buildFolderRepo	overwrite,rename,rmtree	journal
-folder_repo.go:copyObjects	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_repo.go:mergeLayerDir	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_shadow.go:folderRestoreLost	gc,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
-folder_shadow.go:removeFolder	gc,rmtree,unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_repo.go:copyObjects	overwrite	idempotent:folder_repo.go:buildFolderRepo (into <repo>.tmp, as applyLayerDir) and folder_agent.go:sweepDeliveryLeftovers (keepPlanObjects into the shadow: existing objects skipped, writeAtomic temporaries swept under the objects lock; TestSweepDeliveryLeftovers)
+folder_repo.go:mergeLayerDir	rmtree	idempotent:folder_repo.go:buildFolderRepo (into <repo>.tmp, as applyLayerDir; folder_create_kill_points at folder-create-repo)
+folder_shadow.go:finishRestore	rmtree,unlink	idempotent:folder_shadow.go:recoverRestore (the restore journal is removed last; folder_restore_kill_points at folder-restore-recorded)
+folder_shadow.go:folderRestoreLost	gc,unlink	journal
+folder_shadow.go:removeFolder	gc,overwrite,rmtree,unlink	journal
+folder_shadow.go:saveRestoreJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic in the state directory)
 gc.go:pruneFlatLocks	unlink	idempotent:gc.go:sweep
 gc.go:pruneLeases	unlink	journal
 gc.go:safeRemove	gc,unlink	journal
@@ -200,7 +208,7 @@ worktree.py:Client.restore_from_engine_refs	overwrite,rename,unlink	journal
 worktree.py:Client.restore_from_shadow	overwrite,unlink	journal
 worktree.py:Client.restore_one	overwrite,rename,rmtree,unlink,unregister	journal
 worktree.py:Client.rollback	rmtree,unlink,unregister	journal
-worktree.py:Client.settle_adopt	rmtree,unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+worktree.py:Client.settle_adopt	rmtree,unlink	idempotent:worktree.py:Client.settle (runs it again while the adopting journal exists; the journal goes last; tests/r4_none_unit.py test_settle_adopt, killed in its rmtree and before the journal removal)
 worktree.py:Client.settle_rechain	overwrite,unlink	journal
 worktree.py:Client.settle_remove	unlink	journal
 worktree.py:Client.settle_restore	unlink	idempotent:worktree.py:Client.settle (drops or finishes the restoring record; a kill before its unlink is settled again; r4_none_restore_kill_points)

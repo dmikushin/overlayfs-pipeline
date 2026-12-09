@@ -561,7 +561,11 @@ func sweepMountPoints(cfg *Config) {
 func sweepAtomicTemps(cfg *Config) {
 	dirs := []string{cfg.State, cfg.lockDir(), purgeDir(cfg), releaseDir(cfg), filepath.Join(cfg.State, "runtime"),
 		filepath.Join(cfg.State, "restore"), discardedDir(cfg), archiveDir(cfg),
-		filepath.Join(cfg.lockDir(), "publication.queue"), cfg.Root}
+		filepath.Join(cfg.lockDir(), "publication.queue"), cfg.Root,
+		// The folders' records and journals (saveFolder, saveJournal,
+		// saveCreateJournal, saveRestoreJournal, removeFolder): slice
+		// folder-r4 found this directory unswept.
+		cfg.folderStateDir()}
 	// daemon.go:daemon writes the handover record (control+".handover") with
 	// writeAtomic beside the control socket (B6, slice b6-gaps): a kill
 	// between CreateTemp and Rename leaves ".control.sock.handover-<digits>"
