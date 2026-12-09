@@ -46,6 +46,7 @@ import concurrent.futures
 import datetime
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -8186,11 +8187,27 @@ def test_barrier(name, phase):
 
 
 def write_json_text(path, text):
-    """Replace PATH atomically with TEXT."""
+    """Replace PATH atomically with TEXT. A writer killed between its write
+    and its rename leaves <path>.tmp-<pid>; the next write of PATH (a rerun of
+    `worktree reaper install`) removes those of processes that are gone (R4,
+    slice r4-none)."""
+    drop_dead_temps(path)
     tmp = f'{path}.tmp-{os.getpid()}'
     with open(tmp, 'w') as f:
         f.write(text)
     os.rename(tmp, path)
+
+
+def drop_dead_temps(path):
+    """Remove <path>.tmp-<pid> files whose writer PID no longer runs (a pid
+    reused by a live process keeps its file: the safe side)."""
+    for tmp in glob.glob(glob.escape(path) + '.tmp-*'):
+        pid = tmp[len(path) + len('.tmp-'):]
+        if pid.isdigit() and int(pid) != os.getpid() and proc_start(int(pid)) is None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
 
 
 def file_bytes(path):

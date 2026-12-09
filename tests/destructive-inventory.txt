@@ -166,7 +166,8 @@ worktree.py:Client.write_layer	rename	none:recovery not established by the imple
 worktree.py:Client.write_meta	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Reserve.write	rename	idempotent:worktree.py:Chain.op_gc
 worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:client_main	overwrite	none:writes systemd unit files (reaper-units); temps not swept
+worktree.py:client_main	overwrite	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)
 worktree.py:rotate_log	rename	idempotent:worktree.py:rotate_log (atomic replace; rerun at the next audit line)
 worktree.py:write_json	rename,unlink	idempotent:worktree.py:Chain.op_gc (service), worktree.py:Client.sweep_uppers (client)
-worktree.py:write_json_text	rename	none:systemd unit temps in ~/.config/systemd/user; no pass
+worktree.py:drop_dead_temps	unlink	idempotent:worktree.py:drop_dead_temps (removes only temporaries of dead pids; a rerun is a no-op)
+worktree.py:write_json_text	rename	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)
