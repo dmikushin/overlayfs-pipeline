@@ -9256,6 +9256,13 @@ def space_rechain(tmp):
         assert f.status('pre')['chain'] == pre_chain and f.status('pre')['health'] == 'ok'
         assert not [e for e in f.chain('list') if e['name'].endswith('.rechain')], f.chain('list')
         print('PASS: a worktree whose served files would change (another inode) stays on its chain; the held new chain is released', flush=True)
+        # The release dropped only the held .rechain: the worktree's own
+        # registration stands, so an unregister of the mounted worktree (which
+        # would make its chain collectable under the mount) is still refused.
+        r = f.p.cli('wtchain', '-project', 'wp', '-op', 'unregister', '-name', 'pre')
+        assert r.returncode == 75 and 'served by a live FUSE daemon' in r.stderr, (r.returncode, r.stderr[-400:])
+        assert f.status('pre')['chain'] == pre_chain and 'pre' in {e['name'] for e in f.chain('list')}
+        print('PASS: after the release, unregister of the mounted worktree is still refused', flush=True)
         # The reaper rechains unheld healthy worktrees.
         f.wt('create', 'r2', '--base', f.git(f.user, 'rev-parse', 'HEAD~2'))
         f.publish(lambda u: (u / 'big5.bin').write_bytes(os.urandom(1200_000)), 'big5')
