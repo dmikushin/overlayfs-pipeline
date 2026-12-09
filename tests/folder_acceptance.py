@@ -804,14 +804,14 @@ def keep(e):
     e.sandbox(g, KEEP_PLANT, check_rc=False)
     agent_edit_and_build(e, g)
     before, _ = untracked_and_ignored(e, g)
-    r = e.bs("folder", "rechain", g["id"], "--base", e.oid["k1"], "--json", check_rc=False)
+    r = e.bs("folder", "rechain", g["id"], "--json", check_rc=False)  # onto pnb's published tip (its k+1)
     after, st = untracked_and_ignored(e, g)
     lost = sorted(q for q in before if after.get(q) != before[q])
     deleted = json.loads(r.stdout)["rechain"].get("deleted_build_outputs") if r.returncode == 0 else None
     cl = cleaned_listed(e, g["id"])
     check("keep_no_build_dirs_loses_nothing", r.returncode == 0 and not lost and deleted == [] and in_upper(e, g, "obj/f.o")
           and len(cl) == 1 and cl[0] and cl[0]["files"] == 0, "rc=%d lost=%s deleted=%s cleaned=%s files=%d %s"
-          % (r.returncode, lost, deleted, cl, len(before), r.stderr[-300:]))
+          % (r.returncode, lost, deleted, cl, len(before), r.stderr[-1200:]))
     e.bs("folder", "release", g["id"], check_rc=False)
 
 
