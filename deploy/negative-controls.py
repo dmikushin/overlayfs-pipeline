@@ -902,7 +902,7 @@ MUTANTS = {
     'msg4_over_limit_uncounted': ('daemon.go', 'request line too long: %d bytes without a newline (limit %d)', 'request line missing or too long', ['messages_request_line']),
     # Memory ceiling (incident 2026-12-09): the harness caps every daemon; memory thresholds come from memory;
     # a reservation has an absolute ceiling.
-    'harness_no_memory_max': ('integration_test.py', "    (cg / 'memory.max').write_text(str(memory_bytes(MEMORY_MAX)))\n", '', ['memory_runaway_capped']),
+    'harness_no_memory_max': ('integration_test.py', "    (cg / 'memory.max').write_text('max' if MEMORY_MAX == 'max' else str(memory_bytes(MEMORY_MAX)))\n", '', ['memory_runaway_capped']),
     'daemon_leaf_unlimited': ('daemon.go', '\t} else if err := limitDaemonLeaf(theCgroups.service, cfg.serviceMemoryMax()); err != nil {', '\t} else if err := error(nil); err != nil {',
                               ['daemon_memory_leaf_limit']),
     'memory_thresholds_from_store': ('spaceloop.go', 'func (s spaceSample) memory() thresholds { return thresholdsFor(s.MemSize, lowBytesCap) }',
