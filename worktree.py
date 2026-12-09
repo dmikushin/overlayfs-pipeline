@@ -4204,6 +4204,10 @@ class Client:
         wt, upper_dir = self.wt_path(name), self.upper_dir(name)
         if self.mount_state(wt) == 'stale':
             subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
+        elif self.mount_state(wt) == 'mounted':
+            # Mounted again after the upper was sent (by hand, `worktree recover`): what the folder
+            # adopted is what was sent; the old view goes before its upper is parked.
+            self.detach_and_wait(wt)
         self.unregister(name, wt)
         self.svc('unregister', name=name)
         kill_at('adopt-unregistered')
@@ -5910,6 +5914,11 @@ class Client:
             for name in self.names():
                 if only is not None and name not in only:
                     continue  # another repository's (reap_owner)
+                if os.path.exists(self.op_journal(name, 'adopting')):
+                    # An adopt the service has not answered yet (settle_adopt: pending): a
+                    # remount here would serve the old upper while the folder may adopt it.
+                    out.append({'name': name, 'action': None, 'busy': 'an adopt is pending at the service'})
+                    continue
                 wt = self.wt_path(name)
                 if apply and not name_problem(name):
                     self.report_trash(name)  # a legacy name is refused by the service
@@ -6036,6 +6045,9 @@ class Client:
             for name in self.names():
                 if self.report_invalid_name(name, out):
                     continue
+                if os.path.exists(self.op_journal(name, 'adopting')):
+                    out.append({'name': name, 'action': None, 'busy': 'an adopt is pending at the service'})
+                    continue  # its upper is the folder's to adopt or the worktree's to keep (settle_adopt)
                 if apply:
                     # Under the worktree's lock (W1): a worktree something else
                     # is changing is left for the next pass.
