@@ -18,18 +18,17 @@
 # Slice lists4 (review signed-lists3 round 4, finding A) added Client.drop_import_staging and
 # Client.sweep_import_leftovers (from slice b6-import) and the new Client.park_unrecoverable_uppers (finding B).
 # Evidence: slices/lists4/REPORT.md.
-# It is NOT reviewer-signed.
 #
 # Branch folder-main (merge of the folder family into main) added the 34 folder rows derived by r4_destructive_inventory
 # on the merged tree: 8 journal, 5 idempotent, 21 none (gaps: no kill point and no shown recovery).
-# The earlier signature does not cover them; the list is unsigned until the next signing review.
+# The signed-lists5 review covers these rows and the three that slice b6-leaks added after signed-lists4.
 # Slice folder-r4 (slices/folder-r4/REPORT.md) left no `none:` row: removeFolder/folderRemove (family folder-remove)
 # and folderRestoreLost (family folder-restore) are journaled with kill scenarios; the other 18 are idempotent, each
 # row naming its guard and test; emptyClientPack lost its unlink (O_TMPFILE); sweepRequestViews,
 # sweepDeliveryLeftovers, finishRestore and saveRestoreJournal are new. It found the folders' state directory unswept
 # by sweepAtomicTemps (the rows of saveFolder, saveJournal, saveCreateJournal claimed it) and added it.
 # Slice b6-leaks (slices/b6-leaks/REPORT.md) added folder.go:forgetFolder, folder_shadow.go:removeShadowRepo and
-# worktree.py:Client.expire_adopted, the reclaim rules of the five b6-folder leaks. The signature below predates them.
+# worktree.py:Client.expire_adopted, the reclaim rules of the five b6-folder leaks.
 # signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
