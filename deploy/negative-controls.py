@@ -1007,6 +1007,8 @@ MUTANTS = {
     # r4k_gitstate_of_live_name_removed REMOVED by integrate-g9: NOT SHOWN 2/2: the inner lexists recheck guards only a NAME created between listdir and the lock; the outer 'x == name' test over the listing already skips a live name, and b6_uppers_sweep does not race a create (reading, not measured separately). The protection and its scenario stay. Text was: 'r4k_gitstate_of_live_name_removed': ('worktree.py', "                        if not os.path.lexists(os.path.join(self.uppers, name)):\n                            os.remove(full)\n                            done.append({'name': name, 'action': 'sweep', 'swept': e,\n                                         'why': 'gitstate", "                        if True:\n                            os.remove(full)\n                            done.append({'name': name, 'action': 'sweep', 'swept': e,\n                                         'why': 'gitstate", ['b6_uppers_sweep']),
     # slice-linebuf: without the bound an asyncWriter's pending line grows without limit.
     'linebuf_no_bound': ('ops.go', '\t\tif len(w.partial) >= w.lineMax && rest[0] != \'\\n\' {', '\t\tif false {', ['linebuf_land_no_newlines']),
+    # slice-fullargv: without the record the disclosure of a request's full command line is not on record.
+    'fullargv_record_dropped': ('explain.go', '\t\tauditLogger.Warn("full argv disclosed", "event", "full_argv", "subject", key)\n', '', ['explain_redaction_and_history']),
 }
 
 

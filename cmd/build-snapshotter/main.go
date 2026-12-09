@@ -296,7 +296,14 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	if command == "check-state" || readOnlyCmd {
 		// Read-only: run as root by install.sh --rollback, it must not create
 		// the audit log or its lock (root-owned files the service cannot open).
+		// Exception: explain/logs with -full-argv disclose a request's command
+		// line, and that disclosure is itself audited (event=full_argv), so
+		// they open the audit log for that one record. Without -full-argv
+		// nothing is written (the logger stays the discard logger).
 		logCfg = nil
+		if fullArgv && (command == "explain" || command == "logs") {
+			logCfg = cfg
+		}
 	}
 	audit := setupLogging(logCfg, command)
 	// The daemon migrates an older state at its start, or serves refusals;
