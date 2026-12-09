@@ -1117,8 +1117,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	reply := func(r controlReply) {
 		r.Request = request
 		if r.Error != "" {
-			// Every refusal is in the audit log once, under the request's id.
+			// Every refusal is in the audit log once, under the request's id,
+			// and flushed to it before the client gets its reply: the audit
+			// write is bounded (auditbound.go), so this waits at most one
+			// bound; the record is counted as dropped past it.
 			log.Warn("client request refused", "argv", req.Argv, "exit", r.Exit, "error", argRedactor(req.Argv).Replace(r.Error))
+			flushAudit()
 		}
 		data, _ := json.Marshal(r)
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))
@@ -1408,6 +1412,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		log.Info("client request finished", "argv", req.Argv, "exit", code, "supervisor_signal", signaled, "memory_max", limit, "written", written)
 		reply(controlReply{Exit: code})
 	}
+	// The records this request produced (started/finished, the argv ref)
+	// must be on disk before a reader can observe the reply's effect:
+	// flush before the post-reply actions whose side effects are observable
+	// (dropWorktree writes the ledger, extendWorktreeChain appends to the
+	// project's chain).
+	flushAudit()
 	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
 		theLedger.dropWorktree(flags["project"], worktreeKey)
 	}
