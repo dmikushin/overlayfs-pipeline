@@ -11868,6 +11868,13 @@ def review_gate_hangup_frees_slot(tmp):
         t0 = time.monotonic()
         # logs reads no store: a probe of the slot alone (status would call the hung plugin).
         wait_for(lambda: f.d.client('logs', 'q', timeout=5).returncode == 0, 'the slot of a client that hung up in the gate was not freed', 3)
+        # logs takes a read-only slot while that pool has room, so it answers even when the one general slot is still
+        # held. A general request that never reaches the hung plugin (a project that does not exist: its gate passes
+        # at once and the request refuses it) probes the general slot itself.
+        probe = lambda: f.d.client('exec', '-project', 'nosuch', '--', 'true', timeout=5)
+        wait_for(lambda: 'busy' not in probe().stderr, 'the general slot of a client that hung up in the gate was not freed', 3)
+        r = probe()
+        assert r.returncode != 0 and 'busy' not in r.stderr and 'nosuch' in r.stderr, (r.returncode, r.stderr[-300:])
         print(f'PASS: gate: the slot of a client that hung up in the gate is free in {time.monotonic() - t0:.1f} s', flush=True)
     lock = hold_up_lock(f, 'q')
     try:
