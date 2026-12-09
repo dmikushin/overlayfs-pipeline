@@ -64,9 +64,11 @@ func auditAppendMain() int {
 	cfg.path = req.ConfigPath
 	logger = slog.New(slog.DiscardHandler)
 	if fsWriteProbe("audit-append") {
-		// Test hook (like fs-read's): open a file for writing first, which
-		// on a frozen filesystem sleeps where SIGKILL does not reach.
-		if f, err := os.Create(filepath.Join(cfg.State, ".fs-read-write-probe")); err == nil {
+		// Test hook (selftest-fsread-dstate.sh): open a file for writing in
+		// the log's directory first, which on a frozen log filesystem sleeps
+		// where SIGKILL does not reach (the helper would hang on the log's
+		// own open for append anyway).
+		if f, err := os.Create(filepath.Join(filepath.Dir(cfg.LogFile), ".fs-read-write-probe")); err == nil {
 			f.Close()
 		}
 	}
