@@ -14901,9 +14901,14 @@ def harness_probe_mount(tmp):
 def harness_fixture_guard(tmp):
     """B6: a fixture whose test process is killed outright is unmounted and removed by its guard; a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; a fixture with a dead owner is swept by the next run."""
     me = [sys.executable, Path(__file__).resolve(), binary]
+    # The probe runs inside this process's H/harness (it inherits
+    # BS_TEST_HARNESS_SCOPE, so it does not re-exec into a scope of its own):
+    # it must not build a second cgroup tree there (EBUSY, H/harness holds
+    # this process), as a0_incident_rm_rf's inner run (31a82db).
+    nested = dict(os.environ, BS_TEST_HARNESS_NESTED='1')
 
     def probe(mode):
-        r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=dict(os.environ, HARNESS_PROBE=mode),
+        r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=dict(nested, HARNESS_PROBE=mode),
                            capture_output=True, text=True)
         return r, Path(r.stdout.split('PROBE ', 1)[1].split()[0]) if 'PROBE ' in r.stdout else None
     r, d = probe('kill')
@@ -14921,7 +14926,7 @@ def harness_fixture_guard(tmp):
     dead.wait()
     (stale / '.owner').write_text(json.dumps({'pid': dead.pid, 'start': 'gone'}))
     os.utime(stale, (time.time() - 120, time.time() - 120))
-    r = subprocess.run(me + ['-k', 'harness_probe_mount'], capture_output=True, text=True)
+    r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=nested, capture_output=True, text=True)
     # Swept by this run or by a concurrent suite's start (MiniMax a): only
     # that it is gone, with its mount, is the property.
     assert r.returncode == 0 and not stale.exists(), (r.stdout[-300:], stale.exists())
