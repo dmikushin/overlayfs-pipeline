@@ -549,7 +549,7 @@ MUTANTS = {
     # Review of df704a897a3e (glm-5.3): per-job cgroups, never-0 reservations, worktree lifetime booking, memory
     # admission, cache trim exclusion, per-cache soft_bytes.
     'sl_no_job_cgroup': ('daemon.go', "\t\tcmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd\n", "\t\t_ = jobCg.fd\n", ['spaceloop_job_bound']),
-    'sl_default_zero': ('spaceloop.go', "\treturn max(floor, 1), \"default\"", "\treturn 0, \"default\"", ['go:TestSpaceDefaultReservation']),
+    'sl_default_zero': ('spaceloop.go', "\tr, basis := max(floor, 1), \"default\"", "\tr, basis := uint64(0), \"default\"", ['go:TestSpaceDefaultReservation']),
     'sl_worktree_released_at_create': ('spaceloop.go', "\tif ok {\n\t\tj.created = true\n", "\tif ok {\n\t\tdelete(l.live, j.id)\n",
                                        ['go:TestSpaceWorktreeLifetime', 'spaceloop_unsaved_work']),
     'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
@@ -569,7 +569,7 @@ MUTANTS = {
                            ['go:TestSpaceUpperReportBounded', 'spaceloop_unsaved_work']),
     'sl_sum_wraps': ('spaceloop.go', "\t\t\ttotal = satAdd(total, j.booked())\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {",
                      "\t\t\ttotal += j.booked()\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {", ['go:TestSpaceUpperReportBounded']),
-    'sl_measure_below_default': ('spaceloop.go', "\t\tif m := slices.Max(past); m > floor {", "\t\tif m := slices.Max(past); m > 0 {", ['go:TestSpaceDefaultIsFloor']),
+    'sl_measure_below_default': ('spaceloop.go', "\tif len(past) != 0 && slices.Max(past) > floor {", "\tif len(past) != 0 && slices.Max(past) > 0 {", ['go:TestSpaceDefaultIsFloor']),
     'sl_no_delegation_tempfail': ('daemon.go', "\t\treply(controlReply{Exit: exitConfig, Error: err.Error()})", "\t\treply(controlReply{Exit: exitTempfail, Error: err.Error()})",
                                   ['spaceloop_no_delegation']),
     # E: the reaper journal is written into preallocated spares (class Reserve); without them, at 0 bytes free it cannot be.
@@ -614,7 +614,7 @@ MUTANTS = {
     # R4/I5: journal-points is the export of the kill hooks in the source; R1 counts effective calls.
     'jp_point_unexported': ('journalpoints.go', '"gc-record", "gc-object")', '"gc-object")', ['r4_journal_points_exported']),
     'jp_hook_renamed': ('worktree.py', "self.kill_point('dedup-link')", "self.kill_point('dedup-linked')", ['r4_journal_points_exported']),
-    'r1_fixture_shrunk': ('integration_test.py', "key=lambda p: -len(p.parts))", "key=lambda p: -len(p.parts))[:8]", ['r1_r2_mount_cannot_harm']),
+    'r1_fixture_shrunk': ('integration_test.py', "if p.name != '.git'), key=lambda p: -len(p.parts))", "if p.name != '.git'), key=lambda p: -len(p.parts))[:8]", ['r1_r2_mount_cannot_harm']),
     # Slice names (red-team finding 7): worktree names validated at entry.
     'names_reserved_parts': ('worktree.py', "RESERVED_NAME_PARTS = ('.orphan-', '.reaping', '.rechain')", "RESERVED_NAME_PARTS = ()", ['review_names']),
     'names_json_suffix': ('worktree.py', "RESERVED_NAME_SUFFIXES = ('.json',)", "RESERVED_NAME_SUFFIXES = ()", ['review_names']),
