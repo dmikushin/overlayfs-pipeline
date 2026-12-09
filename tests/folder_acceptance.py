@@ -337,8 +337,22 @@ def s1(e):
             jobs = json.loads(st.stdout).get("space", {}).get("jobs") or []
         except ValueError:
             return "unparsable: " + st.stdout[-200:] + st.stderr[-200:]
-        return [(j["Kind"], j["Key"], j["Booked"]) for j in jobs if j["Kind"] == "folder"]
-    check("s1_cap_booked_at_create", booking() == [("folder", fid, 8388608)], str(booking()))
+        return sorted((j["Kind"], j["Key"], j["Booked"], j["Basis"]) for j in jobs if j["Kind"] == "folder")
+    # Ruling F5: a folder holds two bookings of its cap, the upper's ("folder cap", made by the create's
+    # admission) and its shadow repository's ("folder shadow cap", made by the folder pass the create
+    # kicks); each is booked once (syncFolders skips a folder whose shadow booking exists).
+    both = [("folder", fid, 8388608, "folder cap"), ("folder", fid, 8388608, "folder shadow cap")]
+    def booked_both():
+        b = booking()
+        for _ in range(60):
+            if b == both:
+                break
+            e.bs("folder", "status", fid, check_rc=False)  # kicks the pass
+            time.sleep(1)
+            b = booking()
+        return b
+    b = booked_both()
+    check("s1_cap_booked_at_create", b == both, str(b))
     # A restart of the service does not kill the folder (its daemon is in its own unit).
     pid = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     e.root("systemctl", "restart", e.daemon_unit)
@@ -347,7 +361,8 @@ def s1(e):
     pid2 = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     r = e.sandbox(f, "cat newfile", check_rc=False)
     check("s1_service_restart_keeps_folder", pid == pid2 and pid != "0" and r.stdout.strip() == "hello", "pid %s -> %s read=%r" % (pid, pid2, r.stdout.strip()))
-    check("s1_cap_booked_after_restart", booking() == [("folder", fid, 8388608)], str(booking()))
+    b = booked_both()
+    check("s1_cap_booked_after_restart", b == both, str(b))
     # A login session of the service user that ends (a logout) leaves the lingering manager and
     # the folder unit alone.
     sess = e.root("systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=" + SVC, "-p", "PAMName=login",
