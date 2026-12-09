@@ -12026,11 +12026,13 @@ def review_r4_daemon_kill_points(tmp):
         (f.p.state / 'admissions').write_text('7\n')  # a store loss would remove it
         (f.p.state / 'store-id').unlink()
         (f.p.backend / '.store-id').unlink()
+        losses = f.p.state / 'store-losses.jsonl'  # the append-only loss journal (R7, 4cf2218; it replaced store-lost-at)
+        losses_before = losses.read_text() if losses.exists() else ''
         proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_KILL_AT=point),
                               capture_output=True, text=True, timeout=60)
         assert proc.returncode == -9, (point, proc.returncode, proc.stderr[-300:])
         restart_daemon(f)
-        assert not (f.p.state / 'store-lost-at').exists(), f'{point}: a killed store id write was taken for a store loss'
+        assert (losses.read_text() if losses.exists() else '') == losses_before, (f'{point}: a killed store id write was taken for a store loss', losses.read_text())
         assert (f.p.state / 'admissions').read_text() == '7\n', f'{point}: state reset as for a store loss'
         assert (f.p.state / 'store-id').read_text() == (f.p.backend / '.store-id').read_text() != '', point
         assert not (f.p.state / 'store-id.pending').exists(), point
