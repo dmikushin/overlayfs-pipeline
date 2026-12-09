@@ -12263,6 +12263,76 @@ def r4_archive_kill_points(tmp):
     f.d.stop()
 
 
+def r4n_kill_at_barrier(f, args, name, phase, env=None):
+    """Run `worktree ARGS` and SIGKILL its client process (the pid the test
+    barrier NAME.PHASE records) once it is there: a kill inside a function
+    that has no journal point of its own. Returns the command's exit code."""
+    barrier = f.tmp / f'barrier-{phase}-{time.monotonic_ns()}'
+    barrier.mkdir()
+    proc = subprocess.Popen([f.bs, 'worktree', *args], env={**f.wenv, **(env or {}), 'WT_TEST_REAP_BARRIER': str(barrier)},
+                            cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    reached = barrier / f'{name}.{phase}.reached'
+
+    def there():
+        # Every other barrier on the way is released at once.
+        for other in barrier.glob('*.reached'):
+            if other != reached:
+                other.with_suffix('.release').touch()
+        return (reached.exists() and reached.read_text().strip()) or proc.poll() is not None
+    try:
+        wait_for(there, f'{args}: never reached {phase}', 120)
+    except BaseException:
+        proc.kill()  # our own child: never left waiting at a barrier
+        proc.communicate()
+        raise
+    assert proc.poll() is None, (args, phase, proc.returncode, proc.stderr.read()[-600:])
+    os.kill(int(reached.read_text()), signal.SIGKILL)
+    proc.communicate()
+    return proc.returncode
+
+
+@scenario
+def r4_none_import_kills(tmp):
+    """R4 (slice r4-none): the import killed inside write_layer (its .tmp written, not renamed) and inside stage_and_verify (its .verify mount standing) is rolled back by recover with no .verify mount or directory left, and imports again; the unimport killed inside new_upper_changed (its .frozen mount standing) is finished by recover, which detaches the leftover mount first, leaving no .frozen."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        for phase in ('layer-tmp-written', 'import-verify-mounted'):
+            n = 'k-' + phase
+            m = legacy_m(f, legacy, n, files={'work.txt': f'work {phase}\n'})
+            before = view_and_git(m)
+            rc = r4n_kill_at_barrier(f, ['import', str(m), '--wt-config', str(cfg)], n, phase)
+            assert rc != 0 and journal_phase(f, n) == 'preparing', (phase, rc, journal_phase(f, n))
+            verify = f.uppers / f'{n}.verify'
+            if phase == 'import-verify-mounted':
+                assert Client_mount_state(verify) == 'mounted', phase
+            else:
+                assert (f.uppers / f'{n}.import/layer.tar.tmp').exists(), phase
+            r = f.wt('recover', n, check=False)
+            assert r.returncode == 0 and journal_phase(f, n) == 'rolled-back', (phase, r.returncode, r.stderr[-400:])
+            assert Client_mount_state(verify) == 'absent' and not verify.exists(), phase
+            assert Client_mount_state(m) == 'mounted' and view_and_git(m) == before, phase
+            f.wt('import', str(m), '--wt-config', str(cfg))
+            assert view_and_git(m) == before and journal_phase(f, n) == 'committed', phase
+            assert not (f.uppers / f'{n}.import/layer.tar.tmp').exists(), phase
+            print(f'PASS: import killed at {phase}: recover rolled it back with no .verify left; it imports again', flush=True)
+        n = 'k-unimport'
+        m = legacy_m(f, legacy, n, files={'work.txt': 'work unimport\n'})
+        before = view_and_git(m)
+        f.wt('import', str(m), '--wt-config', str(cfg))
+        frozen = f.uppers / f'{n}.frozen'
+        rc = r4n_kill_at_barrier(f, ['unimport', n], n, 'unimport-frozen-mounted')
+        assert rc != 0 and journal_phase(f, n) == 'unimport-frozen' and Client_mount_state(frozen) == 'mounted', \
+            (rc, journal_phase(f, n), Client_mount_state(frozen))
+        r = f.wt('recover', n, check=False)
+        assert r.returncode == 0 and journal_phase(f, n) == 'unimported', (r.returncode, r.stdout[-400:], r.stderr[-400:])
+        assert Client_mount_state(frozen) == 'absent' and not frozen.exists(), 'a .frozen mount or directory is left'
+        assert Client_mount_state(m) == 'mounted' and view_and_git(m) == before
+        print('PASS: unimport killed with its .frozen mount standing: recover detached it and finished the unimport', flush=True)
+    finally:
+        f.finish()
+
+
 @scenario
 def review_r4_store_kill_points(tmp):
     """R4: the daemon's control socket, sweep, remove, builds, the publication queue and single-file records killed at each

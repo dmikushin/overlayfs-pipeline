@@ -131,7 +131,7 @@ worktree.py:Client.import_txn	overwrite,rmtree,unlink	journal
 worktree.py:Client.keep_old_lower	rename,rmtree	idempotent:worktree.py:Client.recover_import (expose -> commit reruns it after phase mounted; it removes its own old-lower.tmp first, the rename is last; tests/r4_none_unit.py test_keep_old_lower)
 worktree.py:Client.mount_legacy	overwrite,rename	idempotent:worktree.py:Client.recover_import (recover_unimport/rollback rerun it; a rerun after a kill between the copy's rename and its .complete marker now writes the marker; tests/r4_none_unit.py test_mount_legacy, fails on afdf608)
 worktree.py:Client.move_stray	overwrite,rename,rmtree,unlink	idempotent:worktree.py:Client.settle_stray
-worktree.py:Client.new_upper_changed	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.new_upper_changed	unlink	idempotent:worktree.py:Client.recover_unimport (unimport_finish reruns it; it detaches a .frozen mount a killed run left before mounting; r4_none_import_kills at unimport-frozen-mounted, fails without the detach)
 worktree.py:Client.phase	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Client.rechain	overwrite,unlink	journal
 worktree.py:Client.reclaim	overwrite,rmtree	journal
@@ -148,7 +148,7 @@ worktree.py:Client.settle_rechain	overwrite,unlink	journal
 worktree.py:Client.settle_remove	unlink	journal
 worktree.py:Client.settle_stray	rename,rmtree,unlink	idempotent:worktree.py:Client.settle_name
 worktree.py:Client.settle_undelete	unlink	idempotent:worktree.py:Client.settle_name
-worktree.py:Client.stage_and_verify	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.stage_and_verify	unlink	idempotent:worktree.py:Client.recover_import (rollback detaches and removes .verify; r4_none_import_kills at import-verify-mounted)
 worktree.py:Client.sweep_selftests	rmtree	idempotent:worktree.py:Client.sweep_selftests (every reaper and watcher pass)
 worktree.py:Client.sweep_uppers	unlink	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass)
 worktree.py:Client.sync_engine_refs	overwrite,unlink	idempotent:worktree.py:Client.sweep_uppers
@@ -162,7 +162,7 @@ worktree.py:Client.undo_create	rmtree,unlink,unregister	journal
 worktree.py:Client.unimport_finish	overwrite,rename,unregister	journal
 worktree.py:Client.unregister	rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
 worktree.py:Client.unregister_lost	unregister	idempotent:worktree.py:Client.unregister_lost (full reaper)
-worktree.py:Client.write_layer	rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.write_layer	rename	idempotent:worktree.py:Client.recover_import (a kill in phase preparing is rolled back; the reimport removes the staging dir with layer.tar.tmp, and its rerun truncates the .tmp; r4_none_import_kills at layer-tmp-written)
 worktree.py:Client.write_meta	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Reserve.write	rename	idempotent:worktree.py:Chain.op_gc
 worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers

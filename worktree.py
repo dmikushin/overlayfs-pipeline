@@ -7166,6 +7166,7 @@ class Client:
                             self.tar_add(tar, full, os.path.relpath(full, wt))
         with open(path + '.tmp', 'rb') as f:
             os.fsync(f.fileno())
+        test_barrier(os.path.basename(os.path.dirname(path)).removesuffix('.import'), 'layer-tmp-written')
         os.rename(path + '.tmp', path)
 
     @staticmethod
@@ -7705,6 +7706,7 @@ class Client:
         tmp = upper_dir + '.verify'
         os.makedirs(tmp, exist_ok=True)
         self.mount(tmp, j['lowers'], upper_dir)
+        test_barrier(j['name'], 'import-verify-mounted')
         try:
             diff = self.compare_views(view_manifest, self.manifest(tmp, content=False), self.upper_served(upper))
         finally:
@@ -7742,9 +7744,14 @@ class Client:
                for p, v in json.load(open(os.path.join(staging, 'manifest.json'))).items()}
         upper = os.path.join(self.upper_dir(j['name']), 'upper')
         at = self.upper_dir(j['name']) + '.frozen'
+        # A run killed while its read-only mount stood left it (R4, slice
+        # r4-none): detached first, so the rerun never stacks a second one.
+        if self.mount_state(at) != 'absent':
+            self.detach_and_wait(at)
         os.makedirs(at, exist_ok=True)
         run_fuse(self.fuse_selftest(), [upper] + j['lowers'], None, None, at, os.path.join(staging, 'frozen.log'),
                  threads=FUSE_THREADS)
+        test_barrier(j['name'], 'unimport-frozen-mounted')
         try:
             return self.compare_views(ref, self.manifest(at), self.upper_served(upper))
         finally:
@@ -8184,7 +8191,8 @@ def test_barrier(name, phase):
     barrier = os.environ.get('WT_TEST_REAP_BARRIER')
     if not barrier:
         return
-    open(os.path.join(barrier, f'{name}.{phase}.reached'), 'w').close()
+    with open(os.path.join(barrier, f'{name}.{phase}.reached'), 'w') as f:
+        f.write(f'{os.getpid()}\n')  # the test may SIGKILL exactly this process
     while not os.path.exists(os.path.join(barrier, f'{name}.{phase}.release')):
         time.sleep(0.05)
 
