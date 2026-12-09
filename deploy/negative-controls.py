@@ -217,7 +217,7 @@ MUTANTS = {
     'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
     'sweep_unbounded': ('gc.go', '\tbound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second\n', '\tbound := time.Hour\n', ['review_y3_sweep_bound']),
-    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['review_z1_commit_paths_workdirs']),
+    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tkillPoint("vfolder-ran")\n', '\tkillPoint("vfolder-ran")\n', ['review_z1_commit_paths_workdirs']),
     # Round 9.
     'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
     'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list"',
@@ -349,9 +349,9 @@ MUTANTS = {
     # exec -commit review round 1 (E2-E5, L1).
     'e3_exec_dir_shared': ('project.go', 'func execDir(cfg *Config) string { return filepath.Join(cfg.State, "exec") }', 'func execDir(cfg *Config) string { return filepath.Join(cfg.Projects, "exec") }', ['exec_commit_private']),
     'e3_exec_dir_exposed_to_all': ('isolation.go', '\t\tif dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {\n\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})\n\t\t}', '\t\tiso.Exposes = append(iso.Exposes, cover{Dir: filepath.Join(c.State, "exec")})', ['exec_commit_private']),
-    'e2_no_start_sweep': ('daemon.go', '\tsweepExecDirs(cfg)\n\trecoveryPass(ctx, cfg)\n\tgo func() {', '\trecoveryPass(ctx, cfg)\n\tgo func() {', ['exec_commit_private']),
+    'e2_no_start_sweep': ('daemon.go', '\tsweepExecDirs(cfg)\n\trecoveryPass(ctx, cfg)\n\tagentChannelsPtr.Load().sync()\n\tgo func() {', '\trecoveryPass(ctx, cfg)\n\tagentChannelsPtr.Load().sync()\n\tgo func() {', ['exec_commit_private']),
     'e4_shared_mirrors': ('project.go', '\tprivate.modulesOverride = filepath.Join(dir, "modules")\n', '', ['exec_commit_submodules_private']),
-    'e5_cache_recursive': ('isolation.go', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true})', ['exec_commit_cache_mounts']),
+    'e5_cache_recursive': ('isolation.go', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: shared, Single: true, Private: !shared})', '\t\t\tiso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: shared, Private: !shared})', ['exec_commit_cache_mounts']),
     'e5_no_cover': ('isolation.go', '\t\t\t\terr = coverSubmounts(target)\n', '', ['exec_commit_cache_mounts']),
     'l1_gc_allowed': ('overlay-land.sh', 'export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gc.auto GIT_CONFIG_VALUE_0=0 GIT_CONFIG_KEY_1=maintenance.auto GIT_CONFIG_VALUE_1=false\n', '', ['snapshot_git_borrows_and_never_gcs']),
     'l1_seed_not_borrowing': ('overlay-land.sh', '        grep -qxF "$OVERLAY_LAND_REPO/objects" "$alt" 2>/dev/null || echo "$OVERLAY_LAND_REPO/objects" >> "$alt"\n        git fetch -q', '        git fetch -q', ['snapshot_git_borrows_and_never_gcs']),
