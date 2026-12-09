@@ -36,7 +36,11 @@ MUTANTS = {
                           ["--only", "s2"], "s2_shape_content"),
     "index_is_t": ("folder_rechain.py", 'g("read-tree", p["index_tree"])', 'g("read-tree", p["T_tree"])',
                    ["--only", "s2"], "s2_shape_status_kept"),
-    "ledger_not_dropped": ("daemon.go", "theLedger.dropFolder(flags[\"id\"])", "_ = flags",
+    # Both paths that free a released folder's booking: the explicit drop on release, and the folder pass
+    # (S5) that runs after every folder request and drops the booking of a folder whose record is gone.
+    "ledger_not_dropped": ([("daemon.go", "theLedger.dropFolder(flags[\"id\"])", "_ = flags"),
+                            ("spaceloop.go", "\t\tn, ok := charged[j.key]\n\t\tif !ok {\n\t\t\tdelete(l.live, k)\n",
+                             "\t\tn, ok := charged[j.key]\n\t\tif !ok {\n")], None, None,
                            ["--only", "s1"], "s1_cap_unbooked_at_release"),
     "no_recovery": ("journal.go", "\trecoverFolders(ctx, cfg)\n", "", ["--only", "kill"], "kill_folder-planned"),
     "no_rollback": ("folder.go", "	cause := fmt.Errorf(\"folder %s: rechain onto %s interrupted before its plan\", id, j.Base)\n",
@@ -101,7 +105,7 @@ def main():
     held = 0
     for name in names:
         f, old, new, args, target = MUTANTS[name]
-        edits = [(f, old, new)]
+        edits = list(f) if isinstance(f, list) else [(f, old, new)]  # a list: several edits in one mutant
         if args[-1] == "s2":
             edits.insert(0, NOCAP)
         src = os.path.join(WORK, name)
