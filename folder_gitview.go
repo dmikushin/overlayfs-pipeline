@@ -513,10 +513,14 @@ func ensureShadowRepo(r *folderRecord) error {
 	if fileExists(repo) {
 		return nil
 	}
-	tmp := repo + ".tmp"
+	// A temporary name of this process: a request and a job may create the
+	// repository at once (measured: the mutant run of shadow_without_stash
+	// failed a land with "rename ... rp-landed.git.tmp ...: file exists").
+	tmp := fmt.Sprintf("%s.tmp-%d", repo, os.Getpid())
 	if err := os.RemoveAll(tmp); err != nil {
 		return err
 	}
+	defer os.RemoveAll(tmp)
 	if err := os.MkdirAll(filepath.Dir(repo), 0700); err != nil {
 		return err
 	}
@@ -532,5 +536,8 @@ func ensureShadowRepo(r *folderRecord) error {
 	if err := os.Chmod(tmp, 0700); err != nil {
 		return err
 	}
-	return os.Rename(tmp, repo)
+	if err := os.Rename(tmp, repo); err != nil && !fileExists(repo) {
+		return err
+	}
+	return nil // made here, or by the other creator first
 }
