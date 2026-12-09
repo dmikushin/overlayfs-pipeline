@@ -247,9 +247,11 @@ func TestAsyncWriterLineBound(t *testing.T) {
 	var out bytes.Buffer
 	w := newAsyncWriter("test", &out, 1<<20)
 	w.setLineMax(bound)
-	// A queue deep enough to keep every write: nothing is dropped, so every
-	// cut line reaches the output directly.
-	w.queue = make(chan []byte, 1<<20)
+	// The queue depth 1<<20 given to newAsyncWriter keeps every write:
+	// nothing is dropped, so every cut line reaches the output directly.
+	// (Never replace w.queue here: the writer goroutine ranges the channel
+	// it was started with, so flush would close a channel nobody reads and
+	// wait on done forever.)
 	stop := make(chan struct{})
 	sampled := make(chan int, 1)
 	var sampleWG sync.WaitGroup
@@ -275,7 +277,7 @@ func TestAsyncWriterLineBound(t *testing.T) {
 	total := int64(64 << 20) // 64 MiB without a newline (fast; the bound is what matters)
 	piece := make([]byte, chunk)
 	for i := range piece {
-		piece[i] = byte(i)
+		piece[i] = 'a' + byte(i%26) // no '\n': the stream is one endless line
 	}
 	for off := int64(0); off < total; off += chunk {
 		if _, err := w.Write(piece); err != nil {
@@ -324,7 +326,7 @@ func TestAsyncWriterLineBound(t *testing.T) {
 		if !bytes.HasSuffix(firstCut, marker) {
 			t.Fatalf("first flushed line does not end in the truncation marker %q", marker)
 		}
-		if !bytes.Equal(firstCut[:bound], bytes.Repeat(piece, chunk/len(piece))[:bound]) {
+		if !bytes.Equal(firstCut[:bound], bytes.Repeat(piece, bound/chunk)) {
 			t.Fatal("first flushed line's payload is not the stream's first bound bytes")
 		}
 	}
@@ -882,5 +884,41 @@ func TestRestoreTimeoutDefault(t *testing.T) {
 	c.RestoreTimeoutSeconds = -1
 	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "restore_timeout_seconds") {
 		t.Errorf("restore_timeout_seconds -1: got %v, want a refusal naming the key", err)
+	}
+}
+
+// slice-linebuf: the writer's output is the stream itself, in order, with the
+// truncation marker inserted where a line reached the bound and went on; a
+// line of exactly the bound is not cut, and no byte is dropped or repeated,
+// whatever the write sizes.
+func TestAsyncWriterLineBoundOutputOrder(t *testing.T) {
+	const bound = 8
+	in := "aaaaaaaabbbbbbbbcccc\nbb\n12345678\n\nxyz"
+	m := string(lineTruncationMarker(bound))
+	want := "aaaaaaaa" + m + "bbbbbbbb" + m + "cccc\nbb\n12345678\n\nxyz"
+	for _, size := range []int{1, 2, 3, 5, 8, 9, len(in)} {
+		var out bytes.Buffer
+		w := newAsyncWriter("test", &out, 1<<10)
+		w.setLineMax(bound)
+		for off := 0; off < len(in); off += size {
+			if _, err := w.Write([]byte(in[off:min(off+size, len(in))])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.mu.Lock()
+		cut := 0
+		for _, line := range w.decisive {
+			if cutLine(line) {
+				cut++
+			}
+		}
+		w.mu.Unlock()
+		w.flush()
+		if out.String() != want {
+			t.Fatalf("write size %d: output %q, want %q", size, out.String(), want)
+		}
+		if cut != 2 {
+			t.Fatalf("write size %d: %d cut lines kept as decisive, want 2", size, cut)
+		}
 	}
 }
