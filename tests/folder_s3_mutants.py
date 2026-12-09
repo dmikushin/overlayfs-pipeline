@@ -32,9 +32,10 @@ MUTANTS = {
                           MAIN, "s3_config_hooks_ro_binds_in_sandbox"),
     "no_peer_check": ([("folder_agent.go", "if int(cred.Uid) != r.OwnerUID {", "if false {")], MAIN, "s3_peer_check_refuses_non_owner"),
     "proxy_forwards_all": ([("folder_agent.go", "	if !slices.Contains(agentChannelOps, op) {\n", "	if false {\n"),
-                            # agentTranslate's last refusal (agentTranslateNoPack ends with the same line).
-                            ("folder_agent.go", '		return []string{"explain", key}, nil, nil\n	}\n	return nil, nil, agentRefusal(id, "%q is not allowed", op)\n',
-                             '		return []string{"explain", key}, nil, nil\n	}\n	return argv, nil, nil\n')],
+                            # agentTranslateNoPack's last refusal: an op without a pack (`down`) ends there since
+                            # 170d1f4 split agentTranslate; agentTranslate ends with the same line, hence the context.
+                            ("folder_agent.go", '-op", "undelete", "-id", id}, args...), nil, nil\n	}\n	return nil, nil, agentRefusal(id, "%q is not allowed", op)\n',
+                             '-op", "undelete", "-id", id}, args...), nil, nil\n	}\n	return append([]string{op}, args...), nil, nil\n')],
                            MAIN, "s3_refused_down"),
     "land_any_commit": ([("folder_agent.go", "		if err := inRepo(oid); err != nil {\n			return nil, nil, err\n		}\n		if op == \"measure\"",
                           "		if op == \"measure\"")],
