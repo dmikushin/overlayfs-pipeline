@@ -7082,11 +7082,14 @@ def review3_mtime_make(tmp):
         # checkout does): the chain's stamp is older, so it stays in the upper.
         time.sleep(1.1)
         (m1 / 'a/b/f2.cpp').write_text((m1 / 'a/b/f2.cpp').read_text())
+        # The base's mode: only the mtime pin (not a mode change) keeps them in the upper.
+        for p in ('a/b/f1.cpp', 'a/b/f2.cpp'):
+            os.chmod(m1 / p, 0o644)
         before = {p: os.lstat(m1 / p).st_mtime_ns for p in ('a/b/f1.cpp', 'a/b/f2.cpp', 'top.txt')}
         rec = import_recs(f.wt('import', str(m1), '--wt-config', str(cfg)))['w-m1-src']
         # Only rewritten files are kept in the upper for their mtime: layer
         # files carry their commit's time, not an old fixed date.
-        assert rec['pinned_mtime'] <= 2, rec  # f2.cpp, and f1.cpp if committed in the second it was edited
+        assert 1 <= rec['pinned_mtime'] <= 2, rec  # f2.cpp, and f1.cpp if committed in the second it was edited
         after = {p: os.lstat(m1 / p).st_mtime_ns for p in before}
         assert all(after[p] >= before[p] for p in before), (before, after)
         assert subprocess.run(['make', '-q', '-C', str(m1)], capture_output=True).returncode == 1, 'make takes out.o as up to date'
