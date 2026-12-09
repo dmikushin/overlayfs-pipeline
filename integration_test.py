@@ -10736,6 +10736,17 @@ def review_names_orphan_discard(tmp):
         for args in (('recover', live), ('remount', live), ('undelete', live)):
             r = f.wt(*args, check=False)
             assert r.returncode != 0 and f'invalid worktree name {live!r}' in r.stdout + r.stderr, (args, r.stdout[-300:], r.stderr[-300:])
+        # Its meta damaged and its FUSE daemon dead: no daemon names the upper
+        # any more, so only the stale mountpoint shows it is a worktree.
+        pid = fuse_pid(f.path(live))
+        assert pid, 'no FUSE daemon of the live worktree'
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: not os.path.exists(f'/proc/{pid}'), 'the killed FUSE daemon did not exit', 10)
+        meta.write_text('{')
+        r = f.wt('orphan-discard', live, check=False)
+        assert r.returncode != 0 and 'mounted' in r.stderr and (f.uppers / live / 'upper').is_dir(), (r.returncode, r.stderr[-400:])
+        meta.write_text(saved)
+        print(f'PASS: orphan-discard of {live} with a dead mount (meta unreadable) refused: {r.stderr.strip().splitlines()[-1]}', flush=True)
         f.wt('remove', live, '--discard', '--legacy-name')
         assert live not in {e['name'] for e in f.chain('list')} and not (f.uppers / live).exists()
         print(f'PASS: recover/remount/undelete refuse {live}; remove --legacy-name removes it', flush=True)
