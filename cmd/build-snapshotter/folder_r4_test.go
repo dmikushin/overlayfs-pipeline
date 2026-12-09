@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // deadPid: the pid of a process that has exited.
@@ -266,5 +267,24 @@ func TestTruncatedClientHeadIsDropped(t *testing.T) {
 	}
 	if got := heldCommits(git, []string{head}); len(got) != 1 {
 		t.Errorf("whole head dropped: %v", got)
+	}
+}
+
+// writeAtomic killed before its rename in the folders' state directory
+// (saveFolder, saveJournal, saveCreateJournal, saveRestoreJournal,
+// removeFolder's journal) leaves .<name>-<digits>; sweepAtomicTemps removes
+// it. Fails on e540750 (the directory was not swept).
+func TestSweepAtomicTempsCoversFolderState(t *testing.T) {
+	d := t.TempDir()
+	cfg := &Config{State: filepath.Join(d, "state"), Root: filepath.Join(d, "root")}
+	temp := filepath.Join(cfg.folderStateDir(), ".f1.json-123456789")
+	mkfile(t, temp, "{")
+	old := time.Now().Add(-2 * atomicTempAge)
+	if err := os.Chtimes(temp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sweepAtomicTemps(cfg)
+	if fileExists(temp) {
+		t.Errorf("%s stayed", temp)
 	}
 }
