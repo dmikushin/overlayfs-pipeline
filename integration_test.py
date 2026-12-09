@@ -8757,7 +8757,9 @@ def worktree_reaper_timer(tmp):
         shutil.rmtree(f.uppers / 'stash/trash')  # what git stash replaced: only the stash may keep it
         (f.uppers / 'stash/trash').mkdir()
         f.wt('create', 'held')
-        holder = subprocess.Popen(['sleep', '120'], cwd=f.path('held'))
+        # Held until the finally below: the scenario outlives any fixed
+        # lifetime (217 s measured; a 120 s holder exited and 'held' was reaped).
+        holder = subprocess.Popen(['sleep', 'infinity'], cwd=f.path('held'))
         f.wt('create', 'lost')
         (f.path('lost') / 'wip.txt').write_text('work\n')  # work: after the remount it stays
         subprocess.run(['fusermount3', '-u', '-z', str(f.path('lost'))], check=True)
