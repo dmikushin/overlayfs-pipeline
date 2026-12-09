@@ -34,6 +34,11 @@ type Config struct {
 	PreviousLogFile string `json:"previous_log_file,omitempty"`
 	LogMaxBytes     int64  `json:"log_max_bytes"`
 	LogKeep         int    `json:"log_keep"`
+	// MigrationsLogMaxBytes bounds <state>/format_migrations.log (B6, slice
+	// b6-gaps): past it the journal is rotated to format_migrations.log.1
+	// (one generation kept) by identity.go:journalFormat, so a migration step
+	// that keeps failing cannot grow it without bound. 0: 1 MiB.
+	MigrationsLogMaxBytes int64 `json:"migrations_log_max_bytes,omitempty"`
 	// VerifyLogMaxBytes bounds the output kept for each rejected candidate
 	// (its last bytes; 0: 1 MiB); VerifyLogKeep is how many rejection logs a
 	// project keeps (0: 20).
@@ -217,6 +222,14 @@ func (c *Config) verifyLogMaxBytes() int64 {
 	return 1 << 20
 }
 
+// migrationsLogMaxBytes is the bound of <state>/format_migrations.log (0: 1 MiB).
+func (c *Config) migrationsLogMaxBytes() int64 {
+	if c.MigrationsLogMaxBytes > 0 {
+		return c.MigrationsLogMaxBytes
+	}
+	return 1 << 20
+}
+
 func (c *Config) verifyLogKeep() int {
 	if c.VerifyLogKeep > 0 {
 		return c.VerifyLogKeep
@@ -392,6 +405,9 @@ func (c *Config) validate() error {
 	if c.LogKeep < 1 {
 		problems = append(problems, "log_keep must be at least 1")
 	}
+	if c.MigrationsLogMaxBytes < 0 {
+		problems = append(problems, "migrations_log_max_bytes must not be negative (0: default)")
+	}
 	if c.CheckpointDepth < 2 {
 		problems = append(problems, "checkpoint_depth must be at least 2")
 	}
@@ -480,6 +496,7 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
+	flags.Int64Var(&cfg.MigrationsLogMaxBytes, "migrations-log-max-bytes", 0, "bound of <state>/format_migrations.log (0: 1 MiB)")
 	flags.Int64Var(&cfg.VerifyLogMaxBytes, "verify-log-max-bytes", 0, "bytes of output kept per rejected candidate (0: 1 MiB)")
 	flags.IntVar(&cfg.VerifyLogKeep, "verify-log-keep", 0, "rejection logs kept per project (0: 20)")
 	flags.Int64Var(&cfg.LineMaxBytes, "line-max-bytes", 0, "bound of one pending output line held in memory while a child prints without newlines (0: 1 MiB)")

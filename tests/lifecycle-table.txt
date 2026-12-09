@@ -12,9 +12,8 @@
 #   uppers/<name>.import/ after confirm+reclaim (layer.tar, manifest.json kept), uppers/<name>.stray-*,
 #   uppers/<name>.unimported-* [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
 #   Chain.drop_trash_bytes, and the gc sweep Chain.sweep_trash_bytes; see the row], state/format_migrations.log
-#   (identity.go:journalFormat appends started/done/failed lines per
-#   migration step at every attempt; a step that keeps failing adds lines at every daemon start; never rotated or
-#   removed), projects/*.git/objects/incoming-* after a kill
+#   [b6-gaps resolved: capped at migrations_log_max_bytes by identity.go:journalFormat, one generation kept; see the
+#   row], projects/*.git/objects/incoming-* after a kill
 #   (project.go:receiveObjectsFrom; inventory row `none:`), state/.fs-read-write-probe (fsread.go, main.go:dispatch:
 #   test hook FS_READ_WRITE_PROBE of a testhooks build only; never removed), run-control/.control.sock.handover-<digits>
 #   (ops.go:writeAtomic temporary of daemon.go:daemon's handover record: removed by writeAtomic's defer, but a kill
@@ -78,6 +77,8 @@ state/exec/*/exec-*	project.go:execCandidate	one exec -commit request	removed wi
 state/exec/*/exec-*/**	project.go:execCandidate (private repository and mirrors, git)	one exec -commit request	removed with its lease (same reclaim)
 state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
 state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
+state/format_migrations.log	identity.go:journalFormat	pipeline lifetime (one line per migration attempt)	rotated at migrations_log_max_bytes (0: 1 MiB) into format_migrations.log.1 by identity.go:journalFormat (one generation kept, like rotate_log caps the other logs)
+state/format_migrations.log.1	identity.go:journalFormat (rotation)	one generation	replaced at the next rotation
 state/daemon.json	identity.go:writeDaemonRecord	pipeline lifetime	overwrite (one file)
 state/boot-id	storeloss.go:resetBoot	pipeline lifetime	overwrite (one file)
 state/.reserve	reserve.go:fillReserve	pipeline lifetime	directory of fixed size
