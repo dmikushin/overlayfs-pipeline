@@ -57,7 +57,7 @@ ops.go:openRotatingPath	rename,unlink	journal
 ops.go:writeAtomic	overwrite,rename,unlink	journal
 project.go:Close	unlink	idempotent:project.go:upLock (marker overwritten at the next up; one per project)
 project.go:execCandidate	rmtree,unlink	idempotent:project.go:sweepExecDirs
-project.go:initBorrowing	overwrite	none:non-atomic os.WriteFile of objects/info/alternates; recovery not established
+project.go:initBorrowing	overwrite	idempotent:project.go:sweepExecDirs (every repository it creates is inside a leased exec -commit directory, removed whole once the lease is free; daemon start and every reap interval; TestSweepExecDirsAfterKilledInitBorrowing)
 project.go:prepared	unlink	none:kill between CreateTemp and Remove leaves a spool file in os.TempDir(); no pass
 project.go:receiveObjectsFrom	rename,rmtree	none:kill leaves objects/incoming-* quarantine (reviewer f9d9e240d2ff, G); no pass
 project.go:saveState	overwrite	idempotent:journal.go:sweepAtomicTemps
