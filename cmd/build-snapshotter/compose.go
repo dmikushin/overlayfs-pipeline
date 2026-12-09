@@ -564,6 +564,12 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	}
 	execs.Close()
 	if purge {
+		// The purge removes the folder-private directory (folder
+		// repositories, git views, shadow repositories): refused while a
+		// folder of the project still exists (release it first).
+		if ids := projectFolders(cfg, name); len(ids) > 0 {
+			return unfinished("folders of the project still exist, so nothing was purged", fmt.Errorf("release them first: %s", strings.Join(ids, " ")))
+		}
 		// Journaled: a kill while releasing is finished by the recovery pass.
 		if err := beginRelease(cfg, name); err != nil {
 			return unfinished("journaling the release failed, so nothing was purged", err)
@@ -579,7 +585,7 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		}
 		defer mods.Close()
 		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
-			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock"}
+			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock", cfg.folderPrivate(name)}
 		if p.file.Landing != nil {
 			for _, cache := range p.file.Landing.Caches {
 				paths = append(paths, cache.Path)

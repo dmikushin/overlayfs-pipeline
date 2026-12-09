@@ -482,7 +482,7 @@ func folderTick(ctx context.Context, cfg *Config, only string, asJSON bool) erro
 }
 
 func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any, error) {
-	lock, err := lockFile(cfg, "folder-"+id, unix.LOCK_EX, 0, "folder "+id)
+	lock, err := lockFolderWithin(cfg, id, 0)
 	if err != nil {
 		return map[string]any{"id": id, "busy": err.Error()}, nil
 	}
@@ -645,10 +645,11 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 	}
 	killPoint("folder-remove-store-removed")
 	if r.Repo != "" {
-		for _, dir := range []string{r.shadowRepo(), r.gitView()} {
-			if err := os.RemoveAll(dir); err != nil {
-				return fmt.Errorf("folder %s: remove %s: %w", r.ID, dir, err)
-			}
+		if err := removeShadowRepo(r.shadowRepo()); err != nil {
+			return fmt.Errorf("folder %s: %w", r.ID, err)
+		}
+		if err := os.RemoveAll(r.gitView()); err != nil {
+			return fmt.Errorf("folder %s: remove %s: %w", r.ID, r.gitView(), err)
 		}
 		if err := sweepRequestViews(r, true); err != nil {
 			return err
@@ -666,7 +667,32 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 		return err
 	}
 	killPoint("folder-remove-record-removed")
+	if err := forgetFolder(cfg, r.ID); err != nil {
+		return err
+	}
 	return os.Remove(folderRemovePath(cfg, r.ID))
+}
+
+// removeShadowRepo removes the folder's shadow repository and its objects
+// lock <repo>.objects-lock, holding that lock (lockShadowObjects verifies the
+// inode, so a request waiting on it locks the file now at the path and finds
+// the repository gone). Idempotent: a missing shadows directory is nothing to do.
+func removeShadowRepo(repo string) error {
+	if _, err := os.Stat(filepath.Dir(repo)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	lock, err := lockShadowObjects(repo)
+	if err != nil {
+		return fmt.Errorf("lock %s.objects-lock: %w", repo, err)
+	}
+	defer lock.Close()
+	if err := os.RemoveAll(repo); err != nil {
+		return fmt.Errorf("remove %s: %w", repo, err)
+	}
+	if err := os.Remove(repo + ".objects-lock"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // restoreJournal: <state>/folders/<id>.restore (folderRestoreLost).

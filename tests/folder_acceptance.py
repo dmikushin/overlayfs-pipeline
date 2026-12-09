@@ -104,6 +104,8 @@ class Env:
 
     # ------------------------------------------------------------ setup
     def setup(self):
+        # The plugin socket carries the name integration_test.py's fixture gives it (run/plugin.sock), so the
+        # b6life picture (picture()) names it as tests/lifecycle-table.txt does.
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
         files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py", "folder_gitstate.py", "folder_adopt.py"]
@@ -121,7 +123,7 @@ class Env:
         self.root("install", "-d", "-m", "0700", "-o", AGENT, self.home)
         self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
-                    "-socket", self.svc + "/run/p.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
+                    "-socket", self.svc + "/run/plugin.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
                     "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
                     "-checkpoint-depth", self.a.checkpoint_depth)
@@ -1207,6 +1209,122 @@ def reap(e):
         e.bs("folder", "release", n, check_rc=False)
 
 
+PICTURE_WALKER = r'''
+import json, os, sys
+roots, top = json.loads(sys.argv[1]), sys.argv[2]
+mounts = []
+for line in open("/proc/self/mountinfo"):
+    parts = line.split()
+    target, source = parts[4], parts[parts.index("-") + 2]
+    for name, path in roots.items():
+        for kind, p in (("mount", target), ("mount-from", source)):
+            if p == path or p.startswith(path + "/"):
+                mounts.append((kind, name + p[len(path):], target))
+mounted = {t for _, _, t in mounts}
+files = {}
+for name, path in roots.items():
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if os.path.join(dirpath, d) not in mounted]
+        for n in filenames + dirnames:
+            full = os.path.join(dirpath, n)
+            try:
+                files[name + full[len(path):]] = os.lstat(full).st_size
+            except FileNotFoundError:
+                pass
+print(json.dumps({"paths": files, "mounts": sorted({k + ":" + p for k, p, _ in mounts})}))
+'''
+
+
+def picture(e):
+    """B6 (slice b6-folder): every path below the service's engine roots and the folder roots, and every mount
+    from or onto them, named as tests/lifecycle-table.txt names them: <svc>/{backend,state,view,run,projects} as
+    themselves, the control directory /run/<svc> as run-control, the folders' directory (Config.foldersDir,
+    /run/<svc>-folders) as run-folders. Taken as root: the stores are the service's, mode 0700."""
+    roots = {n: os.path.join(e.svc, n) for n in ("backend", "state", "view", "run", "projects")}
+    roots.update({"run-control": RUN, "run-folders": RUN + "-folders"})
+    return json.loads(e.root("python3", "-c", PICTURE_WALKER, json.dumps(roots), e.X).stdout)
+
+
+def b6life(e):
+    """B6 (slice b6-folder): a folder's whole life with a picture of the engine after each step, for
+    integration_test.py:b6_lifecycle_table: create (mounted), a commit delivered, a land of it, a rechain onto
+    the next landing, a shadow and a daemon tick, a restore after a simulated store loss, the release, and a
+    second folder reaped idle (run with --idle-reap-hours 0.005). Writes the union of the pictures (each path
+    with the first step that saw it) to --picture-out."""
+    seen, mounts = {}, {}
+
+    def snap(step):
+        p = picture(e)
+        for k in p["paths"]:
+            seen.setdefault(k, step)
+        for m in p["mounts"]:
+            mounts.setdefault(m, step)
+        print("b6life: picture after %s: %d paths %d mounts" % (step, len(p["paths"]), len(p["mounts"])), flush=True)
+
+    snap("setup")
+    f = create(e, "--name", "b6a")
+    check("b6life_create_mounted", unit_active(e, "b6a") == "active", unit_active(e, "b6a"))
+    snap("create")
+    # An untracked file stays: it keeps b6a from the idle reaper (it is work) for the whole life.
+    r = e.sandbox(f, "echo keep > keep.txt && echo one > b6.txt && git add b6.txt && git commit -qm b6 && bs agent sync >/dev/null "
+                     "&& git rev-parse HEAD", check_rc=False)
+    check("b6life_commit", r.returncode == 0, r.stdout[-200:] + r.stderr[-300:])
+    snap("commit")
+    r = e.sandbox(f, "bs agent land HEAD", check_rc=False)
+    check("b6life_land", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    snap("land")
+    e.land("k1")
+    r = e.bs("folder", "rechain", "b6a", "--json", check_rc=False)
+    check("b6life_rechain", r.returncode == 0, (r.stdout[-300:] + r.stderr[-400:]).replace("\n", " "))
+    snap("rechain")
+    r = shadow_now(e, "b6a")
+    t = svc_folder(e, "-op", "tick", "-json", check_rc=False)
+    check("b6life_shadow_tick", r.returncode == 0 and t.returncode == 0, r.stderr[-300:] + t.stderr[-300:])
+    snap("shadow")
+    store_loss(e, ["b6a"])
+    views = wait_restored(e, ["b6a"])
+    w = e.sandbox(f, "cat keep.txt b6.txt", check_rc=False)
+    check("b6life_restored", bool((views.get("b6a") or {}).get("restored")) and w.stdout.split() == ["keep", "one"],
+          "%s %r" % (json.dumps(views.get("b6a"))[:300], w.stdout + w.stderr[-200:]))
+    snap("restore")
+    g = create(e, "--name", "b6b")
+    r = e.bs("folder", "release", "b6a", check_rc=False)
+    check("b6life_release", r.returncode == 0 and "b6a" not in ls_views(e), r.stderr[-300:])
+    snap("release")
+    reaped = []
+    for _ in range(90):
+        svc_folder(e, "-op", "tick", "-json", check_rc=False)
+        reaped = [x.get("folder") for x in audit_lines(e, "folder reaped")]
+        if "b6b" in reaped and "b6b" not in ls_views(e):
+            break
+        time.sleep(1)
+    check("b6life_reaped", "b6b" in reaped and "b6b" not in ls_views(e) and g["id"] == "b6b", str(reaped))
+    snap("reap")
+    final = picture(e)
+    # Slice b6-leaks: nothing named by a released or reaped folder's id outlives it (its request list
+    # state/folders/<id>.requests, its lock state/locks/folder-<id>, its shadow repository's
+    # <id>.git.objects-lock were left before; forgetFolder and removeShadowRepo remove them).
+    left = sorted(p for p in final["paths"] if re.search(r"(^|[/.-])b6[ab]([./-]|$)", p))
+    check("b6life_nothing_left_of_released_folders", not left, " ".join(left[:20]))
+    # down -purge removes the folder-private directory projects/<p> (Config.folderPrivate), and refuses
+    # while a folder of the project exists.
+    priv = os.path.join(e.svc, "projects", "p")
+    c = create(e, "--name", "b6c")
+    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    has = e.root("test", "-d", priv, check_rc=False).returncode == 0
+    check("b6life_purge_refused_with_folder", r.returncode != 0 and "b6c" in r.stderr and has,
+          "rc=%d priv_kept=%s err=%r" % (r.returncode, has, r.stderr[-300:]))
+    snap("purge-refused")
+    r2 = e.bs("folder", "release", c["id"], check_rc=False)
+    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    has = e.root("test", "-e", priv, check_rc=False).returncode == 0
+    check("b6life_purge_removes_folder_private", r2.returncode == 0 and r.returncode == 0 and not has,
+          "release_rc=%d rc=%d priv_left=%s err=%r" % (r2.returncode, r.returncode, has, r.stderr[-300:]))
+    snap("purge")
+    with open(e.a.picture_out, "w") as out:
+        json.dump({"seen": seen, "mounts": mounts, "final": final}, out, indent=1, sort_keys=True)
+
+
 def safepath(a):
     """Ruling F1/F2 (design/one-folder.md, after the independent review of folder-all2): service-side
     file operations on a folder refuse a symlink the client placed, and the rechain's lower-identical
@@ -1245,7 +1363,9 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/folder-all/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life"))
+    # b6life: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
+    a.add_argument("--picture-out", default="")
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
@@ -1281,6 +1401,8 @@ def main():
             reap(e)
         if a.only == "restorekill":
             restore_kills(e)
+        if a.only == "b6life":
+            b6life(e)
     finally:
         if not a.keep:
             e.teardown()
