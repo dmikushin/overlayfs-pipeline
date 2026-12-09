@@ -11,7 +11,8 @@
 #
 # signed-by:
 #
-archive.go:archiveSnapshot	unlink	none:kill leaves <output>.partial-<id> in the caller-chosen output directory; no engine pass removes it
+archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
+archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
 compose.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
 compose.go:createCanonical	rename,rmtree	journal
 compose.go:down	overwrite,unlink	journal

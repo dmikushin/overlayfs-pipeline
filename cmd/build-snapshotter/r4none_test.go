@@ -153,3 +153,41 @@ func TestPreparedLeavesNoName(t *testing.T) {
 		t.Fatalf("spool content %q, %v", data, err)
 	}
 }
+
+// R4 (slice r4-none): archiveSnapshot killed at archive-partial leaves
+// <output>.partial-<id> in the caller's directory and its journal;
+// finishArchives removes both once the transient's lease is free, keeps a
+// live archive's (lease held), and a rerun is a no-op.
+func TestFinishArchivesAfterKill(t *testing.T) {
+	cfg := &Config{State: t.TempDir()}
+	out := t.TempDir()
+	dead, live := "arch-dead", "arch-live"
+	deadPartial := filepath.Join(out, "a.tar.partial-"+dead)
+	livePartial := filepath.Join(out, "b.tar.partial-"+live)
+	for id, p := range map[string]string{dead: deadPartial, live: livePartial} {
+		if err := beginArchive(cfg, id, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("tar"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lease, err := acquireLease(cfg, live, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	for range 2 {
+		finishArchives(cfg)
+		for _, p := range []string{deadPartial, filepath.Join(archiveDir(cfg), dead+".json")} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("killed archive's %s kept: %v", p, err)
+			}
+		}
+		for _, p := range []string{livePartial, filepath.Join(archiveDir(cfg), live+".json")} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("live archive's %s removed: %v", p, err)
+			}
+		}
+	}
+}

@@ -46,6 +46,7 @@ func killPoint(point string) {
 // project is retried next round), and is idempotent.
 func recoveryPass(ctx context.Context, cfg *Config) {
 	finishPurges(cfg)
+	finishArchives(cfg)
 	finishUps(ctx, cfg)
 	finishReleases(ctx, cfg)
 	reconcileTrains(cfg)
@@ -553,7 +554,7 @@ func sweepMountPoints(cfg *Config) {
 // a live writer renames its temporary within that time.
 func sweepAtomicTemps(cfg *Config) {
 	dirs := []string{cfg.State, cfg.lockDir(), purgeDir(cfg), releaseDir(cfg), filepath.Join(cfg.State, "runtime"),
-		filepath.Join(cfg.State, "restore"), discardedDir(cfg),
+		filepath.Join(cfg.State, "restore"), discardedDir(cfg), archiveDir(cfg),
 		filepath.Join(cfg.lockDir(), "publication.queue"), cfg.Root}
 	if cfg.Projects != "" {
 		dirs = append(dirs, cfg.Projects)

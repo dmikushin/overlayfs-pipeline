@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/errdefs"
@@ -49,7 +51,15 @@ func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 	}
 	t.track(t.id + "-view")
 	tmp := output + ".partial-" + t.id
-	defer os.Remove(tmp)
+	// R4 (slice r4-none): the partial lives in a directory of the caller's,
+	// which no sweep walks; the journal names it before tar creates it, and
+	// finishArchives (recoveryPass) removes it once this transient's lease is
+	// free. A kill before the link ends rolled back (no output), after it
+	// rolled forward (the output published); the partial goes either way.
+	if err := beginArchive(cfg, t.id, tmp); err != nil {
+		return fmt.Errorf("archive %q: journal: %w", name, err)
+	}
+	defer endArchive(cfg, t.id, tmp)
 	if err := execute(ctx, t.mnt, mounts, nil, []string{"tar", "--numeric-owner", "--xattrs", "--acls", "-cf", tmp, "."}, t.lease); err != nil {
 		return fmt.Errorf("archive %q: tar: %w", name, err)
 	}
@@ -57,6 +67,7 @@ func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 	if err != nil {
 		return err
 	}
+	killPoint("archive-partial")
 	// link(2) refuses an existing destination, unlike rename(2).
 	if err := os.Link(tmp, output); err != nil {
 		return fmt.Errorf("archive: publish %s: %w", output, err)
@@ -179,4 +190,62 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// --- archive partials (R4) -----------------------------------------------
+
+func archiveDir(cfg *Config) string { return filepath.Join(cfg.State, "archives") }
+
+type archiveJournal struct {
+	Partial string `json:"partial"`
+}
+
+// beginArchive records the partial file of transient ID before it exists.
+func beginArchive(cfg *Config, id, partial string) error {
+	if err := os.MkdirAll(archiveDir(cfg), 0700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(archiveJournal{Partial: partial})
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(archiveDir(cfg), id+".json"), append(data, '\n'))
+}
+
+// endArchive removes the partial, then its journal: the same step for the
+// archive itself and for the recovery of a killed one.
+func endArchive(cfg *Config, id, partial string) {
+	if err := os.Remove(partial); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logger.Error("archive: remove partial failed; the next recovery pass retries", "path", partial, "error", err)
+		return
+	}
+	_ = os.Remove(filepath.Join(archiveDir(cfg), id+".json"))
+}
+
+// finishArchives ends every journaled archive whose transient's lease is
+// free (its process is gone): it removes the partial the kill left. Only a
+// path named <output>.partial-<id> of its own journal is removed.
+func finishArchives(cfg *Config) {
+	journals, _ := filepath.Glob(filepath.Join(archiveDir(cfg), "*.json"))
+	for _, path := range journals {
+		id := strings.TrimSuffix(filepath.Base(path), ".json")
+		held, probed, err := probeLease(leasePath(cfg, id))
+		if err != nil || held {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		var j archiveJournal
+		if err == nil {
+			err = json.Unmarshal(data, &j)
+		}
+		if err != nil || !strings.HasSuffix(j.Partial, ".partial-"+id) || !filepath.IsAbs(j.Partial) {
+			logger.Error("archive journal unreadable; left for the operator", "path", path, "error", err)
+		} else {
+			endArchive(cfg, id, j.Partial)
+			logger.Info("killed archive's partial removed", "path", j.Partial)
+		}
+		if probed != nil {
+			probed.Close()
+		}
+	}
 }

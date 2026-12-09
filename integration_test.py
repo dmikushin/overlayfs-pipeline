@@ -9475,7 +9475,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-orphan-discard': 'review_r4_client_settle_kills',
                 'client-fuse-selftest': 'review_r4_client_settle_kills',
                 'client-stray': 'review_r4_client_settle_kills',
-                'client-recover': 'review_r4_client_settle_kills'}
+                'client-recover': 'review_r4_client_settle_kills',
+                'daemon-archive': 'r4_archive_kill_points'}
 
 
 def journal_points():
@@ -12235,6 +12236,30 @@ def review_r4_project_kill_points(tmp):
     assert closed.exists()
     r4_store_verifies(f)
     print('PASS: down killed while releasing: the round releases the rest; the store verifies', flush=True)
+    f.d.stop()
+
+
+@scenario
+def r4_archive_kill_points(tmp):
+    """R4 (slice r4-none): `archive` killed at each exported point (after tar wrote <output>.partial-<id>, before the link) ends, after a daemon restart alone, with no partial and no journal left, no output, and a rerun of the archive that succeeds."""
+    assert set(kill_points('daemon-archive')) == {'archive-partial'}, kill_points('daemon-archive')
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    good(f.p.build('mkdir -p d && echo x > d/f', '-commit', 'x'))
+    out = Path(tmp) / 'archive-out'
+    out.mkdir()
+    target = out / 'a.tar'
+    journals = lambda: sorted((f.p.state / 'archives').glob('*.json')) if (f.p.state / 'archives').is_dir() else []
+    for point in kill_points('daemon-archive'):
+        r4_cli(f, point, 'archive', '-o', str(target), 'x')
+        assert list(out.glob('a.tar.partial-*')) and journals() and not target.exists(), (point, list(out.iterdir()), journals())
+        r4_restart(f)
+        wait_for(lambda: not list(out.glob('a.tar.partial-*')) and not journals(),
+                 f'{point}: left {list(out.iterdir())} {journals()}', 10)
+        assert not target.exists(), point
+        good(f.p.cli('archive', '-o', target, 'x'))
+        assert target.exists() and not list(out.glob('a.tar.partial-*')) and not journals()
+        target.unlink()
+        print(f'PASS: archive killed at {point}: the restart removed its partial and journal; no output; the archive reruns', flush=True)
     f.d.stop()
 
 

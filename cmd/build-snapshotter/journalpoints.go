@@ -78,6 +78,8 @@ func journalPoints() []journalPoint {
 	// set of points one scenario kills (KILL_DRIVERS in integration_test.py).
 	// atomic-temp:<base> is one hook in writeAtomic named after the file it
 	// writes (atomic-temp:head, atomic-temp:<project>.claim, ...).
+	// archive (slice r4-none): ended by finishArchives in recoveryPass.
+	add("daemon-archive", envKill, []string{"archive.go:archiveSnapshot"}, "archive-partial")
 	add("daemon-purge", envKill, []string{"storeloss.go:writeStoreID"}, "storeid-pending", "storeid-store")
 	add("daemon-purge", envKill, []string{"compose.go:down"}, "purge-journaled")
 	add("daemon-purge", envKill, []string{"journal.go:runPurge"}, "purge-removing")
