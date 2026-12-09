@@ -128,7 +128,10 @@ def main_tests(e):
     out = r.stdout
     check("s3_other_refs_unreachable", len(bcommit) == 40 and "s3b.git\n" not in out
           and "not a git repository" in out and "could not get object info" in out
-          and "commit %s is not in this folder's repository" % bcommit in out,
+          # The pack of the commit is made inside the sandbox (ruling F3), where the other folder's
+          # objects are not: `agent land` stops there. The proxy's refusal of a commit its pack does not
+          # carry is TestAgentRequestImportsClientPack.
+          and "bad object %s" % bcommit in out,
           "b=%s out=%r" % (bcommit[:12], out[-700:]))
     # 7. config and hooks are read-only inside the sandbox; the git mount refuses on the host too.
     r = e.sandbox(fa_, "GD=$(git rev-parse --git-dir); git config filter.x.clean 'touch /tmp/pwned' 2>&1; echo rc=$?; "
