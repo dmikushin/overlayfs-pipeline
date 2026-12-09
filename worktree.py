@@ -8233,9 +8233,13 @@ def cap_log(path, cap):
     with open(path, 'rb') as src:
         src.seek(max(0, size - cap // 2))
         tail = src.read(cap // 2)
-    with open(path + '.1.tmp', 'wb') as dst:
+    # The temporary is named as write_json's (<file>.tmp-<pid>), so a kill
+    # between the write and the rename leaves a file Client.sweep_uppers'
+    # stale_temps (TEMP_RE) removes; a `.1.tmp` name matched no sweep.
+    tmp = f'{path}.1.tmp-{os.getpid()}'
+    with open(tmp, 'wb') as dst:
         dst.write(tail)
-    os.replace(path + '.1.tmp', path + '.1')
+    os.replace(tmp, path + '.1')
     os.truncate(path, 0)
     return True
 

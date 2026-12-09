@@ -1,81 +1,169 @@
-# B6 lifecycle table (ENGINE-GOALS.md B6) for overlayfs-pipeline
-# reviewer: Dario agent (reviewer subagent of a94bc19d64b2d82c2); date: 2026-12-08; commit: f9d9e240d2ff (branch slice-artefacts, base space 3ba5e3fe768e)
-# Derived from the source (worktree.py, *.go) and checked against a b6_lifecycle_table run of this commit
-# (fixture copy /dev/shm/review-art, swarm of 16 agents: 276 paths + 8 mounts observed).
-# Format: PATTERN<TAB>OWNER<TAB>LIFETIME<TAB>RECLAIM. fnmatch, `*` crosses `/`, relative to the fixture root.
-# Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed (see REVIEW.md):
-#   uppers/.<name>.lock (Client.name_lock), uppers/.reaper.lock, uppers/.fuse-selftest-<key> (Client.fuse_selftest),
-#   uppers/audit.jsonl (Client.audit, no rotation), state/locks/flat-*.lock (publication.go:checkpoint),
+# B6 lifecycle table (ENGINE-GOALS.md B6) for overlayfs-pipeline: PATTERN<TAB>OWNER<TAB>LIFETIME<TAB>RECLAIM.
+# PATTERN is relative to the fixture root and matched by integration_test.py:b6_match: `*` and `?` never cross `/`,
+# `**` does (used only where a row covers a whole subtree whose contents are not the engine's: git internals, layer
+# trees, uppers, parked discards, snapshots). `mount:` rows are mount points. OWNER is the function that creates the
+# path; RECLAIM names the function that removes or bounds it.
+# History: rows 1-93 of the earlier version were signed by the reviewer of f9d9e240d2ff (2026-12-08); the rows of slice
+# r4-chain were added unsigned after it. The independent signing review of afdf60845c54
+# (~/scratch/overlayfs-pipeline/reviews/signed-lists/REPORT.md) refused both parts; slice lists (branch slice-lists)
+# rewrote the table from that review and from the source; the old signature does not cover any row of this version.
+# Derivation of every added or changed row, and what was only read: ~/scratch/overlayfs-pipeline/slices/lists/REPORT.md.
+# Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed, so b6 fails if one appears:
 #   uppers/<name>.import/ after confirm+reclaim (layer.tar, manifest.json kept), uppers/<name>.stray-*,
-#   uppers/<name>.unimported-*, layers/*/layers/*.json.tmp-* and layers/*/chains/*.json.tmp-* (write_json temporaries).
-#   [r4-chain] B6-T1 resolved: b6_lifecycle_table rewrites uppers/<X>/... to uppers/<registered>/... only when <X> is a
-#   registered worktree (meta.json names it and the service registry holds it), so a leaked upper matches no row.
+#   uppers/<name>.unimported-*, layers/*/trash-bytes/<uid>-<name>.json (Chain.op_trashbytes; nothing removes it, not
+#   even op_unregister), state/format_migrations.log (identity.go:journalFormat appends started/done/failed lines per
+#   migration step at every attempt; a step that keeps failing adds lines at every daemon start; never rotated or
+#   removed), projects/*.git/objects/incoming-* after a kill
+#   (project.go:receiveObjectsFrom; inventory row `none:`), state/.fs-read-write-probe (fsread.go, main.go:dispatch:
+#   test hook FS_READ_WRITE_PROBE of a testhooks build only; never removed), run-control/.control.sock.handover-<digits>
+#   (ops.go:writeAtomic temporary of daemon.go:daemon's handover record: removed by writeAtomic's defer, but a kill
+#   leaves it and run-control is not in journal.go:sweepAtomicTemps' list).
 #
-# signed-by: Dario agent (reviewer, a94bc19d64b2d82c2 subagent) 2026-12-08 f9d9e240d2ff -- covers ONLY the rows above the first [r4-chain] marker; rows after it are unsigned (implementer of slice r4-chain)
+# signed-by:
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
 backend/.store-id	storeloss.go:writeStoreID	pipeline lifetime, replaced on store loss	writeAtomic overwrite (one file)
+backend/.*-[0-9]*	ops.go:writeAtomic (temporary of backend/.store-id)	one write	removed by writeAtomic's defer; after a kill by journal.go:sweepAtomicTemps (recoveryPass; cfg.Root is in its list) once older than atomicTempAge
 backend/metadata.db	containerd overlay snapshotter (main.go:serve)	pipeline lifetime	single file; records removed by gc.go:sweep, reaper.go:reap
 backend/snapshots	containerd overlay snapshotter	pipeline lifetime	directory; entries removed with their snapshot
 backend/snapshots/*	containerd snapshotter (Prepare/Commit via publication.go:runBuild, archive.go, checkpoint)	until unreferenced and lease free	gc.go:sweep (maintenance), reaper.go:reap (managed transients, reap_interval), compose.go:releaseProjectSnapshots (down), gc.go:safeRemove (operator)
+backend/snapshots/*/**	containerd snapshotter and the builds writing into an active snapshot	with its snapshot	removed with backend/snapshots/<id> (same reclaim)
 state	config.go:initPipeline	pipeline lifetime	never
 state/store-id	storeloss.go:writeStoreID	pipeline lifetime	overwrite
-state/store-lost-at	storeloss.go:recoverStore	until next loss	overwrite
+state/store-id.pending	storeloss.go:writeStoreID	one store-id change	storeloss.go:writeStoreID removes it after both ids are written; after a kill storeloss.go:finishStoreID (daemon start)
+state/store-losses.jsonl	storeloss.go:appendLoss	pipeline lifetime	bounded: appendLoss rewrites the newest lossJournalKeep-1 records (writeAtomic) before appending once lossJournalKeep are kept
+state/store-adopt-pending	storeloss.go:recoverStore	one adoption of a store without an id	storeloss.go:checkAdoption removes it when the generation check ends; recoverStore removes or rewrites it at the next loss
+state/restore	storeloss.go:persistRestore	pipeline lifetime	directory
+state/restore/*.json	storeloss.go:persistRestore	one restore series of a project	storeloss.go:persistRestore(nil) removes it when the series ends
 state/head	publication.go:publishHead	pipeline lifetime	overwrite; removed by storeloss.go:recoverStore
+state/publish.lock	publication.go:publishHead	pipeline lifetime	fixed name (bounded)
 state/admissions	publication.go:countAdmission	pipeline lifetime	overwrite; removed by recoverStore
 state/maintenance.stamp	gc.go:sweep	pipeline lifetime	overwrite
+state/maintenance.request	maintenance.go:requestMaintenance	until the background loop sees it (maintenancePoll)	maintenance.go:startStoreMaintenance removes it when it takes the request
+state/maintenance.deferred	maintenance.go:startStoreMaintenance (touch when a sweep is deferred)	pipeline lifetime	fixed name (one inode, mtime moved); never removed; read by status.go only while newer than maintenance.stamp
+state/maintenance.ran	maintenance.go:finishMaintenanceRound	pipeline lifetime	fixed name, mtime moved every round (touch)
 state/paused	main.go:dispatch pause	until resume	main.go:dispatch resume
-state/runtime	storeloss.go:showRuntime	pipeline lifetime	never (one file per project)
+state/runtime	storeloss.go:showRuntime	pipeline lifetime	directory
 state/runtime/*.json	storeloss.go:showRuntime	project lifetime	overwrite; NOT removed by down -purge (bounded by project count)
+state/runtime/*.up.json	project.go:upLock	one holder of the project's up lock	removed by heldUpLock.Close; one left by a killed holder is overwritten at the next upLock of the project (one per project)
+state/purges	journal.go:writePurgeJournal	pipeline lifetime	directory
+state/purges/*.json	journal.go:writePurgeJournal	one down -purge	journal.go:runPurge removes it after the last journaled path; after a kill journal.go:finishPurges (recoveryPass) or the next up of the name
+state/releases	journal.go:beginRelease	pipeline lifetime	directory
+state/releases/*	journal.go:beginRelease	one down	compose.go:down after releaseProjectSnapshots; compose.go:up; after a kill journal.go:finishReleases (recoveryPass)
+state/ups	journal.go:beginUpJournal	pipeline lifetime	directory
+state/ups/*.json	journal.go:beginUpJournal	one up of a new project	journal.go:endUpJournal; after a kill journal.go:finishUps (recoveryPass)
 state/leases	config.go:initPipeline	pipeline lifetime	never
 state/leases/*.lease	ops.go:acquireLease	one build/transient	publication.go:runBuild defer, transient.close, reaper.go:reap, gc.go:pruneLeases, storeloss.go:recoverStore
 state/mnt	config.go:initPipeline	pipeline lifetime	never
-state/mnt/*	publication.go:newTransient	one transient	publication.go:(*transient).close; storeloss.go:recoverStore (empty dirs)
-state/locks	ops.go:lockFile	pipeline lifetime	never
+state/mnt/*	publication.go:newTransient	one transient	publication.go:(*transient).close; storeloss.go:recoverStore (empty dirs); journal.go:sweepMountPoints (recoveryPass)
+state/locks	config.go:initPipeline	pipeline lifetime	never
 state/locks/maintenance.lock	ops.go:lockMaintenance	pipeline lifetime	fixed name (bounded)
+state/locks/maintenance.gate	ops.go:lockMaintenance	pipeline lifetime	fixed name (bounded)
+state/locks/worktrees-lost.lock	storeloss.go:recordWorktreeLost, storeloss.go:pruneWorktreesLost	pipeline lifetime	fixed name (bounded)
 state/locks/projects.lock	compose.go:claim	pipeline lifetime	fixed name (bounded)
 state/locks/admission.lock	publication.go:countAdmission	pipeline lifetime	fixed name (bounded)
 state/locks/project-*.lock	project.go:stateLock, upLock, execLock, modules.go:modulesLock	project lifetime	fixed names per project (bounded by project count); not removed by down -purge
-state/locks/publication.queue*	reservation.go:reserve	pipeline lifetime	directory and lock fixed; tickets removed by reservation.go:release / scan (free lock)
-state/locks/train-*	train.go:trainQueue, compose.go:down	project lifetime	tickets: reservation.go:release/scan; .closed: compose.go:up removes, down -purge removes
+state/locks/publication.queue	reservation.go:enqueue	pipeline lifetime	directory
+state/locks/publication.queue.lock	reservation.go:enqueue	pipeline lifetime	fixed name
+state/locks/publication.queue/next	reservation.go:enqueue	pipeline lifetime	overwrite (writeAtomic)
+state/locks/publication.queue/*.ticket	reservation.go:enqueue	one publisher	reservation.go:release; a ticket whose lock is free: reservation.go:scan
+state/locks/train-*	train.go:trainQueue, compose.go:down	project lifetime	queue directory and its lock: fixed names per project; .closed: compose.go:up removes, down -purge removes
+state/locks/train-*/next	reservation.go:enqueue	project lifetime	overwrite (writeAtomic)
+state/locks/train-*/*.ticket	reservation.go:enqueue	one lander	reservation.go:release; reservation.go:scan (free lock)
+state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	gc.go:pruneFlatLocks in every sweep -apply when unheld
 state/exec	project.go:execCandidate	pipeline lifetime	never
-state/exec/*	project.go:execCandidate	one exec -commit request	defer in execCandidate; project.go:sweepExecDirs at daemon start, every reap interval, every exec -commit
+state/exec/*	project.go:execCandidate	pipeline lifetime (one per project)	never (bounded by project count)
+state/exec/*/exec-*.lease	project.go:execCandidate	one exec -commit request	defer in execCandidate; project.go:sweepExecDirs (daemon start, every reap interval, every exec -commit) when its lock is free
+state/exec/*/exec-*	project.go:execCandidate	one exec -commit request	removed with its lease (same reclaim)
+state/exec/*/exec-*/**	project.go:execCandidate (private repository and mirrors, git)	one exec -commit request	removed with its lease (same reclaim)
+state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
+state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
+state/daemon.json	identity.go:writeDaemonRecord	pipeline lifetime	overwrite (one file)
+state/boot-id	storeloss.go:resetBoot	pipeline lifetime	overwrite (one file)
+state/.reserve	reserve.go:fillReserve	pipeline lifetime	directory of fixed size
+state/.reserve/spare-*	reserve.go:fillReserve	pipeline lifetime	fixed count (reserveSpares; refilled, never grows)
+state/.reserve/audit-dropped	reserve.go:fillReserve	pipeline lifetime	fixed name
+state/discarded	worktree.go:recordDiscarded	pipeline lifetime	directory
+state/discarded/*	worktree.go:recordDiscarded	project and uid lifetime	overwrite (one per project and uid)
+state/worktrees-lost.jsonl	storeloss.go:writeWorktreesLost (from recordWorktreeLost)	for the life of the service; each entry 30 days	storeloss.go:pruneWorktreesLost, every background maintenance round (maintenance.go:finishMaintenanceRound) and every append atomically drop entries older than 30 days (worktreesLostKeep)
+state/.*-[0-9]*	ops.go:writeAtomic	one write	removed by writeAtomic's defer; after a kill journal.go:sweepAtomicTemps (recoveryPass) once older than atomicTempAge
+state/locks/.*-[0-9]*	ops.go:writeAtomic	one write	journal.go:sweepAtomicTemps
+state/locks/publication.queue/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps
+state/locks/train-*/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps (each project's trainQueue dir)
+state/purges/.*-[0-9]*	ops.go:writeAtomic (journal.go:writePurgeJournal)	one write	journal.go:sweepAtomicTemps
+state/releases/.*-[0-9]*	ops.go:writeAtomic (journal.go:beginRelease)	one write	journal.go:sweepAtomicTemps
+state/runtime/.*-[0-9]*	ops.go:writeAtomic (storeloss.go:showRuntime)	one write	journal.go:sweepAtomicTemps
+state/restore/.*-[0-9]*	ops.go:writeAtomic (storeloss.go:persistRestore)	one write	journal.go:sweepAtomicTemps
+state/discarded/.*-[0-9]*	ops.go:writeAtomic (worktree.go:recordDiscarded)	one write	journal.go:sweepAtomicTemps
 log	config.go:initPipeline	pipeline lifetime	never
-log/audit.jsonl	ops.go:openRotating	pipeline lifetime	rotated at log_max_bytes by ops.go:openRotating
-log/audit.jsonl.[0-9]*	ops.go:openRotating	log_keep rotations	ops.go:openRotating removes .log_keep+1
-log/audit.jsonl.lock	ops.go:openRotating	pipeline lifetime	fixed name
+log/audit.jsonl	ops.go:openRotating	pipeline lifetime	rotated at log_max_bytes by ops.go:openRotatingPath
+log/audit.jsonl.[0-9]*	ops.go:openRotatingPath	log_keep rotations	ops.go:openRotatingPath removes .log_keep+1
+log/audit.jsonl.lock	ops.go:openRotatingPath	pipeline lifetime	fixed name
+log/requests	explain.go:requestsDir	pipeline lifetime	directory
+log/requests/*.log	explain.go (one transcript per request)	log_max_bytes x log_keep total, at most maxTranscripts	explain.go:pruneTranscripts at every request
+log/audit-argv.jsonl	ops.go:openRotatingPath (argv.go argvFile)	pipeline lifetime	rotated by ops.go:openRotatingPath
+log/audit-argv.jsonl.[0-9]*	ops.go:openRotatingPath	log_keep rotations	ops.go:openRotatingPath
+log/audit-argv.jsonl.lock	ops.go:openRotatingPath	pipeline lifetime	fixed name
 run	main.go:serve	daemon lifetime	never (directory)
-run/plugin.sock	main.go:serve	daemon lifetime	main.go:serve removes a stale socket at start
-run/plugin.sock.lock	main.go:serve	pipeline lifetime	fixed name
+run/plugin.sock	main.go:pluginListen	daemon lifetime	main.go:pluginListen removes a stale socket at start
+run/plugin.sock.lock	main.go:pluginListen	pipeline lifetime	fixed name
 run-control	daemon.go:daemon	daemon lifetime	never (directory)
 run-control/control.sock	daemon.go:daemon	daemon lifetime	daemon.go:daemon removes a stale socket at start
 run-control/control.sock.lock	daemon.go:daemon	pipeline lifetime	fixed name
+run-control/control.sock.pid	daemon.go:daemon	daemon lifetime	overwritten at every daemon start (fixed name)
+run-control/control.sock.handover	daemon.go:daemon (SIGUSR2 handover record, writeAtomic)	pipeline lifetime	overwritten at every handover (fixed name)
 view	config.go:initPipeline	pipeline lifetime	never; must stay empty
 projects	config.go:initPipeline	pipeline lifetime	never
 projects/.incoming	modules.go:spool	pipeline lifetime	directory; its files are unlinked at creation (anonymous)
+projects/.*-[0-9]*	ops.go:writeAtomic (project.go:saveState, compose.go:claim)	one write	journal.go:sweepAtomicTemps
 projects/*.claim	compose.go:claim	project lifetime	compose.go:up (failed new project), compose.go:down -purge
 projects/*.json	project.go:saveState	project lifetime	compose.go:down -purge
 projects/*.git	compose.go:createCanonical	project lifetime	compose.go:down -purge
-projects/*.git/*	git (createCanonical, receiveObjectsFrom, landing)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer
+projects/*.git/**	git (createCanonical, receiveObjectsFrom, landing)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer
 projects/*.new	compose.go:createCanonical	one up	removed (RemoveAll) at the next createCanonical, renamed into place on success
+projects/*.new/**	git (compose.go:createCanonical)	one up	with projects/*.new
+projects/*.shadow.git	worktree.py:Chain.private_repo	project lifetime	compose.go:down -purge (journaled paths)
+projects/*.shadow.git/**	git (worktree.py:Chain.private_repo, Chain.op_gitstate, Chain.op_shadow)	bounded by worktree.shadow_max_bytes	worktree.py:Chain.op_shadowgc (oldest engine states dropped, git gc --prune=now; every maintenance round); down -purge
+projects/*.shadow.git.tmp-*	worktree.py:Chain.private_repo	one creation of the private repository	renamed into place; after a kill worktree.py:Chain.op_gc removes it once older than TEMP_AGE_SECONDS
+projects/*.shadow.git.lock	worktree.py:Chain.private_lock	project lifetime	fixed name per project; compose.go:down -purge
 projects/*.modules	modules.go:receiveModules	project lifetime	pins dropped by modules.go:collectPins (gc --prune=now); dir removed by down -purge
-projects/*.modules/*	modules.go:receiveModules	project lifetime	modules.go:collectPins; down -purge
+projects/*.modules/**	modules.go:receiveModules (mirrors, git), modules.go:touchPin	project lifetime	modules.go:collectPins; down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
 projects/*.live	modules.go:holdModulesIn	project lifetime	down -purge
 projects/*.live/landing-*	modules.go:holdModulesIn	one landing	modules.go:liveCommits removes when the flock is free
 projects/*.rejected	train.go:keepRejection	project lifetime	never (directory)
-projects/*.rejected/*.log	train.go:keepRejection	verify_log_keep newest	train.go:keepRejection removes the oldest beyond verify_log_keep
-projects/*.rejected/*.log.tmp	train.go:keepRejection	one rejection	renamed into place; a kill leaves it (not swept)
+projects/*.rejected/*.log	train.go:keepRejection	verify_log_keep newest	train.go:keepRejection removes the oldest beyond verify_log_keep; journal.go:sweepRejections (recoveryPass) too
+projects/*.rejected/*.log.tmp	train.go:keepRejection	one rejection	renamed into place; after a kill journal.go:sweepRejections (recoveryPass) once older than atomicTempAge
 layers	config.go:initPipeline	pipeline lifetime	never
-layers/*	worktree.py:Chain (service side)	project lifetime	never (one per project with worktree mode)
+layers/.mount-scan-*.json	worktree.go:writeMountScan	one wtchain request	removed by its caller's defer (worktree.go:wtchain, runMaintenanceStep); after a kill journal.go:sweepAtomicTemps once older than atomicTempAge
+layers/*	worktree.py:Chain.__init__	project lifetime	never (one per project with worktree mode)
 layers/*/.lock	worktree.py:Chain.lock	project lifetime	fixed name
 layers/*/registry.json	worktree.py:Chain.register	project lifetime	entries removed by Chain.op_unregister (Client.remove, reap_remove, rollback, unimport_finish)
-layers/*/chains	worktree.py:Chain.save_chain	project lifetime	directory
+layers/*/registry.json.tmp-*	worktree.py:write_json (Chain.register, op_switch, op_unregister, op_rechain)	one registry write	Chain.op_gc
+layers/*/chains.inuse	worktree.py:Chain.save_inuse	project lifetime	overwrite (one file; entries removed by Chain.op_unregister)
+layers/*/chains.inuse.tmp-*	worktree.py:write_json (Chain.save_inuse)	one record write	Chain.op_gc
+layers/*/owner-passes.json	worktree.py:Chain.op_seen	project lifetime	overwrite (one key per uid and uppers directory)
+layers/*/owner-passes.json.tmp-*	worktree.py:write_json (Chain.op_seen)	one record write	Chain.op_gc
+layers/*/missing.json	reaper.go:watchRegistrations	project lifetime	overwrite every pass (one file)
+layers/*/.missing.json.tmp	reaper.go:watchRegistrations	one pass	renamed into place; a kill leaves it and the next pass rewrites the same fixed name
+layers/*/.reserve	worktree.py:Reserve.fill (Chain.reserve)	project lifetime	directory of fixed size
+layers/*/.reserve/spare-*	worktree.py:Reserve.fill	project lifetime	fixed count (Reserve.SPARES)
+layers/*/.reserve/audit-dropped	worktree.py:Reserve.fill	project lifetime	fixed name (Reserve.COUNTER)
+layers/*/locks	worktree.py:Chain.lockfile	project lifetime	directory
+layers/*/locks/*.lock.alive	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile at Chain.op_unregister once no daemon holds .alive; a kill between unregister and drop leaves it (inventory row Chain.drop_lockfile, none:)
+layers/*/locks/*.lock.busy	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile (as .alive)
+layers/*/chains	worktree.py:Chain.__init__	project lifetime	directory
 layers/*/chains/*.json	worktree.py:Chain.save_chain	while a registration or the published tip uses it	worktree.py:Chain.op_gc (maintenance: worktree.go:maintainWorktreeChain every reap interval and after landings)
-layers/*/layers	worktree.py:Chain.build_layer	project lifetime	directory
+layers/*/chains/*.json.tmp-*	worktree.py:write_json (Chain.save_chain)	one record write	Chain.op_gc
+layers/*/layers	worktree.py:Chain.__init__	project lifetime	directory
 layers/*/layers/base-*	worktree.py:Chain.add_layer	while a chain uses it or a pin holds it	Chain.op_gc
 layers/*/layers/delta-*	worktree.py:Chain.add_layer	while a chain uses it or a pin holds it	Chain.op_gc
+layers/*/layers/base-*/**	worktree.py:Chain.build_layer (hard links into objects/)	with its layer	Chain.op_gc removes the layer tree
+layers/*/layers/delta-*/**	worktree.py:Chain.build_layer (hard links into objects/)	with its layer	Chain.op_gc removes the layer tree
+layers/*/layers/*.json.tmp-*	worktree.py:write_json (Chain.add_layer)	one record write	Chain.op_gc (under the chain lock, every maintenance round)
 layers/*/layers/.*.tmp	worktree.py:Chain.build_layer	one build	Chain.op_gc (dead_tmp)
+layers/*/layers/.*.tmp/**	worktree.py:Chain.build_layer	one build	with its directory (Chain.op_gc dead_tmp)
 layers/*/objects	worktree.py:Chain.store_object	project lifetime	directory
-layers/*/objects/*	worktree.py:Chain.store_object	while a layer links it (nlink > 1)	Chain.op_gc (objects with nlink 1)
+layers/*/objects/*	worktree.py:Chain.store_object	project lifetime	directory per mode (644, 755)
+layers/*/objects/*/*	worktree.py:Chain.store_object	while a layer links it (nlink > 1)	Chain.op_gc (objects with nlink 1, including a killed store_object's .tmp-<pid>)
 layers/*/pins	worktree.py:Chain.pin	project lifetime	directory
 layers/*/pins/*.json	worktree.py:Chain.pin	one verify	op_verify/op_recover finally; Chain.pinned removes unheld pins
 layers/*/.relink	worktree.py:Chain.op_dedup	project lifetime	directory; links removed by Chain.sweep_relink (dedup, gc)
@@ -83,16 +171,46 @@ layers/*/.relink/*	worktree.py:Chain.op_dedup	one dedup step	Chain.sweep_relink
 layers/*/.store-op.json	worktree.py:Chain.op_started	one store operation	Chain.op_finished; Chain.op_recover after a kill
 layers/*/.store-op.json.tmp-*	worktree.py:write_json	one store operation	Chain.op_recover
 uppers	worktree.py:Client.ensure_uppers	pipeline lifetime	never
-uppers/<registered>	worktree.py:Client.create	while the worktree is registered	Client.remove, Client.reap_remove, Client.rollback (see header note on what else this matches)
+uppers/.reaper.lock	worktree.py:Client.reaper_lock	pipeline lifetime	fixed name (bounded)
+uppers/.*.lock	worktree.py:Client.name_lock	while the name has a worktree, any <name>.* entry (record, journal, aside, orphan, discarded copy) or a holder	Client.sweep_uppers (every reaper and watcher pass): removed when free and nothing else of the name exists; name_lock rechecks the inode
+uppers/.fuse-selftest-*	worktree.py:Client.fuse_selftest	while its binary is the configured one	Client.sweep_uppers removes markers of any other binary
+uppers/.fuse-selftest.*	worktree.py:Client.fuse_selftest	one self-test (its pid and start time in the name)	fuse_selftest finally; Client.sweep_selftests (settle, every watcher pass) when its process is gone
+uppers/audit.jsonl	worktree.py:Client.audit	pipeline lifetime	rotated at AUDIT_MAX_BYTES into audit.jsonl.1 by worktree.py:rotate_log (in Client.audit, under the file lock)
+uppers/audit.jsonl.1	worktree.py:rotate_log	one rotation	replaced at the next rotation
+uppers/.client.json	worktree.py:Client.record_client	pipeline lifetime	overwrite (one file)
+uppers/.*.gitstate.json	worktree.py:Client.sync_engine_refs	while the name has a worktree	Client.sweep_uppers (every reaper and watcher pass) when the name has no worktree and its lock is free
+uppers/.lost-reported.json	worktree.py:Client.report_lost_once	pipeline lifetime	overwrite (one file; one key per worktree name ever reported lost, never pruned: grows with distinct lost names)
+uppers/*.tmp-*	worktree.py:write_json (op journals, .client.json, .lost-reported.json, .gitstate records)	one record write	renamed into place; after a kill Client.sweep_uppers (stale_temps, TEMP_AGE_SECONDS)
+uppers/*.creating.json	worktree.py:Client.create (Client.op_journal)	one create	Client.create at its end; after a kill Client.settle_name -> Client.undo_create
+uppers/*.removing.json	worktree.py:Client.remove_locked (Client.op_journal)	one remove	Client.remove_locked or Client.finish_remove at its end; after a kill Client.settle_name -> Client.settle_remove
+uppers/*.rechaining.json	worktree.py:Client.rechain (Client.op_journal)	one rechain	Client.rechain at its end; after a kill Client.settle_name -> Client.settle_rechain
+uppers/*.undeleting.json	worktree.py:Client.undelete (Client.op_journal)	one undelete	Client.undelete at its end; after a kill Client.settle_name -> Client.settle_undelete
+uppers/*.stray-move.json	worktree.py:Client.move_stray (Client.op_journal)	one stray move	Client.move_stray at its end; after a kill Client.settle_name -> Client.settle_stray
+uppers/.discarded	worktree.py:Client.ensure_discarded	pipeline lifetime	directory
+uppers/.discarded/*.discarding.json	worktree.py:Client.discard_park	one remove --discard	Client.discard_finish removes it last; after a kill Client.restore_discarding
+uppers/.discarded/*	worktree.py:Client.discard_finish (remove --discard moves the upper here)	worktree.discard_hours (default 24; 0 keeps forever)	worktree.py:Client.expire_discarded (full reaper)
+uppers/.discarded/*/**	worktree.py:Client.discard_finish (the parked upper, its trash and discard/{admin,record.json})	with its parked entry	worktree.py:Client.expire_discarded removes the entry
+uppers/.discarded/*.tmp-*	worktree.py:write_json (Client.discard_park)	one record write	Client.sweep_uppers (stale_temps; the discarded root is in its list)
+uppers/.reserve	worktree.py:Reserve.fill (Client.reserve)	pipeline lifetime	directory of fixed size
+uppers/.reserve/spare-*	worktree.py:Reserve.fill	pipeline lifetime	fixed count (Reserve.SPARES)
+uppers/.reserve/audit-dropped	worktree.py:Reserve.fill	pipeline lifetime	fixed name (Reserve.COUNTER)
+uppers/<registered>	worktree.py:Client.create	while the worktree is registered	Client.remove, Client.reap_remove, Client.rollback (only a registered name is classed <registered>, B6-T1)
 uppers/<registered>/upper	worktree.py:Client.create	while registered	with its upper dir
-uppers/<registered>/upper/*	the agent, through the mount	while registered	with its upper dir (R3)
+uppers/<registered>/upper/**	the agent, through the mount	while registered	with its upper dir (R3)
 uppers/<registered>/work	worktree.py:Client.create	while registered	with its upper dir
-uppers/<registered>/work/*	fuse-overlayfs	while registered	with its upper dir
+uppers/<registered>/work/**	fuse-overlayfs	while registered	with its upper dir
 uppers/<registered>/trash	worktree.py:Client.mount	while registered	with its upper dir
-uppers/<registered>/trash/*	fuse-overlayfs keep_in_trash	trash_hours, trash_max_bytes	Client.expire_trash (reaper), fuse-overlayfs trash_evict_one
+uppers/<registered>/trash/*	fuse-overlayfs keep_in_trash	trash_hours, trash_max_bytes	Client.expire_trash (reaper) and Client.empty_trash via Client.drop_trash_entry; fuse-overlayfs trash_evict_one
+uppers/<registered>/trash/*/**	fuse-overlayfs keep_in_trash	with its trash entry	removed with the entry (same reclaim)
 uppers/<registered>/trash.log	fuse-overlayfs trash_log_eviction	until the next reaper pass	Client.forward_evictions
+uppers/<registered>/trash.refused	worktree.py:Client.forward_evictions	until the owner empties the trash	Client.empty_trash; overwritten by the next refusal; with its upper dir
+uppers/<registered>/trash.expired.d	worktree.py:Client.drop_trash_entry	while registered	with its upper dir
+uppers/<registered>/trash.expired.d/*	worktree.py:Client.drop_trash_entry	until the mount reads the report	fuse-overlayfs trash_consume_expired removes each report it reads; a killed writer's .<stamp>.part stays until the upper dir goes
 uppers/<registered>/meta.json	worktree.py:Client.write_meta	while registered	with its upper dir
-uppers/<registered>/fuse.log	worktree.py:run_fuse	while registered	with its upper dir; capped at FUSE_LOG_MAX_BYTES by worktree.py:cap_log (run_fuse, Client.sweep_uppers every watcher pass) [r4-chain]
+uppers/<registered>/max_upper_bytes	worktree.py:Client.upper_cap (Client.mount)	while registered	overwritten at every mount; with its upper dir
+uppers/<registered>/fuse.log	worktree.py:run_fuse	while registered	with its upper dir; capped at FUSE_LOG_MAX_BYTES by worktree.py:cap_log (run_fuse, Client.sweep_uppers every watcher pass)
+uppers/<registered>/fuse.log.1	worktree.py:cap_log	while registered	replaced at the next cap; with its upper dir
+uppers/<registered>/*.tmp-*	worktree.py:write_json (Client.write_meta, Client.forward_evictions), worktree.py:cap_log (fuse.log.1.tmp-<pid>)	one write	renamed into place; after a kill Client.sweep_uppers (stale_temps over each worktree directory)
 uppers/*.reaping.json	worktree.py:Client.reap_remove	one reaper removal	reap_remove; Client.restore_reaping (reaper, mount watcher)
 uppers/*.reaping-*	worktree.py:Client.reap_remove	one reaper removal	reap_remove; Client.restore_one
 uppers/*.orphan-*	worktree.py:Client.restore_one	until the owner discards	Client.discard_orphan (owner only, R3a)
@@ -103,49 +221,3 @@ mount:uppers/*.verify	worktree.py:Client.stage_and_verify	one import step	detach
 mount:uppers/*.frozen	worktree.py:Client.import_txn, new_upper_changed	one import step	detach_and_wait in finally
 mount:uppers/*.final	worktree.py:Client.import_txn	one import step	detach_and_wait in finally
 mount:uppers/*.view	worktree.py:Client.frozen_unfinished_work	one reaper check	detach_and_wait in finally
-#
-# signed-by:
-state/worktrees-lost.jsonl	storeloss.go:recordWorktreeLost	for the life of the service; each entry 30 days	storeloss.go:pruneWorktreesLost, every background maintenance round (maintenance.go:finishMaintenanceRound) and every append atomically drop entries older than 30 days (worktreesLostKeep)
-# [r4-chain] Rows below were added by the implementer of slice r4-chain AFTER the signature above
-# (branch slice-r4-chain); they need the reviewer's re-signature. Each names the function that removes it.
-uppers/.reaper.lock	worktree.py:Client.reaper_lock	pipeline lifetime	fixed name (bounded)
-uppers/.*.lock	worktree.py:Client.name_lock	while the name has a worktree, any <name>.* entry (record, journal, aside, orphan, discarded copy) or a holder	Client.sweep_uppers (every reaper and watcher pass): removed when free and nothing else of the name exists; name_lock rechecks the inode
-uppers/.fuse-selftest-*	worktree.py:Client.fuse_selftest	while its binary is the configured one	Client.sweep_uppers removes markers of any other binary
-uppers/.fuse-selftest.*	worktree.py:Client.fuse_selftest	one self-test (its pid and start time in the name)	fuse_selftest finally; Client.sweep_selftests (settle, every watcher pass) when its process is gone
-uppers/audit.jsonl	worktree.py:Client.audit	pipeline lifetime	rotated at AUDIT_MAX_BYTES into audit.jsonl.1 by worktree.py:rotate_log (in Client.audit, under the file lock)
-uppers/audit.jsonl.1	worktree.py:rotate_log	one rotation	replaced at the next rotation
-uppers/<registered>/fuse.log.1	worktree.py:cap_log	while registered	replaced at the next cap; with its upper dir
-state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	gc.go:pruneFlatLocks in every sweep -apply when unheld
-layers/*/layers/*.json.tmp-*	worktree.py:write_json (Chain.add_layer)	one record write	Chain.op_gc (under the chain lock, every maintenance round)
-layers/*/chains/*.json.tmp-*	worktree.py:write_json (Chain.save_chain)	one record write	Chain.op_gc
-layers/*/registry.json.tmp-*	worktree.py:write_json (Chain.register, op_switch, op_unregister, op_rechain)	one registry write	Chain.op_gc
-#
-# [r4-chain re-derivation against main 1baf2cd] Rows below were derived by the IMPLEMENTER of slice r4-chain from a
-# b6_lifecycle_table run on branch slice-r4-chain (331 paths outside the table before) and from reading the owner
-# and the reclaim function named; NOT reviewer-signed (the signature above is of f9d9e240d2ff).
-log/requests	explain.go:requestsDir	pipeline lifetime	directory
-log/requests/*.log	explain.go (one transcript per request)	log_max_bytes x log_keep total, at most maxTranscripts	explain.go:pruneTranscripts at every request
-log/audit-argv.jsonl	ops.go:openRotatingPath (argv.go argvFile)	pipeline lifetime	rotated by ops.go:openRotatingPath
-log/audit-argv.jsonl.[0-9]*	ops.go:openRotatingPath	log_keep rotations	ops.go:openRotatingPath
-log/audit-argv.jsonl.lock	ops.go:openRotatingPath	pipeline lifetime	fixed name
-state/ups	journal.go:upDir	pipeline lifetime	directory
-state/ups/*.json	journal.go:beginUp	one up	journal.go:endUpJournal; journal.go:finishUps (recoveryPass)
-state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
-state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
-state/daemon.json	identity.go:writeDaemonRecord	pipeline lifetime	overwrite (one file)
-state/boot-id	storeloss.go:resetBoot	pipeline lifetime	overwrite (one file)
-state/.reserve	reserve.go:reserveDir	pipeline lifetime	directory of fixed size
-state/.reserve/spare-*	reserve.go	pipeline lifetime	fixed count (refilled, never grows)
-state/.reserve/audit-dropped	reserve.go:reserveCounter	pipeline lifetime	fixed name
-state/discarded	worktree.go:discardedDir	pipeline lifetime	directory
-state/discarded/*	worktree.go:recordDiscarded	project and uid lifetime	overwrite (one per project and uid)
-run-control/control.sock.pid	daemon.go:daemon	daemon lifetime	overwritten at every daemon start (fixed name)
-projects/*.shadow.git.lock	worktree.py:Chain.private_lock	project lifetime	fixed name per project
-uppers/.client.json	worktree.py:Client.record_client	pipeline lifetime	overwrite (one file)
-uppers/.discarded	worktree.py:Client.discarded_root	pipeline lifetime	directory
-uppers/.discarded/*	worktree.py:Client (remove --discard parks the upper)	worktree.discard_hours (default 24; 0 keeps forever)	worktree.py:Client.expire_discarded (full reaper)
-uppers/.reserve	worktree.py:Client (Reserve on the uppers' filesystem)	pipeline lifetime	directory of fixed size
-uppers/.reserve/spare-*	worktree.py:Reserve	pipeline lifetime	fixed count (Reserve.SPARES)
-uppers/.reserve/audit-dropped	worktree.py:Reserve.COUNTER	pipeline lifetime	fixed name
-uppers/.*.gitstate.json	worktree.py:Client.sync_engine_refs	while the name has a worktree	Client.sweep_uppers (every reaper and watcher pass) when the name has no worktree and its lock is free [r4-chain]
-uppers/.lost-reported.json	worktree.py:Client.report_lost_once	pipeline lifetime	overwrite (one file; one key per worktree name ever reported lost, never pruned: grows with distinct lost names)
