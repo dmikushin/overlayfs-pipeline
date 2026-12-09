@@ -266,6 +266,12 @@ func (a *agentChannels) handle(id string, conn *net.UnixConn) {
 	if clientPack != nil {
 		clientPack.Close()
 	}
+	if argv == nil {
+		// sync: the delivery was the whole request.
+		log.Info("agent request forwarded", "argv", req.Argv, "forwarded", argv, "pack", true)
+		reply(controlReply{})
+		return
+	}
 	if err := checkRequest(argv, len(files)-3); err != nil {
 		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "the translated request is invalid: %v", err).Error()})
 		return
@@ -275,11 +281,6 @@ func (a *agentChannels) handle(id string, conn *net.UnixConn) {
 		return
 	}
 	log.Info("agent request forwarded", "argv", req.Argv, "forwarded", argv, "pack", clientPack != nil)
-	if argv == nil {
-		// sync: the delivery was the whole request.
-		reply(controlReply{})
-		return
-	}
 	runRequest(a.ctx, cfg, a.self, conn, cred, cmdline, request, controlRequest{Argv: argv, Quiet: req.Quiet}, files, log, a.adm, unread, reply)
 }
 
@@ -786,7 +787,7 @@ const clientHeadFile = "overlayfs-pipeline-folder-head"
 
 // clientDelivery makes, inside the sandbox, the pack a request carries and
 // the tips it completes: the objects of the commit the request names and of
-// the folder's refs, reflogs and index (ruling F8: the engine's background
+// the folder's refs, reflogs and staged blobs (ruling F8: the engine's background
 // jobs read the folder's git state from these deliveries only), less what
 // the folder's head the service last named reaches (amendment N1: a second
 // sync in a row sends an empty pack). Only what the folder's repository
@@ -795,11 +796,8 @@ const clientHeadFile = "overlayfs-pipeline-folder-head"
 // this repository's objects.
 func clientDelivery(gitDir string, args []string) (*os.File, []string, error) {
 	var tips []string
-	if (args[0] == "land" || args[0] == "measure" || args[0] == "explain") && len(args) > 1 && oidPattern.MatchString(args[1]) {
-		tips = append(tips, args[1])
-	}
 	if out, err := gitOutput("", "rev-list", "--no-walk", "--all", "--reflog"); err == nil {
-		tips = append(tips, strings.Fields(out)...)
+		tips = strings.Fields(out)
 	}
 	if len(tips) > 1 {
 		out, err := gitOutput("", append([]string{"merge-base", "--independent"}, tips...)...)
@@ -807,6 +805,13 @@ func clientDelivery(gitDir string, args []string) (*os.File, []string, error) {
 			return nil, nil, err
 		}
 		tips = strings.Fields(out)
+	}
+	// The commit the request names goes into the pack as it is (pack-objects
+	// stops on one this repository does not hold), and is a tip only when it
+	// is not one already.
+	if (args[0] == "land" || args[0] == "measure" || args[0] == "explain") && len(args) > 1 && oidPattern.MatchString(args[1]) &&
+		!slices.Contains(tips, args[1]) {
+		tips = append(tips, args[1])
 	}
 	if len(tips) > maxAgentTips {
 		tips = nil // the service records no head: the next pack is whole again
@@ -820,11 +825,12 @@ func clientDelivery(gitDir string, args []string) (*os.File, []string, error) {
 			revs = append(revs, "^"+h)
 		}
 	}
+	revs = append(revs, stagedBlobs()...)
 	rd, w, err := os.Pipe()
 	if err != nil {
 		return nil, nil, err
 	}
-	cmd := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--local", "--indexed-objects", "-q")
+	cmd := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--local", "-q")
 	cmd.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	cmd.Stdout, cmd.Stderr = w, os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -835,6 +841,49 @@ func clientDelivery(gitDir string, args []string) (*os.File, []string, error) {
 	w.Close()
 	pack, err := prepared(rd, cmd.Wait, "objects")
 	return pack, tips, err
+}
+
+// stagedBlobs: the blobs of the index that differ from HEAD's tree (every
+// blob of the index when HEAD is unborn), those the repository has. Named
+// one by one rather than with --indexed-objects: a `^head` line excludes
+// what the head reaches from the commits' walk but not from the index's
+// objects, so --indexed-objects re-sent every indexed blob (measured: a second
+// sync in a row delivered 357 bytes); the engine reads the index's blobs only
+// (folder_rechain.py recover_index_blobs), never the index's cached trees.
+func stagedBlobs() []string {
+	var oids []string
+	// Quiet: an unborn HEAD is the case below, not an error.
+	if out, err := sessionCommand("git", "diff-index", "--cached", "--no-renames", "--no-abbrev", "HEAD").Output(); err == nil {
+		for _, l := range strings.Split(string(out), "\n") {
+			f := strings.Fields(l)
+			if len(f) >= 4 && f[1] != "160000" && strings.Trim(f[3], "0") != "" {
+				oids = append(oids, f[3])
+			}
+		}
+	} else if out, err := gitOutput("", "ls-files", "-s"); err == nil {
+		for _, l := range strings.Split(out, "\n") {
+			if f := strings.Fields(l); len(f) >= 2 && f[0] != "160000" {
+				oids = append(oids, f[1])
+			}
+		}
+	}
+	if len(oids) == 0 {
+		return nil
+	}
+	// An intent-to-add entry names a blob the repository need not have.
+	cmd := sessionCommand("git", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	cmd.Stdin = strings.NewReader(strings.Join(oids, "\n") + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var have []string
+	for _, l := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(l); len(f) == 2 && f[1] == "blob" {
+			have = append(have, f[0])
+		}
+	}
+	return have
 }
 
 const agentEnv = "BUILD_SNAPSHOTTER_AGENT"
@@ -990,6 +1039,8 @@ func deliverClientPack(r *folderRecord, view, request string, pack *os.File, tip
 			return err
 		}
 	}
+	logger.Info("agent channel: pack delivered", "folder", r.ID, "request", request, "bytes", n, "empty", empty,
+		"shadow_bytes", dirBytes(repo), "cap", limit)
 	held2 := heldCommits(func(args ...string) *exec.Cmd { return serviceGit(r, view, args...) }, tips)
 	return writeAtomic(filepath.Join(repo, folderHeadFile), []byte(strings.Join(held2, "\n")+"\n"))
 }
