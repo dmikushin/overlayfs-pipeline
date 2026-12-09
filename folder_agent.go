@@ -280,11 +280,27 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*o
 	if r.Repo == "" {
 		return nil, nil, agentRefusal(id, "the folder has no repository of its own")
 	}
+	// land, measure and explain OID run git only on a git view of their own
+	// (service-owned, outside every sandbox; ruling F3), removed when the
+	// translation is done: never on the folder's repository, which the
+	// client writes.
+	var view string
+	defer func() {
+		if view != "" {
+			_ = os.RemoveAll(view)
+		}
+	}()
 	inRepo := func(oid string) error {
 		if !oidPattern.MatchString(oid) {
 			return agentRefusal(id, "%s: %q is not a full commit id", op, clipClient(oid))
 		}
-		if _, err := folderGitOutput(r, "cat-file", "-e", oid+"^{commit}"); err != nil {
+		if view == "" {
+			view = filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-"+newID()[:12]+".git")
+		}
+		if _, err := buildFolderGitViewAt(r, view); err != nil {
+			return agentRefusal(id, "%s: build the request's git view: %v", op, err)
+		}
+		if _, err := serviceGitOutput(r, view, "cat-file", "-e", oid+"^{commit}"); err != nil {
 			return agentRefusal(id, "%s: commit %s is not in this folder's repository", op, oid)
 		}
 		return nil
@@ -301,7 +317,7 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*o
 		if op == "measure" && (len(args) < 3 || args[1] != "--") {
 			return nil, nil, agentRefusal(id, "measure OID -- COMMAND [ARG...]")
 		}
-		pack, err := folderPack(r, oid)
+		pack, err := folderPack(r, view, oid)
 		if err != nil {
 			return nil, nil, agentRefusal(id, "%s: pack commit %s from the folder's repository: %v", op, oid, err)
 		}
@@ -346,13 +362,10 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*o
 	return nil, nil, agentRefusal(id, "%q is not allowed", op)
 }
 
-// folderPack prepares OID's objects from the folder's repository as a thin
+// folderPack prepares OID's objects from the request's git VIEW as a thin
 // pack against the published line (what `land` sends), spooled to an
 // unlinked file.
-func folderPack(r *folderRecord, oid string) (*os.File, error) {
-	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
-		return nil, err
-	}
+func folderPack(r *folderRecord, view, oid string) (*os.File, error) {
 	revs := []string{oid}
 	if tip, err := gitOutput(r.Canonical, "rev-parse", "--verify", "--quiet", publishedRef+"^{commit}"); err == nil && oidPattern.MatchString(tip) {
 		revs = append(revs, "^"+tip)
@@ -361,7 +374,7 @@ func folderPack(r *folderRecord, oid string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := folderGit(r, "pack-objects", "--stdout", "--revs", "--thin", "-q")
+	cmd := serviceGit(r, view, "pack-objects", "--stdout", "--revs", "--thin", "-q")
 	cmd.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	cmd.Stdout = w
 	var stderr strings.Builder

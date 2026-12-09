@@ -145,11 +145,16 @@ func folderGitEnv(repo string, alternates ...string) []string {
 	return env
 }
 
-// folderGit is an engine-side git command on the folder's repository.
-func folderGit(r *folderRecord, args ...string) *exec.Cmd {
-	argv := append([]string{"-c", "core.hooksPath=" + r.EmptyHooks, "-c", "core.fsmonitor=false", "-c", "safe.directory=*"}, args...)
+// serviceGit is an engine-side git command on GITDIR, a service-owned
+// directory no sandbox binds and no client writes (a folder's git view, or
+// the repository the engine is building before it is renamed into place):
+// never the folder's repository itself (ruling F3). Global and system config
+// are /dev/null, hooks are the engine's empty directory, no fsmonitor.
+func serviceGit(r *folderRecord, gitdir string, args ...string) *exec.Cmd {
+	argv := append([]string{"-c", "core.hooksPath=" + r.EmptyHooks, "-c", "core.fsmonitor=false", "-c", "safe.directory=*",
+		"-c", "protocol.allow=never"}, args...)
 	cmd := sessionCommand("git", argv...)
-	cmd.Env = folderGitEnv(r.Repo, r.alternates()...)
+	cmd.Env = append(folderGitEnv(gitdir, r.alternates()...), "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
 	cmd.Dir = "/"
 	return cmd
 }
@@ -164,11 +169,8 @@ func (r *folderRecord) alternates() []string {
 	return alt
 }
 
-func folderGitOutput(r *folderRecord, args ...string) (string, error) {
-	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
-		return "", err
-	}
-	cmd := folderGit(r, args...)
+func serviceGitOutput(r *folderRecord, gitdir string, args ...string) (string, error) {
+	cmd := serviceGit(r, gitdir, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -222,11 +224,11 @@ func buildFolderRepo(r *folderRecord, base string) error {
 				return err
 			}
 		}
-		saved := r.Repo
-		r.Repo = tmp
-		_, err := folderGitOutput(r, "read-tree", base)
-		r.Repo = saved
-		if err != nil {
+		// tmp is the engine's own until the rename: no client has seen it.
+		if _, err := serviceGitOutput(r, tmp, "read-tree", base); err != nil {
+			return err
+		}
+		if err := unsetModuleWorktrees(tmp); err != nil {
 			return err
 		}
 		killPoint("folder-create-repo")
@@ -248,9 +250,47 @@ func buildFolderRepo(r *folderRecord, base string) error {
 // and the module's core.worktree becomes <path_in_container>/<path> (the
 // relative value counted from the old git directory).
 func linkSubmodules(r *folderRecord) error {
-	mods := filepath.Join(r.Repo, "modules")
+	paths, err := topModules(r.Repo)
+	if err != nil {
+		return err
+	}
+	for _, rel := range paths {
+		gd := filepath.Join(r.Repo, "modules", rel)
+		if err := writeFileNoFollow(r.upper(), filepath.Join(rel, ".git"), ".git.tmp", []byte("gitdir: "+gd+"\n"), 0o600, time.Time{}, 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unsetModuleWorktrees unsets core.worktree in every top-level module's
+// config of TMP, the repository buildFolderRepo is building (service-owned
+// until its rename; once the client writes the repository the engine no
+// longer runs git config on it). Unset: git then takes the directory holding
+// the `.git` file, in the sandbox and in the engine's views alike (measured:
+// an absolute <path_in_container>/<path> made the engine's `git add -A` fail
+// in its view, "must be run in a work tree").
+func unsetModuleWorktrees(tmp string) error {
+	paths, err := topModules(tmp)
+	if err != nil {
+		return err
+	}
+	for _, rel := range paths {
+		cmd := sessionCommand("git", "config", "-f", filepath.Join(tmp, "modules", rel, "config"), "--unset-all", "core.worktree")
+		cmd.Env = folderGitEnv(tmp)
+		if out, err := cmd.CombinedOutput(); err != nil && cmd.ProcessState.ExitCode() != 5 {
+			return fmt.Errorf("folder repository: unset core.worktree of module %s: %w: %s", rel, err, out)
+		}
+	}
+	return nil
+}
+
+// topModules: the top-level submodule repositories below REPO/modules (a
+// directory holding HEAD and config; a module's name may hold '/').
+func topModules(repo string) ([]string, error) {
+	mods := filepath.Join(repo, "modules")
 	if !fileExists(mods) {
-		return nil
+		return nil, nil
 	}
 	var paths []string
 	err := filepath.WalkDir(mods, func(path string, d fs.DirEntry, err error) error {
@@ -264,25 +304,7 @@ func linkSubmodules(r *folderRecord) error {
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	for _, rel := range paths {
-		gd := filepath.Join(mods, rel)
-		// Unset: git then takes the directory holding the `.git` file, in the
-		// sandbox and in the engine's views alike (measured: an absolute
-		// <path_in_container>/<path> made the engine's `git add -A` fail
-		// in its view, "must be run in a work tree").
-		cmd := sessionCommand("git", "config", "-f", filepath.Join(gd, "config"), "--unset-all", "core.worktree")
-		cmd.Env = folderGitEnv(r.Repo)
-		if out, err := cmd.CombinedOutput(); err != nil && cmd.ProcessState.ExitCode() != 5 {
-			return fmt.Errorf("folder repository: unset core.worktree of module %s: %w: %s", rel, err, out)
-		}
-		if err := writeFileNoFollow(r.upper(), filepath.Join(rel, ".git"), ".git.tmp", []byte("gitdir: "+gd+"\n"), 0o600, time.Time{}, 0o755); err != nil {
-			return err
-		}
-	}
-	return nil
+	return paths, err
 }
 
 // mergeLayerDir writes into dst the directory rel as an overlay of layers

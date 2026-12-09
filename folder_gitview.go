@@ -266,7 +266,13 @@ func moduleDirs(root string, rootfd int, rel string) ([]string, error) {
 // buildFolderGitView rebuilds the folder's git view from its repository and
 // returns its path.
 func buildFolderGitView(r *folderRecord) (string, error) {
-	view := r.gitView()
+	return buildFolderGitViewAt(r, r.gitView())
+}
+
+// buildFolderGitViewAt builds a git view of the folder's repository at VIEW
+// (a service-owned path: the jobs' r.gitView(), or a request's own view, so
+// that a request running beside a job never shares the job's directory).
+func buildFolderGitViewAt(r *folderRecord, view string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(view), 0700); err != nil {
 		return "", err
 	}

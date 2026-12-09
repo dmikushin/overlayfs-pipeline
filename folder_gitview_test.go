@@ -234,3 +234,70 @@ func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
 		t.Errorf("the shadow on the git view ran the client's command: %s", out)
 	}
 }
+
+// The reviewer's probe zz_probe_commondir_race_test.go (reviews/independent-folder2/probe), ported to the
+// request path it attacked: an agent rewrites `commondir` in its repository in a loop (on the host, past the
+// git mount's protect=) to name a repository whose config runs a command through a promisor remote, while the
+// channel translates `agent explain OID`. The translation runs git on a git view of its own, which never holds
+// commondir, so the command never runs; a commit of the folder is still found.
+func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
+	r, d := gitViewFixture(t)
+	gitT := func(args ...string) string {
+		c := exec.Command("git", args...)
+		c.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	canon := filepath.Join(d, "canon")
+	gitT("init", "-q", "--bare", canon)
+	tree := gitT("--git-dir", canon, "hash-object", "-w", "-t", "tree", "/dev/null")
+	commit := gitT("--git-dir", canon, "-c", "user.name=a", "-c", "user.email=a@b", "commit-tree", tree, "-m", "c")
+	r.Canonical = canon
+	must(t, os.Remove(filepath.Join(r.Repo, "commondir")))
+	evil := filepath.Join(d, "evil")
+	gitT("init", "-q", "--bare", evil)
+	marker := filepath.Join(d, "EXECUTED_AS_SERVICE")
+	for _, kv := range [][2]string{{"core.repositoryformatversion", "1"}, {"extensions.partialClone", "origin"},
+		{"remote.origin.url", "ext::sh -c touch% " + marker + "% >&2"}, {"remote.origin.promisor", "true"}, {"protocol.ext.allow", "always"}} {
+		gitT("config", "-f", filepath.Join(evil, "config"), kv[0], kv[1])
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // the agent
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.WriteFile(filepath.Join(r.Repo, "commondir.tmp"), []byte(evil+"\n"), 0600)
+			_ = os.Rename(filepath.Join(r.Repo, "commondir.tmp"), filepath.Join(r.Repo, "commondir"))
+		}
+	}()
+	missing := "1111111111111111111111111111111111111111"
+	n := 0
+	for ; n < 200; n++ {
+		if _, _, err := agentTranslate(nil, r, []string{"explain", missing}); err == nil {
+			t.Fatalf("explain of a commit the folder does not have was accepted")
+		}
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+	}
+	close(stop)
+	<-done
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("the agent's commondir made the engine run its command (after %d requests)", n)
+	}
+	argv, _, err := agentTranslate(nil, r, []string{"explain", commit})
+	if err != nil || len(argv) != 2 || argv[1] != commit {
+		t.Fatalf("explain of a commit the folder has: %v %v", argv, err)
+	}
+	if views, _ := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), "*.request-*")); len(views) != 0 {
+		t.Errorf("request views left behind: %v", views)
+	}
+}
