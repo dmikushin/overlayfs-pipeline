@@ -15805,6 +15805,26 @@ def spaceloop_job_bound(tmp):
 
 
 @scenario
+def spaceloop_job_oom_killable(tmp):
+    """B3 (a): a request's processes are killable by the OOM killer even when the daemon is OOM-protected: the request
+    supervisor raises an inherited negative oom_score_adj to 0 (inherited -1000 made the kernel skip a job at its
+    memory.max, which then livelocked: 3275db4). A negative value needs privilege, so the supervisor runs in a
+    disposable overlayfs-pipeline-selftest-* system unit with OOMScoreAdjust=-1000, as this uid. Needs sudo."""
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for an OOM-protected unit')
+    unit = f'overlayfs-pipeline-selftest-oom-{os.getpid()}-{time.monotonic_ns()}'
+    script = 'echo outer=$(cat /proc/self/oom_score_adj); exec "$0" request-supervisor 1 0 sh -c "echo job=\$(cat /proc/self/oom_score_adj)"'
+    r = subprocess.run(['sudo', '-n', 'systemd-run', f'--unit={unit}', '-q', '--pipe', '--wait', '-p', 'OOMScoreAdjust=-1000',
+                        '-p', f'User={os.getuid()}', '-p', 'MemoryMax=1G', '-p', 'MemorySwapMax=0', 'sh', '-c', script, binary],
+                       text=True, capture_output=True)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr[-800:])
+    # The precondition: the supervisor's parent is OOM-protected; otherwise the check below proves nothing.
+    assert 'outer=-1000' in r.stdout.split(), (r.stdout, r.stderr[-800:])
+    assert 'job=0' in r.stdout.split(), ('the request inherited an OOM-protected score', r.stdout, r.stderr[-800:])
+    print(f'PASS: under an OOM-protected parent (oom_score_adj -1000) the request ran with 0: {r.stdout.split()}', flush=True)
+
+
+@scenario
 @memory_max('512M')
 def memory_runaway_capped(tmp):
     """Incident 2026-12-09: a daemon that allocates in a loop dies at the harness's MemoryMax; the harness names the

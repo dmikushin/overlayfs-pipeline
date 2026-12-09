@@ -604,7 +604,7 @@ MUTANTS = {
                                      ['go:TestJobCgroupAccounting', 'spaceloop_read_only']),
     'sl_oom_event_fails_job': ('jobcgroup.go', "\treturn kills != 0 || exitCode != 0 && ooms != 0", "\treturn kills != 0 || ooms != 0",
                                ['go:TestJobCgroupAccounting']),
-    'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_bound']),
+    'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_oom_killable']),
     'sl_upper_double_counted': ('spaceloop.go', "\tif j.kind == \"worktree\" {\n\t\tb -= min(b, j.upper)\n\t}\n", "",
                                 ['go:TestSpaceWorktreeBookingNoDoubleCount', 'spaceloop_unsaved_work']),
     'sl_upper_unbounded': ('spaceloop.go', "\tif size := l.fsSize(\"worktree\", project); size != 0 && n > size {", "\tif size := l.fsSize(\"worktree\", project); false && n > size {",
