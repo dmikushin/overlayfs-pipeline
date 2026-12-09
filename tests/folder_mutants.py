@@ -46,11 +46,11 @@ MUTANTS = {
     "no_rollback": ("folder.go", "	cause := fmt.Errorf(\"folder %s: rechain onto %s interrupted before its plan\", id, j.Base)\n",
                     "	return nil\n	cause := fmt.Errorf(\"folder %s: rechain onto %s interrupted before its plan\", id, j.Base)\n",
                     ["--only", "kill"], "kill_folder-stopped"),
-    "keep_lower_identical": ("folder_rechain.py", "if low is not None and same_file(os.path.join(o.upper, q), low):", "if False:",
+    "keep_lower_identical": ("folder_rechain.py", "if low is not None and safepath.same_as_lower(o.upper, q, low):", "if False:",
                              ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
     "keep_ignored": ("folder_rechain.py", "        for q in build_outputs(ignored, o.build_dirs, o.ignored_work):",
                      "        for q in []:", ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
-    "no_touch": ("folder_rechain.py", "        os.utime(os.path.join(o.upper, q), (now, now), follow_symlinks=False)", "        pass",
+    "no_touch": ("folder_rechain.py", "        safepath.utime(o.upper, q, (now, now))", "        pass",
                  ["--only", "s2"], "s2_rechain2_outputs_equal_clean_build"),
     "no_materialize": ("folder.go", "if r.GenCommit == r.Pending.Base {", "if true {", ["--only", "s2"], "s2_offline_view_equals_ls_tree"),
     "conflicts_not_listed": ("folder.go", 'r.Conflicts = jsonStrings(report["conflicts"])', "r.Conflicts = nil",
@@ -82,6 +82,37 @@ MUTANTS = {
                            ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_ledger_charged_matches_upper"),
     "shadow_drops_ignored_work": ("folder_rechain.py", "        if stored:\n", "        if False:\n", ["--only", "s5"],
                                   "s5_restore_keeps_ignored_work"),
+    # Rulings F1/F2 after the independent review of folder-all2 (folder_safepath.py, folder_safepath.go).
+    # F1 rechain: the refusal before the plan (check_puts); without it the write step refuses after the plan,
+    # and a refused folder could only be rolled forward.
+    "rechain_refuses_after_plan": ("folder_rechain.py", "        safepath.check_puts(o.upper,", "        (lambda *_: None)(o.upper,",
+                                   ["--only", "safepath"], "safepath_rechain_escape_refused_before_plan"),
+    # F1 rechain: the write step follows a symlinked directory again (no plan check, the parent opened with following).
+    "rechain_write_follows_symlink": ([("folder_rechain.py", "        safepath.check_puts(o.upper,", "        (lambda *_: None)(o.upper,"),
+                                       ("folder_safepath.py", "                nfd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)\n            except FileNotFoundError:\n                create(fd, c, prefix)",
+                                        "                nfd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)\n            except FileNotFoundError:\n                create(fd, c, prefix)")],
+                                      None, None, ["--only", "safepath"], "safepath_rechain_escape_refused"),
+    # F1 rechain, the rmtree shape: a directory where the new tree puts a file is removed through the symlinked parent.
+    "rechain_rmtree_follows_symlink": ([("folder_rechain.py", "        safepath.check_puts(o.upper,", "        (lambda *_: None)(o.upper,"),
+                                        ("folder_safepath.py", "                nfd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)\n            except FileNotFoundError:\n                create(fd, c, prefix)",
+                                         "                nfd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)\n            except FileNotFoundError:\n                create(fd, c, prefix)")],
+                                       None, None, ["--only", "safepath"], "safepath_rechain_rmtree_refused"),
+    # F2: the lower-identical drop ignores an opaque directory of the upper again.
+    "drop_ignores_opaque": ("folder_safepath.py", "                if _opaque_fd(fd):\n                    return None\n", "",
+                            ["--only", "safepath"], "safepath_rechain_opaque_kept"),
+    # F1 undelete: the old write through upper/<path>.undelete.
+    "undelete_follows_symlink": ("folder_agent.go", "if err := writeFileNoFollow(r.upper(), e.Path, filepath.Base(e.Path)+\".undelete\", data, st.Mode&0o777,\n\t\t\t\ttime.Unix(st.Mtim.Unix()), 0755); err != nil {",
+                                 "if err := os.WriteFile(filepath.Join(r.upper(), e.Path+\".undelete\"), data, 0644); err != nil {",
+                                 ["--only", "safepath"], "safepath_undelete_refused"),
+    # F1 repository clean-up: the walk refuses nothing and the alternates write follows objects -> <dir> again.
+    "sanitize_follows_symlink": ([("folder_repo.go", "\t\tif d.Type()&fs.ModeSymlink != 0 {\n\t\t\treturn &refusedPathError{", "\t\tif false {\n\t\t\treturn &refusedPathError{"),
+                                  ("folder_repo.go", "\tif err := writeFileNoFollow(repo, \"objects/info/alternates\", \".alternates.sanitize\", []byte(gitStore+\"/objects\\n\"), 0o600, time.Time{}, 0o700); err != nil {",
+                                   "\t_ = os.MkdirAll(filepath.Join(repo, \"objects\", \"info\"), 0700)\n\tif err := writeAtomic(filepath.Join(repo, \"objects/info/alternates\"), []byte(gitStore+\"/objects\\n\")); err != nil {")],
+                                 None, None, ["--only", "safepath"], "safepath_repo_sanitize_refused"),
+    # F1 submodule links: <upper>/<module>/.git written through a symlinked module directory again.
+    "submodule_link_follows_symlink": ("folder_repo.go", "\t\tif err := writeFileNoFollow(r.upper(), filepath.Join(rel, \".git\"), \".git.tmp\", []byte(\"gitdir: \"+gd+\"\\n\"), 0o600, time.Time{}, 0o755); err != nil {",
+                                       "\t\t_ = os.MkdirAll(filepath.Join(r.upper(), rel), 0755)\n\t\tif err := writeAtomic(filepath.Join(r.upper(), rel, \".git\"), []byte(\"gitdir: \"+gd+\"\\n\")); err != nil {",
+                                       ["--only", "safepath"], "safepath_submodule_links_refused"),
 }
 
 NOCAP = ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",')

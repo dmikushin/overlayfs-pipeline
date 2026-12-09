@@ -45,6 +45,8 @@ import subprocess
 import sys
 import time
 
+import folder_safepath as safepath
+
 
 def run(cmd, env=None, cwd=None, inp=None, check=True):
     p = subprocess.run(cmd, env=env, cwd=cwd, input=inp, capture_output=True)
@@ -56,38 +58,6 @@ def run(cmd, env=None, cwd=None, inp=None, check=True):
 
 def is_whiteout(st_):
     return stat.S_ISCHR(st_.st_mode) and st_.st_rdev == 0
-
-
-def same_file(a, b):
-    """True when A (an upper file) has the same type, content and exec bit as B (a lower file)."""
-    sa, sb = os.lstat(a), os.lstat(b)
-    if stat.S_ISLNK(sa.st_mode) and stat.S_ISLNK(sb.st_mode):
-        return os.readlink(a) == os.readlink(b)
-    if not (stat.S_ISREG(sa.st_mode) and stat.S_ISREG(sb.st_mode)):
-        return False
-    if (sa.st_mode & 0o111) != (sb.st_mode & 0o111) or sa.st_size != sb.st_size:
-        return False
-    with open(a, "rb") as f1, open(b, "rb") as f2:
-        while True:
-            x, y = f1.read(1 << 20), f2.read(1 << 20)
-            if x != y:
-                return False
-            if not x:
-                return True
-
-
-def lower_of(lowers, rel):
-    """The file the lower chain (top first) shows at REL, or None (absent or whited out)."""
-    parts = rel.split("/")
-    for l in lowers:
-        for i in range(1, len(parts)):
-            d = os.path.join(l, *parts[:i])
-            if os.path.lexists(d) and is_whiteout(os.lstat(d)):
-                return None
-        q = os.path.join(l, rel)
-        if os.path.lexists(q):
-            return None if is_whiteout(os.lstat(q)) else q
-    return None
 
 
 def upper_files(upper):
@@ -396,6 +366,10 @@ def plan(o, alternates, base_env, safe, plan_dir):
         gitlinks = [l.split("\t", 1)[1] for l in g("ls-tree", "-r", "-z", t_tree).stdout.decode().split("\0")
                     if l.startswith("160000 ")]
         p.update(head=m, T_tree=t_tree, index_tree=ip_tree, entries=entries, gitlinks=gitlinks)
+        # Ruling F1: a client symlink step 5 would have to pass is refused here, before the plan exists,
+        # so the rechain rolls back and the folder stays as it was (apply checks again as it writes).
+        safepath.check_puts(o.upper, [(e["path"], "120000" in (e["old_mode"], e["mode"])) for e in entries
+                                      if "160000" not in (e["old_mode"], e["mode"])])
     finally:
         if not restore:
             run(["fusermount3", "-u", view])
@@ -417,42 +391,38 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
     for e in os.listdir(o.work):
         q = os.path.join(o.work, e)
         shutil.rmtree(q) if os.path.isdir(q) and not os.path.islink(q) else os.unlink(q)
+    # Step 5's files are written on the raw upper with the fork's whiteout and copy-up semantics, every
+    # path component opened without following a symlink (ruling F1, folder_safepath): through the
+    # mount, a symlink the client left in an ignored directory took the write outside the folder.
+    env = dict(base_env, GIT_DIR=o.git_dir, GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([objs] + alternates))
+    g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
+    lowers_new = o.new_lowers.split(":")
+    written, deleted, skipped = [], [], []
+    for n, e in enumerate(p["entries"]):
+        path = e["path"]
+        if "160000" in (e["old_mode"], e["mode"]):
+            skipped.append(path)  # a submodule's checkout comes from the lower
+            continue
+        was_link = "120000" in (e["old_mode"], e["mode"])  # the plan's own link there (a rerun finds it written)
+        if e["status"] == "D":
+            safepath.put(o.upper, lowers_new, path, "absent", was_link=was_link)
+            deleted.append(path)
+        else:
+            data = g("cat-file", "blob", e["blob"]).stdout
+            if e["mode"] == "120000":
+                safepath.put(o.upper, lowers_new, path, "symlink", data, was_link=was_link)
+            else:
+                safepath.put(o.upper, lowers_new, path, "file", data, 0o755 if e["mode"] == "100755" else 0o644,
+                             was_link=was_link)
+            written.append(path)
+        if n == len(p["entries"]) // 2:
+            kill_point(o, "folder-applying")
+    # restore: the exact permission bits the shadow recorded (a tree keeps only 644/755).
+    for path, mode in sorted(p.get("modes", {}).items()):
+        safepath.chmod_shown(o.upper, lowers_new, path, int(mode, 8))
     run([o.fov, "-o", "lowerdir=%s,upperdir=%s,workdir=%s" % (o.new_lowers, o.upper, o.work), mnt])
     try:
-        env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=mnt,
-                   GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([objs] + alternates))
-        g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
-        written, deleted, skipped = [], [], []
-        for n, e in enumerate(p["entries"]):
-            path = e["path"]
-            if "160000" in (e["old_mode"], e["mode"]):
-                skipped.append(path)  # a submodule's checkout comes from the lower
-                continue
-            dst = os.path.join(mnt, path)
-            if os.path.lexists(dst):
-                if os.path.isdir(dst) and not os.path.islink(dst):
-                    shutil.rmtree(dst)
-                else:
-                    os.unlink(dst)
-            if e["status"] == "D":
-                deleted.append(path)
-            else:
-                data = g("cat-file", "blob", e["blob"]).stdout
-                os.makedirs(os.path.dirname(dst) or mnt, exist_ok=True)
-                if e["mode"] == "120000":
-                    os.symlink(data.decode(), dst)
-                else:
-                    with open(dst, "wb") as f:
-                        f.write(data)
-                    os.chmod(dst, 0o755 if e["mode"] == "100755" else 0o644)
-                written.append(path)
-            if n == len(p["entries"]) // 2:
-                kill_point(o, "folder-applying")
-        # restore: the exact permission bits the shadow recorded (a tree keeps only 644/755).
-        for path, mode in sorted(p.get("modes", {}).items()):
-            dst = os.path.join(mnt, path)
-            if os.path.lexists(dst) and not os.path.islink(dst):
-                os.chmod(dst, int(mode, 8))
+        env["GIT_WORK_TREE"] = mnt
         # The new commits and blobs into the folder's own repository (the agent's git needs them).
         dest = os.path.join(o.git_dir, "objects")
         for srcdir in [objs] + ([o.extra_objects] if o.extra_objects else []):
@@ -460,12 +430,21 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
                 rel = os.path.relpath(root, srcdir)
                 if rel == "info" or rel.startswith("info/") or "incoming-" in rel:
                     continue
-                os.makedirs(os.path.join(dest, rel), exist_ok=True)
-                for fn in files:
-                    d = os.path.join(dest, rel, fn)
-                    if not os.path.exists(d):
-                        shutil.copyfile(os.path.join(root, fn), d + ".tmp")
-                        os.rename(d + ".tmp", d)
+                # The client can write its repository through the git mount: a symlink on the way is refused.
+                dfd = safepath.open_dir(o.git_dir, os.path.normpath(os.path.join("objects", rel)),
+                                        create=lambda pfd, name, _prefix: os.mkdir(name, dir_fd=pfd))
+                try:
+                    for fn in files:
+                        if safepath.lstat_at(dfd, fn) is not None:
+                            continue
+                        with open(os.path.join(root, fn), "rb") as src:
+                            t = os.open(fn + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                        0o444, dir_fd=dfd)
+                            with os.fdopen(t, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                        os.rename(fn + ".tmp", fn, src_dir_fd=dfd, dst_dir_fd=dfd)
+                finally:
+                    os.close(dfd)
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = ":".join(alternates)
         g("update-ref", "--no-deref", "-m", "folder %s onto %s" % (o.mode, o.new_base), "HEAD", p["head"])
         g("read-tree", p["index_tree"])
@@ -481,20 +460,21 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
     now = time.time()
     if o.mode == "rechain":
         for q in build_outputs(ignored, o.build_dirs, o.ignored_work):
-            deleted_bytes += os.lstat(os.path.join(o.upper, q)).st_size
-            os.unlink(os.path.join(o.upper, q))
+            deleted_bytes += safepath.lstat(o.upper, q).st_size
+            safepath.remove(o.upper, q)
             deleted_build.append(q)
-        lowers_new = o.new_lowers.split(":")
+        # Ruling F2: the lower counts only where the merged view shows it, i.e. no opaque directory,
+        # whiteout or non-directory of the upper on the way hides it.
         for q in upper_files(o.upper):
-            low = lower_of(lowers_new, q)
-            if low is not None and same_file(os.path.join(o.upper, q), low):
-                os.unlink(os.path.join(o.upper, q))
+            low = safepath.lower_shown(o.upper, lowers_new, q)
+            if low is not None and safepath.same_as_lower(o.upper, q, low):
+                safepath.remove(o.upper, q)
                 dropped_same.append(q)
     skip = set(ignored)
     for q in upper_files(o.upper):
         if q in skip:
             continue
-        os.utime(os.path.join(o.upper, q), (now, now), follow_symlinks=False)
+        safepath.utime(o.upper, q, (now, now))
         touched.append(q)
     kill_point(o, "folder-applied")
     return dict(written=written, deleted=deleted, skipped_gitlinks=skipped, deleted_build_outputs=deleted_build,
@@ -556,11 +536,19 @@ def main():
         with open(os.path.join(o.plan, "plan.json")) as f:
             p = json.load(f)
     else:
-        p = plan(o, alternates, base_env, safe, o.plan)
+        try:
+            p = plan(o, alternates, base_env, safe, o.plan)
+        except safepath.Refused as e:
+            sys.stderr.write("folder_rechain: %s; a service-side write never follows a link the client placed (ruling F1)\n" % e)
+            sys.exit(2)
     kill_point(o, "folder-planned")
     report = dict(p, resumed=resumed)
     report.pop("entries")
-    report.update(apply(o, p, alternates, base_env, safe, o.plan))
+    try:
+        report.update(apply(o, p, alternates, base_env, safe, o.plan))
+    except safepath.Refused as e:
+        sys.stderr.write("folder_rechain: %s; a service-side write never follows a link the client placed (ruling F1)\n" % e)
+        sys.exit(2)
     report["seconds"] = round(time.monotonic() - t0, 3)
     shutil.rmtree(o.scratch, ignore_errors=True)
     print(json.dumps(report, indent=1))
