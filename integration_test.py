@@ -6597,6 +6597,15 @@ def review2_fifo_xattr_mtime_links(tmp):
         assert os.getxattr(m1 / 'a/b/f7.cpp', 'user.review') == b'tracked', 'xattr of an unchanged tracked file lost'
         assert os.lstat(m1 / 'a/b/f8.cpp').st_ino == os.lstat(m1 / 'f8_link.cpp').st_ino, 'hard link to a tracked file split'
         assert os.lstat(m1 / 'u.txt').st_mtime_ns == 1764000000123456789, os.lstat(m1 / 'u.txt').st_mtime_ns
+        # The pinned entries are in the new upper itself, not only served by the chain:
+        # without the xattr/hard-link pin the staged layer would omit them and the
+        # upper would not hold them (r2_no_xattr_pin, r2_no_hardlink_pin).
+        upper = f.uppers / 'm1' / 'upper'
+        assert (upper / 'u.txt').exists() and (upper / 'u_hard.txt').exists(), 'xattr/hardlink-pinned files missing from the upper'
+        assert os.getxattr(upper / 'u.txt', 'user.review') == b'keep-me', 'xattr lost in the upper'
+        assert os.lstat(upper / 'u.txt').st_ino == os.lstat(upper / 'u_hard.txt').st_ino, 'hard link split in the upper'
+        assert (upper / 'a/b/f7.cpp').exists() and os.getxattr(upper / 'a/b/f7.cpp', 'user.review') == b'tracked'
+        assert (upper / 'f8_link.cpp').exists() and os.lstat(upper / 'a/b/f8.cpp').st_ino == os.lstat(upper / 'f8_link.cpp').st_ino
         assert os.lstat(m1 / 'a/b/f3.cpp').st_mtime >= 1, os.lstat(m1 / 'a/b/f3.cpp').st_mtime
         assert os.lstat(m1 / 'a/b/f5.cpp').st_mtime_ns >= untouched, 'an unchanged source got older'
         assert view_and_git(m1)[1] == before[1]
