@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Acceptance of agent folders, slices S1 and S2 (design/one-folder.md).
 
-usage: folder_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only s1|s2] [--keep]
+usage: folder_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only s1|s2|...|safepath] [--keep]
 
 DIR holds a built `bs` (build-snapshotter) and the repository's scripts; BINARY is the fork's
 fuse-overlayfs; --bwrap names the directory with bwrap.so and libbwrap.so.0 (the bubblewrap
@@ -1015,13 +1015,45 @@ def reap(e):
         e.bs("folder", "release", n, check_rc=False)
 
 
+def safepath(a):
+    """Ruling F1/F2 (design/one-folder.md, after the independent review of folder-all2): service-side
+    file operations on a folder refuse a symlink the client placed, and the rechain's lower-identical
+    drop respects an opaque directory of the upper. The rechain shapes run folder_rechain.py of --tree
+    directly (tests/folder_safepath_fixture.sh, the review's probes); undelete, the repository
+    clean-up and the submodule links run as Go tests of this tree (folder_safepath_test.go). Needs no
+    disposable users."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    fx = os.path.join(here, "tests", "folder_safepath_fixture.sh")
+
+    def shape(name):
+        p = sh(["bash", fx, name, os.path.join(a.root, "safepath-" + name), os.path.abspath(a.tree), a.fuse], check_rc=False)
+        return dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+
+    for name, f in (("escape", "f:./victim.txt ENGINE"), ("rmtree", "d:./precious f:./precious/state.json ENGINE")):
+        r = shape(name)
+        check("safepath_rechain_%s_refused" % name, r.get("rc") == "2" and "refused" in r.get("stderr", "") and "/upper/gen:" in r.get("stderr", "")
+              and r.get("outside", "").strip() == f, "rc=%s outside=%r stderr=%r" % (r.get("rc"), r.get("outside"), r.get("stderr", "")[-300:]))
+        # Refused before the plan exists: the daemon rolls the rechain back and the folder stays usable.
+        check("safepath_rechain_%s_refused_before_plan" % name, r.get("plan_exists") == "no", "plan_exists=%s" % r.get("plan_exists"))
+    r = shape("opaque")
+    check("safepath_rechain_opaque_kept", r.get("rc") == "0" and "d/keep.c" not in r.get("dropped", "").split()
+          and r.get("shows_d", "").split() == ["keep.c", "new.c"], "rc=%s dropped=%r shows_d=%r stderr=%r" % (
+              r.get("rc"), r.get("dropped"), r.get("shows_d"), r.get("stderr", "")[-300:]))
+    for check_name, tests in (("safepath_undelete_refused", "TestUndelete"), ("safepath_repo_sanitize_refused", "TestSanitize"),
+                              ("safepath_submodule_links_refused", "TestLinkSubmodules")):
+        p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "."], cwd=here, capture_output=True, text=True,
+                           env=dict(os.environ, GO111MODULE="on"))
+        fails = [l.strip() for l in p.stdout.splitlines() if l.startswith("--- FAIL") or "_test.go:" in l]
+        check(check_name, p.returncode == 0 and "--- PASS" in p.stdout, "rc=%d %s" % (p.returncode, " | ".join(fails)[:400] or p.stderr[-300:]))
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/folder-all/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath"))
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
@@ -1031,6 +1063,11 @@ def main():
     # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
     a.add_argument("--cap", default="8388608")
     a = a.parse_args()
+    if a.only == "safepath":
+        safepath(a)
+        passed = sum(1 for _, ok in results if ok)
+        print("total=%d passed=%d failed=%d" % (len(results), passed, len(results) - passed))
+        sys.exit(0 if passed == len(results) else 1)
     e = Env(a)
     e.setup()
     try:
