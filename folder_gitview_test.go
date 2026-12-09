@@ -30,7 +30,7 @@ func gitViewFixture(t *testing.T) (*folderRecord, string) {
 			t.Fatal(err)
 		}
 	}
-	return &folderRecord{ID: "f", Repo: repo, EmptyHooks: filepath.Join(d, "hooks")}, d
+	return &folderRecord{ID: "f", Repo: repo, EmptyHooks: filepath.Join(d, "hooks"), MaxUpperBytes: 64 << 20}, d
 }
 
 // The engine's git view copies the state, never the client's configuration
@@ -258,7 +258,7 @@ func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
 		}
 		c := strings.TrimSpace(string(out))
 		c = c[strings.LastIndex(c, "\n")+1:]
-		r := &folderRecord{ID: "f", Repo: filepath.Join(d, "p", "folders", "f.git"), EmptyHooks: filepath.Join(d, "hooks")}
+		r := &folderRecord{ID: "f", Repo: filepath.Join(d, "p", "folders", "f.git"), EmptyHooks: filepath.Join(d, "hooks"), MaxUpperBytes: 64 << 20}
 		if gitDir == "view" {
 			v, err := buildFolderGitView(r)
 			if err != nil {
@@ -331,7 +331,7 @@ func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
 	missing := "1111111111111111111111111111111111111111"
 	n := 0
 	for ; n < 200; n++ {
-		if _, _, err := agentTranslate(nil, r, []string{"explain", missing}, emptyPack(t)); err == nil {
+		if _, _, err := agentTranslate(nil, r, "testrequest", []string{"explain", missing}, nil, emptyPack(t)); err == nil {
 			t.Fatalf("explain of a commit the folder does not have was accepted")
 		}
 		if _, err := os.Stat(marker); err == nil {
@@ -343,7 +343,7 @@ func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatalf("the agent's commondir made the engine run its command (after %d requests)", n)
 	}
-	argv, _, err := agentTranslate(nil, r, []string{"explain", commit}, emptyPack(t))
+	argv, _, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, emptyPack(t))
 	if err != nil || len(argv) != 2 || argv[1] != commit {
 		t.Fatalf("explain of a commit the folder has: %v %v", argv, err)
 	}
@@ -413,14 +413,14 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	commit := gitIn(r.Repo, "", "commit-tree", tree, "-p", base, "-m", "agent")
 
 	// Without the client's objects the engine does not find the commit: it does not read the repository's.
-	if _, _, err := agentTranslate(nil, r, []string{"explain", commit}, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
+	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
 		t.Fatalf("explain with an empty pack: want a refusal, got %v", err)
 	}
-	if _, _, err := agentTranslate(nil, r, []string{"land", commit}, nil); err == nil || !strings.Contains(err.Error(), "no pack on descriptor 3") {
+	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"land", commit}, nil, nil); err == nil || !strings.Contains(err.Error(), "no pack on descriptor 3") {
 		t.Fatalf("land without a pack: want a refusal, got %v", err)
 	}
 	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects.
-	argv, extra, err := agentTranslate(nil, r, []string{"land", commit}, packOf(t, r.Repo, commit+"\n", "--revs", "--local"))
+	argv, extra, err := agentTranslate(nil, r, "testrequest", []string{"land", commit}, nil, packOf(t, r.Repo, commit+"\n", "--revs", "--local"))
 	if err != nil || len(extra) != 1 || argv[0] != "land" || argv[len(argv)-1] != commit {
 		t.Fatalf("land with the client's pack: %v %v %v", argv, extra, err)
 	}
@@ -442,9 +442,51 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	// A commit naming an object neither the pack nor the canonical objects hold: index-pack --strict refuses.
 	broken := gitIn(r.Repo, "tree "+tree+"\nparent 1234567890123456789012345678901234567890\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nbroken\n",
 		"hash-object", "-t", "commit", "-w", "--stdin")
-	_, _, err = agentTranslate(nil, r, []string{"explain", broken}, packOf(t, r.Repo, broken+"\n"))
+	_, _, err = agentTranslate(nil, r, "testrequest", []string{"explain", broken}, nil, packOf(t, r.Repo, broken+"\n"))
 	if err == nil || !strings.Contains(err.Error(), "index-pack --strict") {
 		t.Fatalf("explain of a commit with a missing parent: want index-pack's refusal, got %v", err)
+	}
+	// Amendment N1: status carries no pack (the request names none, and one sent is refused).
+	if argv, _, err := agentTranslate(nil, r, "testrequest", []string{"status"}, nil, nil); err != nil || argv[2] != "status" {
+		t.Fatalf("status without a pack: %v %v", argv, err)
+	}
+	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"status"}, nil, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "carries no pack") {
+		t.Fatalf("status with a pack: want a refusal, got %v", err)
+	}
+	// sync: the delivery is the request; its tips become the folder's head, and a pack less what the head
+	// reaches (what agentClient sends next) is empty and accepted.
+	if argv, _, err := agentTranslate(nil, r, "sync1", []string{"sync"}, []string{commit}, packOf(t, r.Repo, commit+"\n", "--revs", "--local")); err != nil || argv != nil {
+		t.Fatalf("sync: %v %v", argv, err)
+	}
+	if head := folderHead(r); len(head) != 1 || head[0] != commit {
+		t.Fatalf("folder head after sync: %v, want [%s]", head, commit)
+	}
+	again := packOf(t, r.Repo, commit+"\n^"+commit+"\n", "--revs", "--local")
+	if empty, err := emptyPackFile(again.Name()); err != nil || !empty {
+		t.Fatalf("the second sync's pack is not empty: %v %v", empty, err)
+	}
+	if _, _, err := agentTranslate(nil, r, "sync2", []string{"sync"}, []string{commit}, again); err != nil {
+		t.Fatalf("empty sync: %v", err)
+	}
+	// The cap: a delivery that would take the shadow repository over it is refused whole.
+	held := dirBytes(r.shadowRepo())
+	r.MaxUpperBytes = held + 4096
+	bigData := make([]byte, 1<<20)
+	for i := range bigData {
+		bigData[i] = byte(i*7919 + i>>8)
+	}
+	bigBlob := gitIn(r.Repo, string(bigData), "hash-object", "-w", "--stdin")
+	bigTree := gitIn(r.Repo, "100644 blob "+bigBlob+"\tbig2\n", "mktree")
+	bigCommit := gitIn(r.Repo, "", "commit-tree", bigTree, "-p", commit, "-m", "big")
+	_, _, err = agentTranslate(nil, r, "sync3", []string{"sync"}, []string{bigCommit}, packOf(t, r.Repo, bigCommit+"\n^"+commit+"\n", "--revs", "--local"))
+	if err == nil || !strings.Contains(err.Error(), "refused by the shadow repository's cap") {
+		t.Fatalf("an over-cap sync: want the cap's refusal, got %v", err)
+	}
+	if after := dirBytes(r.shadowRepo()); after > r.shadowCap() {
+		t.Fatalf("the shadow repository holds %d bytes after the refusal, cap %d", after, r.shadowCap())
+	}
+	if head := folderHead(r); len(head) != 1 || head[0] != commit {
+		t.Fatalf("folder head after the refused sync: %v, want [%s]", head, commit)
 	}
 	if views, _ := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), "*.request-*")); len(views) != 0 {
 		t.Errorf("request views left behind: %v", views)

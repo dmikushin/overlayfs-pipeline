@@ -474,7 +474,9 @@ SHAPE_STATUS = "git status --porcelain --untracked-files=all"
 def shape_prepare(e, f):
     """The agent's own work in three states: one commit (src/lib.c), one staged change (a new
     file), one unstaged change (line 1 of src/f.c); returns its commit and status."""
-    r = e.sandbox(f, "set -e; echo '/* agent commit */' >> src/lib.c; git commit -qam 'agent: lib.c'; "
+    # GIT_CONFIG_COUNT=0: without the launcher's post-commit sync (amendment N1), so the commit stays
+    # undelivered and the owner's rechain below waits for it.
+    r = e.sandbox(f, "set -e; echo '/* agent commit */' >> src/lib.c; GIT_CONFIG_COUNT=0 git commit -qam 'agent: lib.c'; "
                      "echo staged > notes.txt; git add notes.txt; "
                      "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c; cat /tmp/f.c > src/f.c; "
                      "git rev-parse HEAD; " + SHAPE_STATUS, check_rc=False)
@@ -484,11 +486,11 @@ def shape_prepare(e, f):
 
 
 def deliver(e, f):
-    """An agent request (status): it carries the client's pack, the only way the engine gets the folder's
+    """An agent request (sync, amendment N1): it carries the client's pack, the only way the engine gets the folder's
     own objects (ruling F8), and a rechain deferred for them is performed inside it."""
-    r = e.sandbox(f, "bs agent status >/dev/null", check_rc=False)
+    r = e.sandbox(f, "bs agent sync >/dev/null", check_rc=False)
     if r.returncode != 0:
-        raise SystemExit("folder_acceptance: bs agent status in %s: %s %s" % (f["id"], r.stdout[-300:], r.stderr[-300:]))
+        raise SystemExit("folder_acceptance: bs agent sync in %s: %s %s" % (f["id"], r.stdout[-300:], r.stderr[-300:]))
 
 
 def shape_after(e, f, base, before):
@@ -1012,7 +1014,7 @@ def s5_shadow_cap(e):
     # A fresh folder, within the caps: the upper holds one of the two files at a time, the repository the stash.
     g = create(e, "--name", "s5d")
     w = e.sandbox(g, "head -c %d /dev/urandom > big.bin && git add big.bin && git stash -q && test ! -e big.bin "
-                     "&& head -c %d /dev/urandom > big.local && bs agent status >/dev/null" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
+                     "&& head -c %d /dev/urandom > big.local && bs agent sync >/dev/null" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
     r = shadow_now(e, "s5d")
     rec = record(e, "s5d")
     refused = rec.get("shadow_refused") or {}
@@ -1052,12 +1054,23 @@ def reap(e):
     # the ledger check below, so the first folders are not reaped before it).
     # Each ends with an agent request where its work made objects: the request's pack is how the engine gets
     # them (ruling F8); without it the folder is kept as waiting for its next request instead.
-    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain && bs agent status >/dev/null",
+    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain && bs agent sync >/dev/null",
              "rp-skipwt": "echo '/* hidden */' >> src/main.c && git update-index --skip-worktree src/main.c",
              "rp-subedit": "echo '/* sub */' >> sub/util.c",
-             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local && bs agent status >/dev/null",
-             # Ruling F8: the same commit never delivered: kept, waiting for the folder's next request.
-             "rp-undelivered": "echo '/* local */' >> src/main.c && git commit -qam local",
+             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local && bs agent sync >/dev/null",
+             # Ruling F8: the same commit never delivered (GIT_CONFIG_COUNT=0: without the launcher's
+             # post-commit sync): kept, waiting for the folder's next request.
+             "rp-undelivered": "echo '/* local */' >> src/main.c && GIT_CONFIG_COUNT=0 git commit -qam local",
+             # Amendment N1: the launcher's post-commit hook delivers a commit (`bs agent sync`) with no
+             # request of the agent: kept as unlanded work, not as waiting.
+             "rp-hooked": "echo '/* hooked */' >> src/main.c && git commit -qam hooked",
+             # Amendment N2: the published line has a commit whose change differs from the agent's only in
+             # whitespace (the agent's line is indented: a different program for a whitespace-sensitive
+             # language); `patch-id --stable` matched them. The agent's commit is its own work: kept.
+             # A new file, so the landing does not touch src/main.c, which rp-landed lands into.
+             "rp-whitespace": "printf 'if x:\\n    y = 1\\nz = 1\\n' > ws.py && git add ws.py && git commit -qm pub "
+                              "&& bs agent land HEAD >/dev/null && git reset -q --hard HEAD^ "
+                              "&& printf 'if x:\\n    y = 1\\n    z = 1\\n' > ws.py && git add ws.py && git commit -qm ws",
              # Ruling F9: a commit that landed (the train publishes its own commit of the candidate, a new id)
              # is no longer the folder's own work: this folder is reaped, rp-commit (unlanded) is kept.
              "rp-landed": "echo '/* landed */' >> src/main.c && git commit -qam landed && bs agent land HEAD >/dev/null"}
@@ -1120,7 +1133,8 @@ def reap(e):
     check("s5_reap_keeps_ignored_work", "rp-ignored" in left and "notes.local" in kept.get("rp-ignored", ""), "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work_glob", "rp-keepglob" in left and "obj/x.keep" in kept.get("rp-keepglob", ""), "kept=%s" % kept)
     for n, want in (("rp-stash", "stash"), ("rp-skipwt", "skip-worktree"), ("rp-subedit", "submodule sub"),
-                    ("rp-commit", "not on the published line"), ("rp-undelivered", "waits for its next request")):
+                    ("rp-commit", "not on the published line"), ("rp-undelivered", "waits for its next request"),
+                    ("rp-hooked", "not on the published line"), ("rp-whitespace", "not on the published line")):
         check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
               "kept=%r" % kept.get(n))
     check("s5_reap_landed_work", "rp-landed" not in left and "rp-landed" in reaped and unit_active(e, "rp-landed") != "active",
