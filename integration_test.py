@@ -16032,12 +16032,15 @@ def audit_lines(f, msg):
     return [r for r in map(json.loads, f.p.log.read_text().splitlines()) if r.get('msg') == msg]
 
 
-def audit_next(f, msg, before):
-    """The first record msg after the `before` ones: the daemon appends its audit log asynchronously through a
-    bounded helper (slice-auditbound; only refusals are flushed before the reply), so the record of a request just
-    answered may land a moment after the client's exit."""
-    wait_for(lambda: len(audit_lines(f, msg)) > before, f'no new {msg!r} record in the audit log')
-    return audit_lines(f, msg)[before]
+def audit_next(f, msg, before, command='exec'):
+    """The first record msg of a `command` request after the `before` records msg: the daemon appends its audit log
+    asynchronously through a bounded helper (slice-auditbound; only refusals are flushed before the reply), so the
+    record of a request just answered may land a moment after the client's exit, after records of other requests
+    (with --via-daemon, the fixture's own status requests)."""
+    def new():
+        return [r for r in audit_lines(f, msg)[before:] if (r.get('argv') or {}).get('command') == command]
+    wait_for(lambda: new(), f'no new {msg!r} record of a {command} request in the audit log')
+    return new()[0]
 
 
 @scenario
