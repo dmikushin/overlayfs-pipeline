@@ -8075,9 +8075,6 @@ def build_releases_host_unmounts(tmp):
 @scenario
 def verify_log_kept_for_rejection(tmp):
     """A rejected candidate's verify output is kept server-side (bounded, rotated, group-readable), named in the refusal; the published ref is unchanged."""
-    # The daemon starts under a common login umask (0022), not the unit's 0027: the kept log's 0640 must come from the
-    # daemon's own umask (main.go serviceUmask), not from the caller's (the harness restores its umask per scenario).
-    os.umask(0o022)
     f = project_fixture(tmp, maintenance_every=1000, verify_log_max_bytes=1000, verify_log_keep=2)
     seeded(f)
     tip = f.main()

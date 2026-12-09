@@ -365,9 +365,11 @@ MUTANTS = {
     'vl_not_kept': ('train.go', '\t\t\tkept, kerr := l.keepRejection(base, candidate, verdict)', '\t\t\tkept, kerr := "", error(nil)', ['verify_log_kept_for_rejection']),
     'vl_unbounded': ('train.go', '\tif over := int64(len(b.data)) - b.max; over > 0 {', '\tif over := int64(len(b.data)) - b.max; false && over > 0 {', ['verify_log_kept_for_rejection']),
     'vl_no_rotation': ('train.go', '\tfor len(logs) > l.cfg.verifyLogKeep() {', '\tfor false && len(logs) > l.cfg.verifyLogKeep() {', ['verify_log_kept_for_rejection']),
-    # The kept verify log is not world-readable. The daemon's umask 0027 (main.go) makes it so: the 0640 that
-    # keepRejection passes to WriteFile is masked to the same mode, so a 0644 there is unobservable.
-    'vl_world_readable': ('main.go', '\t\tunix.Umask(serviceUmask)\n', '', ['verify_log_kept_for_rejection']),
+    # vl_world_readable (removed, slice-mutants4): the kept verify log is not world-readable. Guarded twice: the 0640
+    # keepRejection passes to WriteFile (train.go) and the umask 0027 the daemon sets itself (main.go serviceUmask,
+    # inherited by every request process). Removing either one leaves the log 0640 (measured: 0644 literal under the
+    # daemon's 0027; no umask call with the daemon at 0022 and the 0640 literal); a single-edit mutant cannot show it.
+    # A control needs both edits in one mutant (the runner takes one file and one edit per mutant).
     'e1_leftovers_survive_build': ('main.go', '\t\t\t_ = unix.Kill(-1, unix.SIGKILL)\n', '', ['build_ends_with_its_command']),
     'e1_nsenter_unchecked': ('main.go', '\tif _, err := os.Stat(nsenterPath()); err != nil {', '\tif _, err := os.Stat(nsenterPath()); false && err != nil {', ['build_needs_nsenter']),
     'vl_trim_every_write': ('train.go', '\tif over := int64(len(b.data)) - b.max; over >= b.max {', '\tif over := int64(len(b.data)) - b.max; over > 0 {', ['go:TestTailBuffer']),
