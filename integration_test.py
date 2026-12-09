@@ -101,6 +101,12 @@ def _harness_tree():
     """H, once this process sits in H/harness with the memory controller on for H's children; None when H is not ours."""
     if not os.environ.get('BS_TEST_HARNESS_SCOPE'):
         return None
+    if os.environ.get('BS_TEST_HARNESS_NESTED'):
+        # A run the harness started inside its own H/harness (a0_incident_rm_rf
+        # in its mount namespace): already under H/harness's memory.max, and
+        # H/harness holds the outer process, so no child tree can be made there
+        # (a cgroup with processes cannot enable controllers: EBUSY).
+        return None
     own = Path('/sys/fs/cgroup' + open('/proc/self/cgroup').read().strip().split('::')[-1])
     try:
         (own / 'harness').mkdir(exist_ok=True)
@@ -9348,7 +9354,7 @@ def a0_incident_rm_rf(tmp):
         r = subprocess.run(['unshare', '-Urm', '--propagation', 'private', 'sh', '-c',
                             f'mount --bind {fuse_conf} /etc/fuse.conf && exec "$@"',
                             'sh', sys.executable, os.path.abspath(__file__), str(inner_bs), '-k', 'a0_incident_rm_rf'],
-                           env=dict(os.environ, A0_IN_NS='1', A0_ALLOW_ROOT='1',
+                           env=dict(os.environ, A0_IN_NS='1', A0_ALLOW_ROOT='1', BS_TEST_HARNESS_NESTED='1',
                                     BS_TEST_ROOT=os.environ.get('BS_TEST_ROOT', '/dev/shm')),
                            text=True, capture_output=True)
         sys.stdout.write(r.stdout)
