@@ -11130,6 +11130,7 @@ def review_discard_unreachable(tmp):
     try:
         _discard_setup(f, 'd')
         (f.path('d') / 'secret.txt').write_text('parked secret\n')
+        os.chmod(f.uppers / 'd', 0o755)  # its owner opened it: parking still closes it
         f.wt('remove', 'd', '--discard')
         (p,) = _parked(f, 'd')
         assert (p / 'upper/secret.txt').exists()
