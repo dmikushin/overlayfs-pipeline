@@ -483,8 +483,25 @@ def shape_prepare(e, f):
     return {"commit": lines[0] if lines else "", "status": lines[1:]}
 
 
+def deliver(e, f):
+    """An agent request (status): it carries the client's pack, the only way the engine gets the folder's
+    own objects (ruling F8), and a rechain deferred for them is performed inside it."""
+    r = e.sandbox(f, "bs agent status >/dev/null", check_rc=False)
+    if r.returncode != 0:
+        raise SystemExit("folder_acceptance: bs agent status in %s: %s %s" % (f["id"], r.stdout[-300:], r.stderr[-300:]))
+
+
 def shape_after(e, f, base, before):
+    # Ruling F8: the agent's commit is only in its own repository, so the owner's rechain is deferred
+    # (nothing changes, folder ls shows it waiting) and performed inside the folder's next request.
     r = e.bs("folder", "rechain", f["id"], "--base", base, "--json", check_rc=False)
+    w = record(e, f["id"]).get("waiting_rechain") or {}
+    head0 = e.sandbox(f, "git rev-parse HEAD", check_rc=False).stdout.strip()
+    check("s2_rechain_waits_for_request", r.returncode == 0 and w.get("base") == base and "ruling F8" in w.get("reason", "")
+          and head0 == before["commit"], "rc=%d waiting=%s head=%s %s" % (r.returncode, w, head0, r.stderr[-300:]))
+    deliver(e, f)
+    check("s2_rechain_done_in_request", not record(e, f["id"]).get("waiting_rechain") and record(e, f["id"])["base"] == base,
+          "record=%s" % {k: record(e, f["id"]).get(k) for k in ("base", "waiting_rechain")})
     st = e.sandbox(f, "git log --first-parent --format=%H -2; echo P2=$(git rev-parse HEAD^2); " + SHAPE_STATUS +
                    "; echo ---; sed -n 1p src/f.c; sed -n 3p src/f.c; tail -n 1 src/lib.c; git show HEAD:src/lib.c | tail -n 1", check_rc=False)
     lines = st.stdout.splitlines()
@@ -616,6 +633,7 @@ def kills(e):
         r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, os.path.join(e.bin, "bs"), n, k))
         f = json.loads(r.stdout)
         before = shape_prepare(e, f)
+        deliver(e, f)  # ruling F8: the agent's commit reaches the engine only in a request's pack
         r = e.bs("folder", "rechain", f["id"], "--base", k1, check_rc=False)
         killed = e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
         journal = os.path.join(e.svc, "state", "folders", f["id"] + ".rechain")
@@ -994,7 +1012,7 @@ def s5_shadow_cap(e):
     # A fresh folder, within the caps: the upper holds one of the two files at a time, the repository the stash.
     g = create(e, "--name", "s5d")
     w = e.sandbox(g, "head -c %d /dev/urandom > big.bin && git add big.bin && git stash -q && test ! -e big.bin "
-                     "&& head -c %d /dev/urandom > big.local" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
+                     "&& head -c %d /dev/urandom > big.local && bs agent status >/dev/null" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
     r = shadow_now(e, "s5d")
     rec = record(e, "s5d")
     refused = rec.get("shadow_refused") or {}
@@ -1032,10 +1050,14 @@ def reap(e):
                "rp-trash": "touch src/main.c && ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
     # Ruling F4: work the working tree does not show, each counted by the old worktree reaper (created after
     # the ledger check below, so the first folders are not reaped before it).
-    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain",
+    # Each ends with an agent request where its work made objects: the request's pack is how the engine gets
+    # them (ruling F8); without it the folder is kept as waiting for its next request instead.
+    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain && bs agent status >/dev/null",
              "rp-skipwt": "echo '/* hidden */' >> src/main.c && git update-index --skip-worktree src/main.c",
              "rp-subedit": "echo '/* sub */' >> sub/util.c",
-             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local",
+             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local && bs agent status >/dev/null",
+             # Ruling F8: the same commit never delivered: kept, waiting for the folder's next request.
+             "rp-undelivered": "echo '/* local */' >> src/main.c && git commit -qam local",
              # Ruling F9: a commit that landed (the train publishes its own commit of the candidate, a new id)
              # is no longer the folder's own work: this folder is reaped, rp-commit (unlanded) is kept.
              "rp-landed": "echo '/* landed */' >> src/main.c && git commit -qam landed && bs agent land HEAD >/dev/null"}
@@ -1098,7 +1120,7 @@ def reap(e):
     check("s5_reap_keeps_ignored_work", "rp-ignored" in left and "notes.local" in kept.get("rp-ignored", ""), "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work_glob", "rp-keepglob" in left and "obj/x.keep" in kept.get("rp-keepglob", ""), "kept=%s" % kept)
     for n, want in (("rp-stash", "stash"), ("rp-skipwt", "skip-worktree"), ("rp-subedit", "submodule sub"),
-                    ("rp-commit", "not on the published line")):
+                    ("rp-commit", "not on the published line"), ("rp-undelivered", "waits for its next request")):
         check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
               "kept=%r" % kept.get(n))
     check("s5_reap_landed_work", "rp-landed" not in left and "rp-landed" in reaped and unit_active(e, "rp-landed") != "active",

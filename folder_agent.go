@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -222,9 +223,9 @@ func (a *agentChannels) handle(id string, conn *net.UnixConn) {
 		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "%v", err).Error()})
 		return
 	}
-	// land, measure and explain OID carry the client's pack on descriptor 3
-	// (agentClient makes it inside the sandbox); every other request carries
-	// stdin, stdout and stderr only.
+	// Every request carries the client's pack on descriptor 3 (agentClient
+	// makes it inside the sandbox; ruling F8: the engine takes the client's
+	// objects only from these deliveries).
 	wantFiles := 3
 	if agentNeedsPack(req.Argv) {
 		wantFiles = 4
@@ -283,10 +284,13 @@ func agentRequestKnown(cfg *Config, id, request string) bool {
 	return err == nil && slices.Contains(strings.Split(string(data), "\n"), request)
 }
 
-// agentNeedsPack: the requests that name a commit of the folder (land OID,
-// measure OID, explain OID) and so carry the client's pack of it.
+// agentNeedsPack: every request carries the client's pack (ruling F8): the
+// objects of the commit it names (land OID, measure OID, explain OID) and of
+// the folder's refs, reflogs and index, which the engine's background jobs
+// read only from such deliveries; a request is where a job waiting for them
+// (a shadow, a deferred rechain) resumes.
 func agentNeedsPack(argv []string) bool {
-	return len(argv) >= 2 && (argv[0] == "land" || argv[0] == "measure" || argv[0] == "explain" && oidPattern.MatchString(argv[1]))
+	return len(argv) >= 1
 }
 
 // agentTranslate turns an agent's request into the control request for its
@@ -304,42 +308,35 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string, clientPack *os.
 	if r.Repo == "" {
 		return nil, nil, agentRefusal(id, "the folder has no repository of its own")
 	}
-	// land, measure and explain OID run git only on a git view of their own
-	// (service-owned, outside every sandbox; ruling F3), removed when the
-	// translation is done: never on the folder's repository, which the
-	// client writes. The view borrows no object from that repository: the
-	// commit's objects are the client's pack, imported with index-pack
-	// --strict (ruling F3: the engine never reads the agent's object store
-	// in place).
-	var view string
-	defer func() {
-		if view != "" {
-			_ = os.RemoveAll(view)
-		}
-	}()
+	// Every request runs git only on a git view of its own (service-owned,
+	// outside every sandbox; ruling F3), removed when the translation is
+	// done: never on the folder's repository, which the client writes. The
+	// view borrows no object from that repository: the client's objects are
+	// its pack, imported with index-pack --strict (ruling F8: the engine
+	// never reads the agent's object store in place).
+	view := filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-"+newID()[:12]+".git")
+	defer func() { _ = os.RemoveAll(view) }()
+	if _, err := buildFolderGitViewAt(r, view); err != nil {
+		return nil, nil, agentRefusal(id, "%s: build the request's git view: %v", op, err)
+	}
+	if clientPack == nil {
+		return nil, nil, agentRefusal(id, "%s: no pack on descriptor 3 (`agent %s` makes it inside the sandbox)", op, op)
+	}
+	if err := importClientPack(r, view, clientPack); err != nil {
+		return nil, nil, agentRefusal(id, "%s: the client's pack: %v", op, err)
+	}
+	// What the pack delivered is the service's from now on (the jobs read
+	// objects only from service-owned repositories), and the jobs that
+	// waited for it run: a deferred rechain here, after the import and
+	// before the request itself.
+	if err := keepClientPack(r, view); err != nil {
+		return nil, nil, agentRefusal(id, "%s: keep the client's pack: %v", op, err)
+	}
+	deliveredToWaiting(cfg, r)
 	inRepo := func(oid string) error {
 		if !oidPattern.MatchString(oid) {
 			return agentRefusal(id, "%s: %q is not a full commit id", op, clipClient(oid))
 		}
-		if view == "" {
-			view = filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-"+newID()[:12]+".git")
-		}
-		if _, err := buildFolderGitViewAt(r, view); err != nil {
-			return agentRefusal(id, "%s: build the request's git view: %v", op, err)
-		}
-		if clientPack == nil {
-			return agentRefusal(id, "%s: no pack of commit %s on descriptor 3 (`agent %s` makes it inside the sandbox)", op, oid, op)
-		}
-		if err := importClientPack(r, view, clientPack); err != nil {
-			return agentRefusal(id, "%s: the client's pack of commit %s: %v", op, oid, err)
-		}
-		// Ruling F8: what the pack delivered is the service's from now on
-		// (the jobs read objects only from service-owned repositories), and
-		// the jobs that waited for it run.
-		if err := keepClientPack(r, view); err != nil {
-			return agentRefusal(id, "%s: keep the client's pack: %v", op, err)
-		}
-		deliveredToWaiting(cfg, r)
 		if _, err := serviceGitOutput(r, view, "cat-file", "-e", oid+"^{commit}"); err != nil {
 			return agentRefusal(id, "%s: commit %s is not in this folder's repository", op, oid)
 		}
@@ -724,6 +721,10 @@ func agentClient(ctx context.Context, args []string) error {
 	if !agentNeedsPack(args) {
 		return relay(ctx, args)
 	}
+	revs := ""
+	if (args[0] == "land" || args[0] == "measure" || args[0] == "explain") && len(args) > 1 && oidPattern.MatchString(args[1]) {
+		revs = args[1] + "\n"
+	}
 	// The commit's objects as a pack made here, inside the sandbox: only what
 	// the folder's repository holds itself (--local leaves out what it
 	// borrows from the canonical objects); the engine imports it with
@@ -731,12 +732,22 @@ func agentClient(ctx context.Context, args []string) error {
 	// the commit go the objects of every ref, the reflogs and the index
 	// (ruling F8): the engine's background jobs (shadow, gitstate, rechain)
 	// read the folder's git state from these deliveries only.
+	if err := sessionCommand("git", "rev-parse", "--git-dir").Run(); err != nil {
+		// Not in a repository (a request from outside the folder): the
+		// request still carries a pack, an empty one.
+		pack, err := emptyClientPack()
+		if err != nil {
+			return err
+		}
+		defer pack.Close()
+		return relay(ctx, args, pack)
+	}
 	rd, w, err := os.Pipe()
 	if err != nil {
 		return err
 	}
 	cmd := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--local", "--all", "--reflog", "--indexed-objects", "-q")
-	cmd.Stdin = strings.NewReader(args[1] + "\n")
+	cmd.Stdin = strings.NewReader(revs)
 	cmd.Stdout, cmd.Stderr = w, os.Stderr
 	if err := cmd.Start(); err != nil {
 		rd.Close()
@@ -757,6 +768,9 @@ const agentEnv = "BUILD_SNAPSHOTTER_AGENT"
 // deliveredMarker: a file in the shadow repository a delivered pack touches
 // (folderStamp notes it, so a shadow waiting for objects is retried).
 const deliveredMarker = "overlayfs-pipeline-delivered"
+
+// deliveryKeep: the content of the .keep file of the newest delivered pack.
+const deliveryKeep = "overlayfs-pipeline: the client's newest delivery\n"
 
 // lockShadowObjects takes the shadow repository's objects lock (a request
 // adding a delivered pack, the shadow job collecting).
@@ -797,8 +811,24 @@ func keepClientPack(r *folderRecord, view string) error {
 	if err := os.MkdirAll(dst, 0700); err != nil {
 		return err
 	}
+	// The newest delivery is kept whole (a .keep file: the shadow's
+	// collection, repack -a -d, neither repacks nor deletes it), so a shadow
+	// refused for its cap, which collects what no ref reaches, does not drop
+	// what the client delivered (measured: s5_shadow_cap_refused found the
+	// stash undelivered after such a collection). Every delivery holds all
+	// the folder's own objects (agentClient: --all --reflog
+	// --indexed-objects), so the previous one's keep goes, and the
+	// collection drops what only it held.
+	newKeep := map[string]bool{}
+	for _, pack := range packs {
+		newKeep[filepath.Join(dst, strings.TrimSuffix(filepath.Base(pack), ".pack")+".keep")] = true
+	}
+	old, _ := filepath.Glob(filepath.Join(dst, "pack-*.keep"))
 	for _, pack := range packs {
 		base := strings.TrimSuffix(pack, ".pack")
+		if err := os.WriteFile(filepath.Join(dst, filepath.Base(base)+".keep"), []byte(deliveryKeep), 0600); err != nil {
+			return err
+		}
 		// The index last: git uses a pack once its .idx exists.
 		for _, ext := range []string{".pack", ".rev", ".idx"} {
 			src := base + ext
@@ -814,6 +844,13 @@ func keepClientPack(r *folderRecord, view string) error {
 				return err
 			}
 			if err := writeAtomic(target, data); err != nil {
+				return err
+			}
+		}
+	}
+	for _, k := range old {
+		if data, err := os.ReadFile(k); err == nil && string(data) == deliveryKeep && !newKeep[k] {
+			if err := os.Remove(k); err != nil {
 				return err
 			}
 		}
@@ -849,4 +886,25 @@ func deliveredToWaiting(cfg *Config, r *folderRecord) {
 	if r.Waiting != nil {
 		kickFolderPass()
 	}
+}
+
+// emptyClientPack: a git pack of no objects (header PACK, version 2, count 0, its
+// SHA-1), as an unlinked temporary file.
+func emptyClientPack() (*os.File, error) {
+	hdr := []byte{'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 0}
+	sum := sha1.Sum(hdr)
+	f, err := os.CreateTemp("", "build-snapshotter-objects-")
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(f.Name())
+	if _, err := f.Write(append(hdr, sum[:]...)); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }

@@ -362,8 +362,11 @@ def gitstate(o, view, ref, shadow_objs, work, parents, roles, edits, alternates)
     commit = out(sg.git(*argv, inp=(json.dumps(rec, sort_keys=True) + "\n").encode())).strip()
     revs = commit + "\n" + "".join("^%s\n" % x for x in (o.published, prev) if x)
     os.makedirs(os.path.join(shadow_objs, "pack"), exist_ok=True)
-    sg.git("-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "-q",
-           os.path.join(shadow_objs, "pack", "pack"), inp=revs.encode())
+    # As the shadow repository's own objects, leaving out those of its kept packs (the client's newest
+    # delivery): an object both hold would otherwise count twice against the cap.
+    sg.git("-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "--honor-pack-keep", "-q",
+           os.path.join(shadow_objs, "pack", "pack"), inp=revs.encode(),
+           env={"GIT_OBJECT_DIRECTORY": shadow_objs, "GIT_ALTERNATE_OBJECT_DIRECTORIES": ":".join([o.objs] + alternates)})
     sg.git("-c", "core.fsync=all", "update-ref", "-m", "gitstate", ref, commit, *([prev] if prev else []))
     print(json.dumps({"work": work, "commit": commit, "unchanged": False}))
 

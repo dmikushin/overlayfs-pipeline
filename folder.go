@@ -1588,9 +1588,34 @@ func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, new
 		return err
 	}
 	if r.Repo != "" && mode != "shadow" {
+		// The objects the job made (the rechain's merge and index commits,
+		// a materialized base's, blobs recovered from the tree) go into the
+		// folder's shadow repository too: the next job reads them from there,
+		// never from the client's repository (ruling F8).
+		if err := keepPlanObjects(r); err != nil {
+			return err
+		}
 		return syncBackFolderGitView(r, r.gitView())
 	}
 	return nil
+}
+
+// keepPlanObjects copies the objects of the job's plan into the folder's
+// shadow repository (under its objects lock, as keepClientPack).
+func keepPlanObjects(r *folderRecord) error {
+	src := filepath.Join(r.planDir(), "objects")
+	if !fileExists(src) {
+		return nil
+	}
+	if err := ensureShadowRepo(r); err != nil {
+		return err
+	}
+	lock, err := lockShadowObjects(r.shadowRepo())
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return copyObjects(src, filepath.Join(r.shadowRepo(), "objects"))
 }
 
 // rechainScriptKillPoints: folder_rechain.py's kill points (kill_point).

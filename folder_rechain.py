@@ -409,8 +409,12 @@ def take_shadow(o, alternates, base_env, safe):
     # previous shadow (its own pack) already holds, into one new pack of the shadow repository.
     revs = commit + "\n" + "".join("^%s\n" % x for x in (o.published, prev) if x)
     os.makedirs(os.path.join(shadow_objs, "pack"), exist_ok=True)
-    run(["git", "-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "-q",
-         os.path.join(shadow_objs, "pack", "pack")], env=env, inp=revs.encode())
+    # Packed as the shadow repository's own objects, leaving out those of its kept packs (the client's newest
+    # delivery, keepClientPack): an object both hold would otherwise count twice against the cap.
+    penv = dict(env, GIT_OBJECT_DIRECTORY=shadow_objs,
+                GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([objs, os.path.join(o.git_dir, "objects")] + alternates))
+    run(["git", "-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs", "--honor-pack-keep", "-q",
+         os.path.join(shadow_objs, "pack", "pack")], env=penv, inp=revs.encode())
     sg = shadow_git(o, base_env, safe)
     sg("-c", "core.fsync=all", "update-ref", "-m", "shadow " + taken, o.shadow_ref, commit, *([prev] if prev else []))
     report.update(commit=commit, unchanged=False, taken=taken)

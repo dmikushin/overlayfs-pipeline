@@ -416,7 +416,7 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	if _, _, err := agentTranslate(nil, r, []string{"explain", commit}, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
 		t.Fatalf("explain with an empty pack: want a refusal, got %v", err)
 	}
-	if _, _, err := agentTranslate(nil, r, []string{"land", commit}, nil); err == nil || !strings.Contains(err.Error(), "no pack of commit") {
+	if _, _, err := agentTranslate(nil, r, []string{"land", commit}, nil); err == nil || !strings.Contains(err.Error(), "no pack on descriptor 3") {
 		t.Fatalf("land without a pack: want a refusal, got %v", err)
 	}
 	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects.
@@ -491,5 +491,24 @@ func TestFolderRepoHeadReadsFilesOnly(t *testing.T) {
 	write(repo+"/HEAD", b+"\n")
 	if got := folderRepoHead(repo); got != b {
 		t.Fatalf("detached: got %q, want %q", got, b)
+	}
+}
+
+// TestEmptyClientPackImports: the pack a request from outside a repository
+// carries is a valid pack of no objects.
+func TestEmptyClientPackImports(t *testing.T) {
+	d := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", "--bare", d).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	f, err := emptyClientPack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd := exec.Command("git", "--git-dir", d, "index-pack", "--strict", "--stdin")
+	cmd.Stdin = f
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("index-pack of the empty pack: %v %s", err, out)
 	}
 }
