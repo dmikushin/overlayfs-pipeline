@@ -6289,6 +6289,54 @@ def worktree_import(tmp):
         r = f.wt('import', str(m6), '--wt-config', str(cfg))
         assert '"verify": "ok"' in r.stdout, r.stdout
         print('PASS: import keeps path, view, git state (staged, stash, untracked, ignored, deletions, sparse); the held one is refused, then imported', flush=True)
+        # An old daemon kept alive by an idle bind copy in another mount namespace:
+        # the import must wait for its exit (pidfd) and refuse on timeout, never
+        # proceed over a live old daemon (wt_import_no_wait_old_daemon). An idle copy
+        # is not a holder, so the in_use check passes and only detach_and_wait's
+        # pidfd wait decides.
+        m8 = legacy_m(f, legacy, 'm8')
+        before['m8'] = (git_state(m8), tree_content(m8))
+        x8 = f.tmp / 'bindx8'
+        x8.mkdir()
+        holder = subprocess.Popen(['unshare', '-rm', '--propagation', 'unchanged', 'sh', '-c',
+                                   f'mount --bind {m8}/a {x8} && exec sleep 600'])
+        try:
+            wait_for(lambda: str(x8) in open(f'/proc/{holder.pid}/mountinfo').read(), 'the holder did not bind its copy', 10)
+            r = f.wt('import', str(m8), '--wt-config', str(cfg), '--detach-timeout', '2', check=False)
+            assert r.returncode != 0, (r.returncode, r.stdout[-400:], r.stderr[-300:])
+            err = import_recs(r).get('w-m8-src', {}).get('error', '') + r.stderr
+            assert 'did not exit within 2.0 s' in err, err[-600:]
+            assert Client_mount_state(m8) == 'absent' and fuse_pid(m8) is not None, \
+                'the old daemon was killed or the mount state is wrong'
+            # The unmount happened (the daemon is only kept alive by the bind copy);
+            # the worktree's git state is unchanged. The mount is absent, so read the
+            # admin directory directly (the .git pointer in the worktree dir is gone
+            # with the unmounted view).
+            admin = next(d for d in os.listdir(os.path.join(f.user, '.git', 'worktrees'))
+                         if os.path.exists(os.path.join(f.user, '.git', 'worktrees', d, 'gitdir')) and
+                         open(os.path.join(f.user, '.git', 'worktrees', d, 'gitdir')).read().strip() ==
+                         os.path.join(str(m8), '.git'))
+            admin = os.path.join(f.user, '.git', 'worktrees', admin)
+            with open(os.path.join(admin, 'HEAD')) as fh:
+                head_ref = fh.read().strip()
+            head_oid = f.git(f.user, 'rev-parse', '--verify', head_ref) if head_ref.startswith('ref:') \
+                else head_ref
+            assert head_oid == before['m8'][0]['head'].strip(), (head_oid, before['m8'][0]['head'])
+            # With the holder gone the old daemon exits at once; the mount is stale,
+            # recover remounts the legacy stack, then the import succeeds.
+            holder.kill()
+            holder.wait()
+            wait_for(lambda: fuse_pid(m8) is None, 'the old daemon did not exit after its copy was gone', 30)
+            r = f.wt('recover', 'm8', check=False)
+            assert r.returncode == 0 and 'mounted' in r.stdout, (r.returncode, r.stdout[-300:], r.stderr[-300:])
+            r = f.wt('import', str(m8), '--wt-config', str(cfg), '--detach-timeout', '30', check=False)
+            assert r.returncode == 0 and import_recs(r)['w-m8-src']['verify'] == 'ok', (r.returncode, r.stdout[-400:], r.stderr[-300:])
+            assert Client_mount_state(m8) == 'mounted' and fuse_pid(m8) is not None
+            print('PASS: import waits for the old daemon to exit (refused on timeout naming it); then imports', flush=True)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
         # Ordinary worktrees afterwards; whiteouts can be overwritten again.
         f.git(m1, 'stash', 'pop', '-q')
         f.git(m1, 'checkout', '--', 'a/b/f9.cpp')
@@ -6298,7 +6346,7 @@ def worktree_import(tmp):
         assert f.git(m1, 'status', '--porcelain') == ''
         # The old wt no longer lists them; its gc may now delete the old lowers.
         assert legacy('list').stdout.strip() == ''
-        assert {e['name'] for e in f.chain('list')} == set(names)
+        assert {e['name'] for e in f.chain('list')} == set(names) | {'m8'}
         print('PASS: imported worktrees work normally; the old tool no longer manages them', flush=True)
     finally:
         f.finish()
