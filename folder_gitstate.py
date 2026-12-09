@@ -110,10 +110,37 @@ def hidden_edits(r, view, base_path=""):
 RECHAIN_SUBJECT = "folder rechain onto "
 
 
+def patch_ids(r, commits):
+    """{patch-id: commit} of COMMITS (non-merge commits; `git patch-id --stable`)."""
+    if not commits:
+        return {}
+    diff = r.git("diff-tree", "-p", "--no-renames", "--stdin", inp=("\n".join(commits) + "\n").encode(), check=False).stdout
+    ids = out(r.git("patch-id", "--stable", inp=diff, check=False))
+    return {l.split()[0]: l.split()[1] for l in ids.split("\n") if len(l.split()) == 2}
+
+
+def landed(r, commit, published, published_tree, published_ids):
+    """Ruling F9: COMMIT counts as landed when it is patch-equivalent to a commit of the published line
+    (the train re-commits a candidate under a new id, overlay-land.sh prepare: commit-tree of the merge
+    with the base as parent), or when its change against its first parent is already contained in the
+    published tip (the train's own test: merge-tree --merge-base=<parent> <tip> <commit> gives the tip's
+    tree; it also covers a rechain merge whose first parent landed)."""
+    pid = patch_ids(r, [commit])
+    if any(k in published_ids for k in pid):
+        return True
+    parent = r.rev(commit + "^1")
+    if not parent or not published_tree:
+        return False
+    mt = r.git("merge-tree", "--write-tree", "--merge-base=" + parent, published, commit, check=False)
+    return mt.returncode == 0 and out(mt).split("\n")[0].strip() == published_tree
+
+
 def own_commits(r, tips, published):
     """The first commit TIPS reach that the published line does not and that is the folder's own work, or "".
     A rechain's merge (folder_rechain.py: subject "folder rechain onto <N>", parents H and N) whose tree is
-    N's tree and whose H is not the folder's own adds nothing of the folder's: the engine recreates it."""
+    N's tree and whose H is not the folder's own adds nothing of the folder's: the engine recreates it.
+    A commit that landed (patch-equivalent to a published commit, or its change already in the published
+    tip: ruling F9) is not the folder's own work either."""
     if not tips:
         return ""
     p = r.git("rev-list", "--reverse", "--topo-order", "--format=%T %P%n%s", "--stdin",
@@ -123,15 +150,26 @@ def own_commits(r, tips, published):
     lines = out(p).split("\n")
     own = set()
     first = ""
+    published_tree = r.rev(published + "^{tree}") if published else ""
+    published_ids = None
     for k in range(0, len(lines) - 2, 3):
         oid = lines[k].split()[1]
         tree, *parents = lines[k + 1].split()
         subject = lines[k + 2]
         recreatable = (subject.startswith(RECHAIN_SUBJECT) and len(parents) == 2 and parents[0] not in own
                        and r.rev(parents[1] + "^{tree}") == tree)
-        if not recreatable:
-            own.add(oid)
-            first = first or oid
+        if recreatable:
+            continue
+        if published:
+            if published_ids is None:
+                # The published line's commits the folder's tips do not reach (back to their merge bases).
+                side = out(r.git("rev-list", "--no-merges", "--stdin", inp=("\n".join([published] + ["^" + t for t in tips]) + "\n").encode(),
+                                 check=False)).split()
+                published_ids = patch_ids(r, side)
+            if landed(r, oid, published, published_tree, published_ids):
+                continue
+        own.add(oid)
+        first = first or oid
     return first
 
 

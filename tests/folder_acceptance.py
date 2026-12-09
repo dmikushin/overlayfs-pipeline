@@ -1035,7 +1035,10 @@ def reap(e):
     later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain",
              "rp-skipwt": "echo '/* hidden */' >> src/main.c && git update-index --skip-worktree src/main.c",
              "rp-subedit": "echo '/* sub */' >> sub/util.c",
-             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local"}
+             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local",
+             # Ruling F9: a commit that landed (the train publishes its own commit of the candidate, a new id)
+             # is no longer the folder's own work: this folder is reaped, rp-commit (unlanded) is kept.
+             "rp-landed": "echo '/* landed */' >> src/main.c && git commit -qam landed && bs agent land HEAD >/dev/null"}
     fs = {}
     for n, script in scripts.items():
         fs[n] = create(e, "--name", n)
@@ -1081,6 +1084,13 @@ def reap(e):
     left = ls_views(e)
     reaped = [r.get("folder") for r in audit_lines(e, "folder reaped")]
     kept = {r.get("folder"): r.get("reason", "") for r in audit_lines(e, "folder reaper: idle folder kept")}
+    # The daemon's own pass runs beside this tick and stops a folder while it reaps it (measured: the tick
+    # above reported rp-skipwt busy, and rp-commit's unit was not active at the check); a kept folder is
+    # mounted again when that pass ends, so the checks wait for it.
+    for _ in range(120):
+        if all(unit_active(e, n) == "active" for n in kept if n in left):
+            break
+        time.sleep(0.5)
     check("s5_reap_build_outputs_only", "rp-build" not in left and "rp-build" in reaped and unit_active(e, "rp-build") != "active",
           "left=%s reaped=%s tick=%s %s" % (sorted(left), reaped, t.stdout[-400:], t.stderr[-300:]))
     check("s5_reap_keeps_uncommitted", "rp-edit" in left and "uncommitted" in kept.get("rp-edit", "") and unit_active(e, "rp-edit") == "active",
@@ -1091,6 +1101,8 @@ def reap(e):
                     ("rp-commit", "not on the published line")):
         check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
               "kept=%r" % kept.get(n))
+    check("s5_reap_landed_work", "rp-landed" not in left and "rp-landed" in reaped and unit_active(e, "rp-landed") != "active",
+          "left=%s reaped=%s kept=%r" % (sorted(left), reaped, kept.get("rp-landed")))
     # The shadow holds what it counts: the stash entry's content is in the shadow repository.
     srepo = shadow_repo(e, "rp-stash")
     found = e.as_svc("sh", "-c", "git --git-dir=%s grep -q stashed $(git --git-dir=%s rev-list --all) && echo FOUND" % (srepo, srepo),
