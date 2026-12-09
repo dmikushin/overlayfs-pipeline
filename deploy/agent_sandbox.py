@@ -381,6 +381,29 @@ def agent_shell():
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
+BWRAP_MODULE_NAMES = ("bwrap", "_bwrap")
+
+
+def import_bwrap(path, debug=False):
+    """The bubblewrap Python module from PATH, under either of its names: `bwrap` (the package of
+    the current build, bwrap/__init__.py + bwrap/_bwrap.so, or an older flat bwrap.so) or `_bwrap`
+    (the bare extension of the current build, _bwrap.so, as installed flat beside libbwrap.so.0)."""
+    import importlib
+    sys.path.insert(0, path)
+    for name in BWRAP_MODULE_NAMES:
+        try:
+            mod = importlib.import_module(name)
+        except ModuleNotFoundError as e:
+            if e.name != name:
+                raise
+            continue
+        if debug:
+            print("agent_sandbox: imported the bubblewrap module as %s from %s" % (name, getattr(mod, "__file__", "?")), file=sys.stderr)
+        return mod
+    raise SystemExit("agent_sandbox: no bubblewrap Python module named %s in %s (--bwrap-python / BWRAP_PYTHON)"
+                     % (" or ".join(BWRAP_MODULE_NAMES), path))
+
+
 def run_sandbox(bwrap, command, opts, gate=None):
     """Spawn the sandbox and wait for it; the caller gives the lease up. A stop signal terminates
     the sandbox's supervisor (the PID namespace takes everything inside with it) and waits for it,
@@ -436,7 +459,8 @@ def main(argv=None):
     a.add_argument("--control", default=os.environ.get("BUILD_SNAPSHOTTER_CONTROL", "/run/overlayfs-pipeline/control.sock"),
                    help="the control socket, refused as a bind")
     a.add_argument("--bwrap-python", default=os.environ.get("BWRAP_PYTHON", "/usr/lib/bwrap/python"),
-                   help="directory holding the bwrap module")
+                   help="directory holding the bubblewrap module, named bwrap or _bwrap")
+    a.add_argument("--debug", action="store_true", help="say on stderr which bubblewrap module was imported")
     a.add_argument("--print", action="store_true", help="print the plan as JSON and exit (no lease, no sandbox)")
     a.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD...: what to run (default: the agent's shell)")
     o = a.parse_args(argv)
@@ -480,8 +504,7 @@ def main(argv=None):
             os.makedirs(source, mode=0o700, exist_ok=True)
         lease = Lease(o.client, folder["id"])
         lease.acquire()
-        sys.path.insert(0, o.bwrap_python)
-        import bwrap  # noqa: E402
+        bwrap = import_bwrap(o.bwrap_python, o.debug)
         env = {"PATH": "/opt/agent:/usr/bin", "HOME": "/tmp", "BUILD_SNAPSHOTTER_AGENT": "/run/agent.sock",
                "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8",
                # Amendment N1: after a commit the folder's new objects go to the service (`bs agent sync`), so

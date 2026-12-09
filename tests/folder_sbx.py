@@ -9,7 +9,12 @@ import os
 import sys
 
 sys.path.insert(0, os.environ.get("BWRAP_PYTHON", "/usr/lib/bwrap/python"))
-import bwrap  # noqa: E402
+try:
+    import bwrap  # noqa: E402
+except ModuleNotFoundError as e:  # current builds of bubblewrap name the bare extension _bwrap
+    if e.name != "bwrap":
+        raise
+    import _bwrap as bwrap  # noqa: E402
 
 
 def main(argv):

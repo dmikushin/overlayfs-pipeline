@@ -4,7 +4,7 @@
 usage: folder_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only s1|s2|...|safepath] [--keep]
 
 DIR holds a built `bs` (build-snapshotter) and the repository's scripts; BINARY is the fork's
-fuse-overlayfs; --bwrap names the directory with bwrap.so and libbwrap.so.0 (the bubblewrap
+fuse-overlayfs; --bwrap names the directory with bwrap.so (or _bwrap.so) and libbwrap.so.0 (the bubblewrap
 Python module). Needs sudo for the disposable users overlayfs-pipeline-exp (the service; lingering,
 so it has a systemd user manager) and overlayfs-pipeline-exp-agent (the agent, a member of the
 service's group). Everything else lives under --root (default /dev/shm/slice-folder/acc) and
@@ -116,7 +116,12 @@ class Env:
                   os.path.join(self.bin, "folder_sbx.py"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "agent_sandbox.py"),
                   os.path.join(self.bin, "agent_sandbox.py"))
-        for f in ("bwrap.so", "libbwrap.so.0"):
+        # The module is bwrap.so in older builds of bubblewrap and _bwrap.so (registered as bwrap._bwrap) in
+        # current ones; agent_sandbox.py and folder_sbx.py import either name.
+        mods = [f for f in ("bwrap.so", "_bwrap.so") if os.path.exists(os.path.join(self.a.bwrap, f))]
+        if not mods:
+            raise SystemExit("folder_acceptance: neither bwrap.so nor _bwrap.so in --bwrap %s" % self.a.bwrap)
+        for f in mods[:1] + ["libbwrap.so.0"]:
             self.root("install", "-m", "0755", os.path.join(self.a.bwrap, f), os.path.join(self.bin, "py", f))
         self.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, self.svc, self.bp)
         self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, self.svc + "/projects")  # as provision.sh
