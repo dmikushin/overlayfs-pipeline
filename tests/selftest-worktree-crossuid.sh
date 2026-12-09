@@ -134,7 +134,22 @@ unit=overlayfs-pipeline-selftest-reap@$C.service
 result=$("${R[@]}" systemctl show -P Result "$unit") user=$("${R[@]}" systemctl show -P User "$unit")
 [[ $rc == 0 && $result == success && $user == "$C" ]]
 check reaper_unit_runs_as_client $? "systemctl start $unit: rc=$rc Result=$result User=$user; $("${R[@]}" journalctl -u "$unit" --no-pager -n 3 -o cat 2>&1 | tr '\n' ' ')"
-caps=$(grep -hE '^(AmbientCapabilities|CapabilityBoundingSet|SecureBits)=' "${RUNIT}.service" "$TREE/deploy/overlayfs-pipeline.service")
-[[ -z $caps ]]; check units_grant_no_capabilities $? "${caps:-no capability lines}"
+# A check that passes when it cannot read what it inspects proves nothing:
+# both unit files must exist, be non-empty and be readable, and grep must
+# finish without an error, before "no capability lines" can count as a pass.
+# tests/selftest-caps-check-test.sh proves the three outcomes.
+units_grant_no_capabilities() {
+    local f out err rc
+    for f in "$@"; do
+        [[ -f $f && -s $f && -r $f ]] || { echo "cannot read unit $f"; return 1; }
+    done
+    out=$(grep -hE '^(AmbientCapabilities|CapabilityBoundingSet|SecureBits|User=root)' "$@" 2>/dev/null); rc=$?
+    err=$(grep -hE '^(AmbientCapabilities|CapabilityBoundingSet|SecureBits|User=root)' "$@" 2>&1 >/dev/null)
+    [[ $rc -le 1 && -z $err ]] || { echo "grep failed (rc=$rc): $err"; return 1; }
+    [[ -z $out ]] || { echo "$out"; return 1; }
+    echo "no capability lines in $*"; return 0
+}
+caps=$(units_grant_no_capabilities "${RUNIT}.service" "$TREE/deploy/overlayfs-pipeline.service")
+check units_grant_no_capabilities $? "$caps"
 echo "total=$total passed=$passed failed=$((total - passed))"
 (( passed == total ))
