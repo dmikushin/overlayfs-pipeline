@@ -40,7 +40,7 @@ MUTANTS = {
     # (S5) that runs after every folder request and drops the booking of a folder whose record is gone.
     "ledger_not_dropped": ([("daemon.go", "theLedger.dropFolder(flags[\"id\"])", "_ = flags"),
                             ("spaceloop.go", "\t\tn, ok := charged[j.key]\n\t\tif !ok {\n\t\t\tdelete(l.live, k)\n",
-                             "\t\tn, ok := charged[j.key]\n\t\tif !ok {\n")], None, None,
+                             "\t\tn, ok := charged[j.key]\n\t\tif !ok {\n\t\t\t_ = k\n")], None, None,
                            ["--only", "s1"], "s1_cap_unbooked_at_release"),
     "no_recovery": ("journal.go", "\trecoverFolders(ctx, cfg)\n", "", ["--only", "kill"], "kill_folder-planned"),
     "no_rollback": ("folder.go", "	cause := fmt.Errorf(\"folder %s: rechain onto %s interrupted before its plan\", id, j.Base)\n",
