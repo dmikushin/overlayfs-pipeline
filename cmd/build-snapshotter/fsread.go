@@ -241,10 +241,6 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if _, err := stdinW.Write(stdin); err != nil { // far below the pipe's capacity
-		return nil, nil, 0, err
-	}
-	stdinW.Close()
 	stdoutR, stdoutW, err := pipe()
 	if err != nil {
 		return nil, nil, 0, err
@@ -272,6 +268,12 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 	stdoutW.Close()
 	stderrW.Close()
 	markFile.Close()
+	// STDIN is fed after the start, inside the bound: an audit batch can
+	// exceed the pipe's capacity, and written before the helper exists it
+	// would block this process forever with the in-flight mark held
+	// (review_z5_sweep_unread_stderr: a sweep's 400-record batch). A killed
+	// helper closes the pipe and the write ends with EPIPE.
+	go func() { _, _ = stdinW.Write(stdin); stdinW.Close() }()
 	exited := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(exited) }()
 	outCh, errCh := make(chan []byte, 1), make(chan []byte, 1)
