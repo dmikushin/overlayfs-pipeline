@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh [--activate] PREFIX -- install the committed state of this
 # repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,overlay-land.sh,worktree.py,worktree_holders.py,folder_rechain.py,folder_safepath.py,folder_gitstate.py,SHA256SUMS};
+# {build-snapshotter,overlay-land.sh,worktree.py,worktree_holders.py,folder_rechain.py,folder_safepath.py,folder_gitstate.py,folder_adopt.py,SHA256SUMS};
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
 # every daemon running PREFIX/current/build-snapshotter over to it
@@ -158,7 +158,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py)
+files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
 

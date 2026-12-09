@@ -102,6 +102,13 @@ func journalPoints() []journalPoint {
 	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-journaled", "folder-create-view")
 	add("folder-create", envKill, []string{"folder_repo.go:buildFolderRepo"}, "folder-create-repo")
 	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-prepared", "folder-create-mounted")
+	// A folder adopt (folder_adopt.go): the create's journal
+	// <state>/folders/<id>.create, so a kill is undone by the adopt or by
+	// folderRecover (recoveryPass); the client's side is family client-adopt.
+	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-journaled", "folder-adopt-received", "folder-adopt-view")
+	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdoptJob"}, "folder-adopt-extracted")
+	add("folder-adopt", envKill, []string{"folder_adopt.py:main"}, "folder-adopt-written", "folder-adopt-applied")
+	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-prepared", "folder-adopt-mounted")
 	// A verification folder (forkmount.go, design S4): a build killed at
 	// each point leaves no daemon and no mount (they die with its PID
 	// namespace); the active snapshot goes by the next sweep once the build's
@@ -167,4 +174,6 @@ var clientKillPoints = []struct {
 	{"fuse-selftest", []string{"worktree.py:Client.fuse_selftest"}, []string{"fuse-selftest-mounted"}},
 	{"stray", []string{"worktree.py:Client.clear_mountpoint"}, []string{"stray-moved"}},
 	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
+	{"adopt", []string{"worktree.py:Client.adopt_locked"}, []string{"adopt-journaled", "adopt-detached", "adopt-sent"}},
+	{"adopt", []string{"worktree.py:Client.adopt_finish"}, []string{"adopt-unregistered", "adopt-parked"}},
 }
