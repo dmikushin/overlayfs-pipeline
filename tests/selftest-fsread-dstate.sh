@@ -74,7 +74,6 @@ cleanup() {
   sudo dmsetup resume $LDEV 2>/dev/null
   [ -n "${DP:-}" ] && kill $DP 2>/dev/null
   [ -n "${SP:-}" ] && kill $SP 2>/dev/null
-  [ -n "${AP:-}" ] && kill $AP 2>/dev/null
   wait 2>/dev/null
   sudo umount $MNT 2>/dev/null
   sudo umount $LMNT 2>/dev/null
@@ -205,10 +204,9 @@ $BS init -config $A/c.json -root $A/root -socket $A/sock/s.sock -state $A/state 
   -request-timeout $BOUND -user-quota off -control $A/ctl.sock -log-file $LMNT/log/audit.jsonl >/dev/null
 echo seed > $A/state/head
 export BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE=audit-append
-$BS serve -config $A/c.json 2>$A/serve.log & AP=$!
 $BS daemon -config $A/c.json 2>$A/daemon.log & DP=$!
 export BUILD_SNAPSHOTTER_CONTROL=$A/ctl.sock
-for i in $(seq 100); do [ -S $A/ctl.sock ] && [ -S $A/sock/s.sock ] && break; sleep 0.1; done
+for i in $(seq 100); do [ -S $A/ctl.sock ] && grep -q 'daemon listening' $A/daemon.log && break; sleep 0.1; done
 $BS status > $A/warm.out 2>&1; check audit-warm $? "status through the audit daemon before the suspend exit=$?"
 grep -q '^audit_records_dropped=0' $A/warm.out; check audit-counter-zero $? "status shows audit_records_dropped=0 before the suspend: $(grep '^audit_records_dropped' $A/warm.out)"
 sync; uncache $LMNT
@@ -221,7 +219,7 @@ grep -q '^audit_records_dropped=1' $A/st.out
 check audit-drop-counted $? "status with the log frozen: $(grep '^audit_records_dropped' $A/st.out) (want 1), exited $rc after ${t} ms"
 sudo dmsetup resume $LDEV
 unset BUILD_SNAPSHOTTER_CONTROL BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE
-kill $AP $DP 2>/dev/null; wait $AP $DP 2>/dev/null; AP=; DP=
+kill $DP 2>/dev/null; wait $DP 2>/dev/null; DP=
 
 # --- format_version a FIFO (no device)
 $BS init -config $F/c.json -root $F/root -socket $F/sock/s.sock -state $F/state -view $F/view -request-timeout $BOUND -user-quota off >/dev/null
