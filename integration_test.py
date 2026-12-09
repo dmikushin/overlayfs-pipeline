@@ -5622,17 +5622,14 @@ def unmount_after_commit(tmp):
     # committed worktree is removable (R3) without --discard.
     f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n  durable_refs: [refs/heads/keep]\n')
     try:
-        # Push the user repository's loose-object count over gc.auto (6700)
-        # before any worktree exists: every commit inside a worktree then
-        # spawns the detached `git maintenance run --auto --quiet --detach`
-        # child whose cwd is the mount (measured on this host: with 8000 loose
-        # objects the child is alive for ~0.7 s with cwd inside the mount,
-        # and the unmount right after the commit fails EBUSY while it is
-        # still exiting).
-        for j in range(8000):
-            subprocess.run(['git', '-C', str(f.user), 'hash-object', '-w', '--stdin'],
-                           input=f'obj{j}'.encode(), env=f.genv, check=True, cwd='/',
-                           stdout=subprocess.DEVNULL)
+        # Force the detached auto-maintenance child of every commit inside a
+        # worktree: gc.auto=1 makes git spawn `git maintenance run --auto
+        # --quiet --detach` after each commit; its cwd is the mount, and the
+        # unmount right after the commit fails EBUSY while it is still exiting
+        # (measured on this host: child alive ~0.7 s with cwd inside the
+        # mount). Set in the fixture's own repository config, not in the
+        # environment, so the worktree commits see it with default git.
+        subprocess.run(['git', '-C', str(f.user), 'config', 'gc.auto', '1'], env=f.genv, check=True, cwd='/')
         for i in range(20):
             name = f'u{i:02d}'
             f.wt('create', name)
