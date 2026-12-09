@@ -1029,6 +1029,17 @@ def s5_shadow_cap(e):
           shadow_repo(e, "s5c"))
 
 
+def wait_unit_active(e, fid, tries=240):
+    """Whether FID's unit is active, waiting while a reaper pass holds it stopped: the daemon's own passes
+    keep running beside the test's checks and stop a folder to inspect it, then mount it again
+    (independent-folder5 round 2: s5_reap_keeps_skipwt saw the right keep reason and the unit not active)."""
+    for _ in range(tries):
+        if unit_active(e, fid) == "active":
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def audit_lines(e, msg):
     out = []
     for l in e.root("cat", os.path.join(e.svc, "audit.jsonl"), check_rc=False).stdout.splitlines():
@@ -1135,7 +1146,7 @@ def reap(e):
     for n, want in (("rp-stash", "stash"), ("rp-skipwt", "skip-worktree"), ("rp-subedit", "submodule sub"),
                     ("rp-commit", "not on the published line"), ("rp-undelivered", "waits for its next request"),
                     ("rp-hooked", "not on the published line"), ("rp-whitespace", "not on the published line")):
-        check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
+        check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and wait_unit_active(e, n),
               "kept=%r" % kept.get(n))
     check("s5_reap_landed_work", "rp-landed" not in left and "rp-landed" in reaped and unit_active(e, "rp-landed") != "active",
           "left=%s reaped=%s kept=%r" % (sorted(left), reaped, kept.get("rp-landed")))
