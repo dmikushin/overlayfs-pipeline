@@ -12997,10 +12997,9 @@ def folder_adopt_kill_points(tmp):
     print(f'PASS: folder adopt killed at {len(points)} points, each ending rolled back or adopted', flush=True)
 
 
-def folder_kill_driver(tmp, family, script, only, prefix, root):
+def folder_kill_driver(tmp, family, points, script, only, prefix, root):
     """Runs tests/SCRIPT --only ONLY ($FOLDER_FUSE, $FOLDER_BWRAP and the disposable users of $FOLDER_SVC as
-    folder_create_kill_points) and asserts it passed a check PREFIX<point> for every exported point of FAMILY."""
-    points = kill_points(family)
+    folder_create_kill_points) and asserts it passed a check PREFIX<point> for every point of POINTS (FAMILY's)."""
     fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
     assert fuse and bwrap, f'{family} kill points need $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
     tree = release_dir(tmp).parent
@@ -13019,7 +13018,7 @@ def folder_remove_kill_points(tmp):
     """R4 for a folder's removal (release): a release SIGKILLed at each exported point of family folder-remove ends,
     after the next daemon start, with no record, journal, store, repository, shadow repository, view, unit or socket,
     and a create of the same name works. Runs tests/folder_s3_acceptance.py --only removekill."""
-    points = folder_kill_driver(tmp, 'folder-remove', 'folder_s3_acceptance.py', 'removekill', 'kill_remove_',
+    points = folder_kill_driver(tmp, 'folder-remove', kill_points('folder-remove'), 'folder_s3_acceptance.py', 'removekill', 'kill_remove_',
                                 '/dev/shm/slice-folder/acc-it-remove')
     print(f'PASS: folder release killed at {len(points)} points, each finished by the next daemon start', flush=True)
 
@@ -13029,7 +13028,7 @@ def folder_restore_kill_points(tmp):
     """R4 for a folder's restore after a store loss (S5): a restore SIGKILLed at each exported point of family
     folder-restore ends, after the next daemon start, restored (mounted, the agent's committed and uncommitted work
     as the shadow holds it, no journal, one view). Runs tests/folder_acceptance.py --only restorekill."""
-    points = folder_kill_driver(tmp, 'folder-restore', 'folder_acceptance.py', 'restorekill', 'kill_restore_',
+    points = folder_kill_driver(tmp, 'folder-restore', kill_points('folder-restore'), 'folder_acceptance.py', 'restorekill', 'kill_restore_',
                                 '/dev/shm/slice-folder/acc-it-restore')
     print(f'PASS: folder restore killed at {len(points)} points, each finished by the next daemon start', flush=True)
 
