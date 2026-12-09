@@ -6240,6 +6240,12 @@ def worktree_squash_foreign_lower(tmp):
     try:
         f.chain('ensure')
         w = f.path('sq')
+        # Foreign-owned but readable lowers (what squash is for): since the
+        # harness and the service create with umask 0027 (de535bc) the layers
+        # are 0640/0750, which another owner would make unreadable to the
+        # service and the caller altogether (PermissionError on the layer
+        # records), so others get read access before the chown.
+        subprocess.run(['chmod', '-R', 'o+rX', f.layers / 'layers'], check=True)
         subprocess.run(['sudo', '-n', '/usr/bin/chown', '-R', f'{user}:{user}', f.layers / 'layers'], check=True)
         f.wt('create', 'sq')  # mounted over the foreign-owned layers
         s = f.status('sq')
