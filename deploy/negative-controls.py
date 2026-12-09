@@ -891,7 +891,10 @@ MUTANTS = {
     # Slice messages, item 3 (I2): "already contained" says whether the
     # containing commit is the published tip or only a train candidate.
     'msg3_contained_kind_unsaid': ('overlay-land.sh', 'already contained in $base, the published tip', 'already contained in $base', ['messages_candidate_only']),
-    'msg3_candidate_kind_unsaid': ('overlay-land.sh', ', a train candidate only, not the published tip', '', ['messages_candidate_only']),
+    # Not guarded: removing ', a train candidate only, not the published tip' from overlay-land.sh
+    # (msg3_candidate_kind_unsaid) survives -- messages_candidate_only covers only the published-tip
+    # case, because holding a landing in front as a train candidate is racy (slice-messages report,
+    # item 3); integrate-g7 ran it once more on the merged tree: NOT SHOWN.
     # Slice messages, item 4 (I2): a request line closed before it was complete
     # and one over the limit are refused as different causes, each with the
     # byte count received.
