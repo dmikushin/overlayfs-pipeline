@@ -870,7 +870,8 @@ def reap(e):
         du = int(e.root("du", "-s", "--block-size=1", upper).stdout.split()[0])
         jobs = json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
         job = [j for j in jobs if j["Kind"] == "folder" and j["Key"] == "rp-build"]
-        space = json.loads(e.bs("folder", "status", "rp-build").stdout).get("space") or {}
+        fst = e.bs("folder", "status", "rp-build", check_rc=False)
+        space = (json.loads(fst.stdout).get("space") or {}) if fst.returncode == 0 else {}
         got = (du, job, space)
         if job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20 and job[0]["Booked"] == space.get("booked") == 8388608:
             break
