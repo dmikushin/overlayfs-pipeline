@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,53 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// TestMain runs the package's tests under a hard memory ceiling: incident
+// 2026-12-09, a WIP TestTailBuffer whose baseline loop never advanced its
+// counter appended 4 KiB forever and was OOM-killed at 421 GB and 367 GB
+// (comm build-snapshott), taking the agents' tmux scope with it. Unless its
+// cgroup already has a memory.max, the test binary re-executes itself in a
+// transient scope with MemoryMax=BS_TEST_MEMORY_MAX (default 8G) and no swap;
+// without systemd-run only a soft runtime limit (GOMEMLIMIT) applies.
+func TestMain(m *testing.M) {
+	limit := os.Getenv("BS_TEST_MEMORY_MAX")
+	if limit == "" {
+		limit = "8G"
+	}
+	capped := os.Getenv("BS_TEST_MEMORY_CAPPED") != ""
+	if cg := selfCgroup(); cg != "" {
+		if data, err := os.ReadFile(filepath.Join(cg, "memory.max")); err == nil && strings.TrimSpace(string(data)) != "max" {
+			capped = true
+		}
+	}
+	if !capped {
+		run, err := exec.LookPath("systemd-run")
+		if err == nil && exec.Command(run, "--user", "--scope", "--quiet", "-p", "MemoryMax="+limit, "true").Run() == nil {
+			exe, _ := os.Executable()
+			argv := append([]string{run, "--user", "--scope", "--quiet", "-p", "MemoryMax=" + limit, "-p", "MemorySwapMax=0", exe}, os.Args[1:]...)
+			err = unix.Exec(run, argv, append(os.Environ(), "BS_TEST_MEMORY_CAPPED="+limit))
+			fmt.Fprintf(os.Stderr, "unit_test TestMain: exec %s under MemoryMax=%s failed: %v\n", run, limit, err)
+			os.Exit(2)
+		}
+		if n, perr := parseBytes(limit); perr == nil && os.Getenv("GOMEMLIMIT") == "" {
+			fmt.Fprintf(os.Stderr, "unit_test TestMain: systemd-run --user unavailable; only a soft memory limit of %s applies\n", limit)
+			debug.SetMemoryLimit(int64(n))
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// parseBytes reads a systemd-style size: digits with an optional K/M/G/T (1024-based).
+func parseBytes(s string) (uint64, error) {
+	shift := map[byte]uint{'K': 10, 'M': 20, 'G': 30, 'T': 40}
+	if n := len(s); n > 0 {
+		if sh, ok := shift[s[n-1]]; ok {
+			v, err := strconv.ParseUint(s[:n-1], 10, 64)
+			return v << sh, err
+		}
+	}
+	return strconv.ParseUint(s, 10, 64)
+}
 
 // Synthetic /proc/self/mountinfo lines; layout per proc_pid_mountinfo(5):
 // id parent major:minor root mountpoint mount-options [optional...] - fstype source super-options
