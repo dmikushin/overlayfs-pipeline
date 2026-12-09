@@ -20,6 +20,8 @@
 #   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
 #   worktree_layers provision.sh -L under a root-owned parent: 2750 service:group, in the config, recreated by the unit
 #   quota_config    quota_bytes in the config (added to an older one by provision.sh), re-applied by the unit at start
+#   memory_limits   the unit renders MemoryMax (90 % of MemTotal) and the running daemon's leaf cgroup
+#                   <service>/daemon has memory.max = service_memory_max_bytes (16 GiB) and no memory.high
 # --negative afterwards grants the client ACL access to the store, warm tree,
 # canonical repo and private dir, and requires the permission checks to FAIL.
 # Everything is removed at exit unless --keep.
@@ -46,7 +48,9 @@ CHECKOUT=$src
 . "$src/tests/scratch_root.sh"
 work=${SELFTEST_WORK:-$SCRATCH_ROOT/service/selftest}
 # A store root other than the default, as provision.sh -s gives it.
-prefix=/opt/$name home=/var/lib/$name storeroot=/dev/shm/$name-store store=$storeroot/$name
+# SELFTEST_STOREROOT: another one, e.g. on a tmpfs of the selftest's own
+# mounted with usrquota, so that no quota on /dev/shm itself is touched.
+prefix=/opt/$name home=/var/lib/$name storeroot=${SELFTEST_STOREROOT:-/dev/shm/$name-store} store=$storeroot/$name
 ctl=/run/$name/control.sock
 canonical=$home/projects/p.git warm=$store/warm-p
 # Every privileged step runs as root with an empty environment and the
@@ -74,7 +78,7 @@ cleanup() {
     "${S[@]}" rm -f "/etc/systemd/system/$name-reap@.service" "/etc/systemd/system/$name-reap@.timer"
     "${S[@]}" systemctl daemon-reload
     if id -u "$name" >/dev/null 2>&1; then
-        "${S[@]}" setquota -u "$name" 0 0 0 0 /dev/shm || true
+        "${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$(dirname "$storeroot")")" || true
         "${S[@]}" userdel "$name"
     fi
     ! getent group "$name" >/dev/null || "${S[@]}" groupdel "$name"
@@ -305,6 +309,19 @@ if [[ $q == 4194304 && $limit == $((4194304 * 1024)) ]]; then
     record quota 0 "service quota on /dev/shm: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
 else
     record quota 1 "service quota on /dev/shm is '$q' KiB (expected 4194304); status quota_limit_bytes='$limit'"
+fi
+
+# --- memory_limits ----------------------------------------------------------------
+unit_max=$("${S[@]}" systemctl show -p MemoryMax --value "$name.service")
+want_max=$(( $(awk '$1 == "MemTotal:" {print $2}' /proc/meminfo) * 1024 / 10 * 9 ))
+main_pid=$("${S[@]}" systemctl show -p MainPID --value "$name.service")
+leaf=/sys/fs/cgroup$(cut -d: -f3 "/proc/$main_pid/cgroup")
+leaf_max=$(cat "$leaf/memory.max") leaf_high=$(cat "$leaf/memory.high")
+status_max=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("memory_limit_bytes", ""))')
+if [[ $unit_max == "$want_max" && ${leaf##*/} == daemon && $leaf_max == $((16 << 30)) && $leaf_high == max && $status_max == $((16 << 30)) ]]; then
+    record memory_limits 0 "unit MemoryMax=$unit_max (90 % of MemTotal); daemon leaf $leaf memory.max=$leaf_max memory.high=$leaf_high; status memory_limit_bytes=$status_max"
+else
+    record memory_limits 1 "unit MemoryMax=$unit_max (want $want_max); leaf $leaf memory.max=$leaf_max memory.high=$leaf_high; status memory_limit_bytes=$status_max"
 fi
 
 # --- quota_config: configured quota kept in the config, re-applied (B9) -----------
