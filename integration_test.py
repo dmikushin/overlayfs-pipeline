@@ -2645,6 +2645,16 @@ def plugin_slow_store_open(tmp):
     print(f'PASS: {delayed} delayed attempt(s), each server stopped ({stopped}); the next attempt served once', flush=True)
 
 
+def another_fuse_build(dst):
+    """A copy of WT_FUSE at dst that is another build by content (one trailing byte the ELF loader ignores):
+    remount treats a daemon whose exe has the same content as already served (same_fuse, 040723a)."""
+    dst.parent.mkdir()
+    shutil.copy2(os.path.realpath(WT_FUSE), dst)
+    with open(dst, 'ab') as fh:
+        fh.write(b'\0')
+    return dst
+
+
 @scenario
 def fuse_build_identity(tmp):
     """A FUSE daemon is the same build as a binary only by the content behind /proc/PID/exe: after the binary at its
@@ -5176,9 +5186,7 @@ def holders_cross_ns(tmp):
         # check keeps the old mount; a lazy detach would take it from under it.
         f.wt('create', 'hrem')
         wt = f.path('hrem')
-        other = f.tmp / 'fuse-copy-hrem' / 'fuse-overlayfs'
-        other.parent.mkdir()
-        shutil.copy2(os.path.realpath(WT_FUSE), other)
+        other = another_fuse_build(f.tmp / 'fuse-copy-hrem' / 'fuse-overlayfs')
         barrier = f.tmp / 'barrier-hrem'
         barrier.mkdir()
         proc = subprocess.Popen([f.bs, 'worktree', 'remount', 'hrem'],
@@ -6240,6 +6248,12 @@ def worktree_squash_foreign_lower(tmp):
     try:
         f.chain('ensure')
         w = f.path('sq')
+        # Foreign-owned but readable lowers (what squash is for): since the
+        # harness and the service create with umask 0027 (de535bc) the layers
+        # are 0640/0750, which another owner would make unreadable to the
+        # service and the caller altogether (PermissionError on the layer
+        # records), so others get read access before the chown.
+        subprocess.run(['chmod', '-R', 'o+rX', f.layers / 'layers'], check=True)
         subprocess.run(['sudo', '-n', '/usr/bin/chown', '-R', f'{user}:{user}', f.layers / 'layers'], check=True)
         f.wt('create', 'sq')  # mounted over the foreign-owned layers
         s = f.status('sq')
@@ -6910,9 +6924,7 @@ def review2_remount_recover(tmp):
         f.wt('create', 'r1')
         w = f.path('r1')
         (w / 'dirty.txt').write_text('d\n')
-        other = f.tmp / 'fuse-copy' / 'fuse-overlayfs'
-        other.parent.mkdir()
-        shutil.copy2(os.path.realpath(WT_FUSE), other)
+        other = another_fuse_build(f.tmp / 'fuse-copy' / 'fuse-overlayfs')
         r = f.wt('remount', 'r1', env={'OVERLAYFS_PIPELINE_FUSE': str(other)})
         assert 'remounted with' in r.stdout, r.stdout
         assert os.readlink(f'/proc/{fuse_pid(w)}/exe') == str(other)
@@ -8745,7 +8757,9 @@ def worktree_reaper_timer(tmp):
         shutil.rmtree(f.uppers / 'stash/trash')  # what git stash replaced: only the stash may keep it
         (f.uppers / 'stash/trash').mkdir()
         f.wt('create', 'held')
-        holder = subprocess.Popen(['sleep', '120'], cwd=f.path('held'))
+        # Held until the finally below: the scenario outlives any fixed
+        # lifetime (217 s measured; a 120 s holder exited and 'held' was reaped).
+        holder = subprocess.Popen(['sleep', 'infinity'], cwd=f.path('held'))
         f.wt('create', 'lost')
         (f.path('lost') / 'wip.txt').write_text('work\n')  # work: after the remount it stays
         subprocess.run(['fusermount3', '-u', '-z', str(f.path('lost'))], check=True)
@@ -9049,8 +9063,12 @@ def space_reaper(tmp):
         os.kill(fuse_pid(f.path('watched')), 9)
         time.sleep(0.3)
         r = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
-        acted = [e for e in r if e['action']]
+        # The pass also sweeps the lock and gitstate record a removed name left
+        # (here 'late', removed by the reaper above; dc58612): those are no
+        # worktree's, and only they may be swept.
+        acted = [e for e in r if e['action'] and e['action'] != 'sweep']
         assert [e['name'] for e in acted] == ['watched'] and 'remounted' in acted[0].get('result', ''), r
+        assert {e['name'] for e in r if e['action'] == 'sweep'} <= {'late'}, r
         assert any(e['name'] == 'dmg_work' and e.get('damaged') for e in r), r
         assert f.status('watched')['health'] == 'ok'
         print('PASS: reaper print gives the 60 s mount watcher and the 15 min reaper; the watcher remounts a dead mount', flush=True)
@@ -14901,9 +14919,14 @@ def harness_probe_mount(tmp):
 def harness_fixture_guard(tmp):
     """B6: a fixture whose test process is killed outright is unmounted and removed by its guard; a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; a fixture with a dead owner is swept by the next run."""
     me = [sys.executable, Path(__file__).resolve(), binary]
+    # The probe runs inside this process's H/harness (it inherits
+    # BS_TEST_HARNESS_SCOPE, so it does not re-exec into a scope of its own):
+    # it must not build a second cgroup tree there (EBUSY, H/harness holds
+    # this process), as a0_incident_rm_rf's inner run (31a82db).
+    nested = dict(os.environ, BS_TEST_HARNESS_NESTED='1')
 
     def probe(mode):
-        r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=dict(os.environ, HARNESS_PROBE=mode),
+        r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=dict(nested, HARNESS_PROBE=mode),
                            capture_output=True, text=True)
         return r, Path(r.stdout.split('PROBE ', 1)[1].split()[0]) if 'PROBE ' in r.stdout else None
     r, d = probe('kill')
@@ -14921,7 +14944,7 @@ def harness_fixture_guard(tmp):
     dead.wait()
     (stale / '.owner').write_text(json.dumps({'pid': dead.pid, 'start': 'gone'}))
     os.utime(stale, (time.time() - 120, time.time() - 120))
-    r = subprocess.run(me + ['-k', 'harness_probe_mount'], capture_output=True, text=True)
+    r = subprocess.run(me + ['-k', 'harness_probe_mount'], env=nested, capture_output=True, text=True)
     # Swept by this run or by a concurrent suite's start (MiniMax a): only
     # that it is gone, with its mount, is the property.
     assert r.returncode == 0 and not stale.exists(), (r.stdout[-300:], stale.exists())
