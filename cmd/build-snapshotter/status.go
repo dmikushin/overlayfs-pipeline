@@ -123,6 +123,14 @@ func status(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, asJSON b
 		var view map[string]any
 		if json.Unmarshal(data, &view) == nil {
 			facts["space"] = view
+			// The service's memory ceiling (the unit's MemoryMax, else
+			// MemTotal when the cgroup has none) and its usage, as the
+			// sampler read them from the daemon's cgroup.
+			if limit, ok := view["mem_limit"]; ok {
+				facts["memory_limit_bytes"] = limit
+				facts["memory_current_bytes"] = view["mem_current"]
+				facts["memory_limit_source"] = view["mem_source"]
+			}
 		}
 	}
 	if n, ok := (auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}).count(); ok {

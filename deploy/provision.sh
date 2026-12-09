@@ -183,10 +183,16 @@ fi
 say "quota of $name on $quotafs verified: hard block limit $quota KiB"
 
 unit=/etc/systemd/system/$name.service
+# The service's memory ceiling: service_memory_max_bytes of the config
+# (0 or absent: 16 GiB); MemoryHigh is 80 % of it.
+memory_max=$("${S[@]}" python3 -c 'import json, sys
+print(json.load(open(sys.argv[1])).get("service_memory_max_bytes") or 16 << 30)' "$config")
+[[ $memory_max =~ ^[1-9][0-9]*$ ]] || { say "service_memory_max_bytes in $config is not a byte count: $memory_max"; exit 1; }
+memory_high=$((memory_max / 5 * 4))
 # The layers line is kept only when worktree layers are configured.
 layers_sed=(-e "s|@LAYERS@|$layers|g")
 [[ -n $layers ]] || layers_sed=(-e "/@LAYERS@/d")
-rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" -e "s|@QUOTA_KIB@|$quota|g" -e "s|@QUOTAFS@|$quotafs|g" "${layers_sed[@]}" "$here/overlayfs-pipeline.service")
+rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" -e "s|@QUOTA_KIB@|$quota|g" -e "s|@QUOTAFS@|$quotafs|g" -e "s|@MEMORY_MAX@|$memory_max|g" -e "s|@MEMORY_HIGH@|$memory_high|g" "${layers_sed[@]}" "$here/overlayfs-pipeline.service")
 if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
     printf '%s\n' "$rendered" | "${S[@]}" tee "$unit" >/dev/null
     "${S[@]}" systemctl daemon-reload

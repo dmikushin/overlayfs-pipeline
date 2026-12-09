@@ -1,4 +1,4 @@
-# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@, @STORE@ and @LAYERS@ are replaced
+# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@, @STORE@, @LAYERS@, @MEMORY_MAX@ and @MEMORY_HIGH@ are replaced
 # (the @LAYERS@ line is dropped when no worktree layers are configured).
 [Unit]
 Description=overlayfs-pipeline snapshot, build and landing service (@NAME@)
@@ -48,6 +48,13 @@ ExecStartPre=/bin/sh -c 'cd @PREFIX@/current && /usr/bin/sha256sum --quiet --str
 # (memory.max = 2 x its reservation) below the service's cgroup; without
 # delegation it refuses them.
 Delegate=yes
+# Memory ceiling of the whole service, the daemon and every job below it
+# (incident 2026-12-09: an uncapped build-snapshotter process reached 421 GB
+# and the OOM killer of user.slice took everything with it). MemoryMax is
+# the config's service_memory_max_bytes (default 16 GiB), MemoryHigh 80 % of
+# it; admission books the jobs' reservations against this memory.max.
+MemoryMax=@MEMORY_MAX@
+MemoryHigh=@MEMORY_HIGH@
 ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json
 # reload = socket handover (install.sh --activate does the same through
 # `build-snapshotter handover @PREFIX@`): the daemon starts the release

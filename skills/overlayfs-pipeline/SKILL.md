@@ -139,6 +139,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `max_attempts` | 32 | Bounds a landing's rebuilds; past it the landing exits 75 (`gave up after N attempts (max_attempts=M)`). |
 | `module_pin_retention_seconds` | 604800 (7 days) | Keeps a submodule commit pinned in a mirror this long after it was last received, even when the published tip no longer uses it. |
 | `quota_bytes` | absent (never written by `init`; 0: none configured) | The service's user quota on the backend's filesystem, written by `provision.sh -q` and re-applied by the unit at start; with `user_quota=required` a limit of 0 read while this is set fails closed. |
+| `service_memory_max_bytes` | absent (never written by `init`; 0 means 16 GiB) | The service unit's `MemoryMax` (its `MemoryHigh` is 80 % of it), rendered by `deploy/provision.sh`. The daemon books every job's reservation against its own cgroup's `memory.max`, and its memory thresholds (LOW = 10 % of it, at most 16 GiB; E = LOW / 2) derive from it; `status` shows `memory_limit_bytes` and `memory_current_bytes`. |
 
 #### Project file keys
 
@@ -153,6 +154,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `landing.seed` | none, required in `landing` | Script in the tree (relative, no `..`) that builds the published tip into a new generation. A changed hook seeds a new epoch. |
 | `landing.verify` | none, required in `landing` | Script in the tree that judges a landing by its exit status (1..125 is a verdict); the published line's copy runs, never the candidate's. |
 | `landing.limits` | absent: the config's `speculation_depth` and `publication_queue_max` | `{speculation_depth, queue_max, quota}` for this project. |
+| `landing.max_reservation_bytes` | absent: only 25 % of MemTotal caps it | Ceiling of the reservation of this project's landings and execs (a size, `512M`, `8G`); their cgroup's `memory.max` is 2 x the capped reservation. A job ended at its own `memory.max` fails with "exceeded its memory limit N" and is counted in `status` (`space.jobs_exceeded_memory_limit`). |
 | `landing.limits.speculation_depth` | absent or 0: the config's `speculation_depth` | Train depth of this project. |
 | `landing.limits.queue_max` | absent or 0: the config's `publication_queue_max` | Live tickets this project's train accepts before refusing (75). |
 | `landing.limits.quota` | absent: no project quota | Bytes the project's snapshots may use; admission fails closed above it. |

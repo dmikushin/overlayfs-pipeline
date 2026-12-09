@@ -39,6 +39,10 @@ type Config struct {
 	// project keeps (0: 20).
 	VerifyLogMaxBytes int64 `json:"verify_log_max_bytes,omitempty"`
 	VerifyLogKeep     int   `json:"verify_log_keep,omitempty"`
+	// ServiceMemoryMaxBytes is the service unit's MemoryMax (MemoryHigh is
+	// 80 % of it), rendered by provision.sh; 0: 16 GiB. The daemon itself
+	// reads its ceiling from its cgroup, not from here.
+	ServiceMemoryMaxBytes int64 `json:"service_memory_max_bytes,omitempty"`
 	// CheckpointDepth: a build whose parent chain reaches this many layers
 	// first flattens the parent into flat-<parent>.
 	CheckpointDepth int `json:"checkpoint_depth"`
@@ -342,6 +346,9 @@ func (c *Config) validate() error {
 	}
 	if c.VerifyLogMaxBytes < 0 || c.VerifyLogKeep < 0 {
 		problems = append(problems, "verify_log_max_bytes and verify_log_keep must not be negative (0: default)")
+	}
+	if c.ServiceMemoryMaxBytes != 0 && c.ServiceMemoryMaxBytes < 1<<30 {
+		problems = append(problems, "service_memory_max_bytes must be at least 1 GiB (0: 16 GiB)")
 	}
 	if c.LogKeep < 1 {
 		problems = append(problems, "log_keep must be at least 1")
