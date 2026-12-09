@@ -226,7 +226,7 @@ if [[ ${1:-} == --phase ]]; then
             # naming any path (not a content conflict) is told with git's words.
             pathlist=$(printf '%s\n' "$tree" | sed -n '2,/^$/p' | sed '/^$/d')
             if [[ -z $pathlist ]]; then
-                say "overlay-land: prepare: merge-tree of $commit onto $base failed, naming no conflicting path (not a conflict of the change with the line); nothing was built; not a verdict of the project's verify hook: $(head -c 600 <<<"$tree" | tr '\n' ' ')"
+                say "overlay-land: prepare: the rebase of candidate $commit (parent $parent) onto the base $base cannot be computed: merge-tree failed naming no conflicting path (not a conflict of the change with the line); nothing was built or published; not a verdict of the project's verify hook; git said: $(head -c 600 <<<"$tree" | tr '\n' ' ')"
                 exit 1
             fi
             detail=$(printf '%s\n' "$tree" | sed -n '/^$/,$p' | sed '1d')
@@ -519,15 +519,6 @@ if git -C "$repo" merge-base --is-ancestor "$commit" "$ref"; then
     exit 1
 fi
 [[ $(git -C "$repo" rev-list --parents -1 "$commit" | wc -w) == 2 ]] || { say "expected one non-merge commit"; exit 1; }
-# An unlanded parent is refused before any merge is attempted (I2: one line,
-# cause and action, naming candidate, parent and published tip): the merge
-# below would otherwise surface only a generic git error.
-parent=$(git -C "$repo" rev-parse "$commit^")
-tip=$(git -C "$repo" rev-parse --verify "$ref")
-if ! git -C "$repo" merge-base --is-ancestor "$parent" "$tip"; then
-    say "refused: unlanded parent: candidate $commit has parent $parent, which is not an ancestor of the published tip $tip; rebase the candidate onto the published line and land again"
-    exit 1
-fi
 # Every target (the ARGs, passed to verify) is checked before the build: a
 # file of the commit's tree, such a path without its extension, or a bare
 # token of at most 64 characters [A-Za-z0-9][A-Za-z0-9._/+-]* (a build

@@ -954,8 +954,12 @@ MUTANTS = {
     'uppercap_trash_full_unnamed': ('worktree.py', "                    write_json(os.path.join(self.upper_dir(name), 'trash.refused'), ev)\n", "", ['uppercap_two_budgets']),
     # Behaviour slice item 1: exec -o streams the artifacts of a failing command.
     'b1_exec_fail_no_stream': ('overlay-land.sh', '"$@" >&2 || status=$?\n', '"$@" >&2\n', ['behaviour_exec_o_failure_streams']),
-    # Behaviour slice item 2: an unlanded parent is refused before any merge.
-    'b2_unlanded_parent_merged': ('overlay-land.sh', 'if ! git -C "$repo" merge-base --is-ancestor "$parent" "$tip"; then', 'if false; then', ['behaviour_unlanded_parent_refused']),
+    # Slice unlanded: a candidate whose parent was never landed is rebased by
+    # prepare onto the base (the published tip at the head of the train); the
+    # up-front refusal of behaviour slice item 2 (c879f7a) is gone because it
+    # refused every lagging candidate (compose_land). The rebased commit's
+    # parent must be the base, not the candidate's own parent.
+    'b2_rebase_keeps_own_parent': ('overlay-land.sh', 'git -C "$repo" commit-tree "$tree" -p "$base")', 'git -C "$repo" commit-tree "$tree" -p "$parent")', ['behaviour_unlanded_parent_rebased']),
     # Behaviour slice item 3: remove/recover/ls accept the directory name w-NAME-src.
     'b3_dir_alias_not_applied': ('worktree.py', "            n = check_name(alias) if alias is not None else args.name\n", "            n = args.name\n", ['behaviour_dir_name_alias']),
     # Slice unmount: an unmount right after a commit races the detached git
