@@ -10,9 +10,15 @@
 # Derivation of every added or changed row, and what was only read: ~/scratch/overlayfs-pipeline/slices/lists/REPORT.md.
 # Slice lists3 (from the refusal reviews/signed-lists2/REPORT.md) added the rows of state/archives, uppers/*.restoring*.json,
 # layers/*/.shadow-* and wt/.overlayfs-pipeline-shadow-*; evidence: slices/lists3/REPORT.md.
+# Slice b6-import (from reviews/signed-lists3 round 3, the kill-point sweep) gave uppers/<name>.import/,
+# uppers/<name>.unimported-* and uppers/<name>.stray-* reclaim rules in worktree.py and added their rows, the rows of
+# uppers/<journaled> and uppers/<recorded> (integration_test.py:b6_upper_classes: an unregistered upper is classed by its
+# operation's journal or its own record; one with neither still matches no row), wt/*/* on a bare mountpoint,
+# uppers/<registered>/discard and the contents of uppers/.fuse-selftest.*; evidence: slices/b6-import/REPORT.md.
 # Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed, so b6 fails if one appears:
-#   uppers/<name>.import/ after confirm+reclaim (layer.tar, manifest.json kept), uppers/<name>.stray-*,
-#   uppers/<name>.unimported-* [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
+#   [b6-import resolved: uppers/<name>.import/ is removed when the import ends (rollback, unimport, reclaim, remove of
+#   the name) and swept by Client.sweep_uppers; uppers/<name>.stray-* and uppers/<name>.unimported-* are swept after
+#   worktree.discard_hours; see the rows] [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
 #   Chain.drop_trash_bytes, and the gc sweep Chain.sweep_trash_bytes; see the row], state/format_migrations.log
 #   [b6-gaps resolved: capped at migrations_log_max_bytes by identity.go:journalFormat, one generation kept; see the
 #   row], state/.fs-read-write-probe (fsread.go, main.go:dispatch:
@@ -233,8 +239,24 @@ uppers/*.reaping-*	worktree.py:Client.reap_remove	one reaper removal	reap_remove
 uppers/*.reaping-*/**	worktree.py:Client.reap_remove (the whole upper renamed aside)	one reaper removal	with its directory: reap_remove; Client.restore_one
 uppers/*.orphan-*	worktree.py:Client.restore_one	until the owner discards	Client.discard_orphan (owner only, R3a)
 uppers/*.orphan-*/**	worktree.py:Client.restore_one (the whole upper parked aside)	until the owner discards	with its directory: Client.discard_orphan (owner only, R3a)
+uppers/<journaled>	worktree.py:Client.create, Client.stage_and_verify (import), Client.undelete_discarded, Client.rechain	one operation, while its journal (uppers/<name>.<op>.json, or uppers/<name>.import/journal.json in a non-final phase) exists	Client.settle -> Client.settle_name (undo_create, recover_import -> rollback or expose, settle_undelete, settle_rechain, settle_stray) registers it (<registered>) or removes it
+uppers/<journaled>/**	the operation recorded in the journal (as uppers/<registered>/**)	with its upper dir	with its upper dir (same reclaim)
+uppers/<recorded>	worktree.py:Client.create (meta.json by Client.write_meta)	while the registration is lost (Client.recover killed between unregister and ensure; R5)	the mount watcher Client.recover registers it again (svc ensure/register), then it is <registered>
+uppers/<recorded>/**	as uppers/<registered>/**	with its upper dir	with its upper dir (same reclaim)
+uppers/<registered>/discard	worktree.py:Client.discard_finish (admin copy and record.json parked with the upper)	after undelete moves a parked discard back, until the undelete finishes	Client.undelete_forward removes it; after a kill Client.settle_name -> Client.settle_undelete
+uppers/<registered>/discard/**	worktree.py:Client.discard_finish	with its discard directory	with it (same reclaim)
+uppers/.fuse-selftest.*/**	worktree.py:Client.fuse_selftest (fuse.log, low, up, work, trash, m)	one self-test	with its directory: fuse_selftest finally; Client.sweep_selftests when its process is gone
+uppers/*.import	worktree.py:Client.import_txn	one import; after commit until reclaim, unimport or remove of the name	Client.drop_import_staging at the end of Client.rollback, Client.unimport_finish, Client.reclaim and Client.finish_remove; after a kill Client.sweep_uppers -> Client.sweep_import_leftovers (journal final, or none and older than TEMP_AGE_SECONDS); kept while a legacy daemon serves its old-lower
+uppers/*.import/**	worktree.py:Client.import_txn (journal.json, layer.tar, manifest.json, git.json, frozen.log), Client.keep_old_lower (old-lower)	with its directory	with its directory (same reclaim)
+uppers/*.unimported-*	worktree.py:Client.unimport_finish (the new upper set aside)	worktree.discard_hours (default 24; 0 keeps forever) from the time in its name	Client.sweep_uppers -> Client.sweep_import_leftovers (every reaper and watcher pass)
+uppers/*.unimported-*/**	worktree.py:Client.unimport_finish	with its directory	with its directory (same reclaim)
+uppers/*.stray-*	worktree.py:Client.clear_mountpoint (entries written on a bare mountpoint)	worktree.discard_hours (default 24; 0 keeps forever) from the time in its name	Client.sweep_uppers -> Client.sweep_import_leftovers (every reaper and watcher pass)
+uppers/*.stray-*/**	worktree.py:Client.clear_mountpoint	with its directory	with its directory (same reclaim)
 wt	WorktreeFixture / project worktree.root	pipeline lifetime	never
 wt/*	worktree.py:Client.create (git worktree add)	while registered	Client.remove, reap_remove, rollback (rmdir when empty)
+wt/*/.git	git worktree add (Client.create, Client.undelete_discarded) on the bare mountpoint	until the mount covers it or the create or undelete is settled	Client.settle_name -> Client.undo_create (removes a lone gitlink) or the finished mount hides it; Client.settle_undelete
+wt/*/*	whoever writes by absolute path onto a bare (unmounted) mountpoint	until the next mount of the path	Client.clear_mountpoint (rollback, unimport_finish) moves them into the upper or uppers/<name>.stray-*
+wt/*/*/**	as wt/*/*	with its entry	moved with it (same reclaim)
 wt/.overlayfs-pipeline-shadow-*	worktree.py:Client.ensure_shadow_dir (dirname of shadow_root, one per uid)	pipeline lifetime	never (one directory per client uid; its entries are bounded below)
 wt/.overlayfs-pipeline-shadow-*/*	worktree.py:Client.ensure_shadow_dir (shadow_root of the uid and project)	pipeline lifetime	never (one empty-able directory per uid and project; its entries are bounded below)
 wt/.overlayfs-pipeline-shadow-*/*/*.snap	worktree.py:Client.take_shadow (rename of its staging)	while the name has a worktree	replaced at the next take_shadow of the name; Client.finish_remove, Client.remove_frozen (remove of a mounted worktree, reaper) and Client.discard_finish (remove --discard) -> Client.drop_shadow_staging; names without a worktree: Client.settle -> Client.sweep_shadow_staging
@@ -242,6 +264,7 @@ wt/.overlayfs-pipeline-shadow-*/*/*.snap/**	worktree.py:Client.take_shadow (mani
 wt/.overlayfs-pipeline-shadow-*/*/*.tmp-*	worktree.py:Client.take_shadow (tempfile.mkdtemp)	one take_shadow	renamed to <name>.snap or removed by take_shadow's except; after a kill the next take_shadow of the name, Client.drop_shadow_staging (remove) or Client.sweep_shadow_staging (settle)
 wt/.overlayfs-pipeline-shadow-*/*/*.tmp-*/**	worktree.py:Client.take_shadow	with its staging directory	removed with it (same reclaim)
 mount:wt/*	worktree.py:Client.mount	while registered and mounted	Client.remove / reap_remove (fusermount3 -u -z), Client.detach_and_wait
+mount:uppers/.fuse-selftest.*/m	worktree.py:Client.fuse_selftest (run_fuse)	one self-test	fuse_selftest finally (fusermount3 -u); Client.sweep_selftests (fusermount3 -u -z) when its process is gone
 mount:uppers/*.verify	worktree.py:Client.stage_and_verify	one import step	detach_and_wait in finally
 mount:uppers/*.frozen	worktree.py:Client.import_txn, new_upper_changed	one import step	detach_and_wait in finally
 mount:uppers/*.final	worktree.py:Client.import_txn	one import step	detach_and_wait in finally

@@ -4333,6 +4333,12 @@ class Client:
         kill_at('remove-unregistered')
         if os.path.exists(self.op_journal(name, 'undeleting')):
             os.remove(self.op_journal(name, 'undeleting'))  # its worktree is gone
+        try:
+            j = self.journal(name)
+        except (OSError, ValueError):
+            j = {'phase': 'unreadable'}
+        if j is not None and not self.import_needed(j, set()):
+            self.drop_import_staging(name)  # B6 (slice b6-import): the imported worktree is gone
         os.remove(self.op_journal(name, 'removing'))
 
     # -- R8: shadow snapshots of a worktree's changes
@@ -5936,6 +5942,8 @@ class Client:
             elif e.startswith('.fuse-selftest-') and key and e != f'.fuse-selftest-{key}':
                 os.remove(full)
                 done.append({'name': None, 'action': 'sweep', 'swept': e, 'why': 'self-test marker of a binary no longer configured'})
+        done.extend(self.sweep_import_leftovers(entries, live))
+        entries = os.listdir(self.uppers)
         # write_json temporaries a killed client left beside the uppers, in a
         # worktree's directory, its import directory and the discarded root.
         dirs = [self.uppers, self.discarded_root] + [os.path.join(self.uppers, e) for e in entries
@@ -7717,6 +7725,7 @@ class Client:
         self.svc('unregister', name=name)
         j['error'] = str(reason)
         self.phase(j, 'rolled-back')
+        self.drop_import_staging(name)  # B6 (slice b6-import): the import ended
 
     def keep_old_lower(self, j):
         """A hard-linked copy of the old lower beside the import (no data is
@@ -8075,6 +8084,7 @@ class Client:
         self.phase(j, 'unimported')
         self.audit('unimport', name=name, discard_new=j.get('unimport_discard_new'), changed=len(changed),
                    new_upper_kept=j.get('new_upper_kept'))
+        self.drop_import_staging(name)  # B6 (slice b6-import): the import ended
         return f'{wt}: legacy stack back ({self.state_of(wt)}); the new upper is kept in {j.get("new_upper_kept")}'
 
     def recover_unimport(self, j):
@@ -8155,9 +8165,125 @@ class Client:
             j['reclaimed'] = datetime.datetime.now().isoformat(timespec='seconds')
             write_json(self.journal_path(name), j)
             self.audit('reclaim', name=name, removed=gone)
+            self.drop_import_staging(name)  # B6 (slice b6-import): nothing of the import is needed any more
             return f'{name}: removed {gone}'
         finally:
             self.name_unlock(lock)
+
+    @staticmethod
+    def import_needed(j, live):
+        """True while the import journal J (None: none written) still needs its
+        directory uppers/<name>.import: the import or unimport is unfinished,
+        or it is committed, its name has a worktree (LIVE) and it is not yet
+        reclaimed (unimport, confirm and reclaim read the journal and the kept
+        old lower).  Rolled back, unimported, reclaimed, or committed with its
+        worktree removed: nothing reads it again."""
+        if j is None:
+            return False
+        if j['phase'] in ('rolled-back', 'unimported'):
+            return False
+        if j['phase'] == 'committed':
+            if j.get('reclaiming') and not j.get('reclaimed'):
+                return True  # settle reruns the reclaim from this record
+            return not j.get('reclaimed') and j['name'] in live
+        return True
+
+    def fuse_serving(self, path):
+        """pids of fuse-overlayfs processes whose command line names PATH."""
+        needle = os.fsencode(path)
+        out = []
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                cmd = open(f'/proc/{pid}/cmdline', 'rb').read()
+            except OSError:
+                continue
+            if b'fuse-overlayfs' in cmd.split(b'\0')[0] and needle in cmd:
+                out.append(int(pid))
+        return out
+
+    def drop_import_staging(self, name):
+        """B6 (slice b6-import): remove uppers/<name>.import once the import
+        ended (rolled back, unimported, reclaimed, or its worktree removed).
+        Kept while a legacy daemon still serves the kept old lower from it
+        (mount_legacy mounts the copy when the original lower is incomplete);
+        sweep_uppers retries every pass.  Returns the removed path or None."""
+        staging = self.upper_dir(name) + '.import'
+        if not os.path.isdir(staging):
+            return None
+        kept = os.path.join(staging, 'old-lower')
+        if os.path.isdir(kept) and self.fuse_serving(kept):
+            return None
+        for dirpath, dirnames, _ in os.walk(staging):  # a copied lower can hold 000 directories
+            for n in dirnames:
+                try:
+                    os.chmod(os.path.join(dirpath, n), 0o700)
+                except OSError:
+                    pass
+        shutil.rmtree(staging)
+        self.audit('import-staging-dropped', name=name)
+        return staging
+
+    ASIDE_RE = re.compile(r'^(?P<name>.+)\.(?P<kind>stray|unimported)-(?P<stamp>\d{8}-\d{6})$')
+
+    def sweep_import_leftovers(self, entries, live):
+        """B6 (slice b6-import), from sweep_uppers (every reaper and watcher
+        pass), each under the name's lock taken without waiting:
+          <name>.import          whose import ended (import_needed false), or
+                                 with no journal and unchanged for TEMP_AGE_SECONDS
+                                 (an import killed before its first phase);
+          <name>.stray-<stamp>   entries moved off a bare mountpoint, and
+          <name>.unimported-<stamp>  the new upper an unimport set aside:
+                                 kept discard_hours (the parked-discard bound;
+                                 0 keeps them) from the time in their name."""
+        done = []
+        hours = self.discard_hours()
+        for e in sorted(entries):
+            full = os.path.join(self.uppers, e)
+            m = self.ASIDE_RE.match(e)
+            if e.endswith('.import') and not e.startswith('.'):
+                name, why = e[:-len('.import')], None
+            elif m:
+                name, why = m.group('name'), None
+            else:
+                continue
+            if not os.path.isdir(full):
+                continue
+            try:
+                self.name_lock(name, 0)
+            except WtError:
+                continue  # an operation on the name is running (Refusal), or a name the rules refuse
+            try:
+                if m is None:
+                    try:
+                        j = self.journal(name)
+                    except (OSError, ValueError):
+                        continue
+                    if j is None and time.time() - os.lstat(full).st_mtime < TEMP_AGE_SECONDS:
+                        continue
+                    if self.import_needed(j, live):
+                        continue
+                    if self.drop_import_staging(name):
+                        why = 'import staging of an import that ended (or never wrote its journal)'
+                else:
+                    try:
+                        stamp = datetime.datetime.strptime(m.group('stamp'), '%Y%m%d-%H%M%S').timestamp()
+                    except ValueError:
+                        continue
+                    if not hours or time.time() < stamp + hours * 3600:
+                        continue
+                    for dirpath, dirnames, _ in os.walk(full):  # overlay work dirs can be 000
+                        for n in dirnames:
+                            try:
+                                os.chmod(os.path.join(dirpath, n), 0o700)
+                            except OSError:
+                                pass
+                    shutil.rmtree(full)
+                    why = f'{m.group("kind")} aside older than discard_hours ({hours})'
+            finally:
+                self.name_unlock(name)
+            if why:
+                done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': why})
+        return done
 
     def import_names(self):
         if not os.path.isdir(self.uppers):

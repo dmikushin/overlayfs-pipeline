@@ -6701,12 +6701,13 @@ def review2_sigkill_phases(tmp):
             assert r.returncode == 0, (phase, r.stdout, r.stderr[-400:])
             assert Client_mount_state(m) == 'mounted', (phase, r.stdout)
             assert view_and_git(m) == before, f'{phase}: view or git state changed'
-            j = json.loads((f.uppers / f'{name}.import/journal.json').read_text())
+            j = {'phase': journal_phase(f, name)}
             if phase == 'mounted':
                 assert j['phase'] == 'committed' and (f.tmp / f'oldupper/{name}/meta.imported.json').exists()
                 assert f.status(name)['health'] == 'ok'
             else:
                 assert j['phase'] == 'rolled-back', (phase, j['phase'])
+                assert not (f.uppers / f'{name}.import').exists(), (phase, 'a rolled-back import kept its staging')
                 assert (f.tmp / f'oldupper/{name}/meta.json').exists() and not (f.uppers / name).exists()
                 assert name not in {e['name'] for e in f.chain('list')}
                 # The worktree imports normally afterwards.
@@ -7102,7 +7103,17 @@ def wt_wrapped(f, mode, *args, env=None):
 
 
 def journal_phase(f, name):
-    return json.loads((f.uppers / f'{name}.import/journal.json').read_text())['phase']
+    """The import's phase: from its journal while uppers/<name>.import holds
+    one, else (the import ended and its staging was dropped, slice b6-import)
+    the last phase the audit log recorded for NAME."""
+    try:
+        return json.loads((f.uppers / f'{name}.import/journal.json').read_text())['phase']
+    except FileNotFoundError:
+        pass
+    phases = [r['phase'] for r in (json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines())
+              if r.get('op') == 'import-phase' and r.get('name') == name]
+    assert phases, f'{name}: no import journal and no import phase in the audit log'
+    return phases[-1]
 
 
 @scenario
@@ -7126,7 +7137,8 @@ def review3_unimport_keeps_new_work(tmp):
         assert (m1 / 'agent_new.txt').read_text() == 'agent work after import\n'
         print('PASS: G2: with the new mount gone, unimport compares the upper on disk, refuses and mounts it again', flush=True)
         r = f.wt('unimport', 'm1', '--discard-new')
-        kept = json.loads((f.uppers / 'm1.import/journal.json').read_text())['new_upper_kept']
+        assert not (f.uppers / 'm1.import').exists(), 'the unimported import kept its staging'
+        kept, = f.uppers.glob('m1.unimported-*')
         assert (Path(kept) / 'upper/agent_new.txt').exists(), 'the discarded new upper was deleted, not kept'
         print('PASS: --discard-new keeps the new upper beside the uppers', flush=True)
     finally:
@@ -7452,6 +7464,67 @@ def review4_root_and_reclaim(tmp):
 
 
 @scenario
+def b6_import_staging_reclaimed(tmp):
+    """B6 (slice b6-import, review signed-lists3 engine gap 1): uppers/<name>.import goes when the import ends in any outcome (unimported, rolled back by the automatic passes, reclaimed, its worktree removed); a committed import keeps it; the reaper sweeps one whose import ended but whose drop a kill cut short, and one never journaled."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        ms = {n: legacy_m(f, legacy, n) for n in ('u1', 'r1', 'c1', 'd1', 'k1')}
+        for n in ('u1', 'c1', 'd1', 'k1'):
+            f.wt('import', str(ms[n]), '--wt-config', str(cfg))
+        assert (f.uppers / 'k1.import/journal.json').exists(), 'a committed import lost its journal'
+        f.wt('unimport', 'u1')
+        r4_killed(f.wt('import', str(ms['r1']), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': 'staged'}, check=False), 'staged')
+        r4_auto_passes(f)
+        assert journal_phase(f, 'r1') == 'rolled-back', journal_phase(f, 'r1')
+        f.wt('import', str(ms['c1']), '--wt-config', str(cfg), '--confirm')
+        f.wt('reclaim', 'c1')
+        f.wt('remove', 'd1', '--discard')
+        left = sorted(p.name for p in f.uppers.glob('*.import'))
+        assert left == ['k1.import'], f'import staging left after the import ended: {left}'
+        print('PASS: B6: unimport, rollback, reclaim and remove drop uppers/<name>.import; a committed import keeps it', flush=True)
+        # A kill between the terminal phase and the drop (simulated: the
+        # terminal journal written in place), and an import killed before its
+        # first phase (a staging with no journal, older than TEMP_AGE_SECONDS).
+        (f.uppers / 'z1.import').mkdir()
+        (f.uppers / 'z1.import/journal.json').write_text(json.dumps({'name': 'z1', 'phase': 'rolled-back'}))
+        (f.uppers / 'z2.import').mkdir()
+        (f.uppers / 'z2.import/layer.tar').write_text('partial')
+        os.utime(f.uppers / 'z2.import', (time.time() - 3600, time.time() - 3600))
+        f.wt('reap', '--mounts-only', '--apply')
+        left = sorted(p.name for p in f.uppers.glob('*.import'))
+        assert left == ['k1.import'], f'the reaper pass left import staging: {left}'
+        print('PASS: B6: the next reaper pass sweeps the staging of an ended or never journaled import', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def b6_import_asides_expire(tmp):
+    """B6 (slice b6-import, review signed-lists3 engine gaps 2 and 3): uppers/<name>.unimported-<stamp> (the new upper unimport sets aside) and uppers/<name>.stray-<stamp> (entries moved off a bare mountpoint) are kept discard_hours, then a reaper pass removes them."""
+    f = WorktreeFixture(tmp, yml_extra='  discard_hours: 0.003\n')
+    try:
+        cfg, legacy = legacy_fixture(f)
+        m1, sm = legacy_m(f, legacy, 'm1'), legacy_m(f, legacy, 'sm')
+        r4_killed(f.wt('import', str(sm), '--wt-config', str(cfg), env={'WT_TEST_KILL_AT': 'frozen'}, check=False), 'frozen')
+        (sm / 's1.txt').write_text('stray s1\n')
+        r4_auto_passes(f)
+        f.wt('import', str(m1), '--wt-config', str(cfg))
+        f.wt('unimport', 'm1')
+        un, st = list(f.uppers.glob('m1.unimported-*')), list(f.uppers.glob('sm.stray-*'))
+        assert len(un) == 1 and len(st) == 1, (un, st)
+        assert (st[0] / 's1.txt').read_text() == 'stray s1\n'
+        print('PASS: B6: unimport and a rollback over stray entries set them aside, kept within discard_hours', flush=True)
+        time.sleep(11)  # 0.003 h = 10.8 s
+        f.wt('reap', '--mounts-only', '--apply')
+        left = sorted(p.name for p in f.uppers.iterdir() if '.unimported-' in p.name or '.stray-' in p.name)
+        assert not left, f'asides older than discard_hours survived a reaper pass: {left}'
+        print('PASS: B6: a reaper pass removes .unimported-* and .stray-* asides older than discard_hours', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review4_plan_prices_uncommitted(tmp):
     """H3 (6): the capacity plan counts uncommitted work in the uppers, not only committed differences."""
     f = WorktreeFixture(tmp)
@@ -7546,7 +7619,10 @@ def review5_reclaim_all_skips_unconfirmed(tmp):
         f.wt('import', str(ms['ok']), '--wt-config', str(cfg), '--confirm')
         r = f.wt('reclaim', '--all')
         recs = {x['name']: x for x in (json.loads(l) for l in r.stdout.splitlines() if l.startswith('{'))}
-        assert 'result' in recs['ok'] and all('skipped' in recs[n] for n in ('unconf', 'failed', 'stuck', 'unimp')), recs
+        assert 'result' in recs['ok'] and all('skipped' in recs[n] for n in ('unconf', 'stuck')), recs
+        # B6 (slice b6-import): a rolled-back or unimported import dropped its
+        # staging when it ended, so reclaim --all no longer lists it at all.
+        assert 'failed' not in recs and 'unimp' not in recs, recs
         assert not (f.tmp / 'oldupper/ok').exists()
         for n in ('unconf', 'failed', 'stuck', 'unimp'):
             assert (f.tmp / f'oldupper/{n}/upper').is_dir(), f'{n}: its old upper was reclaimed'
@@ -9689,28 +9765,69 @@ def engine_picture(f):
     return files, sorted(set(mounts))
 
 
-def b6_class_uppers(f, paths):
-    """(path, class) for the lifecycle table: uppers/<X>[/...] becomes
-    uppers/<registered>[/...] only when X is a registered worktree (its
-    meta.json names it and the service registry holds it); anything else
-    under uppers/ keeps its own name, so a leaked upper or a leftover file
-    matches only a row written for it (finding B6-T1)."""
-    registered = {e['name'] for e in f.chain('list')}
-    live = set()
-    for n in registered:
+B6_OP_JOURNALS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring', 'restoring-refs')
+
+
+def b6_upper_classes(uppers, registered):
+    """name -> class of uppers/<name> for the lifecycle table (B6-T1; slice
+    b6-import made the exclusion journal-based):
+      <registered>  meta.json names it and the service registry holds it;
+      <journaled>   not registered, but an operation on NAME is recorded as
+                    unfinished: uppers/<name>.<op>.json (worktree.py
+                    Client.op_journal, the ops settle_name finishes) or
+                    uppers/<name>.import/journal.json in a phase that is not
+                    final (rolled-back, unimported, committed);
+      <recorded>    not registered, no journal, but meta.json names it: a
+                    worktree whose registration is lost (recover killed
+                    between unregister and ensure, R5); the mount watcher's
+                    Client.recover registers it again.
+    Any other uppers/<name> keeps its own name and matches no row: a leaked
+    upper (no registration, no journal, no record) stays a B6 failure."""
+    uppers = Path(uppers)
+    out = {}
+    try:
+        names = [n for n in os.listdir(uppers) if not n.startswith('.') and (uppers / n).is_dir()]
+    except FileNotFoundError:
+        return out
+    for n in names:
         try:
-            if json.loads((f.uppers / n / 'meta.json').read_text()).get('name') == n:
-                live.add(n)
+            recorded = json.loads((uppers / n / 'meta.json').read_text()).get('name') == n
         except (OSError, ValueError):
-            pass
+            recorded = False
+        if recorded and n in registered:
+            out[n] = '<registered>'
+            continue
+        journaled = any((uppers / f'{n}.{op}.json').exists() for op in B6_OP_JOURNALS)
+        if not journaled:
+            try:
+                journaled = json.loads((uppers / f'{n}.import/journal.json').read_text())['phase'] not in (
+                    'rolled-back', 'unimported', 'committed')
+            except (OSError, ValueError, KeyError):
+                pass
+        if journaled:
+            out[n] = '<journaled>'
+        elif recorded:
+            out[n] = '<recorded>'
+    return out
+
+
+def b6_classify(uppers, registered, paths):
+    """(path, class) for PATHS: uppers/<X>[/...] becomes uppers/<class>[/...]
+    by b6_upper_classes; anything else keeps its own name."""
+    classes = b6_upper_classes(uppers, registered)
     out = []
     for p in paths:
         kind, sep, rel = p.rpartition(':') if p.startswith('mount') else ('', '', p)
         parts = rel.split('/')
-        if len(parts) >= 2 and parts[0] == 'uppers' and parts[1] in live:
-            parts[1] = '<registered>'
+        if len(parts) >= 2 and parts[0] == 'uppers' and parts[1] in classes:
+            parts[1] = classes[parts[1]]
         out.append((p, kind + sep + '/'.join(parts)))
     return out
+
+
+def b6_class_uppers(f, paths):
+    """b6_classify with the service's registry of fixture F (finding B6-T1)."""
+    return b6_classify(f.uppers, {e['name'] for e in f.chain('list')}, paths)
 
 
 def b6_match(path, pattern):
@@ -9785,6 +9902,21 @@ def b6_lifecycle_table(tmp):
         ghosts = ['uppers/sw1', 'uppers/sw1/upper/agent-1.txt', 'uppers/sw1/meta.json', 'uppers/leftover.bin']
         caught = [p for p, c in b6_class_uppers(f, ghosts) if not any(b6_match(c, r[0]) for r in rows)]
         assert caught == ghosts, f'leftovers matched as live uppers: {sorted(set(ghosts) - set(caught))}'
+        # The exclusion is journal-based (slice b6-import): an unregistered
+        # upper with no journal and no record matches no row; the same upper
+        # with its create journal is an operation in flight (<journaled>).
+        leak = f.uppers / 'zzleak'
+        (leak / 'upper').mkdir(parents=True)
+        try:
+            probe = ['uppers/zzleak', 'uppers/zzleak/upper']
+            loose = [p for p, c in b6_class_uppers(f, probe) if not any(b6_match(c, r[0]) for r in rows)]
+            assert loose == probe, f'an unjournaled, unregistered upper matched a row: {sorted(set(probe) - set(loose))}'
+            (f.uppers / 'zzleak.creating.json').write_text('{}')
+            held = [p for p, c in b6_class_uppers(f, probe) if not any(b6_match(c, r[0]) for r in rows)]
+            assert not held, f'the upper of a journaled create matched no row: {held}'
+        finally:
+            (f.uppers / 'zzleak.creating.json').unlink(missing_ok=True)
+            shutil.rmtree(leak)
         print(f'PASS: B6: every one of {len(after)} paths and {len(mounts_after)} mounts after the swarm is in the table signed by {signer}', flush=True)
     finally:
         f.finish()
@@ -15585,6 +15717,8 @@ def review_r4_import_kill_points(tmp):
                 assert f.status(n)['health'] == 'ok' and n in reg
             else:
                 assert n not in reg and not (f.uppers / n).exists(), (n, ph)
+                # B6 (slice b6-import): an import that ended leaves no staging.
+                assert not (f.uppers / f'{n}.import').exists(), (n, ph, 'import staging left')
             return ph
 
         for phase in ('preparing', 'staged', 'detaching', 'frozen', 'mounted'):
@@ -15632,8 +15766,8 @@ def review_r4_import_kill_points(tmp):
             kept = json.loads((f.uppers / f'{n}.import/journal.json').read_text())['old_lower_kept']
             r4_killed(f.wt('reclaim', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
             final(n, m, before, ('committed',), r4_auto_passes(f))
-            j = json.loads((f.uppers / f'{n}.import/journal.json').read_text())
-            assert j.get('reclaimed') and not os.path.exists(kept) and not (f.tmp / f'oldupper/{n}').exists(), j
+            assert not (f.uppers / f'{n}.import').exists(), 'a finished reclaim kept the import staging'
+            assert not os.path.exists(kept) and not (f.tmp / f'oldupper/{n}').exists(), kept
             covered.add(point)
             print(f'PASS: reclaim killed at {point}: the automatic passes finish it', flush=True)
     finally:
