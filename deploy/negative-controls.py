@@ -217,7 +217,7 @@ MUTANTS = {
     'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
     'sweep_unbounded': ('gc.go', '\tbound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second\n', '\tbound := time.Hour\n', ['review_y3_sweep_bound']),
-    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
+    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['review_z1_commit_paths_workdirs']),
     # Round 9.
     'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
     'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list"',
@@ -365,7 +365,11 @@ MUTANTS = {
     'vl_not_kept': ('train.go', '\t\t\tkept, kerr := l.keepRejection(base, candidate, verdict)', '\t\t\tkept, kerr := "", error(nil)', ['verify_log_kept_for_rejection']),
     'vl_unbounded': ('train.go', '\tif over := int64(len(b.data)) - b.max; over > 0 {', '\tif over := int64(len(b.data)) - b.max; false && over > 0 {', ['verify_log_kept_for_rejection']),
     'vl_no_rotation': ('train.go', '\tfor len(logs) > l.cfg.verifyLogKeep() {', '\tfor false && len(logs) > l.cfg.verifyLogKeep() {', ['verify_log_kept_for_rejection']),
-    'vl_world_readable': ('train.go', '\tif err := os.WriteFile(name+".tmp", body, 0640); err != nil {', '\tif err := os.WriteFile(name+".tmp", body, 0644); err != nil {', ['verify_log_kept_for_rejection']),
+    # vl_world_readable (removed, slice-mutants4): the kept verify log is not world-readable. Guarded twice: the 0640
+    # keepRejection passes to WriteFile (train.go) and the umask 0027 the daemon sets itself (main.go serviceUmask,
+    # inherited by every request process). Removing either one leaves the log 0640 (measured: 0644 literal under the
+    # daemon's 0027; no umask call with the daemon at 0022 and the 0640 literal); a single-edit mutant cannot show it.
+    # A control needs both edits in one mutant (the runner takes one file and one edit per mutant).
     'e1_leftovers_survive_build': ('main.go', '\t\t\t_ = unix.Kill(-1, unix.SIGKILL)\n', '', ['build_ends_with_its_command']),
     'e1_nsenter_unchecked': ('main.go', '\tif _, err := os.Stat(nsenterPath()); err != nil {', '\tif _, err := os.Stat(nsenterPath()); false && err != nil {', ['build_needs_nsenter']),
     'vl_trim_every_write': ('train.go', '\tif over := int64(len(b.data)) - b.max; over >= b.max {', '\tif over := int64(len(b.data)) - b.max; over > 0 {', ['go:TestTailBuffer']),
@@ -600,7 +604,7 @@ MUTANTS = {
                                      ['go:TestJobCgroupAccounting', 'spaceloop_read_only']),
     'sl_oom_event_fails_job': ('jobcgroup.go', "\treturn kills != 0 || exitCode != 0 && ooms != 0", "\treturn kills != 0 || ooms != 0",
                                ['go:TestJobCgroupAccounting']),
-    'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_bound']),
+    'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_oom_killable']),
     'sl_upper_double_counted': ('spaceloop.go', "\tif j.kind == \"worktree\" {\n\t\tb -= min(b, j.upper)\n\t}\n", "",
                                 ['go:TestSpaceWorktreeBookingNoDoubleCount', 'spaceloop_unsaved_work']),
     'sl_upper_unbounded': ('spaceloop.go', "\tif size := l.fsSize(\"worktree\", project); size != 0 && n > size {", "\tif size := l.fsSize(\"worktree\", project); false && n > size {",

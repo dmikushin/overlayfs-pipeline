@@ -4003,29 +4003,50 @@ def review_r12_3_reread_failure(tmp):
 
 @scenario
 def review_r12_4_backoff_interruptible(tmp):
-    """R4 (round 12): a landing in a long rebuild backoff ends promptly when its request is cancelled (the client leaves); its ticket is freed. (down no longer cancels it: R8, review_h1_down_drains.)"""
+    """R4 (round 12): a landing in a long rebuild backoff ends promptly when it is stopped: when its train gets SIGTERM
+    itself (the unit's KillMode=control-group stop signals every process), and when its request is cancelled (the client
+    leaves); its ticket is freed. (down no longer cancels it: R8, review_h1_down_drains.)"""
     f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000,
                         daemon_env={'BUILD_SNAPSHOTTER_TEST_STEP': f'train-publish:{tmp}'})
-    land = f.start(f.side('src/b.c', 'backoff\n', 'backoff'), 'src/b.c')
-    try:
-        # Move the line just before each of seven publications: the rebuild backoff doubles to 5 s.
-        for n in range(1, 8):
-            wait_for(lambda: (f.tmp / f'train-publish.reached-{n}').exists() or land.poll() is not None, f'publication {n} not reached', 30)
-            tip = f.main()
-            moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
-            f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)
-            (f.tmp / f'train-publish.go-{n}').touch()
-        wait_for(lambda: any(json.loads(l).get('backoff') == 5_000_000_000 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l),
-                 'no 5 s backoff', 30)
-        started = time.monotonic()
-        land.terminate()
-        finish(land)
-        wait_for(lambda: f.depth() == 0, 'the cancelled landing kept its ticket', 10)
-        took = time.monotonic() - started
-    finally:
-        for n in range(1, 20):
-            (f.tmp / f'train-publish.go-{n}').touch()
-    # The backoff being interrupted is 5 s; the assert is relative to it.
+
+    def stopped_in_backoff(content, stop):
+        """Land a change, move the line before each of seven publications (the rebuild backoff doubles to 5 s), call
+        stop(land) once the train is in its second 5 s backoff, and return how long until its ticket was freed."""
+        for old in f.tmp.glob('train-publish.*'):
+            old.unlink()
+        fives = lambda: sum(1 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l and json.loads(l).get('backoff') == 5_000_000_000)
+        before = fives()
+        land = f.start(f.side('src/b.c', content, 'backoff'), 'src/b.c')
+        try:
+            for n in range(1, 8):
+                wait_for(lambda: (f.tmp / f'train-publish.reached-{n}').exists() or land.poll() is not None, f'publication {n} not reached', 30)
+                tip = f.main()
+                moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
+                f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)
+                (f.tmp / f'train-publish.go-{n}').touch()
+            wait_for(lambda: fives() >= before + 2, 'no second 5 s backoff', 30)
+            started = time.monotonic()
+            stop(land)
+            finish(land)
+            wait_for(lambda: f.depth() == 0, 'the stopped landing kept its ticket', 10)
+            return time.monotonic() - started
+        finally:
+            for n in range(1, 20):
+                (f.tmp / f'train-publish.go-{n}').touch()
+
+    def sigterm_train(land):
+        # Only the train gets the signal: the request's other processes (adapter, supervisor) would otherwise end it
+        # through the PID namespace, whatever the train's backoff does.
+        trains = [pid for pid, _, _ in descendants(f.d.proc.pid)
+                  if open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')[1:2] == [b'train']]
+        assert len(trains) == 1, ('expected one train process', trains)
+        os.kill(trains[0], signal.SIGTERM)
+
+    # The backoff being interrupted is 5 s; the asserts are relative to it.
+    took = stopped_in_backoff('backoff term\n', sigterm_train)
+    assert took < 5 / 2, ('a train stopped by SIGTERM waited out its backoff', took)
+    print(f'PASS: R4 a train stopped by SIGTERM in a 5 s backoff freed its ticket in {took:.1f}s', flush=True)
+    took = stopped_in_backoff('backoff\n', lambda land: land.terminate())
     assert took < 5 / 2, ('a cancelled landing waited out its backoff', took)
     print(f'PASS: R4 a landing cancelled in a 5 s backoff freed its ticket in {took:.1f}s', flush=True)
     f.d.stop()
@@ -11847,6 +11868,13 @@ def review_gate_hangup_frees_slot(tmp):
         t0 = time.monotonic()
         # logs reads no store: a probe of the slot alone (status would call the hung plugin).
         wait_for(lambda: f.d.client('logs', 'q', timeout=5).returncode == 0, 'the slot of a client that hung up in the gate was not freed', 3)
+        # logs takes a read-only slot while that pool has room, so it answers even when the one general slot is still
+        # held. A general request that never reaches the hung plugin (a project that does not exist: its gate passes
+        # at once and the request refuses it) probes the general slot itself.
+        probe = lambda: f.d.client('exec', '-project', 'nosuch', '--', 'true', timeout=5)
+        wait_for(lambda: 'busy' not in probe().stderr, 'the general slot of a client that hung up in the gate was not freed', 3)
+        r = probe()
+        assert r.returncode != 0 and 'busy' not in r.stderr and 'nosuch' in r.stderr, (r.returncode, r.stderr[-300:])
         print(f'PASS: gate: the slot of a client that hung up in the gate is free in {time.monotonic() - t0:.1f} s', flush=True)
     lock = hold_up_lock(f, 'q')
     try:
@@ -11998,11 +12026,13 @@ def review_r4_daemon_kill_points(tmp):
         (f.p.state / 'admissions').write_text('7\n')  # a store loss would remove it
         (f.p.state / 'store-id').unlink()
         (f.p.backend / '.store-id').unlink()
+        losses = f.p.state / 'store-losses.jsonl'  # the append-only loss journal (R7, 4cf2218; it replaced store-lost-at)
+        losses_before = losses.read_text() if losses.exists() else ''
         proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_KILL_AT=point),
                               capture_output=True, text=True, timeout=60)
         assert proc.returncode == -9, (point, proc.returncode, proc.stderr[-300:])
         restart_daemon(f)
-        assert not (f.p.state / 'store-lost-at').exists(), f'{point}: a killed store id write was taken for a store loss'
+        assert (losses.read_text() if losses.exists() else '') == losses_before, (f'{point}: a killed store id write was taken for a store loss', losses.read_text())
         assert (f.p.state / 'admissions').read_text() == '7\n', f'{point}: state reset as for a store loss'
         assert (f.p.state / 'store-id').read_text() == (f.p.backend / '.store-id').read_text() != '', point
         assert not (f.p.state / 'store-id.pending').exists(), point
@@ -12183,6 +12213,16 @@ def review_r4_project_kill_points(tmp):
     r = f.run_land(f.side('src/a.c', 'while down\n', 'while down'), 'src/a.c')
     assert r.returncode == 75 and 'down' in r.stderr, (r.returncode, r.stderr[-300:])
     print('PASS: down killed after its record: the round closes the train; a landing ends with 75', flush=True)
+    # Since R8 (90b1a32) down closes the train before its record says down, so no kill of down leaves the record down
+    # with the train open; that state comes only from the flag going missing (an operator, a partly restored state).
+    # The round closes it again (record wins): without the flag a landing of a down project enters the train and
+    # builds and verifies a candidate before its publication is refused (measured: exit 77 at publish, then 75).
+    closed.unlink()
+    r4_restart(f)
+    assert closed.exists(), 'the train of a down project stayed open: the round did not reconcile it with the record'
+    r = f.run_land(f.side('src/a.c', 'flag gone\n', 'flag gone'), 'src/a.c')
+    assert r.returncode == 75 and 'down' in r.stderr and 'msg=attempt' not in r.stderr, (r.returncode, r.stderr[-400:])
+    print('PASS: a down project whose train flag went missing: the round closes the train; a landing ends with 75 before any attempt', flush=True)
     good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
     good(f.run_land(f.side('src/b.c', 'more\n', 'more'), 'src/b.c'))
     # Only down -purge releases snapshots (a plain down deletes nothing).
@@ -15781,6 +15821,26 @@ def spaceloop_job_bound(tmp):
         f.d.stop()
     finally:
         fs.umount()
+
+
+@scenario
+def spaceloop_job_oom_killable(tmp):
+    """B3 (a): a request's processes are killable by the OOM killer even when the daemon is OOM-protected: the request
+    supervisor raises an inherited negative oom_score_adj to 0 (inherited -1000 made the kernel skip a job at its
+    memory.max, which then livelocked: 3275db4). A negative value needs privilege, so the supervisor runs in a
+    disposable overlayfs-pipeline-selftest-* system unit with OOMScoreAdjust=-1000, as this uid. Needs sudo."""
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for an OOM-protected unit')
+    unit = f'overlayfs-pipeline-selftest-oom-{os.getpid()}-{time.monotonic_ns()}'
+    script = 'echo outer=$(cat /proc/self/oom_score_adj); exec "$0" request-supervisor 1 0 sh -c "echo job=\$(cat /proc/self/oom_score_adj)"'
+    r = subprocess.run(['sudo', '-n', 'systemd-run', f'--unit={unit}', '-q', '--pipe', '--wait', '-p', 'OOMScoreAdjust=-1000',
+                        '-p', f'User={os.getuid()}', '-p', 'MemoryMax=1G', '-p', 'MemorySwapMax=0', 'sh', '-c', script, binary],
+                       text=True, capture_output=True)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr[-800:])
+    # The precondition: the supervisor's parent is OOM-protected; otherwise the check below proves nothing.
+    assert 'outer=-1000' in r.stdout.split(), (r.stdout, r.stderr[-800:])
+    assert 'job=0' in r.stdout.split(), ('the request inherited an OOM-protected score', r.stdout, r.stderr[-800:])
+    print(f'PASS: under an OOM-protected parent (oom_score_adj -1000) the request ran with 0: {r.stdout.split()}', flush=True)
 
 
 @scenario
