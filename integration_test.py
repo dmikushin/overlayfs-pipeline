@@ -855,8 +855,13 @@ def release_dir(tmp):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
+    # The source: next to the binary under test (a build directory), or bin/ of a release
+    # (a0_incident_rm_rf runs this suite again on the binary of a release_dir()).
+    fork = binary.parent / 'fuse-overlayfs'
+    if not fork.exists():
+        fork = binary.parent / 'bin' / 'fuse-overlayfs'
     (release / 'bin').mkdir()
-    (release / 'bin' / 'fuse-overlayfs').write_bytes((binary.parent / 'fuse-overlayfs').read_bytes())
+    (release / 'bin' / 'fuse-overlayfs').write_bytes(fork.read_bytes())
     (release / 'bin' / 'fuse-overlayfs').chmod(0o755)
     return release / binary.name
 
