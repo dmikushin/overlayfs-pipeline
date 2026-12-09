@@ -7315,8 +7315,11 @@ class Client:
         have_kept = bool(kept) and os.path.isdir(kept)
         if not os.path.isdir(lower) and have_kept:
             os.rename(kept, lower)
-            if not os.path.exists(lower + '.complete'):
-                write_json(lower + '.complete', {'oid': os.path.basename(lower), 'restored_by': 'worktree unimport'})
+            have_kept = False
+        if kept and not have_kept and os.path.isdir(lower) and not os.path.exists(lower + '.complete'):
+            # The copy went back to its place, here or in a run killed before
+            # its marker (R4, slice r4-none): the copy is complete, so is it.
+            write_json(lower + '.complete', {'oid': os.path.basename(lower), 'restored_by': 'worktree unimport'})
         elif have_kept and (not os.path.exists(lower + '.complete') or
                             self.tree_listing(lower) != self.tree_listing(kept)):
             print(f'worktree: the old lower {lower} is incomplete; mounting the copy kept at {kept}', file=sys.stderr)

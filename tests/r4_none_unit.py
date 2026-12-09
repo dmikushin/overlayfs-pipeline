@@ -71,6 +71,33 @@ def test_keep_old_lower():
         print(f'PASS: keep_old_lower killed in {what}: the rerun removes the partial .tmp and keeps a complete hard-linked copy')
 
 
+def test_mount_legacy():
+    """Client.mount_legacy (unimport, its recovery) puts the kept copy back
+    when the old tool's gc deleted the old lower, then marks it complete.
+    Killed between the rename and the marker, the rerun marks it (before, the
+    lower stayed without its .complete marker for good)."""
+    base = DIR / 'ml'
+    lower, kept = base / 'lowers' / 'abc', base / 'w.import' / 'old-lower'
+    kept.mkdir(parents=True)
+    (kept / 'f').write_text('f')
+    lower.parent.mkdir(parents=True)
+    fake = ('class S:\n'
+            '    fuse_selftest = lambda self: "fuse"\n'
+            '    tree_listing = staticmethod(lambda p: None)\n'
+            '    audit = lambda self, *a, **k: None\n'
+            'worktree.run_fuse = lambda *a, **k: print("mounted", a[1])\n'
+            f'j = {{"name": "w", "old_lower": {str(lower)!r}, "old_lower_kept": {str(kept)!r}, '
+            f'"old_upper": {str(base / "old" / "upper")!r}, "old_work": {str(base / "old" / "work")!r}}}\n')
+    rc = child(fake + 'worktree.write_json = lambda *a, **k: os.kill(os.getpid(), 9)\n'
+               f'worktree.Client.mount_legacy(S(), j, {str(base / "wt")!r})')
+    assert rc == -signal.SIGKILL, rc
+    assert lower.is_dir() and not kept.exists() and not Path(str(lower) + '.complete').exists()
+    for _ in range(2):
+        assert child(fake + f'worktree.Client.mount_legacy(S(), j, {str(base / "wt")!r})') == 0
+        assert (lower / 'f').read_text() == 'f' and Path(str(lower) + '.complete').exists()
+    print('PASS: mount_legacy killed between putting the copy back and its marker: the rerun writes the marker and mounts')
+
+
 for name, fn in list(globals().items()):
     if name.startswith('test_'):
         fn()
