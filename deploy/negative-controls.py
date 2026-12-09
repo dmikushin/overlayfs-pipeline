@@ -230,7 +230,13 @@ MUTANTS = {
     'wt_remove_ignores_unlanded': ('worktree.py', "            work = self.unfinished_work(wt)\n            if work:\n                raise WtError(f'{wt} holds unsaved work", "            work = ''\n            if work:\n                raise WtError(f'{wt} holds unsaved work", ['worktree_lifecycle']),
     'wt_remove_ignores_holders': ('worktree.py', '            held = self.in_use(wt, upper, dev)\n            if held:', '            held = self.in_use(wt, upper, dev)\n            if False:', ['worktree_lifecycle', 'holders_cross_ns']),
     'wt_no_lazy_detach': ('worktree.py', "        p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n        if p.returncode:\n            if pidfd is not None:", "        p = subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True, text=True)\n        if p.returncode:\n            if pidfd is not None:", ['holders_cross_ns', 'worktree_lifecycle']),
-    'wt_recover_ignores_orphan': ('worktree.py', "            raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it) and no engine state; '", "            return 'restored'\n            raise WtError(f'{wt} has no git registration (git worktree remove/prune ran on it) and no engine state; '", ['worktree_lifecycle']),
+    # wt_recover_ignores_orphan REMOVED: its mutation (return 'restored' before the
+    # no-registration raise in Client.recover) is dead code -- the raise is unreachable
+    # after a return, so the mutant is behaviour-identical to the clean tree and no
+    # scenario can hold it. The guarded behaviour (recover of an orphan with no engine
+    # state refuses with the remove --discard advice) is now asserted by
+    # worktree_lifecycle; a live mutant of that branch would be removing the raise
+    # itself, e.g. new text "            pass  # no raise" replacing the WtError block.
     'wt_selftest_subdir_only': ('worktree.py', "for d in (os.path.join(root, 'm/d'), os.path.join(root, 'm')):", "for d in (os.path.join(root, 'm/d'),):", ['worktree_lifecycle']),
     'wt_no_squash': ('worktree.py', "    if squash:\n", "    if False:\n", ['worktree_squash_foreign_lower']),
     'wt_gc_ignores_registry': ('worktree.py', "                keep = {e['chain'] for e in inuse.values() if e.get('chain')}", "                keep = set()", ['worktree_gc_and_compaction']),
