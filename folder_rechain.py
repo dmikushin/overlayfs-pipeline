@@ -18,8 +18,13 @@ staged/unstaged shape). With H = the agent's HEAD:
 4. the plan (M, T, I', the paths where T differs from W, the new objects) is written durably;
 5. through a private writable mount of the new chain over the upper: write those paths, set the
    index to I' and HEAD to M (detached);
-6. on the unmounted upper: delete every ignored file, delete every file byte-identical to the
-   file the new lower chain has at that path, set mtime = now on the remaining non-ignored files.
+6. on the unmounted upper: delete the ignored files under the project's declared build and cache
+   directories (--build-dirs, the fork's trash_exclude prefixes) and `.ninja_log`/`.ninja_deps` at
+   the root of each, delete every file byte-identical to the file the new lower chain has at that
+   path, set mtime = now on the remaining non-ignored files. Every other file, ignored or not, is
+   kept: ignored files outside the build directories are the agent's work (A5: `.env`, notes); no
+   build directories declared = no ignored file deleted. The deleted files and their bytes are
+   reported (deleted_build_outputs, deleted_build_bytes) and shown by `folder ls`/`status`.
 Steps 5-6 are idempotent: a killed job is finished by running it again on the same plan
 (--plan present); before the plan exists nothing in the upper has changed.
 
@@ -98,6 +103,20 @@ def upper_files(upper):
                 continue
             out.append(os.path.relpath(p, upper))
     return sorted(out)
+
+
+def build_outputs(upper, ignored, build_dirs):
+    """The files step 6 deletes: the IGNORED files under one of BUILD_DIRS (colon list of
+    tree-relative directories), plus `.ninja_log` and `.ninja_deps` at the root of each (present
+    in the upper, ignored or not). Nothing when no directory is declared."""
+    dirs = [d for d in build_dirs.split(":") if d]
+    out = [q for q in ignored if any(q.startswith(d + "/") for d in dirs)]
+    for d in dirs:
+        for n in (".ninja_log", ".ninja_deps"):
+            q = d + "/" + n
+            if os.path.isfile(os.path.join(upper, q)) and not os.path.islink(os.path.join(upper, q)):
+                out.append(q)
+    return sorted(set(out))
 
 
 def kill_point(o, point):
@@ -273,12 +292,13 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
     kill_point(o, "folder-written")
     # Step 6 on the unmounted upper.
     ignored = sorted(set(ignored))
-    deleted_ignored, dropped_same, touched = [], [], []
+    deleted_build, deleted_bytes, dropped_same, touched = [], 0, [], []
     now = time.time()
     if o.mode == "rechain":
-        for q in ignored:
+        for q in build_outputs(o.upper, ignored, o.build_dirs):
+            deleted_bytes += os.lstat(os.path.join(o.upper, q)).st_size
             os.unlink(os.path.join(o.upper, q))
-            deleted_ignored.append(q)
+            deleted_build.append(q)
         lowers_new = o.new_lowers.split(":")
         for q in upper_files(o.upper):
             low = lower_of(lowers_new, q)
@@ -292,7 +312,8 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
         os.utime(os.path.join(o.upper, q), (now, now), follow_symlinks=False)
         touched.append(q)
     kill_point(o, "folder-applied")
-    return dict(written=written, deleted=deleted, skipped_gitlinks=skipped, deleted_ignored=deleted_ignored,
+    return dict(written=written, deleted=deleted, skipped_gitlinks=skipped, deleted_build_outputs=deleted_build,
+                deleted_build_bytes=deleted_bytes,
                 dropped_same_as_new_lower=dropped_same, touched=touched)
 
 
@@ -313,6 +334,8 @@ def main():
     a.add_argument("--git-dir", required=True, help="the folder's own repository (engine-owned; its config was "
                    "rewritten from the engine's template just before this run)")
     a.add_argument("--hooks-dir", required=True, help="the engine's empty hooks directory")
+    a.add_argument("--build-dirs", default="", help="colon list of the project's build and cache directories "
+                   "inside the tree (folder.build_dirs); only ignored files under them are deleted")
     a.add_argument("--kill-at", default="")
     o = a.parse_args()
     if o.mode == "rechain" and not o.old_base:

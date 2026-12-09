@@ -73,11 +73,11 @@ class Env:
         return sh(["sudo", "-n", "/usr/bin/env", "-i", "PATH=/usr/bin"] + list(cmd), **kw)
 
     def as_svc(self, *cmd, **kw):
-        return sh(["sudo", "-n", "-u", SVC, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=/nonexistent",
+        return sh(["sudo", "-n", "-u", SVC, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=/nonexistent", "GOMEMLIMIT=6GiB",
                    "XDG_RUNTIME_DIR=" + self.xdg, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % self.xdg] + list(cmd), **kw)
 
     def as_agent(self, *cmd, **kw):
-        return sh(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + self.home,
+        return sh(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + self.home, "GOMEMLIMIT=6GiB",
                    "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, "GIT_CONFIG_NOSYSTEM=1",
                    "GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent",
                    "GIT_COMMITTER_EMAIL=agent@x"] + list(cmd), **kw)
@@ -138,7 +138,7 @@ class Env:
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
-                  "-p", "KillMode=control-group",
+                  "-p", "KillMode=control-group", "-E", "GOMEMLIMIT=6GiB",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
         self.wait_socket()
 
@@ -186,6 +186,7 @@ cat > "$P/src/main.c" <<'EOF'
 int main(void) { printf("value=%d\n", lib_value()); return 0; }
 EOF
 cat > "$P/build.ninja" <<'EOF'
+builddir = obj
 cflags = -O2 -Iinclude
 rule cc
   command = gcc $cflags -MD -MF $out.d -c $in -o $out
@@ -202,7 +203,7 @@ build obj/main.o: cc src/main.c
 build obj/libproj.a: ar obj/f.o obj/lib.o obj/util.o
 build prog: link obj/main.o obj/libproj.a
 EOF
-printf 'obj/\nprog\n.ninja_log\n.ninja_deps\n' > "$P/.gitignore"
+printf 'obj/\nprog\n.env\nnotes/\n' > "$P/.gitignore"
 printf '#!/bin/sh\nexec ninja\n' > "$P/tools/seed.sh"; cp "$P/tools/seed.sh" "$P/tools/verify.sh"
 chmod +x "$P/tools/seed.sh" "$P/tools/verify.sh"
 cat > "$P/overlayfs-pipeline.yml" <<EOF
@@ -215,6 +216,7 @@ landing:
 folder:
   max_upper_bytes: "$CAP"
   trash_max_bytes: "4194304"
+  build_dirs: [obj]
 EOF
 git -C "$P" -c protocol.file.allow=always submodule add -q "$S" sub
 git -C "$P" add -A; git -C "$P" commit -qm k; git -C "$P" tag k
@@ -500,8 +502,8 @@ def s2(e):
         check("s2_rechain%d_f_has_both_lines" % step, lines[:2] == ["#define AGENT 1", "#define UP 1"], repr(lines[:2]))
         targets, pr = plan(e, fa)
         want = {"obj/f.o", "obj/libproj.a", "prog"}
-        check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_ignored=%d"
-              % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_ignored", []))))
+        check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_build_outputs=%d"
+              % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_build_outputs", []))))
         b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 || cat /tmp/ninja.log; ./prog", check_rc=False)
         expect_out = {"k1": "value=116", "k2": "VALUE=119"}[tag]
         check("s2_rechain%d_build" % step, b.returncode == 0 and b.stdout.strip() == expect_out, "%r want %r %s" % (b.stdout.strip(), expect_out, b.stderr[-200:]))
@@ -715,13 +717,113 @@ def restart(e):
     e.bs("folder", "release", f["id"], check_rc=False)
 
 
+# ------------------------------------------------------------------ rechain keeps the agent's work
+KEEP_PLANT = ("mkdir -p notes && printf 'TOKEN=secret\\n' > .env && printf '# plan\\nstep 1\\n' > notes/plan.md "
+              "&& printf 'scratch\\n' > scratch.txt")
+KEEP_STATUS = "git status --porcelain --ignored --untracked-files=all"
+
+
+def untracked_and_ignored(e, f):
+    """{path: sha256} of the folder's untracked (??) and ignored (!!) files, read in its sandbox,
+    and the status lines themselves."""
+    r = e.sandbox(f, KEEP_STATUS, check_rc=False)
+    st = r.stdout.splitlines()
+    paths = [l[3:] for l in st if l[:3] in ("?? ", "!! ") and not l.endswith("/")]
+    sums = {}
+    if paths:
+        h = e.sandbox(f, "sha256sum -- " + " ".join(map(shlex.quote, paths)), check_rc=False)
+        for l in h.stdout.splitlines():
+            d, _, p = l.partition("  ")
+            sums[p] = d
+    return sums, st
+
+
+def in_upper(e, f, rel):
+    return e.root("test", "-e", os.path.join(store_of(e, f["id"]), "upper", rel), check_rc=False).returncode == 0
+
+
+def cleaned_listed(e, fid):
+    ls = e.bs("folder", "ls", "--json", check_rc=False)
+    return [x.get("cleaned") for x in json.loads(ls.stdout or '{"folders": []}')["folders"] if x["id"] == fid]
+
+
+def keep(e):
+    """C2 as corrected (A5): a rechain deletes only ignored files under folder.build_dirs; the agent's
+    ignored files elsewhere (.env, notes/plan.md) and its untracked files survive two rechains
+    byte-identical; what was deleted is shown by `folder ls`; a project without build_dirs loses
+    nothing."""
+    f = create(e, "--name", "keep")
+    p = e.sandbox(f, KEEP_PLANT, check_rc=False)
+    b = agent_edit_and_build(e, f)
+    check("keep_planted_and_built", p.returncode == 0 and b.stdout.strip() == "value=103", (p.stderr + b.stdout + b.stderr)[-300:])
+    before, st0 = untracked_and_ignored(e, f)
+    planted = {".env", "notes/plan.md", "scratch.txt"}
+    check("keep_planted_seen", planted <= set(before), str(st0))
+    for step, tag in ((1, "k1"), (2, "k2")):
+        e.land(tag)
+        r = e.bs("folder", "rechain", f["id"], "--json", check_rc=False)
+        if not check("keep_rechain%d" % step, r.returncode == 0, (r.stdout[-300:] + r.stderr[-600:]).replace("\n", " ")):
+            return
+        rep_ = json.loads(r.stdout)["rechain"]
+        after, st = untracked_and_ignored(e, f)
+        check("keep_rechain%d_work_byte_identical" % step, all(after.get(q) == before[q] for q in planted),
+              "before=%s after=%s" % ({q: before.get(q) for q in planted}, {q: after.get(q) for q in planted}))
+        check("keep_rechain%d_status_shows_work" % step, {"!! .env", "!! notes/plan.md", "?? scratch.txt"} <= set(st), str(st))
+        if step == 1:
+            deleted = rep_.get("deleted_build_outputs") or []
+            outside = [q for q in deleted if not q.startswith("obj/")]
+            check("keep_build_output_removed", "obj/f.o" in deleted and not outside and not in_upper(e, f, "obj/f.o"),
+                  "deleted=%s outside=%s f.o in upper=%s" % (deleted, outside, in_upper(e, f, "obj/f.o")))
+            cl = cleaned_listed(e, f["id"])
+            check("keep_cleanup_reported", len(cl) == 1 and cl[0] and cl[0]["files"] == len(deleted) and cl[0]["files"] > 0
+                  and cl[0]["bytes"] > 0 and cl[0]["bytes"] == rep_.get("deleted_build_bytes"), "ls cleaned=%s report files=%d bytes=%s" % (cl, len(deleted), rep_.get("deleted_build_bytes")))
+            txt = e.bs("folder", "ls", check_rc=False)
+            st_ = e.sandbox(f, "bs agent status", check_rc=False)
+            try:
+                agent_cl = json.loads(st_.stdout).get("cleaned")
+            except ValueError:
+                agent_cl = None
+            check("keep_cleanup_in_ls_text_and_status", "\tcleaned\tfiles=%d\t" % len(deleted) in txt.stdout and agent_cl == cl[0],
+                  "ls=%r status cleaned=%s %s" % (txt.stdout[-300:], agent_cl, st_.stderr[-300:]))
+            targets, _ = plan(e, f)
+            bb = e.sandbox(f, "ninja >/tmp/n.log 2>&1 || cat /tmp/n.log; ./prog", check_rc=False)
+            check("keep_build_output_rebuilt", "obj/f.o" in targets and bb.stdout.strip() == "value=116" and in_upper(e, f, "obj/f.o"),
+                  "plan=%s prog=%r f.o in upper=%s" % (sorted(targets), bb.stdout.strip(), in_upper(e, f, "obj/f.o")))
+    e.bs("folder", "release", f["id"], check_rc=False)
+    # A project that declares no build_dirs: same tree, its own landing path.
+    nb = os.path.join(e.home, "nb.yml")
+    e.as_agent("sh", "-c", "sed -e 's/^project: p$/project: pnb/' -e 's#^  path: .*#  path: %s#' -e '/build_dirs/d' %s/overlayfs-pipeline.yml > %s"
+               % (e.path + "-nb", e.src, nb))
+    r = e.as_agent("sh", "-c", "cd %s && %s up -f %s --source . && %s land -project pnb %s" % (e.src, os.path.join(e.bin, "bs"), nb, os.path.join(e.bin, "bs"), e.oid["k1"]), check_rc=False)
+    if not check("keep_nb_project_up", r.returncode == 0, (r.stdout + r.stderr)[-400:]):
+        return
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, os.path.join(e.bin, "bs"), e.oid["k"]), check_rc=False)
+    if not check("keep_nb_create", r.returncode == 0, r.stderr[-300:]):
+        return
+    g = json.loads(r.stdout)
+    e.sandbox(g, KEEP_PLANT, check_rc=False)
+    agent_edit_and_build(e, g)
+    before, _ = untracked_and_ignored(e, g)
+    # The agent's own files: those in its upper (the others show the lower, which the rechain changes).
+    before = {q: d for q, d in before.items() if in_upper(e, g, q)}
+    r = e.bs("folder", "rechain", g["id"], "--json", check_rc=False)  # onto pnb's published tip (its k+1)
+    after, st = untracked_and_ignored(e, g)
+    lost = sorted(q for q in before if after.get(q) != before[q])
+    deleted = json.loads(r.stdout)["rechain"].get("deleted_build_outputs") if r.returncode == 0 else None
+    cl = cleaned_listed(e, g["id"])
+    check("keep_no_build_dirs_loses_nothing", r.returncode == 0 and not lost and deleted == [] and in_upper(e, g, "obj/f.o")
+          and len(cl) == 1 and cl[0] and cl[0]["files"] == 0, "rc=%d lost=%s deleted=%s cleaned=%s files=%d %s"
+          % (r.returncode, lost, deleted, cl, len(before), r.stderr[-1200:]))
+    e.bs("folder", "release", g["id"], check_rc=False)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/folder-all/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep"))
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
@@ -742,6 +844,8 @@ def main():
             s4(e)
         if a.only == "restart":
             restart(e)
+        if a.only == "keep":
+            keep(e)
     finally:
         if not a.keep:
             e.teardown()

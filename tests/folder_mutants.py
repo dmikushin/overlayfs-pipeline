@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WORK = "/dev/shm/slice-folder/mutants"
+WORK = os.environ.get("FOLDER_MUTANTS_WORK", "/dev/shm/slice-folder/mutants")
 
 # name: (file, old, new, acceptance args, check that must fail)
 MUTANTS = {
@@ -39,13 +39,20 @@ MUTANTS = {
                     ["--only", "kill"], "kill_folder-stopped"),
     "keep_lower_identical": ("folder_rechain.py", "if low is not None and same_file(os.path.join(o.upper, q), low):", "if False:",
                              ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
-    "keep_ignored": ("folder_rechain.py", "        for q in ignored:\n            os.unlink(os.path.join(o.upper, q))",
-                     "        for q in []:\n            pass", ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
+    "keep_ignored": ("folder_rechain.py", "        for q in build_outputs(o.upper, ignored, o.build_dirs):",
+                     "        for q in []:", ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
     "no_touch": ("folder_rechain.py", "        os.utime(os.path.join(o.upper, q), (now, now), follow_symlinks=False)", "        pass",
                  ["--only", "s2"], "s2_rechain2_outputs_equal_clean_build"),
     "no_materialize": ("folder.go", "if r.GenCommit == r.Pending.Base {", "if true {", ["--only", "s2"], "s2_offline_view_equals_ls_tree"),
     "conflicts_not_listed": ("folder.go", 'r.Conflicts = jsonStrings(report["conflicts"])', "r.Conflicts = nil",
                              ["--only", "s2"], "s2_conflict_markers_and_listed"),
+    # C2 as corrected: the cleanup deletes only ignored files under folder.build_dirs, and says so.
+    "delete_all_ignored": ("folder_rechain.py", "        for q in build_outputs(o.upper, ignored, o.build_dirs):",
+                           "        for q in ignored:", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
+    "delete_outside_build_dirs": ("folder_rechain.py", "    out = [q for q in ignored if any(q.startswith(d + \"/\") for d in dirs)]",
+                                  "    out = [q for q in ignored if dirs and not any(q.startswith(d + \"/\") for d in dirs)]", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
+    "cleanup_not_reported": ("folder.go", "		r.Cleaned = &folderCleaned{", "		_ = &folderCleaned{",
+                             ["--only", "keep"], "keep_cleanup_reported"),
 }
 
 NOCAP = ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",')

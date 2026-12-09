@@ -108,11 +108,17 @@ type worktreeSpec struct {
 }
 
 // folderSpec: a folder's upper cap (the fork's max_upper_bytes, the trash
-// not counted; "": Q x default_worktree_reservation_bytes) and its trash
-// bound ("": 1 GiB).
+// not counted; "": Q x default_worktree_reservation_bytes), its trash
+// bound ("": 1 GiB) and the project's build and cache directories inside
+// the tree (BuildDirs: relative to landing.path, e.g. "build", "out/obj").
+// BuildDirs are the fork's trash_exclude prefixes (design C4) and the only
+// places a rechain deletes ignored files from (C2 as corrected: ignored
+// files anywhere else are the agent's work, A5); none declared: a rechain
+// deletes no ignored file.
 type folderSpec struct {
-	MaxUpperBytes string `yaml:"max_upper_bytes"`
-	TrashMaxBytes string `yaml:"trash_max_bytes"`
+	MaxUpperBytes string   `yaml:"max_upper_bytes"`
+	TrashMaxBytes string   `yaml:"trash_max_bytes"`
+	BuildDirs     []string `yaml:"build_dirs"`
 }
 
 type landingSpec struct {
@@ -301,6 +307,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 				if _, err := parseSize(value); err != nil {
 					problems = append(problems, fmt.Sprintf("%s: %v", key, err))
 				}
+			}
+		}
+		for _, d := range f.BuildDirs {
+			if d == "" || d == "." || path.IsAbs(d) || path.Clean(d) != d || d == ".." || strings.HasPrefix(d, "../") || strings.Contains(d, ":") || strings.Contains(d, ",") {
+				problems = append(problems, fmt.Sprintf("folder.build_dirs entry %q must be a clean relative directory inside the tree (not the root, no \"..\", \":\" or \",\")", d))
 			}
 		}
 	}
