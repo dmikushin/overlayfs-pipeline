@@ -770,7 +770,7 @@ def s5(e):
     """S5: the shadow of a folder, and the folder rebuilt from it after a store loss (A4, D1)."""
     f = create(e, "--name", "s5a")
     before = e.sandbox(f, "{ echo '#define AGENT 1'; tail -n +2 src/f.c; } > /tmp/f.c && cat /tmp/f.c > src/f.c "
-                          "&& echo note > notes.txt && chmod 600 notes.txt && echo s > staged.txt && git add staged.txt "
+                          "&& echo note > notes.txt && chmod 600 notes.txt && echo s > staged.txt && git add staged.txt && echo plan > plan.local "
                           "&& ninja >/dev/null && git status --porcelain --untracked-files=all", check_rc=False)
     before_st = before.stdout.splitlines()
     sh = shadow_now(e, "s5a")
@@ -818,6 +818,9 @@ def s5(e):
     check("s5_restore_head_on_tip", "ON_TIP" in hd.stdout, hd.stdout.strip()[-300:] + hd.stderr[-200:])
     md = e.sandbox(f, "stat -c %a notes.txt; cat notes.txt", check_rc=False)
     check("s5_restore_modes_and_untracked", md.stdout.split() == ["600", "note", "more"], md.stdout.strip() + md.stderr[-200:])
+    # A5: an ignored file outside the build directories is work: kept by the shadow, restored.
+    pl = e.sandbox(f, "cat plan.local; git check-ignore plan.local", check_rc=False)
+    check("s5_restore_keeps_ignored_work", pl.stdout.split() == ["plan", "plan.local"], pl.stdout.strip() + pl.stderr[-200:])
     b = e.sandbox(f, "ninja >/dev/null && ./prog", check_rc=False)
     check("s5_restore_build_works", b.returncode == 0 and b.stdout.strip() == "value=116", "rc=%d %r %s" % (b.returncode, b.stdout[-200:], b.stderr[-300:]))
     rs = (views.get("s5a") or {}).get("restored") or {}
@@ -852,7 +855,8 @@ def reap(e):
                "rp-edit": "ninja >/dev/null && echo x > untracked.txt",
                "rp-ignored": "ninja >/dev/null && echo x > notes.local",
                "rp-keepglob": "ninja >/dev/null && echo x > obj/x.keep",
-               "rp-trash": "ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
+               # main.o rebuilt into the upper first (the lower's warm copy is no trash candidate).
+               "rp-trash": "touch src/main.c && ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
     fs = {}
     for n, script in scripts.items():
         fs[n] = create(e, "--name", n)
@@ -867,7 +871,8 @@ def reap(e):
     got = None
     for _ in range(30):
         e.bs("folder", "status", "rp-build", check_rc=False)  # kicks the pass
-        du = int(e.root("du", "-s", "--block-size=1", upper).stdout.split()[0])
+        d = e.root("du", "-s", "--block-size=1", upper, check_rc=False)
+        du = int(d.stdout.split()[0]) if d.returncode == 0 else -1
         jobs = json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
         job = [j for j in jobs if j["Kind"] == "folder" and j["Key"] == "rp-build"]
         fst = e.bs("folder", "status", "rp-build", check_rc=False)

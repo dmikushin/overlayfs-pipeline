@@ -61,6 +61,8 @@ MUTANTS = {
                          ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_trash_excludes_build_dirs"),
     "ledger_not_charged": ("spaceloop.go", "\t\tj.upper = n\n\t}\n\tl.cond.Broadcast()", "\t\t_ = n\n\t}\n\tl.cond.Broadcast()",
                            ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_ledger_charged_matches_upper"),
+    "shadow_drops_ignored_work": ("folder_rechain.py", "        if stored:\n", "        if False:\n", ["--only", "s5"],
+                                  "s5_restore_keeps_ignored_work"),
 }
 
 NOCAP = ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",')

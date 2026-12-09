@@ -230,10 +230,24 @@ def take_shadow(o, alternates, base_env, safe):
         head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
         head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
         i_tree, w_tree = index_and_tree(o, env, safe)
-        entries = [l for l in g("ls-tree", "-r", "-z", w_tree).stdout.decode().split("\0") if l]
-        gitlinks = [l.split("\t", 1)[1] for l in entries if l.startswith("160000 ")]
+        gitlinks = [l.split("\t", 1)[1] for l in g("ls-tree", "-r", "-z", w_tree).stdout.decode().split("\0")
+                    if l.startswith("160000 ")]
+        ignored = ignored_upper(o, env, base_env, safe, gitlinks, view)
+        build = [b for b in o.build_paths.split(":") if b]
+        globs = [x for x in o.ignored_work.split(":") if x]
+        work = [q for q in ignored if any(fnmatch.fnmatchcase(q, x) for x in globs) or not build_path_of(q, build)]
+        # A5: an ignored file outside the build directories is work, so the shadow keeps it too
+        # (a file inside a submodule belongs to the submodule's repository and is not stored).
+        unstored = [q for q in work if any(q.startswith(gl + "/") for gl in gitlinks)]
+        stored = [q for q in work if q not in unstored]
+        s_tree = w_tree
+        if stored:
+            ienv = dict(env, GIT_INDEX_FILE=os.path.join(o.scratch, "index"))
+            run(safe + ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], env=ienv,
+                inp="\0".join(stored).encode() + b"\0")
+            s_tree = run(safe + ["write-tree"], env=ienv).stdout.decode().strip()
         modes = {}
-        for l in entries:
+        for l in [l for l in g("ls-tree", "-r", "-z", s_tree).stdout.decode().split("\0") if l]:
             meta, path = l.split("\t", 1)
             mode = meta.split(" ")[0]
             if mode not in ("100644", "100755"):
@@ -244,29 +258,25 @@ def take_shadow(o, alternates, base_env, safe):
                 continue
             if perm != (0o755 if mode == "100755" else 0o644):
                 modes[path] = "%04o" % perm
-        ignored = ignored_upper(o, env, base_env, safe, gitlinks, view)
     finally:
         run(["fusermount3", "-u", view])
-    build = [b for b in o.build_paths.split(":") if b]
-    globs = [x for x in o.ignored_work.split(":") if x]
-    work = [q for q in ignored if any(fnmatch.fnmatchcase(q, x) for x in globs) or not build_path_of(q, build)]
     refs = {}
     for l in g("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags").stdout.decode().split("\n"):
         if l:
             name, oid = l.split(" ")
             refs[name] = oid
-    report = {"mode": "shadow", "head": head, "head_tree": head_tree, "index_tree": i_tree, "w_tree": w_tree,
-              "clean": i_tree == head_tree and w_tree == head_tree, "ignored_work": work,
+    report = {"mode": "shadow", "head": head, "head_tree": head_tree, "index_tree": i_tree, "w_tree": s_tree,
+              "clean": i_tree == head_tree and w_tree == head_tree, "ignored_work": work, "ignored_work_not_stored": unstored,
               "ignored_build": len(ignored) - len(work), "modes": modes}
     prev, prec = shadow_record(o, base_env, safe)
-    if prev and all(prec.get(k) == v for k, v in (("head", head), ("index_tree", i_tree), ("w_tree", w_tree), ("refs", refs), ("modes", modes))):
+    if prev and all(prec.get(k) == v for k, v in (("head", head), ("index_tree", i_tree), ("w_tree", s_tree), ("refs", refs), ("modes", modes))):
         report.update(commit=prev, unchanged=True, taken=prec["taken"])
         return report
     taken = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     rec = {"folder": o.folder, "base": o.new_base, "head": head, "index_tree": i_tree, "refs": refs, "modes": modes, "taken": taken}
     i = g("commit-tree", i_tree, "-p", head, "-m", "folder shadow: index").stdout.decode().strip()
     parents = [head, i] + sorted(set(refs.values()) - {head, i})
-    argv = ["commit-tree", w_tree]
+    argv = ["commit-tree", s_tree]
     for x in parents:
         argv += ["-p", x]
     commit = g(*argv, inp=(SHADOW_SUBJECT + " " + o.folder + "\n\n" + json.dumps(rec, sort_keys=True) + "\n").encode()).stdout.decode().strip()
