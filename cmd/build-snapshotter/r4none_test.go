@@ -80,3 +80,43 @@ func TestSweepExecDirsAfterKilledInitBorrowing(t *testing.T) {
 		}
 	}
 }
+
+// R4 (slice r4-none): receiveObjectsFrom killed outright leaves its
+// quarantine objects/incoming-* (its defer skipped), or, killed between its
+// renames, a pack without its .idx in objects/pack. sweepQuarantines (every
+// recoveryPass) removes both in canonical repositories and mirrors; a
+// fresh quarantine (a live index-pack) and an indexed pack stay; rerun is a
+// no-op.
+func TestSweepQuarantinesAfterKilledReceive(t *testing.T) {
+	cfg := &Config{State: t.TempDir(), Projects: t.TempDir()}
+	repo := filepath.Join(cfg.Projects, "p.git")
+	mirror := filepath.Join(cfg.Projects, "p.modules", "sub.git")
+	deadQ := filepath.Join(repo, "objects", "incoming-AAAA")
+	stale(t, filepath.Join(deadQ, "pack", "tmp_pack_1"))
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(filepath.Join(deadQ, "pack"), old, old)
+	_ = os.Chtimes(deadQ, old, old)
+	liveQ := filepath.Join(mirror, "objects", "incoming-BBBB")
+	if err := os.MkdirAll(filepath.Join(liveQ, "pack"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(mirror, "objects", "pack", "pack-1.pack")
+	stale(t, orphan)
+	stale(t, filepath.Join(mirror, "objects", "pack", "pack-1.rev"))
+	indexed := filepath.Join(repo, "objects", "pack", "pack-2.pack")
+	stale(t, indexed)
+	stale(t, filepath.Join(repo, "objects", "pack", "pack-2.idx"))
+	for range 2 {
+		sweepQuarantines(cfg)
+		for _, p := range []string{deadQ, orphan, filepath.Join(mirror, "objects", "pack", "pack-1.rev")} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("left by a killed receive: %s kept: %v", p, err)
+			}
+		}
+		for _, p := range []string{liveQ, indexed} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("%s removed: %v", p, err)
+			}
+		}
+	}
+}

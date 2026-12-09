@@ -56,6 +56,7 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	sweepAtomicTemps(cfg)
 	sweepGitLocks(cfg)
 	sweepIncoming(cfg)
+	sweepQuarantines(cfg)
 }
 
 // --- down -purge ---------------------------------------------------------
@@ -292,9 +293,10 @@ var gitLockAge = time.Hour
 // sweepGitLocks removes *.lock files older than gitLockAge in the canonical
 // repositories and the submodule mirrors: at their top level (packed-refs,
 // HEAD, config, index) and under refs/, logs/ and worktrees/, each audited.
-func sweepGitLocks(cfg *Config) {
+// gitRepos lists the canonical repositories and the submodule mirrors.
+func gitRepos(cfg *Config) []string {
 	if cfg.Projects == "" {
-		return
+		return nil
 	}
 	repos, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.git"))
 	mods, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.modules"))
@@ -307,6 +309,11 @@ func sweepGitLocks(cfg *Config) {
 			return nil
 		})
 	}
+	return repos
+}
+
+func sweepGitLocks(cfg *Config) {
+	repos := gitRepos(cfg)
 	remove := func(path string, info os.FileInfo) {
 		if age := timeSince(info.ModTime()); age >= gitLockAge && os.Remove(path) == nil {
 			auditLogger.Info("stale git lock removed", "path", path, "age_s", int(age.Seconds()))
@@ -630,4 +637,71 @@ func sweepIncoming(cfg *Config) {
 			logger.Info("stale spool file removed", "path", filepath.Join(dir, e.Name()))
 		}
 	}
+}
+
+// --- receiveObjectsFrom quarantines --------------------------------------
+
+// sweepQuarantines removes what a kill of receiveObjectsFrom (project.go)
+// leaves in a canonical repository or submodule mirror: its quarantine
+// objects/incoming-* (removed by a defer the kill skips), and a pack moved
+// into objects/pack without its .idx (the .idx is moved last; git ignores
+// such a pack, nothing else removes it). Only what has not changed for
+// gitLockAge is taken: a live index-pack writes its pack all along. The
+// client resends the objects, so removing them loses nothing; a rerun is a
+// no-op (R4, slice r4-none). exec -commit repositories are swept whole by
+// sweepExecDirs.
+func sweepQuarantines(cfg *Config) {
+	for _, repo := range gitRepos(cfg) {
+		store := filepath.Join(repo, "objects")
+		quarantines, _ := filepath.Glob(filepath.Join(store, "incoming-*"))
+		for _, q := range quarantines {
+			if newestChange(q) >= gitLockAge && os.RemoveAll(q) == nil {
+				logger.Warn("stale object quarantine removed", "path", q)
+			}
+		}
+		packs, _ := filepath.Glob(filepath.Join(store, "pack", "*.pack"))
+		for _, pack := range packs {
+			base := strings.TrimSuffix(pack, ".pack")
+			if _, err := os.Lstat(base + ".idx"); !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if newestChange(pack) < gitLockAge {
+				continue
+			}
+			// Its companions (.rev, .bitmap, .promisor) go with it; the
+			// .pack last, so a kill here leaves a pack this pass sees again.
+			others, _ := filepath.Glob(base + ".*")
+			for _, o := range others {
+				if o != pack {
+					_ = os.Remove(o)
+				}
+			}
+			if os.Remove(pack) == nil {
+				logger.Warn("pack without index removed", "path", pack)
+			}
+		}
+	}
+}
+
+// newestChange is the time since the newest modification of anything at or
+// below path (0 when it cannot be read).
+func newestChange(path string) time.Duration {
+	newest := time.Duration(1<<63 - 1)
+	err := filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if age := timeSince(info.ModTime()); age < newest {
+			newest = age
+		}
+		return nil
+	})
+	if err != nil {
+		return 0
+	}
+	return newest
 }
