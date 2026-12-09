@@ -88,7 +88,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 44 in the daemon's config, 28 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 44 in the daemon's config, 29 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -171,6 +171,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `worktree.durable_refs` | absent: none | Refs of the canonical repository (besides the published one) whose history counts as saved: an idle worktree whose HEAD one contains may be reaped. |
 | `worktree.trash_hours` | absent or 0: 24 | How long files removed through a worktree's mount stay restorable (`worktree undelete`); past it the owner's reaper expires them. |
 | `worktree.trash_max_bytes` | absent: 1 GiB | Bounds each worktree's trash; the mount evicts in-git entries, oldest first, and one entry over the bound is kept whole when nothing else would remain. |
+| `worktree.max_upper_bytes` | absent: 2 GiB (`0`: no limit) | Bounds each worktree's private upper, without its trash (the trash has its own bound, `worktree.trash_max_bytes`); a write through the mount that would grow the upper beyond it fails with ENOSPC (the fork's `max_upper_bytes`). |
 | `worktree.shadow_max_bytes` | absent: 8 GiB | Caps the project's private repository of engine state (worktree.py `WTP_SHADOW_MAX_BYTES`); `shadowgc` drops the oldest states first while it stays above the cap; a state that would exceed it is refused whole. |
 | `worktree.shadow_worktree_max_bytes` | absent: 256 MiB | Caps one worktree's engine state (its changes and index); a larger shadow is refused whole, never truncated. |
 | `worktree.discard_hours` | absent: 24 (`0`: kept until removed by hand) | How long `worktree remove --discard` keeps the upper and its trash parked under `<uppers>/.discarded`; `worktree undelete NAME --discarded` restores it meanwhile. |

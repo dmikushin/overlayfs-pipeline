@@ -1630,7 +1630,14 @@ def behaviour_unlanded_parent_refused(tmp):
     conflict_base = f.git(f.canonical, 'rev-parse', 'refs/heads/published~2')
     conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=conflict_base)
     r = f.run_land(conflict, 'src/a.c')
-    assert r.returncode == 1 and 'conflicts with the published line' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
+    # The conflict refusal's words are slice-messages' (prepare names the
+    # conflicting paths; messages_prepare_conflict_paths): read from the
+    # train's error on the client's stderr and the audit log's adapter lines,
+    # as that scenario does (the client's own stderr lines race its end).
+    logged = '\n'.join(l.replace('\\n', '\n') for l in r.stderr.splitlines()) + ' ' + \
+        ' '.join(str(x.get('line', '')) for x in f.p.records() if x.get('msg') == 'adapter')
+    assert r.returncode == 1 and 'does not apply to the published line' in logged and 'conflicting paths: src/a.c' in logged, \
+        (r.returncode, r.stderr[-900:])
     assert f.main() == tip
     print('PASS: a candidate on the line still reaches the merge and reports the conflict', flush=True)
     f.d.stop()
