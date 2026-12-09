@@ -5622,18 +5622,25 @@ def unmount_after_commit(tmp):
     # committed worktree is removable (R3) without --discard.
     f = WorktreeFixture(tmp, yml_extra='  idle_reap_hours: 0.0001\n  durable_refs: [refs/heads/keep]\n')
     try:
+        # Push the user repository's loose-object count over gc.auto (6700)
+        # before any worktree exists: every commit inside a worktree then
+        # spawns the detached `git maintenance run --auto --quiet --detach`
+        # child whose cwd is the mount (measured on this host: with 8000 loose
+        # objects the child is alive for ~0.7 s with cwd inside the mount,
+        # and the unmount right after the commit fails EBUSY while it is
+        # still exiting).
+        for j in range(8000):
+            subprocess.run(['git', '-C', str(f.user), 'hash-object', '-w', '--stdin'],
+                           input=f'obj{j}', env=f.genv, check=True, cwd='/',
+                           stdout=subprocess.DEVNULL)
         for i in range(20):
             name = f'u{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
-            # Default git: maintenance.auto is on; the commit spawns the
-            # detached maintenance child with its cwd inside the mount. The
-            # ~40 new files per commit push the loose-object count over
-            # gc.auto (6700) so the auto maintenance actually runs (measured:
-            # raw EBUSY 2-3/200 in this setup without the retry).
-            for j in range(40):
-                (wt / 'a' / f'g{i}_{j}.cpp').write_text(os.urandom(300).hex() * 60)
-            f.git(wt, 'add', 'a')
+            # Default git: maintenance.auto is on; this commit spawns the
+            # detached maintenance child with its cwd inside the mount.
+            (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
+            f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
             f.git(wt, 'push', '-q', '-f', str(f.canonical), f'HEAD:refs/heads/keep')
             r = f.wt('remove', name, check=False)
@@ -5649,9 +5656,8 @@ def unmount_after_commit(tmp):
             name = f'r{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
-            for j in range(40):
-                (wt / 'a' / f'g{i}_{j}.cpp').write_text(os.urandom(300).hex() * 60)
-            f.git(wt, 'add', 'a')
+            (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
+            f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
             f.git(wt, 'push', '-q', '-f', str(f.canonical), f'HEAD:refs/heads/keep')
             time.sleep(1)  # idle_reap_hours 0.0001 = 0.36 s
