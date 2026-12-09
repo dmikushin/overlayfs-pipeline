@@ -63,8 +63,9 @@ import time
 FORBIDDEN = ("/run/user", "/var/run/docker.sock", "/run/docker.sock", "/dev/fuse")
 
 
-def plan(folder, client=None):
-    """The binds, read-only binds and symlinks of FOLDER's sandbox: a list of (kind, source, target)."""
+def plan(folder, client=None, caches=()):
+    """The binds, read-only binds and symlinks of FOLDER's sandbox: a list of (kind, source, target).
+    CACHES: (agent's directory, the cache's path) pairs from agent_caches()."""
     path = folder["path_in_container"]
     steps = [("ro-bind", "/usr", "/usr"), ("ro-bind", "/etc", "/etc")]
     for name, target in (("/bin", "usr/bin"), ("/sbin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib")):
@@ -78,12 +79,55 @@ def plan(folder, client=None):
     steps.append(("symlink", os.path.join(os.path.dirname(path), os.path.basename(folder["agent_socket"])), "/run/agent.sock"))
     if client:
         steps.append(("ro-bind", client, "/opt/agent/bs"))
+    for source, target in caches:
+        steps.append(("bind", source, target))
     return steps
 
 
-def check_plan(steps, control=None, home=None):
-    """Refuse a plan that would bind something no sandbox may see."""
-    bad = list(FORBIDDEN)
+# ------------------------------------------------------------------ the project's sandbox policy
+def project_policy(path):
+    """What the project file at PATH (the file given to `up -f`) says about an agent's sandbox:
+    {"network": bool, "build_path": str, "caches": {name: dir}}. `sandbox.network: true` allows
+    outbound access (design A7, S3); absent or false, the sandbox has loopback only. No file: no
+    network, no caches."""
+    policy = {"network": False, "build_path": None, "caches": {}}
+    if not path:
+        return policy
+    import yaml
+    with open(path) as f:
+        doc = yaml.safe_load(f) or {}
+    sb = doc.get("sandbox") or {}
+    net = sb.get("network", False)
+    if not isinstance(net, bool):
+        raise SystemExit("agent_sandbox: %s: sandbox.network must be true or false, got %r" % (path, net))
+    policy["network"] = net
+    landing = doc.get("landing") or {}
+    policy["build_path"] = landing.get("path")
+    for name, c in (landing.get("caches") or {}).items():
+        policy["caches"][name] = c["path"] if isinstance(c, dict) else c
+    return policy
+
+
+def agent_caches(policy, project, cache_root):
+    """The agent's own cache namespace (design C6): each of the project's cache volumes outside the
+    build path gets <cache_root>/<project>/<name>, bound at the cache's path; the landing train's
+    directory itself is never bound. A cache inside the build path is part of the folder already."""
+    out = []
+    bp = (policy["build_path"] or "").rstrip("/")
+    for name, path in sorted(policy["caches"].items()):
+        if bp and (path == bp or path.startswith(bp + "/")):
+            continue
+        source = os.path.join(cache_root, project, name)
+        if os.path.realpath(source) == os.path.realpath(path):
+            raise SystemExit("agent_sandbox: the agent's cache %s would be the landing train's cache %s" % (source, path))
+        out.append((source, path))
+    return out
+
+
+def check_plan(steps, control=None, home=None, train_caches=()):
+    """Refuse a plan that would bind something no sandbox may see: the control socket, docker.sock,
+    /run/user, /dev/fuse, $HOME, an upper, the landing train's caches."""
+    bad = list(FORBIDDEN) + list(train_caches)
     if control:
         bad.append(control)
         bad.append(os.path.dirname(control))
@@ -100,6 +144,8 @@ def check_plan(steps, control=None, home=None):
 
 
 def options(bwrap, folder, steps, env, tmp_size):
+    """The bwrap.Options of the sandbox. The network is always unshared: with sandbox.network the
+    launcher gives the new namespace outbound access through pasta (attach_pasta)."""
     o = bwrap.Options()
     # /proc, /dev and /tmp first: a later mount over a bind target's parent would hide the bind
     # (a build path under /dev/shm).
@@ -125,6 +171,52 @@ def options(bwrap, folder, steps, env, tmp_size):
     return o
 
 
+
+
+# ------------------------------------------------------------------ outbound network (sandbox.network)
+PASTA = ("pasta", "--config-net", "--quiet", "--no-map-gw", "-t", "none", "-u", "none", "-T", "none", "-U", "none")
+
+
+class NetworkGate:
+    """With sandbox.network the sandbox starts in its own network namespace as always, and its
+    command waits (bwrap's block fd) until pasta, attached to the namespaces of bwrap's child (the
+    pid comes from the info fd), has configured an interface with the host's addresses and routes.
+    --no-map-gw keeps the host's loopback services out of reach; no port is forwarded inward."""
+
+    def __init__(self, o):
+        self.info_r, self.info_w = os.pipe()
+        self.block_r, self.block_w = os.pipe()
+        for fd in (self.info_w, self.block_r):
+            os.set_inheritable(fd, True)
+        o.set_info_fd(self.info_w)
+        o.set_block_fd(self.block_r)
+
+    def open(self):
+        """After spawn: attach pasta, then let the command run."""
+        os.close(self.info_w)
+        os.close(self.block_r)
+        data = b""
+        while True:
+            chunk = os.read(self.info_r, 4096)
+            if not chunk:
+                break
+            data += chunk
+            try:
+                info = json.loads(data)
+                break
+            except ValueError:
+                continue
+        os.close(self.info_r)
+        try:
+            pid = int(json.loads(data)["child-pid"])
+        except (ValueError, KeyError):
+            raise SystemExit("agent_sandbox: bwrap's info fd gave no child pid: %r" % data[:300])
+        p = subprocess.run(list(PASTA) + [str(pid)], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise SystemExit("agent_sandbox: pasta could not attach to the sandbox (child pid %d), exit %d: %s" % (
+                pid, p.returncode, p.stderr.strip()[-1000:]))
+        os.write(self.block_w, b"x")
+        os.close(self.block_w)
 
 
 # ------------------------------------------------------------------ the lease (design S5)
@@ -233,7 +325,7 @@ def agent_shell():
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
-def run_sandbox(bwrap, command, opts, lease):
+def run_sandbox(bwrap, command, opts, lease, gate=None):
     """Spawn the sandbox, wait for it, and give the lease up however the launcher ends. A stop
     signal terminates the sandbox's supervisor (the PID namespace takes everything inside with it);
     the exit status is then 128 + the signal."""
@@ -250,6 +342,8 @@ def run_sandbox(bwrap, command, opts, lease):
     try:
         sb = bwrap.spawn(command, opts)
         lease.set_supervisor(sb.pid)
+        if gate is not None:
+            gate.open()
         if stopped:
             sb.terminate()
         # The wait runs in a thread so the main thread stays in Python code that a signal handler
@@ -281,6 +375,9 @@ def main(argv=None):
     a.add_argument("--client", default=shutil.which("build-snapshotter") or "build-snapshotter",
                    help="the build-snapshotter client: runs the folder API and is bound read-only at /opt/agent/bs")
     a.add_argument("--lease-dir", default=default_lease_dir(), help="where leases live (default: %(default)s)")
+    a.add_argument("--project-file", help="the project file (as given to `up -f`): sandbox.network, landing.caches")
+    a.add_argument("--cache-root", default="/var/tmp/overlayfs-pipeline-agent-%d" % os.getuid(),
+                   help="the agent's own cache volumes live under DIR/<project>/<name> (default: %(default)s)")
     a.add_argument("--tmp-size", type=int, default=1 << 30, help="bytes of the sandbox's /tmp (default 1 GiB)")
     a.add_argument("--env", action="append", default=[], help="K=V for the command (after clearenv)")
     a.add_argument("--control", default=os.environ.get("BUILD_SNAPSHOTTER_CONTROL", "/run/overlayfs-pipeline/control.sock"),
@@ -312,11 +409,16 @@ def main(argv=None):
     else:
         folder = create_folder(o.client, o.project, None, o.base)
     try:
-        steps = plan(folder, o.client if os.path.exists(o.client) else None)
-        check_plan(steps, o.control, os.environ.get("HOME"))
+        policy = project_policy(o.project_file)
+        caches = agent_caches(policy, folder["project"], o.cache_root)
+        steps = plan(folder, o.client if os.path.exists(o.client) else None, caches)
+        check_plan(steps, o.control, os.environ.get("HOME"), policy["caches"].values())
+        network = "pasta" if policy["network"] else "unshared"
         if o.print:
-            print(json.dumps({"folder": folder["id"], "steps": steps, "tmp_size": o.tmp_size, "network": "unshared"}, indent=1))
+            print(json.dumps({"folder": folder["id"], "steps": steps, "tmp_size": o.tmp_size, "network": network}, indent=1))
             return 0
+        for source, _ in caches:
+            os.makedirs(source, mode=0o700, exist_ok=True)
         if lease is None:
             lease = Lease(o.lease_dir, folder["id"])
             lease.acquire()
@@ -327,7 +429,9 @@ def main(argv=None):
         for kv in o.env:
             k, v = kv.split("=", 1)
             env[k] = v
-        status = run_sandbox(bwrap, command or agent_shell(), options(bwrap, folder, steps, env, o.tmp_size), lease)
+        opts = options(bwrap, folder, steps, env, o.tmp_size)
+        gate = NetworkGate(opts) if policy["network"] else None
+        status = run_sandbox(bwrap, command or agent_shell(), opts, lease, gate)
     finally:
         if lease is not None:
             lease.release()
