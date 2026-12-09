@@ -44,6 +44,11 @@ type Config struct {
 	// memory.high: see limitDaemonLeaf); 0: 16 GiB. Jobs are capped by their own
 	// cgroups (Q x reservation); the unit's MemoryMax is only a host backstop.
 	ServiceMemoryMaxBytes int64 `json:"service_memory_max_bytes,omitempty"`
+	// LineMaxBytes bounds the incomplete last line an asyncWriter (ops.go)
+	// keeps in memory while a child prints without newlines; past it the
+	// writer flushes what it has as one line with a truncation marker.
+	// 0: 1 MiB.
+	LineMaxBytes int64 `json:"line_max_bytes,omitempty"`
 	// CheckpointDepth: a build whose parent chain reaches this many layers
 	// first flattens the parent into flat-<parent>.
 	CheckpointDepth int `json:"checkpoint_depth"`
@@ -219,6 +224,14 @@ func (c *Config) verifyLogKeep() int {
 	return 20
 }
 
+// lineMaxBytes is the bound of one pending line in every asyncWriter (ops.go).
+func (c *Config) lineMaxBytes() int {
+	if c.LineMaxBytes > 0 {
+		return int(c.LineMaxBytes)
+	}
+	return defaultLineMaxBytes
+}
+
 // shadowRepo is project NAME's private repository of worktree engine state
 // (shadow_root, see Config.ShadowRoot).
 func (c *Config) shadowRepo(name string) string {
@@ -373,6 +386,9 @@ func (c *Config) validate() error {
 	if c.ServiceMemoryMaxBytes != 0 && c.ServiceMemoryMaxBytes < 1<<30 {
 		problems = append(problems, "service_memory_max_bytes must be at least 1 GiB (0: 16 GiB)")
 	}
+	if c.LineMaxBytes < 0 {
+		problems = append(problems, "line_max_bytes must not be negative (0: default, 1 MiB)")
+	}
 	if c.LogKeep < 1 {
 		problems = append(problems, "log_keep must be at least 1")
 	}
@@ -466,6 +482,7 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
 	flags.Int64Var(&cfg.VerifyLogMaxBytes, "verify-log-max-bytes", 0, "bytes of output kept per rejected candidate (0: 1 MiB)")
 	flags.IntVar(&cfg.VerifyLogKeep, "verify-log-keep", 0, "rejection logs kept per project (0: 20)")
+	flags.Int64Var(&cfg.LineMaxBytes, "line-max-bytes", 0, "bound of one pending output line held in memory while a child prints without newlines (0: 1 MiB)")
 	flags.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", 24, "flatten a parent chain of this many layers")
 	flags.Uint64Var(&cfg.MinFreeBytes, "min-free-bytes", 1<<30, "free bytes required to admit a build")
 	flags.Uint64Var(&cfg.DefaultReservationBytes, "default-reservation-bytes", 1<<30, "reservation of a landing or exec never measured for its project (B3)")

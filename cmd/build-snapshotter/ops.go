@@ -143,6 +143,12 @@ func setupLogging(cfg *Config, op string) io.Closer {
 		}
 	}
 	logger = slog.New(handler).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
+	if cfg != nil {
+		// The client-facing writers bound their pending line by the config's
+		// line_max_bytes (0: the default, 1 MiB).
+		buildOutput.setLineMax(cfg.lineMaxBytes())
+		clientStderr.setLineMax(cfg.lineMaxBytes())
+	}
 	return closer
 }
 
@@ -420,7 +426,10 @@ func writeAtomic(path string, data []byte) error {
 // that decide or explain an outcome (decisive) are also kept aside: when
 // anything was dropped they are written again at the end, after the count,
 // so the client always learns why. Adapter lines (overlay-land:) also go to
-// the audit log.
+// the audit log. The incomplete last line is kept in partial, bounded by
+// lineMax: a command that prints without newlines cannot grow it without
+// limit; past the bound the writer flushes what it has as one line with a
+// truncation marker and keeps going.
 type asyncWriter struct {
 	name     string
 	out      io.Writer
@@ -432,17 +441,32 @@ type asyncWriter struct {
 	partial  []byte
 	decisive [][]byte
 	closed   bool // set by flush under mu: a later Write queues nothing
+	// lineMax bounds partial (0: the default, 1 MiB); tests shrink it.
+	lineMax int
 	// transcribe: every complete line also goes to the request's transcript.
 	transcribe bool
 }
 
 const keptLines = 64
 
+// defaultLineMaxBytes is the default bound of one pending line in an
+// asyncWriter (config line_max_bytes; 0 or absent: this).
+const defaultLineMaxBytes = 1 << 20
+
+// lineTruncationMarker ends a flushed over-long line; it names the byte count
+// the line had reached when it was cut.
+func lineTruncationMarker(n int) []byte {
+	return []byte(fmt.Sprintf("[line truncated after %d bytes]\n", n))
+}
+
 func newAsyncWriter(name string, out io.Writer, depth int) *asyncWriter {
 	if n, err := strconv.Atoi(testHook("QUEUE")); err == nil && n > 0 {
 		depth = n // tests only: make overflow reachable
 	}
-	w := &asyncWriter{name: name, out: out, queue: make(chan []byte, depth), done: make(chan struct{})}
+	w := &asyncWriter{name: name, out: out, queue: make(chan []byte, depth), done: make(chan struct{}), lineMax: defaultLineMaxBytes}
+	if n, err := strconv.Atoi(testHook("LINE_MAX")); err == nil && n > 0 {
+		w.lineMax = n // tests only: make the bound reachable
+	}
 	go func() {
 		for line := range w.queue {
 			_, _ = w.out.Write(line)
@@ -452,33 +476,92 @@ func newAsyncWriter(name string, out io.Writer, depth int) *asyncWriter {
 	return w
 }
 
+// setLineMax sets the pending-line bound (config line_max_bytes); called once
+// at startup from setupLogging, under mu like every other write of it.
+func (w *asyncWriter) setLineMax(n int) {
+	w.mu.Lock()
+	w.lineMax = n
+	w.mu.Unlock()
+}
+
 func isDecisive(line []byte) bool {
 	return bytes.HasPrefix(line, []byte("overlay-land:")) || bytes.Contains(line, []byte("level=ERROR"))
+}
+
+// emitLine handles one complete line (ending in '\n') out of partial.
+func (w *asyncWriter) emitLine(line []byte) {
+	if w.transcribe {
+		requestTranscript.write(line)
+	}
+	if isDecisive(line) {
+		w.decisive = append(w.decisive, line)
+		if len(w.decisive) > keptLines {
+			w.decisive = w.decisive[len(w.decisive)-keptLines:]
+		}
+		if bytes.HasPrefix(line, []byte("overlay-land:")) {
+			auditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))
+		}
+	}
+}
+
+// splitLines moves every complete line out of partial into emitLine and,
+// while partial has grown past lineMax with no newline in sight, flushes it
+// as one truncated line: partial is reset and the truncation marker is queued
+// (and transcribed) as the line's end, so no byte of the stream is silently
+// dropped and the memory the writer holds stays bounded by lineMax plus the
+// write in flight.
+func (w *asyncWriter) splitLines() {
+	for {
+		i := bytes.IndexByte(w.partial, '\n')
+		if i < 0 {
+			if len(w.partial) > w.lineMax {
+				line := bytes.Clone(w.partial)
+				marker := lineTruncationMarker(len(line))
+				line = append(line, marker...)
+				w.partial = w.partial[:0]
+				w.emitLine(line)
+				w.queueOrDrop(line)
+			}
+			return
+		}
+		line := bytes.Clone(w.partial[:i+1])
+		w.partial = w.partial[i+1:]
+		w.emitLine(line)
+	}
+}
+
+// queueOrDrop queues line for the writer goroutine, counting a drop when the
+// queue is full (the caller holds mu, so a flush cannot close the queue here).
+func (w *asyncWriter) queueOrDrop(line []byte) {
+	if w.closed {
+		return
+	}
+	select {
+	case w.queue <- line:
+	default:
+		w.dropped.Add(1)
+	}
 }
 
 func (w *asyncWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	w.partial = append(w.partial, p...)
-	for {
-		i := bytes.IndexByte(w.partial, '\n')
-		if i < 0 {
-			break
-		}
-		line := bytes.Clone(w.partial[:i+1])
-		w.partial = w.partial[i+1:]
-		if w.transcribe {
-			requestTranscript.write(line)
-		}
-		if isDecisive(line) {
-			w.decisive = append(w.decisive, line)
-			if len(w.decisive) > keptLines {
-				w.decisive = w.decisive[len(w.decisive)-keptLines:]
-			}
-			if bytes.HasPrefix(line, []byte("overlay-land:")) {
-				auditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))
-			}
-		}
+	w.splitLines()
+	// Queued under mu: flush closes the queue under mu, so a write racing
+	// the process's end (a daemon goroutine logging while it stops) cannot
+	// send on the closed channel (gpt P2: that panic was seen at a stop).
+	if w.closed {
+		w.mu.Unlock()
+		return len(p), nil
 	}
+	select {
+	case w.queue <- bytes.Clone(p):
+	default:
+		w.dropped.Add(1)
+	}
+	w.mu.Unlock()
+	return len(p), nil
+}
 	// Queued under mu: flush closes the queue under mu, so a write racing
 	// the process's end (a daemon goroutine logging while it stops) cannot
 	// send on the closed channel (gpt P2: that panic was seen at a stop).

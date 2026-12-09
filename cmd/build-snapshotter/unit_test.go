@@ -233,6 +233,107 @@ func TestTailBuffer(t *testing.T) {
 	}
 }
 
+// slice-linebuf: the pending line an asyncWriter keeps is bounded. A command
+// that prints 1 GiB without a newline must not make the writer hold more than
+// the bound plus one chunk: past the bound it flushes what it has as one line
+// ending in the truncation marker and keeps going, so no byte is silently
+// dropped; a stream with newlines is unchanged.
+func TestAsyncWriterLineBound(t *testing.T) {
+	const bound = 1 << 20 // 1 MiB, the default (line_max_bytes)
+	const chunk = 64 << 10
+	// sampler watches the writer's own memory while it is fed: partial's
+	// capacity, read under the writer's lock, is what it holds.
+	var out bytes.Buffer
+	w := newAsyncWriter("test", &out, 1<<20)
+	stop := make(chan struct{})
+	sampled := make(chan int, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w.mu.Lock()
+			n := cap(w.partial)
+			w.mu.Unlock()
+			select {
+			case sampled <- n:
+			default:
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	total := int64(1 << 30) // 1 GiB without a newline
+	piece := make([]byte, chunk)
+	for i := range piece {
+		piece[i] = byte(i)
+	}
+	for off := int64(0); off < total; off += chunk {
+		if _, err := w.Write(piece); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	w.mu.Lock()
+	held := cap(w.partial)
+	w.mu.Unlock()
+	w.flush()
+	close(sampled)
+	peak := held
+	for n := range sampled {
+		if n > peak {
+			peak = n
+		}
+	}
+	if peak > bound+chunk {
+		t.Fatalf("writer held %d bytes of pending line, bound is %d plus one chunk %d", peak, bound, chunk)
+	}
+	if held > bound+chunk {
+		t.Fatalf("after 1 GiB without newline the writer holds %d bytes, bound is %d plus one chunk %d", held, bound, chunk)
+	}
+	// The flushed output is the whole stream, cut into bound-sized lines each
+	// ending in the marker: 1 GiB of data plus one marker per cut.
+	got := out.Bytes()
+	cuts := total / bound
+	if int64(len(got)) != total+int64(len(lineTruncationMarker(bound)))*cuts {
+		t.Fatalf("flushed %d bytes, want %d (1 GiB plus %d markers)", len(got), total+int64(len(lineTruncationMarker(bound)))*cuts, cuts)
+	}
+	first := got[:bound+int64(len(lineTruncationMarker(bound)))]
+	marker := lineTruncationMarker(bound)
+	if !bytes.HasSuffix(first, marker) {
+		t.Fatalf("first flushed line does not end in the truncation marker %q", marker)
+	}
+	if !bytes.Equal(first[:bound], bytes.Repeat(piece, chunk/len(piece))[:bound]) {
+		t.Fatal("first flushed line's payload is not the stream's first bound bytes")
+	}
+	// Every cut line carries the marker; nothing was silently dropped.
+	markerCount := bytes.Count(got, marker)
+	if markerCount != int(cuts) {
+		t.Fatalf("%d truncation markers in the output, want %d", markerCount, cuts)
+	}
+}
+
+// slice-linebuf: a stream that has newlines is unchanged by the bound: every
+// line arrives whole and in order, and a final partial line is left pending
+// (not flushed) until the next write or the process's end.
+func TestAsyncWriterLineBoundNormalStream(t *testing.T) {
+	var out bytes.Buffer
+	w := newAsyncWriter("test", &out, 1<<20)
+	w.setLineMax(1 << 20)
+	lines := []string{"first\n", "second\n", "third\n"}
+	for _, l := range lines {
+		if _, err := w.Write([]byte(l)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Write([]byte("tail without newline"))
+	w.flush()
+	if got := out.String(); got != "first\nsecond\nthird\ntail without newline" {
+		t.Fatalf("output %q, want the lines unchanged and the tail unflushed-but-queued", got)
+	}
+}
+
 // gpt P2: a write that races the flush at process end (a daemon goroutine
 // logging while the daemon stops) must not panic with "send on closed
 // channel".

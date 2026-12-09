@@ -88,7 +88,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 44 in the daemon's config, 29 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 45 in the daemon's config, 29 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -106,6 +106,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `log_keep` | 4 | Rotated audit logs kept. |
 | `verify_log_max_bytes` | 0 (means 1 MiB) | Bytes of a rejected candidate's verify output kept (its last bytes). |
 | `verify_log_keep` | 0 (means 20) | Rejection logs kept per project. |
+| `line_max_bytes` | 0 (means 1048576) | Bound of one pending output line an asyncWriter (ops.go) holds in memory while a child prints without newlines; past it the writer flushes what it has as one line ending in `[line truncated after N bytes]` and keeps going. |
 | `checkpoint_depth` | 24 | A build whose parent chain reaches this many layers first flattens the parent into `flat-<parent>`. |
 | `min_free_bytes` | 1073741824 | Free bytes (and user quota, when enforced) that must remain on the backend's filesystem before a build is admitted. |
 | `default_reservation_bytes` | 1073741824 | Reservation booked for a landing or exec never measured for its project, and never undercut by a measurement; the job's `memory.max` derives from it. |
