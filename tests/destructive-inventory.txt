@@ -20,7 +20,10 @@
 # Evidence: slices/lists4/REPORT.md.
 # It is NOT reviewer-signed.
 #
-# signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists3) 2026-12-09 a7ea45a2c1e5
+# Branch folder-main (merge of the folder family into main) added the 34 folder rows derived by r4_destructive_inventory
+# on the merged tree: 8 journal, 5 idempotent, 21 none (gaps: no kill point and no shown recovery).
+# The earlier signature does not cover them; the list is unsigned until the next signing review.
+# signed-by:
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
@@ -34,6 +37,37 @@ compose.go:testStep	overwrite	idempotent:test-hook-only (testhooks build; marker
 compose.go:up	unlink	journal
 daemon.go:daemon	overwrite,unlink	journal
 explain.go:pruneTranscripts	unlink	idempotent:explain.go:pruneTranscripts (a bounding pass; rerun at the next request)
+folder.go:chainLowers	gc	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:emptyDir	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:finishRechain	gc,rmtree,unlink	journal
+folder.go:folderCreate	rmtree,unlink	journal
+folder.go:folderPrepare	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:folderRechain	unlink	journal
+folder.go:folderRemove	rmtree,unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:folderUnitCommand	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder.go:rollBackRechain	gc,unlink	idempotent:folder.go:recoverOne (recoverFolders reruns it for a rechain journal without a plan; folder_rechain_kill_points)
+folder.go:saveCreateJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of the folder create journal)
+folder.go:saveFolder	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/folders/<id>.json)
+folder.go:saveJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of the folder rechain journal)
+folder.go:undoCreate	gc,unlink	idempotent:folder.go:recoverCreate (recoverFolders reruns it for every create journal; each step tolerates absence; folder_create_kill_points, folder_acceptance --only kill)
+folder_adopt.go:folderAdopt	rmtree,unlink	journal
+folder_adopt.go:folderAdoptJob	rmtree,unlink	journal
+folder_agent.go:agentClient	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_agent.go:agentTranslate	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_agent.go:deliverClientPack	overwrite,rename,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_agent.go:dropDeliveryKeeps	unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_agent.go:emptyClientPack	unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_agent.go:listenAgent	unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_gitview.go:buildFolderGitViewAt	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_gitview.go:copyRepoState	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_gitview.go:copyStateDir	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_gitview.go:ensureShadowRepo	overwrite,rename,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_repo.go:applyLayerDir	overwrite,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_repo.go:buildFolderRepo	overwrite,rename,rmtree	journal
+folder_repo.go:copyObjects	overwrite	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_repo.go:mergeLayerDir	rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_shadow.go:folderRestoreLost	gc,rmtree	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
+folder_shadow.go:removeFolder	gc,rmtree,unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
 gc.go:pruneFlatLocks	unlink	idempotent:gc.go:sweep
 gc.go:pruneLeases	unlink	journal
 gc.go:safeRemove	gc,unlink	journal
@@ -129,6 +163,8 @@ worktree.py:Chain.save_inuse	overwrite	idempotent:worktree.py:Chain.op_gc
 worktree.py:Chain.store_object	rename	journal
 worktree.py:Chain.sweep_relink	unlink	idempotent:worktree.py:Chain.op_gc
 worktree.py:Chain.sweep_trash_bytes	unlink	idempotent:worktree.py:Chain.op_gc (a sweep of entries of names no longer registered, rerun at every gc -apply round under the chain lock)
+worktree.py:Client.adopt_finish	overwrite,rename,rmtree,unlink,unregister	journal
+worktree.py:Client.adopt_locked	overwrite,rmtree	journal
 worktree.py:Client.apply_shadow	unlink	journal
 worktree.py:Client.clear_lost_registration	unregister	idempotent:worktree.py:Client.create (what a kill leaves, a registration or registry entry without upper, is the state it is called to clear; the rerun of create NAME clears it and keeps the lost commits; r4_none_unregister_killed at unregister-aside and lost-registration-cleared)
 worktree.py:Client.commit	overwrite,rename	journal
@@ -164,6 +200,7 @@ worktree.py:Client.restore_from_engine_refs	overwrite,rename,unlink	journal
 worktree.py:Client.restore_from_shadow	overwrite,unlink	journal
 worktree.py:Client.restore_one	overwrite,rename,rmtree,unlink,unregister	journal
 worktree.py:Client.rollback	rmtree,unlink,unregister	journal
+worktree.py:Client.settle_adopt	rmtree,unlink	none: no kill point names it and folder-main established no recovery pass or idempotence test for it (folder family, merged unsigned; reviewer to decide)
 worktree.py:Client.settle_rechain	overwrite,unlink	journal
 worktree.py:Client.settle_remove	unlink	journal
 worktree.py:Client.settle_restore	unlink	idempotent:worktree.py:Client.settle (drops or finishes the restoring record; a kill before its unlink is settled again; r4_none_restore_kill_points)
