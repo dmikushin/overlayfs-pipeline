@@ -385,6 +385,17 @@ MUTANTS = {
     'w_lock_name_unchecked': ('worktree.py', "        check_name(name)\n        if name in self._held:", "        if name in self._held:", ['worktree_lifecycle']),
     'w3_reaper_lock_unbounded': ('worktree.py', "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", "            try:\n                fcntl.flock(fd, fcntl.LOCK_EX)\n                return fd\n            except BlockingIOError:\n                if time.monotonic() >= deadline:\n                    os.close(fd)\n                    holders = lock_holders(path)", ['reaper_locks']),
     # E1-E3 (review of 107baa7).
+    # e1_new_entry_not_candidate REMOVED: its text (the lone-oversize special case of fork
+    # 112a08d) was deleted by fork b71a032 ("never drop a removal silently") and is absent
+    # since ad9a931/7d8984c. The same job is now done in trash_stage's fits rule:
+    #   |k: &TrashHolding| k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0
+    # (a lone entry larger than trash_max is kept only into an otherwise empty trash).
+    # Removing THAT (fits -> true) is equivalent to trash_max=0 for the fits check alone:
+    # trash_make_room would still evict every in-git entry, and the precious-only refusal
+    # (review_e1_trash's ENOSPC case) still holds, so no scenario can distinguish it ->
+    # the behaviour is not actually guarded there; review_e1_trash guards the lone-oversize
+    # keep-whole case itself, which a mutant on the fits line would break (a refused
+    # lone entry), so the guard lives in the scenario, not in a mutant.
     'e1_oldest_first': ('third_party/fuse-overlayfs/src/overlay.rs', '            .min_by(|a, b| stamp_order(a.0, b.0))', '            .max_by(|a, b| stamp_order(a.0, b.0))', ['review_e1_trash']),
     'e1_evictions_not_forwarded': ('worktree.py', "                self.svc('event', name=name, event='trash-evicted',", "                (lambda *a, **k: None)('event', name=name, event='trash-evicted',", ['review_e1_trash']),
     'e2_not_parked': ('worktree.py', "            elif os.path.isdir(aside):\n                # The name was used again meanwhile (E2)", "            elif False:\n                # The name was used again meanwhile (E2)", ['review_e2_orphan']),
