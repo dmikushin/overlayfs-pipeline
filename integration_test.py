@@ -2291,9 +2291,11 @@ def fake_releases(tmp, *ids):
         rel = prefix / 'releases' / rid
         shutil.copytree(src.parent, rel)
         (rel / src.name).rename(rel / 'build-snapshotter')
-        names = sorted(f.name for f in rel.iterdir())
-        sums = subprocess.run(['sha256sum', '--', *names], cwd=rel, text=True, capture_output=True, check=True).stdout
-        (rel / 'SHA256SUMS').write_text(sums)
+        # As install.sh: SHA256SUMS over the release's files, bin/SHA256SUMS over the fork binary.
+        for d in (rel, rel / 'bin'):
+            names = sorted(f.name for f in d.iterdir() if f.is_file())
+            sums = subprocess.run(['sha256sum', '--', *names], cwd=d, text=True, capture_output=True, check=True).stdout
+            (d / 'SHA256SUMS').write_text(sums)
     return prefix
 
 
@@ -2366,7 +2368,7 @@ def review_o7_rollback(tmp):
     old = prefix / 'releases' / C / 'build-snapshotter'
     old.chmod(0o755)
     old.write_text('#!/bin/sh\necho \'time=x level=ERROR msg="unknown command \\"check-state\\"" component=build-snapshotter exit=2\' >&2\nexit 2\n')
-    sums = subprocess.run(['sha256sum', '--', *sorted(f.name for f in old.parent.iterdir() if f.name != 'SHA256SUMS')],
+    sums = subprocess.run(['sha256sum', '--', *sorted(f.name for f in old.parent.iterdir() if f.is_file() and f.name != 'SHA256SUMS')],
                           cwd=old.parent, text=True, capture_output=True, check=True).stdout
     (old.parent / 'SHA256SUMS').chmod(0o644)
     (old.parent / 'SHA256SUMS').write_text(sums)
