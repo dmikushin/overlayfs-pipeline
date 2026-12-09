@@ -9707,11 +9707,41 @@ def b6_class_uppers(f, paths):
     return out
 
 
+def b6_match(path, pattern):
+    """B6 table matcher: fnmatch-like, but `*` and `?` never cross `/` and
+    `**` does, so a row for a directory's entries (`layers/*`) does not also
+    match everything below them and hide the deeper rows (signing review
+    signed-lists, finding 4)."""
+    import functools
+
+    @functools.lru_cache(maxsize=None)
+    def compile_(pat):
+        out, i = [], 0
+        while i < len(pat):
+            c = pat[i]
+            if pat.startswith('**', i):
+                out.append('.*'); i += 2; continue
+            if c == '*':
+                out.append('[^/]*')
+            elif c == '?':
+                out.append('[^/]')
+            elif c == '[' and ']' in pat[i + 2:]:
+                j = pat.index(']', i + 2)
+                body = pat[i + 1:j]
+                out.append('[' + ('^' + body[1:] if body.startswith('!') else body) + ']')
+                i = j + 1
+                continue
+            else:
+                out.append(re.escape(c))
+            i += 1
+        return re.compile(''.join(out) + r'\Z')
+    return compile_(pattern).match(path) is not None
+
+
 @scenario
 def b6_lifecycle_table(tmp):
     """B6: a picture of every engine root and engine mount before and after a swarm of agents (create, write, commit, abandon); every path and mount of the after picture matches the reviewer-signed tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim)."""
     import concurrent.futures
-    import fnmatch
     f = WorktreeFixture(tmp)
     try:
         before, mounts_before = engine_picture(f)
@@ -9733,7 +9763,7 @@ def b6_lifecycle_table(tmp):
               f'bytes {grown:+d}', flush=True)
         signer, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
         classed = b6_class_uppers(f, sorted(after) + mounts_after)
-        unmatched = [p for p, c in classed if not any(fnmatch.fnmatchcase(c, r[0]) for r in rows)]
+        unmatched = [p for p, c in classed if not any(b6_match(c, r[0]) for r in rows)]
         for p in unmatched[:200]:
             print(f'  outside the table: {p}', flush=True)
         assert signer and rows, f'tests/lifecycle-table.txt is not signed by a reviewer (signed-by: {signer!r}, {len(rows)} entries)'
@@ -9741,7 +9771,7 @@ def b6_lifecycle_table(tmp):
         # B6-T1: the upper of a removed worktree (sw1 was removed) and a
         # stray file are told from a live upper: neither matches a row.
         ghosts = ['uppers/sw1', 'uppers/sw1/upper/agent-1.txt', 'uppers/sw1/meta.json', 'uppers/leftover.bin']
-        caught = [p for p, c in b6_class_uppers(f, ghosts) if not any(fnmatch.fnmatchcase(c, r[0]) for r in rows)]
+        caught = [p for p, c in b6_class_uppers(f, ghosts) if not any(b6_match(c, r[0]) for r in rows)]
         assert caught == ghosts, f'leftovers matched as live uppers: {sorted(set(ghosts) - set(caught))}'
         print(f'PASS: B6: every one of {len(after)} paths and {len(mounts_after)} mounts after the swarm is in the table signed by {signer}', flush=True)
     finally:
