@@ -46,6 +46,8 @@ journal.go:sweepGitLocks	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepMountPoints	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepRejections	unlink	idempotent:journal.go:recoveryPass
 journal.go:writePurgeJournal	overwrite	idempotent:journal.go:sweepAtomicTemps
+journal.go:sweepIncoming	unlink	idempotent:journal.go:sweepIncoming (a sweep of stale spool files; rerun at every recoveryPass)
+journal.go:sweepQuarantines	rmtree,unlink	idempotent:journal.go:sweepQuarantines (a sweep; a kill mid-pack leaves the .pack, removed last, for the next recoveryPass)
 main.go:Remove	gc	idempotent:gc.go:sweep
 main.go:dispatch	gc,overwrite,unlink	idempotent:journal.go:sweepAtomicTemps (pause), gc.go:sweep (rm)
 main.go:pluginListen	unlink	idempotent:main.go:pluginListen (removes the stale socket at every start)
