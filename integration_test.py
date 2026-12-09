@@ -5624,21 +5624,27 @@ def unmount_after_commit(tmp):
     try:
         # Force the detached auto-maintenance child of every commit inside a
         # worktree: gc.auto=1 makes git spawn `git maintenance run --auto
-        # --quiet --detach` after each commit, and 8000 loose objects make
-        # that child do real work (repack), staying alive long enough that
-        # its cwd (the mount) makes the unmount right after the commit fail
-        # EBUSY while it is still exiting. Both are set in the fixture's own
-        # repository config / object store, not in the environment: the
-        # worktree commits see them with default git.
+        # --quiet --detach` after each commit, and loose objects written after
+        # EVERY worktree commit keep that child doing real work (repack),
+        # staying alive long enough that its cwd (the mount) makes the unmount
+        # right after the commit fail EBUSY while it is still exiting. Both
+        # are set in the fixture's own repository config / object store, not in
+        # the environment: the worktree commits see them with default git.
+        # (Measured: the first commit of the run packs a pre-grown store away
+        # in one go, so the growth is repeated per worktree, not once.)
         subprocess.run(['git', '-C', str(f.user), 'config', 'gc.auto', '1'], env=f.genv, check=True, cwd='/')
-        grow = subprocess.Popen(['sh', '-c',
-                                 f'for i in $(seq 1 8000); do printf "obj%s" $i | git -C {f.user} hash-object -w --stdin >/dev/null; done'],
-                                env=f.genv, cwd='/')
-        assert grow.wait() == 0, 'growing the fixture repository failed'
+
+        def grow_loose():
+            grow = subprocess.Popen(['sh', '-c',
+                                     f'for i in $(seq 1 8000); do printf "obj%s-$RANDOM" $i | git -C {f.user} hash-object -w --stdin >/dev/null; done'],
+                                    env=f.genv, cwd='/')
+            assert grow.wait() == 0, 'growing the fixture repository failed'
+
         for i in range(20):
             name = f'u{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
+            grow_loose()
             # Default git: maintenance.auto is on; this commit spawns the
             # detached maintenance child with its cwd inside the mount.
             (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
@@ -5658,6 +5664,7 @@ def unmount_after_commit(tmp):
             name = f'r{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
+            grow_loose()
             (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
             f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
