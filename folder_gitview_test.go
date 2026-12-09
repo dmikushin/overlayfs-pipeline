@@ -281,7 +281,7 @@ func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
 	missing := "1111111111111111111111111111111111111111"
 	n := 0
 	for ; n < 200; n++ {
-		if _, _, err := agentTranslate(nil, r, []string{"explain", missing}); err == nil {
+		if _, _, err := agentTranslate(nil, r, []string{"explain", missing}, emptyPack(t)); err == nil {
 			t.Fatalf("explain of a commit the folder does not have was accepted")
 		}
 		if _, err := os.Stat(marker); err == nil {
@@ -293,9 +293,108 @@ func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatalf("the agent's commondir made the engine run its command (after %d requests)", n)
 	}
-	argv, _, err := agentTranslate(nil, r, []string{"explain", commit})
+	argv, _, err := agentTranslate(nil, r, []string{"explain", commit}, emptyPack(t))
 	if err != nil || len(argv) != 2 || argv[1] != commit {
 		t.Fatalf("explain of a commit the folder has: %v %v", argv, err)
+	}
+	if views, _ := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), "*.request-*")); len(views) != 0 {
+		t.Errorf("request views left behind: %v", views)
+	}
+}
+
+// packOf: `git pack-objects --stdout` of REVS in GITDIR with EXTRA flags, as an open file.
+func packOf(t *testing.T, gitdir string, revs string, extra ...string) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "pack")
+	must(t, err)
+	t.Cleanup(func() { f.Close() })
+	c := exec.Command("git", append([]string{"pack-objects", "--stdout", "-q"}, extra...)...)
+	c.Env = append(os.Environ(), "GIT_DIR="+gitdir, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	var stderr strings.Builder
+	c.Stdin, c.Stdout, c.Stderr = strings.NewReader(revs), f, &stderr
+	if err := c.Run(); err != nil {
+		t.Fatalf("pack-objects: %v %s", err, stderr.String())
+	}
+	_, err = f.Seek(0, 0)
+	must(t, err)
+	return f
+}
+
+// emptyPack: a valid pack with no object.
+func emptyPack(t *testing.T) *os.File {
+	t.Helper()
+	d := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", "--bare", d).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	return packOf(t, d, "")
+}
+
+// Ruling F3: the commit of `agent land/measure/explain` comes from the pack the client sent, imported with
+// index-pack --strict into the request's view; the engine never reads the folder's object store in place.
+func TestAgentRequestImportsClientPack(t *testing.T) {
+	r, d := gitViewFixture(t)
+	gitIn := func(gitdir string, stdin string, args ...string) string {
+		c := exec.Command("git", args...)
+		c.Env = append(os.Environ(), "GIT_DIR="+gitdir, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+			"GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@b", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@b")
+		var stderr strings.Builder
+		c.Stdin, c.Stderr = strings.NewReader(stdin), &stderr
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("%v: %v %s", args, err, stderr.String())
+		}
+		return strings.TrimSpace(string(out))
+	}
+	canon := filepath.Join(d, "canon")
+	if out, err := exec.Command("git", "init", "-q", "--bare", canon).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	baseBlob := gitIn(canon, strings.Repeat("canonical line\n", 200), "hash-object", "-w", "--stdin")
+	baseTree := gitIn(canon, "100644 blob "+baseBlob+"\tbig\n", "mktree")
+	base := gitIn(canon, "", "commit-tree", baseTree, "-m", "base")
+	r.Canonical = canon
+	must(t, os.WriteFile(filepath.Join(r.Repo, "objects", "info", "alternates"), []byte(filepath.Join(canon, "objects")+"\n"), 0600))
+	must(t, os.Remove(filepath.Join(r.Repo, "commondir")))
+	must(t, os.WriteFile(filepath.Join(r.Repo, "HEAD"), []byte(base+"\n"), 0600))
+	// The agent's commit, only in the folder's repository.
+	blob := gitIn(r.Repo, "agent edit\n", "hash-object", "-w", "--stdin")
+	tree := gitIn(r.Repo, "100644 blob "+baseBlob+"\tbig\n100644 blob "+blob+"\tnew\n", "mktree")
+	commit := gitIn(r.Repo, "", "commit-tree", tree, "-p", base, "-m", "agent")
+
+	// Without the client's objects the engine does not find the commit: it does not read the repository's.
+	if _, _, err := agentTranslate(nil, r, []string{"explain", commit}, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
+		t.Fatalf("explain with an empty pack: want a refusal, got %v", err)
+	}
+	if _, _, err := agentTranslate(nil, r, []string{"land", commit}, nil); err == nil || !strings.Contains(err.Error(), "no pack of commit") {
+		t.Fatalf("land without a pack: want a refusal, got %v", err)
+	}
+	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects.
+	argv, extra, err := agentTranslate(nil, r, []string{"land", commit}, packOf(t, r.Repo, commit+"\n", "--revs", "--local"))
+	if err != nil || len(extra) != 1 || argv[0] != "land" || argv[len(argv)-1] != commit {
+		t.Fatalf("land with the client's pack: %v %v %v", argv, extra, err)
+	}
+	// The engine's pack for the landing holds the commit.
+	check := filepath.Join(d, "check.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", check).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	c := exec.Command("git", "index-pack", "--stdin")
+	c.Env = append(os.Environ(), "GIT_DIR="+check, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+filepath.Join(canon, "objects"))
+	c.Stdin = extra[0]
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("index-pack of the engine's pack: %v %s", err, out)
+	}
+	if got := gitIn(check, "", "cat-file", "-t", commit); got != "commit" {
+		t.Fatalf("the engine's pack lacks the commit: %q", got)
+	}
+	extra[0].Close()
+	// A commit naming an object neither the pack nor the canonical objects hold: index-pack --strict refuses.
+	broken := gitIn(r.Repo, "tree "+tree+"\nparent 1234567890123456789012345678901234567890\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nbroken\n",
+		"hash-object", "-t", "commit", "-w", "--stdin")
+	_, _, err = agentTranslate(nil, r, []string{"explain", broken}, packOf(t, r.Repo, broken+"\n"))
+	if err == nil || !strings.Contains(err.Error(), "index-pack --strict") {
+		t.Fatalf("explain of a commit with a missing parent: want index-pack's refusal, got %v", err)
 	}
 	if views, _ := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), "*.request-*")); len(views) != 0 {
 		t.Errorf("request views left behind: %v", views)
