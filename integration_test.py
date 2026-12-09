@@ -9799,7 +9799,8 @@ def engine_picture(f):
     return files, sorted(set(mounts))
 
 
-B6_OP_JOURNALS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring', 'restoring-refs')
+# worktree.py:Client.SETTLED_OPS: the ops whose journal Client.settle_name finishes (slice b6-folder added 'adopting').
+B6_OP_JOURNALS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring', 'restoring-refs', 'adopting')
 
 
 def b6_upper_classes(uppers, registered):
@@ -10038,6 +10039,31 @@ def b6_lifecycle_table(tmp):
         print(f'PASS: B6: every one of {len(after)} paths and {len(mounts_after)} mounts after the swarm is in the table signed by {signer}', flush=True)
     finally:
         f.finish()
+    # A folder's whole life (slice b6-folder, review signed-lists4 B6 remark): the worktree swarm above never
+    # creates a folder, so the folder family's paths were never pictured. tests/folder_acceptance.py --only b6life
+    # runs it against a service of the disposable users of $FOLDER_SVC (sudo; $FOLDER_FUSE and $FOLDER_BWRAP as
+    # folder_create_kill_points): create, commit, land, rechain, shadow and tick, restore after a store loss,
+    # release, idle reap; a picture after each step. Every path and mount any picture saw must match a row.
+    fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
+    assert fuse and bwrap, 'b6_lifecycle_table needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0) for the folder life'
+    life_tmp = Path(tmp) / 'b6life'  # the worktree fixture above made tmp/release already
+    life_tmp.mkdir()
+    tree = release_dir(life_tmp).parent
+    (tree / 'bs').symlink_to(binary.name)
+    out = life_tmp / 'b6life.json'
+    r = subprocess.run([sys.executable, str(HERE / 'tests/folder_acceptance.py'), '--tree', str(tree), '--fuse', fuse, '--bwrap', bwrap,
+                        '--only', 'b6life', '--idle-reap-hours', '0.005', '--picture-out', str(out),
+                        '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6')], capture_output=True, text=True)
+    assert r.returncode == 0 and out.exists(), (r.returncode, r.stdout[-2000:], r.stderr[-1000:])
+    life = json.loads(out.read_text())
+    seen = sorted(life['seen']) + sorted(life['mounts'])
+    steps = {**life['seen'], **life['mounts']}
+    loose = [p for p in seen if not any(b6_match(p, row[0]) for row in rows)]
+    for p in loose[:200]:
+        print(f'  outside the table (folder life, first seen after {steps[p]}): {p}', flush=True)
+    print(f'B6: folder life: {len(life["seen"])} paths {len(life["mounts"])} mounts; unmatched {len(loose)}', flush=True)
+    assert not loose, f'{len(loose)} paths or mounts of the folder life outside the lifecycle table, e.g. {loose[:5]}'
+    print(f'PASS: B6: every one of {len(life["seen"])} paths and {len(life["mounts"])} mounts of a folder\'s life is in the table signed by {signer}', flush=True)
 
 
 @scenario
