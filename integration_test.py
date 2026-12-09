@@ -856,10 +856,9 @@ def release_dir(tmp):
         (release / src.name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
     # The source: next to the binary under test (a build directory), or bin/ of a release
-    # (a0_incident_rm_rf runs this suite again on the binary of a release_dir()).
-    fork = binary.parent / 'fuse-overlayfs'
-    if not fork.exists():
-        fork = binary.parent / 'bin' / 'fuse-overlayfs'
+    # (a0_incident_rm_rf runs this suite again on the binary of a release_dir()), else the
+    # harness's fork WT_FUSE (negative-controls builds `bs` alone into the mutant's tree).
+    fork = next((p for p in (binary.parent / 'fuse-overlayfs', binary.parent / 'bin' / 'fuse-overlayfs') if p.exists()), Path(WT_FUSE))
     (release / 'bin').mkdir()
     (release / 'bin' / 'fuse-overlayfs').write_bytes(fork.read_bytes())
     (release / 'bin' / 'fuse-overlayfs').chmod(0o755)
