@@ -1,13 +1,17 @@
 # R4 destructive inventory (ENGINE-GOALS.md R4): SITE<TAB>KINDS<TAB>GUARD, one row per destructive function.
-# Derivation: the scenario's own scan (integration_test.py source_destructive_sites) on branch slice-r4-chain
-# (main 1baf2cd + slice r4-chain), 157 functions; reviewer's classes from
-# ~/scratch/overlayfs-pipeline/reviews/artefacts/destructive-inventory.txt (f9d9e240d2ff) carried over where the function is unchanged.
+# Derivation: the scenario's own scan (integration_test.py source_destructive_sites), 159 functions on branch
+# slice-lists (main afdf60845c54 + slice lists); every derived function has exactly one row and every row's KINDS
+# equals the derived kinds (checked with ~/scratch/overlayfs-pipeline/reviews/signed-lists/check_r4.py).
 # GUARD: `journal` = a kill point of `journal-points` names the function (55);
-#        `idempotent:<pass>` = the automatic pass that reruns or sweeps it;
-#        `none:<why>` = NO automatic recovery found: these rows fail r4_destructive_inventory on purpose.
-# Classified by the IMPLEMENTER of slice r4-chain (Dario agent, subagent of a94bc19d64b2d82c2), mostly from reading;
-# per-row evidence and what was only read: ~/scratch/overlayfs-pipeline/slices/r4-chain/REPORT.md.
-# The reviewer of f9d9e240d2ff refused to sign this list in the guard form; it is NOT reviewer-signed.
+#        `idempotent:<pass>` = the automatic pass that reruns or sweeps it (85);
+#        `none:<why>` = NO automatic recovery found (19): these rows fail r4_destructive_inventory on purpose until
+#        another slice adds the protection.
+# History: classified by the implementer of slice r4-chain (~/scratch/overlayfs-pipeline/slices/r4-chain/REPORT.md);
+# the signing review of afdf60845c54 (~/scratch/overlayfs-pipeline/reviews/signed-lists/REPORT.md) refused it; slice
+# lists added drop_trash_entry, empty_trash, writeWorktreesLost and limitDaemonLeaf, dropped recordWorktreeLost and
+# expire_trash (their destructive calls moved into those helpers), corrected forward_evictions' kinds and cap_log's
+# guard (cap_log's temporary is now named so stale_temps sweeps it). Per-row evidence: slices/lists/REPORT.md.
+# It is NOT reviewer-signed.
 #
 # signed-by:
 #
@@ -32,6 +36,7 @@ identity.go:writeDaemonRecord	overwrite	idempotent:journal.go:sweepAtomicTemps
 isolation.go:pivot	overwrite,unlink	idempotent:namespace-private (worker mount namespace; nothing persists)
 jobcgroup.go:create	overwrite	idempotent:kernel-state (cgroup control files rewritten at every job)
 jobcgroup.go:killableByOOM	overwrite	idempotent:kernel-state (own oom_score_adj)
+jobcgroup.go:limitDaemonLeaf	overwrite	idempotent:kernel-state (daemon leaf memory.max and memory.swap.max, rewritten at every daemon start, daemon.go:daemon)
 jobcgroup.go:setupJobCgroups	overwrite	idempotent:kernel-state (cgroup control files, rewritten at daemon start)
 journal.go:beginRelease	overwrite	idempotent:journal.go:sweepAtomicTemps
 journal.go:dropKilledUp	unlink	idempotent:journal.go:finishUps
@@ -82,11 +87,11 @@ storeloss.go:checkAdoption	unlink	journal
 storeloss.go:dropStaleLeases	unlink	idempotent:storeloss.go:dropStaleLeases
 storeloss.go:finishStoreID	overwrite,unlink	idempotent:storeloss.go:finishStoreID (daemon start)
 storeloss.go:persistRestore	overwrite,unlink	idempotent:journal.go:sweepAtomicTemps
-storeloss.go:recordWorktreeLost	overwrite	idempotent:journal.go:sweepAtomicTemps
 storeloss.go:recoverStore	overwrite,unlink	journal
 storeloss.go:resetBoot	overwrite,unlink	journal
 storeloss.go:showRuntime	overwrite	idempotent:journal.go:sweepAtomicTemps
 storeloss.go:writeStoreID	overwrite,unlink	journal
+storeloss.go:writeWorktreesLost	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic temporary in state/; the list is rewritten whole by the next recordWorktreeLost or pruneWorktreesLost)
 train.go:keepRejection	overwrite,rename,unlink	journal
 worktree.go:recordDiscarded	overwrite	idempotent:journal.go:sweepAtomicTemps
 worktree.go:runMaintenanceStep	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
@@ -121,10 +126,11 @@ worktree.py:Client.create	overwrite,rename,unlink	journal
 worktree.py:Client.discard_finish	overwrite,rename,unlink,unregister	journal
 worktree.py:Client.discard_orphan_locked	overwrite,rmtree,unlink	journal
 worktree.py:Client.discard_park	overwrite	journal
-worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
 worktree.py:Client.drop_trash_entry	rename,rmtree	journal
+worktree.py:Client.empty_trash	unlink	none:a kill leaves trash.refused (a stale "trash full" record) and the entries not yet dropped; only the owner's next `worktree trash --empty` or the mount's next refusal rewrites it; no automatic pass
+worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
 worktree.py:Client.finish_remove	rmtree,unlink,unregister	journal
-worktree.py:Client.forward_evictions	unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss)
+worktree.py:Client.forward_evictions	overwrite,unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss; trash.refused is write_json, its temporary swept by Client.sweep_uppers)
 worktree.py:Client.frozen_unfinished_work	unlink	journal
 worktree.py:Client.fuse_selftest	rename,rmtree,unlink	journal
 worktree.py:Client.import_txn	overwrite,rmtree,unlink	journal
@@ -168,7 +174,7 @@ worktree.py:Client.unregister_lost	unregister	idempotent:worktree.py:Client.unre
 worktree.py:Client.write_layer	rename	idempotent:worktree.py:Client.recover_import (a kill in phase preparing is rolled back; the reimport removes the staging dir with layer.tar.tmp, and its rerun truncates the .tmp; r4_none_import_kills at layer-tmp-written)
 worktree.py:Client.write_meta	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Reserve.write	rename	idempotent:worktree.py:Chain.op_gc
-worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers
+worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers (stale_temps removes the fuse.log.1.tmp-<pid> a kill leaves; cap_log reruns every watcher pass)
 worktree.py:client_main	overwrite	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)
 worktree.py:rotate_log	rename	idempotent:worktree.py:rotate_log (atomic replace; rerun at the next audit line)
 worktree.py:write_json	rename,unlink	idempotent:worktree.py:Chain.op_gc (service), worktree.py:Client.sweep_uppers (client)
