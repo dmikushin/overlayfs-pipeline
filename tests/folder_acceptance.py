@@ -804,6 +804,8 @@ def keep(e):
     e.sandbox(g, KEEP_PLANT, check_rc=False)
     agent_edit_and_build(e, g)
     before, _ = untracked_and_ignored(e, g)
+    # The agent's own files: those in its upper (the others show the lower, which the rechain changes).
+    before = {q: d for q, d in before.items() if in_upper(e, g, q)}
     r = e.bs("folder", "rechain", g["id"], "--json", check_rc=False)  # onto pnb's published tip (its k+1)
     after, st = untracked_and_ignored(e, g)
     lost = sorted(q for q in before if after.get(q) != before[q])
