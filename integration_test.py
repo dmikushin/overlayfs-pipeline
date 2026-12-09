@@ -9061,8 +9061,12 @@ def space_reaper(tmp):
         os.kill(fuse_pid(f.path('watched')), 9)
         time.sleep(0.3)
         r = [json.loads(l) for l in f.wt('reap', '--mounts-only', '--apply').stdout.splitlines()]
-        acted = [e for e in r if e['action']]
+        # The pass also sweeps the lock and gitstate record a removed name left
+        # (here 'late', removed by the reaper above; dc58612): those are no
+        # worktree's, and only they may be swept.
+        acted = [e for e in r if e['action'] and e['action'] != 'sweep']
         assert [e['name'] for e in acted] == ['watched'] and 'remounted' in acted[0].get('result', ''), r
+        assert {e['name'] for e in r if e['action'] == 'sweep'} <= {'late'}, r
         assert any(e['name'] == 'dmg_work' and e.get('damaged') for e in r), r
         assert f.status('watched')['health'] == 'ok'
         print('PASS: reaper print gives the 60 s mount watcher and the 15 min reaper; the watcher remounts a dead mount', flush=True)
