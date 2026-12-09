@@ -5634,17 +5634,21 @@ def unmount_after_commit(tmp):
         # in one go, so the growth is repeated per worktree, not once.)
         subprocess.run(['git', '-C', str(f.user), 'config', 'gc.auto', '1'], env=f.genv, check=True, cwd='/')
 
-        def grow_loose():
-            grow = subprocess.Popen(['sh', '-c',
-                                     f'for i in $(seq 1 8000); do printf "obj%s-$RANDOM" $i | git -C {f.user} hash-object -w --stdin >/dev/null; done'],
-                                    env=f.genv, cwd='/')
-            assert grow.wait() == 0, 'growing the fixture repository failed'
+        def grow_loose(tag):
+            # 8000 unique loose blobs in the USER repository (a sh loop of
+            # hash-object -w --stdin, ~20 s per round): the auto maintenance
+            # after every worktree commit then has a repack to do and its
+            # detached child lingers ~0.5 s with its cwd inside the mount.
+            r = subprocess.run(['sh', '-c',
+                                f'for i in $(seq 1 8000); do printf "obj{tag}-$i" | git -C {f.user} hash-object -w --stdin >/dev/null; done'],
+                               env=f.genv, cwd='/', capture_output=True, text=True)
+            assert r.returncode == 0, f'growing the fixture repository failed: {r.stderr[-200:]}'
 
         for i in range(20):
             name = f'u{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
-            grow_loose()
+            grow_loose(name)
             # Default git: maintenance.auto is on; this commit spawns the
             # detached maintenance child with its cwd inside the mount.
             (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
@@ -5664,7 +5668,7 @@ def unmount_after_commit(tmp):
             name = f'r{i:02d}'
             f.wt('create', name)
             wt = f.path(name)
-            grow_loose()
+            grow_loose(name)
             (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
             f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
