@@ -27,6 +27,12 @@ G=overlayfs-pipeline-selftest
 # Host material under the scratch root of this checkout ($OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch).
 CHECKOUT=$(cd "$(dirname "$0")/.." && pwd)
 . "$CHECKOUT/tests/scratch_root.sh"
+# The fuse log below lives in the scratch root's worktree/, which nothing
+# creates: step 3 has the client open it under its own uid and the calling
+# user tails it on a failure. The mode is explicit because mkdir -p follows
+# the caller's umask, and under 0077 both the writer and the reader are
+# locked out of a directory the script itself created.
+mkdir -p "$SCRATCH_ROOT/worktree/" && chmod 0777 "$SCRATCH_ROOT/worktree/" || die "cannot create $SCRATCH_ROOT/worktree for the fuse log"
 LOG=${XUID_FUSE_LOG:-$SCRATCH_ROOT/worktree/xuid-fuse.log}
 # The fork binary of the submodule commit TREE records (as the integration
 # harness's _fork_binary does), never the fuse-build/fuse-overlayfs symlink,
