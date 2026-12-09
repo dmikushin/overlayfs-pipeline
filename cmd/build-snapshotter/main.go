@@ -183,6 +183,11 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			return exitStatus(code)
 		}
 		return nil
+	case "audit-append":
+		if code := auditAppendMain(); code != 0 {
+			return exitStatus(code)
+		}
+		return nil
 	case "init":
 		return initPipeline(args)
 	case "handover":
