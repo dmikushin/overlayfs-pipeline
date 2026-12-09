@@ -6669,10 +6669,19 @@ def review2_unimport(tmp):
     """glm 4, MiniMax 4: unimport puts the untouched legacy stack back; refused over new changes; gc keeps the chain meanwhile."""
     f = WorktreeFixture(tmp)
     try:
+        # Two tracked files with equal content and mode, served by the chain:
+        # the blob store gives them one inode, which is no hard link of the
+        # worktree's, so unimport's check of the new upper must not count it.
+        twins = f.publish_noextend(lambda u: [(u / t).write_text('twin\n') for t in ('twin1.txt', 'twin2.txt')], 'twins')
+        f.chain('extend')
         cfg, legacy = legacy_fixture(f)
-        m1 = legacy_m(f, legacy, 'm1')
+        m1 = legacy_m(f, legacy, 'm1', base=twins)
+        for t in ('twin1.txt', 'twin2.txt'):
+            os.chmod(m1 / t, 0o644)
+            os.utime(m1 / t, (1, 1))
         before = view_and_git(m1)
         f.wt('import', str(m1), '--wt-config', str(cfg))
+        assert not {'twin1.txt', 'twin2.txt'} & set(os.listdir(f.uppers / 'm1/upper')), 'the twins are not chain-served'
         chain = f.status('m1')['chain']
         f.chain('gc', '-apply')
         assert f.status('m1')['lowers'] == 'complete' and chain in {e['chain'] for e in f.chain('list')}
