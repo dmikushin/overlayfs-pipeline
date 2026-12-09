@@ -112,11 +112,11 @@ RECHAIN_SUBJECT = "folder rechain onto "
 
 
 def patch_ids(r, commits):
-    """{patch-id: commit} of COMMITS (non-merge commits; `git patch-id --stable`)."""
+    """{patch-id: commit} of COMMITS (non-merge commits; `git patch-id --verbatim`: whitespace changes the program, ruling F9 amendment N2)."""
     if not commits:
         return {}
     diff = r.git("diff-tree", "-p", "--no-renames", "--stdin", inp=("\n".join(commits) + "\n").encode(), check=False).stdout
-    ids = out(r.git("patch-id", "--stable", inp=diff, check=False))
+    ids = out(r.git("patch-id", "--verbatim", inp=diff, check=False))
     return {l.split()[0]: l.split()[1] for l in ids.split("\n") if len(l.split()) == 2}
 
 
