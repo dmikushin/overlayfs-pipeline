@@ -62,6 +62,12 @@ type folderShadow struct {
 	Stamp       int64    `json:"stamp"`
 	Clean       bool     `json:"clean"`
 	IgnoredWork []string `json:"ignored_work,omitempty"`
+	// GitWork: the git state that is work beyond the working tree
+	// (folder_gitstate.py: stash, hidden edits, an operation in progress,
+	// notes, commits off the published line, submodules); GitState: its
+	// commit in the shadow repository (refs/overlayfs-pipeline/gitstate/<id>).
+	GitWork  []string `json:"git_work,omitempty"`
+	GitState string   `json:"gitstate,omitempty"`
 }
 
 type folderLost struct {
@@ -190,7 +196,8 @@ func takeFolderShadow(cfg *Config, r *folderRecord) (map[string]any, error) {
 	taken, _ := report["taken"].(string)
 	clean, _ := report["clean"].(bool)
 	r.Shadow = &folderShadow{Commit: commit, Taken: taken, Checked: time.Now().UTC().Format(time.RFC3339), Stamp: stamp,
-		Clean: clean, IgnoredWork: jsonStrings(report["ignored_work"])}
+		Clean: clean, IgnoredWork: jsonStrings(report["ignored_work"]), GitWork: jsonStrings(report["git_work"]),
+		GitState: stringOf(report["gitstate"])}
 	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
 	}
@@ -494,6 +501,8 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 	switch {
 	case !s.Clean:
 		keep = "uncommitted changes (index or working tree differ from HEAD, untracked files included)"
+	case len(s.GitWork) > 0:
+		keep = "git state that is work: " + strings.Join(firstN(s.GitWork, 5), "; ")
 	case len(s.IgnoredWork) > 0:
 		keep = fmt.Sprintf("ignored files outside the build directories count as work: %s", strings.Join(firstN(s.IgnoredWork, 5), ", "))
 	}
@@ -617,9 +626,11 @@ func shadowGitRun(repo string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+const gitStateRef = "refs/overlayfs-pipeline/gitstate/"
+
 // folderShadowJob is the shadow job (folder-job, the folder's lock held by
-// the caller): folder_rechain.py --mode shadow on the folder's git
-// view, then the classifier's HEAD ref. Prints the combined report.
+// the caller): folder_rechain.py --mode shadow and folder_gitstate.py on the
+// folder's git view, the classifier's HEAD ref. Prints the combined report.
 func folderShadowJob(r *folderRecord, fov string) error {
 	repo := r.shadowRepo()
 	var out bytes.Buffer
@@ -631,10 +642,41 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 		return fmt.Errorf("folder %s: folder_rechain.py --mode shadow printed no report: %w: %q", r.ID, err, out.String())
 	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := []string{filepath.Join(filepath.Dir(self), "folder_gitstate.py"), "--git-dir", r.gitView(), "--upper", r.upper(),
+		"--lowers", strings.Join(r.Lowers, ":"), "--fov", fov, "--store", store, "--published", r.Pending.Base,
+		"--shadow-repo", repo, "--folder", r.ID, "--hooks-dir", r.EmptyHooks, "--scratch", r.scratch() + "-gitstate"}
+	if r.SentObjects != "" {
+		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
+	}
+	cmd := sessionCommand("/usr/bin/python3", args...)
+	var gsOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &gsOut, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("folder %s: folder_gitstate.py: %w", r.ID, err)
+	}
+	var gs struct {
+		Work   []string `json:"work"`
+		Commit string   `json:"commit"`
+	}
+	if err := json.Unmarshal(gsOut.Bytes(), &gs); err != nil {
+		return fmt.Errorf("folder %s: folder_gitstate.py printed no report: %w: %q", r.ID, err, gsOut.String())
+	}
+	// "clean" stays the working tree's (index and working tree equal HEAD);
+	// the reaper reads git_work beside it.
+	report["git_work"], report["gitstate"] = gs.Work, gs.Commit
 	if head, _ := report["head"].(string); head != "" {
 		if _, err := shadowGitRun(repo, "update-ref", shadowHeadRef+r.ID, head); err != nil {
 			return err
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+func stringOf(v any) string {
+	s, _ := v.(string)
+	return s
 }

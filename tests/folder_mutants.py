@@ -82,6 +82,21 @@ MUTANTS = {
                            ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_ledger_charged_matches_upper"),
     "shadow_drops_ignored_work": ("folder_rechain.py", "        if stored:\n", "        if False:\n", ["--only", "s5"],
                                   "s5_restore_keeps_ignored_work"),
+    # Ruling F4 (folder_gitstate.py, folderReap): the reaper's proof counts the git state a tree cannot hold.
+    "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
+                                ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
+    "gitstate_no_stash": ("folder_gitstate.py", '        if top.stash():\n            work.append(', '        if False:\n            work.append(',
+                          ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
+    "gitstate_no_hidden_edits": ("folder_gitstate.py", '        if len(e) > 2 and (e[0].islower() or e[0] == "S"):',
+                                 '        if False:', ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_skipwt"),
+    "gitstate_no_submodules": ("folder_gitstate.py", '                if not (l.startswith("160000 ") and "\\t" in l):\n                    continue\n                gitlink',
+                               '                if True:\n                    continue\n                gitlink', ["--only", "reap", "--idle-reap-hours", "0.005"],
+                               "s5_reap_keeps_subedit"),
+    "gitstate_no_own_commits": ("folder_gitstate.py", "        if mine:\n", "        if False:\n",
+                                ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_commit"),
+    "shadow_without_stash": ("folder_gitstate.py", '        for oid in top.stash():\n            parents.append(oid)\n',
+                             '        for oid in []:\n            parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
+                             "s5_shadow_holds_stash"),
 }
 
 NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',

@@ -106,7 +106,7 @@ class Env:
     def setup(self):
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py"]
+        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_gitstate.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-m", "0755", self.a.fuse, os.path.join(self.bin, "fuse-overlayfs"))
@@ -971,6 +971,12 @@ def reap(e):
                "rp-keepglob": "ninja >/dev/null && echo x > obj/x.keep",
                # main.o rebuilt into the upper first (the lower's warm copy is no trash candidate).
                "rp-trash": "touch src/main.c && ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
+    # Ruling F4: work the working tree does not show, each counted by the old worktree reaper (created after
+    # the ledger check below, so the first folders are not reaped before it).
+    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain",
+             "rp-skipwt": "echo '/* hidden */' >> src/main.c && git update-index --skip-worktree src/main.c",
+             "rp-subedit": "echo '/* sub */' >> sub/util.c",
+             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local"}
     fs = {}
     for n, script in scripts.items():
         fs[n] = create(e, "--name", n)
@@ -998,6 +1004,11 @@ def reap(e):
     du, job, space = got
     check("s5_ledger_charged_matches_upper", job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20
           and job[0]["Booked"] == space.get("booked") == 8388608, "du=%s job=%s space=%s" % got)
+    for n, script in later.items():
+        fs[n] = create(e, "--name", n)
+        r = e.sandbox(fs[n], script, check_rc=False)
+        if r.returncode != 0:
+            raise SystemExit("folder_acceptance: %s: %s %s" % (n, r.stdout[-300:], r.stderr[-300:]))
     time.sleep(20)
     t = svc_folder(e, "-op", "tick", "-json", check_rc=False)
     left = ls_views(e)
@@ -1009,6 +1020,15 @@ def reap(e):
           "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work", "rp-ignored" in left and "notes.local" in kept.get("rp-ignored", ""), "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work_glob", "rp-keepglob" in left and "obj/x.keep" in kept.get("rp-keepglob", ""), "kept=%s" % kept)
+    for n, want in (("rp-stash", "stash"), ("rp-skipwt", "skip-worktree"), ("rp-subedit", "submodule sub"),
+                    ("rp-commit", "not on the published line")):
+        check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
+              "kept=%r" % kept.get(n))
+    # The shadow holds what it counts: the stash entry's content is in the shadow repository.
+    srepo = shadow_repo(e, "rp-stash")
+    found = e.as_svc("sh", "-c", "git --git-dir=%s grep -q stashed $(git --git-dir=%s rev-list --all) && echo FOUND" % (srepo, srepo),
+                     check_rc=False).stdout
+    check("s5_shadow_holds_stash", "FOUND" in found, found[-200:])
     rd = e.sandbox(fs["rp-edit"], "cat untracked.txt", check_rc=False)
     check("s5_reap_kept_folder_usable", rd.stdout.strip() == "x", rd.stdout + rd.stderr[-200:])
     for n in fs:
