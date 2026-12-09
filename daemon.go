@@ -240,12 +240,20 @@ type controlRequest struct {
 	// Quiet: the request's first process does not print the request id to
 	// the client (the client's own internal queries, whose output it reads).
 	Quiet bool `json:"quiet,omitempty"`
+	// Tips: on the agent channel, the commits whose objects the request's pack
+	// completes (agentClient: the folder's refs and reflogs); the service keeps
+	// those it then holds as the folder's head (controlReply.FolderHead).
+	Tips []string `json:"tips,omitempty"`
 }
 
 type controlReply struct {
 	Exit    int    `json:"exit"`
 	Error   string `json:"error,omitempty"`
 	Request string `json:"request,omitempty"`
+	// FolderHead: on the agent channel, after every request, the commits of the
+	// folder whose objects the service holds; the client's next pack leaves out
+	// what they reach (`--not`), so a delivery is incremental.
+	FolderHead []string `json:"folder_head,omitempty"`
 }
 
 // exitStatus is the relayed exit status of a command the daemon ran; the
@@ -1372,16 +1380,22 @@ func call(ctx context.Context, argv []string, stdin, stdout, stderr *os.File, ex
 }
 
 func callRequest(ctx context.Context, request controlRequest, stdin, stdout, stderr *os.File, extra ...*os.File) (int, error) {
+	reply, err := callRequestReply(ctx, request, stdin, stdout, stderr, extra...)
+	return reply.Exit, err
+}
+
+// callRequestReply is callRequest returning the daemon's whole reply.
+func callRequestReply(ctx context.Context, request controlRequest, stdin, stdout, stderr *os.File, extra ...*os.File) (controlReply, error) {
 	argv := request.Argv
 	path := controlPath()
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
-		return 0, fmt.Errorf("client: connect to the pipeline daemon at %s (set $%s, or pass -config to run locally): %w", path, controlEnv, err)
+		return controlReply{}, fmt.Errorf("client: connect to the pipeline daemon at %s (set $%s, or pass -config to run locally): %w", path, controlEnv, err)
 	}
 	defer conn.Close()
 	data, err := json.Marshal(request)
 	if err != nil {
-		return 0, err
+		return controlReply{}, err
 	}
 	fds := []int{int(stdin.Fd()), int(stdout.Fd()), int(stderr.Fd())}
 	for _, f := range extra {
@@ -1389,7 +1403,7 @@ func callRequest(ctx context.Context, request controlRequest, stdin, stdout, std
 	}
 	if _, _, err := conn.WriteMsgUnix(append(data, '\n'), unix.UnixRights(fds...), nil); err != nil &&
 		!errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
-		return 0, fmt.Errorf("client: send request to %s: %w", path, err)
+		return controlReply{}, fmt.Errorf("client: send request to %s: %w", path, err)
 	}
 	// EPIPE/ECONNRESET: a daemon at its connection cap answers and closes
 	// before reading; its answer is still to be read below.
@@ -1397,19 +1411,19 @@ func callRequest(ctx context.Context, request controlRequest, stdin, stdout, std
 	defer stop()
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if ctx.Err() != nil {
-		return 0, ctx.Err()
+		return controlReply{}, ctx.Err()
 	}
 	if err != nil {
-		return 0, fmt.Errorf("client: the daemon at %s closed the connection without an exit status: %w", path, err)
+		return controlReply{}, fmt.Errorf("client: the daemon at %s closed the connection without an exit status: %w", path, err)
 	}
 	var reply controlReply
 	if err := json.Unmarshal(line, &reply); err != nil {
-		return 0, fmt.Errorf("client: parse reply %q: %w", line, err)
+		return controlReply{}, fmt.Errorf("client: parse reply %q: %w", line, err)
 	}
 	if reply.Error != "" {
 		fmt.Fprintf(os.Stderr, "build-snapshotter: daemon refused %s (request %s): %s\n", argv[0], reply.Request, reply.Error)
 	}
-	return reply.Exit, nil
+	return reply, nil
 }
 
 func statusError(code int) error {

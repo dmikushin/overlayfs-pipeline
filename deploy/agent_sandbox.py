@@ -483,7 +483,13 @@ def main(argv=None):
         sys.path.insert(0, o.bwrap_python)
         import bwrap  # noqa: E402
         env = {"PATH": "/opt/agent:/usr/bin", "HOME": "/tmp", "BUILD_SNAPSHOTTER_AGENT": "/run/agent.sock",
-               "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8"}
+               "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8",
+               # Amendment N1: after a commit the folder's new objects go to the service (`bs agent sync`), so
+               # work deferred for them (a shadow, a rechain) resumes without a landing. A config-based hook (git
+               # 2.54+), beside the repository's own hooks, which stay as they are.
+               "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "hook.overlayfs-pipeline-sync.event",
+               "GIT_CONFIG_VALUE_0": "post-commit", "GIT_CONFIG_KEY_1": "hook.overlayfs-pipeline-sync.command",
+               "GIT_CONFIG_VALUE_1": "bs agent sync >/dev/null"}
         for kv in o.env:
             k, v = kv.split("=", 1)
             env[k] = v

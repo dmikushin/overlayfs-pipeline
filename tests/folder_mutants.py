@@ -131,6 +131,14 @@ MUTANTS = {
     # Ruling F9: a landed commit (the train re-commits it under a new id) is not the folder's own work.
     "landed_not_recognised": ("folder_gitstate.py", "            if landed(r, oid, published, published_tree, published_ids):\n                continue\n",
                               "", ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_landed_work"),
+    # Amendment N2: patch-id --stable ignores whitespace, so a commit differing from a published one only in
+    # indentation counts as landed and its folder is reaped.
+    "landed_ignores_whitespace": ("folder_gitstate.py", 'r.git("patch-id", "--verbatim"', 'r.git("patch-id", "--stable"',
+                                  ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_whitespace"),
+    # Amendment N1: without the launcher's post-commit sync a commit stays undelivered (kept as waiting,
+    # not as unlanded work).
+    "no_commit_sync": ("deploy/agent_sandbox.py", '"GIT_CONFIG_COUNT": "2",', '"GIT_CONFIG_COUNT": "0",',
+                       ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_hooked"),
     # Ruling F8: the jobs' view borrows the client's objects again (as on folder-all4): the owner's rechain of a
     # folder whose commit only the client holds no longer waits for the folder's next request.
     "jobs_read_client_objects": ("folder_gitview.go", 'copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs})',

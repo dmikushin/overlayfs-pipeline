@@ -879,10 +879,18 @@ func folderShadowJob(r *folderRecord, fov string) error {
 			return err
 		}
 		report["refused"] = map[string]any{"bytes": need, "cap": r.shadowCap(), "after": dirBytes(repo)}
-	} else if size, packs := dirBytes(repo), packCount(repo); size > r.shadowCap()/2 || packs > 8 {
-		// Collected when it grows: what no ref reaches (older states) goes.
-		if err := gcShadowRepo(repo); err != nil {
+	} else {
+		// The shadow recorded the folder's state: its refs reach what the
+		// deliveries kept so far held (deliverClientPack), so their packs
+		// are collected like any other from now on.
+		if err := dropDeliveryKeeps(repo); err != nil {
 			return err
+		}
+		if size, packs := dirBytes(repo), packCount(repo); size > r.shadowCap()/2 || packs > 8 {
+			// Collected when it grows: what no ref reaches (older states) goes.
+			if err := gcShadowRepo(repo); err != nil {
+				return err
+			}
 		}
 	}
 	report["shadow_bytes"], report["shadow_cap"] = dirBytes(repo), r.shadowCap()
