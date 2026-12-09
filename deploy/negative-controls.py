@@ -900,6 +900,13 @@ MUTANTS = {
     # byte count received.
     'msg4_line_causes_merged': ('daemon.go', 'if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) {', 'if false {', ['messages_request_line']),
     'msg4_over_limit_uncounted': ('daemon.go', 'request line too long: %d bytes without a newline (limit %d)', 'request line missing or too long', ['messages_request_line']),
+    # Memory ceiling (incident 2026-12-09): the harness caps every daemon; memory thresholds come from memory;
+    # a reservation has an absolute ceiling.
+    'harness_no_memory_max': ('integration_test.py', "    (cg / 'memory.max').write_text(str(memory_bytes(MEMORY_MAX)))\n", '', ['memory_runaway_capped']),
+    'memory_thresholds_from_store': ('spaceloop.go', 'func (s spaceSample) memory() thresholds { return thresholdsFor(s.MemSize, lowBytesCap) }',
+                                     'func (s spaceSample) memory() thresholds { return s.FS[0].bytes() }', ['go:TestSpaceMemoryThresholdsFromMemory']),
+    'reservation_uncapped': ('spaceloop.go', '\t\tif c, why := l.ceiling(kind, project); c != 0 && r > c {', '\t\tif c, why := l.ceiling(kind, project); false && c != 0 && r > c {',
+                             ['go:TestSpaceReservationCeiling', 'spaceloop_job_bound']),
 }
 
 

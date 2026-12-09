@@ -92,6 +92,9 @@ type spaceSample struct {
 	FS          []fsView
 	MemHeadroom uint64
 	MemSource   string
+	// MemSize is what memory thresholds derive from: the cgroup's
+	// memory.max when it has one, else MemTotal; MemCurrent its usage.
+	MemSize, MemCurrent uint64
 	PSIMem      float64
 	PSICPU      float64
 	SwapUsed    uint64
@@ -110,13 +113,19 @@ func (s spaceSample) fs(dev uint64) *fsView {
 	return nil
 }
 
-// memoryShort: the headroom is below LOW of the store's filesystem, or PSI
-// memory some avg10 is above 20 %.
+// memory: thresholds of memory, from the memory the daemon may use (its
+// cgroup's memory.max, else MemTotal), not from the store's filesystem: a
+// daemon under MemoryMax=8G measured headroom 8.5 GB against the 16 GiB LOW
+// of a 500 GB /dev/shm and refused every job.
+func (s spaceSample) memory() thresholds { return thresholdsFor(s.MemSize, lowBytesCap) }
+
+// memoryShort: the headroom is below memory's LOW, or PSI memory some avg10
+// is above 20 %.
 func (s spaceSample) memoryShort() bool {
 	if s.PSIMem > psiMemoryShort {
 		return true
 	}
-	return len(s.FS) != 0 && s.MemSource != "" && s.MemHeadroom < s.FS[0].bytes().Low
+	return s.MemSource != "" && s.MemHeadroom < s.memory().Low
 }
 
 type spaceJob struct {
@@ -193,6 +202,12 @@ type spaceLedger struct {
 	// whose warm tree is unknown or smaller (never 0); defaultWorktree the
 	// same for a worktree.
 	defaultReserve, defaultWorktree uint64
+	// ceiling is the absolute cap of a reservation and what sets it (nil:
+	// none): a measured or warm-tree reservation otherwise ratchets up with
+	// every job, and its memory.max (Q x it) with it.
+	ceiling func(kind, project string) (uint64, string)
+	// exceeded counts the jobs their own cgroup ended at memory.max.
+	exceeded uint64
 	// fsSize is the size of the filesystem a job kind of a project writes:
 	// the bound of any reported upper size.
 	fsSize func(kind, project string) uint64
@@ -262,15 +277,42 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 	// job of the same kind may do more next time (measured: an exec measured
 	// at 15 MiB reserved 30 MiB, and the next exec of the project, a tar
 	// export, was OOM-killed at memory.max = 59 MiB).
-	if len(past) != 0 {
-		if m := slices.Max(past); m > floor {
-			return m, "measured"
+	r, basis := max(floor, 1), "default"
+	if len(past) != 0 && slices.Max(past) > floor {
+		r, basis = slices.Max(past), "measured"
+	} else if w := l.warm(kind, project); w > floor {
+		r, basis = w, "warm tree"
+	}
+	if l.ceiling != nil {
+		if c, why := l.ceiling(kind, project); c != 0 && r > c {
+			return c, basis + ", capped at " + why
 		}
 	}
-	if w := l.warm(kind, project); w > floor {
-		return w, "warm tree"
+	return r, basis
+}
+
+// jobExceeded counts a job its own cgroup ended at memory.max (status:
+// jobs_exceeded_memory_limit).
+func (l *spaceLedger) jobExceeded() {
+	l.mu.Lock()
+	l.exceeded++
+	l.mu.Unlock()
+}
+
+// reservationCeiling: the smaller of the project's
+// landing.max_reservation_bytes (landings and execs) and 25 % of MemTotal;
+// 0 when neither is known.
+func reservationCeiling(cfg *Config, kind, project string, memTotal uint64) (uint64, string) {
+	c, why := memTotal/4, "25% of MemTotal"
+	if kind == "worktree" {
+		return c, why
 	}
-	return max(floor, 1), "default"
+	if p, err := loadProject(cfg, project); err == nil && p.file.Landing != nil && p.file.Landing.MaxReservationBytes != "" {
+		if n, err := parseSize(p.file.Landing.MaxReservationBytes); err == nil && n > 0 && (c == 0 || uint64(n) < c) {
+			c, why = uint64(n), "landing.max_reservation_bytes"
+		}
+	}
+	return c, why
 }
 
 // sums returns Q x the reservations booked on dev (every dev when dev is
@@ -347,8 +389,8 @@ func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, sho
 	if s.PSIMem > psiMemoryShort {
 		return false, fmt.Sprintf("memory short: PSI memory some avg10=%.2f > %.0f", s.PSIMem, psiMemoryShort), nil
 	}
-	if len(s.FS) != 0 && s.MemSource != "" {
-		tb := s.FS[0].bytes()
+	if s.MemSource != "" {
+		tb := s.memory()
 		booked, n := l.sums(0, j)
 		if s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {
 			return false, fmt.Sprintf("memory short: headroom %d bytes (%s), booked %d over %d jobs, E=%d, LOW=%d: headroom - booked - E = %d <= LOW",
@@ -373,8 +415,8 @@ func (l *spaceLedger) healthy(s spaceSample) bool {
 	if s.PSIMem > psiMemoryShort {
 		return false
 	}
-	if len(s.FS) != 0 && s.MemSource != "" {
-		tb := s.FS[0].bytes()
+	if s.MemSource != "" {
+		tb := s.memory()
 		booked, _ := l.sums(0, nil)
 		if s.MemHeadroom < satAdd(booked, tb.Critical+tb.High) {
 			return false
@@ -657,10 +699,10 @@ func (l *spaceLedger) view() map[string]any {
 			"reserved_q": booked, "quota": v.Quota, "quota_limit": v.QuotaLimit, "quota_used": v.QuotaUsed, "error": v.Err})
 	}
 	return map[string]any{"at": l.sample.At.UTC().Format(time.RFC3339), "filesystems": fss, "jobs": jobs,
-		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "psi_memory_some_avg10": l.sample.PSIMem,
+		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "mem_limit": l.sample.MemSize, "mem_current": l.sample.MemCurrent, "psi_memory_some_avg10": l.sample.PSIMem,
 		"psi_cpu_some_avg10": l.sample.PSICPU, "swap_used": l.sample.SwapUsed, "fds": l.sample.FDs, "procs": l.sample.Procs,
 		"fuse_mounts": l.sample.FuseMounts, "fuse_mount_max": l.sample.FuseMountMax, "memory_short": l.sample.memoryShort(),
-		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
+		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "jobs_exceeded_memory_limit": l.exceeded, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
 }
 
 // publish writes the view for status (a report, never read back by the
@@ -877,7 +919,7 @@ func sampleSpace(ctx context.Context, cfg *Config) spaceSample {
 	if cg == "" {
 		cg = selfCgroup()
 	}
-	s.MemHeadroom, s.MemSource = memoryHeadroom(cg)
+	s.MemHeadroom, s.MemSource, s.MemSize, s.MemCurrent = memoryHeadroom(cg)
 	s.PSIMem = psiSomeAvg10(cg, "memory")
 	s.PSICPU = psiSomeAvg10(cg, "cpu")
 	s.SwapUsed = meminfo("SwapTotal") - min(meminfo("SwapTotal"), meminfo("SwapFree"))
@@ -941,8 +983,9 @@ func selfCgroup() string {
 }
 
 // memoryHeadroom: the cgroup's memory.max - memory.current when it has a
-// limit, else MemAvailable.
-func memoryHeadroom(cg string) (uint64, string) {
+// limit, else MemAvailable; with the size thresholds derive from (memory.max,
+// else MemTotal) and the usage (memory.current, else MemTotal - MemAvailable).
+func memoryHeadroom(cg string) (headroom uint64, source string, size, current uint64) {
 	if cg != "" {
 		maxText, err1 := os.ReadFile(filepath.Join(cg, "memory.max"))
 		curText, err2 := os.ReadFile(filepath.Join(cg, "memory.current"))
@@ -950,14 +993,15 @@ func memoryHeadroom(cg string) (uint64, string) {
 			limit, e1 := strconv.ParseUint(strings.TrimSpace(string(maxText)), 10, 64)
 			cur, e2 := strconv.ParseUint(strings.TrimSpace(string(curText)), 10, 64)
 			if e1 == nil && e2 == nil {
-				return limit - min(limit, cur), "cgroup"
+				return limit - min(limit, cur), "cgroup", limit, cur
 			}
 		}
 	}
 	if avail := meminfo("MemAvailable"); avail != 0 {
-		return avail, "MemAvailable"
+		total := meminfo("MemTotal")
+		return avail, "MemAvailable", total, total - min(total, avail)
 	}
-	return 0, ""
+	return 0, "", 0, 0
 }
 
 func meminfo(key string) uint64 {
@@ -1291,6 +1335,7 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 		return dev
 	}
 	l.warm = func(kind, project string) uint64 { return warmSize(ctx, cfg, kind, project) }
+	l.ceiling = func(kind, project string) (uint64, string) { return reservationCeiling(cfg, kind, project, meminfo("MemTotal")) }
 	l.defaultReserve = cfg.defaultReservation()
 	l.defaultWorktree = cfg.defaultWorktreeReservation()
 	l.fsSize = func(kind, project string) uint64 {

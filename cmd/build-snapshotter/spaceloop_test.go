@@ -22,7 +22,7 @@ const mib = 1 << 20
 func (f *fakeFS) sample() spaceSample {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return spaceSample{FS: []fsView{{Dev: 1, Paths: []string{"/fake"}, Size: 1000 * mib, Free: f.free, Inodes: 100000, FreeInodes: f.freeInodes}}}
+	return spaceSample{FS: []fsView{{Dev: 1, Paths: []string{"/fake"}, Size: 1000 * mib, Free: f.free, Inodes: 100000, FreeInodes: f.freeInodes}}, MemSize: 1000 * mib}
 }
 
 func (f *fakeFS) add(n int64) {
@@ -430,5 +430,52 @@ func TestSpaceDefaultIsFloor(t *testing.T) {
 	l.finish(j, 15*mib)
 	if r, basis := l.reservation("exec", "p"); r != 64*mib || basis != "default" {
 		t.Fatalf("after measuring 15 MiB the reservation is %d (%s), want the 64 MiB floor", r, basis)
+	}
+}
+
+// Memory thresholds derive from the memory the daemon may use, not from the
+// store's filesystem: a daemon under MemoryMax=8G with 7 GiB headroom on a
+// 500 GiB store admits a job (the store's LOW of 16 GiB refused every one).
+func TestSpaceMemoryThresholdsFromMemory(t *testing.T) {
+	f := &fakeFS{free: 400 << 30, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	l.defaultReserve = 64 * mib
+	l.measure = func() spaceSample {
+		s := f.sample()
+		s.FS[0].Size = 500 << 30
+		s.MemHeadroom, s.MemSource, s.MemSize = 7<<30, "cgroup", 8<<30
+		return s
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reclaimOnTrigger(ctx, l)
+	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
+		t.Fatalf("job refused under an 8 GiB cgroup with 7 GiB headroom: %v", err)
+	}
+	if th := l.measure().memory(); th.Low != 8<<30/10 || th.Critical != th.Low/2 {
+		t.Fatalf("memory thresholds %+v, want LOW = 10 %% of 8 GiB", th)
+	}
+}
+
+// A reservation never exceeds its ceiling (landing.max_reservation_bytes,
+// 25 % of MemTotal): a measured or warm-tree number otherwise ratchets up.
+func TestSpaceReservationCeiling(t *testing.T) {
+	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
+	var order []string
+	l := fakeLedger(f, 0, &order, map[string]int64{})
+	l.defaultReserve = 64 * mib
+	l.history["exec/p"] = []uint64{500 * mib}
+	l.ceiling = func(kind, project string) (uint64, string) { return 100 * mib, "landing.max_reservation_bytes" }
+	if r, basis := l.reservation("exec", "p"); r != 100*mib || basis != "measured, capped at landing.max_reservation_bytes" {
+		t.Fatalf("reservation %d (%s), want the 100 MiB ceiling", r, basis)
+	}
+	l.warm = func(string, string) uint64 { return 300 * mib }
+	delete(l.history, "exec/p")
+	if r, _ := l.reservation("exec", "p"); r != 100*mib {
+		t.Fatalf("warm-tree reservation %d, want the 100 MiB ceiling", r)
+	}
+	if c, why := reservationCeiling(&Config{}, "worktree", "p", 64<<30); c != 16<<30 || why != "25% of MemTotal" {
+		t.Fatalf("host ceiling %d (%s), want 25%% of 64 GiB", c, why)
 	}
 }

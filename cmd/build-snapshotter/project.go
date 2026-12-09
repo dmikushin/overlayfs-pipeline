@@ -120,6 +120,10 @@ type landingSpec struct {
 	// Mounts are host directories the project's builds need besides the
 	// system directories (a toolchain, an SDK), bound read-only.
 	Mounts []string `yaml:"mounts"`
+	// MaxReservationBytes caps the reservation of the project's landings and
+	// execs (a size: "8G", "512M"); their cgroup's memory.max is Q x the
+	// capped number. Unset: only the host cap (25 % of MemTotal) applies.
+	MaxReservationBytes string `yaml:"max_reservation_bytes"`
 }
 
 var cacheName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -286,6 +290,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		}
 	}
 	if l := file.Landing; l != nil {
+		if l.MaxReservationBytes != "" {
+			if n, err := parseSize(l.MaxReservationBytes); err != nil || n <= 0 {
+				problems = append(problems, fmt.Sprintf("landing.max_reservation_bytes %q must be a positive size", l.MaxReservationBytes))
+			}
+		}
 		if !absolute(l.Path) {
 			problems = append(problems, fmt.Sprintf("landing.path %q must be an absolute canonical path", l.Path))
 		} else {

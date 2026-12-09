@@ -779,6 +779,9 @@ func runStart(ctx, pluginCtx context.Context, cfg *Config, self, control string,
 			startGate.reason = ""
 			startGate.Unlock()
 			logger.Info("daemon listening", "control", control, "socket", cfg.Socket, "max_clients", cfg.MaxClients, "pid", os.Getpid())
+			if n, err := strconv.ParseUint(testHook("ALLOCATE"), 10, 64); err == nil {
+				go testAllocate(n)
+			}
 			readyOnce.Do(ready)
 			select {
 			case <-ctx.Done():
@@ -1329,9 +1332,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		// could not be charged, or the OOM killer: memory.oom.group ends all
 		// of it). Not retried automatically; the next reservation of this
 		// kind is what it had written, so a retry gets Q times more.
-		msg := fmt.Sprintf("exceeded its space reservation %d (memory.max=%d of its cgroup: what it wrote to tmpfs and its processes' memory; %d charges failed, %d processes OOM-killed)",
-			limit/reservationFactor, limit, ooms, kills)
-		log.Warn("client request exceeded its space reservation", "argv", req.Argv, "memory_max", limit, "written", written, "ooms", ooms, "oom_kills", kills, "supervisor_signal", signaled)
+		msg := fmt.Sprintf("exceeded its memory limit %d (memory.max of its cgroup, %d x its reservation %d: what it wrote to tmpfs and its processes' memory; %d charges failed, %d processes OOM-killed)",
+			limit, reservationFactor, limit/reservationFactor, ooms, kills)
+		if theLedger != nil {
+			theLedger.jobExceeded()
+		}
+		log.Warn("client request exceeded its memory limit", "argv", req.Argv, "memory_max", limit, "written", written, "ooms", ooms, "oom_kills", kills, "supervisor_signal", signaled)
 		reply(controlReply{Exit: max(code, 1), Error: msg})
 	} else {
 		// supervisor_signal: the request's supervisor itself died by a signal
@@ -1493,4 +1499,24 @@ func readClientFile(cfg *Config, f *os.File) ([]byte, error) {
 		return nil, fmt.Errorf("up: read the project file: %w", err)
 	}
 	return data.Bytes(), nil
+}
+
+// testAllocate, under BUILD_SNAPSHOTTER_TEST_ALLOCATE=BYTES (tests only), is
+// a runaway allocation in the daemon itself: it touches BYTES of anonymous
+// memory in 64 MiB steps and keeps them (scenario memory_runaway_capped: the
+// daemon's memory ceiling must end it). Bounded, so a harness without the
+// ceiling fails the scenario instead of exhausting the host.
+var testAllocated [][]byte
+
+func testAllocate(total uint64) {
+	const step = 64 << 20
+	for done := uint64(0); done < total; done += step {
+		b := make([]byte, step)
+		for i := 0; i < len(b); i += 4096 {
+			b[i] = 1
+		}
+		testAllocated = append(testAllocated, b)
+		time.Sleep(10 * time.Millisecond)
+	}
+	logger.Info("test allocation done", "bytes", total)
 }

@@ -66,7 +66,113 @@ servers = []
 # landings and execs run in per-job cgroups below it), as the unit's
 # Delegate=yes gives the service; systemd-run --scope execs the command
 # itself, so the Popen pid is the daemon's.
-DELEGATED = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes']
+# Every daemon also runs under a hard memory ceiling (incident 2026-12-09:
+# processes named build-snapshott reached 421 GB and 367 GB anon and the
+# user.slice OOM killer took the agents' tmux scope with them). The harness
+# re-executes itself in a delegated scope H of its own and then owns H's
+# cgroup tree:
+#   H/harness  this process, its clients and builds, and every daemon started
+#              without a cgroup of its own (non-delegated on purpose)
+#   H/d-<n>    one delegated daemon (as the unit's Delegate=yes gives the
+#              service: it moves itself to H/d-<n>/daemon, jobs below)
+# each with memory.max = MEMORY_MAX and memory.swap.max = 0. A daemon killed
+# at its limit shows as "oom" in that cgroup's memory.events.local (systemd's
+# scope Result does not: measured "success" for an OOM-killed process in a
+# Delegate=yes scope). @memory_max raises the limit for a scenario that needs
+# more, BS_TEST_MEMORY_MAX changes the default. Without systemd-run, the
+# fallback is GOMEMLIMIT (soft: nothing is killed).
+MEMORY_MAX = os.environ.get('BS_TEST_MEMORY_MAX', '8G')
+if shutil.which('systemd-run') and not os.environ.get('BS_TEST_HARNESS_SCOPE') and __name__ == '__main__' and \
+        subprocess.run(['systemd-run', '--user', '--scope', '--quiet', '-p', 'Delegate=yes', 'true'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    os.environ['BS_TEST_HARNESS_SCOPE'] = '1'
+    os.execvp('systemd-run', ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes',
+                              '--unit', f'overlayfs-pipeline-test-harness-{os.getpid()}-{time.time_ns()}.scope',
+                              sys.executable, *sys.argv])
+
+
+def memory_bytes(text):
+    """A systemd-style size (digits with K, M, G or T) in bytes."""
+    shift = {'K': 10, 'M': 20, 'G': 30, 'T': 40}.get(text[-1:], 0)
+    return int(text[:-1] if shift else text) << shift
+
+
+def _harness_tree():
+    """H, once this process sits in H/harness with the memory controller on for H's children; None when H is not ours."""
+    if not os.environ.get('BS_TEST_HARNESS_SCOPE'):
+        return None
+    own = Path('/sys/fs/cgroup' + open('/proc/self/cgroup').read().strip().split('::')[-1])
+    try:
+        (own / 'harness').mkdir(exist_ok=True)
+        (own / 'harness' / 'cgroup.procs').write_text(str(os.getpid()))
+        (own / 'cgroup.subtree_control').write_text('+memory')
+    except OSError as e:
+        sys.exit(f'integration_test: cannot set up the memory-limited cgroups under {own}: {e}')
+    return own
+
+
+HARNESS_TREE = _harness_tree()
+if HARNESS_TREE is None:
+    os.environ.setdefault('GOMEMLIMIT', f'{memory_bytes(MEMORY_MAX)}B')
+memory_cgroups = []  # cgroups of the running scenario: H/harness and its daemons'
+
+
+def limit_cgroup(cg):
+    """memory.max = MEMORY_MAX and no swap on cg, which joins the scenario's watched cgroups."""
+    (cg / 'memory.max').write_text(str(memory_bytes(MEMORY_MAX)))
+    (cg / 'memory.swap.max').write_text('0')
+    memory_cgroups.append((cg, oom_events(cg)))
+
+
+def oom_events(cg):
+    """'oom' of cg's memory.events.local: times cg's own memory.max invoked the OOM killer."""
+    try:
+        for line in open(cg / 'memory.events.local'):
+            if line.startswith('oom '):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def memory_killed():
+    """The scenario's cgroups whose own memory.max killed a process; forgets them and removes the daemons' ones."""
+    killed = [str(cg) for cg, before in memory_cgroups if oom_events(cg) > before]
+    for cg, _ in memory_cgroups:
+        if cg.name.startswith('d-'):
+            for sub in sorted(cg.rglob('*'), key=lambda p: -len(p.parts)):
+                if sub.is_dir():
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
+            try:
+                cg.rmdir()
+            except OSError:
+                pass  # a daemon still runs in it
+    memory_cgroups.clear()
+    return killed
+
+
+def delegated_scope(cmd):
+    """cmd in a cgroup of its own below H, capped, with the memory controller available (Delegate=yes);
+    the shell execs cmd, so the Popen pid is the daemon's."""
+    if HARNESS_TREE is None:
+        return [str(c) for c in cmd]
+    cg = HARNESS_TREE / f'd-{len(memory_cgroups)}-{time.monotonic_ns()}'
+    cg.mkdir()
+    limit_cgroup(cg)
+    return ['/bin/sh', '-c', 'echo $$ > "$0/cgroup.procs" && exec "$@"', str(cg)] + [str(c) for c in cmd]
+
+
+def memory_setup_error(name):
+    """The setup error of scenario NAME when one of its daemons was OOM-killed
+    at its MemoryMax (None otherwise); consumes the scenario's cgroups."""
+    oom = memory_killed()
+    if oom:
+        return (f'SETUP ERROR: {name}: a daemon was killed at its memory limit MemoryMax={MEMORY_MAX} '
+                f'(raise it with @memory_max) in {", ".join(oom)}')
+    return None
 
 
 class Pipeline:
@@ -112,7 +218,7 @@ class Pipeline:
         server = [binary, 'serve', '-config', self.config]
         if via_daemon:
             self.control.parent.mkdir(exist_ok=True)
-            server = DELEGATED + [binary, 'daemon', '-config', self.config]
+            server = delegated_scope([binary, 'daemon', '-config', self.config])
         with open(self.serve_err, 'a') as err:
             self.plugin = subprocess.Popen(server, stderr=err, env=dict(os.environ, **env))
         servers.append(self.plugin)
@@ -187,6 +293,16 @@ scenarios = []
 def scenario(fn):
     scenarios.append(fn)
     return fn
+
+
+def memory_max(limit):
+    """A scenario whose daemons need more than the default MemoryMax raises it
+    here, explicitly: the daemon's admission books every job's reservation
+    against its own cgroup's memory.max."""
+    def mark(fn):
+        fn.memory_max = limit
+        return fn
+    return mark
 
 
 @scenario
@@ -736,7 +852,7 @@ class Daemon:
         self.err = p.root / 'daemon.err'
         listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
         with open(self.err, 'a') as err:
-            self.proc = subprocess.Popen((DELEGATED if delegated else []) + [bs, 'daemon', '-config', p.config], stderr=err,
+            self.proc = subprocess.Popen((delegated_scope([bs, 'daemon', '-config', p.config]) if delegated else [bs, 'daemon', '-config', p.config]), stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
@@ -1647,7 +1763,7 @@ def review_r6_daemon_lifetime(tmp):
     f.d.control.unlink(missing_ok=True)
     err = f.tmp / 'daemon-emfile.err'
     with open(err, 'w') as out:
-        daemon = subprocess.Popen(DELEGATED + [f.bs, 'daemon', '-config', f.p.config], stderr=out,
+        daemon = subprocess.Popen(delegated_scope([f.bs, 'daemon', '-config', f.p.config]), stderr=out,
                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
     servers.append(daemon)
     wait_for(lambda: 'daemon listening' in err.read_text(), 'daemon did not listen')
@@ -3863,7 +3979,7 @@ def review_p4_daemon_signals(tmp):
     (p.root / 'run-control').mkdir(exist_ok=True)
     out = p.root / 'daemon.out'
     with open(out, 'w') as o, open(os.devnull) as null:
-        d = subprocess.Popen(DELEGATED + [binary, 'daemon', '-config', p.config], stdin=null, stdout=o, stderr=o, start_new_session=True)
+        d = subprocess.Popen(delegated_scope([binary, 'daemon', '-config', p.config]), stdin=null, stdout=o, stderr=o, start_new_session=True)
     servers.append(d)
     wait_for(lambda: 'daemon listening' in out.read_text(), 'daemon did not listen', 10)
     d.send_signal(signal.SIGHUP)
@@ -4232,7 +4348,7 @@ def review_v1_writable_mounts(tmp):
     allowed.mkdir()
     p = Pipeline(Path(tmp) / 'pipe', projects=Path(tmp) / 'pipe' / 'projects', project_path=tmp, allowed_mount=allowed)
     (p.root / 'run-control').mkdir(exist_ok=True)
-    r = subprocess.run(DELEGATED + [binary, 'daemon', '-config', p.config], env=p.env, text=True, capture_output=True, timeout=20)
+    r = subprocess.run(delegated_scope([binary, 'daemon', '-config', p.config]), env=p.env, text=True, capture_output=True, timeout=20)
     assert r.returncode == 2 and 'allowed_mounts' in r.stderr and str(allowed) in r.stderr, (r.returncode, r.stderr[-400:])
     f = project_fixture(Path(tmp) / 'second', maintenance_every=1000, allowed_mount='/dev')  # root-owned, but /dev/shm in it is not
     mine = f.tmp / 'mine'
@@ -9200,6 +9316,7 @@ def r1_r2_mount_cannot_harm(tmp):
 
 
 @scenario
+@memory_max('80G')  # 133 worktrees x Q x 256 MiB booked = 66.5 GiB
 def a0_incident_rm_rf(tmp):
     """A0 (first half): N registered worktrees with unique committed and uncommitted WIP; a reaper runs rm -rf on every mount. .git survives everywhere (EPERM), every worktree still reads its HEAD (the committed WIP) and git restores its tree; no registration is lost or damaged; engine data unchanged."""
     want = int(os.environ.get('A0_WORKTREES', '133'))
@@ -11313,7 +11430,7 @@ def review_r7_recovery_kill_points(tmp):
     policy_project(f, 'u', 'unless-stopped')
     for step in kill_points('store-recovery'):
         lose_store(f, [f.warm, f.tmp / 'warm-u'])
-        proc = subprocess.run(DELEGATED + [f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
+        proc = subprocess.run(delegated_scope([f.bs, 'daemon', '-config', f.p.config]), env=dict(os.environ, BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=step),
                               capture_output=True, text=True, timeout=60)
         assert proc.returncode == -9, (step, proc.returncode, proc.stderr[-300:])
         restart_daemon(f)
@@ -13475,6 +13592,7 @@ def _alive(pid):
 
 
 @scenario
+@memory_max('64G')  # measured: up to 18 concurrent landings x Q x 1 GiB default booked = 36 GiB; at 8G and 40G refused
 def handover_activation(tmp):
     """I1: activating a release hands the control socket over. 20 landings/execs in flight on the old daemon all
     finish with their own outcome; clients that connect during the handover are served by the new daemon; the old
@@ -14626,27 +14744,77 @@ def spaceloop_outside_writer(tmp):
 @scenario
 def spaceloop_job_bound(tmp):
     """B3 (a): an exec runs in its own cgroup with memory.max = Q x reservation; writing past it ends the exec with
-    "exceeded its space reservation N", and the filesystem does not fill."""
+    "exceeded its memory limit N" and is counted, and the filesystem does not fill. The next reservation is what the
+    killed job wrote, but never more than landing.max_reservation_bytes (nor 25 % of MemTotal)."""
     fs = SmallFS(tmp, '600m')
     try:
         f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
         before = fs.free()
         r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'cat /proc/self/cgroup >&2; head -c 400M /dev/zero > big')
-        assert r.returncode == 137 and f'exceeded its space reservation {128 << 20}' in r.stderr and f'memory.max={256 << 20}' in r.stderr, \
+        assert r.returncode == 137 and f'exceeded its memory limit {256 << 20} (memory.max of its cgroup, 2 x its reservation {128 << 20}' in r.stderr, \
             (r.returncode, r.stderr[-800:])
         assert re.search(r'/job-[0-9]+-[0-9]+$', r.stderr, re.M), r.stderr[-800:]
         wait_for(lambda: fs.free() > before - (16 << 20), f'free {fs.free()} stayed below {before}: the bound let it write', 15)
         print(f'PASS: {r.stderr.strip().splitlines()[-1][-300:]}', flush=True)
         # Not retried; the next exec reserves what the killed one had written (more than its 128 MiB), so it gets Q x that.
-        killed = audit_lines(f, 'client request exceeded its space reservation')[-1]
+        killed = audit_lines(f, 'client request exceeded its memory limit')[-1]
         assert killed['oom_kills'] > 0 and killed['written'] > 128 << 20, killed
         good(f.d.client('exec', '-project', 'p', '--', 'true'))
         limit = audit_lines(f, 'client request finished')[-1]['memory_max']
         assert limit == 2 * killed['written'], (limit, killed)
         print(f'PASS: killed after writing {killed["written"]} bytes ({killed["oom_kills"]} OOM kills); the next exec ran with memory.max={limit}', flush=True)
+        # The same on a project with landing.max_reservation_bytes: the ratchet stops at the cap.
+        f.io('c').mkdir(parents=True, exist_ok=True)
+        src = f.source('c')
+        file, _ = f.yml('c', limits=f'  max_reservation_bytes: {160 << 20}\n')
+        good(f.d.client('up', '-f', str(file), '--source', str(src)))
+        r = f.d.client('exec', '-project', 'c', '--', 'sh', '-ec', 'head -c 400M /dev/zero > big')
+        assert r.returncode == 137 and f'exceeded its memory limit {256 << 20}' in r.stderr, (r.returncode, r.stderr[-800:])
+        killed = audit_lines(f, 'client request exceeded its memory limit')[-1]
+        assert killed['written'] > 160 << 20, killed
+        good(f.d.client('exec', '-project', 'c', '--', 'true'))
+        limit = audit_lines(f, 'client request finished')[-1]['memory_max']
+        assert limit == 2 * (160 << 20), (limit, killed)
+        wait_for(lambda: f.p.status()['space'].get('jobs_exceeded_memory_limit') == 2, 'jobs_exceeded_memory_limit != 2', 15)
+        status = f.p.status()
+        assert status.get('memory_limit_bytes', 0) > 0 and status.get('memory_current_bytes', 0) > 0, status.get('space')
+        print(f'PASS: landing.max_reservation_bytes={160 << 20}: after a kill at {256 << 20} written={killed["written"]}, the next exec ran with memory.max={limit}; '
+              f'status counts 2 jobs over their limit and shows memory_limit_bytes={status["memory_limit_bytes"]} memory_current_bytes={status["memory_current_bytes"]}', flush=True)
         f.d.stop()
     finally:
         fs.umount()
+
+
+@scenario
+@memory_max('512M')
+def memory_runaway_capped(tmp):
+    """Incident 2026-12-09: a daemon that allocates in a loop dies at the harness's MemoryMax; the harness names the
+    scenario and the limit as a setup error; its RSS and the host's MemAvailable never move by more than the limit."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    f.d.stop()
+    limit = 512 << 20
+    available = lambda: int(next(l for l in open('/proc/meminfo') if l.startswith('MemAvailable:')).split()[1]) << 10
+    before, lowest, peak = available(), available(), 0
+    f.d = Daemon(f.p, f.bs, env={'BUILD_SNAPSHOTTER_TEST_ALLOCATE': str(4 << 30)})
+    deadline = time.monotonic() + 60
+    while f.d.proc.poll() is None and time.monotonic() < deadline:
+        lowest = min(lowest, available())
+        try:
+            peak = max(peak, int(next(l for l in open(f'/proc/{f.d.proc.pid}/status') if l.startswith('VmRSS:')).split()[1]) << 10)
+        except (OSError, StopIteration):
+            pass
+        if 'test allocation done' in f.d.err.read_text():
+            break
+        time.sleep(0.05)
+    code = f.d.proc.poll()
+    error = memory_setup_error('memory_runaway_capped')
+    assert code == -9, f'the daemon allocating 4 GiB was not killed at MemoryMax={MEMORY_MAX}: exit {code}, peak RSS {peak}'
+    assert error and 'memory_runaway_capped' in error and 'MemoryMax=512M' in error, error
+    assert peak <= limit, f'peak RSS {peak} above the limit {limit}'
+    # Other processes on the host move MemAvailable too: allowed 1 GiB of noise beside the limit (4 GiB uncapped).
+    assert before - lowest <= limit + (1 << 30), f'MemAvailable fell by {before - lowest} (limit {limit})'
+    print(f'PASS: a daemon allocating 4 GiB died by SIGKILL at MemoryMax=512M (peak RSS {peak}, MemAvailable fell by '
+          f'{max(0, before - lowest)}); the harness reports: {error}', flush=True)
 
 
 @scenario
@@ -14659,7 +14827,7 @@ def spaceloop_read_only(tmp):
         script = 'find /usr/lib /usr/share -xdev -type f -size +64k -print0 2>/dev/null | head -z -n 1500 | xargs -0 cat > /dev/null 2>&1 || true'
         for run in range(3):
             r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', script)
-            assert r.returncode == 0 and 'exceeded its space reservation' not in r.stderr, (run, r.returncode, r.stderr[-600:])
+            assert r.returncode == 0 and 'exceeded its memory limit' not in r.stderr, (run, r.returncode, r.stderr[-600:])
         done = audit_lines(f, 'client request finished')[-3:]
         written = [d['written'] for d in done]
         assert all(w < 128 << 20 for w in written), written
@@ -14845,7 +15013,7 @@ def review_b9_git_fsync(tmp):
         # The daemon needs a delegated cgroup of its own (B3): strace stays in
         # the outer scope, the daemon moves into a scope of its own.
         wrapper.write_text(f'#!/bin/sh\nexec strace -f -ff -qq -s 4096 -e trace=execve,fsync,fdatasync -o {traces}/t '
-                           f'{" ".join(DELEGATED)} {f.bs} "$@"\n')
+                           f'{shlex.join(delegated_scope([f.bs]))} "$@"\n')
         wrapper.chmod(0o755)
         f.d = Daemon(f.p, wrapper)
         f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
@@ -15099,6 +15267,9 @@ for fn in selected:
     if True:
         started = time.monotonic()
         os.umask(HARNESS_UMASK)
+        MEMORY_MAX = getattr(fn, 'memory_max', None) or os.environ.get('BS_TEST_MEMORY_MAX', '8G')
+        if HARNESS_TREE is not None:
+            limit_cgroup(HARNESS_TREE / 'harness')
         try:
             fn(tmp)
         except Exception:
@@ -15116,6 +15287,11 @@ for fn in selected:
                     server.terminate()
                     server.wait()
             servers.clear()
+            oom = memory_setup_error(fn.__name__)
+            if oom:
+                print(oom, flush=True)
+                if fn.__name__ not in failed:
+                    failed.append(fn.__name__)
             # What the scenario's own teardown left mounted: a leak (B6).
             leaked = fixture_guard.mounts_under(tmp)
             if leaked:
