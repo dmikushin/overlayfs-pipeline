@@ -35,6 +35,7 @@ import subprocess
 import sys
 
 import folder_safepath as safepath
+from folder_rechain import missing_reachable, view_ref, view_refs, view_reflog, waiting_reason
 
 BUSY = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
 
@@ -226,6 +227,17 @@ def main():
 
 def gitstate(o, view, ref, shadow_objs, work, parents, roles, edits, alternates):
     top = Repo(o, o.git_dir, view, alternates, view)
+    # Ruling F8: every object the state names must be in the service's repositories (the view's own
+    # objects borrow only from the shadow repository and the canonical objects); otherwise the folder
+    # waits for its next request, whose pack delivers them. Read from the view's files: git skips a ref
+    # whose object is missing.
+    tips = ([view_ref(o.git_dir, "HEAD"), view_ref(o.git_dir, "refs/stash")] + view_reflog(o.git_dir, "refs/stash")
+            + view_reflog(o.git_dir, "HEAD") + list(view_refs(o.git_dir, ["refs/heads", "refs/tags", "refs/notes"]).values()))
+    gone = missing_reachable(top.safe, top.env, tips, o.published)
+    if gone:
+        print(json.dumps({"waiting": waiting_reason("objects of HEAD, its reflog, the branches, tags, notes or stash (%s)"
+                                                    % ", ".join(gone[:3]))}))
+        return
     head = top.rev("HEAD^{commit}")
     for oid in top.stash():
         parents.append(oid)
@@ -280,6 +292,13 @@ def gitstate(o, view, ref, shadow_objs, work, parents, roles, edits, alternates)
                 work.append("the submodule %s is checked out but its repository is not in the folder's" % rel)
                 continue
             sub = Repo(o, gd, wt, [os.path.join(gd, "objects")] + alternates, view)
+            # A submodule's objects come only from the lowers' copies and the shadow repository (ruling
+            # F8; the channel's pack carries the folder repository's objects, not a submodule's): a
+            # submodule commit the service has not got counts as work, it is not read in place.
+            sgone = missing_reachable(sub.safe, sub.env, [view_ref(gd, "HEAD")], "")
+            if sgone:
+                work.append("the submodule %s has commits the service has not received (%s)" % (rel, ", ".join(sgone[:3])))
+                continue
             shead = sub.rev("HEAD^{commit}")
             if shead != gitlink:
                 work.append("the submodule %s is at %s, not at its recorded %s" % (rel, shead[:12] or "no commit", gitlink[:12]))

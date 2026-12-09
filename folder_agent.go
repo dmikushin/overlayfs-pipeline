@@ -324,7 +324,7 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string, clientPack *os.
 		if view == "" {
 			view = filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-"+newID()[:12]+".git")
 		}
-		if _, err := buildFolderGitViewAt(r, view, false); err != nil {
+		if _, err := buildFolderGitViewAt(r, view); err != nil {
 			return agentRefusal(id, "%s: build the request's git view: %v", op, err)
 		}
 		if clientPack == nil {
@@ -333,6 +333,13 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string, clientPack *os.
 		if err := importClientPack(r, view, clientPack); err != nil {
 			return agentRefusal(id, "%s: the client's pack of commit %s: %v", op, oid, err)
 		}
+		// Ruling F8: what the pack delivered is the service's from now on
+		// (the jobs read objects only from service-owned repositories), and
+		// the jobs that waited for it run.
+		if err := keepClientPack(r, view); err != nil {
+			return agentRefusal(id, "%s: keep the client's pack: %v", op, err)
+		}
+		deliveredToWaiting(cfg, r)
 		if _, err := serviceGitOutput(r, view, "cat-file", "-e", oid+"^{commit}"); err != nil {
 			return agentRefusal(id, "%s: commit %s is not in this folder's repository", op, oid)
 		}
@@ -720,12 +727,15 @@ func agentClient(ctx context.Context, args []string) error {
 	// The commit's objects as a pack made here, inside the sandbox: only what
 	// the folder's repository holds itself (--local leaves out what it
 	// borrows from the canonical objects); the engine imports it with
-	// index-pack --strict and never reads this repository's objects.
+	// index-pack --strict and never reads this repository's objects. With
+	// the commit go the objects of every ref, the reflogs and the index
+	// (ruling F8): the engine's background jobs (shadow, gitstate, rechain)
+	// read the folder's git state from these deliveries only.
 	rd, w, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	cmd := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--local", "-q")
+	cmd := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--local", "--all", "--reflog", "--indexed-objects", "-q")
 	cmd.Stdin = strings.NewReader(args[1] + "\n")
 	cmd.Stdout, cmd.Stderr = w, os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -743,3 +753,100 @@ func agentClient(ctx context.Context, args []string) error {
 }
 
 const agentEnv = "BUILD_SNAPSHOTTER_AGENT"
+
+// deliveredMarker: a file in the shadow repository a delivered pack touches
+// (folderStamp notes it, so a shadow waiting for objects is retried).
+const deliveredMarker = "overlayfs-pipeline-delivered"
+
+// lockShadowObjects takes the shadow repository's objects lock (a request
+// adding a delivered pack, the shadow job collecting).
+func lockShadowObjects(repo string) (*os.File, error) {
+	f, err := os.OpenFile(repo+".objects-lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// keepClientPack moves the packs index-pack --strict wrote into the request's
+// VIEW into the folder's shadow repository (service-owned, outside every
+// sandbox; ruling F8): the background jobs read the client's objects from
+// there and never from the client's object store. The packs were checked
+// object by object by index-pack --strict; their size is bounded by the
+// folder's cap per request, and the shadow job's collection keeps only what
+// the folder's state reaches (gcShadowRepo).
+func keepClientPack(r *folderRecord, view string) error {
+	repo := r.shadowRepo()
+	if err := ensureShadowRepo(r); err != nil {
+		return err
+	}
+	lock, err := lockShadowObjects(repo)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	packs, err := filepath.Glob(filepath.Join(view, "objects", "pack", "pack-*.pack"))
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(repo, "objects", "pack")
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return err
+	}
+	for _, pack := range packs {
+		base := strings.TrimSuffix(pack, ".pack")
+		// The index last: git uses a pack once its .idx exists.
+		for _, ext := range []string{".pack", ".rev", ".idx"} {
+			src := base + ext
+			if !fileExists(src) {
+				continue
+			}
+			target := filepath.Join(dst, filepath.Base(src))
+			if fileExists(target) {
+				continue
+			}
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return err
+			}
+			if err := writeAtomic(target, data); err != nil {
+				return err
+			}
+		}
+	}
+	now := time.Now()
+	marker := filepath.Join(repo, deliveredMarker)
+	if err := os.WriteFile(marker, []byte(now.UTC().Format(time.RFC3339Nano)+"\n"), 0600); err != nil {
+		return err
+	}
+	return nil
+}
+
+// deliveredToWaiting runs, after a pack was delivered, the jobs of folder R
+// that waited for objects (ruling F8): a deferred rechain is performed now,
+// inside this request (`folder -op rechain`, as the service, which takes the
+// folder's lock), and a waiting shadow is retried by the folder pass (the
+// delivered marker moved the folder's stamp).
+func deliveredToWaiting(cfg *Config, r *folderRecord) {
+	if r.WaitingRechain != nil {
+		self, err := os.Executable()
+		if err == nil {
+			cmd := sessionCommand(self, "folder", "-config", cfg.path, "-op", "rechain", "-id", r.ID, "-base", r.WaitingRechain.Base)
+			cmd.Env = scrubEnv(os.Environ())
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				logger.Warn("folder: the deferred rechain failed inside the request; it stays deferred", "folder", r.ID,
+					"base", r.WaitingRechain.Base, "error", err, "output", tail(strings.TrimSpace(string(out)), 2000))
+			} else {
+				logger.Info("folder: the deferred rechain was performed inside the request", "folder", r.ID, "base", r.WaitingRechain.Base)
+			}
+		}
+	}
+	if r.Waiting != nil {
+		kickFolderPass()
+	}
+}

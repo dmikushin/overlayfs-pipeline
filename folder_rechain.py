@@ -128,6 +128,125 @@ def index_and_tree(o, env, safe):
     return i_tree, w_tree
 
 
+def _oid(v):
+    v = v.strip()
+    return v if len(v) in (40, 64) and all(c in "0123456789abcdef" for c in v) else ""
+
+
+def view_ref(git_dir, name):
+    """The oid the ref NAME (HEAD, refs/...) of the git view names, read from its files (loose, then
+    packed-refs), "" when it does not resolve. No git: git skips a ref whose object is missing."""
+    for _ in range(5):
+        try:
+            with open(os.path.join(git_dir, name)) as f:
+                v = f.read().strip()
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            break
+        if v.startswith("ref: "):
+            name = v[5:]
+            continue
+        return _oid(v)
+    try:
+        with open(os.path.join(git_dir, "packed-refs")) as f:
+            for l in f:
+                parts = l.split()
+                if len(parts) == 2 and parts[1] == name:
+                    return _oid(parts[0])
+    except FileNotFoundError:
+        pass
+    return ""
+
+
+def view_refs(git_dir, prefixes):
+    """{refname: oid} of the git view's refs below PREFIXES (loose files and packed-refs)."""
+    refs = {}
+    try:
+        with open(os.path.join(git_dir, "packed-refs")) as f:
+            for l in f:
+                parts = l.split()
+                if len(parts) == 2 and _oid(parts[0]) and parts[1].startswith(tuple(p + "/" for p in prefixes)):
+                    refs[parts[1]] = parts[0]
+    except FileNotFoundError:
+        pass
+    for p in prefixes:
+        for root, _, files in os.walk(os.path.join(git_dir, p)):
+            for fn in files:
+                full = os.path.join(root, fn)
+                oid = view_ref(git_dir, os.path.relpath(full, git_dir))
+                if oid:
+                    refs[os.path.relpath(full, git_dir)] = oid
+    return refs
+
+
+def view_reflog(git_dir, name):
+    """The new-value oids of the reflog of NAME (logs/<name>) of the git view, oldest first."""
+    try:
+        with open(os.path.join(git_dir, "logs", name)) as f:
+            return [x for x in (_oid(l.split(" ", 2)[1]) for l in f if len(l.split(" ", 2)) > 2) if x]
+    except FileNotFoundError:
+        return []
+
+
+def missing_objects(safe, env, oids):
+    """The OIDS the repositories of ENV (its object directory and alternates) do not have."""
+    oids = [x for x in dict.fromkeys(oids) if x]
+    if not oids:
+        return []
+    p = run(safe + ["cat-file", "--batch-check"], env=env, inp=("\n".join(oids) + "\n").encode(), check=False)
+    return [l.split()[0] for l in p.stdout.decode().split("\n") if l.endswith(" missing")]
+
+
+def missing_reachable(safe, env, tips, published):
+    """The objects TIPS reach (the published line left out) that ENV's repositories do not have."""
+    if missing_objects(safe, env, tips):
+        return missing_objects(safe, env, tips)
+    p = run(safe + ["rev-list", "--objects", "--missing=print", "--stdin"], env=env,
+            inp=("\n".join(list(dict.fromkeys(t for t in tips if t)) + (["^" + published] if published else [])) + "\n").encode(), check=False)
+    if p.returncode != 0:
+        return ["(rev-list: %s)" % p.stderr.decode(errors="replace").strip()[-200:]]
+    return [l[1:] for l in p.stdout.decode().split("\n") if l.startswith("?")]
+
+
+def recover_index_blobs(safe, env, view, index_file):
+    """Ruling F8: the blobs of the index (INDEX_FILE) the service does not have, recovered from the
+    folder's tree where the file the view shows (read without following a link: folder_safepath) still
+    hashes to the index's blob; written into ENV's object directory. Returns the paths still missing."""
+    ienv = dict(env, GIT_INDEX_FILE=index_file) if index_file else env
+    need = {}
+    for l in run(safe + ["ls-files", "-s", "-z"], env=ienv).stdout.decode(errors="surrogateescape").split("\0"):
+        if "\t" in l:
+            meta, path = l.split("\t", 1)
+            mode, oid = meta.split()[:2]
+            if mode != "160000":
+                need.setdefault(oid, (mode, path))
+    still = []
+    for oid in missing_objects(safe, env, list(need)):
+        mode, path = need[oid]
+        data = None
+        if mode == "120000":
+            st_ = safepath.lstat(view, path)
+            if st_ is not None and stat.S_ISLNK(st_.st_mode):
+                fd, name = safepath.open_parent(view, path)
+                try:
+                    data = os.fsencode(os.readlink(name, dir_fd=fd))
+                finally:
+                    os.close(fd)
+        else:
+            data = safepath.read_file(view, path)
+        if data is not None:
+            got = run(safe + ["hash-object", "-w", "--no-filters", "--stdin"], env=env, inp=data).stdout.decode().strip()
+            if got == oid:
+                continue
+        still.append(path)
+    return still
+
+
+def waiting_reason(what):
+    return ("%s: not in the service's repositories (the shadow repository, the canonical objects); the engine does "
+            "not read the client's object store, so the folder waits for its next request, whose pack delivers them "
+            "(ruling F8)" % what)
+
+
 SHADOW_SUBJECT = "overlayfs-pipeline folder shadow"
 
 
@@ -227,6 +346,12 @@ def take_shadow(o, alternates, base_env, safe):
     g = lambda *args, **kw: run(safe_v + list(args), env=env, **kw)
     run([o.fov, "-o", "lowerdir=%s" % masked_lowers(o, o.old_lowers), view])
     try:
+        refs = view_refs(o.git_dir, ["refs/heads", "refs/tags"])
+        gone = missing_reachable(safe_v, env, [view_ref(o.git_dir, "HEAD")] + list(refs.values()), o.published)
+        if not gone:
+            gone = ["index entries " + ", ".join(p[:3]) for p in [recover_index_blobs(safe_v, env, view, "")] if p]
+        if gone:
+            return {"mode": "shadow", "waiting": waiting_reason("objects of HEAD, the branches, tags or index (%s)" % ", ".join(gone[:3]))}
         head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
         head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
         i_tree, w_tree = index_and_tree(o, env, safe_v)
@@ -292,6 +417,11 @@ def take_shadow(o, alternates, base_env, safe):
     return report
 
 
+class Waiting(Exception):
+    """A job needs objects the service does not have (ruling F8): nothing was changed; the folder waits
+    for its next request."""
+
+
 def kill_point(o, point):
     """Test builds only: Go passes --kill-at from BUILD_SNAPSHOTTER_TEST_KILL_AT (journal-points,
     family folder-rechain); the job dies here as a SIGKILL would end it."""
@@ -342,6 +472,11 @@ def plan(o, alternates, base_env, safe, plan_dir):
             head, i_tree, w_tree = s["head"], s["index_tree"], s["w_tree"]
             head_tree = g("rev-parse", head + "^{tree}").stdout.decode().strip()
         else:
+            gone = missing_reachable(safe, env, [view_ref(o.git_dir, "HEAD")], o.old_base or o.new_base)
+            if not gone and o.mode == "rechain":
+                gone = ["index entries " + ", ".join(q[:3]) for q in [recover_index_blobs(safe, env, view, "")] if q]
+            if gone:
+                raise Waiting(waiting_reason("objects of HEAD or the index (%s)" % ", ".join(gone[:3])))
             head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
             head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
         p = {"mode": o.mode, "head_before": head, "base": o.new_base}
@@ -557,6 +692,11 @@ def main():
     else:
         try:
             p = plan(o, alternates, base_env, safe, o.plan)
+        except Waiting as w:
+            shutil.rmtree(o.plan + ".tmp", ignore_errors=True)
+            shutil.rmtree(o.scratch, ignore_errors=True)
+            print(json.dumps({"mode": o.mode, "waiting": str(w)}, indent=1))
+            return
         except safepath.Refused as e:
             sys.stderr.write("folder_rechain: %s; a service-side write never follows a link the client placed (ruling F1)\n" % e)
             sys.exit(2)

@@ -18,16 +18,18 @@ package main
 // the same for every submodule under modules/), read with every path
 // component opened without following a symlink (openat2
 // RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS). Its config is the engine's template,
-// it has no hooks and no commondir, and its objects/info/alternates names the
-// repository's objects directory: object files are data, and the
-// repository's own objects/info/alternates is protected by the git mount
-// (folderGitProtect). What a job changed (HEAD, the index, new objects) is
-// written back into the repository the same way, never through a symlink.
-//
-// The agent channel's requests (land, measure, explain OID) build a view of
-// their own without that alternates entry: the commit's objects are the pack
-// the client made in its sandbox, imported with index-pack --strict
-// (folder_agent.go importClientPack).
+// it has no hooks and no commondir, and it borrows no object from the
+// repository the client writes (ruling F8): its objects/info/alternates names
+// the folder's shadow repository (service-owned; its own alternates name the
+// canonical objects), which holds every object the engine took from the
+// client: the packs the client delivered over the folder's channel
+// (importClientPack, kept by keepClientPack) and what the shadows recorded. A
+// submodule's view borrows from the lower layers' .git/modules/<path>/objects
+// (the snapshots' service-owned copies) and the shadow repository. A job that
+// needs an object none of them has marks the folder waiting for its next
+// request (folderWaiting) instead of reading the client's object store. What a
+// job changed (HEAD, the index, new objects) is written back into the
+// repository, never through a symlink.
 
 import (
 	"bytes"
@@ -54,7 +56,17 @@ var folderGitProtect = []string{
 	"modules/**/config", "modules/**/config.worktree", "modules/**/commondir", "modules/**/hooks",
 	"modules/**/worktrees", "modules/**/info/grafts", "modules/**/objects/info/alternates",
 	"modules/**/objects/info/http-alternates", "modules/**/objects/info/grafts",
+	// No symlink and no prepared directory at objects/<xx> or objects/pack
+	// (the guard name below them is never used, so every directory there is
+	// "on the way" to a protected path, and the fork refuses a symlink or a
+	// renamed directory on the way; mkdir and files stay free, as git needs).
+	// The review measured `ln -s <another folder>/objects/ab objects/ab`
+	// allowed, and git reading another folder's secret through it.
+	"objects/*/" + objectsLinkGuard, "modules/**/objects/*/" + objectsLinkGuard,
 }
+
+// objectsLinkGuard: a name below objects/<dir> that no git ever creates.
+const objectsLinkGuard = ".overlayfs-pipeline-no-link"
 
 func (r *folderRecord) gitView() string {
 	return filepath.Join(filepath.Dir(filepath.Dir(r.Repo)), "gitviews", r.ID+".git")
@@ -158,8 +170,9 @@ func copyStateDir(root string, rootfd int, rel, dst string) error {
 
 // copyRepoState copies the state of the repository directory REL (the root
 // "" or a module's modules/<path>) into DST/REL, writes the engine's config
-// and (CLIENTOBJECTS) an alternates file naming the source's objects.
-func copyRepoState(root string, rootfd int, rel, dst, emptyHooks string, clientObjects bool) error {
+// and an alternates file naming ALTERNATES (service-owned object directories
+// only; none when empty).
+func copyRepoState(root string, rootfd int, rel, dst, emptyHooks string, alternates []string) error {
 	if err := os.MkdirAll(filepath.Join(dst, rel, "objects", "info"), 0700); err != nil {
 		return err
 	}
@@ -213,11 +226,10 @@ func copyRepoState(root string, rootfd int, rel, dst, emptyHooks string, clientO
 	if err := os.WriteFile(filepath.Join(dst, rel, "config"), folderRepoConfig(emptyHooks), 0600); err != nil {
 		return err
 	}
-	if !clientObjects {
+	if len(alternates) == 0 {
 		return nil
 	}
-	alt := filepath.Join(root, rel, "objects") + "\n"
-	return os.WriteFile(filepath.Join(dst, rel, "objects", "info", "alternates"), []byte(alt), 0600)
+	return os.WriteFile(filepath.Join(dst, rel, "objects", "info", "alternates"), []byte(strings.Join(alternates, "\n")+"\n"), 0600)
 }
 
 func orDot(rel string) string {
@@ -274,17 +286,20 @@ func moduleDirs(root string, rootfd int, rel string) ([]string, error) {
 // buildFolderGitView rebuilds the folder's git view from its repository and
 // returns its path.
 func buildFolderGitView(r *folderRecord) (string, error) {
-	return buildFolderGitViewAt(r, r.gitView(), true)
+	return buildFolderGitViewAt(r, r.gitView())
 }
 
 // buildFolderGitViewAt builds a git view of the folder's repository at VIEW
 // (a service-owned path: the jobs' r.gitView(), or a request's own view, so
-// that a request running beside a job never shares the job's directory).
-// With CLIENTOBJECTS the view's alternates name the repository's objects (the
-// jobs); without, the view borrows nothing from the repository and holds only
-// what the engine imported into it (the agent channel's requests: the
-// client's pack, importClientPack).
-func buildFolderGitViewAt(r *folderRecord, view string, clientObjects bool) (string, error) {
+// that a request running beside a job never shares the job's directory). Its
+// objects come from service-owned directories only (ruling F8): the shadow
+// repository (created here when the folder has none yet) and, for a
+// submodule, the lowers' copies of its repository.
+func buildFolderGitViewAt(r *folderRecord, view string) (string, error) {
+	if err := ensureShadowRepo(r); err != nil {
+		return "", err
+	}
+	shadowObjs := filepath.Join(r.shadowRepo(), "objects")
 	if err := os.MkdirAll(filepath.Dir(view), 0700); err != nil {
 		return "", err
 	}
@@ -296,7 +311,7 @@ func buildFolderGitViewAt(r *folderRecord, view string, clientObjects bool) (str
 		return "", fmt.Errorf("folder %s: open its repository %s: %w", r.ID, r.Repo, err)
 	}
 	defer unix.Close(rootfd)
-	if err := copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, clientObjects); err != nil {
+	if err := copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs}); err != nil {
 		return "", err
 	}
 	mods, err := moduleDirs(r.Repo, rootfd, "")
@@ -304,7 +319,7 @@ func buildFolderGitViewAt(r *folderRecord, view string, clientObjects bool) (str
 		return "", err
 	}
 	for _, m := range mods {
-		if err := copyRepoState(r.Repo, rootfd, m, view, r.EmptyHooks, clientObjects); err != nil {
+		if err := copyRepoState(r.Repo, rootfd, m, view, r.EmptyHooks, append(lowerModuleObjects(r.Lowers, m), shadowObjs)); err != nil {
 			return "", err
 		}
 	}
@@ -467,4 +482,55 @@ func folderRepoHead(repo string) string {
 		}
 	}
 	return ""
+}
+
+// lowerModuleObjects: the objects directories of the submodule repository
+// REL (modules/<path>) in the lower layers, top first: the snapshots'
+// service-owned copies of what the published line holds of it (a landed
+// layer holds only what that landing changed, hence every layer). A layer
+// where the directory is a symlink is left out.
+func lowerModuleObjects(lowers []string, rel string) []string {
+	var out []string
+	for _, l := range lowers {
+		dir := filepath.Join(l, ".git", rel, "objects")
+		fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_SYMLINKS})
+		if err != nil {
+			continue
+		}
+		unix.Close(fd)
+		out = append(out, dir)
+	}
+	return out
+}
+
+// ensureShadowRepo creates the folder's shadow repository when it has none:
+// bare, its alternates naming the canonical objects, gc.auto = 0 (only the
+// shadow job collects it), 0700; built at <repo>.tmp and renamed into place
+// (folder_rechain.py ensure_shadow_repo does the same for a script run alone).
+func ensureShadowRepo(r *folderRecord) error {
+	repo := r.shadowRepo()
+	if fileExists(repo) {
+		return nil
+	}
+	tmp := repo + ".tmp"
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(repo), 0700); err != nil {
+		return err
+	}
+	if _, err := shadowGitRun(tmp, "init", "-q", "--bare", tmp); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "objects", "info", "alternates"), []byte(filepath.Join(r.Canonical, "objects")+"\n"), 0600); err != nil {
+		return err
+	}
+	if _, err := shadowGitRun(tmp, "config", "gc.auto", "0"); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0700); err != nil {
+		return err
+	}
+	return os.Rename(tmp, repo)
 }

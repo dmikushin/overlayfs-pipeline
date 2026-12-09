@@ -61,13 +61,63 @@ func TestFolderGitViewCopiesStateNotConfig(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(view, "commondir")); err == nil {
 		t.Errorf("view has the client's commondir")
 	}
+	// Ruling F8: the view borrows objects only from service-owned
+	// repositories (the shadow repository; for a module, the lowers' copies
+	// too), never from the repository the client writes.
 	alt, _ := os.ReadFile(filepath.Join(view, "objects", "info", "alternates"))
-	if string(alt) != filepath.Join(r.Repo, "objects")+"\n" {
+	if string(alt) != filepath.Join(r.shadowRepo(), "objects")+"\n" {
 		t.Errorf("view alternates = %q", alt)
 	}
 	alt, _ = os.ReadFile(filepath.Join(view, "modules", "sub", "objects", "info", "alternates"))
-	if string(alt) != filepath.Join(r.Repo, "modules", "sub", "objects")+"\n" {
+	if string(alt) != filepath.Join(r.shadowRepo(), "objects")+"\n" {
 		t.Errorf("view module alternates = %q", alt)
+	}
+}
+
+// TestFolderJobViewReadsNoClientObjects: the review's objects-symlink race,
+// second half (N6): the client links a loose-object directory of its
+// repository to another folder's (objects/ab -> <other>/objects/ab); a job's
+// git on the view must not reach that object. On folder-all4 the view's
+// alternates named the client's objects directory and git printed the other
+// folder's secret.
+func TestFolderJobViewReadsNoClientObjects(t *testing.T) {
+	r, d := gitViewFixture(t)
+	other := filepath.Join(d, "other.git")
+	run := func(dir string, stdin string, args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Env = append(os.Environ(), "GIT_DIR="+dir, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		cmd.Stdin = strings.NewReader(stdin)
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	if _, err := run(other, "", "init", "-q", "--bare", other); err != nil {
+		t.Fatal(err)
+	}
+	oid, err := run(other, "OTHER FOLDER SECRET\n", "hash-object", "-w", "--stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "objects", oid[:2]), filepath.Join(r.Repo, "objects", oid[:2])); err != nil {
+		t.Fatal(err)
+	}
+	// The shape is real: a repository borrowing the client's objects
+	// directory (what the jobs' view did on folder-all4) reads the object.
+	probe := filepath.Join(d, "probe.git")
+	if _, err := run(probe, "", "init", "-q", "--bare", probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(probe, "objects", "info", "alternates"), []byte(filepath.Join(r.Repo, "objects")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := run(probe, "", "cat-file", "-p", oid); err != nil || got != "OTHER FOLDER SECRET" {
+		t.Fatalf("fixture: borrowing the client's objects does not see the linked object: %q %v", got, err)
+	}
+	view, err := buildFolderGitView(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := serviceGitOutput(r, view, "cat-file", "-p", oid); err == nil {
+		t.Fatalf("a job's git on the view read the client's linked object: %q", got)
 	}
 }
 

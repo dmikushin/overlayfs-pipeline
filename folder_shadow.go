@@ -150,6 +150,9 @@ func folderStamp(r *folderRecord) int64 {
 	for _, name := range []string{"HEAD", "index", "packed-refs"} {
 		note(filepath.Join(r.Repo, name))
 	}
+	// A pack the client delivered over the channel (keepClientPack): a job
+	// waiting for objects (ruling F8) is retried.
+	note(filepath.Join(r.shadowRepo(), deliveredMarker))
 	walk(filepath.Join(r.Repo, "refs"))
 	return newest
 }
@@ -207,6 +210,20 @@ func takeFolderShadow(cfg *Config, r *folderRecord) (map[string]any, error) {
 		return nil, fmt.Errorf("folder %s: shadow refused: %s; the folder is not reapable until a shadow fits", r.ID, r.ShadowRefused.Reason)
 	}
 	r.ShadowRefused = nil
+	if why, _ := report["waiting"].(string); why != "" {
+		// Ruling F8: the state names objects the service does not have; the
+		// last shadow stays, the folder waits for its next request.
+		if r.Waiting == nil || r.Waiting.Reason != why {
+			logger.Warn("folder shadow waits for the folder's next request: objects the client has not delivered", "folder", r.ID,
+				"project", r.Project, "owner_uid", r.OwnerUID, "reason", why)
+		}
+		r.Waiting = &folderWaiting{At: time.Now().UTC().Format(time.RFC3339), Reason: why, Stamp: stamp}
+		if err := saveFolder(cfg, r); err != nil {
+			return nil, err
+		}
+		return report, nil
+	}
+	r.Waiting = nil
 	commit, _ := report["commit"].(string)
 	taken, _ := report["taken"].(string)
 	clean, _ := report["clean"].(bool)
@@ -247,6 +264,10 @@ func folderShadowCommand(ctx context.Context, cfg *Config, id string, asJSON boo
 	}
 	if asJSON {
 		return json.NewEncoder(os.Stdout).Encode(report)
+	}
+	if r.Waiting != nil {
+		fmt.Fprintf(os.Stdout, "%s\twaiting\t%s\n", id, r.Waiting.Reason)
+		return nil
 	}
 	fmt.Fprintf(os.Stdout, "%s\tshadow=%s\tclean=%v\tignored_work=%d\n", id, r.Shadow.Commit, r.Shadow.Clean, len(r.Shadow.IgnoredWork))
 	return nil
@@ -480,11 +501,16 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	}
 	entry := map[string]any{"id": id}
 	stamp := folderStamp(r)
-	if r.Shadow == nil || stamp > r.Shadow.Stamp {
+	waiting := r.Waiting != nil && stamp <= r.Waiting.Stamp
+	if (r.Shadow == nil || stamp > r.Shadow.Stamp) && !waiting {
 		if _, err := takeFolderShadow(cfg, r); err != nil {
 			return nil, err
 		}
-		entry["shadow"] = r.Shadow.Commit
+		if r.Waiting != nil {
+			entry["waiting"] = r.Waiting.Reason
+		} else {
+			entry["shadow"] = r.Shadow.Commit
+		}
 	}
 	hours := p.folderIdleReapHours()
 	idle := time.Since(time.Unix(0, stamp)).Hours()
@@ -507,6 +533,15 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 // in the shadow repository (written and fsynced by the job). Otherwise it is
 // mounted again. Either way an audit line says why.
 func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours float64) (string, error) {
+	waitKeep := func() string {
+		keep := "it waits for its next request (ruling F8): " + r.Waiting.Reason
+		logger.Info("folder reaper: idle folder kept", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID,
+			"idle_hours", idle, "idle_reap_hours", hours, "reason", keep)
+		return "kept: " + keep
+	}
+	if r.Waiting != nil && folderStamp(r) <= r.Waiting.Stamp {
+		return waitKeep(), nil
+	}
 	if err := stopFolderMount(cfg, r); err != nil {
 		return "", err
 	}
@@ -516,6 +551,12 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 			err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
 		}
 		return "", err
+	}
+	if r.Waiting != nil {
+		if err := startFolderMount(cfg, r); err != nil {
+			return "", err
+		}
+		return waitKeep(), nil
 	}
 	s := r.Shadow
 	var keep string
@@ -732,10 +773,17 @@ func packCount(repo string) int {
 // (objects of the canonical repository left out), unreachable objects
 // removed. Nothing else writes the repository (the folder's lock is held).
 func gcShadowRepo(repo string) error {
+	// A pack a request delivers meanwhile (keepClientPack) is not collected
+	// half-way: both hold the repository's objects lock.
+	lock, err := lockShadowObjects(repo)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if _, err := shadowGitRun(repo, "-c", "pack.threads=1", "repack", "-a", "-d", "-l", "-q"); err != nil {
 		return err
 	}
-	_, err := shadowGitRun(repo, "prune", "--expire=now")
+	_, err = shadowGitRun(repo, "prune", "--expire=now")
 	return err
 }
 
@@ -762,6 +810,9 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 		return fmt.Errorf("folder %s: folder_rechain.py --mode shadow printed no report: %w: %q", r.ID, err, out.String())
 	}
+	if why, _ := report["waiting"].(string); why != "" {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"waiting": why})
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -780,11 +831,15 @@ func folderShadowJob(r *folderRecord, fov string) error {
 		return fmt.Errorf("folder %s: folder_gitstate.py: %w", r.ID, err)
 	}
 	var gs struct {
-		Work   []string `json:"work"`
-		Commit string   `json:"commit"`
+		Work    []string `json:"work"`
+		Commit  string   `json:"commit"`
+		Waiting string   `json:"waiting"`
 	}
 	if err := json.Unmarshal(gsOut.Bytes(), &gs); err != nil {
 		return fmt.Errorf("folder %s: folder_gitstate.py printed no report: %w: %q", r.ID, err, gsOut.String())
+	}
+	if gs.Waiting != "" {
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"waiting": gs.Waiting})
 	}
 	// "clean" stays the working tree's (index and working tree equal HEAD);
 	// the reaper reads git_work beside it.
