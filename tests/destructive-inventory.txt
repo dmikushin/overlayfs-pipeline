@@ -28,6 +28,8 @@
 # row naming its guard and test; emptyClientPack lost its unlink (O_TMPFILE); sweepRequestViews,
 # sweepDeliveryLeftovers, finishRestore and saveRestoreJournal are new. It found the folders' state directory unswept
 # by sweepAtomicTemps (the rows of saveFolder, saveJournal, saveCreateJournal claimed it) and added it.
+# Slice b6-leaks (slices/b6-leaks/REPORT.md) added folder.go:forgetFolder, folder_shadow.go:removeShadowRepo and
+# worktree.py:Client.expire_adopted, the reclaim rules of the five b6-folder leaks. The signature below predates them.
 # signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists4) 2026-12-09 30f7795357ad
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
@@ -50,6 +52,7 @@ folder.go:folderPrepare	rmtree	idempotent:folder.go:undoCreate (a killed prepare
 folder.go:folderRechain	unlink	journal
 folder.go:folderRemove	rmtree,unlink	journal
 folder.go:folderUnitCommand	rmtree	idempotent:folder.go:recoverOne (the settle job is rollBackRechain's; its journal stays until the rollback ends and recoverOne runs it again; folder_rechain_kill_points at folder-journaled, folder-view, folder-stopped)
+folder.go:forgetFolder	unlink	idempotent:folder_shadow.go:recoverRemove / folder.go:recoverCreate (called at the end of removeFolder, before its journal goes, and of undoCreate, before the create journal goes: a kill leaves the journal and the recovery pass reruns it; absence tolerated; folder_acceptance --only b6life b6life_nothing_left_of_released_folders)
 folder.go:rollBackRechain	gc,unlink	idempotent:folder.go:recoverOne (recoverFolders reruns it for a rechain journal without a plan; folder_rechain_kill_points)
 folder.go:saveCreateJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of the folder create journal)
 folder.go:saveFolder	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/folders/<id>.json)
@@ -75,6 +78,7 @@ folder_repo.go:mergeLayerDir	rmtree	idempotent:folder_repo.go:buildFolderRepo (i
 folder_shadow.go:finishRestore	rmtree,unlink	idempotent:folder_shadow.go:recoverRestore (the restore journal is removed last; folder_restore_kill_points at folder-restore-recorded)
 folder_shadow.go:folderRestoreLost	gc,unlink	journal
 folder_shadow.go:removeFolder	gc,overwrite,rmtree,unlink	journal
+folder_shadow.go:removeShadowRepo	rmtree,unlink	idempotent:folder_shadow.go:recoverRemove (step of removeFolder, family folder-remove: the journal reruns it; absence tolerated; folder_acceptance --only b6life)
 folder_shadow.go:saveRestoreJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic in the state directory)
 gc.go:pruneFlatLocks	unlink	idempotent:gc.go:sweep
 gc.go:pruneLeases	unlink	journal
@@ -185,6 +189,7 @@ worktree.py:Client.drop_import_staging	rmtree	idempotent:worktree.py:Client.swee
 worktree.py:Client.drop_shadow_staging	rmtree	idempotent:worktree.py:Client.sweep_shadow_staging (slice lists3: removes <name>.snap and <name>.tmp-* of a removed name; a kill before or during it leaves staging of a name without a worktree, which every settle sweeps under the name lock)
 worktree.py:Client.drop_trash_entry	rename,rmtree	journal
 worktree.py:Client.empty_trash	unlink	idempotent:worktree.py:Client.expire_trash (slice lists3: trash.refused is removed BEFORE the entries, so a kill at any point leaves no stale record, only whole trash entries (each drop_trash_entry is journaled at trash-expiring) that expiry removes as they age; a trash still full is recorded again by the mount's next refusal via Client.forward_evictions)
+worktree.py:Client.expire_adopted	rmtree,unlink	idempotent:worktree.py:Client.expire_adopted (full reaper; the marker goes last, so a kill midway leaves it and the next pass finishes; review_adopted_expiry)
 worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
 worktree.py:Client.finish_remove	rmtree,unlink,unregister	journal
 worktree.py:Client.forward_evictions	overwrite,unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss; trash.refused is write_json, its temporary swept by Client.sweep_uppers)
