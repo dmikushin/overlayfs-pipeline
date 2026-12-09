@@ -138,7 +138,7 @@ class Env:
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
-                  "-p", "KillMode=control-group", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0", "-E", "GOMEMLIMIT=6GiB",
+                  "-p", "KillMode=control-group", "-E", "GOMEMLIMIT=6GiB",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
         self.wait_socket()
 
