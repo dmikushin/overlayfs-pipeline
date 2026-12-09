@@ -250,7 +250,16 @@ MUTANTS = {
     'wt_import_ignores_holders': ('worktree.py', '            held = self.in_use(wt)\n            if held:\n                raise Refusal(f\'{wt} is in use by {", ".join(held)}; stop it first\')\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, \'detaching\')', "            held = self.in_use(wt)\n            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", ['worktree_import', 'holders_cross_ns']),
     'wt_import_no_restore': ('worktree.py', "            if self.mount_state(wt) == 'absent':\n                self.clear_mountpoint(j, wt)\n                self.mount_legacy(j, wt)", '            pass', ['worktree_import']),
     'wt_import_no_lock_before_swap': ('worktree.py', "            if not self.registration(wt)[1]:\n                self.lock_worktree(wt)\n            self.phase(j, 'detaching')", "            self.phase(j, 'detaching')", ['worktree_import']),
-    'wt_import_no_wait_old_daemon': ('worktree.py', '            self.detach_and_wait(wt, timeout=detach_timeout, journaled=j)', "            subprocess.run(['fusermount3', '-u', '-z', wt])", ['worktree_import']),
+    # wt_import_no_wait_old_daemon REMOVED: the mutation (detach_and_wait -> lazy
+    # fusermount3 -u -z) is equivalent for every reachable setup. detach_and_wait's
+    # pidfd wait only matters when the old daemon outlives the unmount, which needs a
+    # PRIVATE copy of the mount in another namespace; but a private copy whose process
+    # USES the worktree is caught by the in_use check before the detach, and an idle
+    # private/bind copy is torn down with the unmount (verified: worktree_import's new
+    # bind-copy block passes under the mutant). What would have to change in the engine
+    # for it to matter: a private mount copy that survives the unmount of its peer
+    # without any process using it (then a new mount at the same path would be torn
+    # down by the old daemon when it exits).
     'wt_section_unchecked': ('project.go', "\t\tif strings.Count(w.Name, \"{name}\") != 1 ||", "\t\tif false && strings.Count(w.Name, \"{name}\") != 1 ||", ['worktree_project_file']),
     'wt_client_gc_apply': ('daemon.go', 'bools: []string{"legacy-name"}, check: checkWtchainRequest', 'bools: []string{"legacy-name", "apply"}, check: checkWtchainRequest', ['worktree_project_file']),
     'wt_no_extend_after_land': ('daemon.go', '\t\tgo extendWorktreeChain(ctx, cfg, self, flagValue(req.Argv[1:], "project"))\n', '', ['worktree_extend_after_land']),
