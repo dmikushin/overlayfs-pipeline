@@ -499,7 +499,7 @@ def gitfile_mask(upper, git_dir, scratch, build_dirs=""):
       - `<D>/.git` below a declared build or cache directory (BUILD_DIRS, the colon list of
         folder.build_dirs and the cache volumes, as the rechain's --build-dirs): hidden, the mask has
         the whiteout `<D>/.wh..git` (ruling F10: build systems leave nested repositories there, e.g.
-        CMake FetchContent's build/_deps/<x>/.git, and the review measured shadow and rechain refusing
+        a dependency a build fetched as build/_deps/<x>/.git, and the review measured shadow and rechain refusing
         such a folder with rc=2 until the agent deleted its build tree);
       - any other `<D>/.git`: Refused, naming it (a nested repository the folder does not know; the
         engine follows no gitdir the client chose). The caller fails the job; the reaper keeps a

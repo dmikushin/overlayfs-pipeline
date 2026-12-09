@@ -916,13 +916,7 @@ func mounted(ctx context.Context, args []string) error {
 	}
 	// The fork's daemon (forkMountType) is started from here and must not
 	// inherit the build's lease (fd 3): the worker alone holds it.
-	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
-		for _, entry := range entries {
-			if fd, err := strconv.Atoi(entry.Name()); err == nil && fd > 2 {
-				unix.CloseOnExec(fd)
-			}
-		}
-	}
+	closeOnExecAbove2()
 	var deferred *forkFiles
 	for _, m := range mounts {
 		if m.Type == forkMountType {
@@ -962,13 +956,7 @@ func mounted(ctx context.Context, args []string) error {
 	// The build's lease (inherited as fd 3) stays held by this process, which
 	// lives as long as any process of the build (it is their PID namespace's
 	// init); the build command itself must not get the writable lease file.
-	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
-		for _, entry := range entries {
-			if fd, err := strconv.Atoi(entry.Name()); err == nil && fd > 2 {
-				unix.CloseOnExec(fd)
-			}
-		}
-	}
+	closeOnExecAbove2()
 	if isolate != nil && !isolate.Network {
 		// The build is forked from this thread, which holds the namespace.
 		runtime.LockOSThread()
@@ -1150,4 +1138,17 @@ func mountWorkerWait(args []string) error {
 	}
 	os.Exit(status)
 	return nil
+}
+
+// closeOnExecAbove2 marks every descriptor above stderr close-on-exec: the
+// mount worker keeps the build's lease (fd 3) for itself, and neither the
+// fork's daemon nor the build command inherits it (review_s6_lease_fd).
+func closeOnExecAbove2() {
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, entry := range entries {
+			if fd, err := strconv.Atoi(entry.Name()); err == nil && fd > 2 {
+				unix.CloseOnExec(fd)
+			}
+		}
+	}
 }
