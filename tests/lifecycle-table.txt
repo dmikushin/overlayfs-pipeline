@@ -15,11 +15,13 @@
 #   uppers/<name>.unimported-* [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
 #   Chain.drop_trash_bytes, and the gc sweep Chain.sweep_trash_bytes; see the row], state/format_migrations.log
 #   [b6-gaps resolved: capped at migrations_log_max_bytes by identity.go:journalFormat, one generation kept; see the
-#   row], projects/*.git/objects/incoming-* after a kill
-#   (project.go:receiveObjectsFrom; inventory row `none:`), state/.fs-read-write-probe (fsread.go, main.go:dispatch:
+#   row], state/.fs-read-write-probe (fsread.go, main.go:dispatch:
 #   test hook FS_READ_WRITE_PROBE of a testhooks build only; never removed), run-control/.control.sock.handover-<digits>
 #   [b6-gaps resolved: journal.go:sweepAtomicTemps sweeps the control socket's directory, so the next maintenance
 #   round removes the temporary; see the row].
+#   [b6-fix: projects/*.git/objects/incoming-* left by a killed receiveObjectsFrom is NOT a gap: inventory row
+#   `idempotent:journal.go:sweepQuarantines`; recoveryPass removes it once unchanged for gitLockAge; see row
+#   projects/*.git/**.]
 #
 # signed-by:
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
@@ -126,7 +128,7 @@ projects/.*-[0-9]*	ops.go:writeAtomic (project.go:saveState, compose.go:claim)	o
 projects/*.claim	compose.go:claim	project lifetime	compose.go:up (failed new project), compose.go:down -purge
 projects/*.json	project.go:saveState	project lifetime	compose.go:down -purge
 projects/*.git	compose.go:createCanonical	project lifetime	compose.go:down -purge
-projects/*.git/**	git (createCanonical, receiveObjectsFrom, landing)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer
+projects/*.git/**	git (createCanonical, receiveObjectsFrom, landing)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer; after a kill by journal.go:sweepQuarantines (recoveryPass) once unchanged for gitLockAge
 projects/*.new	compose.go:createCanonical	one up	removed (RemoveAll) at the next createCanonical, renamed into place on success
 projects/*.new/**	git (compose.go:createCanonical)	one up	with projects/*.new
 projects/*.shadow.git	worktree.py:Chain.private_repo	project lifetime	compose.go:down -purge (journaled paths)
@@ -158,7 +160,7 @@ layers/*/.reserve	worktree.py:Reserve.fill (Chain.reserve)	project lifetime	dire
 layers/*/.reserve/spare-*	worktree.py:Reserve.fill	project lifetime	fixed count (Reserve.SPARES)
 layers/*/.reserve/audit-dropped	worktree.py:Reserve.fill	project lifetime	fixed name (Reserve.COUNTER)
 layers/*/locks	worktree.py:Chain.lockfile	project lifetime	directory
-layers/*/locks/*.lock.alive	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile at Chain.op_unregister once no daemon holds .alive; a kill between unregister and drop leaves it (inventory row Chain.drop_lockfile, none:)
+layers/*/locks/*.lock.alive	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile at Chain.op_unregister once no daemon holds .alive; a kill there is undone by the rerun of Chain.op_unregister, which reruns drop_lockfile and removes a .busy left without .alive (inventory row Chain.drop_lockfile, idempotent:worktree.py:Chain.op_unregister)
 layers/*/locks/*.lock.busy	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile (as .alive)
 layers/*/chains	worktree.py:Chain.__init__	project lifetime	directory
 layers/*/chains/*.json	worktree.py:Chain.save_chain	while a registration or the published tip uses it	worktree.py:Chain.op_gc (maintenance: worktree.go:maintainWorktreeChain every reap interval and after landings)
@@ -217,6 +219,7 @@ uppers/<registered>/trash	worktree.py:Client.mount	while registered	with its upp
 uppers/<registered>/trash/*	fuse-overlayfs keep_in_trash	trash_hours, trash_max_bytes	Client.expire_trash (reaper) and Client.empty_trash via Client.drop_trash_entry; fuse-overlayfs trash_evict_one
 uppers/<registered>/trash/*/**	fuse-overlayfs keep_in_trash	with its trash entry	removed with the entry (same reclaim)
 uppers/<registered>/trash.log	fuse-overlayfs trash_log_eviction	until the next reaper pass	Client.forward_evictions
+uppers/<registered>/trash.reported	worktree.py:Client.report_trash (reap_mounts: reap --mounts-only --apply)	while registered	one file, overwritten by Client.report_trash when the trash bytes change (a torn write after a kill differs from the bytes, so the next pass rewrites it); with its upper dir
 uppers/<registered>/trash.refused	worktree.py:Client.forward_evictions	until the owner empties the trash	Client.empty_trash; overwritten by the next refusal; with its upper dir
 uppers/<registered>/trash.expired.d	worktree.py:Client.drop_trash_entry	while registered	with its upper dir
 uppers/<registered>/trash.expired.d/*	worktree.py:Client.drop_trash_entry	until the mount reads the report	fuse-overlayfs trash_consume_expired removes each report it reads; a killed writer's .<stamp>.part stays until the upper dir goes

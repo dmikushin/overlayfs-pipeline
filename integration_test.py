@@ -9763,7 +9763,13 @@ def b6_lifecycle_table(tmp):
                 f.wt('remove', n, '--discard')
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             list(pool.map(agent, range(16)))
+        # The reaper's cheap pass (every MOUNTS_INTERVAL in service) creates
+        # uppers/<registered>/trash.reported (Client.report_trash); without it
+        # the picture misses that file (review signed-lists3, finding 1).
+        f.wt('reap', '--apply', '--mounts-only')
         after, mounts_after = engine_picture(f)
+        reported = [p for p in after if p.endswith('/trash.reported')]
+        assert reported, 'the cheap reaper pass wrote no uppers/<name>/trash.reported'
         grown = sum(after.values()) - sum(before.values())
         print(f'B6: picture before {len(before)} paths {len(mounts_before)} mounts; after {len(after)} paths {len(mounts_after)} mounts; '
               f'bytes {grown:+d}', flush=True)
