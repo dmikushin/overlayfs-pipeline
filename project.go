@@ -55,6 +55,8 @@ type projectFile struct {
 	Worktree *worktreeSpec `yaml:"worktree"`
 	// Folder bounds the project's agent folders (folder.go).
 	Folder *folderSpec `yaml:"folder"`
+	// Sandbox: the agent sandbox's policy (deploy/agent_sandbox.py, A7).
+	Sandbox *sandboxSpec `yaml:"sandbox"`
 	// Restart is the restart policy (as compose's restart:): unless-stopped
 	// (default) or no; see storeloss.go.
 	Restart string `yaml:"restart"`
@@ -132,6 +134,23 @@ type folderSpec struct {
 	// that holds no unsaved work (R3, A5) is removed by the service's folder
 	// pass; absent: defaultIdleReapHours; 0: never.
 	IdleReapHours *float64 `yaml:"idle_reap_hours"`
+	// LeaseIdleSeconds: a folder lease not renewed for that long is free
+	// (folder_lease.go); absent: defaultLeaseIdleSeconds; 0: never expires
+	// by time (only when its holder exits).
+	LeaseIdleSeconds *float64 `yaml:"lease_idle_seconds"`
+}
+
+// sandboxSpec: sandbox.network: the sandbox gets outbound network access
+// (default false: loopback only).
+type sandboxSpec struct {
+	Network bool `yaml:"network"`
+}
+
+// folderSandboxNetwork: the folder project's sandbox.network (false when the
+// project cannot be loaded).
+func folderSandboxNetwork(cfg *Config, r *folderRecord) bool {
+	p, err := loadProject(cfg, r.Project)
+	return err == nil && p.file.Sandbox != nil && p.file.Sandbox.Network
 }
 
 // folderIdleReapHours: the project's folder.idle_reap_hours, default 24.
@@ -349,6 +368,9 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		}
 	}
 	if f := file.Folder; f != nil {
+		if f.LeaseIdleSeconds != nil && *f.LeaseIdleSeconds < 0 {
+			problems = append(problems, fmt.Sprintf("folder.lease_idle_seconds must be >= 0, got %v", *f.LeaseIdleSeconds))
+		}
 		for key, value := range map[string]string{"folder.max_upper_bytes": f.MaxUpperBytes, "folder.trash_max_bytes": f.TrashMaxBytes} {
 			if value != "" {
 				if _, err := parseSize(value); err != nil {

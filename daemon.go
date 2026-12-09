@@ -136,7 +136,8 @@ var requestSchemas = map[string]requestSchema{
 	// create with -base sends the base's objects as a pack on descriptor 3; an adopt
 	// sends its git state on 3 and the old upper on 4 (folder_adopt.go).
 	"folder": {bools: []string{"json"}, values: map[string]*regexp.Regexp{"op": folderOps, "project": projectName,
-		"id": folderID, "base": oidPattern, "objects-fd": fdPattern, "upper-fd": regexp.MustCompile(`^4$`)}, needs: []string{"op"}, extra: []int{0, 1, 2},
+		"id": folderID, "base": oidPattern, "objects-fd": fdPattern, "upper-fd": regexp.MustCompile(`^4$`),
+		"pid": regexp.MustCompile(`^[1-9][0-9]{0,9}$`), "label": regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)}, needs: []string{"op"}, extra: []int{0, 1, 2},
 		requires: map[string][]string{"upper-fd": {"objects-fd"}},
 		fdFlags: []string{"objects-fd", "upper-fd"}, positional: folderPaths},
 	// wtchain: the service side of worktree mode (worktree.go). gc and
@@ -1236,6 +1237,9 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 		daemonPIDEnv+"="+strconv.Itoa(os.Getpid()), requestEnv+"="+request)
 	if req.Quiet {
 		cmd.Env = append(cmd.Env, requestQuietEnv+"=1")
+	}
+	if req.Argv[0] == "folder" {
+		cmd.Env = append(cmd.Env, hostProcsEnv+"="+folderHostProcs(cfg, req.Argv))
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	cmd.ExtraFiles = files[3:]

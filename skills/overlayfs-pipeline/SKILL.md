@@ -113,6 +113,10 @@ worktree:                           # optional; needs config worktree_layers
   root: /dev/shm                    # where mountpoints are; under config project_paths, not inside the pipeline's directories
   name: w-{name}-src                # exactly one {name}, no "/" (quote it if it starts with "{")
   quota: 32G                        # optional: bytes of the project's lower layers (ensure exits 75 above it)
+folder:                             # optional; agent folders (folder.go)
+  lease_idle_seconds: 300           # optional: a folder lease not renewed that long is free (default 300; 0: only when its holder exits)
+sandbox:                            # optional; the agent sandbox (deploy/agent_sandbox.py)
+  network: false                    # optional: true gives the agent's sandbox outbound access through pasta (default false: loopback only)
 ```
 
 **Hooks, a minimal example.** The hooks are plain executables in the project tree; the pipeline runs them and reads only their exit status. A project whose build is one C file:
@@ -297,6 +301,18 @@ Inventory and sweeping of worktrees are `worktree ls`, `worktree reap [--apply]`
     - `refs/worktree/*` and HEAD outside the durable refs (the published ref and `worktree.durable_refs`);
     - unexpired trash.
 
+## Folder leases
+
+A sandbox that works in a folder holds it through a lease that the service records in the folder's record (design S5, folder_lease.go).
+
+- `folder lease ID [--pid PID] [--label L] [--json]` records the holder: pid, its start time from `/proc/<pid>/stat`, uid, label. The default `--pid` is the client's parent. The pid must exist and belong to the caller (the operator may name any). A live lease of another holder is refused, naming the holder; the same holder (same pid and start time) renews it.
+- `folder unlease ID [--pid PID]` drops the lease. While the lease is live, only its holder or the operator may drop it.
+- `folder release ID` refuses while a live lease exists and names the holder.
+- The folder pass does not reap a leased folder: its entry says `kept: leased by ...`, and an audit line records it.
+- `folder ls` shows the holder (`leased pid ... (not reaped, not released)`, or `lease free: <why>`). `folder ls --json` has `lease: {pid, start, uid, label, at, renewed, idle_seconds, live, expired}`.
+- A lease is free, and treated as absent, when its holder pid is gone, when the pid was reused (different start time), or when it was not renewed within `folder.lease_idle_seconds` (default 300; 0: no time expiry).
+- Client requests run in their own PID namespace with their own `/proc`, so the daemon reads the processes a `folder` request may ask about (its `-pid` and every recorded holder) in the host's namespace and passes them in `BUILD_SNAPSHOTTER_HOST_PROCS`. A holder in a PID namespace the daemon does not share is refused as not existing.
+
 ## Agent sandbox launcher (`deploy/agent_sandbox.py`)
 
 Starts one agent in a bubblewrap sandbox whose working folder comes from the service (design/one-folder.md section 4, S3, S5, S6, A7, C6, C7). It runs as the agent and uses the bwrap Python module (`bwrap.Options` + `spawn`, never `docker_image()`/`interactive()`).
@@ -306,12 +322,9 @@ python3 deploy/agent_sandbox.py --project P [--name N] [--base REV] [--release] 
 python3 deploy/agent_sandbox.py --folder FOLDER.json [-- CMD...]
 ```
 
-- **The folder.** `--name N` launches folder N again if `folder ls --json` lists it, otherwise `folder create --project P --name N [--base REV] --json` makes it. Without `--name`, every launch creates a new folder. `--base` is used only at create; it is resolved in the current directory's repository. `--release` runs `folder release` after the sandbox ends. `--folder` takes a folder JSON that the caller already has and makes no API call.
-- **CMD.** Defaults to the agent's login shell, or `/bin/sh` when that shell is `nologin`/`false`. The exit status is CMD's. When the launcher is stopped by SIGTERM or SIGHUP, the exit status is 128 + the signal. SIGINT is left to the job in the sandbox.
-- **Lease.** Before the sandbox starts, the launcher takes `<--lease-dir>/<id>.lease`, an exclusive flock whose file names the holder: launcher pid, host, start time and the sandbox supervisor's pid. The default directory is `$XDG_RUNTIME_DIR/overlayfs-pipeline-agent/leases`, or `~/.local/state/...` when `XDG_RUNTIME_DIR` is unset. A second launcher of the same folder is refused, and the refusal names the holder.
-  - On exit, SIGTERM or SIGHUP, the launcher terminates the sandbox, waits for it, and clears the lease.
-  - When the launcher is killed outright, the lock goes with its last descriptor. The sandbox's supervisor, which the launcher forked, sees the launcher gone and tears the sandbox down; measured: the lease was free after 0.04 s.
-  - The lease is the launcher's own. The service does not see it, and its reaper does not consult it.
+- **The folder.** `--name N` launches folder N again if `folder ls --json` lists it, otherwise `folder create --project P --name N [--base REV] --json` makes it (if that create fails because another launcher created it meanwhile, the launcher lists again). Without `--name`, every launch creates a new folder. `--base` is used only at create; it is resolved in the current directory's repository. `--release` runs `folder release` after the sandbox ends. `--folder` takes a folder JSON the caller already has.
+- **CMD.** Defaults to the agent's login shell, or `/bin/sh` when that shell is `nologin`/`false`. The exit status is CMD's; when the launcher is stopped by SIGTERM or SIGHUP, it is 128 + the signal. SIGINT is left to the job in the sandbox.
+- **Lease.** Before the sandbox starts, the launcher runs `folder lease ID --pid <its pid> --label agent_sandbox@<host> --json` through `--client`; a refusal (another live holder) stops it, naming the holder. A thread renews the lease every third of its `idle_seconds`. On exit, SIGTERM or SIGHUP the launcher terminates the sandbox, waits for it, and runs `folder unlease`. A launcher killed outright leaves a lease whose holder pid is gone, which the service treats as free. There is no launcher-side lock file and no `--lease-dir`.
 - **Inside the sandbox:**
   - `/usr` and `/etc` read-only.
   - The folder's parent bound at the project's build path, and the folder's repository mount parent.
@@ -322,10 +335,8 @@ python3 deploy/agent_sandbox.py --folder FOLDER.json [-- CMD...]
   - The module's forced PID namespace, die-with-supervisor, clearenv (only PATH, HOME=/tmp, the agent socket, `--env K=V`) and `disable_userns`.
   - A seccomp filter that returns EPERM for `mount`, `umount2`, `pivot_root`, the new mount API, `ptrace`, `process_vm_writev`, `keyctl`, `add_key` and `request_key`. It is supported on x86_64 and aarch64; on any other machine the launcher refuses to start.
   - Never bound, and refused by `check_plan`: the control socket, `docker.sock`, `/run/user`, `/dev/fuse`, an upper, `$HOME`, and the landing train's cache directories.
-- **Project file (`--project-file`, the file given to `up -f`).**
-  - `sandbox.network: true` gives the sandbox outbound access. The network namespace is still the sandbox's own; pasta attaches to it with `--no-map-gw` and no inbound ports, so the host's loopback services stay unreachable, directly and through the gateway. Absent or false: loopback only.
-  - Each `landing.caches` volume outside the build path is bound from the agent's own `--cache-root/<project>/<name>` (default `/var/tmp/overlayfs-pipeline-agent-<uid>`), never from the train's directory.
-  - **The service does not accept a `sandbox:` key yet**: `up` decodes project files with unknown keys refused (project.go). Until it does, a file that carries the key cannot be `up`ed, and the launcher reads the key only from the file it is given.
-- `--print` prints the plan (binds, network mode) as JSON. It does not take the lease and starts no sandbox.
+- **Network.** The launcher reads `sandbox.network` from the folder API (`sandbox: {network: bool}` in the folder JSON, from the project file `up` accepted). `true` gives the sandbox outbound access: the network namespace is still the sandbox's own, and pasta attaches to it with `--no-map-gw` and no inbound ports, so the host's loopback services stay unreachable, directly and through the gateway. `false` (the default): loopback only. `--project-file FILE` overrides the API's value when the file sets `sandbox.network`.
+- **Caches.** Each `landing.caches` volume (read from `--project-file`) outside the build path is bound from the agent's own `--cache-root/<project>/<name>` (default `/var/tmp/overlayfs-pipeline-agent-<uid>`), never from the train's directory.
+- `--print` prints the plan (binds, network mode) as JSON. It takes no lease and starts no sandbox.
 
 Tests: `tests/agent_sandbox_acceptance.py` (`--only unit` needs no service) and `tests/agent_sandbox_mutants.py`.

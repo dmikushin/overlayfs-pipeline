@@ -79,7 +79,7 @@ def unit_tests():
         caches = A.agent_caches(pol, "p", "/agent/caches")
     except SystemExit as x:
         caches = str(x)
-    check("unit_policy_network", pol["network"] is True and A.project_policy(None)["network"] is False, str(pol))
+    check("unit_policy_network", pol["network"] is True and A.project_policy(None)["network"] is None, str(pol))
     check("unit_agent_caches", caches == [("/agent/caches/p/big", "/srv/p-big"), ("/agent/caches/p/cc", "/var/cache/p-cc")], str(caches))
     try:
         A.agent_caches({"network": False, "build_path": "/b/proj", "caches": {"cc": "/x/p/cc"}}, "p", "/x")
@@ -101,7 +101,6 @@ class Launcher:
     def __init__(self, e, a):
         self.e = e
         self.pkg = os.path.join(e.bin, "pkg")
-        self.leases = os.path.join(e.home, "leases")
         self.cache_root = os.path.join(e.X, "agent-caches")
 
     def install(self):
@@ -119,7 +118,7 @@ class Launcher:
                "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, "GIT_CONFIG_NOSYSTEM=1", "BWRAP_PYTHON=" + self.pkg,
                "LD_LIBRARY_PATH=" + self.pkg]
         cmd = ["python3", os.path.join(e.bin, "agent_sandbox.py"), "--project", "p", "--name", name,
-               "--client", os.path.join(e.bin, "bs"), "--control", RUN + "/control.sock", "--lease-dir", self.leases,
+               "--client", os.path.join(e.bin, "bs"), "--control", RUN + "/control.sock",
                "--cache-root", self.cache_root]
         for kv in IDENTITY:
             cmd += ["--env", kv]
@@ -137,16 +136,28 @@ class Launcher:
             raise SystemExit("agent_sandbox_acceptance: launcher of %s did not start: %r %r" % (name, line, p.stderr.read()[-2000:]))
         return p
 
+    def folder(self, name):
+        for f in json.loads(self.e.bs("folder", "ls", "--json").stdout)["folders"] or []:
+            if f["id"] == name:
+                return f
+        return None
+
     def lease(self, name):
-        r = self.e.root("cat", os.path.join(self.leases, name + ".lease"), check_rc=False)
-        try:
-            return json.loads(r.stdout)
-        except ValueError:
-            return None
+        """The service's record of the folder's lease (folder ls --json), None without one."""
+        return (self.folder(name) or {}).get("lease")
 
     def lease_free(self, name):
-        """True when no process holds the lease's flock (flock -n succeeds at once)."""
-        return self.e.root("flock", "-n", os.path.join(self.leases, name + ".lease"), "true", check_rc=False).returncode == 0
+        """True when the service holds no live lease of the folder."""
+        lease = self.lease(name)
+        return lease is None or lease.get("live") is False
+
+    def tick(self, name):
+        """The service's folder pass for one folder (as the daemon runs it): its JSON entry."""
+        r = self.e.as_svc(os.path.join(self.e.bin, "bs"), "folder", "-config", self.e.config, "-op", "tick", "-id", name, "-json", check_rc=False)
+        try:
+            return (json.loads(r.stdout).get("folders") or [{}])[0]
+        except ValueError:
+            return {"error": "rc=%d %r %r" % (r.returncode, r.stdout[-300:], r.stderr[-300:])}
 
 
 def descendants(pid):
@@ -199,7 +210,7 @@ def main_tests(e, L):
     check("s6_launch_creates_folder", r.returncode == 0 and "s6a" in ls, "rc=%d ls=%s err=%r" % (r.returncode, ls, r.stderr[-600:]))
     check("s6_git_commit_ninja_in_sandbox", r.returncode == 0 and "NINJA_OK" in r.stdout and tree, "out=%r err=%r" % (r.stdout[-300:], r.stderr[-300:]))
     check("s6_land_publishes", bool(tree) and pub() == tree[0][5:], "published=%r folder=%r" % (pub(), tree[:1]))
-    check("s6_lease_released_after_exit", L.lease_free("s6a") and L.lease("s6a") is None, "record=%r" % L.lease("s6a"))
+    check("s6_lease_released_after_exit", L.lease("s6a") is None, "record=%r" % L.lease("s6a"))
     # 2. Launched again: the same folder (the commit is there), not a new one.
     r = L.run("s6a", "git log -1 --format=%s")
     n = len(json.loads(e.bs("folder", "ls", "--json").stdout)["folders"])
@@ -239,6 +250,7 @@ def main_tests(e, L):
           and all(res.get(n) == "Operation not permitted" for n in ("ptrace", "keyctl", "mount", "umount2", "pivot_root", "process_vm_writev")),
           "sandbox=%s host=%s err=%r" % (res, hres, r.stderr[-300:]))
     check("s6_seccomp_control_on_host", hres.get("ptrace") == "ok" and hres.get("keyctl") == "ok", "host=%s %r" % (hres, host.stderr[-300:]))
+    check("s6b_api_network_default_false", (L.folder("s6a") or {}).get("sandbox") == {"network": False}, str((L.folder("s6a") or {}).get("sandbox")))
     # 6. Network: loopback only by default; the host's loopback services are unreachable either way.
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
@@ -275,13 +287,17 @@ def main_tests(e, L):
     holder = L.lease("s6a") or {}
     r = L.run("s6a", "echo SHOULD_NOT_RUN")
     check("s6_second_launcher_refused", r.returncode != 0 and "SHOULD_NOT_RUN" not in r.stdout
-          and "held by launcher pid %s" % holder.get("pid") in r.stderr and holder.get("supervisor"),
+          and "leased by pid %s" % holder.get("pid") in r.stderr and holder.get("live") is True,
           "rc=%d holder=%s err=%r" % (r.returncode, holder, r.stderr[-400:]))
+    if not holder.get("pid"):
+        e.root("kill", "-TERM", str(p.pid), check_rc=False)  # sudo forwards it to the launcher
+        p.wait()
+        raise SystemExit("no live lease of s6a recorded while its launcher runs: %r" % holder)
     # 9. SIGTERM: the sandbox goes, the lease is released, the folder launches again.
-    below = descendants(holder["supervisor"])
+    below = descendants(holder["pid"])
     e.root("kill", "-TERM", str(holder["pid"]))
     rc = p.wait()
-    gone = alive(below + [holder["supervisor"]])
+    gone = alive(below)
     check("s6_sigterm_releases_lease", rc == 128 + 15 and L.lease_free("s6a") and gone == [],
           "rc=%d free=%s alive=%s below=%d err=%r" % (rc, L.lease_free("s6a"), gone, len(below), p.stderr.read()[-300:]))
     r = L.run("s6a", "git status --porcelain >/dev/null && echo AGAIN")
@@ -290,7 +306,7 @@ def main_tests(e, L):
     #     last descriptor closes with it. Measured: the time until the lease is free.
     p = L.start("s6a", "exec sleep 600")
     holder = L.lease("s6a") or {}
-    below = descendants(holder["supervisor"])
+    below = descendants(holder["pid"])
     t0 = time.monotonic()
     e.root("kill", "-KILL", str(holder["pid"]))
     p.wait()
@@ -300,7 +316,7 @@ def main_tests(e, L):
             free_after = time.monotonic() - t0
             break
         time.sleep(0.1)
-    gone = alive(below + [holder["supervisor"]])
+    gone = alive(below)
     check("s6_sigkill_releases_lease", free_after is not None and gone == [],
           "free_after_s=%s alive=%s below=%d" % (free_after and round(free_after, 2), gone, len(below)))
     r = L.run("s6a", "echo AGAIN")
@@ -309,6 +325,93 @@ def main_tests(e, L):
     r = L.run("s6r", "true", ("--release",))
     ids = [x["id"] for x in json.loads(e.bs("folder", "ls", "--json").stdout)["folders"]]
     check("s6_release_flag", r.returncode == 0 and "s6r" not in ids, "rc=%d ids=%s err=%r" % (r.returncode, ids, r.stderr[-300:]))
+    s6b_tests(e, L, probe)
+
+
+def s6b_tests(e, L, probe):
+    """Slice S6b: the service-side lease and sandbox.network in the project file."""
+    # 12. `up` again with sandbox.network: true, a short lease idle time and an idle reap time the
+    #     folders exceed at once (section 18).
+    pf = os.path.join(e.home, "project-s6b.yml")
+    r = e.as_agent("sh", "-c", "cat %s/overlayfs-pipeline.yml > %s && printf '  lease_idle_seconds: 4\n"
+                   "sandbox:\n  network: true\n' >> %s && cd %s && %s up -f %s --source ." % (
+                       e.src, pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
+    check("s6b_up_accepts_sandbox_network", r.returncode == 0, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-600:]))
+    bad = e.as_agent("sh", "-c", "cat %s > %s.bad && printf '  bogus: 1\n' >> %s.bad && cd %s && %s up -f %s.bad --source ." % (
+        pf, pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
+    check("s6b_up_still_rejects_unknown_sandbox_key", bad.returncode != 0 and "bogus" in bad.stderr, "rc=%d err=%r" % (bad.returncode, bad.stderr[-300:]))
+    # 13. The launcher, given no --project-file, takes the policy from the folder API.
+    p = L.start("s6l", "exec sleep 600")
+    f = L.folder("s6l") or {}
+    check("s6b_api_network_true", f.get("sandbox") == {"network": True}, str(f.get("sandbox")))
+    r = L.run("s6a", probe)
+    ifs = r.stdout.splitlines()[0].split() if r.stdout else []
+    check("s6b_network_from_api", r.returncode == 0 and len(ifs) >= 2 and "HOSTLOOP_REACHED" not in r.stdout,
+          "ifs=%s out=%r err=%r" % (ifs, r.stdout[-200:], r.stderr[-300:]))
+    pfoff = os.path.join(e.home, "project-off.yml")
+    e.as_agent("sh", "-c", "printf 'version: 1\nproject: p\nsandbox:\n  network: false\n' > " + pfoff)
+    r = L.run("s6a", probe, ("--project-file", pfoff))
+    ifs = r.stdout.splitlines()[0].split() if r.stdout else []
+    check("s6b_project_file_overrides_api", r.returncode == 0 and ifs == ["lo"], "ifs=%s err=%r" % (ifs, r.stderr[-300:]))
+    # 16. The lease API directly: a second holder is refused; a lease not renewed expires after
+    #     lease_idle_seconds; another holder may then take it, and unlease by its holder clears it.
+    h1 = subprocess.Popen(["sudo", "-n", "-u", AGENT, "sleep", "600"])
+    h2 = subprocess.Popen(["sudo", "-n", "-u", AGENT, "sleep", "600"])
+    time.sleep(0.3)
+    pid1, pid2 = descendants(h1.pid)[-1], descendants(h2.pid)[-1]  # sudo, its monitor, then sleep
+    r1 = e.bs("folder", "lease", "s6a", "--pid", str(pid1), "--label", "h1", "--json", check_rc=False)
+    r2 = e.bs("folder", "lease", "s6a", "--pid", str(pid2), "--label", "h2", "--json", check_rc=False)
+    check("s6b_second_holder_refused", r1.returncode == 0 and r2.returncode != 0 and "leased by pid %d" % pid1 in r2.stderr,
+          "r1=%d %r r2=%d %r" % (r1.returncode, r1.stderr[-200:], r2.returncode, r2.stderr[-300:]))
+    rk = e.bs("folder", "lease", "s6a", "--pid", "1", "--json", check_rc=False)
+    check("s6b_foreign_holder_pid_refused", rk.returncode != 0 and "belongs to uid 0" in rk.stderr, "rc=%d %r" % (rk.returncode, rk.stderr[-300:]))
+    time.sleep(5)
+    exp = L.lease("s6a") or {}
+    r2 = e.bs("folder", "lease", "s6a", "--pid", str(pid2), "--label", "h2", "--json", check_rc=False)
+    check("s6b_lease_expires_without_renewal", exp.get("live") is False and "not renewed" in str(exp.get("expired")) and r2.returncode == 0,
+          "lease=%s r2=%d %r" % (exp, r2.returncode, r2.stderr[-300:]))
+    ru = e.bs("folder", "unlease", "s6a", "--pid", str(pid1), check_rc=False)
+    ru2 = e.bs("folder", "unlease", "s6a", "--pid", str(pid2), check_rc=False)
+    check("s6b_unlease_by_holder_only", ru.returncode != 0 and ru2.returncode == 0 and L.lease("s6a") is None,
+          "other=%d %r holder=%d %r" % (ru.returncode, ru.stderr[-200:], ru2.returncode, ru2.stderr[-200:]))
+    for h in (h1, h2):
+        e.root("kill", str(descendants(h.pid)[-1]), check_rc=False)
+        h.wait()
+    # 17. Renewal: a launcher outlives lease_idle_seconds several times over and keeps its lease.
+    p = L.start("s6a", "exec sleep 600")
+    time.sleep(9)
+    kept = L.lease("s6a") or {}
+    r = e.bs("folder", "release", "s6a", check_rc=False)
+    check("s6b_launcher_renews", kept.get("live") is True and r.returncode != 0, "lease=%s release_rc=%d" % (kept, r.returncode))
+    e.root("kill", "-TERM", str(kept.get("pid")))
+    p.wait()
+    check("s6b_unleased_after_launcher_exit", L.lease("s6a") is None, str(L.lease("s6a")))
+    # 18. `up` again with an idle reap time every folder exceeds at once: the folder pass (the
+    #     daemon's, and the one run here) reaps each clean folder it sees, except a leased one.
+    r = e.as_agent("sh", "-c", "sed 's/lease_idle_seconds: 4/lease_idle_seconds: 4\\n  idle_reap_hours: 0.0001/' %s > %s.reap && cd %s && %s up -f %s.reap --source ." % (
+        pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
+    check("s6b_up_idle_reap", r.returncode == 0, "rc=%d err=%r" % (r.returncode, r.stderr[-400:]))
+    time.sleep(3)
+    # 14. A leased folder: ls names the holder, release refuses naming it, the folder pass keeps it.
+    holder = L.lease("s6l") or {}
+    text = e.bs("folder", "ls").stdout
+    check("s6b_ls_shows_holder", holder.get("live") is True and holder.get("uid") == e.agent_uid
+          and "leased\tpid %s" % holder.get("pid") in text, "lease=%s text=%r" % (holder, text[-400:]))
+    r = e.bs("folder", "release", "s6l", check_rc=False)
+    check("s6b_release_refused_while_leased", r.returncode != 0 and "leased by pid %s" % holder.get("pid") in r.stderr and L.folder("s6l"),
+          "rc=%d err=%r" % (r.returncode, r.stderr[-400:]))
+    t = L.tick("s6l")
+    gone_a = L.folder("s6a") is None
+    check("s6b_reaper_keeps_leased", str(t.get("reap", "")).startswith("kept: leased by pid %s" % holder.get("pid")) and L.folder("s6l") and gone_a,
+          "tick=%s unleased_s6a_reaped=%s" % (t, gone_a))
+    # 15. Holder killed: the lease is free at once, and the folder pass reaps the folder.
+    e.root("kill", "-KILL", str(holder.get("pid")))
+    p.wait()
+    after = L.lease("s6l") or {}
+    check("s6b_lease_free_after_holder_killed", after.get("live") is False and "no longer exists" in str(after.get("expired")), str(after))
+    t = L.tick("s6l")
+    # The daemon's own pass may reap it first; either way it is gone, and was kept while leased.
+    check("s6b_reaped_after_holder_killed", L.folder("s6l") is None and t.get("reap") in ("removed", None), "tick=%s" % t)
 
 
 def main():
