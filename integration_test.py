@@ -4004,7 +4004,9 @@ def review_r12_3_reread_failure(tmp):
 @scenario
 def review_r12_4_backoff_interruptible(tmp):
     """R4 (round 12): a landing in a long rebuild backoff ends promptly when its request is cancelled (the client leaves); its ticket is freed. (down no longer cancels it: R8, review_h1_down_drains.)"""
-    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000,
+    # cleanup_timeout outlasts the backoff: the request supervisor's SIGKILL after cleanup_timeout seconds would
+    # otherwise free the ticket on its own, and an uninterruptible backoff would go unseen.
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000, cleanup_timeout=10,
                         daemon_env={'BUILD_SNAPSHOTTER_TEST_STEP': f'train-publish:{tmp}'})
     land = f.start(f.side('src/b.c', 'backoff\n', 'backoff'), 'src/b.c')
     try:
