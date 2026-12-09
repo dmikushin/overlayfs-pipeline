@@ -152,7 +152,7 @@ worktree.py:Client.stage_and_verify	unlink	idempotent:worktree.py:Client.recover
 worktree.py:Client.sweep_selftests	rmtree	idempotent:worktree.py:Client.sweep_selftests (every reaper and watcher pass)
 worktree.py:Client.sweep_uppers	unlink	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass)
 worktree.py:Client.sync_engine_refs	overwrite,unlink	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.take_shadow	overwrite,rename,rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.take_shadow	overwrite,rename,rmtree	idempotent:worktree.py:Client.take_shadow (rerun by `shadow --all` on the shadow timer and by remove, both under the name lock: it removes <name>.tmp-XXXXXXXX left by a killed run; a killed rmtree of the old .snap is redone; r4_none_shadow_killed, fails without the sweep)
 worktree.py:Client.undelete	overwrite,unlink	journal
 worktree.py:Client.undelete_discarded	overwrite,rename,unlink	journal
 worktree.py:Client.undelete_forward	rmtree,unlink	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)

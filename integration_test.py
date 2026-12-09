@@ -12334,6 +12334,28 @@ def r4_none_import_kills(tmp):
 
 
 @scenario
+def r4_none_shadow_killed(tmp):
+    """R4 (slice r4-none): `worktree shadow` killed while it stages (inside take_shadow, its <name>.tmp-* staging directory written) leaves that directory; the next shadow of the name (the shadow timer, or remove's last shadow) removes it and stores the shadow; a staging directory of another name stays."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'c')
+        (f.path('c') / 'work.txt').write_text('work\n')
+        d = f.root / f'.overlayfs-pipeline-shadow-{os.getuid()}' / f.name
+        rc = r4n_kill_at_barrier(f, ['shadow', 'c'], 'c', 'shadow-copying')
+        left = sorted(x.name for x in d.iterdir() if x.name.startswith('c.tmp-'))
+        assert rc != 0 and len(left) == 1, (rc, sorted(d.iterdir()))
+        other = d / 'c.tmp-abcdefgh.tmp-zzzzzzzz'  # a staging dir of a worktree named c.tmp-abcdefgh
+        other.mkdir()
+        for _ in range(2):
+            rec = json.loads(f.wt('shadow', 'c').stdout.splitlines()[-1])
+            assert rec.get('commit') or rec.get('unchanged'), rec
+            assert sorted(x.name for x in d.iterdir() if x.name.startswith('c.tmp-')) == [other.name], sorted(d.iterdir())
+        print('PASS: shadow killed while staging: the next shadow of the name removed its staging dir and stored the shadow', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
 def review_r4_store_kill_points(tmp):
     """R4: the daemon's control socket, sweep, remove, builds, the publication queue and single-file records killed at each
     exported point end, after a daemon restart and one round, with no ticket, mount point, temporary or stale lease left

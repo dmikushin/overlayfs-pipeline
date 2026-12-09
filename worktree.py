@@ -4414,6 +4414,13 @@ class Client:
                           '(never truncated), the previous shadow stays')
         head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
         d = self.ensure_shadow_dir()
+        # Staging dirs of a take_shadow of NAME killed before its rename (R4,
+        # slice r4-none): every caller holds NAME's lock, so none is live.
+        # Exactly mkdtemp's names (8 characters after the prefix): a
+        # worktree named "<name>.tmp-x..." stages under a longer name.
+        for e in os.listdir(d):
+            if e.startswith(f'{name}.tmp-') and re.fullmatch(r'[a-z0-9_]{8}', e[len(name) + 5:]):
+                shutil.rmtree(os.path.join(d, e), ignore_errors=True)
         tmp = tempfile.mkdtemp(prefix=f'{name}.tmp-', dir=d)
         vanished = []
         try:
