@@ -1482,6 +1482,53 @@ def land_through_checkpoints(tmp):
     f.d.stop()
 
 
+def rss_kb(pid):
+    """VmRSS of pid from /proc/<pid>/status, in KiB."""
+    for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+        if line.startswith('VmRSS:'):
+            return int(line.split()[1])
+    raise AssertionError(f'no VmRSS in /proc/{pid}/status')
+
+
+@scenario
+def linebuf_exec_no_newlines(tmp):
+    """slice-linebuf: a command printing 200 MiB without newlines through the daemon stays bounded: the
+    request process's resident memory never exceeds 256 MiB, and its output carries the truncation marker."""
+    f = project_fixture(tmp, maintenance_every=1000)
+    seeded(f)
+    total = 200 << 20
+    # head -c prints without a newline; the daemon-side request process holds the stream.
+    script = f'head -c {total} /dev/zero | tr "\\0" "x"; echo; echo done'
+    client = f.d.client('exec', '-project', 'p', '--', 'sh', '-c', script, background=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    servers.append(client)
+    # The request runs under its own supervisor, a child of the daemon: sample
+    # every descendant of the daemon while the exec runs.
+    peak = 0
+    deadline = time.monotonic() + 120
+    while client.poll() is None and time.monotonic() < deadline:
+        for pid in processes_mentioning('request-supervisor'):
+            try:
+                peak = max(peak, rss_kb(pid))
+            except (OSError, AssertionError):
+                pass
+        time.sleep(0.02)
+    out, err = client.communicate()
+    assert client.returncode == 0, (client.returncode, err[-500:])
+    assert peak > 0, 'no request process was sampled'
+    assert peak < 256 * 1024, f'the request process held {peak} KiB RSS (> 256 MiB) while a command printed 200 MiB without newlines'
+    # The truncation markers are in the request's transcript (log/requests/<id>.log):
+    # every complete line the request wrote goes there, including the cut ones.
+    transcripts = list((f.p.root / 'log' / 'requests').glob('*.log'))
+    markers = sum(t.read_text(errors='replace').count('[line truncated after') for t in transcripts)
+    assert markers == total // (1 << 20), \
+        f'{markers} truncation markers in the request transcripts for {total} bytes, want {total // (1 << 20)}'
+    assert any('done' in t.read_text(errors='replace') for t in transcripts), 'the stream did not keep going after the cut'
+    print(f'PASS: linebuf: 200 MiB without newlines through the daemon: request peak RSS {peak} KiB < 256 MiB, '
+          f'transcript carries {markers} truncation markers and keeps going', flush=True)
+    f.d.stop()
+
+
 @scenario
 def daemon_project(tmp):
     """Through the daemon: allow-list, up, land with a thin pack, exec -o, client hangup, a seeding client's death."""

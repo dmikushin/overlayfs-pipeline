@@ -485,7 +485,7 @@ func (w *asyncWriter) setLineMax(n int) {
 }
 
 func isDecisive(line []byte) bool {
-	return bytes.HasPrefix(line, []byte("overlay-land:")) || bytes.Contains(line, []byte("level=ERROR"))
+	return bytes.HasPrefix(line, []byte("overlay-land:")) || bytes.Contains(line, []byte("level=ERROR")) || cutLine(line)
 }
 
 // emitLine handles one complete line (ending in '\n') out of partial.
@@ -505,20 +505,20 @@ func (w *asyncWriter) emitLine(line []byte) {
 }
 
 // splitLines moves every complete line out of partial into emitLine and,
-// while partial has grown past lineMax with no newline in sight, flushes it
-// as one truncated line: partial is reset and the truncation marker is queued
-// (and transcribed) as the line's end, so no byte of the stream is silently
+// while partial has reached lineMax with no newline in sight, flushes one
+// bound of it as a truncated line: the marker is appended as the line's end
+// and the remainder stays pending, so no byte of the stream is silently
 // dropped and the memory the writer holds stays bounded by lineMax plus the
 // write in flight.
 func (w *asyncWriter) splitLines() {
 	for {
 		i := bytes.IndexByte(w.partial, '\n')
 		if i < 0 {
-			if len(w.partial) > w.lineMax {
-				line := bytes.Clone(w.partial)
+			for len(w.partial) >= w.lineMax {
+				line := bytes.Clone(w.partial[:w.lineMax])
 				marker := lineTruncationMarker(len(line))
 				line = append(line, marker...)
-				w.partial = w.partial[:0]
+				w.partial = w.partial[w.lineMax:]
 				w.emitLine(line)
 				w.queueOrDrop(line)
 			}
@@ -530,8 +530,15 @@ func (w *asyncWriter) splitLines() {
 	}
 }
 
+// cutLine reports whether line is a truncated one (it ends in the marker).
+func cutLine(line []byte) bool {
+	return bytes.Contains(line, []byte("[line truncated after"))
+}
+
 // queueOrDrop queues line for the writer goroutine, counting a drop when the
 // queue is full (the caller holds mu, so a flush cannot close the queue here).
+// A truncated line is decisive by construction (its marker says it was cut),
+// so it is kept aside for flush's re-write at the end as well.
 func (w *asyncWriter) queueOrDrop(line []byte) {
 	if w.closed {
 		return
@@ -562,21 +569,6 @@ func (w *asyncWriter) Write(p []byte) (int, error) {
 	w.mu.Unlock()
 	return len(p), nil
 }
-	// Queued under mu: flush closes the queue under mu, so a write racing
-	// the process's end (a daemon goroutine logging while it stops) cannot
-	// send on the closed channel (gpt P2: that panic was seen at a stop).
-	if w.closed {
-		w.mu.Unlock()
-		return len(p), nil
-	}
-	select {
-	case w.queue <- bytes.Clone(p):
-	default:
-		w.dropped.Add(1)
-	}
-	w.mu.Unlock()
-	return len(p), nil
-}
 
 // flush writes what is queued, then, if anything was dropped, the count and
 // the decisive lines again; it waits for the reader and is called only when
@@ -588,6 +580,15 @@ func (w *asyncWriter) flush() {
 		close(w.queue)
 		w.mu.Unlock()
 		<-w.done
+		// A line cut at the bound is re-written here even when its queue slot
+		// was dropped, so the cut is never silent.
+		w.mu.Lock()
+		for _, line := range w.decisive {
+			if cutLine(line) {
+				_, _ = w.out.Write(line)
+			}
+		}
+		w.mu.Unlock()
 		if n := w.dropped.Load(); n > 0 {
 			auditLogger.Warn("client output dropped", "stream", w.name, "writes", n)
 			fmt.Fprintf(w.out, "build-snapshotter: %d writes of %s were not written to stderr because it was not read in time; the lines that explain the outcome follow again\n", n, w.name)
