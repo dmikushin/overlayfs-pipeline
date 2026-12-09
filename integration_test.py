@@ -10388,7 +10388,11 @@ def review_trash_b_tracked_kept(tmp):
         (w / 'big.dat').write_bytes(b'B' * (12 << 20))
         assert enospc(w / 'big.dat'), 'a tracked changed file the trash cannot hold was removed'
         assert (w / 'big.dat').stat().st_size == 12 << 20
-        # Only entries whose content git holds (class in-git, recoverable) may be evicted, e.g.
+        # Nothing is evicted when the removal is refused: the fork evicts only when the
+        # removal then fits (evict-on-fit, fork 82eef86); d5e68790b21b evicted in-git entries
+        # on the way to this refusal and dcdd322 had dropped this assertion for it.
+        assert not [e for e in trash_log(f, 'b') if 'evicted' in e], trash_log(f, 'b')
+        # Only entries whose content git holds (class in-git, recoverable) may ever be evicted, e.g.
         # the 10-byte 'committed\n' copies that the 3 MiB rewrites of src/ left in the trash.
         # The 9 precious entries (3 changed tracked, 1 untracked, 5 ignored) all stay. The
         # fixture's 4-byte '*.o\n' .gitignore copy is a 10th precious entry when the classifier
