@@ -31,6 +31,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -109,6 +110,10 @@ type folderRecord struct {
 	Shadow   *folderShadow   `json:"shadow,omitempty"`
 	Lost     *folderLost     `json:"lost,omitempty"`
 	Restored *folderRestored `json:"restored,omitempty"`
+	// ShadowRefused: the last shadow would have made the shadow repository
+	// exceed its cap; it was refused and the folder is not reapable until a
+	// shadow fits (ruling F5).
+	ShadowRefused *folderShadowRefused `json:"shadow_refused,omitempty"`
 }
 
 // folderCleaned: the ignored build outputs one rechain deleted from the
@@ -1274,7 +1279,7 @@ func folderUnitCommand(command string, args []string) error {
 	case "undelete":
 		return folderUndelete(r)
 	case "shadow":
-		return runRechainScript(r, fov, "shadow", filepath.Join(r.Canonical, "objects"), r.Lowers, r.Lowers, r.Base)
+		return folderShadowJob(r, fov)
 	case "restore":
 		return folderRestoreJob(cfg, r, fov)
 	case "settle":
@@ -1316,8 +1321,20 @@ func folderMountOptions(r *folderRecord) string {
 		"lowerdir=" + strings.Join(r.Lowers, ":"), "upperdir=" + r.upper(), "workdir=" + r.work(),
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
 		"lockfile=" + r.lock(), "trash=" + r.trash(), "trash_max=" + strconv.FormatUint(r.TrashMaxBytes, 10),
-		"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
-	}, ",") + trashExclude(r.BuildDirs)
+		"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
+	}, ",") + folderClassifierOptions(r) + trashExclude(r.BuildDirs)
+}
+
+// folderClassifierOptions: the git directory and refs the fork's trash
+// classifier uses (ruling F3): the folder's shadow repository, a service-owned
+// directory no sandbox binds, and the folder's HEAD as of its last shadow
+// (shadowHeadRef). The classifier never reads the root `.git` the client
+// writes. Before the first shadow the ref is absent: every entry is precious.
+func folderClassifierOptions(r *folderRecord) string {
+	if r.Repo == "" {
+		return ",git_refs=HEAD"
+	}
+	return ",git_dir=" + r.shadowRepo() + ",git_refs=" + shadowHeadRef + r.ID
 }
 
 // trashExclude: the fork's trash_exclude option for the build directories
@@ -1373,24 +1390,20 @@ func folderMount(r *folderRecord, fov string) error {
 	if err := emptyDir(r.work()); err != nil {
 		return err
 	}
-	env := os.Environ()
-	if r.Repo != "" {
-		// The fork's trash classifier runs git on the repository the root
-		// `.git` names, with this environment: no global or system config,
-		// and the canonical objects (the repository's own alternates name
-		// the sandbox's /git-store).
-		env = append(scrubEnv(env), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
-			"GIT_ALTERNATE_OBJECT_DIRECTORIES="+strings.Join(r.alternates(), ":"))
-	}
-	return unix.Exec(fov, []string{fov, "-o", folderMountOptions(r), r.Mount}, env)
+	// The fork's trash classifier runs git on git_dir= (the shadow
+	// repository, whose alternates name the canonical objects) with a clean
+	// environment of its own (no global or system config, hooks, fsmonitor
+	// or lazy fetch).
+	return unix.Exec(fov, []string{fov, "-o", folderMountOptions(r), r.Mount}, scrubEnv(os.Environ()))
 }
 
 // folderGitMount mounts the folder's repository for its owner: the fork
 // with the repository as its upper over an empty lower, squashed to the
-// owner, config and hooks protected (protect=: they cannot be written,
-// removed or renamed through the mount; files can still be created inside
-// hooks/, which no git runs: core.hooksPath names the engine's empty
-// directory). The config and alternates are rewritten from the engine's
+// owner, with everything git reads as configuration or as a pointer
+// elsewhere protected, in the repository and in every submodule's
+// (folderGitProtect: config, commondir, hooks, alternates, grafts,
+// worktrees; they cannot be created, written, removed or renamed through
+// the mount). The config and alternates are rewritten from the engine's
 // template first (D2: alternates name /git-store, where the sandbox binds
 // the canonical repository).
 func folderGitMount(r *folderRecord, fov string) error {
@@ -1409,7 +1422,7 @@ func folderGitMount(r *folderRecord, fov string) error {
 	opts := strings.Join([]string{
 		"lowerdir=" + r.repoLower(), "upperdir=" + r.Repo, "workdir=" + r.repoWork(),
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
-		"lockfile=" + r.repoLock(), "protect=config:hooks", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
+		"lockfile=" + r.repoLock(), "protect=" + strings.Join(folderGitProtect, ":"), "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
 	}, ",")
 	return unix.Exec(fov, []string{fov, "-o", opts, r.RepoMount}, os.Environ())
 }
@@ -1448,6 +1461,11 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 }
 
 func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string) error {
+	return runRechainScriptTo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
+}
+
+// runRechainScriptTo is runRechainScript with the script's report written to OUT.
+func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string, out io.Writer) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -1483,9 +1501,28 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	if r.SentObjects != "" && mode != "restore" {
 		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
 	}
+	if r.Repo != "" {
+		// Engine-side git runs on the service-owned git view, never on the
+		// repository the client writes (ruling F3; folder_gitview.go).
+		view, err := buildFolderGitView(r)
+		if err != nil {
+			return err
+		}
+		for i, a := range args {
+			if a == "--git-dir" {
+				args[i+1] = view
+			}
+		}
+	}
 	cmd := sessionCommand("/usr/bin/python3", args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	cmd.Stdout, cmd.Stderr = out, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if r.Repo != "" && mode != "shadow" {
+		return syncBackFolderGitView(r, r.gitView())
+	}
+	return nil
 }
 
 // rechainScriptKillPoints: folder_rechain.py's kill points (kill_point).

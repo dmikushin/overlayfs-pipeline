@@ -106,7 +106,7 @@ class Env:
     def setup(self):
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py"]
+        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py", "folder_gitstate.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-m", "0755", self.a.fuse, os.path.join(self.bin, "fuse-overlayfs"))
@@ -948,6 +948,50 @@ def s5(e):
           and empty == [] and "lost" in human and "s5b" in human, "lost=%s mount=%s ls=%r" % (lv, empty, human[-400:]))
     for i in ("s5a", "s5b"):
         e.bs("folder", "release", i, check_rc=False)
+    s5_shadow_cap(e)
+
+
+def s5_shadow_cap(e):
+    """Ruling F5: the shadow repository is collected, capped (the folder's max_upper_bytes), booked in
+    the ledger, and removed at release. The review measured 65 MiB, then 129 MiB for two versions of
+    an ignored 64 MiB output, with nothing collecting or booking them."""
+    cap = int(e.a.cap)
+    f = create(e, "--name", "s5c")
+    sizes = []
+    for n in (1, 2):
+        e.sandbox(f, "head -c %d /dev/urandom > big.local && git check-ignore -q big.local" % (cap * 3 // 8))
+        r = shadow_now(e, "s5c")
+        rep = json.loads(r.stdout) if r.returncode == 0 else {}
+        sizes.append(rep.get("shadow_bytes", -1))
+    check("s5_shadow_collected", 0 < sizes[1] < cap * 5 // 8, "shadow bytes after each version of a %d-byte ignored file: %s" % (cap * 3 // 8, sizes))
+    jobs = []
+    for _ in range(60):
+        e.bs("folder", "status", "s5c", check_rc=False)  # kicks the pass
+        jobs = [j for j in json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
+                if j["Kind"] == "folder" and j["Key"] == "s5c"]
+        if any(j["Basis"] == "folder shadow cap" for j in jobs):
+            break
+        time.sleep(1)
+    check("s5_ledger_books_shadow", any(j["Basis"] == "folder shadow cap" and j["Booked"] == cap and j["Upper"] > 0 for j in jobs)
+          and any(j["Basis"] == "folder cap" for j in jobs), str(jobs))
+    # A stash of a large file (in the folder's repository, outside the upper's cap) and the ignored file:
+    # the shadow would exceed the cap -> refused, named, and the folder not reapable.
+    # A fresh folder, within the caps: the upper holds one of the two files at a time, the repository the stash.
+    g = create(e, "--name", "s5d")
+    w = e.sandbox(g, "head -c %d /dev/urandom > big.bin && git add big.bin && git stash -q && test ! -e big.bin "
+                     "&& head -c %d /dev/urandom > big.local" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
+    r = shadow_now(e, "s5d")
+    rec = record(e, "s5d")
+    refused = rec.get("shadow_refused") or {}
+    check("s5_shadow_cap_refused", w.returncode == 0 and r.returncode != 0 and "shadow refused" in r.stderr and "s5d" in r.stderr
+          and "bytes" in r.stderr and refused.get("bytes", 0) > cap and refused.get("cap") == cap,
+          "setup rc=%d %r; rc=%d err=%r refused=%s" % (w.returncode, w.stderr[-200:], r.returncode, r.stderr[-400:], refused))
+    left = e.root("du", "-sb", shadow_repo(e, "s5d"), check_rc=False).stdout.split()
+    check("s5_shadow_cap_refused_rolled_back", left and int(left[0]) <= cap, str(left))
+    e.bs("folder", "release", "s5d", check_rc=False)
+    e.bs("folder", "release", "s5c", check_rc=False)
+    check("s5_release_collects_shadow", e.root("test", "-e", shadow_repo(e, "s5c"), check_rc=False).returncode != 0,
+          shadow_repo(e, "s5c"))
 
 
 def audit_lines(e, msg):
@@ -971,6 +1015,12 @@ def reap(e):
                "rp-keepglob": "ninja >/dev/null && echo x > obj/x.keep",
                # main.o rebuilt into the upper first (the lower's warm copy is no trash candidate).
                "rp-trash": "touch src/main.c && ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
+    # Ruling F4: work the working tree does not show, each counted by the old worktree reaper (created after
+    # the ledger check below, so the first folders are not reaped before it).
+    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain",
+             "rp-skipwt": "echo '/* hidden */' >> src/main.c && git update-index --skip-worktree src/main.c",
+             "rp-subedit": "echo '/* sub */' >> sub/util.c",
+             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local"}
     fs = {}
     for n, script in scripts.items():
         fs[n] = create(e, "--name", n)
@@ -998,6 +1048,11 @@ def reap(e):
     du, job, space = got
     check("s5_ledger_charged_matches_upper", job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20
           and job[0]["Booked"] == space.get("booked") == 8388608, "du=%s job=%s space=%s" % got)
+    for n, script in later.items():
+        fs[n] = create(e, "--name", n)
+        r = e.sandbox(fs[n], script, check_rc=False)
+        if r.returncode != 0:
+            raise SystemExit("folder_acceptance: %s: %s %s" % (n, r.stdout[-300:], r.stderr[-300:]))
     time.sleep(20)
     t = svc_folder(e, "-op", "tick", "-json", check_rc=False)
     left = ls_views(e)
@@ -1009,6 +1064,15 @@ def reap(e):
           "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work", "rp-ignored" in left and "notes.local" in kept.get("rp-ignored", ""), "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work_glob", "rp-keepglob" in left and "obj/x.keep" in kept.get("rp-keepglob", ""), "kept=%s" % kept)
+    for n, want in (("rp-stash", "stash"), ("rp-skipwt", "skip-worktree"), ("rp-subedit", "submodule sub"),
+                    ("rp-commit", "not on the published line")):
+        check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
+              "kept=%r" % kept.get(n))
+    # The shadow holds what it counts: the stash entry's content is in the shadow repository.
+    srepo = shadow_repo(e, "rp-stash")
+    found = e.as_svc("sh", "-c", "git --git-dir=%s grep -q stashed $(git --git-dir=%s rev-list --all) && echo FOUND" % (srepo, srepo),
+                     check_rc=False).stdout
+    check("s5_shadow_holds_stash", "FOUND" in found, found[-200:])
     rd = e.sandbox(fs["rp-edit"], "cat untracked.txt", check_rc=False)
     check("s5_reap_kept_folder_usable", rd.stdout.strip() == "x", rd.stdout + rd.stderr[-200:])
     for n in fs:

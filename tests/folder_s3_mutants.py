@@ -24,7 +24,7 @@ MUTANTS = {
     "no_sanitize": ([("folder_repo.go", "func sanitizeFolderRepo(repo, emptyHooks string) error {\n",
                       "func sanitizeFolderRepo(repo, emptyHooks string) error {\n\tif !strings.HasSuffix(repo, \".tmp\") {\n\t\treturn nil\n\t}\n")],
                     MAIN, "s3_engine_git_ignores_planted_filter"),
-    "no_protect": ([("folder.go", '"protect=config:hooks", ', "")], MAIN, "s3_config_protected_on_host"),
+    "no_protect": ([("folder.go", '"protect=" + strings.Join(folderGitProtect, ":"), ', "")], MAIN, "s3_config_protected_on_host"),
     "sandbox_rw_config": ([("deploy/agent_sandbox.py", '    for name in ("config", "hooks"):\n', '    for name in ():\n')],
                           MAIN, "s3_config_hooks_readonly_in_sandbox"),
     "no_peer_check": ([("folder_agent.go", "if int(cred.Uid) != r.OwnerUID {", "if false {")], MAIN, "s3_peer_check_refuses_non_owner"),
@@ -43,6 +43,11 @@ MUTANTS = {
     # .git/modules from the top lower only (the defect before mergeLayerDir).
     "modules_top_layer_only": ([("folder_repo.go", "for i := len(layers) - 1; i >= 0; i-- {", "for i := 0; i >= 0; i-- {")],
                                SUBMODULE, "s3_submodule_status_after_landing"),
+    # Ruling F3: protection of everything git reads as configuration or a pointer, and the classifier's own git directory.
+    "git_mount_protects_top_only": ([("folder.go", '"protect=" + strings.Join(folderGitProtect, ":"), ', '"protect=config:hooks", ')],
+                                    MAIN, "s3_git_mount_protects_pointers"),
+    "classifier_follows_dotgit": ([("folder.go", '\treturn ",git_dir=" + r.shadowRepo() + ",git_refs=" + shadowHeadRef + r.ID\n',
+                                    '\treturn ",git_refs=HEAD"\n')], MAIN, "s3_classifier_ignores_agent_gitdir"),
 }
 
 

@@ -169,6 +169,32 @@ def main_tests(e):
     # the engine removes them before its own git runs, which would otherwise fail on O_EXCL.
     wh = e.root("find", rec["repo"], "-type", "c").stdout.split()
     check("s3_repo_no_whiteouts_after_engine_run", wh == [], str(wh))
+    # 8b. (ruling F3) What git reads as configuration or as a pointer elsewhere is refused through the
+    #     git mount, in the repository and in every submodule's (the independent review wrote commondir,
+    #     modules/sub/config and objects/info/alternates through it), and no symlink can be placed where
+    #     one of them could appear.
+    r = e.sandbox(fa_, "GD=$(git rev-parse --git-dir); for f in commondir objects/info/alternates modules/sub/config "
+                       "modules/sub/commondir modules/new/config hooks/pre-commit; do mkdir -p $GD/$(dirname $f) 2>/dev/null; "
+                       "if { printf x >> $GD/$f; } 2>/dev/null; then echo WRITABLE $f; else echo refused $f; fi; done; "
+                       "if ln -s /tmp $GD/modules/evil 2>/dev/null; then echo WRITABLE symlink; else echo refused symlink; fi; "
+                       "git status --porcelain >/dev/null && echo GIT_OK", check_rc=False)
+    check("s3_git_mount_protects_pointers", r.stdout.count("refused") == 7 and "WRITABLE" not in r.stdout and "GIT_OK" in r.stdout,
+          r.stdout[-500:] + r.stderr[-200:])
+    # 8c. (ruling F3) The trash classifier runs git only on the folder's shadow repository (git_dir=),
+    #     never on the repository the folder's root .git names: the agent builds a repository whose HEAD
+    #     records its untracked file, points .git at it and removes the file. Classified by that
+    #     repository the entry would be "in-git" (evictable); by the shadow repository it is precious.
+    r = e.sandbox(fa_, "set -e; GD=$(git rev-parse --git-dir); echo 'agent only' > own.txt; cp .git /tmp/dotgit; "
+                       "git init -q --bare $GD/x; B=$(git --git-dir=$GD/x hash-object -w own.txt); "
+                       "T=$(printf '100644 blob %s\town.txt\n' $B | git --git-dir=$GD/x mktree); "
+                       "C=$(git --git-dir=$GD/x commit-tree -m x $T); git --git-dir=$GD/x update-ref HEAD $C; "
+                       "echo \"gitdir: $GD/x\" > .git; rm own.txt; sleep 2; cat /tmp/dotgit > .git; git status --porcelain >/dev/null; echo DONE",
+                  check_rc=False)
+    trash = os.path.join(e.svc, "backend", "folders", a, "trash")
+    classes = e.root("sh", "-c", "for d in %s/*; do [ -e \"$d/own.txt\" ] && getfattr --only-values -n user.trash.class \"$d\"; echo; done" % trash,
+                     check_rc=False).stdout.split()
+    check("s3_classifier_ignores_agent_gitdir", "DONE" in r.stdout and classes == ["precious"],
+          "out=%r err=%r classes=%s" % (r.stdout[-200:], r.stderr[-300:], classes))
     # 9. The owner's repository is untouched by all of it.
     owner_after = owner_repo_state(e)
     check("s3_owner_repo_untouched", owner_before == owner_after, "%s -> %s" % (owner_before, owner_after))

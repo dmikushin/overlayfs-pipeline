@@ -134,6 +134,9 @@ type spaceJob struct {
 	// They are already out of the filesystem's free space, so only the rest
 	// of the worktree's allowance is booked (review SP-2: no double count).
 	upper uint64
+	// shadow: a folder's second booking, its shadow repository's cap on the
+	// filesystem that holds it (ruling F5); upper is then its size.
+	shadow bool
 }
 
 // booked is what j holds back from free space: Q x its reservation, less
@@ -584,12 +587,24 @@ func (l *spaceLedger) dropFolder(id string) {
 	l.publish()
 }
 
+// folderShadowBooking: what the ledger books for a folder's shadow
+// repository: its cap on the device holding it, and its size now.
+type folderShadowBooking struct {
+	project string
+	cap     uint64
+	bytes   uint64
+	dev     uint64
+}
+
 // syncFolders brings the folder bookings to the folders that exist (the
 // folder pass's measurement, id -> the upper's bytes): a folder gone without a
-// release request (reaped) loses its booking; each booking records the
-// bytes its upper holds (charged; the booking stays the cap).
-func (l *spaceLedger) syncFolders(charged map[string]uint64) {
+// release request (reaped) loses its bookings; each booking records the
+// bytes its upper holds (charged; the booking stays the cap). Each folder
+// also has a booking of its shadow repository's cap (SHADOWS), made here
+// the first time the pass sees the folder.
+func (l *spaceLedger) syncFolders(charged map[string]uint64, shadows map[string]folderShadowBooking) {
 	l.mu.Lock()
+	booked := map[string]bool{}
 	for k, j := range l.live {
 		if j.kind != "folder" || !j.created {
 			continue
@@ -599,7 +614,22 @@ func (l *spaceLedger) syncFolders(charged map[string]uint64) {
 			delete(l.live, k)
 			continue
 		}
+		if j.shadow {
+			booked[j.key] = true
+			if b, ok := shadows[j.key]; ok {
+				j.upper, j.reserve = b.bytes, max(b.cap, 1)
+			}
+			continue
+		}
 		j.upper = n
+	}
+	for id, b := range shadows {
+		if _, ok := charged[id]; !ok || booked[id] {
+			continue
+		}
+		l.nextID++
+		l.live[l.nextID] = &spaceJob{id: l.nextID, kind: "folder", project: b.project, key: id, reserve: max(b.cap, 1),
+			basis: "folder shadow cap", dev: b.dev, created: true, shadow: true, upper: b.bytes}
 	}
 	l.cond.Broadcast()
 	l.mu.Unlock()

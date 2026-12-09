@@ -23,14 +23,17 @@ package main
 //     directory) go to the daemon's ledger, which books the rest of the cap.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +42,11 @@ import (
 )
 
 const shadowRefPrefix = "refs/overlayfs-pipeline/shadow/"
+
+// shadowHeadRef + <id>: the folder's HEAD as of its last shadow, in its
+// shadow repository: the refs the fork's trash classifier checks a removed
+// file's content against (folderClassifierOptions).
+const shadowHeadRef = "refs/overlayfs-pipeline/head/"
 
 // folderTickPeriod: how often the daemon runs the folder pass (shadows,
 // lost-store restore, reaper, ledger).
@@ -55,6 +63,14 @@ type folderShadow struct {
 	Stamp       int64    `json:"stamp"`
 	Clean       bool     `json:"clean"`
 	IgnoredWork []string `json:"ignored_work,omitempty"`
+	// GitWork: the git state that is work beyond the working tree
+	// (folder_gitstate.py: stash, hidden edits, an operation in progress,
+	// notes, commits off the published line, submodules); GitState: its
+	// commit in the shadow repository (refs/overlayfs-pipeline/gitstate/<id>).
+	GitWork  []string `json:"git_work,omitempty"`
+	GitState string   `json:"gitstate,omitempty"`
+	// Bytes: the shadow repository's size after the shadow.
+	Bytes uint64 `json:"bytes,omitempty"`
 }
 
 type folderLost struct {
@@ -179,11 +195,25 @@ func takeFolderShadow(cfg *Config, r *folderRecord) (map[string]any, error) {
 		_ = saveFolder(cfg, r)
 		return nil, err
 	}
+	if ref, ok := report["refused"].(map[string]any); ok {
+		size, _ := ref["bytes"].(float64)
+		r.ShadowRefused = &folderShadowRefused{At: time.Now().UTC().Format(time.RFC3339), Bytes: uint64(size), Cap: r.shadowCap(),
+			Reason: fmt.Sprintf("the shadow repository %s would hold %d bytes, above its cap of %d (the folder's max_upper_bytes)", r.shadowRepo(), uint64(size), r.shadowCap())}
+		if err := saveFolder(cfg, r); err != nil {
+			return nil, err
+		}
+		logger.Error("folder shadow refused: over the shadow cap; the folder is not reapable", "folder", r.ID, "project", r.Project,
+			"owner_uid", r.OwnerUID, "bytes", uint64(size), "cap", r.shadowCap(), "repo", r.shadowRepo())
+		return nil, fmt.Errorf("folder %s: shadow refused: %s; the folder is not reapable until a shadow fits", r.ID, r.ShadowRefused.Reason)
+	}
+	r.ShadowRefused = nil
 	commit, _ := report["commit"].(string)
 	taken, _ := report["taken"].(string)
 	clean, _ := report["clean"].(bool)
+	size, _ := report["shadow_bytes"].(float64)
 	r.Shadow = &folderShadow{Commit: commit, Taken: taken, Checked: time.Now().UTC().Format(time.RFC3339), Stamp: stamp,
-		Clean: clean, IgnoredWork: jsonStrings(report["ignored_work"])}
+		Clean: clean, IgnoredWork: jsonStrings(report["ignored_work"]), GitWork: jsonStrings(report["git_work"]),
+		GitState: stringOf(report["gitstate"]), Bytes: uint64(size)}
 	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
 	}
@@ -477,6 +507,7 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 		return "", err
 	}
 	if _, err := takeFolderShadow(cfg, r); err != nil {
+		// A refused shadow (over the cap) keeps the folder too.
 		if merr := startFolderMount(cfg, r); merr != nil {
 			err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
 		}
@@ -487,6 +518,8 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 	switch {
 	case !s.Clean:
 		keep = "uncommitted changes (index or working tree differ from HEAD, untracked files included)"
+	case len(s.GitWork) > 0:
+		keep = "git state that is work: " + strings.Join(firstN(s.GitWork, 5), "; ")
 	case len(s.IgnoredWork) > 0:
 		keep = fmt.Sprintf("ignored files outside the build directories count as work: %s", strings.Join(firstN(s.IgnoredWork, 5), ", "))
 	}
@@ -514,11 +547,20 @@ func firstN(s []string, n int) []string {
 }
 
 // removeFolder removes a stopped folder (its lock held): the store, the
-// repository and the directories (the shadow repository stays), its view,
+// repository and the directories, its shadow repository and git view
+// (ruling F5: collected at release and reap; the reaper removes only a
+// folder whose proof shows nothing the published line lacks), its view,
 // its record.
 func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
 		return err
+	}
+	if r.Repo != "" {
+		for _, dir := range []string{r.shadowRepo(), r.gitView()} {
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("folder %s: remove %s: %w", r.ID, dir, err)
+			}
+		}
 	}
 	sn, closeSn, err := dial(cfg)
 	if err != nil {
@@ -553,13 +595,19 @@ func runFolderPass(ctx context.Context, cfg *Config, self string) {
 		return
 	}
 	charged := map[string]uint64{}
+	shadows := map[string]folderShadowBooking{}
 	files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
 	for _, f := range files {
 		if r, err := loadFolder(cfg, strings.TrimSuffix(filepath.Base(f), ".json")); err == nil {
 			charged[r.ID] = upperBytes(r)
+			if r.Repo != "" {
+				// The device of the directory that holds the shadow repositories.
+				dev, _ := deviceOf(filepath.Dir(filepath.Dir(r.Repo)))
+				shadows[r.ID] = folderShadowBooking{project: r.Project, cap: r.shadowCap(), bytes: dirBytes(r.shadowRepo()), dev: dev}
+			}
 		}
 	}
-	theLedger.syncFolders(charged)
+	theLedger.syncFolders(charged, shadows)
 }
 
 // startFolderPass runs the folder pass every folderTickPeriod; kick asks for
@@ -589,3 +637,193 @@ func kickFolderPass() {
 	}
 }
 
+// folderShadowRefused: a shadow refused because the shadow repository would
+// exceed its cap (ruling F5).
+type folderShadowRefused struct {
+	At     string `json:"at"`
+	Bytes  uint64 `json:"bytes"`
+	Cap    uint64 `json:"cap"`
+	Reason string `json:"reason"`
+}
+
+// shadowCap: the bytes a folder's shadow repository may hold. A shadow holds
+// the folder's work (tracked, untracked and ignored-work files, its own
+// commits and git state), all of which the upper holds within
+// max_upper_bytes, so the same cap; the ledger books it beside the upper's
+// (folderShadowBookings).
+func (r *folderRecord) shadowCap() uint64 { return max(r.MaxUpperBytes, 1) }
+
+// shadowGit: git on a shadow repository (service-owned, no client ever
+// writes it): no global or system config, no lazy fetch.
+func shadowGit(repo string, args ...string) *exec.Cmd {
+	cmd := sessionCommand("git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
+	cmd.Env = append(scrubEnv(os.Environ()), "GIT_DIR="+repo, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
+	cmd.Dir = "/"
+	return cmd
+}
+
+func shadowGitRun(repo string, args ...string) (string, error) {
+	cmd := shadowGit(repo, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("shadow repository %s: git %s: %w: %s", repo, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// shadowRefs: the refs a folder keeps in its shadow repository.
+func (r *folderRecord) shadowRefs() []string {
+	return []string{shadowRefPrefix + r.ID, shadowHeadRef + r.ID, gitStateRef + r.ID}
+}
+
+const gitStateRef = "refs/overlayfs-pipeline/gitstate/"
+
+// dirBytes: the bytes a directory tree allocates (each inode once).
+func dirBytes(root string) uint64 {
+	var total uint64
+	seen := map[uint64]bool{}
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		var st unix.Stat_t
+		if unix.Lstat(path, &st) != nil || seen[st.Ino] {
+			return nil
+		}
+		seen[st.Ino] = true
+		total += uint64(st.Blocks) * 512
+		return nil
+	})
+	return total
+}
+
+// shadowStateBytes: the bytes on disk of the objects the folder's refs in
+// its shadow repository reach, the published line's left out.
+func shadowStateBytes(r *folderRecord, repo string) (uint64, error) {
+	args := []string{"rev-list", "--objects", "--disk-usage"}
+	for _, ref := range r.shadowRefs() {
+		if oid, _ := shadowGitRun(repo, "rev-parse", "-q", "--verify", ref); oid != "" {
+			args = append(args, oid)
+		}
+	}
+	if r.Pending != nil && r.Pending.Base != "" {
+		args = append(args, "^"+r.Pending.Base)
+	}
+	out, err := shadowGitRun(repo, args...)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(out, 10, 64)
+}
+
+func packCount(repo string) int {
+	packs, _ := filepath.Glob(filepath.Join(repo, "objects", "pack", "*.pack"))
+	return len(packs)
+}
+
+// gcShadowRepo collects a shadow repository: one pack of what its refs reach
+// (objects of the canonical repository left out), unreachable objects
+// removed. Nothing else writes the repository (the folder's lock is held).
+func gcShadowRepo(repo string) error {
+	if _, err := shadowGitRun(repo, "-c", "pack.threads=1", "repack", "-a", "-d", "-l", "-q"); err != nil {
+		return err
+	}
+	_, err := shadowGitRun(repo, "prune", "--expire=now")
+	return err
+}
+
+// folderShadowJob is the shadow job (folder-job, the folder's lock held by
+// the caller): folder_rechain.py --mode shadow and folder_gitstate.py on the
+// folder's git view, the classifier's HEAD ref, then the cap: the shadow
+// repository is collected when it grows, and a shadow that leaves it above
+// the cap is refused (its refs set back, its objects collected) and reported
+// as "refused". Prints the combined report.
+func folderShadowJob(r *folderRecord, fov string) error {
+	repo := r.shadowRepo()
+	before := map[string]string{}
+	if fileExists(repo) {
+		for _, ref := range r.shadowRefs() {
+			before[ref], _ = shadowGitRun(repo, "rev-parse", "-q", "--verify", ref)
+		}
+	}
+	var out bytes.Buffer
+	store := filepath.Join(r.Canonical, "objects")
+	if err := runRechainScriptTo(r, fov, "shadow", store, r.Lowers, r.Lowers, r.Base, &out); err != nil {
+		return err
+	}
+	var report map[string]any
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		return fmt.Errorf("folder %s: folder_rechain.py --mode shadow printed no report: %w: %q", r.ID, err, out.String())
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := []string{filepath.Join(filepath.Dir(self), "folder_gitstate.py"), "--git-dir", r.gitView(), "--upper", r.upper(),
+		"--lowers", strings.Join(r.Lowers, ":"), "--fov", fov, "--store", store, "--published", r.Pending.Base,
+		"--shadow-repo", repo, "--folder", r.ID, "--hooks-dir", r.EmptyHooks, "--scratch", r.scratch() + "-gitstate"}
+	if r.SentObjects != "" {
+		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
+	}
+	cmd := sessionCommand("/usr/bin/python3", args...)
+	var gsOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &gsOut, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("folder %s: folder_gitstate.py: %w", r.ID, err)
+	}
+	var gs struct {
+		Work   []string `json:"work"`
+		Commit string   `json:"commit"`
+	}
+	if err := json.Unmarshal(gsOut.Bytes(), &gs); err != nil {
+		return fmt.Errorf("folder %s: folder_gitstate.py printed no report: %w: %q", r.ID, err, gsOut.String())
+	}
+	// "clean" stays the working tree's (index and working tree equal HEAD);
+	// the reaper reads git_work beside it.
+	report["git_work"], report["gitstate"] = gs.Work, gs.Commit
+	if head, _ := report["head"].(string); head != "" {
+		if _, err := shadowGitRun(repo, "update-ref", shadowHeadRef+r.ID, head); err != nil {
+			return err
+		}
+	}
+	// The new state's own bytes (its objects in this repository; those of the
+	// published line are the canonical repository's), decided before any
+	// collection: the previous state must still be there to go back to.
+	need, err := shadowStateBytes(r, repo)
+	if err != nil {
+		return err
+	}
+	if need > r.shadowCap() {
+		// Refused: the repository goes back to the previous shadow.
+		for _, ref := range r.shadowRefs() {
+			var err error
+			if before[ref] == "" {
+				_, err = shadowGitRun(repo, "update-ref", "-d", ref)
+			} else {
+				_, err = shadowGitRun(repo, "update-ref", ref, before[ref])
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if err := gcShadowRepo(repo); err != nil {
+			return err
+		}
+		report["refused"] = map[string]any{"bytes": need, "cap": r.shadowCap(), "after": dirBytes(repo)}
+	} else if size, packs := dirBytes(repo), packCount(repo); size > r.shadowCap()/2 || packs > 8 {
+		// Collected when it grows: what no ref reaches (older states) goes.
+		if err := gcShadowRepo(repo); err != nil {
+			return err
+		}
+	}
+	report["shadow_bytes"], report["shadow_cap"] = dirBytes(repo), r.shadowCap()
+	return json.NewEncoder(os.Stdout).Encode(report)
+}
+
+func stringOf(v any) string {
+	s, _ := v.(string)
+	return s
+}

@@ -25,7 +25,7 @@ MUTANTS = {
                   '"allow_other",\n\t\t"lockfile=" + r.lock(), ',
                   ["--only", "s1"], "s1_owner_existing_file"),
     "no_lockfile": ("folder.go", '"lockfile=" + r.lock(), ', "", ["--only", "s1"], "s1_second_writer_refused"),
-    "no_cap": ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",',
+    "no_cap": ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)', '\n\t}, ",") + folderClassifierOptions(r)',
                ["--only", "s1"], "s1_cap_enforced"),
     # setfacl runs through sessionCommand since af1a43e (TestSpawnsLeadSessions).
     "no_acl": ("folder.go", 'sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent)',
@@ -76,9 +76,9 @@ MUTANTS = {
                                     ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_build_outputs_only"),
     "reaper_ignores_ignored_work": ("folder_shadow.go", "\tcase len(s.IgnoredWork) > 0:\n", "\tcase false:\n",
                                     ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_ignored_work"),
-    "no_trash_exclude": ("folder.go", '\t}, ",") + trashExclude(r.BuildDirs)\n', '\t}, ",")\n',
+    "no_trash_exclude": ("folder.go", '\t}, ",") + folderClassifierOptions(r) + trashExclude(r.BuildDirs)\n', '\t}, ",") + folderClassifierOptions(r)\n',
                          ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_trash_excludes_build_dirs"),
-    "ledger_not_charged": ("spaceloop.go", "\t\tj.upper = n\n\t}\n\tl.cond.Broadcast()", "\t\t_ = n\n\t}\n\tl.cond.Broadcast()",
+    "ledger_not_charged": ("spaceloop.go", "\t\tj.upper = n\n\t}\n\tfor id, b := range shadows {", "\t\t_ = n\n\t}\n\tfor id, b := range shadows {",
                            ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_ledger_charged_matches_upper"),
     "shadow_drops_ignored_work": ("folder_rechain.py", "        if stored:\n", "        if False:\n", ["--only", "s5"],
                                   "s5_restore_keeps_ignored_work"),
@@ -113,9 +113,34 @@ MUTANTS = {
     "submodule_link_follows_symlink": ("folder_repo.go", "\t\tif err := writeFileNoFollow(r.upper(), filepath.Join(rel, \".git\"), \".git.tmp\", []byte(\"gitdir: \"+gd+\"\\n\"), 0o600, time.Time{}, 0o755); err != nil {",
                                        "\t\t_ = os.MkdirAll(filepath.Join(r.upper(), rel), 0755)\n\t\tif err := writeAtomic(filepath.Join(r.upper(), rel, \".git\"), []byte(\"gitdir: \"+gd+\"\\n\")); err != nil {",
                                        ["--only", "safepath"], "safepath_submodule_links_refused"),
+    # Ruling F4 (folder_gitstate.py, folderReap): the reaper's proof counts the git state a tree cannot hold.
+    "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
+                                ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
+    "gitstate_no_stash": ("folder_gitstate.py", '        if top.stash():\n            work.append(', '        if False:\n            work.append(',
+                          ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
+    "gitstate_no_hidden_edits": ("folder_gitstate.py", '        if len(e) > 2 and (e[0].islower() or e[0] == "S"):',
+                                 '        if False:', ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_skipwt"),
+    "gitstate_no_submodules": ("folder_gitstate.py", '                if not (l.startswith("160000 ") and "\\t" in l):\n                    continue\n                gitlink',
+                               '                if True:\n                    continue\n                gitlink', ["--only", "reap", "--idle-reap-hours", "0.005"],
+                               "s5_reap_keeps_subedit"),
+    "gitstate_no_own_commits": ("folder_gitstate.py", "        if mine:\n", "        if False:\n",
+                                ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_commit"),
+    "shadow_without_stash": ("folder_gitstate.py", '        for oid in top.stash():\n            parents.append(oid)\n',
+                             '        for oid in []:\n            parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
+                             "s5_shadow_holds_stash"),
+    # Ruling F5 (folderShadowJob, removeFolder, syncFolders): capped, collected, booked, removed.
+    "shadow_never_collected": ("folder_shadow.go", "; size > r.shadowCap()/2 || packs > 8 {\n", "; false && size+uint64(packs) > 0 {\n",
+                               ["--only", "s5"], "s5_shadow_collected"),
+    "shadow_cap_not_enforced": ("folder_shadow.go", "\tif need > r.shadowCap() {\n\t\t// Refused", "\tif false {\n\t\t// Refused",
+                                ["--only", "s5"], "s5_shadow_cap_refused"),
+    "shadow_not_booked": ("spaceloop.go", "\t\tif _, ok := charged[id]; !ok || booked[id] {", "\t\tif true {",
+                          ["--only", "s5"], "s5_ledger_books_shadow"),
+    "release_keeps_shadow": ("folder_shadow.go", "\t\tfor _, dir := range []string{r.shadowRepo(), r.gitView()} {",
+                             "\t\tfor _, dir := range []string{} {", ["--only", "s5"], "s5_release_collects_shadow"),
 }
 
-NOCAP = ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",')
+NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',
+         '\n\t}, ",") + folderClassifierOptions(r)')
 
 
 def tree(dest, edits):
