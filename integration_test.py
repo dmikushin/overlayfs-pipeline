@@ -17047,12 +17047,7 @@ DELEGATED = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', '
 def _fork_binary():
     """The fuse-overlayfs of the commit this tree records for its submodule
     (built by deploy/build-fuse-overlayfs.sh), never an older build."""
-    here = Path(__file__).resolve().parent
-    recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
-                              text=True).stdout.split()
-    if len(recorded) < 3:
-        return os.path.expanduser('~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs')
-    return os.path.expanduser(f'~/scratch/overlayfs-pipeline/fuse-build/fuse-overlayfs-{recorded[2][:12]}')
+    return scratch_paths.fork_binary()
 
 
 

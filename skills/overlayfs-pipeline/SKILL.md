@@ -88,7 +88,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 46 in the daemon's config, 29 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 48 in the daemon's config, 31 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -140,6 +140,8 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `restore_timeout_seconds` | 1800 | Bounds one project's restore (its seed) after a store loss; past it the restore is killed and retried by the next maintenance round. |
 | `max_attempts` | 32 | Bounds a landing's rebuilds; past it the landing exits 75 (`gave up after N attempts (max_attempts=M)`). |
 | `module_pin_retention_seconds` | 604800 (7 days) | Keeps a submodule commit pinned in a mirror this long after it was last received, even when the published tip no longer uses it. |
+| `folders` | absent: `<directory of control>/folders` (`/run/<name>/folders` under the unit) | Where the service mounts agent folders (folder.go). |
+| `fuse_overlayfs` | absent: `fuse-overlayfs` next to the build-snapshotter binary | The fork's binary the service mounts folders and verification folders with. |
 | `quota_bytes` | absent (never written by `init`; 0: none configured) | The service's user quota on the backend's filesystem, written by `provision.sh -q` and re-applied by the unit at start; with `user_quota=required` a limit of 0 read while this is set fails closed. |
 | `service_memory_max_bytes` | absent (never written by `init`; 0 means 16 GiB) | `memory.max` of the daemon's own leaf cgroup `<service>/daemon` (the daemon and its maintenance children; no swap and no `memory.high`, so a runaway daemon is killed at once and restarted instead of throttled for minutes). Jobs are capped by their own cgroups, admission reads the host's MemTotal and MemAvailable, and the unit's `MemoryMax` is a host backstop at 90 % of MemTotal (`deploy/provision.sh`). `status` shows `memory_limit_bytes` and `memory_current_bytes` of that leaf. |
 
@@ -177,6 +179,8 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `worktree.shadow_max_bytes` | absent: 8 GiB | Caps the project's private repository of engine state (worktree.py `WTP_SHADOW_MAX_BYTES`); `shadowgc` drops the oldest states first while it stays above the cap; a state that would exceed it is refused whole. |
 | `worktree.shadow_worktree_max_bytes` | absent: 256 MiB | Caps one worktree's engine state (its changes and index); a larger shadow is refused whole, never truncated. |
 | `worktree.discard_hours` | absent: 24 (`0`: kept until removed by hand) | How long `worktree remove --discard` keeps the upper and its trash parked under `<uppers>/.discarded`; `worktree undelete NAME --discarded` restores it meanwhile. |
+| `folder` | absent: folders take the defaults of the `folder:` section below | Bounds the project's agent folders (`max_upper_bytes`, `trash_max_bytes`, `build_dirs`, `ignored_work`, ...; see "Agent folders"). |
+| `sandbox` | absent: `network: false` | The agent sandbox's policy (deploy/agent_sandbox.py): `network: true` gives the agent's sandbox outbound access through pasta; otherwise loopback only (see "Agent sandbox launcher"). |
 | `restart` | absent: `unless-stopped` | `unless-stopped`: after a store loss the daemon restores a project that is up; `no`: it does not. |
 
 #### Caller environment keys
