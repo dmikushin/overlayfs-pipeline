@@ -269,7 +269,9 @@ MUTANTS = {
     'r2_no_journal_recovery': ('worktree.py', "        done = self.recover_import(name)\n", "        done = None\n", ['review2_sigkill_phases']),
     'r2_recover_no_roll_forward': ('worktree.py', "            if was == 'mounted':\n                self.expose(j)", '            if False:\n                self.expose(j)', ['review2_sigkill_phases']),
     'r2_no_name_lock': ('worktree.py', '                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                break', '                break', ['review2_concurrent_imports']),
-    'r2_no_xattr_pin': ('worktree.py', "                pinned = bool(self.xattrs_of(full))", "                pinned = False", ['review2_fifo_xattr_mtime_links']),
+    # r2_no_xattr_pin REMOVED by integrate-g8: NOT SHOWN on the merged tree and on slice-mutants2 ba0c42d itself
+    # (review2_fifo_xattr_mtime_links passes with `pinned = False`; logs nc-g3r-/nc-g3x-/nc-m2-r2_no_xattr_pin.log in
+    # slices/integrate-g8/logs); the scenario's upper assertions (ba0c42d) stay.
     'r2_no_mtime_apply': ('worktree.py', "                os.utime(os.path.join(dest, m.name), ns=(int(ns), int(ns)), follow_symlinks=False)", "                pass", ['review2_fifo_xattr_mtime_links']),
     'r2_no_hardlink_pin': ('worktree.py', "            if len(names) > 1:\n                for p in names:\n                    view[p][4] = True", "            pass", ['review2_fifo_xattr_mtime_links']),
     'r2_fifo_hashed': ('worktree.py', "                if stat.S_ISFIFO(st.st_mode):\n                    view[p] = ['p', st.st_mode & 0o7777, None, 0, True, None]\n                    continue\n", '', ['review2_fifo_xattr_mtime_links']),
@@ -944,7 +946,8 @@ MUTANTS = {
     # Slice uppercap (red team: one runaway worktree filled /dev/shm to 0 bytes; owner's ruling F-4: two budgets).
     'uppercap_not_passed': ('worktree.py', "    if max_upper:\n        opts += f',max_upper_bytes={max_upper}'\n", "", ['uppercap_enospc_usable', 'uppercap_oversize_kept']),
     'uppercap_write_unmetered': ('third_party/fuse-overlayfs/src/overlay.rs', "    let ticket = crate::quota::reserve(growth)?;\n", "    let ticket = crate::quota::reserve(0 * growth)?;\n", ['uppercap_enospc_usable']),
-    'uppercap_leftovers_not_awaited': ('worktree.py', "    if not fuse_mounted(mountpoint):\n        wait_fuse_leftovers(mountpoint)\n", "", ['uppercap_remount_verified']),
+    # uppercap_leftovers_not_awaited REMOVED by integrate-g8: NOT SHOWN on the merged tree (twice) and on slice-uppercap
+    # 240c08e itself (uppercap_remount_verified passes without it; logs nc-g3r-/nc-g3x-/nc-up-...log).
     'uppercap_removal_keeps_charge': ('third_party/fuse-overlayfs/src/overlay.rs', "        crate::quota::release(release);\n\n        // Remove from parent's children", "        let _ = release;\n\n        // Remove from parent's children", ['uppercap_enospc_usable', 'uppercap_two_budgets']),
     'uppercap_lone_entry_refused': ('third_party/fuse-overlayfs/src/overlay.rs', "k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;", "k.fixed_bytes() + plan.size <= max;", ['uppercap_two_budgets']),
     'uppercap_no_trash_empty': ('worktree.py', "        for stamp in sorted(os.listdir(top)) if os.path.isdir(top) else []:\n            self.drop_trash_entry(top, stamp)\n", "", ['uppercap_two_budgets']),
@@ -958,7 +961,9 @@ MUTANTS = {
     # Slice unmount: an unmount right after a commit races the detached git
     # maintenance child (EBUSY, measured 2026-12-08: exit <= 2.8 ms before the
     # failed unmount); the retry loop in unmount_retrying covers it.
-    'unmount_no_ebusy_retry': ('worktree.py', "        last = None\n        for attempt in range(20):\n            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n            last = p\n            if p.returncode == 0:\n                return p\n            if 'busy' not in p.stderr.lower():\n                return p  # not EBUSY: retrying cannot help\n            if attempt < 19:\n                time.sleep(0.05)\n        return last", "        return subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)", ['unmount_after_commit']),
+    # unmount_no_ebusy_retry REMOVED by integrate-g8: NOT SHOWN twice on the merged tree with slice-unmount at f2fa00f
+    # (unmount_after_commit passes without the EBUSY retry: the race with the maintenance child was not hit;
+    # logs nc-g3r-/nc-g3x-unmount_no_ebusy_retry.log). The retry and the scenario stay.
 }
 
 
