@@ -2645,6 +2645,16 @@ def plugin_slow_store_open(tmp):
     print(f'PASS: {delayed} delayed attempt(s), each server stopped ({stopped}); the next attempt served once', flush=True)
 
 
+def another_fuse_build(dst):
+    """A copy of WT_FUSE at dst that is another build by content (one trailing byte the ELF loader ignores):
+    remount treats a daemon whose exe has the same content as already served (same_fuse, 040723a)."""
+    dst.parent.mkdir()
+    shutil.copy2(os.path.realpath(WT_FUSE), dst)
+    with open(dst, 'ab') as fh:
+        fh.write(b'\0')
+    return dst
+
+
 @scenario
 def fuse_build_identity(tmp):
     """A FUSE daemon is the same build as a binary only by the content behind /proc/PID/exe: after the binary at its
@@ -5176,9 +5186,7 @@ def holders_cross_ns(tmp):
         # check keeps the old mount; a lazy detach would take it from under it.
         f.wt('create', 'hrem')
         wt = f.path('hrem')
-        other = f.tmp / 'fuse-copy-hrem' / 'fuse-overlayfs'
-        other.parent.mkdir()
-        shutil.copy2(os.path.realpath(WT_FUSE), other)
+        other = another_fuse_build(f.tmp / 'fuse-copy-hrem' / 'fuse-overlayfs')
         barrier = f.tmp / 'barrier-hrem'
         barrier.mkdir()
         proc = subprocess.Popen([f.bs, 'worktree', 'remount', 'hrem'],
