@@ -13615,8 +13615,10 @@ def removesafe_frozen_decision(tmp):
         r = f.wt('remove', 'n', check=False)
         go.touch()
         writer.wait()
-        assert r.returncode != 0 and (f.uppers / 'n/upper').is_dir(), (r.returncode, r.stderr[-300:])
-        assert 'mount namespace' in r.stderr, r.stderr[-300:]
+        # A held worktree is refused for now (75), before anything is
+        # journaled, shadowed or frozen.
+        assert r.returncode == 75 and (f.uppers / 'n/upper').is_dir(), (r.returncode, r.stderr[-300:])
+        assert 'mount namespace' in r.stderr and 'nothing was removed' in r.stderr, r.stderr[-300:]
         assert Client_mount_state(w) == 'mounted', 'the refused remove left the worktree detached here'
         assert (f.uppers / 'n/upper/late.txt').read_text() == 'late\n'
         print('PASS: remove refuses while a copy of the mount lives in another mount namespace; the late write is kept', flush=True)
