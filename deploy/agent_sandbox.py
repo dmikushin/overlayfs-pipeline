@@ -38,8 +38,14 @@ interactive(), which cannot unshare the network from Python):
   /opt/agent/bs                    the client (--client), read-only; `bs agent ...` talks to the
                                    channel
   /tmp                             a tmpfs of --tmp-size bytes (default 1 GiB)
-  network                          unshared (S3); the forced PID namespace and die-with-supervisor
-                                   come from spawn() itself (C7); clearenv (S6); disable_userns (S6)
+  network                          unshared (S3); with the project's sandbox.network: true, outbound
+                                   through pasta (A7), never the host's loopback services
+  caches                           each landing.caches volume outside the build path from the
+                                   agent's own --cache-root/<project>/<name> (C6)
+  seccomp                          mount, umount2, pivot_root, the new mount API, ptrace,
+                                   process_vm_writev, keyctl, add_key, request_key: EPERM (S6)
+  the rest                         the forced PID namespace and die-with-supervisor come from
+                                   spawn() itself (C7); clearenv (S6); disable_userns (S6)
 
 Never bound: the control socket, docker.sock, /run/user, the store or uppers, /dev/fuse (the /dev
 is bwrap's minimal one) and the owner's $HOME; `--print` shows the plan, and check_plan() refuses
@@ -55,6 +61,7 @@ import pwd
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -168,9 +175,68 @@ def options(bwrap, folder, steps, env, tmp_size):
     for k, v in env.items():
         o.setenv(k, v)
     o.set_chdir(folder["path_in_container"])
+    o.seccomp_fd(seccomp_fd())
     return o
 
 
+
+
+# ------------------------------------------------------------------ seccomp (design S6)
+# Denied inside the sandbox with EPERM: the mount family (the classic calls and the new mount API,
+# which reaches the same effect), ptrace and writes into another process's memory, and the kernel
+# keyring. Numbers from the kernel's syscall tables (arch/x86/entry/syscalls/syscall_64.tbl,
+# include/uapi/asm-generic/unistd.h).
+DENIED = ("mount", "umount2", "pivot_root", "ptrace", "process_vm_writev", "keyctl",
+          "add_key", "request_key", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "mount_setattr")
+SYSCALLS = {
+    # machine: (AUDIT_ARCH_*, {name: number})
+    "x86_64": (0xC000003E, {"mount": 165, "umount2": 166, "pivot_root": 155, "ptrace": 101, "process_vm_writev": 311,
+                            "keyctl": 250, "add_key": 248, "request_key": 249, "open_tree": 428, "move_mount": 429,
+                            "fsopen": 430, "fsconfig": 431, "fsmount": 432, "mount_setattr": 442}),
+    "aarch64": (0xC00000B7, {"mount": 40, "umount2": 39, "pivot_root": 41, "ptrace": 117, "process_vm_writev": 271,
+                             "keyctl": 219, "add_key": 217, "request_key": 218, "open_tree": 428, "move_mount": 429,
+                             "fsopen": 430, "fsconfig": 431, "fsmount": 432, "mount_setattr": 442}),
+}
+X32_BIT = 0x40000000
+
+
+def seccomp_program(machine=None):
+    """The classic BPF program (struct sock_filter[]) bwrap loads with --seccomp: a foreign
+    architecture is killed (a 32-bit entry would otherwise reach the same calls under other
+    numbers), x32 calls on x86_64 get EPERM, every DENIED call gets EPERM, the rest is allowed."""
+    machine = machine or os.uname().machine
+    if machine not in SYSCALLS:
+        raise SystemExit("agent_sandbox: no seccomp table for machine %s; refusing to start a sandbox without the filter" % machine)
+    arch, numbers = SYSCALLS[machine]
+    LD_W_ABS, JEQ_K, JGE_K, RET_K = 0x20, 0x15, 0x35, 0x06
+    KILL_PROCESS, ALLOW, ERRNO_EPERM = 0x80000000, 0x7FFF0000, 0x00050000 | 1
+    nrs = [numbers[n] for n in DENIED]
+    prog = [(LD_W_ABS, 0, 0, 4),            # seccomp_data.arch
+            (JEQ_K, 1, 0, arch),
+            (RET_K, 0, 0, KILL_PROCESS),
+            (LD_W_ABS, 0, 0, 0)]            # seccomp_data.nr
+    # The deny return is the last instruction: from instruction i, a jump of (last - i - 1) lands there.
+    body = []
+    if machine == "x86_64":
+        body.append((JGE_K, None, 0, X32_BIT))
+    for nr in nrs:
+        body.append((JEQ_K, None, 0, nr))
+    body.append((RET_K, 0, 0, ALLOW))
+    deny_at = len(body)
+    for i, (code, jt, jf, k) in enumerate(body):
+        if jt is None:
+            body[i] = (code, deny_at - i - 1, jf, k)
+    prog += body + [(RET_K, 0, 0, ERRNO_EPERM)]
+    return b"".join(struct.pack("=HBBI", *ins) for ins in prog)
+
+
+def seccomp_fd(machine=None):
+    """A memfd holding the program, positioned at 0, inheritable (bwrap reads it)."""
+    fd = os.memfd_create("agent-sandbox-seccomp", 0)
+    os.write(fd, seccomp_program(machine))
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    return fd
 
 
 # ------------------------------------------------------------------ outbound network (sandbox.network)
