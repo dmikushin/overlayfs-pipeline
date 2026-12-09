@@ -2228,7 +2228,8 @@ def harness_defaults_follow_checkout(tmp):
     d = defaults()
     scratch = checkout / '.scratch'
     assert d == {'scratch_root': str(scratch), 'fork_binary': f'{scratch}/fuse-build/fuse-overlayfs-{sub[:12]}',
-                 'upstream_fuse': f'{scratch}/worktree/fuse-upstream-9afb0e41dae1', 'disk_tmp': str(scratch)}, d
+                 'upstream_fuse': f'{scratch}/worktree/fuse-upstream-9afb0e41dae1', 'xuid_fuse_log': f'{scratch}/worktree/xuid-fuse.log',
+                 'selftest_work': f'{scratch}/service/selftest', 'disk_tmp': str(scratch)}, d
     other = Path(tmp) / 'scratch-root'
     d = defaults(OVERLAYFS_PIPELINE_SCRATCH=str(other))
     assert d['fork_binary'] == f'{other}/fuse-build/fuse-overlayfs-{sub[:12]}' and d['disk_tmp'] == str(other), d
