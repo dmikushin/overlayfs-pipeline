@@ -27,6 +27,11 @@ Client commands (`build-snapshotter worktree ...`):
   status [NAME]                health: mount, lowers, registration, lock
   recover [NAME]               remount worktrees whose FUSE daemon died
   verify                       verify the service's layers and every worktree
+  adopt NAME [--folder ID] [--branch REF]...
+                               convert worktree NAME into an agent folder (`folder adopt`): its
+                               upper, HEAD, branch, index, stash and submodule HEADs go to the
+                               service; the old worktree retires (upper parked under
+                               <uppers>/.adopted)
   import PATH|--all [--dry-run] [--jobs N] [--wt-config CFG] [--base REV]
                                take over worktrees made by overlay-worktree's wt
                                at the same path, with their work in progress
@@ -409,6 +414,8 @@ CLIENT_KILL_POINTS = {
     'fuse-selftest': ('fuse-selftest-mounted',),
     'stray': ('stray-moved',),
     'recover': ('recover-unregistered', 'recover-ensured'),
+    # folder adopt (Client.adopt_locked, adopt_finish); settle_adopt ends it from the service's answer.
+    'adopt': ('adopt-journaled', 'adopt-detached', 'adopt-sent', 'adopt-unregistered', 'adopt-parked'),
 }
 
 
@@ -3950,6 +3957,275 @@ class Client:
             os.remove(self.op_journal(name, 'undeleting'))  # its worktree is gone
         os.remove(self.op_journal(name, 'removing'))
 
+    # -- folder adopt: migration of a worktree into an agent folder (design/one-folder.md A6, C5, F6)
+    @property
+    def adopted_root(self):
+        """<uppers>/.adopted: the uppers of adopted worktrees (parked, not deleted) and one
+        <name>.json marker per adopted name, naming its folder."""
+        return os.path.join(self.uppers, '.adopted')
+
+    def adopted_marker(self, name):
+        p = os.path.join(self.adopted_root, f'{name}.json')
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def adopt_folder_id(name):
+        """The default folder id of worktree NAME: lower case, every other character a '-'
+        (build-snapshotter's folder ids are [a-z0-9][a-z0-9-]{0,47})."""
+        fid = re.sub(r'[^a-z0-9-]', '-', name.lower()).strip('-')[:48]
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', fid):
+            raise WtError(f'worktree name {name!r} gives no folder id; pass --folder ID')
+        return fid
+
+    def folder_cmd(self, *args, check=True):
+        p = subprocess.run([self.bs, 'folder', *args], capture_output=True, text=True)
+        if check and p.returncode:
+            raise (Refusal if p.returncode == 75 else WtError)(
+                f'folder {args[0]} failed ({p.returncode}): {p.stderr.strip()[-2000:]}')
+        return p
+
+    def adopt_state(self, fid):
+        """The service's `folder adopt-state FID`: state absent, pending, adopted or other."""
+        out = self.folder_cmd('adopt-state', fid).stdout
+        return json.loads(next(l for l in out.splitlines() if l.startswith('{')))
+
+    def adopt_work_dir(self, name):
+        return os.path.join(self.uppers, f'.adopt-{name}')
+
+    def adopt(self, name, fid=None, branches=()):
+        """`worktree adopt NAME [--folder ID] [--branch REF...]`: convert worktree NAME into an agent
+        folder of the service (`folder adopt`). Journaled (<uppers>/NAME.adopting.json): the old
+        worktree stays intact (registration, upper, meta) until the service reports the folder
+        adopted; a kill at any point is ended by settle_adopt (this command run again, or any
+        mount-watcher or reaper pass): either the old worktree back, mounted, or the folder adopted
+        and the old worktree retired (upper parked under <uppers>/.adopted, registrations ended)."""
+        check_name(name)
+        fid = fid or self.adopt_folder_id(name)
+        self.name_lock(name, 60)
+        try:
+            j = self.read_op(name, 'adopting')
+            if j is not None:
+                self.settle_adopt(name, j)
+            mark = self.adopted_marker(name)
+            if mark is not None:
+                raise Refusal(f'worktree {name} was adopted into folder {mark["folder"]} at {mark["time"]} (its upper is '
+                              f'parked at {mark["parked"]}); it is not adopted again')
+            if self.read_op(name, 'adopting') is not None:
+                raise Refusal(f'the adopt of {name} into folder {j["folder"]} is still pending at the service; '
+                              'run `worktree adopt` again after its recovery pass')
+            return self.adopt_locked(name, fid, list(branches))
+        finally:
+            self.name_unlock(name)
+
+    def adopt_locked(self, name, fid, branches):
+        m = self.meta(name)
+        if m is None:
+            raise WtError(f'no worktree {name}')
+        wt, upper_dir = self.wt_path(name), self.upper_dir(name)
+        upper = os.path.join(upper_dir, 'upper')
+        if self.mount_state(wt) != 'mounted':
+            raise Refusal(f'{wt} is not mounted ({self.mount_state(wt)}): `worktree recover {name}` first, so its state '
+                          'can be read')
+        admin, _ = self.registration(wt)
+        if admin is None:
+            raise Refusal(f'{wt} has no git registration in {self.repo}; nothing to adopt from')
+        busy = [f for f in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply')
+                if os.path.exists(os.path.join(admin, f))]
+        if busy:
+            raise Refusal(f'{wt} has an operation in progress ({", ".join(busy)}); finish or abort it before the adopt '
+                          '(the folder carries HEAD, branch, index, stash and submodule HEADs, not an operation\'s state)')
+        if self.git('ls-files', '-u', cwd=wt):
+            raise Refusal(f'{wt} has unmerged paths in its index; resolve them before the adopt')
+        st = self.adopt_state(fid)
+        if st['state'] != 'absent':
+            raise Refusal(f'folder {fid} already exists ({st["state"]}); pass --folder with another id')
+        held = self.in_use(wt, upper_dir)
+        if held:
+            raise Refusal(f'{wt} is in use by {", ".join(held)}; leave it first (nothing was adopted)')
+        work = self.adopt_work_dir(name)
+        journal = self.op_journal(name, 'adopting')
+        write_json(journal, {'name': name, 'folder': fid, 'worktree': wt, 'pid': os.getpid(),
+                             'time': datetime.datetime.now().isoformat(timespec='seconds')})
+        kill_at('adopt-journaled')
+        try:
+            shutil.rmtree(work, ignore_errors=True)
+            os.mkdir(work, 0o700)
+            state = self.adopt_git_state(name, m, wt, admin, branches, work)
+            before = self.fingerprint(upper)
+            self.detach_and_wait(wt)
+            kill_at('adopt-detached')
+            if self.fingerprint(upper) != before:
+                raise WtError(f'the upper {upper} changed while the git state was read; nothing was adopted')
+            self.adopt_upper_tar(upper, os.path.join(work, 'upper.tar'))
+            p = self.folder_cmd('adopt', '--project', self.project, '--name', fid, '--state', os.path.join(work, 'state.tar'),
+                                '--upper', os.path.join(work, 'upper.tar'), '--json', check=False)
+            kill_at('adopt-sent')
+            if p.returncode:
+                failure = (Refusal if p.returncode == 75 else WtError)(
+                    f'folder adopt {fid} failed ({p.returncode}): {p.stderr.strip()[-2000:]}')
+                raise failure
+            folder = json.loads(next(l for l in p.stdout.splitlines() if l.startswith('{')))
+        except BaseException as e:
+            out = self.settle_adopt(name, self.read_op(name, 'adopting'))
+            if out == 'finished':
+                return {'name': name, 'folder': fid, 'result': 'adopted (the service finished it)'}
+            raise WtError(f'{e} (adopt of {name}: {out})') if isinstance(e, Exception) else e
+        self.adopt_finish(name, fid)
+        self.audit('adopt', name=name, folder=fid, head=state['head'], base=state['base'])
+        return {'name': name, 'folder': fid, 'mount': folder.get('mount'), 'path_in_container': folder.get('path_in_container'),
+                'head': state['head'], 'branch': state['branch'], 'stash': len(state['stash']),
+                'submodules': [s['path'] for s in state['submodules']], 'adopt': folder.get('adopt')}
+
+    def adopt_git_state(self, name, m, wt, admin, branches, work):
+        """state.tar for the service: state.json and the packs (objects.pack: HEAD, the commits of the
+        index I and of the working tree W, the stash entries and the branches, without what the
+        published line has; modules/<n>.pack: each initialized submodule's HEAD)."""
+        env = dict(SHADOW_GIT_ENV, GIT_INDEX_FILE=os.path.join(work, 'index'))
+        idx = self.git('rev-parse', '--path-format=absolute', '--git-path', 'index', cwd=wt).strip()
+        if os.path.exists(idx):
+            shutil.copyfile(idx, env['GIT_INDEX_FILE'])
+        head = self.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=wt).strip()
+        branch = self.git('symbolic-ref', '-q', 'HEAD', cwd=wt, check=False).strip()
+        if not os.path.exists(idx):
+            self.git('read-tree', 'HEAD', cwd=wt, env=env)
+        i_tree = self.git('write-tree', cwd=wt, env=env).strip()
+        i_commit = self.git('commit-tree', i_tree, '-p', head, '-m', f'worktree adopt {name}: index', cwd=wt, env=env).strip()
+        self.git('add', '-A', cwd=wt, env=env)
+        w_tree = self.git('write-tree', cwd=wt, env=env).strip()
+        w_commit = self.git('commit-tree', w_tree, '-p', head, '-m', f'worktree adopt {name}: working tree', cwd=wt, env=env).strip()
+        refs = {}
+        for b in branches:
+            ref = b if b.startswith('refs/heads/') else f'refs/heads/{b}'
+            refs[ref] = self.git('rev-parse', '--verify', f'{ref}^{{commit}}').strip()
+        if branch:
+            refs[branch] = head
+        stash = []
+        if self.git('rev-parse', '--verify', '-q', 'refs/stash', check=False).strip():
+            for line in reversed(self.git('reflog', 'show', '--format=%H%x00%gs', 'refs/stash', '--').splitlines()):
+                oid, msg = line.split('\0', 1)
+                stash.append({'oid': oid, 'message': msg})
+        tip = self.fetch_published()
+        revs = [head, i_commit, w_commit] + [e['oid'] for e in stash] + list(refs.values()) + [f'^{tip}']
+        pack = subprocess.run(['git', '-C', self.repo, 'pack-objects', '--stdout', '--revs', '--thin', '-q'],
+                              input='\n'.join(revs).encode() + b'\n', capture_output=True)
+        if pack.returncode:
+            raise WtError(f'pack-objects of the adopt of {name} failed: {pack.stderr.decode(errors="replace").strip()}')
+        with open(os.path.join(work, 'objects.pack'), 'wb') as f:
+            f.write(pack.stdout)
+        subs, members = [], []
+        gitlinks = [l.split('\t', 1)[1] for l in self.git('ls-tree', '-r', '-z', w_tree, cwd=wt).split('\0')
+                    if l.startswith('160000 ')]
+        for i, path in enumerate(gitlinks):
+            sub = os.path.join(wt, path)
+            if not os.path.lexists(os.path.join(sub, '.git')):
+                continue  # not initialized in the worktree: the folder shows the lowers' checkout
+            shead = run_git(sub, 'rev-parse', '--verify', '-q', 'HEAD^{commit}', check=False).strip()
+            if not shead:
+                continue
+            at_base = run_git(self.repo, 'ls-tree', m['base'], '--', path, check=False).split()
+            # The base's submodule commit is in the snapshots' modules/<path>: not sent again.
+            exclude = [f'^{at_base[2]}'] if len(at_base) >= 3 and subprocess.run(
+                ['git', '-C', sub, 'cat-file', '-e', at_base[2] + '^{commit}'], capture_output=True).returncode == 0 else []
+            sp = subprocess.run(['git', '-C', sub, 'pack-objects', '--stdout', '--revs', '--thin', '-q'],
+                                input=('\n'.join([shead] + exclude) + '\n').encode(), capture_output=True)
+            if sp.returncode:
+                raise WtError(f'pack-objects of submodule {path} failed: {sp.stderr.decode(errors="replace").strip()}')
+            member = f'modules/{i}.pack'
+            with open(os.path.join(work, f'module-{i}.pack'), 'wb') as f:
+                f.write(sp.stdout)
+            members.append((member, os.path.join(work, f'module-{i}.pack')))
+            subs.append({'path': path, 'head': shead, 'pack': member})
+        state = {'version': 1, 'worktree': name, 'base': m['base'], 'head': head, 'branch': branch,
+                 'index_tree': i_tree, 'work_tree': w_tree, 'index_commit': i_commit, 'work_commit': w_commit,
+                 'branches': refs, 'stash': stash, 'submodules': subs}
+        with open(os.path.join(work, 'state.json'), 'w') as f:
+            json.dump(state, f, sort_keys=True)
+        with tarfile.open(os.path.join(work, 'state.tar'), 'w') as t:
+            t.add(os.path.join(work, 'state.json'), arcname='state.json')
+            t.add(os.path.join(work, 'objects.pack'), arcname='objects.pack')
+            for member, path in members:
+                t.add(path, arcname=member)
+        return state
+
+    @staticmethod
+    def adopt_upper_tar(upper, dst):
+        """The raw upper UPPER as a PAX tar at DST: entries as they are (no link followed), whiteouts as
+        0/0 character devices, hard links as links, opaque directories with their opaque xattr."""
+        with tarfile.open(dst, 'w', format=tarfile.PAX_FORMAT) as t:
+            for dirpath, dirnames, filenames in os.walk(upper):
+                rel = os.path.relpath(dirpath, upper)
+                for n in sorted(dirnames + filenames):
+                    full = os.path.join(dirpath, n)
+                    arc = n if rel == '.' else f'{rel}/{n}'
+                    ti = t.gettarinfo(full, arcname=arc)
+                    if ti is None:
+                        raise WtError(f'{full} is a socket or another file a tar cannot carry; move it out of the worktree '
+                                      'before the adopt')
+                    if ti.isdir():
+                        for x in os.listxattr(full, follow_symlinks=False):
+                            if x.endswith('opaque'):
+                                ti.pax_headers['SCHILY.xattr.' + x] = os.getxattr(full, x, follow_symlinks=False).decode(errors='replace')
+                    if ti.isreg():
+                        with open(full, 'rb') as f:
+                            t.addfile(ti, f)
+                    else:
+                        t.addfile(ti)
+
+    def settle_adopt(self, name, j):
+        """An adopt a kill interrupted (or one that failed), from the service's answer: adopted ->
+        the old worktree is retired (adopt_finish); absent or another folder -> the old worktree is
+        mounted again and the record goes; pending (the service's adopt runs, or its journal waits for
+        the recovery pass) -> nothing yet, the record stays. Returns 'finished', 'rolled back' or
+        'pending: <why>'."""
+        if j is None:
+            return 'nothing recorded'
+        st = self.adopt_state(j['folder'])
+        if st['state'] == 'pending':
+            return f'pending: {st.get("why")}'
+        if st['state'] == 'adopted' and (st.get('adopted') or {}).get('worktree') == name:
+            self.adopt_finish(name, j['folder'])
+            return 'finished'
+        wt = self.wt_path(name)
+        if self.mount_state(wt) != 'mounted' and self.meta(name) is not None:
+            self.recover(name)
+        shutil.rmtree(self.adopt_work_dir(name), ignore_errors=True)
+        os.remove(self.op_journal(name, 'adopting'))
+        return 'rolled back'
+
+    def adopt_finish(self, name, fid):
+        """The old worktree of an adopted folder retires, each step idempotent, the record last: the
+        git registration ends (commits only it records kept as lost refs, as remove does), the
+        service's registration ends, the upper is parked under <uppers>/.adopted/<name> (not deleted),
+        the marker names the folder."""
+        wt, upper_dir = self.wt_path(name), self.upper_dir(name)
+        if self.mount_state(wt) == 'stale':
+            subprocess.run(['fusermount3', '-u', '-z', wt], capture_output=True)
+        self.unregister(name, wt)
+        self.svc('unregister', name=name)
+        kill_at('adopt-unregistered')
+        os.makedirs(self.adopted_root, mode=0o700, exist_ok=True)
+        parked = os.path.join(self.adopted_root, name)
+        mark = self.adopted_marker(name)
+        if mark is not None:
+            parked = mark['parked']
+        if os.path.isdir(upper_dir):
+            if os.path.lexists(parked):
+                parked = f'{parked}-{int(time.time())}'
+            os.rename(upper_dir, parked)
+        if mark is None:
+            write_json(os.path.join(self.adopted_root, f'{name}.json'),
+                       {'name': name, 'folder': fid, 'parked': parked, 'time': datetime.datetime.now().isoformat(timespec='seconds')})
+        kill_at('adopt-parked')
+        if os.path.isdir(wt) and not os.listdir(wt):
+            os.rmdir(wt)
+        shutil.rmtree(self.adopt_work_dir(name), ignore_errors=True)
+        if os.path.exists(self.op_journal(name, 'adopting')):
+            os.remove(self.op_journal(name, 'adopting'))
+
     # -- R8: shadow snapshots of a worktree's changes
     def ensure_shadow_dir(self):
         """The caller's staging area, readable by the service's group (0750)."""
@@ -5292,7 +5568,7 @@ class Client:
             self.reserve.fill()
         return done
 
-    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move')
+    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'adopting')
 
     def unsettled(self):
         """Names with a record of an operation a crash may have interrupted:
@@ -5379,6 +5655,9 @@ class Client:
             j = self.read_op(name, 'stray-move')
             if j is not None:
                 out.append(self.settle_stray(name, j))
+            j = self.read_op(name, 'adopting')
+            if j is not None:
+                out.append('adopt ' + self.settle_adopt(name, j))
             if os.path.exists(self.journal_path(name)):
                 j = self.journal(name)
                 if j['phase'] not in ('committed', 'rolled-back', 'unimported'):
@@ -7720,6 +7999,10 @@ def client_main(argv):
                    help='re-create NAME from a parked discard: the one with TIMESTAMP (as worktree ls prints it), '
                         'default the newest')
     p = sub.add_parser('orphan-discard'); p.add_argument('orphan')
+    p = sub.add_parser('adopt', help='convert worktree NAME into an agent folder of the service (folder adopt)')
+    p.add_argument('name'); p.add_argument('--folder', help='folder id (default: NAME in lower case)')
+    p.add_argument('--branch', action='append', default=[], help='a further branch the folder\'s repository gets (the '
+                   'checked-out one always does); repeatable')
     p = sub.add_parser('shadow', help='store the non-ignored changes and index as refs/overlayfs-pipeline/shadow/UID/NAME')
     p.add_argument('name', nargs='?'); p.add_argument('--all', action='store_true')
     p = sub.add_parser('reaper'); p.add_argument('what', choices=['install', 'print'])
@@ -7905,6 +8188,9 @@ def client_main(argv):
                     failed += 1
                     print(json.dumps({'name': n, 'error': str(e)}, sort_keys=True), flush=True)
             return 1 if failed else 0
+        elif args.cmd == 'adopt':
+            print(json.dumps(c.adopt(args.name, args.folder, args.branch), sort_keys=True))
+            return 0
         elif args.cmd == 'orphan-discard':
             c.discard_orphan(args.orphan)
             print(f'discarded {args.orphan}')

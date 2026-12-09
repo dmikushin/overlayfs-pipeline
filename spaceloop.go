@@ -249,8 +249,8 @@ func admissionKind(argv []string) string {
 	case "land", "exec":
 		return argv[0]
 	case "folder":
-		// A folder books its upper cap from its create to its release.
-		if flags := flagPairs(argv); flags["op"] == "create" {
+		// A folder books its upper cap from its create (or adopt) to its release.
+		if flags := flagPairs(argv); flags["op"] == "create" || flags["op"] == "adopt" {
 			return "folder"
 		}
 	case "wtchain":

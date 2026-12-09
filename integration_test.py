@@ -709,7 +709,7 @@ def release_dir(tmp):
     release = Path(tmp) / 'release'
     release.mkdir()
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'overlay-land.sh', here / 'worktree.py', here / 'worktree_holders.py', here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_gitstate.py'):
+    for src in (binary, here / 'overlay-land.sh', here / 'worktree.py', here / 'worktree_holders.py', here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_gitstate.py', here / 'folder_adopt.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
@@ -8234,7 +8234,7 @@ def deny_hits(paths):
 def engine_has_no_project_identifiers(tmp):
     """The engine is universal: no engine source (Go, worktree.py, overlay-land.sh, install.sh, deploy/*.sh, deploy/*.service) and no tracked document names a project, a build system (cmake, ninja, ccache), a platform artefact (.obj) or a project's tool. A guard for a deny-list; it does not replace the review."""
     here = Path(__file__).resolve().parent
-    sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'worktree_holders.py', here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_gitstate.py', here / 'overlay-land.sh', here / 'install.sh'] +
+    sources = sorted(list(here.glob('*.go')) + [here / 'worktree.py', here / 'worktree_holders.py', here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_gitstate.py', here / 'folder_adopt.py', here / 'overlay-land.sh', here / 'install.sh'] +
                      list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')) +
                      tracked_documents(here))
     found = deny_hits(sources)
@@ -8246,7 +8246,7 @@ def engine_has_no_project_identifiers(tmp):
 # Go sources (*.go) are allowed in the root for now; a later slice moves them
 # under cmd/, and then this rule drops them.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'overlay-land.sh', 'worktree.py', 'worktree_holders.py', 'folder_rechain.py', 'folder_safepath.py', 'folder_gitstate.py', 'deploy', 'skills', 'tests', 'third_party'}
+                'overlay-land.sh', 'worktree.py', 'worktree_holders.py', 'folder_rechain.py', 'folder_safepath.py', 'folder_gitstate.py', 'folder_adopt.py', 'deploy', 'skills', 'tests', 'third_party'}
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
@@ -8508,7 +8508,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-recover': 'review_r4_client_settle_kills',
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',
-                'verify-folder': 's4_verify_kill_points'}
+                'verify-folder': 's4_verify_kill_points',
+                'folder-adopt': 'folder_adopt_kill_points', 'client-adopt': 'folder_adopt_kill_points'}
 
 
 def journal_points():
@@ -8599,6 +8600,7 @@ def source_kill_hooks():
                 and len(node.args) == 2 and isinstance(node.args[1], ast.Constant):
             add('BUILD_SNAPSHOTTER_TEST_KILL_AT', node.args[1].value, site)
     _py_sites(HERE / 'folder_rechain.py', visit_rechain)
+    _py_sites(HERE / 'folder_adopt.py', visit_rechain)
     for site, m in _go_sites(r'storeKillPoint\("([\w-]+)"\)'):
         add('BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT', m.group(1), site)
     # killPoint (slice r4-daemon); "atomic-temp:" + base is one hook, exported as atomic-temp:<base>.

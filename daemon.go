@@ -133,10 +133,12 @@ var requestSchemas = map[string]requestSchema{
 	// A sweep plan only.
 	"sweep": {positional: onlyNames("root", 0, 64)},
 	// folder: agent folders (folder.go); the owner is the peer's uid. A
-	// create with -base sends the base's objects as a pack on descriptor 3.
+	// create with -base sends the base's objects as a pack on descriptor 3; an adopt
+	// sends its git state on 3 and the old upper on 4 (folder_adopt.go).
 	"folder": {bools: []string{"json"}, values: map[string]*regexp.Regexp{"op": folderOps, "project": projectName,
-		"id": folderID, "base": oidPattern, "objects-fd": fdPattern}, needs: []string{"op"}, extra: []int{0, 1},
-		fdFlags: []string{"objects-fd"}, positional: folderPaths},
+		"id": folderID, "base": oidPattern, "objects-fd": fdPattern, "upper-fd": regexp.MustCompile(`^4$`)}, needs: []string{"op"}, extra: []int{0, 1, 2},
+		requires: map[string][]string{"upper-fd": {"objects-fd"}},
+		fdFlags: []string{"objects-fd", "upper-fd"}, positional: folderPaths},
 	// wtchain: the service side of worktree mode (worktree.go). gc and
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
@@ -1315,7 +1317,7 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 		// S5: the folder pass (shadows, ledger charges) catches up now.
 		kickFolderPass()
 	}
-	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "release") && code == 0 {
+	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "adopt" || flags["op"] == "release") && code == 0 {
 		// The folder's agent channel opens with the folder and closes with it.
 		agentChannelsPtr.Load().sync()
 	}
