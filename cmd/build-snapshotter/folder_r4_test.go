@@ -144,6 +144,65 @@ func TestSweepDeliveryLeftovers(t *testing.T) {
 	}
 }
 
+// Git writes the shadow's objects without the objects lock (pack-objects,
+// commit-tree, hash-object), through tmp_* temporaries: a sweep running while
+// git creates them never removes one, and still removes writeAtomic's own
+// leftovers (made with writeAtomic's naming) in the same directories.
+func TestSweepSparesGitTemporaries(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "s.git")
+	objects := filepath.Join(repo, "objects")
+	for _, d := range []string{"ab", "pack"} {
+		if err := os.MkdirAll(filepath.Join(objects, d), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engineTemp := func(dir, base string) string {
+		f, err := os.CreateTemp(filepath.Join(objects, dir), "."+base+"-") // writeAtomic's naming
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		return f.Name()
+	}
+	done := make(chan []string)
+	go func() {
+		var made []string
+		for i := 0; i < 2000; i++ {
+			for _, n := range []string{fmt.Sprintf("ab/tmp_obj_%06d", i), fmt.Sprintf("pack/tmp_pack_%06d", i),
+				fmt.Sprintf("pack/tmp_idx_%06d", i), fmt.Sprintf("pack/tmp_rev_%06d", i)} {
+				p := filepath.Join(objects, n)
+				if err := os.WriteFile(p, []byte("git"), 0400); err != nil {
+					panic(err)
+				}
+				made = append(made, p)
+			}
+		}
+		done <- made
+	}()
+	var made, leftovers []string
+	for sweeps := 1; made == nil; sweeps++ {
+		leftovers = append(leftovers, engineTemp("ab", "cdef"), engineTemp("pack", "pack-x.idx"))
+		if err := sweepDeliveryLeftovers(repo); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case made = <-done:
+			t.Logf("%d sweeps while %d git temporaries were written", sweeps, len(made))
+		default:
+		}
+	}
+	for _, p := range made {
+		if !fileExists(p) {
+			t.Errorf("the sweep removed git's temporary %s", p)
+		}
+	}
+	for _, p := range leftovers {
+		if fileExists(p) {
+			t.Errorf("the sweep left writeAtomic's temporary %s", p)
+		}
+	}
+}
+
 // emptyClientPack never names its file: nothing is left in TMPDIR.
 func TestEmptyClientPackLeavesNoName(t *testing.T) {
 	tmp := t.TempDir()
