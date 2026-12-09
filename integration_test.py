@@ -5798,6 +5798,67 @@ def unmount_after_commit(tmp):
 
 
 @scenario
+def unmount_ebusy_retry(tmp):
+    """Negative control for the EBUSY retry of unmount_retrying, made
+    deterministic: the real EBUSY (the detached `git maintenance run --auto`
+    child of a commit still leaving the mount) cannot be provoked on demand,
+    so the test hook WT_TEST_UNMOUNT_EBUSY_N=<n> fails the first n unmount
+    attempts with EBUSY. n=3 (within the 20-attempt budget): remove after a
+    commit succeeds, the worktree and its registration are gone, and stderr
+    names the 3 retries. n=100 (over the budget): remove refuses, naming the
+    holder, and the worktree stays mounted; a plain remove then succeeds."""
+    f = WorktreeFixture(tmp, yml_extra='  durable_refs: [refs/heads/keep]\n')
+    try:
+        def committed(name):
+            f.wt('create', name)
+            wt = f.path(name)
+            (wt / 'a/new.cpp').write_text(f'int {name}() {{ return 1; }}\n')
+            f.git(wt, 'add', 'a/new.cpp')
+            f.git(wt, 'commit', '-q', '-m', f'edit {name}')
+            f.git(wt, 'push', '-q', '-f', str(f.canonical), 'HEAD:refs/heads/keep')
+            return wt
+
+        def gone(name, wt):
+            assert not os.path.exists(wt), (name, 'worktree path still there')
+            assert not (f.uppers / name).exists(), (name, 'upper still there')
+            assert f'w-{name}-src' not in f.git(f.user, 'worktree', 'list'), (name, 'registration still there')
+            assert name not in {e['name'] for e in f.chain('list')}, (name, 'service registration still there')
+
+        wt = committed('e3')
+        r = f.wt('remove', 'e3', env={'WT_TEST_UNMOUNT_EBUSY_N': '3'}, check=False)
+        assert r.returncode == 0, (r.returncode, r.stdout[-400:], r.stderr[-400:])
+        assert 'after 3 EBUSY retries' in r.stderr, ('retries not named', r.stderr[-400:])
+        gone('e3', wt)
+        print('PASS: 3 injected EBUSY: remove after a commit retries 3 times, succeeds, worktree and registration gone', flush=True)
+
+        wt = committed('e100')
+        # Over the budget with nobody holding: the refusal comes from the
+        # injected EBUSY alone (no holder exists to name).
+        r = f.wt('remove', 'e100', env={'WT_TEST_UNMOUNT_EBUSY_N': '100'}, check=False)
+        assert r.returncode != 0, ('remove succeeded past the retry budget', r.stdout[-400:], r.stderr[-400:])
+        assert 'still EBUSY after 20 attempts' in r.stderr and 'is in use' in r.stderr, r.stderr[-600:]
+        assert os.path.ismount(wt) and (f.uppers / 'e100').exists(), 'refused remove did not keep the mount and upper'
+        # Over the budget with a real holder (cwd in the mount): the refusal
+        # names it by pid and command. A holder visible in /proc is caught by
+        # remove's in_use check before any unmount attempt, so this refusal
+        # does not go through the retry; a holder the check cannot see is
+        # named by unmount_holders after the budget (holders_cross_ns).
+        holder = subprocess.Popen(['sleep', 'infinity'], cwd=wt)
+        try:
+            r = f.wt('remove', 'e100', env={'WT_TEST_UNMOUNT_EBUSY_N': '100'}, check=False)
+        finally:
+            holder.kill()
+            holder.wait()
+        assert r.returncode != 0, ('remove succeeded with a holder', r.stdout[-400:], r.stderr[-400:])
+        assert f'is in use by {holder.pid}:sleep' in r.stderr, r.stderr[-600:]
+        assert os.path.ismount(wt) and (f.uppers / 'e100').exists(), 'refused remove did not keep the mount and upper'
+        f.wt('remove', 'e100')
+        gone('e100', wt)
+        print('PASS: 100 injected EBUSY: remove refuses after 20 attempts and keeps the mount; with a holder it is named; a plain remove then succeeds', flush=True)
+    finally:
+        f.finish()
+
+@scenario
 def worktree_chain_depth(tmp):
     """Delta layers per published commit; a worktree on a chain of depth > 1; writes at the root and in subdirectories."""
     f = WorktreeFixture(tmp)

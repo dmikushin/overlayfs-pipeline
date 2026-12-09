@@ -1009,6 +1009,10 @@ MUTANTS = {
     'linebuf_no_bound': ('ops.go', '\t\tif len(w.partial) >= w.lineMax && rest[0] != \'\\n\' {', '\t\tif false {', ['linebuf_land_no_newlines']),
     # slice-fullargv: without the record the disclosure of a request's full command line is not on record.
     'fullargv_record_dropped': ('explain.go', '\t\tauditLogger.Warn("full argv disclosed", "event", "full_argv", "subject", key)\n', '', ['explain_redaction_and_history']),
+    # Slice unmount-ctl: re-added against unmount_ebusy_retry, whose test hook
+    # WT_TEST_UNMOUNT_EBUSY_N makes the EBUSY deterministic. No retry: the
+    # first EBUSY (injected or real) is returned to the caller.
+    'unmount_no_ebusy_retry': ('worktree.py', "            if 'busy' not in p.stderr.lower():\n                return p  # not EBUSY: retrying cannot help\n", "            if True:\n                return p\n", ['unmount_ebusy_retry']),
 }
 
 
