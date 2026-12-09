@@ -948,6 +948,50 @@ def s5(e):
           and empty == [] and "lost" in human and "s5b" in human, "lost=%s mount=%s ls=%r" % (lv, empty, human[-400:]))
     for i in ("s5a", "s5b"):
         e.bs("folder", "release", i, check_rc=False)
+    s5_shadow_cap(e)
+
+
+def s5_shadow_cap(e):
+    """Ruling F5: the shadow repository is collected, capped (the folder's max_upper_bytes), booked in
+    the ledger, and removed at release. The review measured 65 MiB, then 129 MiB for two versions of
+    an ignored 64 MiB output, with nothing collecting or booking them."""
+    cap = int(e.a.cap)
+    f = create(e, "--name", "s5c")
+    sizes = []
+    for n in (1, 2):
+        e.sandbox(f, "head -c %d /dev/urandom > big.local && git check-ignore -q big.local" % (cap * 3 // 8))
+        r = shadow_now(e, "s5c")
+        rep = json.loads(r.stdout) if r.returncode == 0 else {}
+        sizes.append(rep.get("shadow_bytes", -1))
+    check("s5_shadow_collected", 0 < sizes[1] < cap * 5 // 8, "shadow bytes after each version of a %d-byte ignored file: %s" % (cap * 3 // 8, sizes))
+    jobs = []
+    for _ in range(60):
+        e.bs("folder", "status", "s5c", check_rc=False)  # kicks the pass
+        jobs = [j for j in json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
+                if j["Kind"] == "folder" and j["Key"] == "s5c"]
+        if any(j["Basis"] == "folder shadow cap" for j in jobs):
+            break
+        time.sleep(1)
+    check("s5_ledger_books_shadow", any(j["Basis"] == "folder shadow cap" and j["Booked"] == cap and j["Upper"] > 0 for j in jobs)
+          and any(j["Basis"] == "folder cap" for j in jobs), str(jobs))
+    # A stash of a large file (in the folder's repository, outside the upper's cap) and the ignored file:
+    # the shadow would exceed the cap -> refused, named, and the folder not reapable.
+    # A fresh folder, within the caps: the upper holds one of the two files at a time, the repository the stash.
+    g = create(e, "--name", "s5d")
+    w = e.sandbox(g, "head -c %d /dev/urandom > big.bin && git add big.bin && git stash -q && test ! -e big.bin "
+                     "&& head -c %d /dev/urandom > big.local" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
+    r = shadow_now(e, "s5d")
+    rec = record(e, "s5d")
+    refused = rec.get("shadow_refused") or {}
+    check("s5_shadow_cap_refused", w.returncode == 0 and r.returncode != 0 and "shadow refused" in r.stderr and "s5d" in r.stderr
+          and "bytes" in r.stderr and refused.get("bytes", 0) > cap and refused.get("cap") == cap,
+          "setup rc=%d %r; rc=%d err=%r refused=%s" % (w.returncode, w.stderr[-200:], r.returncode, r.stderr[-400:], refused))
+    left = e.root("du", "-sb", shadow_repo(e, "s5d"), check_rc=False).stdout.split()
+    check("s5_shadow_cap_refused_rolled_back", left and int(left[0]) <= cap, str(left))
+    e.bs("folder", "release", "s5d", check_rc=False)
+    e.bs("folder", "release", "s5c", check_rc=False)
+    check("s5_release_collects_shadow", e.root("test", "-e", shadow_repo(e, "s5c"), check_rc=False).returncode != 0,
+          shadow_repo(e, "s5c"))
 
 
 def audit_lines(e, msg):

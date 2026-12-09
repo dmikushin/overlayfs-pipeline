@@ -110,6 +110,10 @@ type folderRecord struct {
 	Shadow   *folderShadow   `json:"shadow,omitempty"`
 	Lost     *folderLost     `json:"lost,omitempty"`
 	Restored *folderRestored `json:"restored,omitempty"`
+	// ShadowRefused: the last shadow would have made the shadow repository
+	// exceed its cap; it was refused and the folder is not reapable until a
+	// shadow fits (ruling F5).
+	ShadowRefused *folderShadowRefused `json:"shadow_refused,omitempty"`
 }
 
 // folderCleaned: the ignored build outputs one rechain deleted from the

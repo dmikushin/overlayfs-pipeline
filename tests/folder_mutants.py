@@ -78,7 +78,7 @@ MUTANTS = {
                                     ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_ignored_work"),
     "no_trash_exclude": ("folder.go", '\t}, ",") + folderClassifierOptions(r) + trashExclude(r.BuildDirs)\n', '\t}, ",") + folderClassifierOptions(r)\n',
                          ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_trash_excludes_build_dirs"),
-    "ledger_not_charged": ("spaceloop.go", "\t\tj.upper = n\n\t}\n\tl.cond.Broadcast()", "\t\t_ = n\n\t}\n\tl.cond.Broadcast()",
+    "ledger_not_charged": ("spaceloop.go", "\t\tj.upper = n\n\t}\n\tfor id, b := range shadows {", "\t\t_ = n\n\t}\n\tfor id, b := range shadows {",
                            ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_ledger_charged_matches_upper"),
     "shadow_drops_ignored_work": ("folder_rechain.py", "        if stored:\n", "        if False:\n", ["--only", "s5"],
                                   "s5_restore_keeps_ignored_work"),
@@ -97,6 +97,15 @@ MUTANTS = {
     "shadow_without_stash": ("folder_gitstate.py", '        for oid in top.stash():\n            parents.append(oid)\n',
                              '        for oid in []:\n            parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
                              "s5_shadow_holds_stash"),
+    # Ruling F5 (folderShadowJob, removeFolder, syncFolders): capped, collected, booked, removed.
+    "shadow_never_collected": ("folder_shadow.go", "\tif size > r.shadowCap()/2 || len(packs) > 8 {\n", "\tif false {\n",
+                               ["--only", "s5"], "s5_shadow_collected"),
+    "shadow_cap_not_enforced": ("folder_shadow.go", "\tif size > r.shadowCap() {\n\t\t// Refused", "\tif false {\n\t\t// Refused",
+                                ["--only", "s5"], "s5_shadow_cap_refused"),
+    "shadow_not_booked": ("spaceloop.go", "\t\tif _, ok := charged[id]; !ok || booked[id] {", "\t\tif true {",
+                          ["--only", "s5"], "s5_ledger_books_shadow"),
+    "release_keeps_shadow": ("folder_shadow.go", "\t\tfor _, dir := range []string{r.shadowRepo(), r.gitView()} {",
+                             "\t\tfor _, dir := range []string{} {", ["--only", "s5"], "s5_release_collects_shadow"),
 }
 
 NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',
