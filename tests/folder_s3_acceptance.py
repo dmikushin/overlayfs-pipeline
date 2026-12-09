@@ -263,6 +263,48 @@ def kill_tests(e):
     check("kill_create_then_create", r.returncode == 0 and "OK" in r.stdout, r.stdout[-200:] + r.stderr[-300:])
 
 
+def remove_kill_tests(e):
+    """R4 (slice folder-r4): a release killed at every point of family folder-remove is finished by the next
+    daemon start: no record, journal, store, repository, shadow repository, git view, view, unit or socket."""
+    points = [l.split("\t")[1] for l in fa.sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+              if l.startswith("folder-remove\t")]
+    check("kill_remove_points_exported", len(points) == 4, str(points))
+    kdir = os.path.join(e.X, "killonce-remove")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
+    for n, point in enumerate(points):
+        fid = "kr%d" % n
+        e.stop_daemon()
+        e.start_daemon()
+        create(e, "--name", fid)
+        e.stop_daemon()
+        e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
+        r = e.bs("folder", "release", fid, check_rc=False)
+        killed = e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
+        journal = os.path.join(e.svc, "state", "folders", fid + ".remove")
+        left = e.root("test", "-e", journal, check_rc=False).returncode == 0
+        e.stop_daemon()
+        e.start_daemon()
+        for _ in range(600):
+            if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+                break
+            time.sleep(0.1)
+        repo = os.path.join(e.svc, "projects", "p", "folders", fid + ".git")
+        shadow = fa.shadow_repo(e, fid)
+        paths = [journal, os.path.join(e.svc, "state", "folders", fid + ".json"), os.path.join(e.svc, "backend", "folders", fid),
+                 repo, repo + ".tmp", repo + "-work", shadow, "%s-folders/%s" % (RUN, fid), "%s-folders/%s.repo" % (RUN, fid)]
+        stayed = [p for p in paths if e.root("test", "-e", p, check_rc=False).returncode == 0]
+        views = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-%s-" % fid)]
+        units = [u for u in (fa.SVC + "-folder@%s.service" % fid, fa.SVC + "-folder-git@%s.service" % fid)
+                 if e.as_svc("systemctl", "--user", "is-active", u, check_rc=False).stdout.strip() == "active"]
+        check("kill_remove_%s" % point, killed and left and r.returncode != 0 and stayed == [] and views == [] and units == [],
+              "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s" % (killed, left, r.returncode, stayed, views, units))
+    e.stop_daemon()
+    e.start_daemon()
+    f = create(e, "--name", "kr0")
+    r = e.sandbox(f, "git status --porcelain && echo OK", check_rc=False)
+    check("kill_remove_then_create", r.returncode == 0 and "OK" in r.stdout, r.stdout[-200:] + r.stderr[-300:])
+
+
 def submodule_tests(e):
     """A landing that moves the submodule, then a folder on the new tip: the folder's repository gets
     modules/sub from the whole chain (the landed layer holds only sub's index and config, no HEAD), so
@@ -302,7 +344,7 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
-    a.add_argument("--only", choices=("main", "kill", "submodule"))
+    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")
     # fa.Env.setup (S4) passes it to `bs init`; same default as folder_acceptance.py.
@@ -316,6 +358,8 @@ def main():
                 main_tests(e)
             if a.only == "kill":
                 kill_tests(e)
+            if a.only == "removekill":
+                remove_kill_tests(e)
             if a.only in (None, "submodule"):
                 submodule_tests(e)
         except SystemExit as x:

@@ -986,6 +986,52 @@ def s5(e):
     s5_shadow_cap(e)
 
 
+def restore_kills(e):
+    """R4 (slice folder-r4): a restore after a store loss SIGKILLed at every point of family folder-restore ends,
+    after the next daemon start, restored: mounted, the agent's work as the shadow holds it, no journal, one view.
+    Needs a testhooks build."""
+    points = [l.split("\t")[1] for l in sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+              if l.startswith("folder-restore\t")]
+    check("kill_restore_points_exported", len(points) == 3, str(points))
+    kdir = os.path.join(e.X, "killonce-restore")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
+    for n, point in enumerate(points):
+        fid = "rk%d" % n
+        f = create(e, "--name", fid)
+        e.sandbox(f, "echo work%d > rk.txt && echo s > staged.txt && git add staged.txt" % n, check_rc=False)
+        shadow_now(e, fid)
+        # store_loss with the kill armed in the daemon that restores.
+        e.stop_daemon()
+        e.as_svc("systemctl", "--user", "stop", SVC + "-folder@" + fid + ".service", check_rc=False)
+        e.root("sh", "-c", "grep -o ' %s[^ ]*' /proc/self/mounts | while read m; do fusermount3 -u -z \"$m\"; done" % e.svc, check_rc=False)
+        e.root("rm", "-rf", os.path.join(e.svc, "backend"))
+        e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
+        killed = False
+        for _ in range(2400):
+            killed = e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
+            if killed:
+                break
+            time.sleep(0.1)
+        journal = os.path.join(e.svc, "state", "folders", fid + ".restore")
+        left = e.root("test", "-e", journal, check_rc=False).returncode == 0
+        e.stop_daemon()
+        e.start_daemon()
+        views = wait_restored(e, [fid])
+        for _ in range(100):
+            if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+                break
+            time.sleep(0.1)
+        stayed = e.root("test", "-e", journal, check_rc=False).returncode == 0
+        work = e.sandbox(f, "cat rk.txt; git status --porcelain --untracked-files=all", check_rc=False).stdout.split()
+        snaps = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-%s-" % fid)]
+        v = views.get(fid) or {}
+        check("kill_restore_%s" % point, killed and left and not stayed and bool(v.get("restored")) and unit_active(e, fid) == "active"
+              and work == ["work%d" % n, "A", "staged.txt", "??", "rk.txt"] and len(snaps) == 1,
+              "killed=%s journal_left=%s journal_stayed=%s restored=%s unit=%s work=%s views=%s" % (
+                  killed, left, stayed, bool(v.get("restored")), unit_active(e, fid), work, snaps))
+        e.bs("folder", "release", fid, check_rc=False)
+
+
 def s5_shadow_cap(e):
     """Ruling F5: the shadow repository is collected, capped (the folder's max_upper_bytes), booked in
     the ledger, and removed at release. The review measured 65 MiB, then 129 MiB for two versions of
@@ -1199,7 +1245,7 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/folder-all/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill"))
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
@@ -1233,6 +1279,8 @@ def main():
             s5(e)
         if a.only == "reap":
             reap(e)
+        if a.only == "restorekill":
+            restore_kills(e)
     finally:
         if not a.keep:
             e.teardown()
