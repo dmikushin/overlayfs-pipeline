@@ -153,10 +153,17 @@ func folderAdoptClient(ctx context.Context, op string, args []string) error {
 // its old worktree (absent) or retire it (adopted); pending decides nothing.
 func folderAdoptState(cfg *Config, uid int, id string) error {
 	out := map[string]any{"id": id}
-	lock, err := lockFile(cfg, "folder-"+id, unix.LOCK_EX, 0, "folder "+id)
+	// The lock is waited for within the client's bound (cfg.lockTimeout, as
+	// every client request on a folder waits): the folder pass (folderTick:
+	// a shadow, a restore) holds it for seconds right after a restart, and a
+	// zero timeout answered pending then, so the client's settle left an
+	// adopt that had in fact finished (measured: folder-main's adopt kill
+	// points adopt-sent, adopt-unregistered and adopt-parked, audit "folder
+	// shadow taken" while adopt-state answered pending).
+	lock, err := lockFile(cfg, "folder-"+id, unix.LOCK_EX, cfg.lockTimeout(), "folder "+id)
 	if err != nil {
 		out["state"] = "pending"
-		out["why"] = "the folder's lock is held: an adopt or create is running"
+		out["why"] = "the folder's lock stayed held for lock_timeout_seconds: an adopt or create is running"
 		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 	defer lock.Close()
