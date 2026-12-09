@@ -1032,22 +1032,30 @@ def reap(e):
     check("s5_trash_excludes_build_dirs", "notes.local" in trash and not any(p.startswith("obj/") for p in trash), str(trash))
     # The ledger charges the upper (the trash not counted) and books the cap.
     upper = os.path.join(store_of(e, "rp-build"), "upper")
-    got = None
+    # The verdict is taken on the last observation made while the folder still existed (its upper and its
+    # booking both present): with --idle-reap-hours 0.005 the reaper may remove rp-build while this loop
+    # waits, and a folder already gone says nothing about its charge (folder-git's report: the mutant
+    # ledger_not_charged "failed" here only with du=-1 job=[], after the reap). `observed` counts them.
+    got, observed = None, 0
     for _ in range(30):
         e.bs("folder", "status", "rp-build", check_rc=False)  # kicks the pass
         d = e.root("du", "-s", "--block-size=1", upper, check_rc=False)
         du = int(d.stdout.split()[0]) if d.returncode == 0 else -1
         jobs = json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
-        job = [j for j in jobs if j["Kind"] == "folder" and j["Key"] == "rp-build"]
+        job = [j for j in jobs if j["Kind"] == "folder" and j["Key"] == "rp-build" and j.get("Basis") != "folder shadow cap"]
         fst = e.bs("folder", "status", "rp-build", check_rc=False)
         space = (json.loads(fst.stdout).get("space") or {}) if fst.returncode == 0 else {}
-        got = (du, job, space)
-        if job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20 and job[0]["Booked"] == space.get("booked") == 8388608:
+        if du < 0 or not job or not space:
+            if got is None:
+                got = (du, job, space)
+            break  # gone (reaped): the last observation while present decides
+        got, observed = (du, job, space), observed + 1
+        if job[0]["Upper"] == du == space.get("charged") and du > 2 << 20 and job[0]["Booked"] == space.get("booked") == 8388608:
             break
         time.sleep(0.5)
     du, job, space = got
-    check("s5_ledger_charged_matches_upper", job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20
-          and job[0]["Booked"] == space.get("booked") == 8388608, "du=%s job=%s space=%s" % got)
+    check("s5_ledger_charged_matches_upper", observed > 0 and job and job[0]["Upper"] == du == space.get("charged") and du > 2 << 20
+          and job[0]["Booked"] == space.get("booked") == 8388608, "observed=%d du=%s job=%s space=%s" % ((observed,) + got))
     for n, script in later.items():
         fs[n] = create(e, "--name", n)
         r = e.sandbox(fs[n], script, check_rc=False)
