@@ -1007,7 +1007,8 @@ MUTANTS = {
     'r4c_client_temps_kept': ('worktree.py', "        for t in stale_temps(dirs):\n            os.remove(t)\n", "        for t in []:\n            os.remove(t)\n", ['b6_uppers_sweep']),
     'r4c_temps_no_age': ('worktree.py', "            if stat.S_ISREG(st.st_mode) and now - st.st_mtime >= age:", "            if stat.S_ISREG(st.st_mode):", ['b6_uppers_sweep']),
     'r4c_mount_scan_kept': ('journal.go', "				if os.Remove(filepath.Join(cfg.WorktreeLayers, n)) == nil {", "				if false {", ['go:TestSweepAtomicTempsR4Chain']),
-    'r4c_restore_temps_kept': ('journal.go', '		filepath.Join(cfg.State, "restore"), discardedDir(cfg),\n', '', ['go:TestSweepAtomicTempsR4Chain']),
+    # r4c_restore_temps_kept re-pointed by integrate-g10: slice-r4-none (2783b6b) appended archiveDir(cfg) to that line.
+    'r4c_restore_temps_kept': ('journal.go', '\t\tfilepath.Join(cfg.State, "restore"), discardedDir(cfg), archiveDir(cfg),\n', '\t\tarchiveDir(cfg),\n', ['go:TestSweepAtomicTempsR4Chain']),
     # R4/B6 slice r4-chain (re-applied on main; r4c_* of the old branch renamed r4k_* because main took the r4c_ prefix).
     'r4k_gc_temp_taken_as_layer': ('worktree.py', "                                 if not e.endswith('.json') and not e.startswith('.') and '.json.tmp-' not in e\n", "                                 if not e.endswith('.json') and not e.startswith('.')\n", ['r4_chain_kill_points']),
     'r4k_gc_temps_kept': ('worktree.py', '                for t in temps:\n                    os.remove(t)\n', '                for t in []:\n                    os.remove(t)\n', ['r4_chain_kill_points']),
