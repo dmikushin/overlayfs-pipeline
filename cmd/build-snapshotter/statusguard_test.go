@@ -17,7 +17,10 @@ import (
 // TestMain also serves as the fs-read helper (fsRead execs this test binary):
 // FSREAD_TEST_HANG=GROUP,... blocks those groups forever (a hung read),
 // FSREAD_TEST_DELAY=DURATION delays every group (a slow but healthy read).
-func TestMain(m *testing.M) {
+// fsReadTestHelper runs the test binary as an fs-read or read-only command
+// helper when it was started as one (it never returns then); unit_test.go's
+// TestMain calls it first.
+func fsReadTestHelper() {
 	if len(os.Args) > 1 && os.Args[1] != "fs-read" && os.Getenv(fsReadHelperEnv) == "1" {
 		// A read-only command's helper (runCommandHelper).
 		for _, g := range strings.Split(os.Getenv("FSREAD_TEST_HANG"), ",") {
@@ -52,7 +55,6 @@ func TestMain(m *testing.M) {
 		os.Stdin = mustPipe(data)
 		os.Exit(fsReadMain())
 	}
-	os.Exit(m.Run())
 }
 
 // hangLikeD stands for a helper stuck in uninterruptible I/O: a process of

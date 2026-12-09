@@ -29,6 +29,7 @@ import (
 // transient scope with MemoryMax=BS_TEST_MEMORY_MAX (default 8G) and no swap;
 // without systemd-run only a soft runtime limit (GOMEMLIMIT) applies.
 func TestMain(m *testing.M) {
+	fsReadTestHelper()
 	limit := os.Getenv("BS_TEST_MEMORY_MAX")
 	if limit == "" {
 		limit = "8G"
