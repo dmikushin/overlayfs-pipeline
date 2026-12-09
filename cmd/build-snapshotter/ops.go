@@ -637,10 +637,13 @@ func transcribed(w *asyncWriter) *asyncWriter {
 	return w
 }
 
-// flushClient writes what the client is owed; called when no lock is held.
-// A client that never reads gets flushWait to start reading; then the
-// process ends anyway (the audit log has every record), so it neither hangs
-// forever nor ignores a SIGTERM.
+// flushClient writes what the client is owed and waits for every queued audit
+// record to be on disk (or counted as dropped), each append helper bounded by
+// request_timeout_seconds; called when no lock is held. A client that never
+// reads gets flushWait to start reading; then the process ends anyway (the
+// audit log has every record), so it neither hangs forever nor ignores a
+// SIGTERM. The audit flush is bounded by one bound + slack, so a hung log
+// filesystem does not hold the exit either.
 func flushClient() {
 	done := make(chan struct{})
 	go func() {
@@ -654,6 +657,7 @@ func flushClient() {
 	case <-time.After(flushWait):
 		auditLogger.Warn("client did not read its output; exiting without it", "waited", flushWait)
 	}
+	flushAudit()
 	requestTranscript.close()
 }
 

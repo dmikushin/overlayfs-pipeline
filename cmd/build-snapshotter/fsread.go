@@ -296,6 +296,11 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 				errFSUnresponsive, op, time.Since(start).Round(100*time.Millisecond), bound, cmd.Process.Pid)
 		}
 	}
+	// Reap the helper now: cmd.Wait already returned (exited), so its
+	// SIGKILLed remains cannot linger as zombies, and its exit status is the
+	// real one. A helper killed at a test kill point (exit 137) must not be
+	// mistaken for a hung one.
+	_ = cmd.Wait()
 	return stdout, stderr, exitStatusOf(cmd.ProcessState), nil
 }
 

@@ -1412,6 +1412,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		log.Info("client request finished", "argv", req.Argv, "exit", code, "supervisor_signal", signaled, "memory_max", limit, "written", written)
 		reply(controlReply{Exit: code})
 	}
+	// The records this request produced (started/finished, the argv ref)
+	// must be on disk before a reader can observe the reply's effect:
+	// flush before the post-reply actions whose side effects are observable
+	// (dropWorktree writes the ledger, extendWorktreeChain appends to the
+	// project's chain).
+	flushAudit()
 	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
 		theLedger.dropWorktree(flags["project"], worktreeKey)
 	}
