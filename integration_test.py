@@ -4003,31 +4003,50 @@ def review_r12_3_reread_failure(tmp):
 
 @scenario
 def review_r12_4_backoff_interruptible(tmp):
-    """R4 (round 12): a landing in a long rebuild backoff ends promptly when its request is cancelled (the client leaves); its ticket is freed. (down no longer cancels it: R8, review_h1_down_drains.)"""
-    # cleanup_timeout outlasts the backoff: the request supervisor's SIGKILL after cleanup_timeout seconds would
-    # otherwise free the ticket on its own, and an uninterruptible backoff would go unseen.
-    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000, cleanup_timeout=10,
+    """R4 (round 12): a landing in a long rebuild backoff ends promptly when it is stopped: when its train gets SIGTERM
+    itself (the unit's KillMode=control-group stop signals every process), and when its request is cancelled (the client
+    leaves); its ticket is freed. (down no longer cancels it: R8, review_h1_down_drains.)"""
+    f = project_fixture(tmp, maintenance_every=1000, publication_wait=60, max_attempts=1000,
                         daemon_env={'BUILD_SNAPSHOTTER_TEST_STEP': f'train-publish:{tmp}'})
-    land = f.start(f.side('src/b.c', 'backoff\n', 'backoff'), 'src/b.c')
-    try:
-        # Move the line just before each of seven publications: the rebuild backoff doubles to 5 s.
-        for n in range(1, 8):
-            wait_for(lambda: (f.tmp / f'train-publish.reached-{n}').exists() or land.poll() is not None, f'publication {n} not reached', 30)
-            tip = f.main()
-            moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
-            f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)
-            (f.tmp / f'train-publish.go-{n}').touch()
-        wait_for(lambda: any(json.loads(l).get('backoff') == 5_000_000_000 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l),
-                 'no 5 s backoff', 30)
-        started = time.monotonic()
-        land.terminate()
-        finish(land)
-        wait_for(lambda: f.depth() == 0, 'the cancelled landing kept its ticket', 10)
-        took = time.monotonic() - started
-    finally:
-        for n in range(1, 20):
-            (f.tmp / f'train-publish.go-{n}').touch()
-    # The backoff being interrupted is 5 s; the assert is relative to it.
+
+    def stopped_in_backoff(content, stop):
+        """Land a change, move the line before each of seven publications (the rebuild backoff doubles to 5 s), call
+        stop(land) once the train is in its second 5 s backoff, and return how long until its ticket was freed."""
+        for old in f.tmp.glob('train-publish.*'):
+            old.unlink()
+        fives = lambda: sum(1 for l in f.p.log.read_text().splitlines() if 'rebuilding' in l and json.loads(l).get('backoff') == 5_000_000_000)
+        before = fives()
+        land = f.start(f.side('src/b.c', content, 'backoff'), 'src/b.c')
+        try:
+            for n in range(1, 8):
+                wait_for(lambda: (f.tmp / f'train-publish.reached-{n}').exists() or land.poll() is not None, f'publication {n} not reached', 30)
+                tip = f.main()
+                moved = f.git(f.canonical, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-m', f'moved {n}')
+                f.git(f.canonical, 'update-ref', 'refs/heads/published', moved, tip)
+                (f.tmp / f'train-publish.go-{n}').touch()
+            wait_for(lambda: fives() >= before + 2, 'no second 5 s backoff', 30)
+            started = time.monotonic()
+            stop(land)
+            finish(land)
+            wait_for(lambda: f.depth() == 0, 'the stopped landing kept its ticket', 10)
+            return time.monotonic() - started
+        finally:
+            for n in range(1, 20):
+                (f.tmp / f'train-publish.go-{n}').touch()
+
+    def sigterm_train(land):
+        # Only the train gets the signal: the request's other processes (adapter, supervisor) would otherwise end it
+        # through the PID namespace, whatever the train's backoff does.
+        trains = [pid for pid, _, _ in descendants(f.d.proc.pid)
+                  if open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')[1:2] == [b'train']]
+        assert len(trains) == 1, ('expected one train process', trains)
+        os.kill(trains[0], signal.SIGTERM)
+
+    # The backoff being interrupted is 5 s; the asserts are relative to it.
+    took = stopped_in_backoff('backoff term\n', sigterm_train)
+    assert took < 5 / 2, ('a train stopped by SIGTERM waited out its backoff', took)
+    print(f'PASS: R4 a train stopped by SIGTERM in a 5 s backoff freed its ticket in {took:.1f}s', flush=True)
+    took = stopped_in_backoff('backoff\n', lambda land: land.terminate())
     assert took < 5 / 2, ('a cancelled landing waited out its backoff', took)
     print(f'PASS: R4 a landing cancelled in a 5 s backoff freed its ticket in {took:.1f}s', flush=True)
     f.d.stop()
