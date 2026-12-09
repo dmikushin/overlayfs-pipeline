@@ -122,7 +122,7 @@ worktree.py:Client.discard_finish	overwrite,rename,unlink,unregister	journal
 worktree.py:Client.discard_orphan_locked	overwrite,rmtree,unlink	journal
 worktree.py:Client.discard_park	overwrite	journal
 worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
-worktree.py:Client.expire_trash	rename,rmtree	journal
+worktree.py:Client.drop_trash_entry	rename,rmtree	journal
 worktree.py:Client.finish_remove	rmtree,unlink,unregister	journal
 worktree.py:Client.forward_evictions	unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss)
 worktree.py:Client.frozen_unfinished_work	unlink	journal

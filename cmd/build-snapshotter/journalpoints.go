@@ -157,7 +157,7 @@ var clientKillPoints = []struct {
 	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-journaled"}},
 	{"undelete", []string{"worktree.py:Client.copy_rest"}, []string{"undelete-partial"}},
 	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-written"}},
-	{"trash", []string{"worktree.py:Client.expire_trash"}, []string{"trash-expiring"}},
+	{"trash", []string{"worktree.py:Client.drop_trash_entry"}, []string{"trash-expiring"}},
 	{"settle", []string{"worktree.py:Client.undo_create"}, []string{"create-undo-pruned", "create-undo-unregistered"}},
 	{"settle", []string{"worktree.py:Client.settle_rechain"}, []string{"rechain-settle-switched", "rechain-settle-released"}},
 	{"orphan-discard", []string{"worktree.py:Client.discard_orphan_locked"}, []string{"orphan-discard-marked", "orphan-discard-deleted"}},
