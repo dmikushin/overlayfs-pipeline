@@ -3499,16 +3499,29 @@ class Client:
         off (holders_cross_ns, mutant wt_no_lazy_detach). Returns
         (returncode, stderr) of the last attempt; on EBUSY after the last
         attempt the holders are named by the caller through unmount_holders."""
+        # Test hook (WT_TEST_UNMOUNT_EBUSY_N=<n>): the first n attempts fail
+        # EBUSY without calling fusermount3, so the retry is exercised
+        # deterministically (scenario unmount_ebusy_retry; the real race with
+        # the maintenance child is not reproducible on demand). A release
+        # never sees it: the daemon's scrubEnv drops every *_TEST_* variable.
+        fake = int(os.environ.get('WT_TEST_UNMOUNT_EBUSY_N') or 0)
         last = None
         for attempt in range(20):
-            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
+            if attempt < fake:
+                p = subprocess.CompletedProcess(['fusermount3', '-u', wt], 1, '',
+                                                f'fusermount3: failed to unmount {wt}: Device or resource busy (WT_TEST_UNMOUNT_EBUSY_N)\n')
+            else:
+                p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
             last = p
             if p.returncode == 0:
+                if attempt:
+                    print(f'worktree: unmount of {wt} succeeded after {attempt} EBUSY retries', file=sys.stderr, flush=True)
                 return p
             if 'busy' not in p.stderr.lower():
                 return p  # not EBUSY: retrying cannot help
             if attempt < 19:
                 time.sleep(0.05)
+        print(f'worktree: unmount of {wt} still EBUSY after 20 attempts (19 retries)', file=sys.stderr, flush=True)
         return last
 
     def unmount_holders(self, wt, upper_dir=None, dev=None):
