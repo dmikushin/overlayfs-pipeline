@@ -128,8 +128,18 @@ def main_tests(e):
     out = r.stdout
     check("s3_other_refs_unreachable", len(bcommit) == 40 and "s3b.git\n" not in out
           and "not a git repository" in out and "could not get object info" in out
-          and "commit %s is not in this folder's repository" % bcommit in out,
+          # The pack of the commit is made inside the sandbox (ruling F3), where the other folder's
+          # objects are not: `agent land` stops there. The proxy's refusal of a commit its pack does not
+          # carry is TestAgentRequestImportsClientPack.
+          and "bad object %s" % bcommit in out,
           "b=%s out=%r" % (bcommit[:12], out[-700:]))
+    # A client that skips the sandbox's pack (a `git` shim answering pack-objects with an empty pack): the
+    # proxy imports what it got and refuses the commit, which neither that pack nor the canonical objects hold.
+    r = e.sandbox(fa_, "mkdir -p /tmp/shim; printf '#!/bin/sh\\ncase \"$1\" in pack-objects) exec /usr/bin/git pack-objects --stdout -q </dev/null;; esac\\n"
+                       "exec /usr/bin/git \"$@\"\\n' > /tmp/shim/git; chmod +x /tmp/shim/git; PATH=/tmp/shim:$PATH bs agent land %s 2>&1; echo rc=$?" % bcommit,
+                  check_rc=False)
+    check("s3_other_commit_refused_by_proxy", "commit %s is not in this folder's repository" % bcommit in r.stdout and "rc=0" not in r.stdout,
+          r.stdout[-500:])
     # 7. config and hooks are read-only inside the sandbox; the git mount refuses on the host too.
     r = e.sandbox(fa_, "GD=$(git rev-parse --git-dir); git config filter.x.clean 'touch /tmp/pwned' 2>&1; echo rc=$?; "
                        "printf x >> $GD/config 2>&1; echo rc=$?; touch $GD/hooks/post-commit 2>&1; echo rc=$?", check_rc=False)
@@ -137,6 +147,12 @@ def main_tests(e):
     check("s3_config_hooks_readonly_in_sandbox", r.stdout.count("rc=") == 3 and r.stdout.count("rc=0") == 0 and "filter" not in cfg
           and not cfg.endswith("x") and e.root("test", "-e", os.path.join(rec["repo"], "hooks", "post-commit"), check_rc=False).returncode != 0,
           r.stdout[-400:])
+    # The sandbox's own layer, seen without the git mount's protect= below it: config and hooks are
+    # read-only bind mounts there (mountinfo, field 5 = mount point, field 6 = options).
+    r = e.sandbox(fa_, "GD=$(git rev-parse --absolute-git-dir); awk -v c=$GD/config -v h=$GD/hooks '$5==c||$5==h {print $5, $6}' /proc/self/mountinfo",
+                  check_rc=False)
+    ro = dict(l.split(" ", 1) for l in r.stdout.strip().splitlines() if " " in l)
+    check("s3_config_hooks_ro_binds_in_sandbox", len(ro) == 2 and all(v.split(",")[0] == "ro" for v in ro.values()), r.stdout[-300:] + r.stderr[-200:])
     r = e.as_agent("sh", "-c", "{ printf '[filter \"x\"]\\n' >> %s/config; } 2>&1; echo rc=$?; { rm -f %s/config; } 2>&1; echo rc=$?" % (fa_["repo_mount"], fa_["repo_mount"]), check_rc=False)
     cfg = e.root("cat", os.path.join(rec["repo"], "config"), check_rc=False).stdout
     check("s3_config_protected_on_host", r.stdout.count("rc=0") == 0 and "not permitted" in r.stdout and "filter" not in cfg

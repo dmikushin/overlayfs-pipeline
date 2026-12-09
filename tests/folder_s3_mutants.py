@@ -26,13 +26,20 @@ MUTANTS = {
                     MAIN, "s3_engine_git_ignores_planted_filter"),
     "no_protect": ([("folder.go", '"protect=" + strings.Join(folderGitProtect, ":"), ', "")], MAIN, "s3_config_protected_on_host"),
     "sandbox_rw_config": ([("deploy/agent_sandbox.py", '    for name in ("config", "hooks"):\n', '    for name in ():\n')],
-                          MAIN, "s3_config_hooks_readonly_in_sandbox"),
+                          # Re-pointed: s3_config_hooks_readonly_in_sandbox cannot see this layer since the git
+                          # mount's recursive protect= refuses the same writes one layer lower (folder-git's
+                          # report: ESCAPED); the mountinfo check looks at the sandbox's binds themselves.
+                          MAIN, "s3_config_hooks_ro_binds_in_sandbox"),
     "no_peer_check": ([("folder_agent.go", "if int(cred.Uid) != r.OwnerUID {", "if false {")], MAIN, "s3_peer_check_refuses_non_owner"),
     "proxy_forwards_all": ([("folder_agent.go", "	if !slices.Contains(agentChannelOps, op) {\n", "	if false {\n"),
                             ("folder_agent.go", '	return nil, nil, agentRefusal(id, "%q is not allowed", op)\n', "	return argv, nil, nil\n")],
                            MAIN, "s3_refused_down"),
     "land_any_commit": ([("folder_agent.go", "		if err := inRepo(oid); err != nil {\n			return nil, nil, err\n		}\n		if op == \"measure\"",
-                          "		if op == \"measure\"")], MAIN, "s3_other_refs_unreachable"),
+                          "		if op == \"measure\"")],
+                         # Re-pointed: since the pack is made in the sandbox, `agent land <other folder's commit>`
+                         # stops in the client (s3_other_refs_unreachable passes with or without the proxy's
+                         # check); a client shimming an empty pack reaches the proxy.
+                         MAIN, "s3_other_commit_refused_by_proxy"),
     "socket_open_to_all": ([("folder_agent.go", "if err := os.Chmod(path, 0600); err != nil {", "if err := os.Chmod(path, 0666); err != nil {")],
                            MAIN, "s3_socket_mode"),
     "release_keeps_repo": ([("folder.go", "for _, dir := range []string{r.Repo + \".tmp\", r.Repo, r.repoWork()} {",

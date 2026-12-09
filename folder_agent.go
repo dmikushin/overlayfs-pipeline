@@ -12,11 +12,11 @@ package main
 // runs it through the daemon's normal path (runRequest: admission, ledger,
 // request supervisor) as the folder's owner. It accepts only:
 //
-//	land OID [ARG...]       OID's objects come from this folder's repository
-//	measure OID -- CMD...   exec -commit OID, objects from this folder's repository
+//	land OID [ARG...]       OID's objects: the client's pack on descriptor 3, imported into a git view of the request's own
+//	measure OID -- CMD...   exec -commit OID, objects as for land
 //	status                  folder -op status -id ID
 //	ls [-json]              folder -op ls -id ID
-//	explain KEY             a commit of this folder's repository, or a request this channel forwarded
+//	explain KEY             a commit (its pack on descriptor 3, as for land), or a request this channel forwarded
 //	undelete [PATH...]      folder -op undelete -id ID
 //
 // Everything else is refused with a message naming the proxy and the folder.
@@ -222,16 +222,34 @@ func (a *agentChannels) handle(id string, conn *net.UnixConn) {
 		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "%v", err).Error()})
 		return
 	}
-	if len(files) != 3 {
-		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "takes stdin, stdout and stderr only, got %d descriptors", len(files)).Error()}) // never the client's objects: they come from the folder's repository
+	// land, measure and explain OID carry the client's pack on descriptor 3
+	// (agentClient makes it inside the sandbox); every other request carries
+	// stdin, stdout and stderr only.
+	wantFiles := 3
+	if agentNeedsPack(req.Argv) {
+		wantFiles = 4
+	}
+	if len(files) != wantFiles {
+		what := "stdin, stdout and stderr"
+		if wantFiles == 4 {
+			what += " and the commit's pack"
+		}
+		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "this request takes %d descriptors (%s), got %d", wantFiles, what, len(files)).Error()})
 		return
 	}
-	argv, extra, err := agentTranslate(cfg, r, req.Argv)
+	var clientPack *os.File
+	if wantFiles == 4 {
+		clientPack = files[3]
+	}
+	argv, extra, err := agentTranslate(cfg, r, req.Argv, clientPack)
 	if err != nil {
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
-	files = append(files, extra...)
+	files = append(files[:3], extra...)
+	if clientPack != nil {
+		clientPack.Close()
+	}
 	if err := checkRequest(argv, len(files)-3); err != nil {
 		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "the translated request is invalid: %v", err).Error()})
 		return
@@ -265,10 +283,16 @@ func agentRequestKnown(cfg *Config, id, request string) bool {
 	return err == nil && slices.Contains(strings.Split(string(data), "\n"), request)
 }
 
+// agentNeedsPack: the requests that name a commit of the folder (land OID,
+// measure OID, explain OID) and so carry the client's pack of it.
+func agentNeedsPack(argv []string) bool {
+	return len(argv) >= 2 && (argv[0] == "land" || argv[0] == "measure" || argv[0] == "explain" && oidPattern.MatchString(argv[1]))
+}
+
 // agentTranslate turns an agent's request into the control request for its
-// folder, with the descriptors the proxy adds (a pack from the folder's
-// repository for land and measure).
-func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*os.File, error) {
+// folder, with the descriptors the proxy adds (for land and measure, a pack
+// the engine made from what it imported out of CLIENTPACK).
+func agentTranslate(cfg *Config, r *folderRecord, argv []string, clientPack *os.File) ([]string, []*os.File, error) {
 	id := r.ID
 	if len(argv) == 0 {
 		return nil, nil, agentRefusal(id, "empty request")
@@ -280,11 +304,36 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*o
 	if r.Repo == "" {
 		return nil, nil, agentRefusal(id, "the folder has no repository of its own")
 	}
+	// land, measure and explain OID run git only on a git view of their own
+	// (service-owned, outside every sandbox; ruling F3), removed when the
+	// translation is done: never on the folder's repository, which the
+	// client writes. The view borrows no object from that repository: the
+	// commit's objects are the client's pack, imported with index-pack
+	// --strict (ruling F3: the engine never reads the agent's object store
+	// in place).
+	var view string
+	defer func() {
+		if view != "" {
+			_ = os.RemoveAll(view)
+		}
+	}()
 	inRepo := func(oid string) error {
 		if !oidPattern.MatchString(oid) {
 			return agentRefusal(id, "%s: %q is not a full commit id", op, clipClient(oid))
 		}
-		if _, err := folderGitOutput(r, "cat-file", "-e", oid+"^{commit}"); err != nil {
+		if view == "" {
+			view = filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-"+newID()[:12]+".git")
+		}
+		if _, err := buildFolderGitViewAt(r, view, false); err != nil {
+			return agentRefusal(id, "%s: build the request's git view: %v", op, err)
+		}
+		if clientPack == nil {
+			return agentRefusal(id, "%s: no pack of commit %s on descriptor 3 (`agent %s` makes it inside the sandbox)", op, oid, op)
+		}
+		if err := importClientPack(r, view, clientPack); err != nil {
+			return agentRefusal(id, "%s: the client's pack of commit %s: %v", op, oid, err)
+		}
+		if _, err := serviceGitOutput(r, view, "cat-file", "-e", oid+"^{commit}"); err != nil {
 			return agentRefusal(id, "%s: commit %s is not in this folder's repository", op, oid)
 		}
 		return nil
@@ -301,9 +350,9 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*o
 		if op == "measure" && (len(args) < 3 || args[1] != "--") {
 			return nil, nil, agentRefusal(id, "measure OID -- COMMAND [ARG...]")
 		}
-		pack, err := folderPack(r, oid)
+		pack, err := folderPack(r, view, oid)
 		if err != nil {
-			return nil, nil, agentRefusal(id, "%s: pack commit %s from the folder's repository: %v", op, oid, err)
+			return nil, nil, agentRefusal(id, "%s: pack commit %s from the request's git view: %v", op, oid, err)
 		}
 		if op == "land" {
 			return append([]string{"land", "-project", r.Project, "-objects-fd", "3", oid}, args[1:]...), []*os.File{pack}, nil
@@ -346,13 +395,10 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string) ([]string, []*o
 	return nil, nil, agentRefusal(id, "%q is not allowed", op)
 }
 
-// folderPack prepares OID's objects from the folder's repository as a thin
+// folderPack prepares OID's objects from the request's git VIEW as a thin
 // pack against the published line (what `land` sends), spooled to an
 // unlinked file.
-func folderPack(r *folderRecord, oid string) (*os.File, error) {
-	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
-		return nil, err
-	}
+func folderPack(r *folderRecord, view, oid string) (*os.File, error) {
 	revs := []string{oid}
 	if tip, err := gitOutput(r.Canonical, "rev-parse", "--verify", "--quiet", publishedRef+"^{commit}"); err == nil && oidPattern.MatchString(tip) {
 		revs = append(revs, "^"+tip)
@@ -361,7 +407,7 @@ func folderPack(r *folderRecord, oid string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := folderGit(r, "pack-objects", "--stdout", "--revs", "--thin", "-q")
+	cmd := serviceGit(r, view, "pack-objects", "--stdout", "--revs", "--thin", "-q")
 	cmd.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
 	cmd.Stdout = w
 	var stderr strings.Builder
@@ -378,6 +424,30 @@ func folderPack(r *folderRecord, oid string) (*os.File, error) {
 		}
 		return nil
 	}, "objects")
+}
+
+// importClientPack imports PACK, the objects the client packed inside its
+// sandbox (`pack-objects --revs --local`: what its repository holds beyond the
+// canonical objects), into VIEW with `index-pack --strict`: every object is
+// checked (fsck) and every object it names must be in the pack or in the
+// view's alternates (the canonical objects, the objects sent at create). The
+// pack is bounded by the folder's upper cap.
+func importClientPack(r *folderRecord, view string, pack *os.File) error {
+	if _, err := pack.Seek(0, 0); err != nil && !errors.Is(err, syscall.ESPIPE) {
+		return err
+	}
+	args := []string{"index-pack", "--strict", "--stdin"}
+	if r.MaxUpperBytes > 0 {
+		args = append(args, fmt.Sprintf("--max-input-size=%d", r.MaxUpperBytes))
+	}
+	cmd := serviceGit(r, view, args...)
+	cmd.Stdin = pack
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git index-pack --strict: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 // folderPaths: undelete's paths, relative, without "." or ".." components.
@@ -644,7 +714,32 @@ func agentClient(ctx context.Context, args []string) error {
 		path = "/run/agent.sock"
 	}
 	os.Setenv(controlEnv, path)
-	return relay(ctx, args)
+	if !agentNeedsPack(args) {
+		return relay(ctx, args)
+	}
+	// The commit's objects as a pack made here, inside the sandbox: only what
+	// the folder's repository holds itself (--local leaves out what it
+	// borrows from the canonical objects); the engine imports it with
+	// index-pack --strict and never reads this repository's objects.
+	rd, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	cmd := sessionCommand("git", "pack-objects", "--stdout", "--revs", "--local", "-q")
+	cmd.Stdin = strings.NewReader(args[1] + "\n")
+	cmd.Stdout, cmd.Stderr = w, os.Stderr
+	if err := cmd.Start(); err != nil {
+		rd.Close()
+		w.Close()
+		return err
+	}
+	w.Close()
+	pack, err := prepared(rd, cmd.Wait, "objects")
+	if err != nil {
+		return err
+	}
+	defer pack.Close()
+	return relay(ctx, args, pack)
 }
 
 const agentEnv = "BUILD_SNAPSHOTTER_AGENT"

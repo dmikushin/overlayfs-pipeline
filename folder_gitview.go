@@ -23,6 +23,11 @@ package main
 // repository's own objects/info/alternates is protected by the git mount
 // (folderGitProtect). What a job changed (HEAD, the index, new objects) is
 // written back into the repository the same way, never through a symlink.
+//
+// The agent channel's requests (land, measure, explain OID) build a view of
+// their own without that alternates entry: the commit's objects are the pack
+// the client made in its sandbox, imported with index-pack --strict
+// (folder_agent.go importClientPack).
 
 import (
 	"bytes"
@@ -153,8 +158,8 @@ func copyStateDir(root string, rootfd int, rel, dst string) error {
 
 // copyRepoState copies the state of the repository directory REL (the root
 // "" or a module's modules/<path>) into DST/REL, writes the engine's config
-// and an alternates file naming the source's objects.
-func copyRepoState(root string, rootfd int, rel, dst, emptyHooks string) error {
+// and (CLIENTOBJECTS) an alternates file naming the source's objects.
+func copyRepoState(root string, rootfd int, rel, dst, emptyHooks string, clientObjects bool) error {
 	if err := os.MkdirAll(filepath.Join(dst, rel, "objects", "info"), 0700); err != nil {
 		return err
 	}
@@ -207,6 +212,9 @@ func copyRepoState(root string, rootfd int, rel, dst, emptyHooks string) error {
 	}
 	if err := os.WriteFile(filepath.Join(dst, rel, "config"), folderRepoConfig(emptyHooks), 0600); err != nil {
 		return err
+	}
+	if !clientObjects {
+		return nil
 	}
 	alt := filepath.Join(root, rel, "objects") + "\n"
 	return os.WriteFile(filepath.Join(dst, rel, "objects", "info", "alternates"), []byte(alt), 0600)
@@ -266,7 +274,17 @@ func moduleDirs(root string, rootfd int, rel string) ([]string, error) {
 // buildFolderGitView rebuilds the folder's git view from its repository and
 // returns its path.
 func buildFolderGitView(r *folderRecord) (string, error) {
-	view := r.gitView()
+	return buildFolderGitViewAt(r, r.gitView(), true)
+}
+
+// buildFolderGitViewAt builds a git view of the folder's repository at VIEW
+// (a service-owned path: the jobs' r.gitView(), or a request's own view, so
+// that a request running beside a job never shares the job's directory).
+// With CLIENTOBJECTS the view's alternates name the repository's objects (the
+// jobs); without, the view borrows nothing from the repository and holds only
+// what the engine imported into it (the agent channel's requests: the
+// client's pack, importClientPack).
+func buildFolderGitViewAt(r *folderRecord, view string, clientObjects bool) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(view), 0700); err != nil {
 		return "", err
 	}
@@ -278,7 +296,7 @@ func buildFolderGitView(r *folderRecord) (string, error) {
 		return "", fmt.Errorf("folder %s: open its repository %s: %w", r.ID, r.Repo, err)
 	}
 	defer unix.Close(rootfd)
-	if err := copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks); err != nil {
+	if err := copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, clientObjects); err != nil {
 		return "", err
 	}
 	mods, err := moduleDirs(r.Repo, rootfd, "")
@@ -286,7 +304,7 @@ func buildFolderGitView(r *folderRecord) (string, error) {
 		return "", err
 	}
 	for _, m := range mods {
-		if err := copyRepoState(r.Repo, rootfd, m, view, r.EmptyHooks); err != nil {
+		if err := copyRepoState(r.Repo, rootfd, m, view, r.EmptyHooks, clientObjects); err != nil {
 			return "", err
 		}
 	}

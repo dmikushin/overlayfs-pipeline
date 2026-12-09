@@ -456,3 +456,45 @@ def check_puts(upper, entries):
                 fd = nfd
         finally:
             os.close(fd)
+
+
+def gitfile_mask(upper, git_dir, scratch):
+    """The top layer of a read-only view (lowerdir = MASK:upper:lowers) in which every `<sub>/.git`
+    the client placed in its UPPER resolves inside the engine's GIT_DIR (the folder's git view,
+    service-owned), never where the client points it. Measured (probes/gitfile_add.sh): `git add -A`
+    over a tree holding `sub/.git` = `gitdir: <elsewhere>` opens <elsewhere>/config and HEAD, i.e.
+    reads configuration a client wrote and records the HEAD it chose. So:
+      - `<D>/.git` (a file, a directory, a link: anything) where the view holds the submodule
+        repository modules/<D> (with HEAD): the mask has `<D>/.git` = `gitdir: <GIT_DIR>/modules/<D>`;
+      - any other `<D>/.git`: Refused, naming it (a nested repository the folder does not know; the
+        engine follows no gitdir the client chose). The caller fails the job; the reaper keeps a
+        folder whose shadow fails.
+    The root `.git` (the engine's own gitdir file) is not looked at: GIT_DIR names the repository.
+    Whiteouts are skipped (they hide a lower's `.git`, which then is not shown). Returns the mask
+    directory, or None when the upper holds no `<sub>/.git`."""
+    found = []
+    for root, dirs, files in os.walk(upper):
+        rel = os.path.relpath(root, upper)
+        for name in dirs + files:
+            if name != ".git" or rel == ".":
+                continue
+            st_ = os.lstat(os.path.join(root, name))
+            if is_whiteout_st(st_):
+                continue
+            found.append(rel)
+        if ".git" in dirs:
+            dirs.remove(".git")
+    if not found:
+        return None
+    mask = os.path.join(scratch, "gitmask")
+    shutil.rmtree(mask, ignore_errors=True)
+    os.makedirs(mask)
+    for d in sorted(found):
+        module = os.path.join(git_dir, "modules", d)
+        if not os.path.isfile(os.path.join(module, "HEAD")):
+            raise Refused(upper, os.path.join(d, ".git"),
+                          "a .git the client placed where the folder has no submodule; the engine does not follow it")
+        os.makedirs(os.path.join(mask, d), exist_ok=True)
+        with open(os.path.join(mask, d, ".git"), "w") as f:
+            f.write("gitdir: %s\n" % module)
+    return mask
