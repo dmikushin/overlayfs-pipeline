@@ -130,12 +130,12 @@ as "$S" sh -c "exec $X/bin/bs daemon -config $X/svc/config2.json 2>$X/svc/daemon
 DAEMON_PID=$!
 for _ in $(seq 1 100); do "${R[@]}" test -S /run/overlayfs-pipeline-selftest/control.sock && break; sleep 0.1; done
 rendered=$("$TREE/deploy/render-reaper-units.sh" overlayfs-pipeline-selftest "$X/prefix" 60)
-# mode 0644: root writes these units, the calling user reads them below, and
-# the umask in effect (0077 in the integrator's run) must not take that read
-# permission from the caller.
 printf '%s\n' "${rendered%%$'\n# ---'*}" | "${R[@]}" tee "${RUNIT}.service" >/dev/null
 printf '%s\n' "${rendered#*$'# ---\n'}" | "${R[@]}" tee "${RUNIT}.timer" >/dev/null
-"${R[@]}" chmod 0644 "${RUNIT}.service" "${RUNIT}.timer"
+# Root writes the service unit and the calling user reads it in
+# units_grant_no_capabilities; the umask in effect (0077 in the integrator's
+# run) must not take that read permission from the caller.
+"${R[@]}" chmod 0644 "${RUNIT}.service"
 "${R[@]}" systemctl daemon-reload
 verify=$("${R[@]}" systemd-analyze verify "overlayfs-pipeline-selftest-reap@$C.timer" "overlayfs-pipeline-selftest-reap@$C.service" 2>&1)
 check reaper_units_valid $? "systemd-analyze verify: ${verify:-clean}"
