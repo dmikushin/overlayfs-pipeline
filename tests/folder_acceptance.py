@@ -73,11 +73,11 @@ class Env:
         return sh(["sudo", "-n", "/usr/bin/env", "-i", "PATH=/usr/bin"] + list(cmd), **kw)
 
     def as_svc(self, *cmd, **kw):
-        return sh(["sudo", "-n", "-u", SVC, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=/nonexistent",
+        return sh(["sudo", "-n", "-u", SVC, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=/nonexistent", "GOMEMLIMIT=6GiB",
                    "XDG_RUNTIME_DIR=" + self.xdg, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % self.xdg] + list(cmd), **kw)
 
     def as_agent(self, *cmd, **kw):
-        return sh(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + self.home,
+        return sh(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + self.home, "GOMEMLIMIT=6GiB",
                    "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, "GIT_CONFIG_NOSYSTEM=1",
                    "GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent",
                    "GIT_COMMITTER_EMAIL=agent@x"] + list(cmd), **kw)
@@ -138,7 +138,7 @@ class Env:
             extra += ["-E", kv]
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
-                  "-p", "KillMode=control-group",
+                  "-p", "KillMode=control-group", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0", "-E", "GOMEMLIMIT=6GiB",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
         self.wait_socket()
 
