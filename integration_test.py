@@ -12987,7 +12987,9 @@ def review_r4_rejection_and_log_kill_points(tmp):
     Path(f'{log}.3').write_text('THREE\n')
     env, reached = r4_once(f, 'log-rotating')
     r = subprocess.run([binary, 'resume', '-config', p.config], env=dict(p.env, **env), capture_output=True, text=True)
-    assert r.returncode == -9 and reached(), r.stderr[-300:]
+    # The rotation runs in the audit-append helper (slice-auditbound): the helper dies at the point, the command
+    # counts its record dropped and goes on.
+    assert reached() and 'exit 137' in r.stderr and 'audit record dropped' in r.stderr, (r.returncode, r.stderr[-300:])
     good(p.cli('resume'))
     got = [Path(f'{log}.{i}').read_text().splitlines()[0] for i in (1, 2, 3)]
     assert got == ['CURRENT', 'ONE', 'TWO'], got
@@ -13310,7 +13312,9 @@ def review_r7_up_exclusive(tmp):
     ghost.write_text('')
     os.utime(ghost, (time.time() - 120, time.time() - 120))
     wait_for(lambda: not ghost.exists(), 'the stale lease was not dropped', 30)
-    assert any('stale lease dropped' in l and 'ghost-0123' in l for l in f.p.log.read_text().splitlines())
+    # The daemon appends its audit records through the bounded helper, after the removal (slice-auditbound).
+    wait_for(lambda: any('stale lease dropped' in l and 'ghost-0123' in l for l in f.p.log.read_text().splitlines()),
+             'the stale lease drop is not in the audit log', 10)
     print('PASS: a lease nobody holds whose snapshot is gone is dropped by maintenance and audited', flush=True)
     f.d.stop()
 
