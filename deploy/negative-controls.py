@@ -699,8 +699,10 @@ MUTANTS = {
     'r5_scan_own_process_only': ('worktree.go', "\t\tif _, err := strconv.Atoi(pid); err != nil {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", "\t\tif pid != strconv.Itoa(os.Getpid()) {\n\t\t\tcontinue\n\t\t}\n\t\tif cmdline", ['r5_inuse_record_authority']),
     'r5_reaper_keeps_lost': ('worktree.py', "            out += self.unregister_lost(apply)\n", "", ['r5_stale_registration_unpins']),
     # Slice removesafe (red-team 3, 4, 5, 7, 11).
-    'rs_global_prune': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            shutil.rmtree(admin)', "        refs = self.keep_unsaved_head(name, admin)\n        self.git('worktree', 'unlock', wt, check=False)\n        self.git('worktree', 'prune')\n        if False:\n            shutil.rmtree(admin)", ['removesafe_parallel_prune']),
-    'rs_refs_after_unregister': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            shutil.rmtree(admin)', '        if admin is not None:\n            shutil.rmtree(admin)\n        refs = []\n        if False:\n            pass', ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
+    'rs_global_prune': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            # R4 (slice r4-none)', "        refs = self.keep_unsaved_head(name, admin)\n        self.git('worktree', 'unlock', wt, check=False)\n        self.git('worktree', 'prune')\n        if False:\n            # R4 (slice r4-none)", ['removesafe_parallel_prune']),
+    # rs_refs_after_unregister, rs_global_prune re-pointed by integrate-g10: slice-r4-none (9c84e24) replaced unregister's
+    # shutil.rmtree(admin) with a rename aside plus rmtree; same mutations on the new text.
+    'rs_refs_after_unregister': ('worktree.py', '        refs = self.keep_unsaved_head(name, admin)\n        if admin is not None:\n            # R4 (slice r4-none)', '        refs = []\n        if admin is not None:\n            # R4 (slice r4-none)', ['removesafe_parallel_prune', 'removesafe_lost_refs_every_path']),
     'rs_no_worktree_refs': ('worktree.py', "        cands += g('for-each-ref', '--format=%(objectname)', *[p.rstrip('/') for p in own]).split()\n", "", ['removesafe_lost_refs_every_path', 'removesafe_lost_refs_reftable']),
     'rs_trash_not_work': ('worktree.py', "            work = self.trash_work_at(os.path.join(aside, 'trash'))", "            work = ''", ['removesafe_trash_is_work']),
     'rs_no_freeze': ('worktree.py', "            try:\n                self.remove_frozen(name, 'manual')\n            finally:\n                os.remove(journal)\n            return\n", "", ['removesafe_frozen_decision']),
@@ -780,7 +782,9 @@ MUTANTS = {
     # R4 daemon slice: kill points of writeStoreID, down -purge, writeAtomic finished by the automatic passes.
     'r4d_store_id_unfinished': ('storeloss.go', "\tif err := finishStoreID(cfg); err != nil {\n\t\treturn err\n\t}\n", "", ['review_r4_daemon_kill_points']),
     'r4d_purge_not_journaled': ('compose.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil {", ['review_r4_daemon_kill_points']),
-    'r4d_purge_not_finished': ('journal.go', "\tfinishPurges(cfg)\n\tfinishUps(ctx, cfg)\n", "\tfinishUps(ctx, cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_maintenance_round']),
+    # r4d_purge_not_finished, r4d_git_locks_kept re-pointed by integrate-g10: slice-r4-none added finishArchives and
+    # sweepIncoming (2783b6b, fec4450) beside the calls they remove; same mutations on the new text.
+    'r4d_purge_not_finished': ('journal.go', "\tfinishPurges(cfg)\n\tfinishArchives(cfg)\n", "\tfinishArchives(cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_maintenance_round']),
     'r4d_atomic_temps_kept': ('journal.go', "\tsweepAtomicTemps(cfg)\n\tsweepGitLocks(cfg)\n", "\tsweepGitLocks(cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_store_kill_points']),
     'r4d_round_not_periodic': ('daemon.go', "\t\t\t\tsweepExecDirs(cfg)\n\t\t\t\trecoveryPass(ctx, cfg)", "\t\t\t\tsweepExecDirs(cfg)", ['review_r4_maintenance_round']),
     'r4d_purge_round_unlocked': ('journal.go', "\tlock, err := upLock(cfg, name, \"finishing a purge\")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n", "", ['review_r4_maintenance_round']),
@@ -794,7 +798,7 @@ MUTANTS = {
     'r4d_log_rotation_reshifts': ('ops.go', "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < cfg.LogKeep; i++ {", "\t\tgap := cfg.LogKeep\n\t\tfor i := 1; i < 0; i++ {", ['review_r4_rejection_and_log_kill_points']),
     'r4d_queues_not_scanned': ('journal.go', "\tscanQueues(cfg)\n", "", ['review_r4_store_kill_points']),
     'r4d_mount_points_kept': ('journal.go', "\tsweepMountPoints(cfg)\n", "", ['review_r4_store_kill_points']),
-    'r4d_git_locks_kept': ('journal.go', "\tsweepGitLocks(cfg)\n}", "}", ['review_r4_stale_git_locks']),
+    'r4d_git_locks_kept': ('journal.go', "\tsweepGitLocks(cfg)\n\tsweepIncoming(cfg)\n", "\tsweepIncoming(cfg)\n", ['review_r4_stale_git_locks']),
     'r4d_git_lock_age_ignored': ('journal.go', "var gitLockAge = time.Hour", "var gitLockAge = time.Duration(0)", ['review_r4_stale_git_locks']),
     'r4d_existing_up_not_finished': ('journal.go', "\t\t\tif err := finishExistingUp(ctx, cfg, name); err != nil {", "\t\t\tif err := error(nil); err != nil {", ['review_r4_existing_up_kill_points']),
     'r4d_down_keeps_killed_up': ('compose.go', "\tdropKilledUp(cfg, name)\n", "", ['review_r4_existing_up_kill_points']),
