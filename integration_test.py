@@ -10201,6 +10201,20 @@ def trash_bounds_and_safety(tmp):
             else:
                 assert not (f.uppers / n).exists() and n not in {e['name'] for e in f.chain('list')}
             print(f'PASS: T7: a reaper killed at {phase}: the next one {expect}', flush=True)
+        # The full pass (not only the mounts-only one) finishes them too.
+        for i, phase in enumerate(kill_points('reap')):
+            n, expect = f'kf{i + 1}', expects[phase]
+            f.wt('create', n)
+            time.sleep(0.5)
+            r = subprocess.run([f.bs, 'worktree', 'reap', '--apply'], env=dict(f.wenv, WT_TEST_KILL_AT=phase), cwd=f.user,
+                               capture_output=True, text=True)
+            assert r.returncode < 0 and (f.uppers / f'{n}.reaping.json').exists(), (phase, r.returncode, r.stderr[-200:])
+            done = [json.loads(l) for l in f.wt('reap', '--apply').stdout.splitlines()]
+            assert any(e.get('name') == n and expect in e.get('restored', '') for e in done), done
+            assert not (f.uppers / f'{n}.reaping.json').exists()
+            if (f.uppers / n).exists():  # put back, and not reaped again in that pass
+                f.wt('remove', n, '--discard')
+            print(f'PASS: T7: a reaper killed at {phase}: the next full pass {expect}', flush=True)
     finally:
         f.finish()
 
