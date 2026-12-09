@@ -1036,11 +1036,12 @@ MUTANTS = {
     # WT_TEST_UNMOUNT_EBUSY_N makes the EBUSY deterministic. No retry: the
     # first EBUSY (injected or real) is returned to the caller.
     'unmount_no_ebusy_retry': ('worktree.py', "            if 'busy' not in p.stderr.lower():\n                return p  # not EBUSY: retrying cannot help\n", "            if True:\n                return p\n", ['unmount_ebusy_retry']),
-    # slice-auditbound: the daemon writes the audit log itself, unbounded (setupLogging opens the
-    # rotating log and hands the file to the slog handler instead of the bounded helper sink).
-    # With the log filesystem frozen, the daemon's own audit write hangs in the kernel and the
-    # request never answers; the real-hang selftest's audit section fails it.
-    'ab_audit_written_by_daemon': ('ops.go', '\t\tsink := newAuditSink(cfg)', '\t\tfile, ferr := openRotating(cfg)\n\t\tif ferr != nil {\n\t\t\tpanic(ferr)\n\t\t}\n\t\tsink := &auditFile{file: file, drops: auditDrops{filepath.Join(reserveDir(cfg), reserveCounter)}}\n\t\tsink.argvOut = nil', ['auditbound_dstate_selftest']),
+    # slice-auditbound: the daemon writes the audit log itself, unbounded (appendBatch opens the
+    # rotating log and writes in its own goroutine instead of through the bounded audit-append
+    # helper). With the log filesystem frozen that write hangs in the kernel, no drop is ever
+    # counted, and the real-hang selftest's audit section fails it.
+    'ab_audit_written_by_daemon': ('auditbound.go', '\treturn auditAppendViaHelper(a.cfg, records, argvs, a.cfg.fsTimeout())',
+        '\tfile, err := openRotatingPath(a.cfg, a.cfg.LogFile, auditLogMode)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer file.Close()\n\tfor _, r := range records {\n\t\tif _, err := file.Write([]byte(r)); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn nil', ['auditbound_dstate_selftest']),
 }
 
 
