@@ -139,6 +139,8 @@ class Env:
         self.root("systemd-run", "--quiet", "--collect", "--unit=" + self.daemon_unit, "-p", "User=" + SVC, "-p", "Group=" + SVC,
                   "-p", "UMask=0027", "-p", "RuntimeDirectory=" + SVC, "-p", "RuntimeDirectoryMode=0750", "-p", "Delegate=yes",
                   "-p", "KillMode=control-group",
+                  # A test daemon never takes the host's memory (one allocated 421 GB on 2026-12-09).
+                  "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
         self.wait_socket()
 
