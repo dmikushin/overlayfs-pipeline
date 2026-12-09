@@ -109,7 +109,7 @@ class Env:
         files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py", "folder_gitstate.py", "folder_adopt.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
-        self.root("install", "-m", "0755", self.a.fuse, os.path.join(self.bin, "fuse-overlayfs"))
+        self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.abspath(__file__)), "folder_sbx.py"),
                   os.path.join(self.bin, "folder_sbx.py"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "agent_sandbox.py"),
@@ -320,7 +320,7 @@ def s1(e):
     # A second writer on the same upper is refused by the lockfile.
     rec = record(e, fid)
     e.root("install", "-d", "-o", SVC, os.path.join(e.X, "second"), os.path.join(e.X, "second-work"))
-    p = e.as_svc(os.path.join(e.bin, "fuse-overlayfs"), "-o", "lowerdir=%s,upperdir=%s,workdir=%s,lockfile=%s" % (
+    p = e.as_svc(os.path.join(e.bin, "bin", "fuse-overlayfs"), "-o", "lowerdir=%s,upperdir=%s,workdir=%s,lockfile=%s" % (
         ":".join(rec["lowers"]), rec["store"] + "/upper", os.path.join(e.X, "second-work"), rec["store"] + "/lock"),
         os.path.join(e.X, "second"), check_rc=False)
     if p.returncode == 0:

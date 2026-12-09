@@ -141,7 +141,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `max_attempts` | 32 | Bounds a landing's rebuilds; past it the landing exits 75 (`gave up after N attempts (max_attempts=M)`). |
 | `module_pin_retention_seconds` | 604800 (7 days) | Keeps a submodule commit pinned in a mirror this long after it was last received, even when the published tip no longer uses it. |
 | `folders` | absent: `<directory of control>/folders` (`/run/<name>/folders` under the unit) | Where the service mounts agent folders (folder.go). |
-| `fuse_overlayfs` | absent: `fuse-overlayfs` next to the build-snapshotter binary | The fork's binary the service mounts folders and verification folders with. |
+| `fuse_overlayfs` | absent: the release's `bin/fuse-overlayfs` (where install.sh puts the fork) | The fork's binary the service mounts folders and verification folders with. |
 | `quota_bytes` | absent (never written by `init`; 0: none configured) | The service's user quota on the backend's filesystem, written by `provision.sh -q` and re-applied by the unit at start; with `user_quota=required` a limit of 0 read while this is set fails closed. |
 | `service_memory_max_bytes` | absent (never written by `init`; 0 means 16 GiB) | `memory.max` of the daemon's own leaf cgroup `<service>/daemon` (the daemon and its maintenance children; no swap and no `memory.high`, so a runaway daemon is killed at once and restarted instead of throttled for minutes). Jobs are capped by their own cgroups, admission reads the host's MemTotal and MemAvailable, and the unit's `MemoryMax` is a host backstop at 90 % of MemTotal (`deploy/provision.sh`). `status` shows `memory_limit_bytes` and `memory_current_bytes` of that leaf. |
 

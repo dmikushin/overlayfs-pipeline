@@ -855,8 +855,9 @@ def release_dir(tmp):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
-    (release / 'fuse-overlayfs').write_bytes((binary.parent / 'fuse-overlayfs').read_bytes())
-    (release / 'fuse-overlayfs').chmod(0o755)
+    (release / 'bin').mkdir()
+    (release / 'bin' / 'fuse-overlayfs').write_bytes((binary.parent / 'fuse-overlayfs').read_bytes())
+    (release / 'bin' / 'fuse-overlayfs').chmod(0o755)
     return release / binary.name
 
 

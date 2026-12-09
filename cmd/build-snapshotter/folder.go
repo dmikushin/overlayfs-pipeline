@@ -205,9 +205,9 @@ func (c *Config) fuseBinary() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(filepath.Dir(self), "fuse-overlayfs")
+	path := filepath.Join(filepath.Dir(self), "bin", "fuse-overlayfs")
 	if _, err := os.Stat(path); err != nil {
-		return "", fmt.Errorf("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed next to the binary: %w", err)
+		return "", fmt.Errorf("folder: the fork's fuse-overlayfs is neither configured (fuse_overlayfs) nor installed in the release as bin/fuse-overlayfs: %w", err)
 	}
 	return path, nil
 }

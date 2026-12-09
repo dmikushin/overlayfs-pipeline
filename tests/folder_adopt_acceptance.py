@@ -54,7 +54,7 @@ class AdoptEnv(fa.Env):
                  "folder_gitstate.py", "folder_adopt.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
-        self.root("install", "-m", "0755", self.a.fuse, os.path.join(self.bin, "fuse-overlayfs"))
+        self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
         here = os.path.dirname(os.path.abspath(__file__))
         self.root("install", "-m", "0755", os.path.join(here, "folder_sbx.py"), os.path.join(self.bin, "folder_sbx.py"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(here), "deploy", "agent_sandbox.py"),
@@ -159,7 +159,7 @@ git -C "$P" checkout -q k
             raise SystemExit("folder_adopt_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
 
     def wt_env(self, extra=()):
-        return ["env", "OVERLAYFS_PIPELINE_PROJECT=p", "OVERLAYFS_PIPELINE_FUSE=" + os.path.join(self.bin, "fuse-overlayfs")] + list(extra)
+        return ["env", "OVERLAYFS_PIPELINE_PROJECT=p", "OVERLAYFS_PIPELINE_FUSE=" + os.path.join(self.bin, "bin", "fuse-overlayfs")] + list(extra)
 
     def worktree(self, *args, extra=(), **kw):
         """`bs worktree ARGS` as the agent, in its repository."""
