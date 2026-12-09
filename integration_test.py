@@ -7105,6 +7105,13 @@ def review3_mtime_make(tmp):
         chain = f.chain('ensure', '-base', x1)[0]
         assert chain['layers'][-1] == f'delta-{x2}-{x1}', chain['layers']
         print('PASS: a chain for an older published commit is a reverse delta from a newer chain', flush=True)
+        # A file served from the chain carries the committer time of the last
+        # commit that changed it, not a fixed date older than any build output.
+        f.wt('create', 'stamp')
+        ct = int(f.git(f.canonical, 'log', '-1', '--format=%ct', 'refs/heads/published', '--', 'x.txt'))
+        got = os.lstat(f.path('stamp') / 'x.txt').st_mtime_ns
+        assert got == ct * 10**9, ('layer stamp of x.txt', got, ct)
+        print('PASS: a chain file has the committer time of its last change', flush=True)
     finally:
         f.finish()
 
