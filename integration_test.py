@@ -5548,6 +5548,24 @@ def worktree_lifecycle(tmp):
         f.wt('remove', 'q2l', '--discard')
         print('PASS: rm -rf through the mount cannot remove .git; the worktree stays healthy and git restores it', flush=True)
 
+        # An orphan with no engine state: recover refuses with the discard advice
+        # instead of "restoring" it (wt_recover_ignores_orphan). The registration is
+        # dropped by hand (git prune refuses a locked worktree, as above), and the
+        # service-private engine repository is removed so no engine state exists:
+        # create records one (sync_engine_refs), which would make it "restorable".
+        f.wt('create', 'orph')
+        ow = f.path('orph')
+        shutil.rmtree(_admin_of(ow))
+        shutil.rmtree(_private(f))
+        assert not any(f'worktree {ow}' in b for b in f.git(f.user, 'worktree', 'list', '--porcelain').split('\n\n')), \
+            'the registration survived the admin removal'
+        assert f.status('orph')['health'].startswith('orphaned'), f.status('orph')
+        r = f.wt('recover', 'orph', check=False)
+        assert r.returncode != 0 and 'no git registration' in r.stderr and 'nothing to recover' in r.stderr, \
+            (r.returncode, r.stderr[-300:])
+        f.wt('remove', 'orph', '--discard')
+        print('PASS: recover of an orphan without engine state is refused with the remove --discard advice', flush=True)
+
         # Rename-over saves then checkout / reset (the 23:00 defect), in a subdirectory and at the root.
         f.wt('create', 'rs')
         w = f.path('rs')
