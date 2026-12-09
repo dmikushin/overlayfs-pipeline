@@ -839,6 +839,14 @@ func folderShadowJob(r *folderRecord, fov string) error {
 		return fmt.Errorf("folder %s: folder_gitstate.py printed no report: %w: %q", r.ID, err, gsOut.String())
 	}
 	if gs.Waiting != "" {
+		// The working tree's shadow was written before the git state found
+		// objects missing: the repository goes back to the previous shadow,
+		// so a waiting folder's shadow is the last whole one (a half state
+		// would also count against the cap: measured in
+		// s5_shadow_cap_refused_rolled_back, 8935859 bytes).
+		if err := resetShadowRefs(r, repo, before); err != nil {
+			return err
+		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"waiting": gs.Waiting})
 	}
 	// "clean" stays the working tree's (index and working tree equal HEAD);
@@ -858,16 +866,8 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	}
 	if need > r.shadowCap() {
 		// Refused: the repository goes back to the previous shadow.
-		for _, ref := range r.shadowRefs() {
-			var err error
-			if before[ref] == "" {
-				_, err = shadowGitRun(repo, "update-ref", "-d", ref)
-			} else {
-				_, err = shadowGitRun(repo, "update-ref", ref, before[ref])
-			}
-			if err != nil {
-				return err
-			}
+		if err := resetShadowRefs(r, repo, before); err != nil {
+			return err
 		}
 		if err := gcShadowRepo(repo); err != nil {
 			return err
@@ -886,4 +886,21 @@ func folderShadowJob(r *folderRecord, fov string) error {
 func stringOf(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+// resetShadowRefs sets the folder's refs in its shadow repository back to
+// BEFORE (a ref absent there is deleted).
+func resetShadowRefs(r *folderRecord, repo string, before map[string]string) error {
+	for _, ref := range r.shadowRefs() {
+		var err error
+		if before[ref] == "" {
+			_, err = shadowGitRun(repo, "update-ref", "-d", ref)
+		} else {
+			_, err = shadowGitRun(repo, "update-ref", ref, before[ref])
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
