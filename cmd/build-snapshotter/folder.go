@@ -446,7 +446,51 @@ func folderAllowed(r *folderRecord, uid int) error {
 }
 
 func lockFolder(cfg *Config, id string) (*os.File, error) {
-	return lockFile(cfg, "folder-"+id, unix.LOCK_EX, cfg.lockTimeout(), "folder "+id)
+	return lockFolderWithin(cfg, id, cfg.lockTimeout())
+}
+
+// projectFolders: the ids of the folder records of project NAME (down -purge
+// refuses while there is one).
+func projectFolders(cfg *Config, name string) []string {
+	var ids []string
+	files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
+	for _, f := range files {
+		id := strings.TrimSuffix(filepath.Base(f), ".json")
+		if r, err := loadFolder(cfg, id); err == nil && r.Project == name {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func folderLockPath(cfg *Config, id string) string {
+	return filepath.Join(cfg.lockDir(), "folder-"+id)
+}
+
+// lockFolderWithin takes the folder's lock state/locks/folder-<id> (timeout
+// 0: one try). forgetFolder unlinks the file while holding it when the folder
+// is released, reaped or its create undone, so the lock is verified
+// (lockVerified): a waiter that locked the unlinked inode takes it again on
+// the file now at the path.
+func lockFolderWithin(cfg *Config, id string, timeout time.Duration) (*os.File, error) {
+	if err := os.MkdirAll(cfg.lockDir(), 0700); err != nil {
+		return nil, err
+	}
+	return lockVerified(folderLockPath(cfg, id), unix.LOCK_EX, timeout, "folder "+id+" lock", nil)
+}
+
+// forgetFolder removes what is named only by the folder's id and outlives its
+// store: the agent request list (a new folder of the same id must not inherit
+// its request ids, agentRequestKnown) and, last, the folder lock, which the
+// caller holds (see lockFolderWithin). Called at the end of removeFolder
+// (release, reap, recoverRemove) and of undoCreate.
+func forgetFolder(cfg *Config, id string) error {
+	for _, p := range []string{agentRequestsPath(cfg, id), folderLockPath(cfg, id)} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("folder %s: remove %s: %w", id, p, err)
+		}
+	}
+	return nil
 }
 
 // chainLowers resolves the committed snapshot NAME (or its flat- checkpoint)
@@ -693,6 +737,9 @@ func undoCreate(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *f
 		return fmt.Errorf("remove view %s: %w", r.View, err)
 	}
 	if err := os.Remove(folderRecordPath(cfg, r.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := forgetFolder(cfg, r.ID); err != nil {
 		return err
 	}
 	return os.Remove(folderCreatePath(cfg, r.ID))
@@ -1122,7 +1169,7 @@ func folderRecover(ctx context.Context, cfg *Config, id string) error {
 		if id != "" && cid != id {
 			continue
 		}
-		lock, err := lockFile(cfg, "folder-"+cid, unix.LOCK_EX, 0, "folder "+cid)
+		lock, err := lockFolderWithin(cfg, cid, 0)
 		if err != nil {
 			logger.Info("folder create recovery deferred: the folder is busy", "folder", cid, "error", err)
 			continue
@@ -1143,7 +1190,7 @@ func folderRecover(ctx context.Context, cfg *Config, id string) error {
 			if id != "" && jid != id {
 				continue
 			}
-			lock, err := lockFile(cfg, "folder-"+jid, unix.LOCK_EX, 0, "folder "+jid)
+			lock, err := lockFolderWithin(cfg, jid, 0)
 			if err != nil {
 				logger.Info("folder "+kind+" recovery deferred: the folder is busy", "folder", jid, "error", err)
 				continue
@@ -1178,7 +1225,7 @@ func folderRecover(ctx context.Context, cfg *Config, id string) error {
 }
 
 func recoverOne(ctx context.Context, cfg *Config, id string) error {
-	lock, err := lockFile(cfg, "folder-"+id, unix.LOCK_EX, 0, "folder "+id)
+	lock, err := lockFolderWithin(cfg, id, 0)
 	if err != nil {
 		logger.Info("folder recovery deferred: the folder is busy", "folder", id, "error", err)
 		return nil

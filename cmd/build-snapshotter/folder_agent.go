@@ -902,17 +902,27 @@ const deliveredMarker = "overlayfs-pipeline-delivered"
 const deliveryKeep = "overlayfs-pipeline: the client's newest delivery\n"
 
 // lockShadowObjects takes the shadow repository's objects lock (a request
-// adding a delivered pack, the shadow job collecting).
+// adding a delivered pack, the shadow job collecting). removeShadowRepo
+// unlinks the file while holding it, so after the (unbounded) flock the
+// locked inode is checked to be the one at the path, and the lock is taken
+// again on the new file when it is not.
 func lockShadowObjects(repo string) (*os.File, error) {
-	f, err := os.OpenFile(repo+".objects-lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+	path := repo + ".objects-lock"
+	for {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|unix.O_CLOEXEC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+			f.Close()
+			return nil, err
+		}
+		var held, current unix.Stat_t
+		if unix.Fstat(int(f.Fd()), &held) == nil && unix.Stat(path, &current) == nil && held.Ino == current.Ino {
+			return f, nil
+		}
 		f.Close()
-		return nil, err
 	}
-	return f, nil
 }
 
 // shadowCapError: a delivered pack refused because it would take the

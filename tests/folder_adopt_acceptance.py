@@ -72,7 +72,7 @@ class AdoptEnv(fa.Env):
         self.root("install", "-d", "-m", "0700", "-o", fa.AGENT, os.path.dirname(self.uppers()))
         self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
-                    "-socket", self.svc + "/run/p.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
+                    "-socket", self.svc + "/run/plugin.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", fa.RUN + "/control.sock", "-min-free-bytes", "0",
                     "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
                     "-checkpoint-depth", self.a.checkpoint_depth, "-worktree-layers", self.svc + "/layers")
@@ -147,12 +147,13 @@ folder:
 worktree:
   root: $WT
   name: "w-{name}"
+  discard_hours: $DH
 EOF
 git -C "$P" -c protocol.file.allow=always submodule add -q "$S" sub
 git -C "$P" add -A; git -C "$P" commit -qm k; git -C "$P" tag k
 git -C "$P" checkout -q k
 '''
-        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "WT=" + self.wtroot, "sh", "-c", script)
+        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "WT=" + self.wtroot, "DH=" + self.a.discard_hours, "sh", "-c", script)
         self.src = P
         self.oid = {"k": self.as_agent("git", "-C", P, "rev-parse", "k").stdout.strip()}
         r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
@@ -296,6 +297,49 @@ def main_case(e):
           "rc=%d err=%r status=%r" % (r3.returncode, r3.stderr[-400:], st.stdout[-300:]))
 
 
+def b6adopt(e):
+    """B6 (slice b6-leaks): an adopt's whole life with a picture after each step, for
+    integration_test.py:b6_lifecycle_table: an old-style worktree created, adopted, the folder released, the
+    parked upper expired by the reaper (run with a small --discard-hours) after a maintenance sweep. The
+    pictures are folder_acceptance's plus the agent's worktree uppers (named uppers, as the worktree swarm
+    names them). Writes the union (each path with the first step that saw it) to --picture-out."""
+    seen, mounts = {}, {}
+    roots = {n: os.path.join(e.svc, n) for n in ("backend", "state", "view", "run", "projects")}
+    roots.update({"run-control": fa.RUN, "run-folders": fa.RUN + "-folders", "uppers": e.uppers()})
+
+    def snap(step):
+        p = json.loads(e.root("python3", "-c", fa.PICTURE_WALKER, json.dumps(roots), e.X).stdout)
+        for k in p["paths"]:
+            seen.setdefault(k, step)
+        for m in p["mounts"]:
+            mounts.setdefault(m, step)
+        print("b6adopt: picture after %s: %d paths %d mounts" % (step, len(p["paths"]), len(p["mounts"])), flush=True)
+        return p
+
+    name = "b6w"
+    snap("setup")
+    shape(e, name, full=False)
+    snap("worktree")
+    r = e.worktree("adopt", name, check_rc=False)
+    check("b6adopt_adopted", r.returncode == 0 and folder_json(e, name) is not None, r.stderr[-400:])
+    p = snap("adopt")
+    parked = [k for k in p["paths"] if k.startswith("uppers/.adopted/" + name)]
+    check("b6adopt_parked", "uppers/.adopted/%s.json" % name in parked and "uppers/.adopted/" + name in parked, str(parked[:5]))
+    r = e.bs("folder", "release", name, check_rc=False)
+    check("b6adopt_released", r.returncode == 0 and folder_json(e, name) is None, r.stderr[-300:])
+    snap("release")
+    # The parked upper expires like a parked discard (worktree.discard_hours, after a maintenance sweep).
+    time.sleep(max(0.0, float(e.a.discard_hours) * 3600) + 1.0)
+    e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply")
+    out = e.worktree("reap", "--apply", check_rc=False).stdout
+    exp = [l for l in out.splitlines() if '"adopted-expired"' in l]
+    final = snap("expire")
+    left = sorted(k for k in final["paths"] if k.startswith("uppers/.adopted/"))
+    check("b6adopt_parked_expired", len(exp) == 1 and not left, "expired=%s left=%s reap=%r" % (exp, left, out[-600:]))
+    with open(e.a.picture_out, "w") as f:
+        json.dump({"seen": seen, "mounts": mounts, "final": final}, f, indent=1, sort_keys=True)
+
+
 def journal_points(e, family):
     return [l.split("\t")[1] for l in sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
             if l.startswith(family + "\t")]
@@ -354,10 +398,14 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-adopt/acc")
-    a.add_argument("--only", choices=("main", "kill"))
+    a.add_argument("--only", choices=("main", "kill", "b6adopt"))
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--cap", default="67108864")
     a.add_argument("--keep", action="store_true")
+    # worktree.discard_hours of the project (b6adopt: small, so the reaper expires the adopted upper).
+    a.add_argument("--discard-hours", default="24")
+    # b6adopt: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
+    a.add_argument("--picture-out")
     a = a.parse_args()
     e = AdoptEnv(a)
     e.setup()
@@ -366,6 +414,8 @@ def main():
             main_case(e)
         if a.only in (None, "kill"):
             kills(e)
+        if a.only == "b6adopt":
+            b6adopt(e)
     finally:
         if not a.keep:
             e.teardown()

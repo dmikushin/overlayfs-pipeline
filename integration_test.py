@@ -10050,20 +10050,26 @@ def b6_lifecycle_table(tmp):
     life_tmp.mkdir()
     tree = release_dir(life_tmp).parent
     (tree / 'bs').symlink_to(binary.name)
-    out = life_tmp / 'b6life.json'
-    r = subprocess.run([sys.executable, str(HERE / 'tests/folder_acceptance.py'), '--tree', str(tree), '--fuse', fuse, '--bwrap', bwrap,
-                        '--only', 'b6life', '--idle-reap-hours', '0.005', '--picture-out', str(out),
-                        '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6')], capture_output=True, text=True)
-    assert r.returncode == 0 and out.exists(), (r.returncode, r.stdout[-2000:], r.stderr[-1000:])
-    life = json.loads(out.read_text())
-    seen = sorted(life['seen']) + sorted(life['mounts'])
-    steps = {**life['seen'], **life['mounts']}
-    loose = [p for p in seen if not any(b6_match(p, row[0]) for row in rows)]
-    for p in loose[:200]:
-        print(f'  outside the table (folder life, first seen after {steps[p]}): {p}', flush=True)
-    print(f'B6: folder life: {len(life["seen"])} paths {len(life["mounts"])} mounts; unmatched {len(loose)}', flush=True)
-    assert not loose, f'{len(loose)} paths or mounts of the folder life outside the lifecycle table, e.g. {loose[:5]}'
-    print(f'PASS: B6: every one of {len(life["seen"])} paths and {len(life["mounts"])} mounts of a folder\'s life is in the table signed by {signer}', flush=True)
+    # Then an adopt's whole life (slice b6-leaks): tests/folder_adopt_acceptance.py --only b6adopt, with the
+    # agent's worktree uppers pictured too: an old-style worktree created, adopted, the folder released, the
+    # parked upper expired by the reaper (discard_hours 0.0003).
+    root = os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6')
+    lives = (('folder life', 'folder_acceptance.py', ['--only', 'b6life', '--idle-reap-hours', '0.005', '--root', root]),
+             ('adopt life', 'folder_adopt_acceptance.py', ['--only', 'b6adopt', '--discard-hours', '0.0003', '--root', root + '-adopt']))
+    for what, script, args in lives:
+        out = life_tmp / (args[1] + '.json')
+        r = subprocess.run([sys.executable, str(HERE / 'tests' / script), '--tree', str(tree), '--fuse', fuse, '--bwrap', bwrap,
+                            '--picture-out', str(out)] + args, capture_output=True, text=True)
+        assert r.returncode == 0 and out.exists(), (what, r.returncode, r.stdout[-2000:], r.stderr[-1000:])
+        life = json.loads(out.read_text())
+        seen = sorted(life['seen']) + sorted(life['mounts'])
+        steps = {**life['seen'], **life['mounts']}
+        loose = [p for p in seen if not any(b6_match(p, row[0]) for row in rows)]
+        for p in loose[:200]:
+            print(f'  outside the table ({what}, first seen after {steps[p]}): {p}', flush=True)
+        print(f'B6: {what}: {len(life["seen"])} paths {len(life["mounts"])} mounts; unmatched {len(loose)}', flush=True)
+        assert not loose, f'{len(loose)} paths or mounts of the {what} outside the lifecycle table, e.g. {loose[:5]}'
+        print(f'PASS: B6: every one of {len(life["seen"])} paths and {len(life["mounts"])} mounts of the {what} is in the table signed by {signer}', flush=True)
 
 
 @scenario
@@ -11469,6 +11475,41 @@ def review_discard_expiry(tmp):
         assert len(svc) == 1 and svc[0]['bytes'] == '0', svc
         assert f.p.status()['discarded_bytes'] == 0
         print('PASS: discard expiry: removed after discard_hours and a sweep, one audit line, service record at 0 bytes', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def review_adopted_expiry(tmp):
+    """B6 (slice b6-leaks): the parked upper of an adopted worktree (<uppers>/.adopted/<name>, a second park
+    <name>-<ts>) and its marker <name>.json are removed by the full reaper pass after worktree.discard_hours
+    and a service maintenance sweep, as a parked discard is (Client.expire_adopted), marker last, one audit
+    line; another name's younger entries stay. The entries are made as Client.adopt_finish makes them."""
+    import datetime
+    f = WorktreeFixture(tmp, yml_extra='  discard_hours: 0.0002\n')
+    try:
+        root = f.uppers / '.adopted'
+        f.wt('create', 'w')  # makes <uppers> as the client does (0700)
+        root.mkdir(mode=0o700)
+        old = datetime.datetime.now() - datetime.timedelta(seconds=60)
+        for n, t in (('a', old), ('young', datetime.datetime.now() + datetime.timedelta(hours=1))):
+            (root / n / 'upper').mkdir(parents=True)
+            (root / n / 'upper' / 'work.txt').write_text('work of ' + n)
+            (root / f'{n}.json').write_text(json.dumps({'name': n, 'folder': n, 'parked': str(root / n),
+                                                        'time': t.isoformat(timespec='seconds')}))
+        (root / 'a-1700000000' / 'upper').mkdir(parents=True)
+        first = [json.loads(l) for l in f.wt('reap', '--apply').stdout.splitlines()]
+        if [e for e in first if e.get('name') == 'a' and 'kept' in e]:
+            assert (root / 'a').exists() and (root / 'a.json').exists(), sorted(root.iterdir())
+            print('PASS: adopted expiry: expired but kept until the service maintenance has run', flush=True)
+        good(f.p.cli('sweep', '-apply', '-everything'))  # the fixture's store holds no snapshot
+        out = first + [json.loads(l) for l in f.wt('reap', '--apply').stdout.splitlines()]
+        gone = [e for e in out if e.get('action') == 'adopted-expired']
+        assert [e['name'] for e in gone] == ['a'], out
+        assert sorted(p.name for p in root.iterdir()) == ['young', 'young.json'], sorted(root.iterdir())
+        audit = [json.loads(l) for l in (f.uppers / 'audit.jsonl').read_text().splitlines()]
+        assert [e['name'] for e in audit if e['op'] == 'adopted-expired'] == ['a'], audit[-3:]
+        print('PASS: adopted expiry: the parked upper, its second park and then the marker removed after discard_hours and a sweep; a younger one kept', flush=True)
     finally:
         f.finish()
 

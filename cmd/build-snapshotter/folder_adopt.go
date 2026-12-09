@@ -160,7 +160,7 @@ func folderAdoptState(cfg *Config, uid int, id string) error {
 	// adopt that had in fact finished (measured: folder-main's adopt kill
 	// points adopt-sent, adopt-unregistered and adopt-parked, audit "folder
 	// shadow taken" while adopt-state answered pending).
-	lock, err := lockFile(cfg, "folder-"+id, unix.LOCK_EX, cfg.lockTimeout(), "folder "+id)
+	lock, err := lockFolderWithin(cfg, id, cfg.lockTimeout())
 	if err != nil {
 		out["state"] = "pending"
 		out["why"] = "the folder's lock stayed held for lock_timeout_seconds: an adopt or create is running"

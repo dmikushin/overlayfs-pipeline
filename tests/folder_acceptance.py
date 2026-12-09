@@ -1301,6 +1301,26 @@ def b6life(e):
     check("b6life_reaped", "b6b" in reaped and "b6b" not in ls_views(e) and g["id"] == "b6b", str(reaped))
     snap("reap")
     final = picture(e)
+    # Slice b6-leaks: nothing named by a released or reaped folder's id outlives it (its request list
+    # state/folders/<id>.requests, its lock state/locks/folder-<id>, its shadow repository's
+    # <id>.git.objects-lock were left before; forgetFolder and removeShadowRepo remove them).
+    left = sorted(p for p in final["paths"] if re.search(r"(^|[/.-])b6[ab]([./-]|$)", p))
+    check("b6life_nothing_left_of_released_folders", not left, " ".join(left[:20]))
+    # down -purge removes the folder-private directory projects/<p> (Config.folderPrivate), and refuses
+    # while a folder of the project exists.
+    priv = os.path.join(e.svc, "projects", "p")
+    c = create(e, "--name", "b6c")
+    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    has = e.root("test", "-d", priv, check_rc=False).returncode == 0
+    check("b6life_purge_refused_with_folder", r.returncode != 0 and "b6c" in r.stderr and has,
+          "rc=%d priv_kept=%s err=%r" % (r.returncode, has, r.stderr[-300:]))
+    snap("purge-refused")
+    r2 = e.bs("folder", "release", c["id"], check_rc=False)
+    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    has = e.root("test", "-e", priv, check_rc=False).returncode == 0
+    check("b6life_purge_removes_folder_private", r2.returncode == 0 and r.returncode == 0 and not has,
+          "release_rc=%d rc=%d priv_left=%s err=%r" % (r2.returncode, r.returncode, has, r.stderr[-300:]))
+    snap("purge")
     with open(e.a.picture_out, "w") as out:
         json.dump({"seen": seen, "mounts": mounts, "final": final}, out, indent=1, sort_keys=True)
 

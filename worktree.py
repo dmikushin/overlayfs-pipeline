@@ -5378,6 +5378,58 @@ class Client:
             out.append(entry)
         return out
 
+    def expire_adopted(self):
+        """Remove the parked uppers of adopted worktrees (<uppers>/.adopted/<name>, and
+        <name>-<ts> when adopt_finish parked a second time) and then their marker <name>.json,
+        older than worktree.discard_hours from the marker's time, under the same rules as
+        expire_discarded: 0 keeps them forever, and only once the service's maintenance has run
+        after their expiry. The marker goes last, so a kill midway leaves it and the next pass
+        finishes. One `adopted-expired` audit line per name."""
+        hours = self.discard_hours()
+        out = []
+        if not hours or not os.path.isdir(self.adopted_root):
+            return out
+        last_sweep = float(self.info.get('last_sweep') or 0)
+        for m in sorted(os.listdir(self.adopted_root)):
+            if not m.endswith('.json'):
+                continue
+            name, mpath = m[:-5], os.path.join(self.adopted_root, m)
+            mark = self.adopted_marker(name) or {}
+            try:
+                parked_at = datetime.datetime.fromisoformat(mark['time']).timestamp()
+            except (KeyError, TypeError, ValueError):
+                parked_at = os.lstat(mpath).st_mtime
+            expiry = parked_at + hours * 3600
+            if time.time() < expiry:
+                continue
+            entry = {'name': name, 'adopted_into': mark.get('folder'), 'action': None}
+            if last_sweep <= expiry:
+                entry['kept'] = 'expired, waiting for the service maintenance to collect engine garbage first'
+                out.append(entry)
+                continue
+            try:
+                self.name_lock(name, 0)
+            except Refusal:
+                entry['busy'] = 'an operation on it is running'
+                out.append(entry)
+                continue
+            try:
+                base = os.path.join(self.adopted_root, name)
+                paths = [p for p in {mark.get('parked') or base, base} if os.path.lexists(p)]
+                paths += [os.path.join(self.adopted_root, e) for e in os.listdir(self.adopted_root)
+                          if re.fullmatch(re.escape(name) + r'-\d{10,}', e)]
+                size = sum(dir_bytes(p) for p in paths)
+                for p in paths:
+                    shutil.rmtree(p)
+                os.remove(mpath)
+            finally:
+                self.name_unlock(name)
+            entry.update(action='adopted-expired', bytes=size, removed=sorted(paths),
+                         age_hours=round((time.time() - parked_at) / 3600, 4))
+            self.audit('adopted-expired', **entry)
+            out.append(entry)
+        return out
+
     def discarded_entry(self, name, stamp=None):
         """The parked discard of NAME with timestamp STAMP (as `ls` prints
         it; the full entry name is accepted too), or the newest one."""
@@ -6744,6 +6796,7 @@ class Client:
                 # Last in the pass (B4): parked discards only after trash
                 # expiry here and the service's engine garbage collection.
                 out += self.expire_discarded()
+                out += self.expire_adopted()
                 if os.path.isdir(self.discarded_root):
                     self.report_discarded(self.discarded()[-1]['name'] if self.discarded() else 'none', 'discard-parked')
         finally:
