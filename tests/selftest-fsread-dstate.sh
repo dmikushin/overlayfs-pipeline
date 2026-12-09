@@ -22,7 +22,8 @@
 #   audit    (slice-auditbound) with the LOG filesystem frozen (a second dm
 #            device under the log directory, state on $W): a request through
 #            the daemon answers within about one bound while its audit write
-#            hangs, and `status` shows audit_records_dropped=1;
+#            hangs, and `status` shows audit_records_dropped >= 1 (the daemon
+#            has a few records in flight at that point);
 #   format   `status` with a FIFO at format_version (another state, no
 #            device) exits 75 in < 4 s.
 # BINARY must be a testhooks build: the hook FS_READ_WRITE_PROBE=state makes
@@ -215,8 +216,8 @@ bounded $A/req.out $A/req.err resume_ldev $BS head
 check audit-request $([ $t -lt $LIMIT_MS ] && [ $rc = 0 ] && grep -q '^seed' $A/req.out && echo 0 || echo 1) \
   "head through the daemon with the log frozen exited $rc after ${t} ms (limit $LIMIT_MS): $(head -c 120 $A/req.err)"
 bounded $A/st.out $A/st.err resume_ldev $BS status
-grep -q '^audit_records_dropped=1' $A/st.out
-check audit-drop-counted $? "status with the log frozen: $(grep '^audit_records_dropped' $A/st.out) (want 1), exited $rc after ${t} ms"
+drops=$(grep '^audit_records_dropped=' $A/st.out | cut -d= -f2)
+check audit-drop-counted $([ -n "$drops" ] && [ "$drops" -ge 1 ] && echo 0 || echo 1) "status with the log frozen: audit_records_dropped=${drops:-none} (want >= 1), exited $rc after ${t} ms"
 sudo dmsetup resume $LDEV
 unset BUILD_SNAPSHOTTER_CONTROL BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE
 kill $DP 2>/dev/null; wait $DP 2>/dev/null; DP=
