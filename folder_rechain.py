@@ -103,6 +103,14 @@ def ignored_upper(o, env, base_env, safe, gitlinks, tree):
     return sorted(set(ignored))
 
 
+def masked_lowers(o, lowers):
+    """lowerdir of a read-only view of the folder (upper over LOWERS) in which every `<sub>/.git`
+    of the upper resolves inside the git view (folder_safepath.gitfile_mask); raises Refused for
+    one that names no submodule of the folder."""
+    mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch)
+    return ":".join(([mask] if mask else []) + [o.upper, lowers])
+
+
 def index_and_tree(o, env, safe):
     """(I, W): the tree of the folder's index, and of its working tree (the index plus `add -A`:
     tracked changes and untracked files, ignored ones left out), through a copy of the index."""
@@ -214,7 +222,7 @@ def take_shadow(o, alternates, base_env, safe):
     env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
                GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects"), shadow_objs] + alternates))
     g = lambda *args, **kw: run(safe + list(args), env=env, **kw)
-    run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.old_lowers), view])
+    run([o.fov, "-o", "lowerdir=%s" % masked_lowers(o, o.old_lowers), view])
     try:
         head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
         head_tree = g("rev-parse", "HEAD^{tree}").stdout.decode().strip()
@@ -317,7 +325,7 @@ def plan(o, alternates, base_env, safe, plan_dir):
     os.makedirs(os.path.join(objs, "info"))
     restore = o.mode == "restore"
     if not restore:
-        run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.old_lowers), view])
+        run([o.fov, "-o", "lowerdir=%s" % masked_lowers(o, o.old_lowers), view])
     try:
         env = dict(base_env, GIT_DIR=o.git_dir, GIT_WORK_TREE=view, GIT_OBJECT_DIRECTORY=objs,
                    GIT_ALTERNATE_OBJECT_DIRECTORIES=":".join([os.path.join(o.git_dir, "objects")] + alternates))
@@ -526,7 +534,11 @@ def main():
     # named directly (--git-dir), never found through the folder's `.git` file.
     safe = ["git", "-c", "core.hooksPath=" + o.hooks_dir, "-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
     if o.mode == "shadow":
-        report = take_shadow(o, alternates, base_env, safe)
+        try:
+            report = take_shadow(o, alternates, base_env, safe)
+        except safepath.Refused as e:
+            sys.stderr.write("folder_rechain: %s; engine git follows no gitdir the client placed (ruling F3)\n" % e)
+            sys.exit(2)
         report["seconds"] = round(time.monotonic() - t0, 3)
         shutil.rmtree(o.scratch, ignore_errors=True)
         print(json.dumps(report, indent=1))

@@ -34,6 +34,8 @@ import shutil
 import subprocess
 import sys
 
+import folder_safepath as safepath
+
 BUSY = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "sequencer")
 
 
@@ -158,7 +160,14 @@ def main():
     ref = "refs/overlayfs-pipeline/gitstate/" + o.folder
     work, parents, roles, edits = [], [], [], []
     alternates = [os.path.join(o.git_dir, "objects")] + common
-    run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.lowers), view], o.base_env)
+    # Every `<sub>/.git` of the upper resolves inside the git view, never where the client points it
+    # (folder_safepath.gitfile_mask; ruling F3).
+    try:
+        mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch)
+    except safepath.Refused as e:
+        sys.stderr.write("folder_gitstate: %s; engine git follows no gitdir the client placed (ruling F3)\n" % e)
+        sys.exit(2)
+    run([o.fov, "-o", "lowerdir=%s" % ":".join(([mask] if mask else []) + [o.upper, o.lowers]), view], o.base_env)
     try:
         top = Repo(o, o.git_dir, view, alternates)
         head = top.rev("HEAD^{commit}")
