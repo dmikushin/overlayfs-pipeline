@@ -27,13 +27,13 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -85,26 +85,18 @@ func folderRepoConfig(emptyHooks string) []byte {
 // which could make the engine's git read another folder's refs or objects.
 // Run before every engine-side git run and at every mount.
 func sanitizeFolderRepo(repo, emptyHooks string) error {
-	if err := writeAtomic(filepath.Join(repo, "config"), folderRepoConfig(emptyHooks)); err != nil {
-		return fmt.Errorf("folder repository %s: rewrite config: %w", repo, err)
-	}
-	if err := os.MkdirAll(filepath.Join(repo, "objects", "info"), 0700); err != nil {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(repo, "objects", "info", "alternates"), []byte(gitStore+"/objects\n")); err != nil {
-		return fmt.Errorf("folder repository %s: rewrite alternates: %w", repo, err)
-	}
-	for _, name := range []string{"commondir", "info/grafts", "objects/info/grafts", "objects/info/http-alternates", "config.worktree"} {
-		if err := os.Remove(filepath.Join(repo, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("folder repository %s: remove %s: %w", repo, name, err)
-		}
-	}
-	return filepath.WalkDir(repo, func(path string, d fs.DirEntry, err error) error {
+	// The client writes its repository through the git mount, so a link may
+	// sit anywhere in it. The walk refuses one before anything is changed, and
+	// every write and removal below opens each component without following a
+	// link (ruling F1, folder_safepath.go): the walk alone left the window in
+	// which the old code wrote and removed files through `objects -> <dir>`.
+	var whiteouts []string
+	err := filepath.WalkDir(repo, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("folder repository %s: %s is a symbolic link; the engine refuses to run git on it", repo, path)
+			return &refusedPathError{Path: path, Why: "a symlink in the folder's repository; the engine refuses to run git on it"}
 		}
 		// The git mount's fork leaves a whiteout (a 0/0 character device)
 		// for every name removed through it, though its lower is empty
@@ -113,13 +105,32 @@ func sanitizeFolderRepo(repo, emptyHooks string) error {
 		// lock. Over an empty lower a whiteout hides nothing: removed.
 		if d.Type()&fs.ModeCharDevice != 0 {
 			if info, err := d.Info(); err == nil && isWhiteout(info) {
-				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
+				rel, _ := filepath.Rel(repo, path)
+				whiteouts = append(whiteouts, rel)
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return fmt.Errorf("folder repository %s: %w", repo, err)
+	}
+	for _, rel := range whiteouts {
+		if err := removeNoFollow(repo, rel); err != nil {
+			return fmt.Errorf("folder repository %s: remove whiteout %s: %w", repo, rel, err)
+		}
+	}
+	if err := writeFileNoFollow(repo, "config", ".config.sanitize", folderRepoConfig(emptyHooks), 0o600, time.Time{}, 0); err != nil {
+		return fmt.Errorf("folder repository %s: rewrite config: %w", repo, err)
+	}
+	if err := writeFileNoFollow(repo, "objects/info/alternates", ".alternates.sanitize", []byte(gitStore+"/objects\n"), 0o600, time.Time{}, 0o700); err != nil {
+		return fmt.Errorf("folder repository %s: rewrite alternates: %w", repo, err)
+	}
+	for _, name := range []string{"commondir", "info/grafts", "objects/info/grafts", "objects/info/http-alternates", "config.worktree"} {
+		if err := removeNoFollow(repo, name); err != nil {
+			return fmt.Errorf("folder repository %s: remove %s: %w", repo, name, err)
+		}
+	}
+	return nil
 }
 
 // folderGitEnv: the environment of every engine-side git run for a folder.
