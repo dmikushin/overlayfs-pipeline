@@ -8,6 +8,8 @@
 # (~/scratch/overlayfs-pipeline/reviews/signed-lists/REPORT.md) refused both parts; slice lists (branch slice-lists)
 # rewrote the table from that review and from the source; the old signature does not cover any row of this version.
 # Derivation of every added or changed row, and what was only read: ~/scratch/overlayfs-pipeline/slices/lists/REPORT.md.
+# Slice lists3 (from the refusal reviews/signed-lists2/REPORT.md) added the rows of state/archives, uppers/*.restoring*.json,
+# layers/*/.shadow-* and wt/.overlayfs-pipeline-shadow-*; evidence: slices/lists3/REPORT.md.
 # Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed, so b6 fails if one appears:
 #   uppers/<name>.import/ after confirm+reclaim (layer.tar, manifest.json kept), uppers/<name>.stray-*,
 #   uppers/<name>.unimported-* [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
@@ -92,6 +94,9 @@ state/locks/.*-[0-9]*	ops.go:writeAtomic	one write	journal.go:sweepAtomicTemps
 state/locks/publication.queue/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps
 state/locks/train-*/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps (each project's trainQueue dir)
 state/purges/.*-[0-9]*	ops.go:writeAtomic (journal.go:writePurgeJournal)	one write	journal.go:sweepAtomicTemps
+state/archives	archive.go:beginArchive (MkdirAll)	pipeline lifetime	never (directory; its entries are bounded below)
+state/archives/*.json	archive.go:beginArchive (writeAtomic; journal of archive.go:archiveSnapshot)	one archive of a transient snapshot	archive.go:endArchive at the archive's end; after a kill archive.go:finishArchives (recoveryPass) once the transient's lease is free
+state/archives/.*.json-[0-9]*	ops.go:writeAtomic (temporary of archive.go:beginArchive)	one write	removed by writeAtomic's defer; after a kill by journal.go:sweepAtomicTemps (recoveryPass; archiveDir is in its list) once older than atomicTempAge
 state/releases/.*-[0-9]*	ops.go:writeAtomic (journal.go:beginRelease)	one write	journal.go:sweepAtomicTemps
 state/runtime/.*-[0-9]*	ops.go:writeAtomic (storeloss.go:showRuntime)	one write	journal.go:sweepAtomicTemps
 state/restore/.*-[0-9]*	ops.go:writeAtomic (storeloss.go:persistRestore)	one write	journal.go:sweepAtomicTemps
@@ -147,6 +152,8 @@ layers/*/owner-passes.json	worktree.py:Chain.op_seen	project lifetime	overwrite 
 layers/*/owner-passes.json.tmp-*	worktree.py:write_json (Chain.op_seen)	one record write	Chain.op_gc
 layers/*/missing.json	reaper.go:watchRegistrations	project lifetime	overwrite every pass (one file)
 layers/*/.missing.json.tmp	reaper.go:watchRegistrations	one pass	renamed into place; a kill leaves it and the next pass rewrites the same fixed name
+layers/*/.shadow-*	worktree.py:Chain.store_shadow (tempfile.TemporaryDirectory under Chain.private_lock)	one shadow request	TemporaryDirectory cleanup at the request's end; after a kill Chain.op_gc (gc -apply) once unchanged for TEMP_AGE_SECONDS
+layers/*/.shadow-*/**	worktree.py:Chain.store_shadow (service-owned copies of the staged files)	with its .shadow-* directory	removed with it (same reclaim)
 layers/*/.reserve	worktree.py:Reserve.fill (Chain.reserve)	project lifetime	directory of fixed size
 layers/*/.reserve/spare-*	worktree.py:Reserve.fill	project lifetime	fixed count (Reserve.SPARES)
 layers/*/.reserve/audit-dropped	worktree.py:Reserve.fill	project lifetime	fixed name (Reserve.COUNTER)
@@ -191,6 +198,8 @@ uppers/*.removing.json	worktree.py:Client.remove_locked (Client.op_journal)	one 
 uppers/*.rechaining.json	worktree.py:Client.rechain (Client.op_journal)	one rechain	Client.rechain at its end; after a kill Client.settle_name -> Client.settle_rechain
 uppers/*.undeleting.json	worktree.py:Client.undelete (Client.op_journal)	one undelete	Client.undelete at its end; after a kill Client.settle_name -> Client.settle_undelete
 uppers/*.stray-move.json	worktree.py:Client.move_stray (Client.op_journal)	one stray move	Client.move_stray at its end; after a kill Client.settle_name -> Client.settle_stray
+uppers/*.restoring.json	worktree.py:Client.restore_from_shadow (Client.op_journal)	one restore from the shadow	Client.restore_from_shadow unlinks it at its end; after a kill Client.settle_name -> Client.settle_restore (every reaper and watcher pass)
+uppers/*.restoring-refs.json	worktree.py:Client.restore_from_engine_refs (Client.op_journal)	one restore from the engine refs	Client.restore_from_engine_refs unlinks it at its end; after a kill Client.settle_name reruns Client.restore_from_engine_refs (every reaper and watcher pass)
 uppers/.discarded	worktree.py:Client.ensure_discarded	pipeline lifetime	directory
 uppers/.discarded/*.discarding.json	worktree.py:Client.discard_park	one remove --discard	Client.discard_finish removes it last; after a kill Client.restore_discarding
 uppers/.discarded/*	worktree.py:Client.discard_finish (remove --discard moves the upper here)	worktree.discard_hours (default 24; 0 keeps forever)	worktree.py:Client.expire_discarded (full reaper)
@@ -221,6 +230,12 @@ uppers/*.reaping-*	worktree.py:Client.reap_remove	one reaper removal	reap_remove
 uppers/*.orphan-*	worktree.py:Client.restore_one	until the owner discards	Client.discard_orphan (owner only, R3a)
 wt	WorktreeFixture / project worktree.root	pipeline lifetime	never
 wt/*	worktree.py:Client.create (git worktree add)	while registered	Client.remove, reap_remove, rollback (rmdir when empty)
+wt/.overlayfs-pipeline-shadow-*	worktree.py:Client.ensure_shadow_dir (dirname of shadow_root, one per uid)	pipeline lifetime	never (one directory per client uid; its entries are bounded below)
+wt/.overlayfs-pipeline-shadow-*/*	worktree.py:Client.ensure_shadow_dir (shadow_root of the uid and project)	pipeline lifetime	never (one empty-able directory per uid and project; its entries are bounded below)
+wt/.overlayfs-pipeline-shadow-*/*/*.snap	worktree.py:Client.take_shadow (rename of its staging)	while the name has a worktree	replaced at the next take_shadow of the name; Client.finish_remove, Client.remove_frozen (remove of a mounted worktree, reaper) and Client.discard_finish (remove --discard) -> Client.drop_shadow_staging; names without a worktree: Client.settle -> Client.sweep_shadow_staging
+wt/.overlayfs-pipeline-shadow-*/*/*.snap/**	worktree.py:Client.take_shadow (manifest.json, data/<n>)	with its .snap directory	removed with it (same reclaim)
+wt/.overlayfs-pipeline-shadow-*/*/*.tmp-*	worktree.py:Client.take_shadow (tempfile.mkdtemp)	one take_shadow	renamed to <name>.snap or removed by take_shadow's except; after a kill the next take_shadow of the name, Client.drop_shadow_staging (remove) or Client.sweep_shadow_staging (settle)
+wt/.overlayfs-pipeline-shadow-*/*/*.tmp-*/**	worktree.py:Client.take_shadow	with its staging directory	removed with it (same reclaim)
 mount:wt/*	worktree.py:Client.mount	while registered and mounted	Client.remove / reap_remove (fusermount3 -u -z), Client.detach_and_wait
 mount:uppers/*.verify	worktree.py:Client.stage_and_verify	one import step	detach_and_wait in finally
 mount:uppers/*.frozen	worktree.py:Client.import_txn, new_upper_changed	one import step	detach_and_wait in finally
