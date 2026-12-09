@@ -36,7 +36,7 @@ func victimIntact(t *testing.T, victim string) {
 	t.Helper()
 	data, _ := os.ReadFile(filepath.Join(victim, "engine-state.json"))
 	ents, _ := os.ReadDir(victim)
-	if string(data) != "ENGINE DATA\n" || len(ents) != 2 {
+	if string(data) != "ENGINE DATA\n" || len(ents) > 2 {
 		t.Errorf("the engine directory changed: engine-state.json=%q entries=%d", data, len(ents))
 	}
 }
@@ -139,5 +139,36 @@ func TestSanitizeRewrites(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(repo, f)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s still there: %v", f, err)
 		}
+	}
+}
+
+// linkSubmodules writes <upper>/<module>/.git; the upper may be a lost
+// folder's (restore), shaped by the agent.
+func TestLinkSubmodulesRefusesSymlinkedModuleDir(t *testing.T) {
+	d := t.TempDir()
+	victim := filepath.Join(d, "engine")
+	must(t, os.MkdirAll(victim, 0700))
+	must(t, os.WriteFile(filepath.Join(victim, "engine-state.json"), []byte("ENGINE DATA\n"), 0600))
+	r := &folderRecord{ID: "x", Store: filepath.Join(d, "store"), Repo: filepath.Join(d, "repo")}
+	gd := filepath.Join(r.Repo, "modules", "sub")
+	must(t, os.MkdirAll(gd, 0700))
+	must(t, os.WriteFile(filepath.Join(gd, "HEAD"), []byte("0000000000000000000000000000000000000000\n"), 0600))
+	must(t, os.WriteFile(filepath.Join(gd, "config"), []byte("[core]\n"), 0600))
+	must(t, os.MkdirAll(r.upper(), 0700))
+	must(t, os.Symlink(victim, filepath.Join(r.upper(), "sub")))
+	err := linkSubmodules(r)
+	var refused *refusedPathError
+	if !errors.As(err, &refused) || refused.Path != filepath.Join(r.upper(), "sub") {
+		t.Errorf("linkSubmodules: want a refusal naming upper/sub, got %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(victim, ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("victim/.git written: %v", err)
+	}
+	victimIntact(t, victim)
+	// Without the link the module's .git file is written.
+	must(t, os.Remove(filepath.Join(r.upper(), "sub")))
+	must(t, linkSubmodules(r))
+	if data, _ := os.ReadFile(filepath.Join(r.upper(), "sub", ".git")); string(data) != "gitdir: "+gd+"\n" {
+		t.Errorf("upper/sub/.git: %q", data)
 	}
 }

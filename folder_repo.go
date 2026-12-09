@@ -237,7 +237,8 @@ func buildFolderRepo(r *folderRecord, base string) error {
 	if err := linkSubmodules(r); err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(r.upper(), ".git"), []byte("gitdir: "+r.Repo+"\n"))
+	// The upper may be a lost folder's (restore): written without following a link (ruling F1).
+	return writeFileNoFollow(r.upper(), ".git", ".git.tmp", []byte("gitdir: "+r.Repo+"\n"), 0o600, time.Time{}, 0)
 }
 
 // linkSubmodules points every submodule checkout (top level) at its
@@ -277,10 +278,7 @@ func linkSubmodules(r *folderRecord) error {
 		if out, err := cmd.CombinedOutput(); err != nil && cmd.ProcessState.ExitCode() != 5 {
 			return fmt.Errorf("folder repository: unset core.worktree of module %s: %w: %s", rel, err, out)
 		}
-		if err := os.MkdirAll(filepath.Join(r.upper(), rel), 0755); err != nil {
-			return err
-		}
-		if err := writeAtomic(filepath.Join(r.upper(), rel, ".git"), []byte("gitdir: "+gd+"\n")); err != nil {
+		if err := writeFileNoFollow(r.upper(), filepath.Join(rel, ".git"), ".git.tmp", []byte("gitdir: "+gd+"\n"), 0o600, time.Time{}, 0o755); err != nil {
 			return err
 		}
 	}
