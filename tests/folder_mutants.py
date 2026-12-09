@@ -98,9 +98,9 @@ MUTANTS = {
                              '        for oid in []:\n            parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
                              "s5_shadow_holds_stash"),
     # Ruling F5 (folderShadowJob, removeFolder, syncFolders): capped, collected, booked, removed.
-    "shadow_never_collected": ("folder_shadow.go", "\tif size > r.shadowCap()/2 || len(packs) > 8 {\n", "\tif false {\n",
+    "shadow_never_collected": ("folder_shadow.go", "; size > r.shadowCap()/2 || packs > 8 {\n", "; false && size+uint64(packs) > 0 {\n",
                                ["--only", "s5"], "s5_shadow_collected"),
-    "shadow_cap_not_enforced": ("folder_shadow.go", "\tif size > r.shadowCap() {\n\t\t// Refused", "\tif false {\n\t\t// Refused",
+    "shadow_cap_not_enforced": ("folder_shadow.go", "\tif need > r.shadowCap() {\n\t\t// Refused", "\tif false {\n\t\t// Refused",
                                 ["--only", "s5"], "s5_shadow_cap_refused"),
     "shadow_not_booked": ("spaceloop.go", "\t\tif _, ok := charged[id]; !ok || booked[id] {", "\t\tif true {",
                           ["--only", "s5"], "s5_ledger_books_shadow"),
