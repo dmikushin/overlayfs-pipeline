@@ -53,7 +53,9 @@ def read_state(path):
 
 def view_tree(o, env, safe, i_tree, view):
     """The tree of the working tree a read-only view of upper:lowers shows: I plus `add -A`, through a
-    temporary index (tracked changes and untracked files, ignored ones left out)."""
+    temporary index (tracked changes and untracked files, ignored ones left out). git walks the view
+    where the kernel follows no symlink (folder_safepath.nosymfollow)."""
+    safe = safepath.nosymfollow(view) + safe
     idx = os.path.join(o.scratch, "index")
     if os.path.exists(idx):
         os.unlink(idx)
@@ -64,8 +66,17 @@ def view_tree(o, env, safe, i_tree, view):
 
 
 def mount_view(o, view):
+    """A read-only view of the folder (upper over its lowers) with the same `.git` mask as the other
+    jobs (folder_safepath.gitfile_mask, rulings F3 and F10): every `<sub>/.git` resolves inside the
+    folder's repository, one below a build directory is hidden, any other refuses the adopt. The
+    upper's tar carries no `.git` (extractUpperTar drops them); the mask holds for what remains."""
     os.makedirs(view, exist_ok=True)
-    run([o.fov, "-o", "lowerdir=%s:%s" % (o.upper, o.lowers), view])
+    try:
+        mask = safepath.gitfile_mask(o.upper, o.git_dir, o.scratch, o.build_dirs)
+    except safepath.Refused as e:
+        sys.stderr.write("folder_adopt: %s; engine git follows no gitdir the client placed (ruling F3)\n" % e)
+        sys.exit(2)
+    run([o.fov, "-o", "lowerdir=%s" % ":".join(([mask] if mask else []) + [o.upper, o.lowers]), view])
 
 
 def main():
@@ -165,7 +176,7 @@ def main():
     mount_view(o, view)
     try:
         ignored = ignored_upper(argparse.Namespace(upper=o.upper, git_dir=o.git_dir),
-                                dict(env, GIT_WORK_TREE=view), base_env, safe, gitlinks, view)
+                                dict(env, GIT_WORK_TREE=view), base_env, safepath.nosymfollow(view) + safe, gitlinks, view)
     finally:
         run(["fusermount3", "-u", view])
     deleted_build, deleted_bytes, dropped_same, touched = [], 0, [], 0

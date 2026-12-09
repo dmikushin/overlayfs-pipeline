@@ -337,8 +337,22 @@ def s1(e):
             jobs = json.loads(st.stdout).get("space", {}).get("jobs") or []
         except ValueError:
             return "unparsable: " + st.stdout[-200:] + st.stderr[-200:]
-        return [(j["Kind"], j["Key"], j["Booked"]) for j in jobs if j["Kind"] == "folder"]
-    check("s1_cap_booked_at_create", booking() == [("folder", fid, 8388608)], str(booking()))
+        return sorted((j["Kind"], j["Key"], j["Booked"], j["Basis"]) for j in jobs if j["Kind"] == "folder")
+    # Ruling F5: a folder holds two bookings of its cap, the upper's ("folder cap", made by the create's
+    # admission) and its shadow repository's ("folder shadow cap", made by the folder pass the create
+    # kicks); each is booked once (syncFolders skips a folder whose shadow booking exists).
+    both = [("folder", fid, 8388608, "folder cap"), ("folder", fid, 8388608, "folder shadow cap")]
+    def booked_both():
+        b = booking()
+        for _ in range(60):
+            if b == both:
+                break
+            e.bs("folder", "status", fid, check_rc=False)  # kicks the pass
+            time.sleep(1)
+            b = booking()
+        return b
+    b = booked_both()
+    check("s1_cap_booked_at_create", b == both, str(b))
     # A restart of the service does not kill the folder (its daemon is in its own unit).
     pid = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     e.root("systemctl", "restart", e.daemon_unit)
@@ -347,7 +361,8 @@ def s1(e):
     pid2 = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     r = e.sandbox(f, "cat newfile", check_rc=False)
     check("s1_service_restart_keeps_folder", pid == pid2 and pid != "0" and r.stdout.strip() == "hello", "pid %s -> %s read=%r" % (pid, pid2, r.stdout.strip()))
-    check("s1_cap_booked_after_restart", booking() == [("folder", fid, 8388608)], str(booking()))
+    b = booked_both()
+    check("s1_cap_booked_after_restart", b == both, str(b))
     # A login session of the service user that ends (a logout) leaves the lingering manager and
     # the folder unit alone.
     sess = e.root("systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=" + SVC, "-p", "PAMName=login",
@@ -468,8 +483,25 @@ def shape_prepare(e, f):
     return {"commit": lines[0] if lines else "", "status": lines[1:]}
 
 
+def deliver(e, f):
+    """An agent request (status): it carries the client's pack, the only way the engine gets the folder's
+    own objects (ruling F8), and a rechain deferred for them is performed inside it."""
+    r = e.sandbox(f, "bs agent status >/dev/null", check_rc=False)
+    if r.returncode != 0:
+        raise SystemExit("folder_acceptance: bs agent status in %s: %s %s" % (f["id"], r.stdout[-300:], r.stderr[-300:]))
+
+
 def shape_after(e, f, base, before):
+    # Ruling F8: the agent's commit is only in its own repository, so the owner's rechain is deferred
+    # (nothing changes, folder ls shows it waiting) and performed inside the folder's next request.
     r = e.bs("folder", "rechain", f["id"], "--base", base, "--json", check_rc=False)
+    w = record(e, f["id"]).get("waiting_rechain") or {}
+    head0 = e.sandbox(f, "git rev-parse HEAD", check_rc=False).stdout.strip()
+    check("s2_rechain_waits_for_request", r.returncode == 0 and w.get("base") == base and "ruling F8" in w.get("reason", "")
+          and head0 == before["commit"], "rc=%d waiting=%s head=%s %s" % (r.returncode, w, head0, r.stderr[-300:]))
+    deliver(e, f)
+    check("s2_rechain_done_in_request", not record(e, f["id"]).get("waiting_rechain") and record(e, f["id"])["base"] == base,
+          "record=%s" % {k: record(e, f["id"]).get(k) for k in ("base", "waiting_rechain")})
     st = e.sandbox(f, "git log --first-parent --format=%H -2; echo P2=$(git rev-parse HEAD^2); " + SHAPE_STATUS +
                    "; echo ---; sed -n 1p src/f.c; sed -n 3p src/f.c; tail -n 1 src/lib.c; git show HEAD:src/lib.c | tail -n 1", check_rc=False)
     lines = st.stdout.splitlines()
@@ -601,6 +633,7 @@ def kills(e):
         r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, os.path.join(e.bin, "bs"), n, k))
         f = json.loads(r.stdout)
         before = shape_prepare(e, f)
+        deliver(e, f)  # ruling F8: the agent's commit reaches the engine only in a request's pack
         r = e.bs("folder", "rechain", f["id"], "--base", k1, check_rc=False)
         killed = e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
         journal = os.path.join(e.svc, "state", "folders", f["id"] + ".rechain")
@@ -979,7 +1012,7 @@ def s5_shadow_cap(e):
     # A fresh folder, within the caps: the upper holds one of the two files at a time, the repository the stash.
     g = create(e, "--name", "s5d")
     w = e.sandbox(g, "head -c %d /dev/urandom > big.bin && git add big.bin && git stash -q && test ! -e big.bin "
-                     "&& head -c %d /dev/urandom > big.local" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
+                     "&& head -c %d /dev/urandom > big.local && bs agent status >/dev/null" % (cap * 5 // 8, cap * 7 // 16), check_rc=False)
     r = shadow_now(e, "s5d")
     rec = record(e, "s5d")
     refused = rec.get("shadow_refused") or {}
@@ -1017,10 +1050,17 @@ def reap(e):
                "rp-trash": "touch src/main.c && ninja >/dev/null && echo x > notes.local && rm obj/main.o notes.local"}
     # Ruling F4: work the working tree does not show, each counted by the old worktree reaper (created after
     # the ledger check below, so the first folders are not reaped before it).
-    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain",
+    # Each ends with an agent request where its work made objects: the request's pack is how the engine gets
+    # them (ruling F8); without it the folder is kept as waiting for its next request instead.
+    later = {"rp-stash": "echo '/* stashed */' >> src/main.c && git stash -q && git status --porcelain && bs agent status >/dev/null",
              "rp-skipwt": "echo '/* hidden */' >> src/main.c && git update-index --skip-worktree src/main.c",
              "rp-subedit": "echo '/* sub */' >> sub/util.c",
-             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local"}
+             "rp-commit": "echo '/* local */' >> src/main.c && git commit -qam local && bs agent status >/dev/null",
+             # Ruling F8: the same commit never delivered: kept, waiting for the folder's next request.
+             "rp-undelivered": "echo '/* local */' >> src/main.c && git commit -qam local",
+             # Ruling F9: a commit that landed (the train publishes its own commit of the candidate, a new id)
+             # is no longer the folder's own work: this folder is reaped, rp-commit (unlanded) is kept.
+             "rp-landed": "echo '/* landed */' >> src/main.c && git commit -qam landed && bs agent land HEAD >/dev/null"}
     fs = {}
     for n, script in scripts.items():
         fs[n] = create(e, "--name", n)
@@ -1066,6 +1106,13 @@ def reap(e):
     left = ls_views(e)
     reaped = [r.get("folder") for r in audit_lines(e, "folder reaped")]
     kept = {r.get("folder"): r.get("reason", "") for r in audit_lines(e, "folder reaper: idle folder kept")}
+    # The daemon's own pass runs beside this tick and stops a folder while it reaps it (measured: the tick
+    # above reported rp-skipwt busy, and rp-commit's unit was not active at the check); a kept folder is
+    # mounted again when that pass ends, so the checks wait for it.
+    for _ in range(120):
+        if all(unit_active(e, n) == "active" for n in kept if n in left):
+            break
+        time.sleep(0.5)
     check("s5_reap_build_outputs_only", "rp-build" not in left and "rp-build" in reaped and unit_active(e, "rp-build") != "active",
           "left=%s reaped=%s tick=%s %s" % (sorted(left), reaped, t.stdout[-400:], t.stderr[-300:]))
     check("s5_reap_keeps_uncommitted", "rp-edit" in left and "uncommitted" in kept.get("rp-edit", "") and unit_active(e, "rp-edit") == "active",
@@ -1073,9 +1120,11 @@ def reap(e):
     check("s5_reap_keeps_ignored_work", "rp-ignored" in left and "notes.local" in kept.get("rp-ignored", ""), "kept=%s" % kept)
     check("s5_reap_keeps_ignored_work_glob", "rp-keepglob" in left and "obj/x.keep" in kept.get("rp-keepglob", ""), "kept=%s" % kept)
     for n, want in (("rp-stash", "stash"), ("rp-skipwt", "skip-worktree"), ("rp-subedit", "submodule sub"),
-                    ("rp-commit", "not on the published line")):
+                    ("rp-commit", "not on the published line"), ("rp-undelivered", "waits for its next request")):
         check("s5_reap_keeps_" + n[3:].replace("-", "_"), n in left and want in kept.get(n, "") and unit_active(e, n) == "active",
               "kept=%r" % kept.get(n))
+    check("s5_reap_landed_work", "rp-landed" not in left and "rp-landed" in reaped and unit_active(e, "rp-landed") != "active",
+          "left=%s reaped=%s kept=%r" % (sorted(left), reaped, kept.get("rp-landed")))
     # The shadow holds what it counts: the stash entry's content is in the shadow repository.
     srepo = shadow_repo(e, "rp-stash")
     found = e.as_svc("sh", "-c", "git --git-dir=%s grep -q stashed $(git --git-dir=%s rev-list --all) && echo FOUND" % (srepo, srepo),

@@ -109,6 +109,31 @@ def open_file(root, rel, flags=os.O_RDONLY, mode=0o644, create=None):
         os.close(fd)
 
 
+def read_file(root, rel):
+    """The bytes of the regular file ROOT/REL, every component opened without following a symlink;
+    None when it is absent or not a regular file (a symlink at REL itself included: git keeps a
+    link as its target string). Refused for a symlink on the way."""
+    st_ = lstat(root, rel)
+    if st_ is None or not stat.S_ISREG(st_.st_mode):
+        return None
+    fd = open_file(root, rel)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
+
+def nosymfollow(mountpoint):
+    """The argv prefix that runs a command in a private user and mount namespace in which MOUNTPOINT
+    (a private view of a folder: the fork over upper:lowers) is bind-mounted onto itself read-only
+    with MS_NOSYMFOLLOW, so the kernel resolves no symlink on it (ELOOP). An engine git run whose
+    work tree is a view walks it by path, and the view of a mounted folder is live: a link the client
+    places while the walk runs (a directory replaced by `ln -s /elsewhere`) would otherwise be
+    followed between git's lstat and its open. Measured in slices/folder-final: `cat view/a/b.txt`
+    through `a -> <outside>` printed the outside file, under this prefix it fails with ELOOP; the
+    fork's mount needs no allow_other for it."""
+    return ["/usr/bin/unshare", "--map-root-user", "--mount", "--", "/bin/sh", "-c",
+            'mount --bind -o ro,nosymfollow "$0" "$0" && exec "$@"', mountpoint]
+
+
 def remove(root, rel):
     """Remove ROOT/REL (a directory with everything below it, or any other entry; a symlink itself
     is removed, never followed). Absent = nothing to do."""
@@ -458,7 +483,12 @@ def check_puts(upper, entries):
             os.close(fd)
 
 
-def gitfile_mask(upper, git_dir, scratch):
+def under_build_dir(rel, builds):
+    """REL (tree-relative) is a declared build or cache path of BUILDS or lies below one."""
+    return any(rel == b or rel.startswith(b.rstrip("/") + "/") for b in builds)
+
+
+def gitfile_mask(upper, git_dir, scratch, build_dirs=""):
     """The top layer of a read-only view (lowerdir = MASK:upper:lowers) in which every `<sub>/.git`
     the client placed in its UPPER resolves inside the engine's GIT_DIR (the folder's git view,
     service-owned), never where the client points it. Measured (probes/gitfile_add.sh): `git add -A`
@@ -466,6 +496,11 @@ def gitfile_mask(upper, git_dir, scratch):
     reads configuration a client wrote and records the HEAD it chose. So:
       - `<D>/.git` (a file, a directory, a link: anything) where the view holds the submodule
         repository modules/<D> (with HEAD): the mask has `<D>/.git` = `gitdir: <GIT_DIR>/modules/<D>`;
+      - `<D>/.git` below a declared build or cache directory (BUILD_DIRS, the colon list of
+        folder.build_dirs and the cache volumes, as the rechain's --build-dirs): hidden, the mask has
+        the whiteout `<D>/.wh..git` (ruling F10: build systems leave nested repositories there, e.g.
+        CMake FetchContent's build/_deps/<x>/.git, and the review measured shadow and rechain refusing
+        such a folder with rc=2 until the agent deleted its build tree);
       - any other `<D>/.git`: Refused, naming it (a nested repository the folder does not know; the
         engine follows no gitdir the client chose). The caller fails the job; the reaper keeps a
         folder whose shadow fails.
@@ -489,7 +524,13 @@ def gitfile_mask(upper, git_dir, scratch):
     mask = os.path.join(scratch, "gitmask")
     shutil.rmtree(mask, ignore_errors=True)
     os.makedirs(mask)
+    builds = [b for b in build_dirs.split(":") if b]
     for d in sorted(found):
+        if under_build_dir(d, builds):
+            os.makedirs(os.path.join(mask, d), exist_ok=True)
+            with open(os.path.join(mask, d, WH + ".git"), "w"):
+                pass
+            continue
         module = os.path.join(git_dir, "modules", d)
         if not os.path.isfile(os.path.join(module, "HEAD")):
             raise Refused(upper, os.path.join(d, ".git"),

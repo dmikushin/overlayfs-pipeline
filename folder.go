@@ -117,6 +117,24 @@ type folderRecord struct {
 	// Adopted: the old-mode worktree this folder was adopted from
 	// (folder_adopt.go); set at the adopt's commit point.
 	Adopted *folderAdopted `json:"adopted,omitempty"`
+	// Waiting: the last shadow needs objects the service does not have
+	// (ruling F8: they are never read from the client's object store); the
+	// folder waits for its next request, whose pack delivers them.
+	// WaitingRechain: a rechain that needs such objects, performed inside
+	// the folder's next request after its pack import.
+	Waiting        *folderWaiting `json:"waiting,omitempty"`
+	WaitingRechain *folderWaiting `json:"waiting_rechain,omitempty"`
+}
+
+// folderWaiting: a job deferred to the folder's next request (ruling F8).
+type folderWaiting struct {
+	At     string `json:"at"`
+	Reason string `json:"reason"`
+	// Stamp: folderStamp when the job found objects missing; the pass
+	// retries only once it moves (a change, or a delivered pack).
+	Stamp int64 `json:"stamp,omitempty"`
+	// Base: the rechain's new base.
+	Base string `json:"base,omitempty"`
 }
 
 // folderCleaned: the ignored build outputs one rechain deleted from the
@@ -832,7 +850,13 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 			}
 			return fmt.Errorf("folder release %s refused: its shadow could not be taken, so its upper stays: %w", id, err)
 		}
-		shadow = r.Shadow.Commit
+		if r.Waiting != nil {
+			// Ruling F8: the state names objects the client never delivered;
+			// the release goes on (the shadow repository goes with the folder).
+			logger.Warn("folder release: no final shadow, it waits for objects the client never delivered", "folder", id, "reason", r.Waiting.Reason)
+		} else {
+			shadow = r.Shadow.Commit
+		}
 	}
 	if err := removeFolder(ctx, cfg, r); err != nil {
 		return err
@@ -916,6 +940,26 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 	}
 	killPoint("folder-stopped")
 	report, err := runRechainJob(cfg, r, j)
+	if why, _ := report["waiting"].(string); err == nil && why != "" {
+		// Ruling F8: the rechain needs objects the service does not have.
+		// Nothing changed in the upper (the job stopped before its plan):
+		// the folder goes back to its chain and the rechain is performed
+		// inside its next request, after that request's pack import.
+		if err := rollBackRechain(ctx, cfg, sn, r, j, nil); err != nil {
+			return err
+		}
+		r.WaitingRechain = &folderWaiting{At: time.Now().UTC().Format(time.RFC3339), Reason: why, Base: base}
+		if err := saveFolder(cfg, r); err != nil {
+			return err
+		}
+		logger.Warn("folder rechain deferred to the folder's next request", "folder", id, "base", base, "reason", why)
+		if asJSON {
+			out := folderView(cfg, r)
+			out["rechain"] = report
+			return json.NewEncoder(os.Stdout).Encode(out)
+		}
+		return printFolder(cfg, r, false)
+	}
 	if err != nil {
 		if _, perr := os.Stat(filepath.Join(r.planDir(), "plan.json")); perr == nil {
 			// The upper may be half written: only finishing is safe; the
@@ -924,6 +968,7 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		}
 		return rollBackRechain(ctx, cfg, sn, r, j, err)
 	}
+	r.WaitingRechain = nil
 	if err := finishRechain(ctx, cfg, sn, r, j, report); err != nil {
 		return err
 	}
@@ -1035,7 +1080,7 @@ func rollBackRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 	if err := os.Remove(folderJournalPath(cfg, r.ID)); err != nil {
 		return err
 	}
-	return cause
+	return cause // nil: a rechain deferred to the next request (ruling F8)
 }
 
 func ensureFolderMount(cfg *Config, r *folderRecord) error {
@@ -1185,6 +1230,9 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"lost":     r.Lost,
 		"space":    folderSpace(r),
 		"adopted":  r.Adopted,
+		// Ruling F8: jobs waiting for the folder's next request.
+		"waiting":         r.Waiting,
+		"waiting_rechain": r.WaitingRechain,
 	}
 }
 
@@ -1204,6 +1252,12 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	}
 	for _, c := range r.Conflicts {
 		fmt.Fprintf(os.Stdout, "\tconflict\t%s\n", c)
+	}
+	if w := r.Waiting; w != nil {
+		fmt.Fprintf(os.Stdout, "\twaiting\tshadow since %s: %s\n", w.At, w.Reason)
+	}
+	if w := r.WaitingRechain; w != nil {
+		fmt.Fprintf(os.Stdout, "\twaiting\trechain onto %s since %s: %s\n", w.Base, w.At, w.Reason)
 	}
 	if r.Cleaned != nil {
 		fmt.Fprintf(os.Stdout, "\tcleaned\tfiles=%d\tbytes=%d\tbuild_dirs=%s\trechain=%s\n", r.Cleaned.Files, r.Cleaned.Bytes, strings.Join(r.BuildDirs, ":"), r.Cleaned.Base)
@@ -1534,9 +1588,34 @@ func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, new
 		return err
 	}
 	if r.Repo != "" && mode != "shadow" {
+		// The objects the job made (the rechain's merge and index commits,
+		// a materialized base's, blobs recovered from the tree) go into the
+		// folder's shadow repository too: the next job reads them from there,
+		// never from the client's repository (ruling F8).
+		if err := keepPlanObjects(r); err != nil {
+			return err
+		}
 		return syncBackFolderGitView(r, r.gitView())
 	}
 	return nil
+}
+
+// keepPlanObjects copies the objects of the job's plan into the folder's
+// shadow repository (under its objects lock, as keepClientPack).
+func keepPlanObjects(r *folderRecord) error {
+	src := filepath.Join(r.planDir(), "objects")
+	if !fileExists(src) {
+		return nil
+	}
+	if err := ensureShadowRepo(r); err != nil {
+		return err
+	}
+	lock, err := lockShadowObjects(r.shadowRepo())
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return copyObjects(src, filepath.Join(r.shadowRepo(), "objects"))
 }
 
 // rechainScriptKillPoints: folder_rechain.py's kill points (kill_point).

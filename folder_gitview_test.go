@@ -61,13 +61,63 @@ func TestFolderGitViewCopiesStateNotConfig(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(view, "commondir")); err == nil {
 		t.Errorf("view has the client's commondir")
 	}
+	// Ruling F8: the view borrows objects only from service-owned
+	// repositories (the shadow repository; for a module, the lowers' copies
+	// too), never from the repository the client writes.
 	alt, _ := os.ReadFile(filepath.Join(view, "objects", "info", "alternates"))
-	if string(alt) != filepath.Join(r.Repo, "objects")+"\n" {
+	if string(alt) != filepath.Join(r.shadowRepo(), "objects")+"\n" {
 		t.Errorf("view alternates = %q", alt)
 	}
 	alt, _ = os.ReadFile(filepath.Join(view, "modules", "sub", "objects", "info", "alternates"))
-	if string(alt) != filepath.Join(r.Repo, "modules", "sub", "objects")+"\n" {
+	if string(alt) != filepath.Join(r.shadowRepo(), "objects")+"\n" {
 		t.Errorf("view module alternates = %q", alt)
+	}
+}
+
+// TestFolderJobViewReadsNoClientObjects: the review's objects-symlink race,
+// second half (N6): the client links a loose-object directory of its
+// repository to another folder's (objects/ab -> <other>/objects/ab); a job's
+// git on the view must not reach that object. On folder-all4 the view's
+// alternates named the client's objects directory and git printed the other
+// folder's secret.
+func TestFolderJobViewReadsNoClientObjects(t *testing.T) {
+	r, d := gitViewFixture(t)
+	other := filepath.Join(d, "other.git")
+	run := func(dir string, stdin string, args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Env = append(os.Environ(), "GIT_DIR="+dir, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		cmd.Stdin = strings.NewReader(stdin)
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	if _, err := run(other, "", "init", "-q", "--bare", other); err != nil {
+		t.Fatal(err)
+	}
+	oid, err := run(other, "OTHER FOLDER SECRET\n", "hash-object", "-w", "--stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "objects", oid[:2]), filepath.Join(r.Repo, "objects", oid[:2])); err != nil {
+		t.Fatal(err)
+	}
+	// The shape is real: a repository borrowing the client's objects
+	// directory (what the jobs' view did on folder-all4) reads the object.
+	probe := filepath.Join(d, "probe.git")
+	if _, err := run(probe, "", "init", "-q", "--bare", probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(probe, "objects", "info", "alternates"), []byte(filepath.Join(r.Repo, "objects")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := run(probe, "", "cat-file", "-p", oid); err != nil || got != "OTHER FOLDER SECRET" {
+		t.Fatalf("fixture: borrowing the client's objects does not see the linked object: %q %v", got, err)
+	}
+	view, err := buildFolderGitView(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := serviceGitOutput(r, view, "cat-file", "-p", oid); err == nil {
+		t.Fatalf("a job's git on the view read the client's linked object: %q", got)
 	}
 }
 
@@ -366,7 +416,7 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	if _, _, err := agentTranslate(nil, r, []string{"explain", commit}, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
 		t.Fatalf("explain with an empty pack: want a refusal, got %v", err)
 	}
-	if _, _, err := agentTranslate(nil, r, []string{"land", commit}, nil); err == nil || !strings.Contains(err.Error(), "no pack of commit") {
+	if _, _, err := agentTranslate(nil, r, []string{"land", commit}, nil); err == nil || !strings.Contains(err.Error(), "no pack on descriptor 3") {
 		t.Fatalf("land without a pack: want a refusal, got %v", err)
 	}
 	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects.
@@ -398,5 +448,67 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	}
 	if views, _ := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), "*.request-*")); len(views) != 0 {
 		t.Errorf("request views left behind: %v", views)
+	}
+}
+
+// TestFolderRepoHeadReadsFilesOnly: the restore's HEAD-at-loss (review N4)
+// comes from HEAD, the loose ref or packed-refs, never through a link and
+// never from what a client's commondir names.
+func TestFolderRepoHeadReadsFilesOnly(t *testing.T) {
+	const a, b = "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"
+	d := t.TempDir()
+	repo, evil := filepath.Join(d, "repo"), filepath.Join(d, "evil")
+	for _, dir := range []string{repo + "/refs/heads", evil + "/refs/heads"} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(p, s string) {
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(repo+"/HEAD", "ref: refs/heads/m\n")
+	write(repo+"/commondir", evil+"\n")
+	write(evil+"/refs/heads/m", b+"\n")
+	write(repo+"/packed-refs", "# pack-refs with: peeled\n"+a+" refs/heads/m\n")
+	if got := folderRepoHead(repo); got != a {
+		t.Fatalf("packed ref: got %q, want %q (commondir must not be followed)", got, a)
+	}
+	write(repo+"/refs/heads/m", a+"\n")
+	if got := folderRepoHead(repo); got != a {
+		t.Fatalf("loose ref: got %q, want %q", got, a)
+	}
+	if err := os.Remove(repo + "/refs/heads/m"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evil+"/refs/heads/m", repo+"/refs/heads/m"); err != nil {
+		t.Fatal(err)
+	}
+	if got := folderRepoHead(repo); got != "" {
+		t.Fatalf("a symlinked ref was followed: got %q", got)
+	}
+	write(repo+"/HEAD", b+"\n")
+	if got := folderRepoHead(repo); got != b {
+		t.Fatalf("detached: got %q, want %q", got, b)
+	}
+}
+
+// TestEmptyClientPackImports: the pack a request from outside a repository
+// carries is a valid pack of no objects.
+func TestEmptyClientPackImports(t *testing.T) {
+	d := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", "--bare", d).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	f, err := emptyClientPack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd := exec.Command("git", "--git-dir", d, "index-pack", "--strict", "--stdin")
+	cmd.Stdin = f
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("index-pack of the empty pack: %v %s", err, out)
 	}
 }

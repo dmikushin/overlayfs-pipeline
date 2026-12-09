@@ -116,18 +116,26 @@ MUTANTS = {
     # Ruling F4 (folder_gitstate.py, folderReap): the reaper's proof counts the git state a tree cannot hold.
     "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
-    "gitstate_no_stash": ("folder_gitstate.py", '        if top.stash():\n            work.append(', '        if False:\n            work.append(',
+    "gitstate_no_stash": ("folder_gitstate.py", '    if top.stash():\n        work.append(', '    if False:\n        work.append(',
                           ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
     "gitstate_no_hidden_edits": ("folder_gitstate.py", '        if len(e) > 2 and (e[0].islower() or e[0] == "S"):',
                                  '        if False:', ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_skipwt"),
-    "gitstate_no_submodules": ("folder_gitstate.py", '                if not (l.startswith("160000 ") and "\\t" in l):\n                    continue\n                gitlink',
-                               '                if True:\n                    continue\n                gitlink', ["--only", "reap", "--idle-reap-hours", "0.005"],
+    "gitstate_no_submodules": ("folder_gitstate.py", '            if not (l.startswith("160000 ") and "\\t" in l):\n                continue\n            gitlink',
+                               '            if True:\n                continue\n            gitlink', ["--only", "reap", "--idle-reap-hours", "0.005"],
                                "s5_reap_keeps_subedit"),
-    "gitstate_no_own_commits": ("folder_gitstate.py", "        if mine:\n", "        if False:\n",
+    "gitstate_no_own_commits": ("folder_gitstate.py", "    if mine:\n", "    if False:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_commit"),
-    "shadow_without_stash": ("folder_gitstate.py", '        for oid in top.stash():\n            parents.append(oid)\n',
-                             '        for oid in []:\n            parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
+    "shadow_without_stash": ("folder_gitstate.py", '    for oid in top.stash():\n        parents.append(oid)\n',
+                             '    for oid in []:\n        parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
                              "s5_shadow_holds_stash"),
+    # Ruling F9: a landed commit (the train re-commits it under a new id) is not the folder's own work.
+    "landed_not_recognised": ("folder_gitstate.py", "            if landed(r, oid, published, published_tree, published_ids):\n                continue\n",
+                              "", ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_landed_work"),
+    # Ruling F8: the jobs' view borrows the client's objects again (as on folder-all4): the owner's rechain of a
+    # folder whose commit only the client holds no longer waits for the folder's next request.
+    "jobs_read_client_objects": ("folder_gitview.go", 'copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs})',
+                                 'copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs, filepath.Join(r.Repo, "objects")})',
+                                 ["--only", "s2"], "s2_rechain_waits_for_request"),
     # Ruling F5 (folderShadowJob, removeFolder, syncFolders): capped, collected, booked, removed.
     "shadow_never_collected": ("folder_shadow.go", "; size > r.shadowCap()/2 || packs > 8 {\n", "; false && size+uint64(packs) > 0 {\n",
                                ["--only", "s5"], "s5_shadow_collected"),
