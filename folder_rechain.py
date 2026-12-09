@@ -19,8 +19,8 @@ staged/unstaged shape). With H = the agent's HEAD:
 5. through a private writable mount of the new chain over the upper: write those paths, set the
    index to I' and HEAD to M (detached);
 6. on the unmounted upper: delete the ignored files under the project's declared build and cache
-   directories (--build-dirs, the fork's trash_exclude prefixes) and `.ninja_log`/`.ninja_deps` at
-   the root of each, delete every file byte-identical to the file the new lower chain has at that
+   paths (--build-dirs, the fork's trash_exclude prefixes; the build tool's own state there, e.g. its
+   log of what it built, is one of them when the project ignores it), delete every file byte-identical to the file the new lower chain has at that
    path, set mtime = now on the remaining non-ignored files. Every other file, ignored or not, is
    kept: ignored files outside the build directories, and those matching --ignored-work, are the
    agent's work (A5: `.env`, notes); no
@@ -214,21 +214,16 @@ def build_path_of(rel, prefixes):
     return any(rel == b or rel.startswith(b + "/") for b in prefixes)
 
 
-def build_outputs(upper, ignored, build_dirs, ignored_work=""):
+def build_outputs(ignored, build_dirs, ignored_work=""):
     """The files step 6 deletes: the IGNORED files under one of BUILD_DIRS (colon list of
     tree-relative paths, folder.build_dirs plus the cache volumes inside the tree: a directory covers
     everything below it, a file names itself; build_path_of), except those matching an
-    IGNORED_WORK glob (A5: they are work even below a build directory), plus `.ninja_log` and
-    `.ninja_deps` at the root of each declared directory (present in the upper, ignored or not).
+    IGNORED_WORK glob (A5: they are work even below a build directory). The engine names no build
+    tool: what a project's tool keeps beside its outputs goes only if the project ignores it there.
     Nothing when no path is declared."""
     dirs = [d for d in build_dirs.split(":") if d]
     globs = [x for x in ignored_work.split(":") if x]
     out = [q for q in ignored if build_path_of(q, dirs)]
-    for d in dirs:
-        for n in (".ninja_log", ".ninja_deps"):
-            q = d + "/" + n
-            if os.path.isfile(os.path.join(upper, q)) and not os.path.islink(os.path.join(upper, q)):
-                out.append(q)
     return sorted(q for q in set(out) if not any(fnmatch.fnmatchcase(q, x) for x in globs))
 
 
@@ -485,7 +480,7 @@ def apply(o, p, alternates, base_env, safe, plan_dir):
     deleted_build, deleted_bytes, dropped_same, touched = [], 0, [], []
     now = time.time()
     if o.mode == "rechain":
-        for q in build_outputs(o.upper, ignored, o.build_dirs, o.ignored_work):
+        for q in build_outputs(ignored, o.build_dirs, o.ignored_work):
             deleted_bytes += os.lstat(os.path.join(o.upper, q)).st_size
             os.unlink(os.path.join(o.upper, q))
             deleted_build.append(q)

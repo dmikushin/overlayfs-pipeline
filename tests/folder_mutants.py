@@ -19,12 +19,17 @@ WORK = os.environ.get("FOLDER_MUTANTS_WORK", "/dev/shm/slice-folder/mutants")
 
 # name: (file, old, new, acceptance args, check that must fail)
 MUTANTS = {
-    "no_squash": ("folder.go", '"squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),', "",
+    # The work tree's mount (folderMountOptions), not the repository mount (S3) that has the same squash and cap
+    # options: the anchors include the neighbouring option that only the work-tree mount has.
+    "no_squash": ("folder.go", '"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),\n\t\t"lockfile=" + r.lock(), ',
+                  '"allow_other",\n\t\t"lockfile=" + r.lock(), ',
                   ["--only", "s1"], "s1_owner_existing_file"),
     "no_lockfile": ("folder.go", '"lockfile=" + r.lock(), ', "", ["--only", "s1"], "s1_second_writer_refused"),
-    "no_cap": ("folder.go", ', "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10)', "", ["--only", "s1"], "s1_cap_enforced"),
-    "no_acl": ("folder.go", 'exec.Command("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent)',
-               'exec.Command("chmod", "0755", r.Parent)', ["--only", "s1"], "s1_parent_owner_only"),
+    "no_cap": ("folder.go", '"git_refs=HEAD", "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),', '"git_refs=HEAD",',
+               ["--only", "s1"], "s1_cap_enforced"),
+    # setfacl runs through sessionCommand since af1a43e (TestSpawnsLeadSessions).
+    "no_acl": ("folder.go", 'sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent)',
+               'sessionCommand("chmod", "0755", r.Parent)', ["--only", "s1"], "s1_parent_owner_only"),
     "release_keeps_store": ("folder.go", "if err := os.RemoveAll(r.Store); err != nil {", "if err := error(nil); err != nil {", ["--only", "s1"], "s1_release"),
     "head_tree_is_base": ("folder_rechain.py", "m_tree, head_conflicts = merge(g, o.old_base, head, o.new_base)",
                           'm_tree, head_conflicts = g("rev-parse", o.new_base + "^{tree}").stdout.decode().strip(), []',
@@ -39,7 +44,7 @@ MUTANTS = {
                     ["--only", "kill"], "kill_folder-stopped"),
     "keep_lower_identical": ("folder_rechain.py", "if low is not None and same_file(os.path.join(o.upper, q), low):", "if False:",
                              ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
-    "keep_ignored": ("folder_rechain.py", "        for q in build_outputs(o.upper, ignored, o.build_dirs, o.ignored_work):",
+    "keep_ignored": ("folder_rechain.py", "        for q in build_outputs(ignored, o.build_dirs, o.ignored_work):",
                      "        for q in []:", ["--only", "s2"], "s2_rechain1_rebuilds_exactly_what_changed"),
     "no_touch": ("folder_rechain.py", "        os.utime(os.path.join(o.upper, q), (now, now), follow_symlinks=False)", "        pass",
                  ["--only", "s2"], "s2_rechain2_outputs_equal_clean_build"),
@@ -47,10 +52,13 @@ MUTANTS = {
     "conflicts_not_listed": ("folder.go", 'r.Conflicts = jsonStrings(report["conflicts"])', "r.Conflicts = nil",
                              ["--only", "s2"], "s2_conflict_markers_and_listed"),
     # C2 as corrected: the cleanup deletes only ignored files under folder.build_dirs, and says so.
-    "delete_all_ignored": ("folder_rechain.py", "        for q in build_outputs(o.upper, ignored, o.build_dirs, o.ignored_work):",
+    "delete_all_ignored": ("folder_rechain.py", "        for q in build_outputs(ignored, o.build_dirs, o.ignored_work):",
                            "        for q in ignored:", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
     "delete_outside_build_dirs": ("folder_rechain.py", "    out = [q for q in ignored if build_path_of(q, dirs)]",
                                   "    out = [q for q in ignored if dirs and not build_path_of(q, dirs)]", ["--only", "keep"], "keep_rechain1_work_byte_identical"),
+    # A5 in the rechain: ignored files matching folder.ignored_work stay even under a build directory.
+    "rechain_deletes_ignored_work": ("folder_rechain.py", "    return sorted(q for q in set(out) if not any(fnmatch.fnmatchcase(q, x) for x in globs))",
+                                     "    return sorted(set(out))", ["--only", "keep"], "keep_rechain1_ignored_work_under_build_dir_kept"),
     "cleanup_not_reported": ("folder.go", "		r.Cleaned = &folderCleaned{", "		_ = &folderCleaned{",
                              ["--only", "keep"], "keep_cleanup_reported"),
     # S5 (folder_shadow.go, folder_rechain.py --mode shadow|restore).

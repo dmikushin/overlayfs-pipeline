@@ -766,6 +766,10 @@ def keep(e):
     p = e.sandbox(f, KEEP_PLANT, check_rc=False)
     b = agent_edit_and_build(e, f)
     check("keep_planted_and_built", p.returncode == 0 and b.stdout.strip() == "value=103", (p.stderr + b.stdout + b.stderr)[-300:])
+    # folder.ignored_work (obj/*.keep): an ignored file under a build directory that is work all the same.
+    kw = e.sandbox(f, "printf 'keep me\\n' > obj/note.keep && sha256sum obj/note.keep", check_rc=False)
+    kw_sum = kw.stdout.split()[0] if kw.returncode == 0 and kw.stdout else None
+    check("keep_ignored_work_planted", kw_sum is not None and in_upper(e, f, "obj/note.keep"), (kw.stdout + kw.stderr)[-300:])
     before, st0 = untracked_and_ignored(e, f)
     planted = {".env", "notes/plan.md", "scratch.txt"}
     check("keep_planted_seen", planted <= set(before), str(st0))
@@ -779,6 +783,11 @@ def keep(e):
         check("keep_rechain%d_work_byte_identical" % step, all(after.get(q) == before[q] for q in planted),
               "before=%s after=%s" % ({q: before.get(q) for q in planted}, {q: after.get(q) for q in planted}))
         check("keep_rechain%d_status_shows_work" % step, {"!! .env", "!! notes/plan.md", "?? scratch.txt"} <= set(st), str(st))
+        kw = e.sandbox(f, "sha256sum obj/note.keep", check_rc=False)
+        deleted_ = rep_.get("deleted_build_outputs") or []
+        check("keep_rechain%d_ignored_work_under_build_dir_kept" % step,
+              kw.returncode == 0 and kw.stdout.split()[:1] == [kw_sum] and in_upper(e, f, "obj/note.keep") and "obj/note.keep" not in deleted_,
+              "sum=%r want=%s deleted=%s" % (kw.stdout.strip() + kw.stderr.strip(), kw_sum, deleted_))
         if step == 1:
             deleted = rep_.get("deleted_build_outputs") or []
             # Only paths under the fixture's folder.build_dirs (obj, prog, .ninja_log, .ninja_deps).
