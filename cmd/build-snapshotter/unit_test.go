@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -539,6 +540,15 @@ var configStructs = map[string]string{
 	"projectFile": "project.go", "landingSpec": "project.go", "limitsSpec": "project.go", "worktreeSpec": "project.go", "cacheVolume": "project.go",
 }
 
+// configPrefix is how a struct's keys are written in SKILL.md: the project
+// file's sections are dotted paths ("landing.limits.quota").
+var configPrefix = map[string]string{
+	"landingSpec": "landing.", "limitsSpec": "landing.limits.", "worktreeSpec": "worktree.", "cacheVolume": "landing.caches.",
+}
+
+// customKeys: keys a struct reads in its own UnmarshalYAML, not through tags.
+var customKeys = map[string][]string{"cacheVolume": {"path", "soft_bytes"}}
+
 // settingsSection names the SKILL.md section that documents the settings of
 // each source.
 var settingsSection = map[string]string{
@@ -562,6 +572,7 @@ func engineConfigKeys(root string) (map[string][2]string, error) {
 	fset := token.NewFileSet()
 	keys := map[string][2]string{}
 	seen := map[string]bool{}
+	var untagged []string
 	for _, file := range []string{"config.go", "project.go"} {
 		parsed, err := parser.ParseFile(fset, filepath.Join(root, file), nil, 0)
 		if err != nil {
@@ -581,20 +592,43 @@ func engineConfigKeys(root string) (map[string][2]string, error) {
 				return true
 			}
 			seen[ts.Name.Name] = true
+			for _, name := range customKeys[ts.Name.Name] {
+				keys[configPrefix[ts.Name.Name]+name] = [2]string{ts.Name.Name, file}
+			}
 			for _, field := range st.Fields.List {
-				if field.Tag == nil {
+				// The tag through reflect.StructTag, whatever its layout: the
+				// old split on spaces kept the backtick before a field's only
+				// tag, so no key of a single-tag field was ever seen.
+				if len(field.Names) == 1 && !field.Names[0].IsExported() {
+					continue // internal state, not a key
+				}
+				if customKeys[ts.Name.Name] != nil {
 					continue
 				}
-				for _, part := range strings.Fields(strings.ReplaceAll(field.Tag.Value, `"`, "")) {
-					name, ok := strings.CutPrefix(part, tag+":")
-					if !ok {
-						continue
-					}
-					keys[strings.SplitN(name, ",", 2)[0]] = [2]string{ts.Name.Name, file}
+				if field.Tag == nil {
+					untagged = append(untagged, fmt.Sprintf("%s.%v", ts.Name.Name, field.Names))
+					continue
+				}
+				raw, err := strconv.Unquote(field.Tag.Value)
+				if err != nil {
+					untagged = append(untagged, fmt.Sprintf("%s.%v: %v", ts.Name.Name, field.Names, err))
+					continue
+				}
+				value, ok := reflect.StructTag(raw).Lookup(tag)
+				name := strings.SplitN(value, ",", 2)[0]
+				if !ok || name == "" {
+					untagged = append(untagged, fmt.Sprintf("%s.%v (no %s key)", ts.Name.Name, field.Names, tag))
+					continue
+				}
+				if name != "-" {
+					keys[configPrefix[ts.Name.Name]+name] = [2]string{ts.Name.Name, file}
 				}
 			}
 			return true
 		})
+	}
+	if len(untagged) != 0 {
+		return nil, fmt.Errorf("configuration fields without a readable %s key: %s", "json/yaml", strings.Join(untagged, ", "))
 	}
 	var missing []string
 	for name, file := range configStructs {
@@ -634,7 +668,12 @@ func documentedSettings(doc string) (defaults, sections map[string]string) {
 		if !ok || strings.Contains(key, " ") {
 			continue
 		}
-		defaults[key], sections[key] = strings.TrimSpace(strings.SplitN(cell, tick, 2)[0]), section
+		cell = strings.TrimSpace(cell)
+		def := strings.TrimSpace(strings.SplitN(cell, tick, 2)[0])
+		if rest, ok := strings.CutPrefix(cell, tick); ok {
+			def = strings.SplitN(rest, tick, 2)[0] // a default that is itself a code span (`""`, `null`)
+		}
+		defaults[key], sections[key] = def, section
 	}
 	return defaults, sections
 }
@@ -672,6 +711,16 @@ func TestSettingsAreDocumented(t *testing.T) {
 		case defaults[key] == "":
 			problems = append(problems, fmt.Sprintf("%s (%s) is documented without a default", key, where[0]))
 		}
+	}
+	// The counts SKILL.md states are the counts the code declares.
+	count := map[string]int{}
+	for _, where := range keys {
+		count[where[1]]++
+	}
+	stated := fmt.Sprintf("%d in the daemon's config, %d in the project file, %d in a client's environment",
+		count["config.go"], count["project.go"], count["worktree.py"])
+	if !strings.Contains(string(doc), stated) {
+		problems = append(problems, fmt.Sprintf("SKILL.md does not state the key counts %q", stated))
 	}
 	slices.Sort(problems)
 	for _, p := range problems {

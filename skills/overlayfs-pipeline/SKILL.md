@@ -88,7 +88,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 43 in the daemon's config, 25 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 44 in the daemon's config, 28 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -139,7 +139,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `max_attempts` | 32 | Bounds a landing's rebuilds; past it the landing exits 75 (`gave up after N attempts (max_attempts=M)`). |
 | `module_pin_retention_seconds` | 604800 (7 days) | Keeps a submodule commit pinned in a mirror this long after it was last received, even when the published tip no longer uses it. |
 | `quota_bytes` | absent (never written by `init`; 0: none configured) | The service's user quota on the backend's filesystem, written by `provision.sh -q` and re-applied by the unit at start; with `user_quota=required` a limit of 0 read while this is set fails closed. |
-| `service_memory_max_bytes` | absent (never written by `init`; 0 means 16 GiB) | The service unit's `MemoryMax` (its `MemoryHigh` is 80 % of it), rendered by `deploy/provision.sh`. The daemon books every job's reservation against its own cgroup's `memory.max`, and its memory thresholds (LOW = 10 % of it, at most 16 GiB; E = LOW / 2) derive from it; `status` shows `memory_limit_bytes` and `memory_current_bytes`. |
+| `service_memory_max_bytes` | absent (never written by `init`; 0 means 16 GiB) | `memory.max` of the daemon's own leaf cgroup `<service>/daemon` (the daemon and its maintenance children; no swap and no `memory.high`, so a runaway daemon is killed at once and restarted instead of throttled for minutes). Jobs are capped by their own cgroups, admission reads the host's MemTotal and MemAvailable, and the unit's `MemoryMax` is a host backstop at 90 % of MemTotal (`deploy/provision.sh`). `status` shows `memory_limit_bytes` and `memory_current_bytes` of that leaf. |
 
 #### Project file keys
 
@@ -159,6 +159,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `landing.limits.queue_max` | absent or 0: the config's `publication_queue_max` | Live tickets this project's train accepts before refusing (75). |
 | `landing.limits.quota` | absent: no project quota | Bytes the project's snapshots may use; admission fails closed above it. |
 | `landing.caches` | absent: no cache volumes | `{NAME: DIR}` or `{NAME: {path: DIR, soft_bytes: SIZE}}`: directories kept across snapshots and epochs, writable in this project's builds, hooks get `PIPELINE_CACHE_<NAME>`. |
+| `landing.caches.path` | none, required in the `{path, soft_bytes}` form | The cache volume's absolute directory (the same as the short form `NAME: DIR`). |
 | `landing.caches.soft_bytes` | 10737418240 (10 GiB) | What the daemon's reclaim cuts a cache volume back to, least recently used files first. |
 | `landing.network` | absent: false | `true` gives this project's builds the host network; by default they get only loopback. |
 | `landing.mounts` | absent: none | Host directories bound read-only into this project's builds; each must lie under the config's `allowed_mounts`. |
