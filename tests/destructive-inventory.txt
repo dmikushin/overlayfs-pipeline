@@ -28,7 +28,7 @@
 # row naming its guard and test; emptyClientPack lost its unlink (O_TMPFILE); sweepRequestViews,
 # sweepDeliveryLeftovers, finishRestore and saveRestoreJournal are new. It found the folders' state directory unswept
 # by sweepAtomicTemps (the rows of saveFolder, saveJournal, saveCreateJournal claimed it) and added it.
-# signed-by:
+# signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists4) 2026-12-09 30f7795357ad
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
