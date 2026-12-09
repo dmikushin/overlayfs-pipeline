@@ -13,7 +13,8 @@
 # Slice b6-import (from reviews/signed-lists3 round 3, the kill-point sweep) gave uppers/<name>.import/,
 # uppers/<name>.unimported-* and uppers/<name>.stray-* reclaim rules in worktree.py and added their rows, the rows of
 # uppers/<journaled> and uppers/<recorded> (integration_test.py:b6_upper_classes: an unregistered upper is classed by its
-# operation's journal or its own record; one with neither still matches no row), wt/*/* on a bare mountpoint,
+# operation's journal or its own record; one with neither still matches no row; slice lists4 narrowed the record to
+# one whose git registration recover needs is still there, and parks the rest as orphans), wt/*/* on a bare mountpoint,
 # uppers/<registered>/discard and the contents of uppers/.fuse-selftest.*; evidence: slices/b6-import/REPORT.md.
 # Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed, so b6 fails if one appears:
 #   [b6-import resolved: uppers/<name>.import/ is removed when the import ends (rollback, unimport, reclaim, remove of
@@ -241,7 +242,7 @@ uppers/*.orphan-*	worktree.py:Client.restore_one	until the owner discards	Client
 uppers/*.orphan-*/**	worktree.py:Client.restore_one (the whole upper parked aside)	until the owner discards	with its directory: Client.discard_orphan (owner only, R3a)
 uppers/<journaled>	worktree.py:Client.create, Client.stage_and_verify (import), Client.undelete_discarded, Client.rechain	one operation, while its journal (uppers/<name>.<op>.json, or uppers/<name>.import/journal.json in a non-final phase) exists	Client.settle -> Client.settle_name (undo_create, recover_import -> rollback or expose, settle_undelete, settle_rechain, settle_stray) registers it (<registered>) or removes it
 uppers/<journaled>/**	the operation recorded in the journal (as uppers/<registered>/**)	with its upper dir	with its upper dir (same reclaim)
-uppers/<recorded>	worktree.py:Client.create (meta.json by Client.write_meta)	while the registration is lost (Client.recover killed between unregister and ensure; R5)	the mount watcher Client.recover registers it again (svc ensure/register), then it is <registered>
+uppers/<recorded>	worktree.py:Client.create (meta.json by Client.write_meta)	while the service registration is lost but git still registers its worktree path (meta.json worktree in git worktree list of meta.json repo; Client.recover killed between unregister and ensure; R5)	the mount watcher Client.recover registers it again (svc ensure/register), then it is <registered>; an upper whose git registration is also gone is NOT <recorded> (recover refuses it, worktree.py "no git registration ... and no engine state"): Client.park_unrecoverable_uppers (Client.sweep_uppers, every reaper and watcher pass) parks it as uppers/<name>.orphan-<stamp>-<pid> once upper and meta.json are unchanged for worktree.discard_hours (default 24, 0 keeps it), then the uppers/*.orphan-* row applies (owner discards)
 uppers/<recorded>/**	as uppers/<registered>/**	with its upper dir	with its upper dir (same reclaim)
 uppers/<registered>/discard	worktree.py:Client.discard_finish (admin copy and record.json parked with the upper)	after undelete moves a parked discard back, until the undelete finishes	Client.undelete_forward removes it; after a kill Client.settle_name -> Client.settle_undelete
 uppers/<registered>/discard/**	worktree.py:Client.discard_finish	with its discard directory	with it (same reclaim)

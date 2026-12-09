@@ -9777,12 +9777,16 @@ def b6_upper_classes(uppers, registered):
                     Client.op_journal, the ops settle_name finishes) or
                     uppers/<name>.import/journal.json in a phase that is not
                     final (rolled-back, unimported, committed);
-      <recorded>    not registered, no journal, but meta.json names it: a
-                    worktree whose registration is lost (recover killed
-                    between unregister and ensure, R5); the mount watcher's
-                    Client.recover registers it again.
+      <recorded>    not registered, no journal, meta.json names it AND git
+                    still registers its worktree path (meta.json `worktree`
+                    in `git -C <meta repo> worktree list`): the service
+                    registration is lost (recover killed between unregister
+                    and ensure, R5), and Client.recover, which needs that git
+                    registration, registers it again (slice lists4: meta.json
+                    alone was not enough, review signed-lists3 round 4 B).
     Any other uppers/<name> keeps its own name and matches no row: a leaked
-    upper (no registration, no journal, no record) stays a B6 failure."""
+    upper (no registration, no journal, or a record recover refuses) stays a
+    B6 failure until Client.park_unrecoverable_uppers parks it as an orphan."""
     uppers = Path(uppers)
     out = {}
     try:
@@ -9806,9 +9810,22 @@ def b6_upper_classes(uppers, registered):
                 pass
         if journaled:
             out[n] = '<journaled>'
-        elif recorded:
+        elif recorded and b6_git_registered(uppers / n / 'meta.json'):
             out[n] = '<recorded>'
     return out
+
+
+def b6_git_registered(meta_path):
+    """True when the repository named by META_PATH (meta.json `repo`) has a
+    git worktree registered at its `worktree` path: what Client.recover needs
+    to bring back an upper whose service registration is lost."""
+    try:
+        m = json.loads(Path(meta_path).read_text())
+        out = subprocess.run(['git', '-C', m['repo'], 'worktree', 'list', '--porcelain'],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+        return False
+    return f'worktree {m["worktree"]}' in out.splitlines()
 
 
 def b6_classify(uppers, registered, paths):
@@ -9859,6 +9876,73 @@ def b6_match(path, pattern):
             i += 1
         return re.compile(''.join(out) + r'\Z')
     return compile_(pattern).match(path) is not None
+
+
+@scenario
+def b6_recorded_narrowed(tmp):
+    """B6 (slice lists4, review signed-lists3 round 4 finding B): uppers/<recorded> matches only an upper Client.recover can bring back (git still registers its worktree path: the state recover-unregistered leaves); a removed worktree's upper put back with its meta.json, or an upper holding only a meta.json naming itself, matches no row while fresh, and once discard_hours passed the maintenance pass parks it as <name>.orphan-*, which the orphan row matches."""
+    f = WorktreeFixture(tmp)
+    try:
+        _, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
+
+        def classes():
+            after, mounts = engine_picture(f)
+            out = {}
+            for p, c in b6_class_uppers(f, sorted(after) + mounts):
+                if p.startswith('uppers/') and p.count('/') == 1:
+                    out[p.split('/')[1]] = (c, [r[0] for r in rows if b6_match(c, r[0])])
+            return out
+
+        def age(n, hours=25):
+            t = time.time() - hours * 3600
+            for q in (f.uppers / n / 'meta.json', f.uppers / n):
+                os.utime(q, (t, t))
+
+        # The kill case the sweep saw: recover killed at recover-unregistered.
+        f.wt('create', 'rv')
+        subprocess.run(['fusermount3', '-u', '-z', f.path('rv')], check=True)
+        meta = json.loads((f.uppers / 'rv/meta.json').read_text())
+        meta['lowers'] = [str(f.tmp / 'gone-layer')]
+        (f.uppers / 'rv/meta.json').write_text(json.dumps(meta))
+        r4_killed(f.wt('reap', '--mounts-only', '--apply', env={'WT_TEST_KILL_AT': 'recover-unregistered'}, check=False),
+                  'pass at recover-unregistered')
+        assert 'rv' not in {e['name'] for e in f.chain('list')}
+        age('rv')
+        got = classes()
+        assert got['rv'] == ('uppers/<recorded>', ['uppers/<recorded>']), got
+        print('PASS: an upper killed at recover-unregistered (git registration kept) is <recorded>', flush=True)
+        # The leaks recover refuses.
+        f.wt('create', 'lk')
+        (f.path('lk') / 'x.txt').write_text('x\n')
+        shutil.copytree(f.uppers / 'lk', f.tmp / 'lk-copy', symlinks=True)
+        f.wt('remove', 'lk', '--discard')
+        shutil.copytree(f.tmp / 'lk-copy', f.uppers / 'lk', symlinks=True)
+        (f.uppers / 'other' / 'upper').mkdir(parents=True)
+        (f.uppers / 'other' / 'meta.json').write_text(json.dumps({'name': 'other'}))
+        got = classes()
+        for n in ('lk', 'other'):
+            assert got[n] == (f'uppers/{n}', []), (n, got)
+        print('PASS: an upper recover cannot bring back (removed worktree put back; meta.json only) is not <recorded>', flush=True)
+        r = f.wt('reap', '--mounts-only', '--apply', check=False)
+        got = classes()
+        assert got['lk'][1] == [] and got['other'][1] == [], (got, r.stdout[-600:])
+        print('PASS: fresh (younger than discard_hours), they are kept by the maintenance pass', flush=True)
+        for n in ('lk', 'other'):
+            age(n)
+        r = f.wt('reap', '--mounts-only', '--apply', check=False)
+        got = classes()
+        assert 'lk' not in got and 'other' not in got, (got, r.stdout[-800:], r.stderr[-400:])
+        for n in ('lk', 'other'):
+            parked = [k for k in got if k.startswith(f'{n}.orphan-')]
+            assert len(parked) == 1 and got[parked[0]][1] == ['uppers/*.orphan-*'], (n, got)
+        assert (f.uppers / [k for k in got if k.startswith('lk.orphan-')][0] / 'upper/x.txt').read_text() == 'x\n'
+        print('PASS: after discard_hours the maintenance pass parks them as orphans (data kept), the orphan row matches', flush=True)
+        # recover still brings the recorded one back.
+        r4_auto_passes(f)
+        assert 'rv' in {e['name'] for e in f.chain('list')}, classes()
+        print('PASS: the <recorded> upper is registered again by the next passes (not parked)', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario

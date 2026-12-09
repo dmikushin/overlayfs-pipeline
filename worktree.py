@@ -5943,6 +5943,7 @@ class Client:
                 os.remove(full)
                 done.append({'name': None, 'action': 'sweep', 'swept': e, 'why': 'self-test marker of a binary no longer configured'})
         done.extend(self.sweep_import_leftovers(entries, live))
+        done.extend(self.park_unrecoverable_uppers(os.listdir(self.uppers)))
         entries = os.listdir(self.uppers)
         # write_json temporaries a killed client left beside the uppers, in a
         # worktree's directory, its import directory and the discarded root.
@@ -8283,6 +8284,66 @@ class Client:
                 self.name_unlock(name)
             if why:
                 done.append({'name': name, 'action': 'sweep', 'swept': e, 'why': why})
+        return done
+
+    def park_unrecoverable_uppers(self, entries):
+        """B6 (slice lists4, review signed-lists3 round 4 finding B), from
+        sweep_uppers (every reaper and watcher pass): an upper whose meta.json
+        names it but which Client.recover cannot bring back -- no git
+        registration of its worktree path, no engine state (gitinfo), no
+        operation journal (<name>.<op>.json of SETTLED_OPS) and no import
+        directory -- is a leak recover refuses ("no git registration ... and
+        no engine state").  Once neither the upper directory nor its
+        meta.json changed for discard_hours (0 keeps it) and its worktree path
+        is not mounted, it is parked as <name>.orphan-<stamp>-<pid>, so the
+        orphan rule applies: listed by `worktree ls`, restorable with
+        `undelete --orphan`, deleted only by the owner's orphan-discard.
+        A service registration of the name is dropped first; killed between
+        the two steps, the next pass finds the same leak and parks it."""
+        done = []
+        hours = self.discard_hours()
+        if not hours:
+            return done
+        for name in sorted(entries):
+            upper = os.path.join(self.uppers, name)
+            if name.startswith('.') or not NAME_RE.fullmatch(name) or any(p in name for p in RESERVED_NAME_PARTS) \
+                    or not os.path.isdir(upper):
+                continue
+            try:
+                m = self.meta(name)
+            except (OSError, ValueError):
+                continue
+            if not m or m.get('name') != name or m.get('repo', self.repo) != self.repo:
+                continue  # another repository's worktree is judged by its own pass
+            if os.path.lexists(upper + '.import') or any(
+                    os.path.exists(self.op_journal(name, op)) for op in self.SETTLED_OPS):
+                continue
+            try:
+                age = time.time() - max(os.lstat(upper).st_mtime, os.lstat(os.path.join(upper, 'meta.json')).st_mtime)
+            except OSError:
+                continue
+            if age < hours * 3600:
+                continue
+            try:
+                self.name_lock(name, 0)
+            except WtError:
+                continue
+            try:
+                if self.meta(name) is None:
+                    continue
+                wt = self.wt_path(name)
+                if self.mount_state(wt) != 'absent' or self.registration(wt)[0] is not None or self.engine_info(name):
+                    continue  # recover can handle it
+                if any(e.get('name') == name and e.get('uid') == os.getuid() for e in self.svc('list')):
+                    self.svc('unregister', name=name)
+                orphan = os.path.join(self.uppers, f'{name}.orphan-{datetime.datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}')
+                os.rename(upper, orphan)
+                done.append({'name': name, 'action': 'sweep', 'parked': orphan,
+                             'why': f'upper with meta.json but no git registration, engine state or journal, '
+                                    f'unchanged for discard_hours ({hours:g}); recover cannot bring it back'})
+                self.audit('unrecoverable-parked', **done[-1])
+            finally:
+                self.name_unlock(name)
         return done
 
     def import_names(self):

@@ -1,9 +1,9 @@
 # R4 destructive inventory (ENGINE-GOALS.md R4): SITE<TAB>KINDS<TAB>GUARD, one row per destructive function.
-# Derivation: the scenario's own scan (integration_test.py source_destructive_sites), 169 functions on branch
-# slice-lists3 (main c0e4bdf + slice lists3); every derived function has exactly one row (169 rows) and every row's
+# Derivation: the scenario's own scan (integration_test.py source_destructive_sites), 172 functions on branch
+# slice-lists4 (main cd57a85 + slice lists4); every derived function has exactly one row (172 rows) and every row's
 # KINDS equals the derived kinds (checked with ~/scratch/overlayfs-pipeline/reviews/signed-lists2/check_r4.py).
 # GUARD: `journal` = a kill point of `journal-points` names the function (58);
-#        `idempotent:<pass>` = the automatic pass that reruns or sweeps it (111);
+#        `idempotent:<pass>` = the automatic pass that reruns or sweeps it (114);
 #        `none:<why>` = NO automatic recovery found (0).
 # Counts recomputed from the rows by ~/scratch/overlayfs-pipeline/slices/lists3/fix_inv.py.
 # History: classified by the implementer of slice r4-chain (~/scratch/overlayfs-pipeline/slices/r4-chain/REPORT.md);
@@ -15,6 +15,9 @@
 # Chain.drop_trash_bytes, Chain.sweep_trash_bytes and the new Client.drop_shadow_staging, made empty_trash idempotent
 # (record removed before the entries), corrected the kinds of restore_from_engine_refs and unregister.
 # Evidence: slices/lists3/REPORT.md.
+# Slice lists4 (review signed-lists3 round 4, finding A) added Client.drop_import_staging and
+# Client.sweep_import_leftovers (from slice b6-import) and the new Client.park_unrecoverable_uppers (finding B).
+# Evidence: slices/lists4/REPORT.md.
 # It is NOT reviewer-signed.
 #
 # signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists3) 2026-12-09 0b1d6308b573
@@ -134,6 +137,7 @@ worktree.py:Client.create	overwrite,rename,unlink	journal
 worktree.py:Client.discard_finish	overwrite,rename,unlink,unregister	journal
 worktree.py:Client.discard_orphan_locked	overwrite,rmtree,unlink	journal
 worktree.py:Client.discard_park	overwrite	journal
+worktree.py:Client.drop_import_staging	rmtree	idempotent:worktree.py:Client.sweep_uppers (sweep_import_leftovers reruns it every reaper and watcher pass while uppers/<name>.import exists and import_needed is false; a kill mid-rmtree leaves a partial .import that the next pass removes)
 worktree.py:Client.drop_shadow_staging	rmtree	idempotent:worktree.py:Client.sweep_shadow_staging (slice lists3: removes <name>.snap and <name>.tmp-* of a removed name; a kill before or during it leaves staging of a name without a worktree, which every settle sweeps under the name lock)
 worktree.py:Client.drop_trash_entry	rename,rmtree	journal
 worktree.py:Client.empty_trash	unlink	idempotent:worktree.py:Client.expire_trash (slice lists3: trash.refused is removed BEFORE the entries, so a kill at any point leaves no stale record, only whole trash entries (each drop_trash_entry is journaled at trash-expiring) that expiry removes as they age; a trash still full is recorded again by the mount's next refusal via Client.forward_evictions)
@@ -147,6 +151,7 @@ worktree.py:Client.keep_old_lower	rename,rmtree	idempotent:worktree.py:Client.re
 worktree.py:Client.mount_legacy	overwrite,rename	idempotent:worktree.py:Client.recover_import (recover_unimport/rollback rerun it; a rerun after a kill between the copy's rename and its .complete marker now writes the marker; tests/r4_none_unit.py test_mount_legacy, fails on afdf608)
 worktree.py:Client.move_stray	overwrite,rename,rmtree,unlink	idempotent:worktree.py:Client.settle_stray
 worktree.py:Client.new_upper_changed	unlink	idempotent:worktree.py:Client.recover_unimport (unimport_finish reruns it; it detaches a .frozen mount a killed run left before mounting; r4_none_import_kills at unimport-frozen-mounted, fails without the detach)
+worktree.py:Client.park_unrecoverable_uppers	rename,unregister	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass; killed after unregister and before the rename, the next pass finds the same unrecoverable upper and parks it; the rename is atomic)
 worktree.py:Client.phase	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Client.rechain	overwrite,unlink	journal
 worktree.py:Client.reclaim	overwrite,rmtree	journal
@@ -165,6 +170,7 @@ worktree.py:Client.settle_restore	unlink	idempotent:worktree.py:Client.settle (d
 worktree.py:Client.settle_stray	rename,rmtree,unlink	idempotent:worktree.py:Client.settle_name
 worktree.py:Client.settle_undelete	unlink	idempotent:worktree.py:Client.settle_name
 worktree.py:Client.stage_and_verify	unlink	idempotent:worktree.py:Client.recover_import (rollback detaches and removes .verify; r4_none_import_kills at import-verify-mounted)
+worktree.py:Client.sweep_import_leftovers	rmtree	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass; a .stray-/.unimported- aside past discard_hours is removed again by the next pass if a kill left it partial)
 worktree.py:Client.sweep_selftests	rmtree	idempotent:worktree.py:Client.sweep_selftests (every reaper and watcher pass)
 worktree.py:Client.sweep_unregistered	rmtree	idempotent:worktree.py:Client.settle (a sweep of admin dirs already unregistered; rerun every pass)
 worktree.py:Client.sweep_uppers	unlink	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass)
