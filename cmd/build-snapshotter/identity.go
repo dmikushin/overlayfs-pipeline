@@ -159,8 +159,23 @@ func migrateStateTo(cfg *Config, target int, steps map[int]func(*Config) error) 
 	return nil
 }
 
+// journalFormat appends one migration line to <state>/format_migrations.log,
+// bounded like the other logs (B6, slice b6-gaps): past
+// migrations_log_max_bytes (0: 1 MiB) the journal is rotated to
+// format_migrations.log.1 (one generation kept, as rotate_log caps the other
+// logs), so a step that keeps failing adds lines at every daemon start but
+// cannot grow the file without bound.
 func journalFormat(cfg *Config, from int, what string) error {
-	f, err := os.OpenFile(formatJournalPath(cfg), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	path := formatJournalPath(cfg)
+	if info, err := os.Stat(path); err == nil && info.Size() >= cfg.migrationsLogMaxBytes() {
+		// The rename is the rotation: the append below recreates the journal.
+		// A kill between the two leaves .1 holding the old lines, which the
+		// next rotation replaces again: one generation is kept, never more.
+		if err := os.Rename(path, path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("state format journal: rotate %s: %w", path, err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("state format journal: %w", err)
 	}

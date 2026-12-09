@@ -10,14 +10,14 @@
 # Derivation of every added or changed row, and what was only read: ~/scratch/overlayfs-pipeline/slices/lists/REPORT.md.
 # Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed, so b6 fails if one appears:
 #   uppers/<name>.import/ after confirm+reclaim (layer.tar, manifest.json kept), uppers/<name>.stray-*,
-#   uppers/<name>.unimported-*, layers/*/trash-bytes/<uid>-<name>.json (Chain.op_trashbytes; nothing removes it, not
-#   even op_unregister), state/format_migrations.log (identity.go:journalFormat appends started/done/failed lines per
-#   migration step at every attempt; a step that keeps failing adds lines at every daemon start; never rotated or
-#   removed), projects/*.git/objects/incoming-* after a kill
+#   uppers/<name>.unimported-* [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
+#   Chain.drop_trash_bytes, and the gc sweep Chain.sweep_trash_bytes; see the row], state/format_migrations.log
+#   [b6-gaps resolved: capped at migrations_log_max_bytes by identity.go:journalFormat, one generation kept; see the
+#   row], projects/*.git/objects/incoming-* after a kill
 #   (project.go:receiveObjectsFrom; inventory row `none:`), state/.fs-read-write-probe (fsread.go, main.go:dispatch:
 #   test hook FS_READ_WRITE_PROBE of a testhooks build only; never removed), run-control/.control.sock.handover-<digits>
-#   (ops.go:writeAtomic temporary of daemon.go:daemon's handover record: removed by writeAtomic's defer, but a kill
-#   leaves it and run-control is not in journal.go:sweepAtomicTemps' list).
+#   [b6-gaps resolved: journal.go:sweepAtomicTemps sweeps the control socket's directory, so the next maintenance
+#   round removes the temporary; see the row].
 #
 # signed-by:
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
@@ -77,6 +77,8 @@ state/exec/*/exec-*	project.go:execCandidate	one exec -commit request	removed wi
 state/exec/*/exec-*/**	project.go:execCandidate (private repository and mirrors, git)	one exec -commit request	removed with its lease (same reclaim)
 state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
 state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
+state/format_migrations.log	identity.go:journalFormat	pipeline lifetime (one line per migration attempt)	rotated at migrations_log_max_bytes (0: 1 MiB) into format_migrations.log.1 by identity.go:journalFormat (one generation kept, like rotate_log caps the other logs)
+state/format_migrations.log.1	identity.go:journalFormat (rotation)	one generation	replaced at the next rotation
 state/daemon.json	identity.go:writeDaemonRecord	pipeline lifetime	overwrite (one file)
 state/boot-id	storeloss.go:resetBoot	pipeline lifetime	overwrite (one file)
 state/.reserve	reserve.go:fillReserve	pipeline lifetime	directory of fixed size
@@ -111,6 +113,7 @@ run-control/control.sock	daemon.go:daemon	daemon lifetime	daemon.go:daemon remov
 run-control/control.sock.lock	daemon.go:daemon	pipeline lifetime	fixed name
 run-control/control.sock.pid	daemon.go:daemon	daemon lifetime	overwritten at every daemon start (fixed name)
 run-control/control.sock.handover	daemon.go:daemon (SIGUSR2 handover record, writeAtomic)	pipeline lifetime	overwritten at every handover (fixed name)
+run-control/.*-[0-9]*	daemon.go:daemon (writeAtomic temporary of the handover record, .control.sock.handover-<digits>)	one handover	removed by writeAtomic's defer; after a kill journal.go:sweepAtomicTemps (recoveryPass) once older than atomicTempAge (the control socket's directory is in its list, slice b6-gaps)
 view	config.go:initPipeline	pipeline lifetime	never; must stay empty
 projects	config.go:initPipeline	pipeline lifetime	never
 projects/.incoming	modules.go:spool	pipeline lifetime	directory; its files are unlinked at creation (anonymous)
@@ -170,6 +173,8 @@ layers/*/.relink	worktree.py:Chain.op_dedup	project lifetime	directory; links re
 layers/*/.relink/*	worktree.py:Chain.op_dedup	one dedup step	Chain.sweep_relink
 layers/*/.store-op.json	worktree.py:Chain.op_started	one store operation	Chain.op_finished; Chain.op_recover after a kill
 layers/*/.store-op.json.tmp-*	worktree.py:write_json	one store operation	Chain.op_recover
+layers/*/trash-bytes	worktree.py:Chain.op_trashbytes (makedirs)	project lifetime	directory; removed by Chain.sweep_trash_bytes (Chain.op_gc -apply) when empty
+layers/*/trash-bytes/*.json	worktree.py:Chain.op_trashbytes (Client's trash-bytes report)	while the worktree is registered	Chain.drop_trash_bytes at Chain.op_unregister (the worktree's upper and trash go with it); after a kill between the report and the unregister Chain.sweep_trash_bytes (Chain.op_gc -apply) once the name is no longer registered
 uppers	worktree.py:Client.ensure_uppers	pipeline lifetime	never
 uppers/.reaper.lock	worktree.py:Client.reaper_lock	pipeline lifetime	fixed name (bounded)
 uppers/.*.lock	worktree.py:Client.name_lock	while the name has a worktree, any <name>.* entry (record, journal, aside, orphan, discarded copy) or a holder	Client.sweep_uppers (every reaper and watcher pass): removed when free and nothing else of the name exists; name_lock rechecks the inode

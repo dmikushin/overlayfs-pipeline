@@ -84,3 +84,43 @@ func TestStateFormatMigration(t *testing.T) {
 		t.Fatalf("missing step 2->3: err=%v ran=%v format=%s, want a refusal before any step", err, ran, recordedFormat(t, cfg))
 	}
 }
+
+// B6 (slice b6-gaps): <state>/format_migrations.log is capped like the other
+// logs: past migrations_log_max_bytes the next journalFormat rotates it to
+// format_migrations.log.1 (one generation kept), so a step that keeps failing
+// cannot grow it without bound. On the base branch the journal grows past
+// every bound: this test fails there (no .1, size > cap).
+func TestMigrationsLogCapped(t *testing.T) {
+	cfg := formatState(t, "1")
+	cfg.MigrationsLogMaxBytes = 4096
+	fail := func(*Config) error { return errors.New("injected") }
+	// A failing step journals "started" and "failed" at every attempt; run
+	// enough attempts to write far past the cap.
+	for i := 0; i < 200; i++ {
+		if err := migrateStateTo(cfg, 2, map[int]func(*Config) error{1: fail}); err == nil {
+			t.Fatalf("attempt %d: the failing step was not refused", i)
+		}
+	}
+	journal, err := os.ReadFile(filepath.Join(cfg.State, "format_migrations.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotated, rerr := os.ReadFile(filepath.Join(cfg.State, "format_migrations.log.1"))
+	if rerr != nil {
+		t.Fatalf("no rotation happened: format_migrations.log is %d bytes, cap %d (base branch behaviour): %v",
+			len(journal), cfg.MigrationsLogMaxBytes, rerr)
+	}
+	if int64(len(journal)) > cfg.MigrationsLogMaxBytes+512 {
+		t.Fatalf("format_migrations.log is %d bytes past the cap %d plus one line", len(journal), cfg.MigrationsLogMaxBytes)
+	}
+	if len(rotated) == 0 {
+		t.Fatal("the kept generation format_migrations.log.1 is empty")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.State, "format_migrations.log.2")); err == nil {
+		t.Fatal("more than one generation kept")
+	}
+	// The journal still answers: the failing step is still journalled.
+	if !strings.Contains(string(journal), "failed") {
+		t.Fatalf("the current journal has no failed line: %q", journal)
+	}
+}
