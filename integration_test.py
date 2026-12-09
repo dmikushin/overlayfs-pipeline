@@ -120,6 +120,7 @@ def _harness_tree():
 
 
 HARNESS_TREE = _harness_tree()
+
 if HARNESS_TREE is None:
     if MEMORY_MAX != 'max':
         os.environ.setdefault('GOMEMLIMIT', f'{memory_bytes(MEMORY_MAX)}B')
@@ -16166,6 +16167,15 @@ def memory_runaway_capped(tmp):
     available = lambda: int(next(l for l in open('/proc/meminfo') if l.startswith('MemAvailable:')).split()[1]) << 10
     before, lowest, peak = available(), available(), 0
     f.d = Daemon(f.p, f.bs, env={'BUILD_SNAPSHOTTER_TEST_ALLOCATE': str(4 << 30)})
+    # Started from an OOM-protected session (oom_score_adj -1000, the gate's) the daemon must still be killable.
+    inherited = int(open('/proc/self/oom_score_adj').read())
+    adj = int(open(f'/proc/{f.d.proc.pid}/oom_score_adj').read())
+    assert adj >= 0, f'daemon oom_score_adj {adj} (harness {inherited}): its memory.max could not kill it'
+    # The capped cgroup is the daemon's d-<n> (the daemon itself sits in d-<n>/daemon). Its memory.peak is what the
+    # limit bounds; VmRSS also counts file pages charged to other cgroups (measured: 539992064 > 536870912).
+    capped_cg = Path('/sys/fs/cgroup' + open(f'/proc/{f.d.proc.pid}/cgroup').read().strip().split('::')[-1])
+    if capped_cg.name == 'daemon':
+        capped_cg = capped_cg.parent
     deadline = time.monotonic() + 60
     while f.d.proc.poll() is None and time.monotonic() < deadline:
         lowest = min(lowest, available())
@@ -16177,13 +16187,15 @@ def memory_runaway_capped(tmp):
             break
         time.sleep(0.05)
     code = f.d.proc.poll()
+    charged = int((capped_cg / 'memory.peak').read_text())  # before memory_setup_error removes the cgroup
     error = memory_setup_error('memory_runaway_capped')
     assert code == -9, f'the daemon allocating 4 GiB was not killed at MemoryMax={MEMORY_MAX}: exit {code}, peak RSS {peak}'
     assert error and 'memory_runaway_capped' in error and '(MemoryMax=512M)' in error, error
-    assert peak <= limit, f'peak RSS {peak} above the limit {limit}'
+    # memory.peak may record the one page whose charge failed and invoked the OOM killer (measured: limit + 4096).
+    assert charged <= limit + os.sysconf('SC_PAGE_SIZE'), f'{capped_cg} memory.peak {charged} above the limit {limit} + one page'
     # Other processes on the host move MemAvailable too: allowed 1 GiB of noise beside the limit (4 GiB uncapped).
     assert before - lowest <= limit + (1 << 30), f'MemAvailable fell by {before - lowest} (limit {limit})'
-    print(f'PASS: a daemon allocating 4 GiB died by SIGKILL at MemoryMax=512M (peak RSS {peak}, MemAvailable fell by '
+    print(f'PASS: a daemon allocating 4 GiB (oom_score_adj {adj}, harness {inherited}) died by SIGKILL at MemoryMax=512M (cgroup memory.peak {charged}, peak RSS {peak}, MemAvailable fell by '
           f'{max(0, before - lowest)}); the harness reports: {error}', flush=True)
 
 

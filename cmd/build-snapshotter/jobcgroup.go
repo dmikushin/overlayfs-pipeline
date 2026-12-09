@@ -169,7 +169,8 @@ func exceeded(exitCode int, ooms, kills uint64) bool {
 	return kills != 0 || exitCode != 0 && ooms != 0
 }
 
-// killableByOOM makes the request's processes killable by the OOM killer:
+// killableByOOM makes this process (the daemon, a request supervisor) and its
+// children killable by the OOM killer:
 // a parent with oom_score_adj -1000 (an OOM-protected session) passes it on,
 // and the kernel then never kills them; at memory.max the job livelocks
 // (measured: 104124 "oom" events, 0 kills, a 50 MiB cgroup's process spinning
@@ -181,7 +182,7 @@ func killableByOOM() {
 	}
 	if n, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && n < 0 {
 		if err := os.WriteFile("/proc/self/oom_score_adj", []byte("0"), 0); err != nil {
-			logger.Warn("request supervisor: oom_score_adj stays negative", "value", n, "error", err)
+			logger.Warn("oom_score_adj stays negative: a memory.max cannot kill this process", "value", n, "error", err)
 		}
 	}
 }

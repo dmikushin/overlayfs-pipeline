@@ -323,6 +323,12 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	}
 	// B3 (a): the daemon moves into <its cgroup>/daemon before it starts any
 	// child, so every landing and exec can run in a bounded cgroup of its own.
+	// The daemon's own memory.max (its leaf, the unit's backstop) must be
+	// able to kill it: started from an OOM-protected session (oom_score_adj
+	// -1000, inherited) it would livelock at the limit instead (measured on
+	// main 3ff76a77f8a7: a daemon allocating 4 GiB under 512M stayed alive at
+	// 550 MB RSS for 60 s).
+	killableByOOM()
 	theCgroups = setupJobCgroups()
 	if theCgroups.err != nil {
 		logger.Error("cgroup delegation missing: landings and execs are refused with exit 78 until the unit has Delegate=yes; worktrees are served", "error", theCgroups.err)
