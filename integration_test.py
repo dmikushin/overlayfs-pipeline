@@ -1077,7 +1077,12 @@ class ProjectFixture:
         (self.io() / flag).touch()
 
     def depth(self):
-        return self.p.status()['train_queue_depth'].get(self.name, 0)
+        """The project's live train tickets, or None while status reports no train map.
+        status omits train_queue_depth when no train directory exists yet (the fs-read
+        reply's train_depths is omitempty since 92f5881), and also when the read failed;
+        None matches no expected depth, so a waiter keeps polling instead of reading 0."""
+        depths = self.p.status().get('train_queue_depth')
+        return None if depths is None else depths.get(self.name, 0)
 
     def wait_depth(self, depth):
         wait_for(lambda: self.depth() == depth, f'train depth did not reach {depth}', 20)
