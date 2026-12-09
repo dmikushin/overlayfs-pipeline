@@ -624,8 +624,12 @@ var opaqueXattrs = map[string]bool{"trusted.overlay.opaque": true, "user.overlay
 // extractUpperTar extracts the client's upper tar into UPPER (empty): every
 // member is created below UPPER through descriptors opened without
 // following a symlink (RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS), so a symlink in
-// the tar is created as a symlink and never followed; ".git" files (the old
-// worktree's pointers into the client's repository) are left out; a 0/0
+// the tar is created as a symlink and never followed; every member with a
+// ".git" path component, of any type at any depth, is left out (ruling F10:
+// the old worktree's pointers into the client's repository, and any nested
+// repository or link the client's tar holds there; the review kept
+// sub/.git/config and other/.git -> <elsewhere>, and the adopt's git add -A
+// then opened that config); a 0/0
 // character device is a whiteout; an opaque marker becomes the fork's
 // user.fuseoverlayfs.opaque. Any other device, a fifo or a hard link outside
 // the extracted tree refuses. Returns the number of members extracted.
@@ -666,8 +670,8 @@ func extractUpperTar(upper, tarPath string) (int, error) {
 			return n, refuse(h.Name, "not a clean relative path")
 		}
 		base := path.Base(name)
-		if base == ".git" && h.Typeflag == tar.TypeReg {
-			continue // the old worktree's gitdir pointers; the folder's are written by buildFolderRepo
+		if hasGitComponent(name) || h.Typeflag == tar.TypeLink && hasGitComponent(strings.TrimPrefix(h.Linkname, "./")) {
+			continue // the folder's `.git` files are written by buildFolderRepo; nothing else of a .git is adopted
 		}
 		dir := path.Dir(name)
 		if dir != "." {
@@ -769,4 +773,9 @@ func upperRelPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// hasGitComponent: the slash-separated path P has a ".git" component.
+func hasGitComponent(p string) bool {
+	return slices.Contains(strings.Split(p, "/"), ".git")
 }
