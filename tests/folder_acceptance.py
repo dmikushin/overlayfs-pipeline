@@ -797,7 +797,7 @@ def keep(e):
     r = e.as_agent("sh", "-c", "cd %s && %s up -f %s --source . && %s land -project pnb %s" % (e.src, os.path.join(e.bin, "bs"), nb, os.path.join(e.bin, "bs"), e.oid["k1"]), check_rc=False)
     if not check("keep_nb_project_up", r.returncode == 0, (r.stdout + r.stderr)[-400:]):
         return
-    r = e.bs("folder", "create", "--project", "pnb", "--name", "nb", "--base", e.oid["k"], "--json", check_rc=False)
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, os.path.join(e.bin, "bs"), e.oid["k"]), check_rc=False)
     if not check("keep_nb_create", r.returncode == 0, r.stderr[-300:]):
         return
     g = json.loads(r.stdout)
