@@ -514,7 +514,7 @@ func (w *asyncWriter) splitLines() {
 	for {
 		i := bytes.IndexByte(w.partial, '\n')
 		if i < 0 {
-			for len(w.partial) >= w.lineMax {
+			for len(w.partial) > w.lineMax {
 				line := bytes.Clone(w.partial[:w.lineMax])
 				marker := lineTruncationMarker(len(line))
 				line = append(line, marker...)
