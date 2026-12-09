@@ -9,7 +9,11 @@ later with the same text can neither be left unguarded nor silently take the
 mutant's place),
 built, and run with integration_test.py -k on the named scenarios. A control
 holds when at least one of its scenarios FAILS at its own assertions. Mutants
-run in parallel.
+run in parallel. A mutated tree that does not compile proves nothing: the
+mutant is ERROR with the compiler's first lines, never HOLDS or NOT SHOWN, and
+the run continues with the other mutants. The Go unit tests (go:TestName) run
+from a test binary compiled before any scenario, so a compile (or vet) failure
+of `go test` can never be read as a failing test.
 
 Each mutant repository is a git repository with the fork submodule checked out
 at the recorded commit (install.sh needs it), like a developer checkout. A
@@ -1042,6 +1046,25 @@ def mutant_sites(text, old):
     return lines
 
 
+def compiler_lines(text, n=12):
+    """The first N non-empty lines of a compiler's output, joined by ' | '."""
+    return ' | '.join([l for l in text.splitlines() if l.strip()][:n])
+
+
+def build_step(cmd, cwd, env, log, what):
+    """Run one build command of the mutated tree, output to LOG (appended).
+    None when it succeeds; otherwise the ERROR detail with the compiler's
+    first lines: a mutant that does not compile proves nothing."""
+    with open(log, 'a') as out:
+        start = out.tell()
+        r = subprocess.run(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, env=env)
+    if not r.returncode:
+        return None
+    with open(log, errors='replace') as f:
+        f.seek(start)
+        return f'{what} of the mutated tree does not compile (log {log}): {compiler_lines(f.read())}'
+
+
 def run(name, work, src, binary_dir):
     file, old, new, scenarios = MUTANTS[name]
     if STOP.is_set():
@@ -1077,19 +1100,23 @@ def run(name, work, src, binary_dir):
         return name, 'ERROR', f'setup: the mutant repository records no gitlink {recorded[:12]} for {fork}'
 
     log = work / f'{name}.log'
-    with open(log, 'w') as out:
-        build = subprocess.run(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/build-snapshotter'], cwd=tree, stdout=out, stderr=out,
-                               env=dict(os.environ, GO111MODULE='on'))
-        if build.returncode:
-            return name, 'ERROR', f'build failed, see {log}'
-        if file.startswith(fork + '/'):
-            target = work / 'cargo-target' / name
-            build = subprocess.run(['cargo', 'build', '--release', '--locked', '--offline'], cwd=tree / fork, stdout=out, stderr=out,
-                                   env=dict(os.environ, CARGO_TARGET_DIR=str(target),
-                                            CARGO_HOME=os.environ.get('CARGO_HOME_OVERRIDE') or scratch_paths.scratch_root(src) / 'fuse-build' / 'cargo-home'))
-            if build.returncode:
-                return name, 'ERROR', f'fork build failed, see {log}'
-            fuse = target / 'release/fuse-overlayfs'
+    log.write_text('')
+    goenv = dict(os.environ, GO111MODULE='on')
+    err = build_step(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/build-snapshotter'], tree, goenv, log, 'go build')
+    if err is None and any(s.startswith('go:') for s in scenarios):
+        # The test binary, compiled once: `go test` would fold a compile or
+        # vet failure into the same non-zero exit as a failing test.
+        err = build_step(['go', 'test', '-c', '-vet=off', '-o', tree / 'bs.test', './cmd/build-snapshotter'], tree, goenv, log, 'go test -c')
+    if err is None and file.startswith(fork + '/'):
+        target = work / 'cargo-target' / name
+        err = build_step(['cargo', 'build', '--release', '--locked', '--offline'], tree / fork,
+                         dict(os.environ, CARGO_TARGET_DIR=str(target),
+                              CARGO_HOME=os.environ.get('CARGO_HOME_OVERRIDE') or scratch_paths.scratch_root(src) / 'fuse-build' / 'cargo-home'),
+                         log, 'cargo build of the fork')
+        fuse = target / 'release/fuse-overlayfs'
+    if err is not None:
+        return name, 'ERROR', err
+    with open(log, 'a') as out:
         if not fuse.is_file():
             # The harness's FUSE binary (a missing FUSE binary inside a
             # scenario can be the mechanism under test, so it is no signature).
@@ -1102,10 +1129,11 @@ def run(name, work, src, binary_dir):
                 return name, 'SKIPPED', 'the run stopped on a setup failure'
             slog = work / f'{name}.{scenario.replace(":", "_")}.log'
             if scenario.startswith('go:'):
-                # A Go unit test of the mutated tree (go:TestName).
+                # A Go unit test of the mutated tree (go:TestName), from the
+                # test binary compiled above, in the package directory as `go test` runs it.
                 with open(slog, 'w') as so:
-                    r = subprocess.run(['go', 'test', '-count=1', '-run', '^' + scenario[3:] + '$', './cmd/build-snapshotter'], cwd=tree,
-                                       stdout=so, stderr=subprocess.STDOUT, env=dict(os.environ, GO111MODULE='on'))
+                    r = subprocess.run([tree / 'bs.test', '-test.count=1', '-test.run', '^' + scenario[3:] + '$'], cwd=tree / GO_DIR,
+                                       stdout=so, stderr=subprocess.STDOUT, env=goenv)
             else:
                 # A scenario that hangs under a mutant proves nothing: it is
                 # reported as HUNG (not as held) after SCENARIO_LIMIT seconds.
