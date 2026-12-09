@@ -27,6 +27,10 @@ RuntimeDirectoryMode=0750
 # after a reboot; recreate its directories (privileged: the store's root is
 # root-owned).
 ExecStartPre=+/usr/bin/install -d -m 0700 -o @NAME@ -g @NAME@ @STORE@ @STORE@/view
+# Agent folders (folder.go) are mounted below /run/@NAME@-folders, not below
+# the RuntimeDirectory, which systemd removes at every stop: a folder
+# unmounted at that moment lost its mountpoint. Members traverse (0711).
+ExecStartPre=+/usr/bin/install -d -m 0711 -o @NAME@ -g @NAME@ /run/@NAME@-folders
 # B9 precondition: the store's filesystem must be mounted with usrquota
 # (a /dev/shm remounted at boot without it makes setquota fail); the unit
 # does not start without it, and the journal shows the fstab line needed.

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -35,7 +36,25 @@ type isolation struct {
 	// the system directories read-only, a minimal /dev, its own /proc, private
 	// /tmp and /run, and the Exposes; Covers are then not used.
 	MinimalRoot bool `json:"minimal_root"`
+	// ForkDevice (set by the mount worker for a verification folder, never
+	// sent): /dev/fuse is bound into the minimal root for the fork's helper,
+	// and detached again before the build starts (forkFiles.mount).
+	ForkDevice bool `json:"-"`
+	// ForkLayers (the same) are the verification folder's layer directories,
+	// bound at forkLayerDir/<index> for the helper and detached again.
+	ForkLayers []string `json:"-"`
+	// ForkBinary (the same) is the fork's binary, bound at forkBinaryPath:
+	// the daemon executes it from the minimal root, never from the host
+	// tree, whose detached mounts an executable it runs would keep alive.
+	ForkBinary string `json:"-"`
 }
+
+// forkLayerDir holds the verification folder's layers in the minimal root
+// while the fork's helper mounts it (forkFiles.mount).
+const (
+	forkLayerDir   = "/.overlayfs-pipeline/layers"
+	forkBinaryPath = "/.overlayfs-pipeline/fuse-overlayfs"
+)
 
 // systemDirs are bound read-only into a minimal root (symlinks, as /bin on
 // merged-/usr systems, are recreated as symlinks).
@@ -54,7 +73,16 @@ type cover struct {
 	// (a worktree's FUSE mount under a cache or the build path) is not
 	// carried into the build.
 	Single bool `json:"single,omitempty"`
+	// Private (a cache volume in a verification folder): the directory is
+	// the read-only lower of an overlay whose upper is a private tmpfs of
+	// this build, so the build writes to it and nothing reaches the shared
+	// directory; the upper goes with the build's mount namespace.
+	Private bool `json:"private,omitempty"`
 }
+
+// privateUppers is where a verification folder's cache uppers live while
+// they are mounted (detached again before the build starts).
+const privateUppers = "/.overlayfs-pipeline/cache-uppers"
 
 // isolation covers the backend, the state, the plugin socket's, the audit
 // log's and the daemon's control socket directories, other projects' cache
@@ -128,8 +156,17 @@ func (c *Config) isolation() *isolation {
 		if dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {
 			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})
 		}
+		// A verification folder (verify, exec) gets each cache volume as a
+		// read-only lower with a private upper (design C6, A8): the build
+		// writes its caches as usual and reads its own writes back, and nothing that code in
+		// a verification writes (the candidate's build, the client's exec
+		// command) reaches the shared directory a later verdict reads. Only
+		// the seed (`up`) writes the shared cache volumes.
+		private := os.Getenv("OVERLAY_LAND_CACHES_PRIVATE") == "1"
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: true, Single: true})
+			// Test builds only: the harness's I/O volume stays shared.
+			shared := !private || testHooksBuilt && dir == os.Getenv("OVERLAY_LAND_TEST_IO")
+			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: shared, Single: true, Private: !shared})
 		}
 		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {
 			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})
@@ -360,7 +397,11 @@ func (iso *isolation) pivot() error {
 		}
 		sources = append(sources, source{cover: ex, fd: fd})
 	}
-	for _, dev := range devices {
+	devs := devices
+	if iso.ForkDevice {
+		devs = append(slices.Clone(devices), "fuse")
+	}
+	for _, dev := range devs {
 		if err := add(cover{Dir: "/dev/" + dev, Writable: true}, true); err != nil {
 			return err
 		}
@@ -385,6 +426,27 @@ func (iso *isolation) pivot() error {
 			sources = append(sources, source{cover: cover{Dir: dir}, fd: fd})
 		}
 	}
+	var layers []int
+	for _, dir := range iso.ForkLayers {
+		fd, err := open(dir, false)
+		if err != nil {
+			return fmt.Errorf("mount worker: open the layer %s: %w", dir, err)
+		}
+		layers = append(layers, fd)
+	}
+	forkBinary := -1
+	if iso.ForkBinary != "" {
+		var err error
+		if forkBinary, err = open(iso.ForkBinary, true); err != nil {
+			return fmt.Errorf("mount worker: open the fork %s: %w", iso.ForkBinary, err)
+		}
+		layers = append(layers, forkBinary) // closed with them
+	}
+	defer func() {
+		for _, fd := range layers {
+			unix.Close(fd)
+		}
+	}()
 	defer func() {
 		for _, src := range sources {
 			if src.link == "" {
@@ -409,6 +471,7 @@ func (iso *isolation) pivot() error {
 			return fmt.Errorf("mount worker: private %s: %w", dir.path, err)
 		}
 	}
+	uppers := 0
 	for _, src := range sources {
 		target := at(src.Dir)
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
@@ -426,6 +489,23 @@ func (iso *isolation) pivot() error {
 			}
 		} else if err := os.MkdirAll(target, 0755); err != nil {
 			return err
+		}
+		if src.Private {
+			err := privateOverlay(src.fd, target, at(privateUppers), &uppers)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, unix.EINVAL) {
+				return fmt.Errorf("mount worker: private overlay of %s: %w", src.Dir, err)
+			}
+			// A mount below the cache directory that came from the host is
+			// locked in this namespace, and overlayfs refuses a lower with
+			// locked mounts below it (EINVAL, measured with a FUSE mount
+			// under a cache: exec_commit_cache_mounts). The cache is then
+			// bound read-only with those mounts covered, never shared
+			// writable: the build's writes to it fail.
+			fmt.Fprintf(os.Stderr, "mount worker: cache volume %s has a mount below it, so it cannot have a private upper; bound read-only\n", src.Dir)
+			src.Writable = false
 		}
 		// A declared mount is bound alone (no MS_REC): a mount placed inside
 		// it later is not carried into the build.
@@ -454,6 +534,34 @@ func (iso *isolation) pivot() error {
 			if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|uintptr(st.Flags)&lockedFlags, ""); err != nil {
 				return fmt.Errorf("mount worker: remount %s read-only: %w", src.Dir, err)
 			}
+		}
+	}
+	if uppers > 0 {
+		// The overlays hold their uppers; the build never sees the tmpfs.
+		if err := unix.Unmount(at(privateUppers), unix.MNT_DETACH); err != nil {
+			return fmt.Errorf("mount worker: detach the cache uppers: %w", err)
+		}
+	}
+	if forkBinary >= 0 {
+		layers = layers[:len(layers)-1]
+		if err := os.MkdirAll(at(filepath.Dir(forkBinaryPath)), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(at(forkBinaryPath), nil, 0555); err != nil {
+			return err
+		}
+		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", forkBinary), at(forkBinaryPath), "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mount worker: bind the fork %s: %w", iso.ForkBinary, err)
+		}
+		defer unix.Close(forkBinary)
+	}
+	for i, fd := range layers {
+		target := at(fmt.Sprintf("%s/%d", forkLayerDir, i))
+		if err := os.MkdirAll(target, 0700); err != nil {
+			return err
+		}
+		if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), target, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mount worker: bind the layer %s for the verification folder: %w", iso.ForkLayers[i], err)
 		}
 	}
 	// A /dev/pts of its own and the usual links.
@@ -618,4 +726,42 @@ func rootOnly(dir string) error {
 		}
 		path = filepath.Join(path, parts[i])
 	}
+}
+
+// privateOverlay mounts at TARGET an overlay whose lower is the directory
+// open as FD and whose upper and workdir are new directories on the build's
+// private tmpfs at privateUppers (mounted at the first call; *N counts).
+// The tmpfs is charged to the build's own memory cgroup and goes with the
+// build's mount namespace. A mount below the lower directory is not part of
+// the overlay (an overlay layer does not cross mounts), as a bind without
+// MS_REC.
+func privateOverlay(fd int, target, root string, n *int) error {
+	if *n == 0 {
+		if err := os.MkdirAll(root, 0700); err != nil {
+			return err
+		}
+		if err := unix.Mount("build-snapshotter-cache-uppers", root, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
+			return err
+		}
+	}
+	up, work := filepath.Join(root, strconv.Itoa(*n), "up"), filepath.Join(root, strconv.Itoa(*n), "work")
+	*n++
+	for _, dir := range []string{up, work} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+	}
+	// The overlay's root shows the upper's mode: the shared directory's.
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if err := os.Chmod(up, os.FileMode(st.Mode&0o7777)); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(target, 0755); err != nil {
+		return err
+	}
+	opts := fmt.Sprintf("lowerdir=/proc/self/fd/%d,upperdir=%s,workdir=%s,userxattr", fd, up, work)
+	return unix.Mount("build-snapshotter-cache", target, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts)
 }

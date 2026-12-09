@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -51,7 +52,7 @@ const (
 // before anything runs. Operator-only (sudo -u the service user, with
 // -config): serve, init, run, pin, train, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain"}
+var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain", "folder"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -136,6 +137,14 @@ var requestSchemas = map[string]requestSchema{
 	"head":   {},
 	// A sweep plan only.
 	"sweep": {positional: onlyNames("root", 0, 64)},
+	// folder: agent folders (folder.go); the owner is the peer's uid. A
+	// create with -base sends the base's objects as a pack on descriptor 3; an adopt
+	// sends its git state on 3 and the old upper on 4 (folder_adopt.go).
+	"folder": {bools: []string{"json"}, values: map[string]*regexp.Regexp{"op": folderOps, "project": projectName,
+		"id": folderID, "base": oidPattern, "objects-fd": fdPattern, "upper-fd": regexp.MustCompile(`^4$`),
+		"pid": regexp.MustCompile(`^[1-9][0-9]{0,9}$`), "label": regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)}, needs: []string{"op"}, extra: []int{0, 1, 2},
+		requires: map[string][]string{"upper-fd": {"objects-fd"}},
+		fdFlags: []string{"objects-fd", "upper-fd"}, positional: folderPaths},
 	// wtchain: the service side of worktree mode (worktree.go). gc and
 	// compact through the socket are plans only; -apply is the operator's.
 	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
@@ -236,12 +245,20 @@ type controlRequest struct {
 	// Quiet: the request's first process does not print the request id to
 	// the client (the client's own internal queries, whose output it reads).
 	Quiet bool `json:"quiet,omitempty"`
+	// Tips: on the agent channel, the commits whose objects the request's pack
+	// completes (agentClient: the folder's refs and reflogs); the service keeps
+	// those it then holds as the folder's head (controlReply.FolderHead).
+	Tips []string `json:"tips,omitempty"`
 }
 
 type controlReply struct {
 	Exit    int    `json:"exit"`
 	Error   string `json:"error,omitempty"`
 	Request string `json:"request,omitempty"`
+	// FolderHead: on the agent channel, after every request, the commits of the
+	// folder whose objects the service holds; the client's next pack leaves out
+	// what they reach (`--not`), so a delivery is incremental.
+	FolderHead []string `json:"folder_head,omitempty"`
 }
 
 // exitStatus is the relayed exit status of a command the daemon ran; the
@@ -500,6 +517,8 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 		mu.Unlock()
 	}()
 	adm := newAdmission(cfg)
+	agentChannelsPtr.Store(newAgentChannels(ctx, cfg, self, adm))
+	defer agentChannelsPtr.Load().closeAll()
 	var running sync.WaitGroup
 	defer running.Wait()
 	backoff := 5 * time.Millisecond
@@ -844,6 +863,8 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// Worktree chains catch up even when a post-landing run was refused (no
 	// space, a crash): the same maintenance, every reap interval.
 	startWorktreeMaintenance(ctx, cfg, self)
+	// S5: folders' shadows, lost-store restore, reaper and ledger charges.
+	defer startFolderPass(ctx, cfg, self)
 	startRegistrationWatch(ctx, cfg)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
@@ -853,6 +874,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// temporaries: finished or swept at start and every reap interval.
 	sweepExecDirs(cfg)
 	recoveryPass(ctx, cfg)
+	agentChannelsPtr.Load().sync()
 	go func() {
 		ticker := time.NewTicker(time.Duration(cfg.ReapIntervalSeconds) * time.Second)
 		defer ticker.Stop()
@@ -863,6 +885,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 			case <-ticker.C:
 				sweepExecDirs(cfg)
 				recoveryPass(ctx, cfg)
+				agentChannelsPtr.Load().sync()
 			}
 		}
 	}()
@@ -1139,7 +1162,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		}
 	}()
 	startGate.Lock()
-	gated, reap := startGate.reason, startGate.reap
+	gated := startGate.reason
 	startGate.Unlock()
 	if gated != "" {
 		log.Warn("client request refused: the daemon is not serving", "argv", req.Argv, "reason", gated)
@@ -1153,6 +1176,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		reply(controlReply{Exit: exitUsage, Error: err.Error()})
 		return
 	}
+	runRequest(ctx, cfg, self, conn, cred, cmdline, request, req, files, log, adm, unread, reply)
+}
+
+// runRequest runs a checked request: admission, the runtime gate, the
+// ledger, the request supervisor. CRED is whom it runs for: the control
+// socket's peer, or the owner of the folder whose agent channel forwarded it
+// (folder_agent.go).
+func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, cred *unix.Ucred, cmdline, request string, req controlRequest, files []*os.File, log *slog.Logger, adm *admission, unread func(), reply func(controlReply)) {
+	startGate.Lock()
+	reap := startGate.reap
+	startGate.Unlock()
 	// The request is read: it leaves the unread stage and takes a slot of
 	// its kind, or is refused naming the cap it hit.
 	unread()
@@ -1272,8 +1306,12 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	var jobCg *jobCgroup
 	if kind != "" && theLedger != nil {
 		var err error
-		job, err = theLedger.admit(ctx, kind, flags["project"], worktreeKey)
-		if err == nil && kind != "worktree" {
+		key := worktreeKey
+		if kind == "folder" {
+			key = flags["id"]
+		}
+		job, err = theLedger.admit(ctx, kind, flags["project"], key)
+		if err == nil && kind != "worktree" && kind != "folder" {
 			jobCg, err = theCgroups.create(job.id, reservationFactor*job.reserve)
 			if err != nil {
 				theLedger.finish(job, 0)
@@ -1301,6 +1339,9 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 		daemonPIDEnv+"="+strconv.Itoa(os.Getpid()), requestEnv+"="+request)
 	if req.Quiet {
 		cmd.Env = append(cmd.Env, requestQuietEnv+"=1")
+	}
+	if req.Argv[0] == "folder" {
+		cmd.Env = append(cmd.Env, hostProcsEnv+"="+folderHostProcs(cfg, req.Argv))
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	// The supervisor reports the command's exit status on its own pipe as
@@ -1420,6 +1461,17 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	flushAudit()
 	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
 		theLedger.dropWorktree(flags["project"], worktreeKey)
+	}
+	if req.Argv[0] == "folder" && flags["op"] == "release" && code == 0 && theLedger != nil {
+		theLedger.dropFolder(flags["id"])
+	}
+	if req.Argv[0] == "folder" && code == 0 && flags["op"] != "ls" {
+		// S5: the folder pass (shadows, ledger charges) catches up now.
+		kickFolderPass()
+	}
+	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "adopt" || flags["op"] == "release") && code == 0 {
+		// The folder's agent channel opens with the folder and closes with it.
+		agentChannelsPtr.Load().sync()
 	}
 	if req.Argv[0] == "up" && code == 0 {
 		// An operator's up may have re-seeded a project whose automatic
@@ -1593,16 +1645,22 @@ func call(ctx context.Context, argv []string, stdin, stdout, stderr *os.File, ex
 }
 
 func callRequest(ctx context.Context, request controlRequest, stdin, stdout, stderr *os.File, extra ...*os.File) (int, error) {
+	reply, err := callRequestReply(ctx, request, stdin, stdout, stderr, extra...)
+	return reply.Exit, err
+}
+
+// callRequestReply is callRequest returning the daemon's whole reply.
+func callRequestReply(ctx context.Context, request controlRequest, stdin, stdout, stderr *os.File, extra ...*os.File) (controlReply, error) {
 	argv := request.Argv
 	path := controlPath()
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
-		return 0, fmt.Errorf("client: connect to the pipeline daemon at %s (set $%s, or pass -config to run locally): %w", path, controlEnv, err)
+		return controlReply{}, fmt.Errorf("client: connect to the pipeline daemon at %s (set $%s, or pass -config to run locally): %w", path, controlEnv, err)
 	}
 	defer conn.Close()
 	data, err := json.Marshal(request)
 	if err != nil {
-		return 0, err
+		return controlReply{}, err
 	}
 	fds := []int{int(stdin.Fd()), int(stdout.Fd()), int(stderr.Fd())}
 	for _, f := range extra {
@@ -1610,7 +1668,7 @@ func callRequest(ctx context.Context, request controlRequest, stdin, stdout, std
 	}
 	if _, _, err := conn.WriteMsgUnix(append(data, '\n'), unix.UnixRights(fds...), nil); err != nil &&
 		!errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
-		return 0, fmt.Errorf("client: send request to %s: %w", path, err)
+		return controlReply{}, fmt.Errorf("client: send request to %s: %w", path, err)
 	}
 	// EPIPE/ECONNRESET: a daemon at its connection cap answers and closes
 	// before reading; its answer is still to be read below.
@@ -1618,19 +1676,19 @@ func callRequest(ctx context.Context, request controlRequest, stdin, stdout, std
 	defer stop()
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
 	if ctx.Err() != nil {
-		return 0, ctx.Err()
+		return controlReply{}, ctx.Err()
 	}
 	if err != nil {
-		return 0, fmt.Errorf("client: the daemon at %s closed the connection without an exit status: %w", path, err)
+		return controlReply{}, fmt.Errorf("client: the daemon at %s closed the connection without an exit status: %w", path, err)
 	}
 	var reply controlReply
 	if err := json.Unmarshal(line, &reply); err != nil {
-		return 0, fmt.Errorf("client: parse reply %q: %w", line, err)
+		return controlReply{}, fmt.Errorf("client: parse reply %q: %w", line, err)
 	}
 	if reply.Error != "" {
 		fmt.Fprintf(os.Stderr, "build-snapshotter: daemon refused %s (request %s): %s\n", argv[0], reply.Request, reply.Error)
 	}
-	return reply.Exit, nil
+	return reply, nil
 }
 
 func statusError(code int) error {

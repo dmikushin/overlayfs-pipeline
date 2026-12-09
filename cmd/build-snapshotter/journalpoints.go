@@ -105,6 +105,32 @@ func journalPoints() []journalPoint {
 	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
 	add("daemon-rejection", envKill, []string{"train.go:keepRejection"}, "rejection-tmp", "rejection-evicting")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
+	// A folder's rechain (folder.go): journal <state>/folders/<id>.rechain,
+	// ended by folderRecover in recoveryPass: rolled back before the job's
+	// plan exists, rolled forward from it.
+	add("folder-rechain", envKill, []string{"folder.go:folderRechain"}, "folder-journaled", "folder-view", "folder-stopped")
+	add("folder-rechain", envKill, []string{"folder_rechain.py:main"}, "folder-planned")
+	add("folder-rechain", envKill, []string{"folder_rechain.py:apply"}, "folder-applying", "folder-written", "folder-applied")
+	add("folder-rechain", envKill, []string{"folder.go:finishRechain"}, "folder-recorded", "folder-old-view-removed")
+	// A folder's create (folder.go, folder_repo.go): journal
+	// <state>/folders/<id>.create, the record as planned, written before
+	// anything of the folder exists; folderRecover undoes the create from it.
+	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-journaled", "folder-create-view")
+	add("folder-create", envKill, []string{"folder_repo.go:buildFolderRepo"}, "folder-create-repo")
+	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-prepared", "folder-create-mounted")
+	// A folder adopt (folder_adopt.go): the create's journal
+	// <state>/folders/<id>.create, so a kill is undone by the adopt or by
+	// folderRecover (recoveryPass); the client's side is family client-adopt.
+	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-journaled", "folder-adopt-received", "folder-adopt-view")
+	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdoptJob"}, "folder-adopt-extracted")
+	add("folder-adopt", envKill, []string{"folder_adopt.py:main"}, "folder-adopt-written", "folder-adopt-applied")
+	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-prepared", "folder-adopt-mounted")
+	// A verification folder (forkmount.go, design S4): a build killed at
+	// each point leaves no daemon and no mount (they die with its PID
+	// namespace); the active snapshot goes by the next sweep once the build's
+	// lease is free; the train releases the landing's ticket.
+	add("verify-folder", envKill, []string{"publication.go:runBuild"}, "vfolder-prepared", "vfolder-ran", "vfolder-committed")
+	add("verify-folder", envKill, []string{"forkmount.go:mount"}, "vfolder-mounted")
 	// Slice discard: `worktree remove --discard` parks the upper under
 	// <uppers>/.discarded (journal <entry>.discarding.json, finished by
 	// Client.restore_discarding in every reaper and watcher pass) and
@@ -167,4 +193,6 @@ var clientKillPoints = []struct {
 	{"restore", []string{"worktree.py:Client.restore_from_shadow"}, []string{"restore-journaled", "restore-created"}},
 	{"restore", []string{"worktree.py:Client.apply_shadow"}, []string{"restore-partial"}},
 	{"engine-restore", []string{"worktree.py:Client.restore_from_engine_refs"}, []string{"engine-restore-journaled", "engine-restore-aside", "engine-restore-written"}},
+	{"adopt", []string{"worktree.py:Client.adopt_locked"}, []string{"adopt-journaled", "adopt-detached", "adopt-sent"}},
+	{"adopt", []string{"worktree.py:Client.adopt_finish"}, []string{"adopt-unregistered", "adopt-parked"}},
 }

@@ -133,7 +133,7 @@ func (s spaceSample) memoryShort() bool {
 
 type spaceJob struct {
 	id      uint64
-	kind    string // land, exec, worktree
+	kind    string // land, exec, worktree, folder
 	project string
 	key     string // worktree: "<uid>/<name>"
 	reserve uint64
@@ -146,11 +146,20 @@ type spaceJob struct {
 	// They are already out of the filesystem's free space, so only the rest
 	// of the worktree's allowance is booked (review SP-2: no double count).
 	upper uint64
+	// shadow: a folder's second booking, its shadow repository's cap on the
+	// filesystem that holds it (ruling F5); upper is then its size.
+	shadow bool
 }
 
 // booked is what j holds back from free space: Q x its reservation, less
 // what a worktree has already written.
 func (j *spaceJob) booked() uint64 {
+	if j.kind == "folder" {
+		// The cap itself, from create to release: the fork refuses growth
+		// of the upper (the trash not counted) beyond it. Upper is what the
+		// upper holds now (charged), reported by the folder pass.
+		return j.reserve
+	}
 	b := satMul(reservationFactor, j.reserve)
 	if j.kind == "worktree" {
 		b -= min(b, j.upper)
@@ -211,6 +220,8 @@ type spaceLedger struct {
 	ceiling func(kind, project string) (uint64, string)
 	// exceeded counts the jobs their own cgroup ended at memory.max.
 	exceeded uint64
+	// folderCap: a folder's booking, its project's upper cap (folder.go).
+	folderCap func(project string) uint64
 	// fsSize is the size of the filesystem a job kind of a project writes:
 	// the bound of any reported upper size.
 	fsSize func(kind, project string) uint64
@@ -255,12 +266,41 @@ func admissionKind(argv []string) string {
 	switch argv[0] {
 	case "land", "exec":
 		return argv[0]
+	case "folder":
+		// A folder books its upper cap from its create (or adopt) to its release.
+		if flags := flagPairs(argv); flags["op"] == "create" || flags["op"] == "adopt" {
+			return "folder"
+		}
 	case "wtchain":
 		if flags := parseFlags(argv[1:]); flags["op"] == "ensure" && flags["name"] != "" {
 			return "worktree"
 		}
 	}
 	return ""
+}
+
+// flagPairs reads the flags of a checked request ARGV up to "--": "-flag
+// value" pairs, and the schema's bool flags ("true"), which take no value
+// (read as pairs, a bool before -project shifted every later flag: a folder
+// create with -json first was booked under no project and no id).
+func flagPairs(argv []string) map[string]string {
+	schema := requestSchemas[argv[0]]
+	out := map[string]string{}
+	args := argv[1:]
+	for i := 0; i < len(args) && args[i] != "--"; {
+		name := strings.TrimLeft(args[i], "-")
+		if slices.Contains(schema.bools, name) {
+			out[name] = "true"
+			i++
+			continue
+		}
+		if i+1 >= len(args) {
+			break
+		}
+		out[name] = args[i+1]
+		i += 2
+	}
+	return out
 }
 
 // reservation: the largest measured write volume of the project's last jobs
@@ -271,6 +311,9 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 	l.mu.Lock()
 	past := slices.Clone(l.history[kind+"/"+project])
 	l.mu.Unlock()
+	if kind == "folder" && l.folderCap != nil {
+		return max(l.folderCap(project), 1), "folder cap"
+	}
 	floor := l.defaultReserve
 	if kind == "worktree" && l.defaultWorktree != 0 {
 		floor = l.defaultWorktree
@@ -345,7 +388,7 @@ func (l *spaceLedger) sums(dev uint64, upTo *spaceJob) (uint64, int) {
 // fits decides B3 for j against s; why names the failing check with its
 // measured numbers, and the filesystem whose consumers should be named.
 func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, short *fsView) {
-	if j.kind == "worktree" && s.FuseMountMax > 0 {
+	if (j.kind == "worktree" || j.kind == "folder") && s.FuseMountMax > 0 {
 		creating := 0
 		for _, o := range l.live {
 			if o.kind == "worktree" && !o.created {
@@ -574,6 +617,77 @@ func (l *spaceLedger) dropWorktree(project, key string) {
 	l.cond.Broadcast()
 	l.mu.Unlock()
 	l.publish()
+}
+
+// dropFolder releases a folder's booking (`folder release`).
+func (l *spaceLedger) dropFolder(id string) {
+	l.mu.Lock()
+	for k, j := range l.live {
+		if j.kind == "folder" && j.key == id && j.created {
+			delete(l.live, k)
+		}
+	}
+	l.cond.Broadcast()
+	l.mu.Unlock()
+	l.publish()
+}
+
+// folderShadowBooking: what the ledger books for a folder's shadow
+// repository: its cap on the device holding it, and its size now.
+type folderShadowBooking struct {
+	project string
+	cap     uint64
+	bytes   uint64
+	dev     uint64
+}
+
+// syncFolders brings the folder bookings to the folders that exist (the
+// folder pass's measurement, id -> the upper's bytes): a folder gone without a
+// release request (reaped) loses its bookings; each booking records the
+// bytes its upper holds (charged; the booking stays the cap). Each folder
+// also has a booking of its shadow repository's cap (SHADOWS), made here
+// the first time the pass sees the folder.
+func (l *spaceLedger) syncFolders(charged map[string]uint64, shadows map[string]folderShadowBooking) {
+	l.mu.Lock()
+	booked := map[string]bool{}
+	for k, j := range l.live {
+		if j.kind != "folder" || !j.created {
+			continue
+		}
+		n, ok := charged[j.key]
+		if !ok {
+			delete(l.live, k)
+			continue
+		}
+		if j.shadow {
+			booked[j.key] = true
+			if b, ok := shadows[j.key]; ok {
+				j.upper, j.reserve = b.bytes, max(b.cap, 1)
+			}
+			continue
+		}
+		j.upper = n
+	}
+	for id, b := range shadows {
+		if _, ok := charged[id]; !ok || booked[id] {
+			continue
+		}
+		l.nextID++
+		l.live[l.nextID] = &spaceJob{id: l.nextID, kind: "folder", project: b.project, key: id, reserve: max(b.cap, 1),
+			basis: "folder shadow cap", dev: b.dev, created: true, shadow: true, upper: b.bytes}
+	}
+	l.cond.Broadcast()
+	l.mu.Unlock()
+	l.publish()
+}
+
+// bookFolder books a folder found at daemon start (B2), at its recorded cap.
+func (l *spaceLedger) bookFolder(project, id string, cap uint64) {
+	dev := l.devOf("folder", project)
+	l.mu.Lock()
+	l.nextID++
+	l.live[l.nextID] = &spaceJob{id: l.nextID, kind: "folder", project: project, key: id, reserve: max(cap, 1), basis: "folder cap", dev: dev, created: true}
+	l.mu.Unlock()
 }
 
 // bookWorktree books a registered worktree found at daemon start (B2: the
@@ -1358,6 +1472,21 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	for _, name := range worktreeProjects(cfg) {
 		for key := range registeredWorktrees(cfg, name) {
 			l.bookWorktree(name, key)
+		}
+	}
+	l.folderCap = func(project string) uint64 {
+		p, err := loadProject(cfg, project)
+		if err != nil {
+			return 0
+		}
+		capBytes, _ := p.folderCaps(cfg)
+		return capBytes
+	}
+	if files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json")); err == nil {
+		for _, f := range files {
+			if r, err := loadFolder(cfg, strings.TrimSuffix(filepath.Base(f), ".json")); err == nil {
+				l.bookFolder(r.Project, r.ID, r.MaxUpperBytes)
+			}
 		}
 	}
 	l.sample = l.measure()

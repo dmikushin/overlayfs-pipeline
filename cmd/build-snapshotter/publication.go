@@ -276,9 +276,24 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
 	}
 	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
-	err = execute(ctx, cfg.View, mounts, cfg.isolation(), o.args, lease)
+	killPoint("vfolder-prepared")
+	// Test builds: the mount worker cannot reach the KILL_ONCE directory
+	// after its pivot, so the once-only claim of its point is made here.
+	if testHook("KILL_AT") == "vfolder-mounted" {
+		claimed := killOnceClaim("vfolder-mounted")
+		os.Unsetenv(testHookPrefix + "KILL_ONCE")
+		if !claimed {
+			os.Unsetenv(testHookPrefix + "KILL_AT")
+		}
+	}
+	// A verification folder (forkmount.go): the fork mounts the chain.
+	folder, err := cfg.forkMounts(mounts)
+	if err == nil {
+		err = execute(ctx, cfg.View, folder, cfg.isolation(), o.args, lease)
+	}
 	// Before Commit: a committed snapshot has no mounts to find its workdir by.
 	restoreWorkdirs(mounts)
+	killPoint("vfolder-ran")
 	if err != nil {
 		if ctx.Err() != nil {
 			// Killed because this build was cancelled (the train cancels a
@@ -306,6 +321,7 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		return fmt.Errorf("commit snapshot %q: %w", target, err)
 	}
 	active = ""
+	killPoint("vfolder-committed")
 	log.Info("snapshot committed", "snapshot", target, "parent", parent)
 	if !o.publish {
 		return nil
@@ -507,6 +523,10 @@ func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, pare
 	}
 	maint.Close()
 	if err != nil {
+		return "", err
+	}
+	// The chain is read through the fork, as every folder reads it.
+	if view, err = cfg.forkMounts(view); err != nil {
 		return "", err
 	}
 	payload, err := json.Marshal(view)

@@ -53,6 +53,10 @@ type projectFile struct {
 	Project  string        `yaml:"project"`
 	Landing  *landingSpec  `yaml:"landing"`
 	Worktree *worktreeSpec `yaml:"worktree"`
+	// Folder bounds the project's agent folders (folder.go).
+	Folder *folderSpec `yaml:"folder"`
+	// Sandbox: the agent sandbox's policy (deploy/agent_sandbox.py, A7).
+	Sandbox *sandboxSpec `yaml:"sandbox"`
 	// Restart is the restart policy (as compose's restart:): unless-stopped
 	// (default) or no; see storeloss.go.
 	Restart string `yaml:"restart"`
@@ -108,6 +112,84 @@ type worktreeSpec struct {
 	// it beyond this fails with ENOSPC (the fork's max_upper_bytes).
 	// "": the client's default, 2 GiB; "0": no limit.
 	MaxUpperBytes string `yaml:"max_upper_bytes"`
+}
+
+// folderSpec: a folder's upper cap (the fork's max_upper_bytes, the trash
+// not counted; "": Q x default_worktree_reservation_bytes), its trash
+// bound ("": 1 GiB) and the project's build and cache directories inside
+// the tree (BuildDirs: relative to landing.path, e.g. "build", "out/obj").
+// BuildDirs are the fork's trash_exclude prefixes (design C4) and the only
+// places a rechain deletes ignored files from (C2 as corrected: ignored
+// files anywhere else are the agent's work, A5); none declared: a rechain
+// deletes no ignored file.
+type folderSpec struct {
+	MaxUpperBytes string `yaml:"max_upper_bytes"`
+	TrashMaxBytes string `yaml:"trash_max_bytes"`
+	// BuildDirs: the folder's build output paths, relative to the tree root
+	// (a directory covers everything below it; a file names itself). Removals
+	// there make no trash entry (C4), a rechain deletes ignored files only
+	// there (C2 as corrected), and ignored files there are not work for the
+	// shadow and the reaper (A5). The project's cache volumes that lie inside
+	// the build path count too (folderBuildPaths: the one reader).
+	BuildDirs []string `yaml:"build_dirs"`
+	// IgnoredWork: globs (path.Match, against the path relative to the tree
+	// root) of ignored files that count as work even below a build directory.
+	IgnoredWork []string `yaml:"ignored_work"`
+	// IdleReapHours: a folder whose upper did not change for that long and
+	// that holds no unsaved work (R3, A5) is removed by the service's folder
+	// pass; absent: defaultIdleReapHours; 0: never.
+	IdleReapHours *float64 `yaml:"idle_reap_hours"`
+	// LeaseIdleSeconds: a folder lease not renewed for that long is free
+	// (folder_lease.go); absent: defaultLeaseIdleSeconds; 0: never expires
+	// by time (only when its holder exits).
+	LeaseIdleSeconds *float64 `yaml:"lease_idle_seconds"`
+}
+
+// sandboxSpec: sandbox.network: the sandbox gets outbound network access
+// (default false: loopback only).
+type sandboxSpec struct {
+	Network bool `yaml:"network"`
+}
+
+// folderSandboxNetwork: the folder project's sandbox.network (false when the
+// project cannot be loaded).
+func folderSandboxNetwork(cfg *Config, r *folderRecord) bool {
+	p, err := loadProject(cfg, r.Project)
+	return err == nil && p.file.Sandbox != nil && p.file.Sandbox.Network
+}
+
+// folderIdleReapHours: the project's folder.idle_reap_hours, default 24.
+func (p *project) folderIdleReapHours() float64 {
+	if f := p.file.Folder; f != nil && f.IdleReapHours != nil {
+		return *f.IdleReapHours
+	}
+	return defaultIdleReapHours
+}
+
+// folderBuildPaths: the build directories (folder.build_dirs) and the cache
+// volumes inside the build path, relative to the tree root, normalized.
+func (p *project) folderBuildPaths() []string {
+	var out []string
+	add := func(rel string) {
+		rel = filepath.Clean(strings.Trim(rel, "/"))
+		if rel != "." && rel != "" && !strings.HasPrefix(rel, "..") && !slices.Contains(out, rel) {
+			out = append(out, rel)
+		}
+	}
+	if f := p.file.Folder; f != nil {
+		for _, d := range f.BuildDirs {
+			add(d)
+		}
+	}
+	if l := p.file.Landing; l != nil {
+		for _, c := range l.Caches {
+			if rel, err := filepath.Rel(l.Path, c.Path); err == nil && !strings.HasPrefix(rel, "..") {
+				add(rel)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 type landingSpec struct {
@@ -299,6 +381,23 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			problems = append(problems, "worktree.idle_reap_hours must not be negative (0: never)")
 		}
 	}
+	if f := file.Folder; f != nil {
+		if f.LeaseIdleSeconds != nil && *f.LeaseIdleSeconds < 0 {
+			problems = append(problems, fmt.Sprintf("folder.lease_idle_seconds must be >= 0, got %v", *f.LeaseIdleSeconds))
+		}
+		for key, value := range map[string]string{"folder.max_upper_bytes": f.MaxUpperBytes, "folder.trash_max_bytes": f.TrashMaxBytes} {
+			if value != "" {
+				if _, err := parseSize(value); err != nil {
+					problems = append(problems, fmt.Sprintf("%s: %v", key, err))
+				}
+			}
+		}
+		for _, d := range f.BuildDirs {
+			if d == "" || d == "." || path.IsAbs(d) || path.Clean(d) != d || d == ".." || strings.HasPrefix(d, "../") || strings.Contains(d, ":") || strings.Contains(d, ",") {
+				problems = append(problems, fmt.Sprintf("folder.build_dirs entry %q must be a clean relative path inside the tree (not the root, no \"..\", \":\" or \",\")", d))
+			}
+		}
+	}
 	if l := file.Landing; l != nil {
 		if l.MaxReservationBytes != "" {
 			if n, err := parseSize(l.MaxReservationBytes); err != nil || n <= 0 {
@@ -460,6 +559,11 @@ func (p *project) environ(epoch int) ([]string, error) {
 	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
 		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
 		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
+	// Test builds only: the harness's I/O volume `testio` stays shared in
+	// verification folders (isolation.go), so its gates can report.
+	if io, ok := l.Caches["testio"]; ok && testHooksBuilt {
+		env = append(env, "OVERLAY_LAND_TEST_IO="+io.Path)
+	}
 	var train []string
 	if lim := l.Limits; lim != nil {
 		if lim.SpeculationDepth > 0 {
@@ -644,6 +748,8 @@ func projectCommand(ctx context.Context, cfg *Config, command, name string, tarO
 // client runs a client command through the daemon.
 func client(ctx context.Context, command string, args []string) error {
 	switch command {
+	case "folder":
+		return folderClient(ctx, args)
 	case "land":
 		return clientLand(ctx, args)
 	case "up":

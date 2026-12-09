@@ -157,6 +157,8 @@ Every command below is a client command: it runs as the member of the service gr
 | `worktree.idle_reap_hours` | a worktree idle that long with all its work saved is removed by its owner's reaper; `0`: never |
 | `worktree.durable_refs` | refs whose history counts as saved, besides the published one |
 | `worktree.trash_hours`, `worktree.trash_max_bytes` | trash retention (default 24 h) and size per worktree (default 1 GiB) |
+| `folder.lease_idle_seconds` | a folder lease not renewed that long is free (default 300; `0`: only when its holder exits); a leased folder is neither released nor reaped |
+| `sandbox.network` | optional, default `false` (loopback only); `true` gives the agent sandbox (deploy/agent_sandbox.py) outbound access; returned in the folder JSON as `sandbox.network` |
 
 A changed `seed` or `path` starts a new epoch: the new generation is seeded while the old one keeps serving. Details, including claims between projects and what a build sees: SKILL.md, "System service".
 
