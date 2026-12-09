@@ -39,6 +39,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -517,8 +518,16 @@ func ensureShadowRepo(r *folderRecord) error {
 	// repository at once (measured: the mutant run of shadow_without_stash
 	// failed a land with "rename ... rp-landed.git.tmp ...: file exists").
 	tmp := fmt.Sprintf("%s.tmp-%d", repo, os.Getpid())
-	if err := os.RemoveAll(tmp); err != nil {
-		return err
+	// The temporaries of creators that died (a kill skips the deferred
+	// removal; the next creator has another pid).
+	olds, _ := filepath.Glob(repo + ".tmp-*")
+	for _, old := range olds {
+		if pid, err := strconv.Atoi(strings.TrimPrefix(old, repo+".tmp-")); err == nil && pid != os.Getpid() && processAlive(pid) {
+			continue
+		}
+		if err := os.RemoveAll(old); err != nil {
+			return err
+		}
 	}
 	defer os.RemoveAll(tmp)
 	if err := os.MkdirAll(filepath.Dir(repo), 0700); err != nil {

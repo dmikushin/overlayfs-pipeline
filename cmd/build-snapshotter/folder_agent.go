@@ -358,7 +358,13 @@ func agentTranslate(cfg *Config, r *folderRecord, request string, argv []string,
 	// objects are its pack, imported with index-pack --strict into the
 	// shadow repository (ruling F8: the engine never reads the agent's object
 	// store in place), which the view has as an alternate.
-	view := filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-"+newID()[:12]+".git")
+	// The view's name carries this process's pid: a view whose process is
+	// dead (a kill skipped the deferred removal) is swept here, by the next
+	// request of the folder, and by removeFolder.
+	if err := sweepRequestViews(r, false); err != nil {
+		return nil, nil, agentRefusal(id, "%s: sweep the git views of killed requests: %v", op, err)
+	}
+	view := filepath.Join(filepath.Dir(r.gitView()), fmt.Sprintf("%s.request-%d-%s.git", r.ID, os.Getpid(), newID()[:12]))
 	defer func() { _ = os.RemoveAll(view) }()
 	if _, err := buildFolderGitViewAt(r, view); err != nil {
 		return nil, nil, agentRefusal(id, "%s: build the request's git view: %v", op, err)
@@ -954,6 +960,9 @@ func deliverClientPack(r *folderRecord, view, request string, pack *os.File, tip
 		return err
 	}
 	defer lock.Close()
+	if err := sweepDeliveryLeftovers(repo); err != nil {
+		return err
+	}
 	if _, err := pack.Seek(0, 0); err != nil && !errors.Is(err, syscall.ESPIPE) {
 		return err
 	}
@@ -1179,14 +1188,16 @@ func deliveredToWaiting(cfg *Config, r *folderRecord) {
 
 // emptyClientPack: a git pack of no objects (header PACK, version 2, count 0, its
 // SHA-1), as an unlinked temporary file.
+// O_TMPFILE: the file never has a name, so a kill leaves nothing in the
+// sandbox's TMPDIR (CreateTemp + Remove left the file when killed between).
 func emptyClientPack() (*os.File, error) {
 	hdr := []byte{'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 0}
 	sum := sha1.Sum(hdr)
-	f, err := os.CreateTemp("", "build-snapshotter-objects-")
+	fd, err := unix.Open(os.TempDir(), unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("agent: an unnamed temporary file in %s (O_TMPFILE): %w", os.TempDir(), err)
 	}
-	_ = os.Remove(f.Name())
+	f := os.NewFile(uintptr(fd), "empty-pack")
 	if _, err := f.Write(append(hdr, sum[:]...)); err != nil {
 		f.Close()
 		return nil, err
@@ -1237,4 +1248,59 @@ func shadowMissingObjects(r *folderRecord, repo, idx string) ([]string, int, err
 		}
 	}
 	return missing, len(oids), nil
+}
+
+// sweepRequestViews removes the folder's request git views
+// (<id>.request-<pid>-<rand>.git, agentTranslate) whose process is dead, or
+// all of them when ALL (the folder is being removed). A view of the old name
+// without a pid is a dead one too.
+func sweepRequestViews(r *folderRecord, all bool) error {
+	views, err := filepath.Glob(filepath.Join(filepath.Dir(r.gitView()), r.ID+".request-*.git"))
+	if err != nil {
+		return err
+	}
+	for _, v := range views {
+		rest := strings.TrimPrefix(filepath.Base(v), r.ID+".request-")
+		pidText, _, _ := strings.Cut(rest, "-")
+		if pid, perr := strconv.Atoi(pidText); !all && perr == nil && processAlive(pid) {
+			continue
+		}
+		if err := os.RemoveAll(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sweepDeliveryLeftovers removes, with the shadow repository's objects lock
+// held (no delivery or collection runs), what a killed deliverClientPack or
+// keepPlanObjects left: incoming-<request> directories, a delivery's pack
+// files whose .idx never came (its .keep is written first, the .idx last), and
+// writeAtomic temporaries (.<name>-<digits>) in the object directories.
+func sweepDeliveryLeftovers(repo string) error {
+	incoming, _ := filepath.Glob(filepath.Join(repo, "incoming-*"))
+	for _, dir := range incoming {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	keeps, _ := filepath.Glob(filepath.Join(repo, "objects", "pack", "pack-*.keep"))
+	for _, k := range keeps {
+		base := strings.TrimSuffix(k, ".keep")
+		if data, err := os.ReadFile(k); err != nil || string(data) != deliveryKeep || fileExists(base+".idx") {
+			continue
+		}
+		for _, ext := range []string{".pack", ".rev", ".keep"} {
+			if err := os.Remove(base + ext); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	temps, _ := filepath.Glob(filepath.Join(repo, "objects", "*", ".*-*"))
+	for _, t := range temps {
+		if err := os.Remove(t); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
