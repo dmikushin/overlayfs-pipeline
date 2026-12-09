@@ -5671,9 +5671,9 @@ def unmount_after_commit(tmp):
 
         for i in range(20):
             name = f'u{i:02d}'
+            grow_loose(name)  # before the worktree exists: the mount is not there yet
             f.wt('create', name)
             wt = f.path(name)
-            grow_loose(name)
             # Default git: maintenance.auto is on; this commit spawns the
             # detached maintenance child with its cwd inside the mount.
             (wt / 'a/new.cpp').write_text(f'int u{i}() {{ return {i}; }}\n')
@@ -5691,9 +5691,9 @@ def unmount_after_commit(tmp):
         # immediately, 20 runs in a row.
         for i in range(20):
             name = f'r{i:02d}'
+            grow_loose(name)  # before the worktree exists: the mount is not there yet
             f.wt('create', name)
             wt = f.path(name)
-            grow_loose(name)
             (wt / 'a/new.cpp').write_text(f'int r{i}() {{ return {i}; }}\n')
             f.git(wt, 'add', 'a/new.cpp')
             f.git(wt, 'commit', '-q', '-m', f'edit {i}')
