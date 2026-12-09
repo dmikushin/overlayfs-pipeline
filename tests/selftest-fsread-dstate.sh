@@ -215,9 +215,16 @@ sudo dmsetup suspend $LDEV
 bounded $A/req.out $A/req.err resume_ldev $BS head
 check audit-request $([ $t -lt $LIMIT_MS ] && [ $rc = 0 ] && grep -q '^seed' $A/req.out && echo 0 || echo 1) \
   "head through the daemon with the log frozen exited $rc after ${t} ms (limit $LIMIT_MS): $(head -c 120 $A/req.err)"
-bounded $A/st.out $A/st.err resume_ldev $BS status
-drops=$(grep '^audit_records_dropped=' $A/st.out | cut -d= -f2)
-check audit-drop-counted $([ -n "$drops" ] && [ "$drops" -ge 1 ] && echo 0 || echo 1) "status with the log frozen: audit_records_dropped=${drops:-none} (want >= 1), exited $rc after ${t} ms"
+# The first status can race the first bounded helper (still within its bound,
+# its drop not yet counted); poll until the counter is non-zero (bounded run).
+drops=0
+for i in $(seq 30); do
+  bounded $A/st.out $A/st.err resume_ldev $BS status
+  drops=$(grep '^audit_records_dropped=' $A/st.out | cut -d= -f2)
+  [ -n "$drops" ] && [ "$drops" -ge 1 ] && break
+  sleep 0.2
+done
+check audit-drop-counted $([ -n "$drops" ] && [ "$drops" -ge 1 ] && echo 0 || echo 1) "status with the log frozen: audit_records_dropped=${drops:-none} (want >= 1), last exited $rc after ${t} ms"
 sudo dmsetup resume $LDEV
 unset BUILD_SNAPSHOTTER_CONTROL BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE
 kill $DP 2>/dev/null; wait $DP 2>/dev/null; DP=
