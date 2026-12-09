@@ -1289,7 +1289,12 @@ def compose_land(tmp):
     tip = f.main()
     conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=f.git(f.canonical, 'rev-parse', 'refs/heads/published~3'))
     r = f.run_land(conflict, 'src/a.c')
-    assert r.returncode == 1 and 'conflicts with the published line' in r.stderr and 'conflict: src/a.c' in r.stderr, r.stderr
+    # The conflict refusal's words are slice-messages' (b60c2a1), read from
+    # the client's stderr and the audit log's adapter lines as
+    # messages_prepare_conflict_paths does.
+    logged = '\n'.join(l.replace('\\n', '\n') for l in r.stderr.splitlines()) + ' ' + \
+        ' '.join(str(x.get('line', '')) for x in f.p.records() if x.get('msg') == 'adapter')
+    assert r.returncode == 1 and 'does not apply to the published line' in logged and 'conflicting paths: src/a.c' in logged, r.stderr
     r = f.run_land(tip, 'src/b.c')
     assert r.returncode == 1 and 'already part of the published line' in r.stderr, r.stderr
     worktree = f.tmp / 'worker'
@@ -1621,64 +1626,96 @@ def behaviour_exec_o_failure_streams(tmp):
 
 
 @scenario
-def behaviour_unlanded_parent_refused(tmp):
-    """A candidate whose parent is not an ancestor of the published tip is
-    refused before any merge, naming the candidate, its parent and the
-    published tip; the conflict path (parent on the line) still works."""
-    f = project_fixture(tmp)
-    # Land one change so the line has depth.
+def behaviour_unlanded_parent_rebased(tmp):
+    """A candidate whose parent was never landed is the engine's normal case:
+    prepare rebases its diff onto the published tip and the train publishes
+    that commit, not the candidate's own. A lagging candidate whose diff
+    conflicts with the line is refused with the conflict paths; one whose
+    rebase merge-tree cannot compute at all is refused naming the candidate,
+    its parent and the base."""
+    # merge-tree fails without naming a path only on a broken repository
+    # (an unreadable object, no space for the result tree): the scenario
+    # injects that through a git on the daemon's PATH which fails merge-tree
+    # with git's fatal status 128 while the flag file exists, and runs the
+    # real git otherwise.
+    shim = Path(tmp) / 'git-shim'
+    shim.mkdir()
+    flag = shim / 'fail-merge-tree'
+    real_git = shutil.which('git')
+    (shim / 'git').write_text(
+        '#!/bin/sh\n'
+        f'if [ -e {shlex.quote(str(flag))} ]; then for a in "$@"; do [ "$a" = merge-tree ] && '
+        '{ echo "fatal: injected by integration_test: merge-tree cannot read an object" >&2; exit 128; }; done; fi\n'
+        f'exec {shlex.quote(real_git)} "$@"\n')
+    (shim / 'git').chmod(0o755)
+    f = project_fixture(tmp, daemon_env={'PATH': f'{shim}:{os.environ["PATH"]}'})
+
+    def adapter_words(r):
+        # The train recites the prepare phase's stderr in its refusal; the
+        # audit log keeps the adapter's lines (the client's own stderr lines
+        # race its end), as messages_prepare_conflict_paths reads them.
+        return '\n'.join(l.replace('\\n', '\n') for l in r.stderr.splitlines()) + ' ' + \
+            ' '.join(str(x.get('line', '')) for x in f.p.records() if x.get('msg') == 'adapter')
+
+    def lagging(base, side_path, path, text, msg):
+        """A commit changing PATH on top of a side commit (changing SIDE_PATH)
+        off BASE, both made only in the user's repository and never landed."""
+        f.git(f.user, 'checkout', '-q', '-B', f'lag-{msg}', base)
+        (f.user / side_path).write_text(f'side of {msg}\n')
+        f.git(f.user, 'commit', '-qam', f'side of {msg}')
+        (f.user / path).write_text(text)
+        f.git(f.user, 'commit', '-qam', msg)
+        return f.git(f.user, 'rev-parse', 'HEAD'), f.git(f.user, 'rev-parse', 'HEAD^')
+
+    # Land one change to src/a.c so the line has moved past the side base.
     good(f.run_land(f.side('src/a.c', 'l1\n', 'line1'), 'src/a.c'))
-    tip0 = f.main()
     base = f.git(f.canonical, 'rev-parse', 'refs/heads/published~1')
-    # A side commit off the base, never landed, made directly in the user's
-    # repository (no run_land): its own commit object exists only there until
-    # a landing's pack brings it over.
-    f.git(f.user, 'checkout', '-q', '-B', 'sidebranch', base)
-    (f.user / 'src/b.c').write_text('side\n')
-    f.git(f.user, 'commit', '-qam', 'side')
-    side = f.git(f.user, 'rev-parse', 'HEAD')
-    (f.user / 'src/a.c').write_text('offline\n')
-    f.git(f.user, 'commit', '-qam', 'off-line')
-    orphan = f.git(f.user, 'rev-parse', 'HEAD')
-    parent = f.git(f.user, 'rev-parse', f'{orphan}^')
-    assert parent == side, (parent, side)
-    # The side commit is not in the canonical repository yet, so it cannot be
-    # an ancestor of the tip there; after the pack arrives it still is not.
+
+    # (a) Parent never landed, change does not conflict: rebased and published.
     tip = f.main()
-    assert tip == tip0, 'the published line moved during setup'
-    r = f.run_land(orphan, 'src/a.c')
-    check = subprocess.run(['git', '-C', f.canonical, 'merge-base', '--is-ancestor', parent, tip],
-                           capture_output=True, text=True)
-    assert check.returncode == 1, f'setup: parent {parent[:12]} unexpectedly IS an ancestor of the tip {tip[:12]}'
-    assert r.returncode == 1, (r.returncode, r.stderr)
-    assert 'unlanded parent' in r.stderr, r.stderr
-    for piece in (orphan[:12], parent[:12], tip[:12]):
-        assert piece in r.stderr, (piece, r.stderr)
-    assert f.main() == tip, 'the published line moved'
-    print('PASS: a candidate with an unlanded parent is refused up front, naming candidate, parent and tip', flush=True)
-    # A candidate whose parent IS on the line still lands (the check lets it
-    # through).
-    on_line = f.side('src/b.c', 'on-line\n', 'on-line')
-    r = f.run_land(on_line, 'src/b.c')
-    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
-    print('PASS: a candidate whose parent is on the line still lands', flush=True)
-    # And one whose parent is on the line but whose change conflicts still
-    # reaches the merge and reports the conflict: branch off the current tip
-    # and change the same file the landed line1 change did.
+    cand, parent = lagging(base, 'BRIEF.md', 'src/b.c', 'lagging\n', 'lagging')
+    r = f.run_land(cand, 'src/b.c')
+    good(r)
+    published = f.main()
+    assert published != tip and r.stdout.strip() == published, (r.stdout, published)
+    assert published != cand, 'the candidate\'s own commit was published, not its rebase'
+    assert f.git(f.canonical, 'rev-parse', f'{published}^') == tip, 'the published commit\'s parent is not the tip it was rebased onto'
+    changed = f.git(f.canonical, 'diff', '--name-status', tip, published)
+    assert changed == 'M\tsrc/b.c', changed
+    assert f.show('src/b.c') == 'lagging\n' and f.show('src/a.c') == 'l1\n' and f.show('BRIEF.md') == 'brief\n', \
+        (f.show('src/b.c'), f.show('src/a.c'), f.show('BRIEF.md'))
+    for unlanded in (cand, parent):
+        anc = subprocess.run(['git', '-C', f.canonical, 'merge-base', '--is-ancestor', unlanded, published])
+        assert anc.returncode == 1, f'{unlanded[:12]} is on the line (merge-base --is-ancestor exit {anc.returncode})'
+    print('PASS: a candidate with a never-landed parent is rebased onto the tip and published (parent = tip, tree = tip + its diff, its own commit and parent off the line)', flush=True)
+
+    # (b) Parent never landed, change conflicts with the line: conflict refusal.
     tip = f.main()
-    conflict_base = f.git(f.canonical, 'rev-parse', 'refs/heads/published~2')
-    conflict = f.side('src/a.c', 'conflicting\n', 'conflict', base=conflict_base)
-    r = f.run_land(conflict, 'src/a.c')
-    # The conflict refusal's words are slice-messages' (prepare names the
-    # conflicting paths; messages_prepare_conflict_paths): read from the
-    # train's error on the client's stderr and the audit log's adapter lines,
-    # as that scenario does (the client's own stderr lines race its end).
-    logged = '\n'.join(l.replace('\\n', '\n') for l in r.stderr.splitlines()) + ' ' + \
-        ' '.join(str(x.get('line', '')) for x in f.p.records() if x.get('msg') == 'adapter')
-    assert r.returncode == 1 and 'does not apply to the published line' in logged and 'conflicting paths: src/a.c' in logged, \
+    cand, parent = lagging(base, 'BRIEF.md', 'src/a.c', 'conflicting\n', 'conflicting')
+    r = f.run_land(cand, 'src/a.c')
+    words = adapter_words(r)
+    assert r.returncode == 1 and 'does not apply to the published line' in words and 'conflicting paths: src/a.c' in words, \
         (r.returncode, r.stderr[-900:])
-    assert f.main() == tip
-    print('PASS: a candidate on the line still reaches the merge and reports the conflict', flush=True)
+    assert 'cannot be computed' not in words, words[-900:]
+    assert f.main() == tip, 'the published line moved'
+    print('PASS: a lagging candidate whose change conflicts with the line is refused naming the conflicting path', flush=True)
+
+    # (c) The rebase cannot be computed (merge-tree fails naming no path):
+    # refused naming candidate, parent and base.
+    tip = f.main()
+    cand, parent = lagging(base, 'BRIEF.md', 'src/b.c', 'uncomputable\n', 'uncomputable')
+    flag.write_text('')
+    try:
+        r = f.run_land(cand, 'src/b.c')
+    finally:
+        flag.unlink()
+    words = adapter_words(r)
+    assert r.returncode == 1 and 'cannot be computed' in words, (r.returncode, r.stderr[-900:])
+    expect = f'the rebase of candidate {cand} (parent {parent}) onto the base {tip} cannot be computed'
+    assert expect in words, (expect, words[-1500:])
+    assert 'injected by integration_test' in words, words[-1500:]
+    assert f.main() == tip, 'the published line moved'
+    print('PASS: a candidate whose rebase merge-tree cannot compute is refused naming candidate, parent and base', flush=True)
     f.d.stop()
 
 
