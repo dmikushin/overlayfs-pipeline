@@ -16032,6 +16032,14 @@ def audit_lines(f, msg):
     return [r for r in map(json.loads, f.p.log.read_text().splitlines()) if r.get('msg') == msg]
 
 
+def audit_next(f, msg, before):
+    """The first record msg after the `before` ones: the daemon appends its audit log asynchronously through a
+    bounded helper (slice-auditbound; only refusals are flushed before the reply), so the record of a request just
+    answered may land a moment after the client's exit."""
+    wait_for(lambda: len(audit_lines(f, msg)) > before, f'no new {msg!r} record in the audit log')
+    return audit_lines(f, msg)[before]
+
+
 @scenario
 def spaceloop_reclaim_idle(tmp):
     """B1/B4: with garbage in the store and the filesystem below LOW, the daemon reclaims to HIGH with no build arriving,
@@ -16110,8 +16118,9 @@ def spaceloop_job_bound(tmp):
         # Not retried; the next exec reserves what the killed one had written (more than its 128 MiB), so it gets Q x that.
         killed = audit_lines(f, 'client request exceeded its memory limit')[-1]
         assert killed['oom_kills'] > 0 and killed['written'] > 128 << 20, killed
+        n = len(audit_lines(f, 'client request finished'))
         good(f.d.client('exec', '-project', 'p', '--', 'true'))
-        limit = audit_lines(f, 'client request finished')[-1]['memory_max']
+        limit = audit_next(f, 'client request finished', n)['memory_max']
         assert limit == 2 * killed['written'], (limit, killed)
         print(f'PASS: killed after writing {killed["written"]} bytes ({killed["oom_kills"]} OOM kills); the next exec ran with memory.max={limit}', flush=True)
         # The same on a project with landing.max_reservation_bytes: the ratchet stops at the cap.
@@ -16123,8 +16132,9 @@ def spaceloop_job_bound(tmp):
         assert r.returncode == 137 and f'exceeded its memory limit {256 << 20}' in r.stderr, (r.returncode, r.stderr[-800:])
         killed = audit_lines(f, 'client request exceeded its memory limit')[-1]
         assert killed['written'] > 160 << 20, killed
+        n = len(audit_lines(f, 'client request finished'))
         good(f.d.client('exec', '-project', 'c', '--', 'true'))
-        limit = audit_lines(f, 'client request finished')[-1]['memory_max']
+        limit = audit_next(f, 'client request finished', n)['memory_max']
         assert limit == 2 * (160 << 20), (limit, killed)
         wait_for(lambda: f.p.status()['space'].get('jobs_exceeded_memory_limit') == 2, 'jobs_exceeded_memory_limit != 2', 15)
         status = f.p.status()
@@ -16217,9 +16227,10 @@ def daemon_memory_leaf_limit(tmp):
     status = f.p.status()
     assert status['memory_limit_bytes'] == 1 << 30 and 0 < status['memory_current_bytes'] < 1 << 30, (status.get('memory_limit_bytes'), status.get('memory_current_bytes'))
     assert status['space']['mem_source'] == 'MemAvailable', status['space']
+    n = len(audit_lines(f, 'client request finished'))
     r = f.d.client('exec', '-project', 'p', '--', 'sh', '-ec', 'head -c 1400M /dev/zero > big; rm big')
     assert r.returncode == 0, (r.returncode, r.stderr[-600:])
-    done = audit_lines(f, 'client request finished')[-1]
+    done = audit_next(f, 'client request finished', n)
     assert done['memory_max'] == 2 << 30 and done['written'] > 1 << 30, done
     print(f'PASS: daemon leaf memory.max={1 << 30} memory.high=max; an exec beside it wrote {done["written"]} under its own memory.max={done["memory_max"]}', flush=True)
     f.d.stop()
