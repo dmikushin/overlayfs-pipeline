@@ -1748,6 +1748,8 @@ func folderRemove(r *folderRecord) error {
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "view")).Run()
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch(), "mnt")).Run()
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-shadow", "view")).Run()
+	// folder_gitstate.py's view (folder_shadow.go: --scratch <store>/scratch-gitstate), left by a killed shadow job.
+	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-gitstate", "view")).Run()
 	if r.RepoMount != "" {
 		_ = sessionCommand("fusermount3", "-u", "-z", r.RepoMount).Run()
 	}

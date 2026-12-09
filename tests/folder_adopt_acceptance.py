@@ -309,6 +309,19 @@ def b6adopt(e):
 
     def snap(step):
         p = json.loads(e.root("python3", "-c", fa.PICTURE_WALKER, json.dumps(roots), e.X).stdout)
+        # uppers/<name> classed as integration_test.py:b6_upper_classes classes it: <journaled> while an
+        # operation journal names it (uppers/<name>.adopting.json), <registered> while its meta.json is there
+        # and it is not adopted (the worktree is registered until adopt_finish retires it).
+        paths = p["paths"]
+        cls = {}
+        for k in paths:
+            parts = k.split("/")
+            if len(parts) >= 2 and parts[0] == "uppers" and not parts[1].startswith(".") and "uppers/%s/meta.json" % parts[1] in paths:
+                n = parts[1]
+                cls[n] = "<journaled>" if "uppers/%s.adopting.json" % n in paths else \
+                    "<registered>" if "uppers/.adopted/%s.json" % n not in paths else n
+        p["paths"] = {("/".join(["uppers", cls[k.split("/")[1]]] + k.split("/")[2:]) if k.startswith("uppers/") and len(k.split("/")) >= 2
+                       and k.split("/")[1] in cls else k): v for k, v in paths.items()}
         for k in p["paths"]:
             seen.setdefault(k, step)
         for m in p["mounts"]:
