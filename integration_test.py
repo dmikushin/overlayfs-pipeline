@@ -6924,9 +6924,7 @@ def review2_remount_recover(tmp):
         f.wt('create', 'r1')
         w = f.path('r1')
         (w / 'dirty.txt').write_text('d\n')
-        other = f.tmp / 'fuse-copy' / 'fuse-overlayfs'
-        other.parent.mkdir()
-        shutil.copy2(os.path.realpath(WT_FUSE), other)
+        other = another_fuse_build(f.tmp / 'fuse-copy' / 'fuse-overlayfs')
         r = f.wt('remount', 'r1', env={'OVERLAYFS_PIPELINE_FUSE': str(other)})
         assert 'remounted with' in r.stdout, r.stdout
         assert os.readlink(f'/proc/{fuse_pid(w)}/exe') == str(other)
