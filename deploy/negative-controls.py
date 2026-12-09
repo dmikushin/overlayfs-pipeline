@@ -864,6 +864,8 @@ SETUP_SIGNATURES = (
     r'no cargo for user',
     r'is not a test build',
     r'needs passwordless sudo',
+    # The host's memory, not the mutant: too many mutants at once (MemAvailable headroom, B3 admission).
+    r'admission refused \(memory\)',
 )
 
 # The self-check: a mutant that changes nothing, over scenarios that use install.sh and a Go test.
