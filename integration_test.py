@@ -11289,6 +11289,28 @@ def folder_create_kill_points(tmp):
 
 
 @scenario
+def folder_adopt_kill_points(tmp):
+    """R4 for `folder adopt` (F6): an adopt SIGKILLed at each exported point of families folder-adopt (the service) and
+    client-adopt (worktree.py) ends, after the next daemon start and the client's settle pass, either with the old worktree
+    mounted and unchanged and no folder, or with the folder adopted (same git state) and the old worktree retired. Runs
+    tests/folder_adopt_acceptance.py --only kill ($FOLDER_FUSE, $FOLDER_BWRAP and the disposable users of $FOLDER_SVC as
+    folder_create_kill_points)."""
+    points = kill_points('folder-adopt') + kill_points('client-adopt')
+    fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
+    assert fuse and bwrap, 'folder_adopt_kill_points needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
+    tree = release_dir(tmp).parent
+    if not (tree / 'bs').exists():
+        (tree / 'bs').symlink_to(binary.name)
+    r = subprocess.run([sys.executable, str(HERE / 'tests/folder_adopt_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
+                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-adopt')],
+                       capture_output=True, text=True)
+    passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
+    missing = [p for p in points if 'kill_adopt_' + p not in passed]
+    assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
+    print(f'PASS: folder adopt killed at {len(points)} points, each ending rolled back or adopted', flush=True)
+
+
+@scenario
 def review_r4_pins_kill_points(tmp):
     """R4: pin collection and submodule receive killed at each exported point are finished by the daemon's round: no
     collection marker, no pin without its ref, no ref without its pin, only the published tip's submodule commit kept."""
