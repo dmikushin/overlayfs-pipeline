@@ -3964,10 +3964,15 @@ def review_r12_2_outcome_lines(tmp):
     land.wait(30)
     text = got.replace(b'x', b'').decode(errors='replace')
     assert land.returncode == 1, (land.returncode, text[-400:])
-    assert 'conflicts with the published line' in text, ('the explanation of the refusal was dropped', text[-600:])
+    # The adapter's refusal in slice-messages' words (overlay-land.sh since
+    # 6005648): "does not apply to the published line at ..." plus the
+    # conflicting paths, quoted by the train's refusal (train.go) and resent
+    # by the asyncWriter as a decisive line.
+    assert 'does not apply to the published line' in text, ('the explanation of the refusal was dropped', text[-600:])
+    assert 'conflicting paths: src/a.c' in text, ('the conflicting paths were dropped', text[-600:])
     assert 'not written to stderr' in text, ('no count of dropped lines', text[-400:])
     log = f.p.log.read_text()
-    assert 'conflicts with the published line' in log, 'the adapter\'s explanation is not in the audit log'
+    assert 'does not apply to the published line' in log, 'the adapter\'s explanation is not in the audit log'
     print('PASS: R2 the explanation of a refusal and the count of dropped lines reach the client; the explanation is in the audit log', flush=True)
     f.d.stop()
 
