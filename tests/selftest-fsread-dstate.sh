@@ -171,10 +171,6 @@ grep -q "runtime gate of project q" $W/gate.err; found=$?
 check gate $([ $t -lt $LIMIT_MS ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) "exec -project q exited $rc after ${t} ms: $(grep -o 'runtime gate.*' $W/gate.err | head -1 | cut -c1-140)"
 sudo dmsetup resume $DEV
 unset BUILD_SNAPSHOTTER_CONTROL
-# The audit section starts its own daemon in DP: stop this one first, or it
-# outlives the run and cleanup's wait never returns (integrate-g10: two runs
-# hung > 2 h after total=26, the first daemon alive).
-kill $DP 2>/dev/null; wait $DP 2>/dev/null; DP=
 
 # --- format_version a FIFO (no device)
 $BS init -config $F/c.json -root $F/root -socket $F/sock/s.sock -state $F/state -view $F/view -request-timeout $BOUND -user-quota off >/dev/null
