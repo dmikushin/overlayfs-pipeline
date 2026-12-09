@@ -32,7 +32,9 @@ MUTANTS = {
                           MAIN, "s3_config_hooks_ro_binds_in_sandbox"),
     "no_peer_check": ([("folder_agent.go", "if int(cred.Uid) != r.OwnerUID {", "if false {")], MAIN, "s3_peer_check_refuses_non_owner"),
     "proxy_forwards_all": ([("folder_agent.go", "	if !slices.Contains(agentChannelOps, op) {\n", "	if false {\n"),
-                            ("folder_agent.go", '	return nil, nil, agentRefusal(id, "%q is not allowed", op)\n', "	return argv, nil, nil\n")],
+                            # agentTranslate's last refusal (agentTranslateNoPack ends with the same line).
+                            ("folder_agent.go", '		return []string{"explain", key}, nil, nil\n	}\n	return nil, nil, agentRefusal(id, "%q is not allowed", op)\n',
+                             '		return []string{"explain", key}, nil, nil\n	}\n	return argv, nil, nil\n')],
                            MAIN, "s3_refused_down"),
     "land_any_commit": ([("folder_agent.go", "		if err := inRepo(oid); err != nil {\n			return nil, nil, err\n		}\n		if op == \"measure\"",
                           "		if op == \"measure\"")],
