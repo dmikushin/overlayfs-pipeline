@@ -352,7 +352,7 @@ func agentTranslate(cfg *Config, r *folderRecord, argv []string, clientPack *os.
 		}
 		pack, err := folderPack(r, view, oid)
 		if err != nil {
-			return nil, nil, agentRefusal(id, "%s: pack commit %s from the folder's repository: %v", op, oid, err)
+			return nil, nil, agentRefusal(id, "%s: pack commit %s from the request's git view: %v", op, oid, err)
 		}
 		if op == "land" {
 			return append([]string{"land", "-project", r.Project, "-objects-fd", "3", oid}, args[1:]...), []*os.File{pack}, nil
