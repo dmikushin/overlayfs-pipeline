@@ -400,3 +400,46 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 		t.Errorf("request views left behind: %v", views)
 	}
 }
+
+// TestFolderRepoHeadReadsFilesOnly: the restore's HEAD-at-loss (review N4)
+// comes from HEAD, the loose ref or packed-refs, never through a link and
+// never from what a client's commondir names.
+func TestFolderRepoHeadReadsFilesOnly(t *testing.T) {
+	const a, b = "1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"
+	d := t.TempDir()
+	repo, evil := filepath.Join(d, "repo"), filepath.Join(d, "evil")
+	for _, dir := range []string{repo + "/refs/heads", evil + "/refs/heads"} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(p, s string) {
+		if err := os.WriteFile(p, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(repo+"/HEAD", "ref: refs/heads/m\n")
+	write(repo+"/commondir", evil+"\n")
+	write(evil+"/refs/heads/m", b+"\n")
+	write(repo+"/packed-refs", "# pack-refs with: peeled\n"+a+" refs/heads/m\n")
+	if got := folderRepoHead(repo); got != a {
+		t.Fatalf("packed ref: got %q, want %q (commondir must not be followed)", got, a)
+	}
+	write(repo+"/refs/heads/m", a+"\n")
+	if got := folderRepoHead(repo); got != a {
+		t.Fatalf("loose ref: got %q, want %q", got, a)
+	}
+	if err := os.Remove(repo + "/refs/heads/m"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evil+"/refs/heads/m", repo+"/refs/heads/m"); err != nil {
+		t.Fatal(err)
+	}
+	if got := folderRepoHead(repo); got != "" {
+		t.Fatalf("a symlinked ref was followed: got %q", got)
+	}
+	write(repo+"/HEAD", b+"\n")
+	if got := folderRepoHead(repo); got != b {
+		t.Fatalf("detached: got %q, want %q", got, b)
+	}
+}

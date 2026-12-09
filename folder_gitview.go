@@ -424,3 +424,47 @@ func syncBackFolderGitView(r *folderRecord, view string) error {
 		return writeBeneath(r.Repo, rootfd, target, data)
 	})
 }
+
+// folderRepoHead: the commit id the repository's HEAD names ("" when it does
+// not resolve), read from HEAD, the loose ref it names or packed-refs, every
+// path opened below REPO without following a symlink. No git runs: the
+// repository is the upper of the client's git mount (ruling F8).
+func folderRepoHead(repo string) string {
+	rootfd, err := unix.Open(repo, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ""
+	}
+	defer unix.Close(rootfd)
+	name := "HEAD"
+	for range 5 {
+		data, ok, err := readBeneath(repo, rootfd, name)
+		if err != nil {
+			return ""
+		}
+		if !ok {
+			break
+		}
+		v := strings.TrimSpace(string(data))
+		if ref, isRef := strings.CutPrefix(v, "ref: "); isRef {
+			if !strings.HasPrefix(ref, "refs/") || strings.Contains(ref, "..") {
+				return ""
+			}
+			name = ref
+			continue
+		}
+		if oidPattern.MatchString(v) {
+			return v
+		}
+		return ""
+	}
+	packed, ok, err := readBeneath(repo, rootfd, "packed-refs")
+	if err != nil || !ok {
+		return ""
+	}
+	for _, l := range strings.Split(string(packed), "\n") {
+		if oid, ref, found := strings.Cut(l, " "); found && ref == name && oidPattern.MatchString(oid) {
+			return oid
+		}
+	}
+	return ""
+}

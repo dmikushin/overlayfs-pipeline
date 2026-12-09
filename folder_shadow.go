@@ -333,7 +333,11 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
 		logger.Warn("folder restore: old view not removed", "folder", r.ID, "view", r.View, "error", err)
 	}
-	headAtLoss, _ := gitOutput(r.Repo, "rev-parse", "-q", "--verify", "HEAD")
+	// HEAD at the loss, read from the repository's files without git and
+	// without following a link (ruling F8: no git runs in a directory the
+	// client can write; the review measured git here opening the agent's
+	// commondir config).
+	headAtLoss := folderRepoHead(r.Repo)
 	shadowBase, _ := rec["base"].(string)
 	shadowHead, _ := rec["head"].(string)
 	shadowTaken, _ := rec["taken"].(string)
