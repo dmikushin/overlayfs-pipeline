@@ -1468,7 +1468,7 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	}
 	// Test builds: the script's kill points (folder-planned, -applying,
 	// -written, -applied), claimed once like killPoint's.
-	if point := testHook("KILL_AT"); slices.Contains(rechainScriptKillPoints, point) && killOnceClaim(point) {
+	if point := testHook("KILL_AT"); (mode == "rechain" || mode == "materialize") && slices.Contains(rechainScriptKillPoints, point) && killOnceClaim(point) {
 		args = append(args, "--kill-at", point)
 	}
 	switch mode {
