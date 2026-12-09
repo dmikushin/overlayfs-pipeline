@@ -230,7 +230,9 @@ uppers/<registered>/fuse.log.1	worktree.py:cap_log	while registered	replaced at 
 uppers/<registered>/*.tmp-*	worktree.py:write_json (Client.write_meta, Client.forward_evictions), worktree.py:cap_log (fuse.log.1.tmp-<pid>)	one write	renamed into place; after a kill Client.sweep_uppers (stale_temps over each worktree directory)
 uppers/*.reaping.json	worktree.py:Client.reap_remove	one reaper removal	reap_remove; Client.restore_reaping (reaper, mount watcher)
 uppers/*.reaping-*	worktree.py:Client.reap_remove	one reaper removal	reap_remove; Client.restore_one
+uppers/*.reaping-*/**	worktree.py:Client.reap_remove (the whole upper renamed aside)	one reaper removal	with its directory: reap_remove; Client.restore_one
 uppers/*.orphan-*	worktree.py:Client.restore_one	until the owner discards	Client.discard_orphan (owner only, R3a)
+uppers/*.orphan-*/**	worktree.py:Client.restore_one (the whole upper parked aside)	until the owner discards	with its directory: Client.discard_orphan (owner only, R3a)
 wt	WorktreeFixture / project worktree.root	pipeline lifetime	never
 wt/*	worktree.py:Client.create (git worktree add)	while registered	Client.remove, reap_remove, rollback (rmdir when empty)
 wt/.overlayfs-pipeline-shadow-*	worktree.py:Client.ensure_shadow_dir (dirname of shadow_root, one per uid)	pipeline lifetime	never (one directory per client uid; its entries are bounded below)
