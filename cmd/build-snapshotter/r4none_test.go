@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -118,5 +120,36 @@ func TestSweepQuarantinesAfterKilledReceive(t *testing.T) {
 				t.Fatalf("%s removed: %v", p, err)
 			}
 		}
+	}
+}
+
+// R4 (slice r4-none): prepared spools into an O_TMPFILE file, which never has
+// a name in TMPDIR: a client killed at any point leaves nothing there (before,
+// a kill between CreateTemp and its unlink left a named file no pass sweeps).
+// The test holds the spool open while it inspects TMPDIR, as a kill would.
+func TestPreparedLeavesNoName(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { w.WriteString("pack-bytes"); w.Close() }()
+	file, err := prepared(r, func() error {
+		if names, _ := os.ReadDir(dir); len(names) != 0 {
+			return fmt.Errorf("TMPDIR holds %v while spooling", names)
+		}
+		return nil
+	}, "objects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if names, _ := os.ReadDir(dir); len(names) != 0 {
+		t.Fatalf("TMPDIR holds %v with the spool open", names)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil || string(data) != "pack-bytes" {
+		t.Fatalf("spool content %q, %v", data, err)
 	}
 }

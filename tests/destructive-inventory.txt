@@ -58,7 +58,6 @@ ops.go:writeAtomic	overwrite,rename,unlink	journal
 project.go:Close	unlink	idempotent:project.go:upLock (marker overwritten at the next up; one per project)
 project.go:execCandidate	rmtree,unlink	idempotent:project.go:sweepExecDirs
 project.go:initBorrowing	overwrite	idempotent:project.go:sweepExecDirs (every repository it creates is inside a leased exec -commit directory, removed whole once the lease is free; daemon start and every reap interval; TestSweepExecDirsAfterKilledInitBorrowing)
-project.go:prepared	unlink	none:kill between CreateTemp and Remove leaves a spool file in os.TempDir(); no pass
 project.go:receiveObjectsFrom	rename,rmtree	idempotent:journal.go:sweepQuarantines (recoveryPass removes objects/incoming-* and .idx-less packs unchanged for gitLockAge in canonical repos and mirrors; exec repos by sweepExecDirs; TestSweepQuarantinesAfterKilledReceive)
 project.go:saveState	overwrite	idempotent:journal.go:sweepAtomicTemps
 project.go:sweepExecDirs	rmtree,unlink	idempotent:project.go:sweepExecDirs (daemon start, reap interval)
