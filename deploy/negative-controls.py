@@ -217,7 +217,7 @@ MUTANTS = {
     'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
     'sweep_unbounded': ('gc.go', '\tbound := time.Duration(cfg.SweepTimeoutSeconds) * time.Second\n', '\tbound := time.Hour\n', ['review_y3_sweep_bound']),
-    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['compose_land']),
+    'build_keeps_workdir_locked': ('publication.go', '\trestoreWorkdirs(mounts)\n\tif err != nil {', '\tif err != nil {', ['review_z1_commit_paths_workdirs']),
     # Round 9.
     'sweep_prints_under_lock': ('main.go', 'func(name string) { names = append(names, name) })', 'func(name string) { fmt.Println(name) })', ['review_z2_sweep_unread_output']),
     'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list"', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list"',
