@@ -15156,6 +15156,20 @@ def review_r4_client_settle_kills(tmp):
             holder.wait()
         f.wt('remove', 'hd', '--discard')
         print('PASS: a remove that a process holds after the decision is abandoned; the worktree stays usable', flush=True)
+        # The same for a remove --discard, which has no frozen decision behind
+        # settle's own holder check.
+        f.wt('create', 'hx')
+        r4_killed(f.wt('remove', 'hx', '--discard', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False), 'remove-journaled')
+        holder = subprocess.Popen(['sleep', '600'], cwd=f.path('hx'))
+        try:
+            passes = r4_auto_passes(f)
+            assert any('remove abandoned' in str(p) for p in passes), passes
+            assert r4_terminal(f, 'hx', passes) == 'present'
+        finally:
+            holder.kill()
+            holder.wait()
+        f.wt('remove', 'hx', '--discard')
+        print('PASS: a remove --discard that a process holds after the decision is abandoned; the worktree stays usable', flush=True)
         # settle killed while it undoes a create.
         for i, point in enumerate(('create-undo-pruned', 'create-undo-unregistered')):
             n = f'cu{i}'
