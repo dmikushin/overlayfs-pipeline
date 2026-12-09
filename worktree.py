@@ -3436,21 +3436,22 @@ class Client:
         process is still exiting (measured 2026-12-08, fork-ebadf round 3:
         6/80 runs with default git, 14/80 with git tracing, 0/80 with
         maintenance off; in every traced failure the maintenance process had
-        exited at most 2.8 ms before the failed unmount). 10 attempts 50 ms
-        apart cover that. Every retry keeps the mount in place on failure:
-        never lazy (-z), so a user that stays is never cut off (holders_cross_ns,
-        mutant wt_no_lazy_detach). Returns (returncode, stderr) of the last
-        attempt; on EBUSY after the last attempt the holders are named by the
-        caller through in_use."""
+        exited at most 2.8 ms before the failed unmount). With a repack to do
+        (loose objects over gc.auto) the child lingers ~0.5 s, so 20 attempts
+        50 ms apart (about 1 s) cover both. Every retry keeps the mount in
+        place on failure: never lazy (-z), so a user that stays is never cut
+        off (holders_cross_ns, mutant wt_no_lazy_detach). Returns
+        (returncode, stderr) of the last attempt; on EBUSY after the last
+        attempt the holders are named by the caller through unmount_holders."""
         last = None
-        for attempt in range(10):
+        for attempt in range(20):
             p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)
             last = p
             if p.returncode == 0:
                 return p
             if 'busy' not in p.stderr.lower():
                 return p  # not EBUSY: retrying cannot help
-            if attempt < 9:
+            if attempt < 19:
                 time.sleep(0.05)
         return last
 
@@ -3519,10 +3520,12 @@ class Client:
                 # the upper is kept. A lazy detach would have taken the mount
                 # away from that user before the refusal (holders_cross_ns,
                 # mutant wt_no_lazy_detach). EBUSY is retried for a bounded short
-                # time first: a process that exits within milliseconds (the
-                # detached git maintenance child of a commit just made) releases
-                # the mount too late for a single attempt (measured: exit at most
-                # 2.8 ms before the failed unmount).
+                # time first (unmount_retrying, 20 x 50 ms): a process that exits
+                # within milliseconds to ~0.5 s (the detached git maintenance
+                # child of a commit just made, lingering on a repack) releases
+                # the mount too late for a single attempt (measured: exit at
+                # most 2.8 ms before the failed unmount without tracing, ~0.5 s
+                # with a repack to do).
                 p = self.unmount_retrying(wt, upper_dir, dev)
                 if p.returncode:
                     held = self.unmount_holders(wt, upper_dir, dev)
@@ -3574,11 +3577,12 @@ class Client:
         10:29), so EBUSY is a user that arrived after that check or one it
         cannot see: refused, the mount stays (holders_cross_ns, remount at
         `remount-checked`; mutant wt_no_lazy_detach). EBUSY is retried for a
-        bounded short time first (unmount_retrying): a `git commit` inside the
-        mount leaves a detached `git maintenance run --auto` child whose cwd
-        is in the mount, and the unmount right after the commit fails EBUSY
-        while that child is still exiting (measured 2026-12-08: exit at most
-        2.8 ms before the failed unmount)."""
+        bounded short time first (unmount_retrying, 20 x 50 ms): a `git commit`
+        inside the mount leaves a detached `git maintenance run --auto` child
+        whose cwd is in the mount, and the unmount right after the commit fails
+        EBUSY while that child is still exiting (measured 2026-12-08: exit at
+        most 2.8 ms before the failed unmount without tracing, ~0.5 s with a
+        repack to do)."""
         pid = self.daemon_of(wt)
         pidfd = os.pidfd_open(pid) if pid else None
         p = self.unmount_retrying(wt)

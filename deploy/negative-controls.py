@@ -932,7 +932,7 @@ MUTANTS = {
     # Slice unmount: an unmount right after a commit races the detached git
     # maintenance child (EBUSY, measured 2026-12-08: exit <= 2.8 ms before the
     # failed unmount); the retry loop in unmount_retrying covers it.
-    'unmount_no_ebusy_retry': ('worktree.py', "        last = None\n        for attempt in range(10):\n            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n            last = p\n            if p.returncode == 0:\n                return p\n            if 'busy' not in p.stderr.lower():\n                return p  # not EBUSY: retrying cannot help\n            if attempt < 9:\n                time.sleep(0.05)\n        return last", "        return subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)", ['unmount_after_commit']),
+    'unmount_no_ebusy_retry': ('worktree.py', "        last = None\n        for attempt in range(20):\n            p = subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)\n            last = p\n            if p.returncode == 0:\n                return p\n            if 'busy' not in p.stderr.lower():\n                return p  # not EBUSY: retrying cannot help\n            if attempt < 19:\n                time.sleep(0.05)\n        return last", "        return subprocess.run(['fusermount3', '-u', wt], capture_output=True, text=True)", ['unmount_after_commit']),
 }
 
 
