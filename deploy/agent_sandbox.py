@@ -2,8 +2,21 @@
 """Run an agent's command in the sandbox of one working folder (design/one-folder.md section 4,
 amendments A3, D2, D3, S1-S4, S6, C7; slice S3).
 
-usage: agent_sandbox.py --folder FOLDER.json [--client BS] [--tmp-size BYTES] [--env K=V]...
-                        [--print] -- COMMAND [ARG...]
+usage: agent_sandbox.py --project P [--name N] [--base REV] [--release] [options] [-- CMD...]
+       agent_sandbox.py --folder FOLDER.json [options] [-- CMD...]
+
+With --project the launcher asks the service for the folder through the folder JSON API of the
+client (--client): `folder ls --json` finds folder N, `folder create --project P [--name N]
+[--base REV] --json` makes it when it does not exist (no --name: a new folder every time), and
+`folder release` gives it back after the sandbox when --release is given. CMD defaults to the
+agent's login shell.
+
+One sandbox per folder: the launcher takes the folder's lease (<--lease-dir>/<id>.lease, an
+exclusive flock naming the holder; design S5) before the sandbox starts and gives it up when the
+sandbox has ended, on SIGTERM and SIGHUP too (the sandbox is terminated first). A launcher that is
+killed outright loses the lock with its last descriptor, held also by the sandbox's supervisor
+until it has torn the sandbox down. A second launcher for a held folder is refused, naming the
+holder.
 
 FOLDER.json is what `build-snapshotter folder create --json` (or `folder ls --json`, one entry)
 prints. The sandbox is built with bwrap.Options and bwrap.spawn (never docker_image() or
@@ -32,12 +45,20 @@ Never bound: the control socket, docker.sock, /run/user, the store or uppers, /d
 is bwrap's minimal one) and the owner's $HOME; `--print` shows the plan, and check_plan() refuses
 any of them.
 
-Exit status: the sandbox's.
+Exit status: the sandbox's; 128 + N when the launcher was stopped by signal N.
 """
 import argparse
+import fcntl
 import json
 import os
+import pwd
+import shutil
+import signal
+import socket
+import subprocess
 import sys
+import threading
+import time
 
 FORBIDDEN = ("/run/user", "/var/run/docker.sock", "/run/docker.sock", "/dev/fuse")
 
@@ -104,37 +125,218 @@ def options(bwrap, folder, steps, env, tmp_size):
     return o
 
 
+
+
+# ------------------------------------------------------------------ the lease (design S5)
+class Lease:
+    """`sandbox holds folder`: an exclusive flock on <dir>/<folder id>.lease, taken before the
+    sandbox starts and given up when it has ended. The file names the holder (launcher pid, host,
+    start time, the sandbox's supervisor pid), so a second launcher is refused naming it.
+
+    The lock belongs to the open file, so the kernel drops it when the last descriptor of it is
+    closed: by release() at a normal exit, on SIGTERM/SIGHUP and on an exception; when the
+    launcher is killed outright, the descriptor closes with the launcher and with the sandbox's
+    supervisor (forked from the launcher, it inherits it), which tears the sandbox down when it sees
+    the launcher gone. The file is never removed (a waiter holding the old inode and a newcomer
+    creating a new one would both get a lock); an empty or unlocked file is a free lease."""
+
+    def __init__(self, directory, folder_id):
+        self.path = os.path.join(directory, folder_id + ".lease")
+        self.folder_id = folder_id
+        self.fd = -1
+        self.record = {}
+
+    def acquire(self):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = os.pread(fd, 4096, 0).decode(errors="replace").strip()
+            os.close(fd)
+            try:
+                h = json.loads(holder)
+                who = "launcher pid %s on %s since %s (sandbox supervisor pid %s)" % (
+                    h.get("pid"), h.get("host"), h.get("started"), h.get("supervisor"))
+            except ValueError:
+                who = "a launcher that has not written its record yet (%r)" % holder[:200]
+            raise SystemExit("agent_sandbox: folder %s is held by %s; lease %s. One sandbox per folder: "
+                             "refusing a second one" % (self.folder_id, who, self.path))
+        self.fd = fd
+        self.record = {"folder": self.folder_id, "pid": os.getpid(), "host": socket.gethostname(),
+                       "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "supervisor": None}
+        self._write()
+
+    def _write(self):
+        data = (json.dumps(self.record) + "\n").encode()
+        os.ftruncate(self.fd, 0)
+        os.pwrite(self.fd, data, 0)
+
+    def set_supervisor(self, pid):
+        self.record["supervisor"] = pid
+        self._write()
+
+    def release(self):
+        if self.fd < 0:
+            return
+        os.ftruncate(self.fd, 0)
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+        self.fd = -1
+
+
+def default_lease_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "overlayfs-pipeline-agent", "leases")
+
+
+# ------------------------------------------------------------------ the folder, from the service
+def service(client, *args):
+    """Run `CLIENT folder ARGS` (the folder JSON API) and parse its one JSON object."""
+    p = subprocess.run([client, "folder"] + list(args), capture_output=True, text=True)
+    if p.returncode != 0:
+        raise SystemExit("agent_sandbox: `%s folder %s` failed (exit %d): %s" % (
+            client, " ".join(args), p.returncode, p.stderr.strip()[-2000:]))
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise SystemExit("agent_sandbox: `%s folder %s` printed no JSON: %r" % (client, " ".join(args), p.stdout[-500:]))
+
+
+def find_folder(client, folder_id):
+    for f in service(client, "ls", "--json").get("folders") or []:
+        if f.get("id") == folder_id:
+            return f
+    return None
+
+
+def create_folder(client, project, name, base):
+    args = ["create", "--project", project, "--json"]
+    if name:
+        args += ["--name", name]
+    if base:
+        args += ["--base", base]
+    return service(client, *args)
+
+
+def agent_shell():
+    """The agent's login shell; /bin/sh when it has none that runs commands (nologin, false)."""
+    shell = pwd.getpwuid(os.getuid()).pw_shell or ""
+    if os.path.basename(shell) in ("", "nologin", "false") or not os.access(shell, os.X_OK):
+        return ["/bin/sh"]
+    return [shell]
+
+
+# ------------------------------------------------------------------ run
+# SIGINT is not one: a Ctrl-C at the terminal reaches the launcher and the sandbox's foreground job
+# alike, and belongs to the job; the launcher only does not die of it.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def run_sandbox(bwrap, command, opts, lease):
+    """Spawn the sandbox, wait for it, and give the lease up however the launcher ends. A stop
+    signal terminates the sandbox's supervisor (the PID namespace takes everything inside with it);
+    the exit status is then 128 + the signal."""
+    stopped = []
+    sb = None
+
+    def stop(signum, _frame):
+        stopped.append(signum)
+        if sb is not None:
+            sb.terminate()
+
+    old = {s: signal.signal(s, stop) for s in STOP_SIGNALS}
+    old[signal.SIGINT] = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        sb = bwrap.spawn(command, opts)
+        lease.set_supervisor(sb.pid)
+        if stopped:
+            sb.terminate()
+        # The wait runs in a thread so the main thread stays in Python code that a signal handler
+        # can interrupt (a C-level wait would retry EINTR and never return to the handler).
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(sb.wait()), daemon=True)
+        waiter.start()
+        while waiter.is_alive():
+            waiter.join(1.0)
+        status = result[0] if result else 1
+        return 128 + stopped[0] if stopped else status
+    finally:
+        if sb is not None and sb.poll() is None:
+            sb.kill()
+            sb.wait()
+        lease.release()
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
 def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    a.add_argument("--folder", required=True, help="the folder's JSON (folder create --json); - for stdin")
-    a.add_argument("--client", help="the build-snapshotter binary, bound read-only at /opt/agent/bs")
+    src = a.add_mutually_exclusive_group(required=True)
+    src.add_argument("--project", help="ask the service for a folder of project P (folder create/ls)")
+    src.add_argument("--folder", help="a folder's JSON (folder create --json, or one entry of folder ls --json); - for stdin")
+    a.add_argument("--name", help="the folder's id: launched again if it exists, created otherwise")
+    a.add_argument("--base", help="base revision when the folder is created (a revision of the repository in the current directory)")
+    a.add_argument("--release", action="store_true", help="`folder release` the folder after the sandbox ends")
+    a.add_argument("--client", default=shutil.which("build-snapshotter") or "build-snapshotter",
+                   help="the build-snapshotter client: runs the folder API and is bound read-only at /opt/agent/bs")
+    a.add_argument("--lease-dir", default=default_lease_dir(), help="where leases live (default: %(default)s)")
     a.add_argument("--tmp-size", type=int, default=1 << 30, help="bytes of the sandbox's /tmp (default 1 GiB)")
     a.add_argument("--env", action="append", default=[], help="K=V for the command (after clearenv)")
     a.add_argument("--control", default=os.environ.get("BUILD_SNAPSHOTTER_CONTROL", "/run/overlayfs-pipeline/control.sock"),
                    help="the control socket, refused as a bind")
     a.add_argument("--bwrap-python", default=os.environ.get("BWRAP_PYTHON", "/usr/lib/bwrap/python"),
-                   help="directory of the bwrap module")
-    a.add_argument("--print", action="store_true", help="print the plan as JSON and exit")
-    a.add_argument("command", nargs=argparse.REMAINDER)
+                   help="directory holding the bwrap module")
+    a.add_argument("--print", action="store_true", help="print the plan as JSON and exit (no lease, no sandbox)")
+    a.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD...: what to run (default: the agent's shell)")
     o = a.parse_args(argv)
     command = o.command[1:] if o.command[:1] == ["--"] else o.command
-    folder = json.load(sys.stdin if o.folder == "-" else open(o.folder))
-    steps = plan(folder, o.client)
-    check_plan(steps, o.control, os.environ.get("HOME"))
-    if o.print:
-        print(json.dumps({"steps": steps, "tmp_size": o.tmp_size, "network": "unshared"}, indent=1))
-        return 0
-    if not command:
-        a.error("no command (after --)")
-    sys.path.insert(0, o.bwrap_python)
-    import bwrap  # noqa: E402
-    env = {"PATH": "/opt/agent:/usr/bin", "HOME": "/tmp", "BUILD_SNAPSHOTTER_AGENT": "/run/agent.sock",
-           "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8"}
-    for kv in o.env:
-        k, v = kv.split("=", 1)
-        env[k] = v
-    sb = bwrap.spawn(command, options(bwrap, folder, steps, env, o.tmp_size))
-    return sb.wait()
+    if o.folder and (o.name or o.base):
+        a.error("--name and --base go with --project")
+
+    lease = None
+    if o.folder:
+        folder = json.load(sys.stdin if o.folder == "-" else open(o.folder))
+    elif o.name:
+        # The lease first: two launchers of one name never both create or both run.
+        if not o.print:
+            lease = Lease(o.lease_dir, o.name)
+            lease.acquire()
+        folder = find_folder(o.client, o.name)
+        if folder is None:
+            folder = create_folder(o.client, o.project, o.name, o.base)
+        elif folder.get("project") != o.project:
+            raise SystemExit("agent_sandbox: folder %s belongs to project %s, not %s" % (o.name, folder.get("project"), o.project))
+        elif o.base:
+            print("agent_sandbox: folder %s exists (base %s); --base applies only when it is created" % (o.name, folder.get("base")), file=sys.stderr)
+    else:
+        folder = create_folder(o.client, o.project, None, o.base)
+    try:
+        steps = plan(folder, o.client if os.path.exists(o.client) else None)
+        check_plan(steps, o.control, os.environ.get("HOME"))
+        if o.print:
+            print(json.dumps({"folder": folder["id"], "steps": steps, "tmp_size": o.tmp_size, "network": "unshared"}, indent=1))
+            return 0
+        if lease is None:
+            lease = Lease(o.lease_dir, folder["id"])
+            lease.acquire()
+        sys.path.insert(0, o.bwrap_python)
+        import bwrap  # noqa: E402
+        env = {"PATH": "/opt/agent:/usr/bin", "HOME": "/tmp", "BUILD_SNAPSHOTTER_AGENT": "/run/agent.sock",
+               "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8"}
+        for kv in o.env:
+            k, v = kv.split("=", 1)
+            env[k] = v
+        status = run_sandbox(bwrap, command or agent_shell(), options(bwrap, folder, steps, env, o.tmp_size), lease)
+    finally:
+        if lease is not None:
+            lease.release()
+    if o.release:
+        p = subprocess.run([o.client, "folder", "release", folder["id"]], capture_output=True, text=True)
+        if p.returncode != 0:
+            print("agent_sandbox: folder release %s failed (exit %d): %s" % (folder["id"], p.returncode, p.stderr.strip()[-1000:]), file=sys.stderr)
+            return status or p.returncode
+    return status
 
 
 if __name__ == "__main__":
