@@ -9476,7 +9476,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-fuse-selftest': 'review_r4_client_settle_kills',
                 'client-stray': 'review_r4_client_settle_kills',
                 'client-recover': 'review_r4_client_settle_kills',
-                'daemon-archive': 'r4_archive_kill_points'}
+                'daemon-archive': 'r4_archive_kill_points',
+                'client-restore': 'r4_none_restore_kill_points'}
 
 
 def journal_points():
@@ -12427,6 +12428,49 @@ def r4_none_drop_lockfile_rerun(tmp):
         left = sorted(p.name for p in lock.parent.glob('*-k.lock*'))
         assert not left and not (f.uppers / 'k').exists() and 'k' not in {e['name'] for e in f.chain('list')}, left
         print('PASS: settle finished the remove; its rerun of op_unregister removed the .busy a killed drop_lockfile left', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_restore_kill_points(tmp):
+    """R4 (slice r4-none): `worktree restore` from the shadow after a store loss, SIGKILLed at every point of its client-restore family, ends after only the automatic passes in one state: before the worktree was created rolled back (no worktree, no record; a restore then works), after it rolled forward (the shadow's files, deletions and HEAD in place, no record); the shadow ref is never replaced by a half-restored view (take_shadow skips while the record exists)."""
+    assert kill_points('client-restore') == list(_wtmod().CLIENT_KILL_POINTS['restore']), kill_points('client-restore')
+    f = WorktreeFixture(tmp)
+    try:
+        points = kill_points('client-restore')
+        names = [f'rs{i}' for i in range(len(points))]
+        heads = {}
+        for n in names:
+            f.wt('create', n)
+            w = f.path(n)
+            (w / 'top.txt').write_text(f'edited {n}\n')
+            (w / 'untracked.txt').write_text('untracked\n')
+            (w / 'vendor/lib/x.c').unlink()
+            heads[n] = f.git(w, 'rev-parse', 'HEAD')
+            f.wt('shadow', n)
+        private = _private(f)
+        shadows = {n: f.git(private, 'rev-parse', f'refs/overlayfs-pipeline/shadow/{os.getuid()}/{n}') for n in names}
+        _after_store_loss(f)
+        for n, point in zip(names, points):
+            w = f.path(n)
+            r4_killed(f.wt('restore', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            assert (f.uppers / f'{n}.restoring.json').exists(), point
+            if point != 'restore-journaled':
+                assert 'skipped' in json.loads(f.wt('shadow', n).stdout.splitlines()[-1]), point
+            passes = r4_auto_passes(f)
+            assert not (f.uppers / f'{n}.restoring.json').exists(), (point, passes)
+            assert f.git(private, 'rev-parse', f'refs/overlayfs-pipeline/shadow/{os.getuid()}/{n}') == shadows[n], point
+            if point == 'restore-journaled':
+                assert not (f.uppers / n).exists(), (point, passes)
+                f.wt('restore', n)
+                state = 'rolled back, then restored'
+            else:
+                state = 'rolled forward'
+            assert (w / 'top.txt').read_text() == f'edited {n}\n' and (w / 'untracked.txt').read_text() == 'untracked\n', point
+            assert not (w / 'vendor/lib/x.c').exists() and f.git(w, 'rev-parse', 'HEAD') == heads[n], point
+            assert f.status(n)['health'] == 'ok', point
+            print(f'PASS: restore killed at {point}: {state} by the automatic passes; the shadow ref unchanged', flush=True)
     finally:
         f.finish()
 

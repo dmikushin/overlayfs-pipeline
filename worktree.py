@@ -507,6 +507,7 @@ CLIENT_KILL_POINTS = {
     'fuse-selftest': ('fuse-selftest-mounted',),
     'stray': ('stray-moved',),
     'recover': ('recover-unregistered', 'recover-ensured'),
+    'restore': ('restore-journaled', 'restore-created', 'restore-partial'),
 }
 
 
@@ -4404,6 +4405,8 @@ class Client:
         m = self.meta(name)
         if m is None:
             raise WtError(f'no worktree {name}')
+        if os.path.exists(self.op_journal(name, 'restoring')):
+            return {'name': name, 'shadow': None, 'skipped': 'a restore from the shadow is unfinished; settle finishes it first'}
         wt = self.wt_path(name)
         state = self.mount_state(wt)
         if state != 'mounted':
@@ -4526,8 +4529,28 @@ class Client:
                     os.rmdir(path)  # the bare mountpoint the loss left
         info = hdr['trailers']
         base = info['Shadow-Base']
-        modes = json.loads(info.get('Shadow-Modes') or '{}')
+        # R4 (slice r4-none): journaled before the worktree is created. A
+        # kill before create finished ends rolled back (settle undoes the
+        # create, then drops this record; the shadow stays in the service); a
+        # kill after it ends rolled forward (settle_restore writes the shadow
+        # again, every step a re-do). take_shadow refuses while it exists, so
+        # a half-restored view never replaces the shadow.
+        journal = self.op_journal(name, 'restoring')
+        write_json(journal, {'name': name, 'shadow': hdr['commit'], 'pid': os.getpid()})
+        kill_at('restore-journaled')
         wt, _, _ = self.create(name, base)
+        kill_at('restore-created')
+        rec = self.apply_shadow(name, wt, hdr, recs)
+        os.unlink(journal)
+        return rec
+
+    def apply_shadow(self, name, wt, hdr, recs):
+        """Write the shadow HDR, RECS (shadowget) into the fresh view WT of
+        NAME, then HEAD and the index; every step a re-do (settle_restore
+        reruns it after a kill)."""
+        info = hdr['trailers']
+        base = info['Shadow-Base']
+        modes = json.loads(info.get('Shadow-Modes') or '{}')
         written = removed = 0
         index = []
         for r in recs[1:]:
@@ -4560,6 +4583,8 @@ class Client:
                     fh.write(blob)
                 os.chmod(full, int(modes[path], 8) if path in modes else 0o755 if mode == '100755' else 0o644)
             written += 1
+            if written == 1:
+                kill_at('restore-partial')
         head = info.get('Shadow-Head', '')
         head_restored = bool(head) and \
             subprocess.run(['git', '-C', wt, 'cat-file', '-e', head + '^{commit}'], capture_output=True).returncode == 0
@@ -5678,7 +5703,7 @@ class Client:
             self.reserve.fill()
         return done
 
-    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move')
+    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring')
 
     def unsettled(self):
         """Names with a record of an operation a crash may have interrupted:
@@ -5848,6 +5873,11 @@ class Client:
             j = self.read_op(name, 'stray-move')
             if j is not None:
                 out.append(self.settle_stray(name, j))
+            j = self.read_op(name, 'restoring')
+            # Not the restore of this process: it creates the worktree with
+            # its record written, and create settles the name first.
+            if j is not None and j.get('pid') != os.getpid():
+                out.append(self.settle_restore(name, j))
             if os.path.exists(self.journal_path(name)):
                 j = self.journal(name)
                 if j['phase'] not in ('committed', 'rolled-back', 'unimported'):
@@ -5858,6 +5888,23 @@ class Client:
         finally:
             self.name_unlock(name)
         return out
+
+    def settle_restore(self, name, j):
+        """A restore from the shadow a crash interrupted (after the create
+        record was settled, so the worktree is complete or gone): without
+        the worktree it is dropped (rolled back; the shadow is still in the
+        service), with it the shadow is written again (rolled forward)."""
+        journal = self.op_journal(name, 'restoring')
+        if self.meta(name) is None:
+            os.unlink(journal)
+            return 'restore rolled back (the worktree was not created)'
+        recs = self.svc('shadowget', name=name)
+        if recs[0].get('commit') != j['shadow']:
+            raise WtError(f'{name}: the shadow is now {recs[0].get("commit")}, not the {j["shadow"]} the interrupted '
+                          f'restore wrote; {journal} is left for the operator')
+        self.apply_shadow(name, self.wt_path(name), recs[0], recs)
+        os.unlink(journal)
+        return f'restore finished from shadow {j["shadow"][:12]}'
 
     def read_op(self, name, op):
         p = self.op_journal(name, op)
@@ -6512,6 +6559,13 @@ class Client:
         (restored_from): with the upper gone (a store loss), the worktree is
         recreated from its shadow (R8; refused without one); with the upper
         there, its git registration is rebuilt from its engine refs."""
+        if os.path.exists(self.op_journal(name, 'restoring')):
+            # A restore from the shadow a crash interrupted: finished or
+            # dropped first (R4, slice r4-none).
+            settled = self.settle_name(name)
+            if self.meta(name) is not None:
+                return {'name': name, 'worktree': self.wt_path(name), 'settled': settled,
+                        'restored_from': 'shadow (an interrupted restore, finished now)'}
         if self.meta(name) is None and not os.path.exists(self.upper_dir(name)):
             return self.restore_from_shadow(name)
         rec = self.restore_from_engine_refs(name, at=at)

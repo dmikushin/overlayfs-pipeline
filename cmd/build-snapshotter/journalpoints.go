@@ -164,4 +164,6 @@ var clientKillPoints = []struct {
 	{"fuse-selftest", []string{"worktree.py:Client.fuse_selftest"}, []string{"fuse-selftest-mounted"}},
 	{"stray", []string{"worktree.py:Client.clear_mountpoint"}, []string{"stray-moved"}},
 	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
+	{"restore", []string{"worktree.py:Client.restore_from_shadow"}, []string{"restore-journaled", "restore-created"}},
+	{"restore", []string{"worktree.py:Client.apply_shadow"}, []string{"restore-partial"}},
 }
