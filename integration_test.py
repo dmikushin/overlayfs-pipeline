@@ -6629,7 +6629,9 @@ def review2_fifo_xattr_mtime_links(tmp):
         # hard link exist only in the upper, so they must be copied anyway.
         os.setxattr(m1 / 'a/b/f7.cpp', 'user.review', b'tracked')
         os.link(m1 / 'a/b/f8.cpp', m1 / 'f8_link.cpp')
-        # Older than any layer: only the hard link (not the mtime pin) makes f8.cpp come from the upper.
+        # The base's mode and older than any layer: only the hard link (not
+        # a mode change or the mtime pin) makes f8.cpp come from the upper.
+        os.chmod(m1 / 'a/b/f8.cpp', 0o644)
         os.utime(m1 / 'a/b/f8.cpp', (1, 1))
         os.utime(m1 / 'a/b/f3.cpp', (1, 1))           # tracked, unchanged, older than any layer
         os.utime(m1 / 'u.txt', ns=(1764000000123456789, 1764000000123456789))
