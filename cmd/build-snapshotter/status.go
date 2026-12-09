@@ -112,6 +112,13 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		}
 		if st.Space != nil {
 			facts["space"] = st.Space
+			// The daemon's own memory ceiling (memory.max of its leaf
+			// <service>/daemon, service_memory_max_bytes) and its usage,
+			// as the sampler read them.
+			if limit, ok := st.Space["daemon_memory_max"]; ok {
+				facts["memory_limit_bytes"] = limit
+				facts["memory_current_bytes"] = st.Space["daemon_memory_current"]
+			}
 		}
 		if st.AuditDrops != nil {
 			facts["audit_records_dropped"] = *st.AuditDrops
