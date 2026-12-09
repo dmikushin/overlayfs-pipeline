@@ -4290,6 +4290,7 @@ def review_s1_path_claims(tmp):
     file = f.tmp / 'p-cache.yml'
     file.write_text(project_yml('p', f.warm, f'  caches:\n    cc: {cache_a}\n'))
     good(f.d.client('up', '-f', str(file)))
+    (cache_a / 'mine').write_text('kept\n')  # p's cache content, which no refused claim below may take or clobber
     src = f.source('other')
     cases = {
         'same cache': (f.tmp / 'warm-o1', f'  caches:\n    cc: {cache_a}\n'),
@@ -4304,7 +4305,10 @@ def review_s1_path_claims(tmp):
         yml.write_text(project_yml(f'o{i}', path, extra))
         r = f.d.client('up', '-f', str(yml), '--source', str(src))
         assert r.returncode == 2 and 'project p' in r.stderr, (what, r.returncode, r.stderr[-300:])
-    f.exec_out(f'echo kept > {cache_a}/mine')
+    # p still owns its cache: its exec gets cache_a with p's content and can write it. An exec's cache writes go to a
+    # private upper (S4, 4cfe728: only `up` writes the shared volume), so the host copy stays as it was.
+    out = f.exec_out(f'cat {cache_a}/mine > "$OVERLAY_LAND_OUT/seen"; echo mine >> {cache_a}/mine; cat {cache_a}/mine > "$OVERLAY_LAND_OUT/wrote"')
+    assert (out / 'seen').read_text() == 'kept\n' and (out / 'wrote').read_text() == 'kept\nmine\n', ((out / 'seen').read_text(), (out / 'wrote').read_text())
     assert (cache_a / 'mine').read_text() == 'kept\n'
     # Two concurrent ups of new projects claiming the same cache, both held after checking: exactly one wins.
     (f.tmp / 'claim-checked.release').unlink()
@@ -16497,7 +16501,10 @@ def spaceloop_job_bound(tmp):
     """B3 (a): an exec runs in its own cgroup with memory.max = Q x reservation; writing past it ends the exec with
     "exceeded its memory limit N" and is counted, and the filesystem does not fill. The next reservation is what the
     killed job wrote, but never more than landing.max_reservation_bytes (nor 25 % of MemTotal)."""
-    fs = SmallFS(tmp, '600m')
+    # 800m: the killed job's measured write volume is the next reservation, booked 2x. Since the build path is mounted
+    # by the fork inside the job (forkmount.go, 4a996e9) a killed job measures up to its whole memory.max (measured
+    # 255-258 MB of 268 MB, against 174-186 MB under the kernel overlay), and 2 x that plus E and LOW does not fit 600m.
+    fs = SmallFS(tmp, '800m')
     try:
         f = project_fixture(fs.path, maintenance_every=1000, default_reservation_bytes=128 << 20)
         before = fs.free()
