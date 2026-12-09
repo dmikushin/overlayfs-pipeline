@@ -107,7 +107,7 @@ MUTANTS = {
     # Round 12.
     'waitdelay_is_failure': ('project.go', '\tif errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {', '\tif false {', ['review_r12_1_orphaned_pipe']),
     'decisive_not_resent': ('ops.go', '\t\t\tfor _, line := range w.decisive {\n\t\t\t\t_, _ = w.out.Write(line)\n\t\t\t}', '\t\t\t_ = w.decisive', ['review_r12_2_outcome_lines']),
-    'adapter_lines_not_audited': ('ops.go', '\t\t\t\tauditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))\n', '', ['review_r12_2_outcome_lines']),
+    'adapter_lines_not_audited': ('ops.go', '\t\t\tauditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))\n', '', ['review_r12_2_outcome_lines']),
     'reread_failure_ignored': ('overlay-land.sh', '                now=$(git -C "$repo" rev-parse --verify "$ref") || {', '                now=$(git -C "$repo" rev-parse --verify "$ref") || true; [[ -n x ]] || {',
                                ['review_r12_3_reread_failure']),
     'transient_update_final': ('overlay-land.sh', '                exit 78\n', '                exit 1\n', ['review_r12_5_transient_publish_failure']),
@@ -216,7 +216,7 @@ MUTANTS = {
                                ['review_z3_bounded_sweep_stamp']),
     # Round 10.
     'stderr_synchronous': ('ops.go', '\tstderr := slog.NewTextHandler(clientStderr, nil)', '\tstderr := slog.NewTextHandler(os.Stderr, nil)', ['review_z5_sweep_unread_stderr']),
-    'stderr_queue_blocks': ('ops.go', '\tcase w.queue <- bytes.Clone(p):\n\tdefault:\n\t\tw.dropped.Add(1)\n\t}', '\tcase w.queue <- bytes.Clone(p):\n\t}', ['review_z5_sweep_unread_stderr']),
+    'stderr_queue_blocks': ('ops.go', '\tcase w.queue <- seg:\n\tdefault:\n\t\tw.dropped.Add(1)\n\t}', '\tcase w.queue <- seg:\n\t}', ['review_z5_sweep_unread_stderr']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # R10
@@ -447,7 +447,7 @@ MUTANTS = {
     'p3_engine_names_ninja': ('worktree.py', "def proc_start(pid):\n", "# a ninja build tree\ndef proc_start(pid):\n", ['engine_has_no_project_identifiers']),
     # gpt on a5c8978: P1 the mark of a refused build, P2 a write racing the flush.
     'p1_mark_kept_on_refusal': ('worktree.py', "        if not getattr(self, '_marked', False):\n            return\n        self._marked = False\n", "        if not getattr(self, '_marked', False) or sys.exc_info()[0] is not None:\n            return\n        self._marked = False\n", ['review_p1_refused_build_unmarked']),
-    'p2_queue_after_close': ('ops.go', "	if w.closed {\n		w.mu.Unlock()\n		return len(p), nil\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
+    'p2_queue_after_close': ('ops.go', "	if w.closed {\n		return\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
     'p3_limit_unnamed': ('worktree.py', "        if 'too many FUSE filesystems mounted' in tail:", "        if False:", ['review_p3_fuse_mount_limit']),
     # Slice R7: R3a/R3b.
     'r3a_check_only_mounted': ('worktree.py', "        if state != 'mounted' and not discard and os.path.isdir(os.path.join(upper, 'upper')):", "        if False:", ['review_r3_remove_unmounted']),
