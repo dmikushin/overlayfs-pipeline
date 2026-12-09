@@ -245,10 +245,8 @@ def check_name(name):
 
 def run_git(repo, *args, check=True, input=None, env=None):
     p = subprocess.run(['git', '-C', repo, *args], capture_output=True, text=True, input=input, env=env)
-    if p.returncode:
-        if check:
-            raise WtError(f'git -C {repo} {" ".join(args)} failed ({p.returncode}): {p.stderr.strip()}')
-        return None
+    if check and p.returncode:
+        raise WtError(f'git -C {repo} {" ".join(args)} failed ({p.returncode}): {p.stderr.strip()}')
     return p.stdout
 
 
@@ -2930,8 +2928,8 @@ class Client:
                 raise WtError('no project: pass --project P or set $OVERLAYFS_PIPELINE_PROJECT')
             repo = args.repo or os.getcwd()
             common = run_git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
-            if common is None or not common.strip():
-                # run_git(check=False) returns None on failure: name both
+            if not common.strip():
+                # A failed rev-parse prints nothing on stdout: name both
                 # missing things instead of surfacing git's own error.
                 raise WtError(f'no git repository at {repo}: worktree commands take --repo DIR or run from inside '
                               f'the project repository (git rev-parse --git-common-dir failed there)')
