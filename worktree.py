@@ -3417,16 +3417,30 @@ class Client:
             lines = [l.split() for l in f]
         return next((l[2] for l in reversed(lines) if l[4] == wt), None)  # the topmost mount at WT
 
-    def in_use(self, wt, upper_dir=None, dev=None):
+    def in_use(self, wt, upper_dir=None, dev=None, grace=0.0):
         """What uses the worktree WT (or holds files under UPPER_DIR) in any
         mount namespace, its FUSE daemon excepted: worktree_holders, with the
-        daemon's busy lock when the mount has one (mounted with lockfile)."""
+        daemon's busy lock when the mount has one (mounted with lockfile).
+        GRACE seconds: a holder that is gone again by the end of the grace is
+        not reported -- the detached `git maintenance run --auto` child of a
+        commit inside the mount is such a holder (its cwd is the mount for
+        the ~0.5 s it runs a repack); the unmount retry in unmount_retrying
+        covers the EBUSY it causes, and the pre-detach check must not refuse
+        a removal for it."""
         if dev is None:
             dev = self.mount_of(wt)
         daemon = self.daemon_of(wt)
-        return worktree_holders.holders(wt, upper_dir, dev, exclude=[daemon],
-                                        lockfile=self.lockfile_for(upper_dir) if upper_dir else None,
-                                        mode=self.busy_mode(daemon))
+        held = worktree_holders.holders(wt, upper_dir, dev, exclude=[daemon],
+                                       lockfile=self.lockfile_for(upper_dir) if upper_dir else None,
+                                       mode=self.busy_mode(daemon))
+        if held and grace > 0:
+            deadline = time.monotonic() + grace
+            while held and time.monotonic() < deadline:
+                time.sleep(0.05)
+                held = worktree_holders.holders(wt, upper_dir, dev, exclude=[daemon],
+                                               lockfile=self.lockfile_for(upper_dir) if upper_dir else None,
+                                               mode=self.busy_mode(daemon))
+        return held
 
     def unmount_retrying(self, wt, upper_dir=None, dev=None):
         """Plain (not lazy) unmount of WT, retried on EBUSY for a bounded short
@@ -4085,8 +4099,12 @@ class Client:
         if state == 'mounted':
             # Red-team 3/4: in use in any mount namespace -- the fork's busy
             # lock (open handles) or the /proc scan (cwd, root, fds), the one
-            # check of worktree_holders (slice holders).
-            held = self.in_use(wt, upper, dev)
+            # check of worktree_holders (slice holders). The pre-detach check
+            # gives the detached git maintenance child of a commit just made
+            # (cwd in the mount for ~0.5 s on a repack) a grace of 1 s: the
+            # unmount retry covers the EBUSY it causes, and it must not refuse
+            # the removal (slice unmount).
+            held = self.in_use(wt, upper, dev, grace=1.0)
             if held:
                 raise Refusal(f'{wt} is in use by {", ".join(held)}; leave it first (nothing was removed)')
         # R4: the decision is recorded before the first destructive step;
@@ -5443,7 +5461,10 @@ class Client:
         test_barrier(name, 'plan')  # test hook: work may appear after the plan
         was_mounted = self.mount_state(wt) != 'absent'
         dev = self.mount_of(wt)
-        held = self.in_use(wt, upper_dir, dev)
+        # The freeze check gives the detached git maintenance child of a
+        # commit just made (cwd in the mount for ~0.5 s on a repack) a grace
+        # of 1 s, as remove's pre-detach check does (slice unmount).
+        held = self.in_use(wt, upper_dir, dev, grace=1.0)
         if held:
             raise WtError(f'not removed: in use by {", ".join(held)}')
         if was_mounted:
