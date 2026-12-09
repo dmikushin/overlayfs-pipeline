@@ -5631,7 +5631,7 @@ def unmount_after_commit(tmp):
         # still exiting).
         for j in range(8000):
             subprocess.run(['git', '-C', str(f.user), 'hash-object', '-w', '--stdin'],
-                           input=f'obj{j}', env=f.genv, check=True, cwd='/',
+                           input=f'obj{j}'.encode(), env=f.genv, check=True, cwd='/',
                            stdout=subprocess.DEVNULL)
         for i in range(20):
             name = f'u{i:02d}'
