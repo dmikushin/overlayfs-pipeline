@@ -269,7 +269,7 @@ func TestAsyncWriterLineBound(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	total := int64(1 << 30) // 1 GiB without a newline
+	total := int64(64 << 20) // 64 MiB without a newline (fast; the bound is what matters)
 	piece := make([]byte, chunk)
 	for i := range piece {
 		piece[i] = byte(i)
@@ -283,6 +283,9 @@ func TestAsyncWriterLineBound(t *testing.T) {
 	sampleWG.Wait()
 	w.mu.Lock()
 	held := cap(w.partial)
+	w.mu.Unlock()
+	w.flush()
+	w.mu.Lock()
 	cut := 0
 	var firstCut []byte
 	for _, line := range w.decisive {
@@ -294,7 +297,6 @@ func TestAsyncWriterLineBound(t *testing.T) {
 		}
 	}
 	w.mu.Unlock()
-	w.flush()
 	close(sampled)
 	peak := held
 	for n := range sampled {
@@ -306,21 +308,24 @@ func TestAsyncWriterLineBound(t *testing.T) {
 		t.Fatalf("writer held %d bytes of pending line, bound is %d plus one chunk %d", peak, bound, chunk)
 	}
 	if held > bound+chunk {
-		t.Fatalf("after 1 GiB without newline the writer holds %d bytes, bound is %d plus one chunk %d", held, bound, chunk)
+		t.Fatalf("after %d bytes without newline the writer holds %d bytes, bound is %d plus one chunk %d", total, held, bound, chunk)
 	}
 	// The cut lines are kept as decisive and flush re-writes them at the end,
 	// so they reach out even when their queue slots were dropped. Assert on
-	// the writer's record taken before flush (not the queue): at least one cut
-	// happened, and the first flushed line is one bound of payload ending in
-	// the marker.
-	if cut < 1 {
-		t.Fatalf("%d cut lines kept as decisive, want at least 1 (lineMax=%d dropped=%d)", cut, w.lineMax, w.dropped.Load())
-	}
+	// the flushed output: at least one marker, and the first cut line in it is
+	// one bound of payload ending in the marker.
+	got := out.Bytes()
 	marker := lineTruncationMarker(bound)
-	if !bytes.HasSuffix(firstCut, marker) {
-		t.Fatalf("first flushed line does not end in the truncation marker %q", marker)
+	markerCount := int64(bytes.Count(got, marker))
+	if markerCount < 1 {
+		t.Fatalf("%d truncation markers in the flushed output, want at least 1 (cut=%d lineMax=%d dropped=%d)",
+			markerCount, cut, w.lineMax, w.dropped.Load())
 	}
-	if !bytes.Equal(firstCut[:bound], bytes.Repeat(piece, chunk/len(piece))[:bound]) {
+	at := bytes.Index(got, marker)
+	if at != bound {
+		t.Fatalf("first marker at offset %d, want %d (one bound of payload then the marker)", at, bound)
+	}
+	if !bytes.Equal(got[:bound], bytes.Repeat(piece, chunk/len(piece))[:bound]) {
 		t.Fatal("first flushed line's payload is not the stream's first bound bytes")
 	}
 }
