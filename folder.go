@@ -50,7 +50,7 @@ import (
 
 var (
 	folderID  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
-	folderOps = regexp.MustCompile(`^(create|release|ls|rechain|status|undelete|adopt|adopt-state)$`)
+	folderOps = regexp.MustCompile(`^(create|release|ls|rechain|status|undelete|adopt|adopt-state|lease|unlease)$`)
 	// folderServiceOps: the service's own (the daemon's passes, an operator), never a client's.
 	folderServiceOps = regexp.MustCompile(`^(recover|shadow|tick)$`)
 )
@@ -124,6 +124,9 @@ type folderRecord struct {
 	// the folder's next request after its pack import.
 	Waiting        *folderWaiting `json:"waiting,omitempty"`
 	WaitingRechain *folderWaiting `json:"waiting_rechain,omitempty"`
+	// Lease: the sandbox holding the folder (folder_lease.go, amendment
+	// S5); release and the reaper leave a live lease's folder alone.
+	Lease *folderLease `json:"lease,omitempty"`
 }
 
 // folderWaiting: a job deferred to the folder's next request (ruling F8).
@@ -271,7 +274,7 @@ func folderClient(ctx context.Context, args []string) error {
 		return folderAdoptClient(ctx, args[0], args[1:])
 	}
 	if len(args) == 0 || !folderOps.MatchString(args[0]) {
-		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json]")}
+		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]")}
 	}
 	op := args[0]
 	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
@@ -279,6 +282,8 @@ func folderClient(ctx context.Context, args []string) error {
 	name := flags.String("name", "", "folder id (create; default: a generated one)")
 	base := flags.String("base", "", "base commit: a revision of the repository in the current directory (create, rechain)")
 	asJSON := flags.Bool("json", false, "print one JSON object")
+	holder := flags.Int("pid", os.Getppid(), "holder process (lease, unlease; default: the caller's parent)")
+	label := flags.String("label", "", "holder label (lease)")
 	positional := []string{}
 	rest := args[1:]
 	for len(rest) > 0 {
@@ -303,17 +308,23 @@ func folderClient(ctx context.Context, args []string) error {
 			*name = *project + "-" + newID()[:8]
 		}
 		argv = append(argv, "-project", *project, "-id", *name)
-	case "release", "rechain", "status":
+	case "release", "rechain", "status", "lease", "unlease":
 		if len(positional) != 1 {
 			return usageError{fmt.Errorf("folder %s takes one folder id", op)}
 		}
 		argv = append(argv, "-id", positional[0])
+		if op == "lease" || op == "unlease" {
+			argv = append(argv, "-pid", strconv.Itoa(*holder))
+			if *label != "" {
+				argv = append(argv, "-label", *label)
+			}
+		}
 	case "ls":
 		if len(positional) != 0 {
 			return usageError{errors.New("folder ls takes no arguments")}
 		}
 	}
-	if *base == "" || op == "release" || op == "ls" || op == "status" {
+	if *base == "" || op == "release" || op == "lease" || op == "unlease" || op == "ls" || op == "status" {
 		if *asJSON {
 			argv = append(argv, "-json")
 		}
@@ -365,6 +376,8 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	asJSON := flags.Bool("json", false, "print one JSON object")
 	objectsFD := flags.Int("objects-fd", -1, "descriptor carrying a pack with the base's objects (create), the git state's tar (adopt)")
 	upperFD := flags.Int("upper-fd", -1, "descriptor carrying the old worktree's upper as a tar (adopt)")
+	holder := flags.Int("pid", 0, "holder process (lease, unlease)")
+	label := flags.String("label", "", "holder label (lease)")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
@@ -375,7 +388,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	if *op == "shadow" && *id == "" {
 		return usageError{errors.New("folder -op shadow needs -id")}
 	}
-	if (*op == "status" || *op == "undelete" || *op == "adopt" || *op == "adopt-state") && *id == "" {
+	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "undelete" || *op == "adopt" || *op == "adopt-state") && *id == "" {
 		return usageError{fmt.Errorf("folder -op %s needs -id", *op)}
 	}
 	cfg, err := loadConfig(*configPath)
@@ -399,6 +412,10 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return folderCreate(ctx, cfg, uid, *project, *id, *base, objects, *asJSON)
 	case "release":
 		return folderRelease(ctx, cfg, uid, *id)
+	case "lease":
+		return folderLeaseCommand(cfg, uid, *id, *holder, *label, *asJSON)
+	case "unlease":
+		return folderUnleaseCommand(cfg, uid, *id, *holder)
 	case "adopt":
 		return folderAdopt(ctx, cfg, uid, *project, *id, *objectsFD, *upperFD, *asJSON)
 	case "adopt-state":
@@ -837,6 +854,9 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if err := folderAllowed(r, uid); err != nil {
 		return err
 	}
+	if l := liveLease(cfg, r); l != nil {
+		return usageError{fmt.Errorf("folder release %s refused: it is leased by %s; the holder releases it, or the lease frees when the holder exits or stops renewing", id, l.holder())}
+	}
 	if err := stopFolderMount(cfg, r); err != nil {
 		return err
 	}
@@ -1233,6 +1253,9 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		// Ruling F8: jobs waiting for the folder's next request.
 		"waiting":         r.Waiting,
 		"waiting_rechain": r.WaitingRechain,
+		// S5: the lease (holder, liveness), A7: the sandbox's network policy.
+		"lease":   leaseView(cfg, r),
+		"sandbox": map[string]any{"network": folderSandboxNetwork(cfg, r)},
 	}
 }
 
@@ -1258,6 +1281,13 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	}
 	if w := r.WaitingRechain; w != nil {
 		fmt.Fprintf(os.Stdout, "\twaiting\trechain onto %s since %s: %s\n", w.Base, w.At, w.Reason)
+	}
+	if l := r.Lease; l != nil {
+		if why := leaseLive(l, mustLeaseIdle(cfg, r)); why != "" {
+			fmt.Fprintf(os.Stdout, "\tlease\tfree: %s: %s\n", l.holder(), why)
+		} else {
+			fmt.Fprintf(os.Stdout, "\tleased\t%s (not reaped, not released)\n", l.holder())
+		}
 	}
 	if r.Cleaned != nil {
 		fmt.Fprintf(os.Stdout, "\tcleaned\tfiles=%d\tbytes=%d\tbuild_dirs=%s\trechain=%s\n", r.Cleaned.Files, r.Cleaned.Bytes, strings.Join(r.BuildDirs, ":"), r.Cleaned.Base)

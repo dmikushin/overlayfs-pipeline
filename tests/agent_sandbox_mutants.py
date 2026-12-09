@@ -20,7 +20,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # name: (old text, new text, the check that must fail)
 MUTANTS = {
     "no_seccomp": ("    o.seccomp_fd(seccomp_fd())\n", "", "s6_seccomp_denies"),
-    "no_lease_lock": ("            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n", "            pass\n", "s6_second_launcher_refused"),
+    "no_lease_acquire": ("        lease.acquire()\n", "", "s6_second_launcher_refused"),
+    "no_lease_renewal": ("        if idle > 0:\n            self.renewer", "        if False:\n            self.renewer", "s6b_launcher_renews"),
     "network_shared": ("    o.unshare(bwrap.UNSHARE_NET)\n", "", "s6_network_default_loopback_only"),
     "pasta_maps_gateway": ('"--no-map-gw", ', "", "s6_network_allowed_by_project"),
     "no_pasta": ("        if gate is not None:\n            gate.open()\n",
@@ -33,7 +34,7 @@ MUTANTS = {
     "binds_home": ('    steps.append(("ro-bind", folder["git_store"]["source"], folder["git_store"]["target"]))\n',
                    '    steps.append(("ro-bind", folder["git_store"]["source"], folder["git_store"]["target"]))\n'
                    '    steps.append(("ro-bind", "/home", "/home"))\n', "s6_forbidden_absent"),
-    # Without release() the lock still goes with the process; what is lost is the cleared record.
+    # Without release() the lease stays recorded (free only once the launcher's pid is gone).
     "no_release_on_exit": ("    finally:\n        if lease is not None:\n            lease.release()\n", "    finally:\n        pass\n",
                            "s6_lease_released_after_exit"),
     # Without the handler SIGTERM kills the launcher at once: the supervisor still tears the sandbox

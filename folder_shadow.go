@@ -515,7 +515,13 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	hours := p.folderIdleReapHours()
 	idle := time.Since(time.Unix(0, stamp)).Hours()
 	entry["idle_hours"] = idle
-	if hours > 0 && idle >= hours {
+	if l := liveLease(cfg, r); l != nil {
+		entry["lease"] = l.holder()
+		if hours > 0 && idle >= hours {
+			entry["reap"] = "kept: leased by " + l.holder()
+			logger.Info("folder reaper: idle folder kept", "folder", id, "idle_hours", idle, "idle_reap_hours", hours, "reason", "leased by "+l.holder())
+		}
+	} else if hours > 0 && idle >= hours {
 		res, err := folderReap(ctx, cfg, r, idle, hours)
 		if err != nil {
 			return nil, err
