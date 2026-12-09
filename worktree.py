@@ -278,31 +278,15 @@ def run_bs(cmd, input=b'', text=False):
 
 
 def dir_name_alias(name, name_format):
-    """The worktree NAME whose directory is the directory NAME under the
-    project's worktree name format (e.g. w-NAME-src for w-{name}-src), or
-    None when NAME is not such a directory name. `worktree remove|recover|ls
-    DIR` accept the directory name as an alias of the worktree NAME; the
-    canonical NAME is still what the daemon validates and what every path
-    and ref is built from."""
+    """`worktree remove|recover|ls` accept the directory name (the project's
+    worktree name format, e.g. w-NAME-src) as an alias of the worktree NAME:
+    the NAME it names, or None when NAME is not such a directory name."""
     if '{name}' not in name_format:
         return None
     pre, post = name_format.split('{name}', 1)
-    if name.startswith(pre) and name.endswith(post) and len(name) > len(pre) + len(post):
-        inner = name[len(pre):len(name) - len(post)]
-        if name_problem(inner) is None:
-            return inner
+    if len(name) > len(pre) + len(post) and name.startswith(pre) and name.endswith(post):
+        return name[len(pre):len(name) - len(post)]
     return None
-
-
-def resolve_dir_alias(client, name):
-    """The canonical worktree name for remove/recover/ls NAME: the directory
-    form w-NAME-src resolves to the worktree NAME, and NAME itself is
-    accepted where the directory is meant.  The daemon still validates the
-    canonical name; a NAME that is neither refuses naming the form tried."""
-    alias = dir_name_alias(name, client.info['name'])
-    if alias is not None and name_problem(alias) is None:
-        return alias
-    return name
 
 
 def run_git(repo, *args, check=True, input=None, env=None):
@@ -3953,20 +3937,17 @@ class Client:
         """LEGACY_NAME (--legacy-name, the owner's ruling of 2026-12-08): a
         worktree an older client created under a name the rules now refuse
         stays removable, audited with the caller's pid and command line."""
-        tried = name
-        name = resolve_dir_alias(self, name)
         legacy = bool(legacy_name and name_problem(name))
         self.name_lock(name, 60, legacy=legacy)
         try:
             if legacy:
                 self.audit('legacy-name-remove', name=name, why=name_problem(name), discard=discard, pid=os.getpid(),
                            cmdline=sys.argv, ppid=os.getppid(), caller_cmdline=proc_cmdline(os.getppid()))
-            return self.remove_locked(name, discard, legacy, tried=tried)
+            return self.remove_locked(name, discard, legacy)
         finally:
             self.name_unlock(name)
 
-    def remove_locked(self, name, discard, legacy, tried=None):
-        tried = tried or name
+    def remove_locked(self, name, discard, legacy):
         wt, upper = self.wt_path(name), self.upper_dir(name)
         settled = self.settle_name(name, legacy)
         meta = self.meta(name)
@@ -3982,9 +3963,7 @@ class Client:
         if meta is None and admin is None and not os.path.lexists(wt):
             if settled:
                 return  # a removal a crash interrupted was what this asked for
-            raise WtError(f'no worktree {tried} (tried as the directory name {tried!r}, whose worktree name would '
-                          f'be {dir_name_alias(tried, self.info["name"]) or tried!r}, and as the worktree name '
-                          f'{tried!r})')
+            raise WtError(f'no worktree {name}')
         # Red-team 11: act only on the registration this engine made, in the
         # repository it recorded; another clone or a hand-made worktree at
         # the computed path is not ours to unregister or delete.
@@ -4394,7 +4373,6 @@ class Client:
         return rec
 
     def status(self, name):
-        name = resolve_dir_alias(self, name)
         m = self.meta(name) or {}
         wt = self.wt_path(name)
         rec = {'name': name, 'base': m.get('base'), 'chain': m.get('chain'), 'worktree': wt,
@@ -6158,31 +6136,19 @@ class Client:
             units.append((unit, service, timer))
         return units
 
+    @holding_name_lock(60)
     def recover(self, name):
         """Remount a worktree whose daemon died, or finish or undo an import a
         crash interrupted (from its journal).  A remount must show the same
         state: the upper is fingerprinted before and after, and git must
-        still read the worktree.  Accepts the directory name w-NAME-src as an
-        alias of NAME (the daemon still validates the canonical NAME)."""
-        tried = name
-        name = resolve_dir_alias(self, name)
-        self.name_lock(name, 60)
-        try:
-            return self.recover_locked(name, tried)
-        finally:
-            self.name_unlock(name)
-
-    def recover_locked(self, name, tried=None):
-        tried = tried if tried is not None else name
+        still read the worktree."""
         done = self.recover_import(name)
         if done is not None:
             self.audit('recover', name=name, result=done)
             return done
         m = self.meta(name)
         if m is None:
-            raise WtError(f'no worktree {tried} (tried as the directory name {tried!r}, whose worktree name would '
-                          f'be {dir_name_alias(tried, self.info["name"]) or tried!r}, and as the worktree name '
-                          f'{tried!r})')
+            raise WtError(f'no worktree {name}')
         wt = self.wt_path(name)
         state = self.mount_state(wt)
         admin, locked = self.registration(wt)
@@ -8101,18 +8067,34 @@ def client_main(argv):
                 print(f'recreated {args.name}; kept {len(c.recreated)} commits from the lost registration under '
                       f'refs/overlayfs-pipeline/lost/{args.name}/')
             print(f'worktree={wt} base={base} chain={chain["chain"]} depth={len(chain["layers"])}')
+        elif args.cmd in ('remove', 'recover', 'ls') and getattr(args, 'name', None):
+            # The directory name is an alias of NAME; the canonical NAME is
+            # what is validated and acted on, and an unknown name's refusal
+            # says which form was tried.
+            alias = dir_name_alias(args.name, c.info['name'])
+            n = check_name(alias) if alias is not None else args.name
+            form = f'{args.name!r} as the directory name of worktree {n!r}' if alias is not None \
+                else f'{args.name!r} as the worktree name'
+            try:
+                if args.cmd == 'ls' and n not in c.names():
+                    raise WtError(f'no worktree {n}')
+                if args.cmd == 'remove':
+                    c.remove(n, args.discard, args.legacy_name)
+                    print(f'removed {n}')
+                elif args.cmd == 'recover':
+                    print(f'{n}: {c.recover(n)}')
+                else:
+                    check_name(n)
+                    print(json.dumps(c.status(n), sort_keys=True))
+            except WtError as e:
+                if str(e) == f'no worktree {n}':
+                    raise WtError(f'no worktree {n} (tried {form})') from None
+                raise
         elif args.cmd == 'remove':
             c.remove(args.name, args.discard, args.legacy_name)
-            print(f'removed {resolve_dir_alias(c, args.name)}')
+            print(f'removed {args.name}')
         elif args.cmd in ('ls', 'status'):
-            if getattr(args, 'name', None):
-                names = [resolve_dir_alias(c, args.name)]
-                if name_problem(args.name) is not None and dir_name_alias(args.name, c.info['name']) is None:
-                    # Neither a valid worktree name nor a directory name: the
-                    # daemon's validation refuses it, naming the form tried.
-                    check_name(args.name)
-            else:
-                names = c.names()
+            names = [args.name] if getattr(args, 'name', None) else c.names()
             ps = c.info.get('project_state') or {}
             if args.cmd == 'ls' and ps.get('state') not in (None, 'up'):
                 # R7: the project's runtime (restoring, restoring-failed with
@@ -8121,19 +8103,6 @@ def client_main(argv):
                                   'since': ps.get('time', '')}, sort_keys=True))
             if args.cmd == 'ls':
                 only = c.registered_only()
-                if names:
-                    # `worktree ls NAME`: only that worktree's registration
-                    # lines (still under its canonical name).
-                    only = [r for r in only if r['name'] in names]
-                    known = names[0] in c.names() or any(n == names[0] for n, _, _, _ in c.lost()) or \
-                        names[0] in {e['name'] for e in c.info.get('worktrees_lost') or []} or \
-                        any(e['name'] == names[0] for e in c.svc('list') if e['uid'] == os.getuid())
-                    if args.name and not known:
-                        raise WtError(f'no worktree {args.name} (tried as the directory name {args.name!r}, whose '
-                                      f'worktree name would be {dir_name_alias(args.name, c.info["name"]) or args.name!r}, '
-                                      f'and as the worktree name {args.name!r}); `worktree ls` without a name lists '
-                                      f'every worktree')
-                # (refusal above names both forms tried)
                 for rec in only:
                     print(json.dumps(rec, sort_keys=True))
                 shown = {r['name'] for r in only}
@@ -8200,13 +8169,8 @@ def client_main(argv):
                     print(json.dumps({'name': n, 'error': str(e)}, sort_keys=True), flush=True)
             return 1 if failed else 0
         elif args.cmd == 'recover':
-            if args.name:
-                # Resolve the alias before recover's own resolution, so the
-                # refusal for an unknown name names the form that was tried.
-                print(f'{resolve_dir_alias(c, args.name)}: {c.recover(args.name)}')
-            else:
-                for n in sorted(set(c.names()) | set(c.import_names())):
-                    print(f'{n}: {c.recover(n)}')
+            for n in ([args.name] if args.name else sorted(set(c.names()) | set(c.import_names()))):
+                print(f'{n}: {c.recover(n)}')
         elif args.cmd == 'remount':
             if bool(args.all) == bool(args.name):
                 raise WtError('remount takes either NAME or --all')

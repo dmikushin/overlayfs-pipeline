@@ -923,6 +923,12 @@ MUTANTS = {
     'uppercap_lone_entry_refused': ('third_party/fuse-overlayfs/src/overlay.rs', "k.fixed_bytes() + plan.size <= max || k.fixed_count() == 0;", "k.fixed_bytes() + plan.size <= max;", ['uppercap_two_budgets']),
     'uppercap_no_trash_empty': ('worktree.py', "        for stamp in sorted(os.listdir(top)) if os.path.isdir(top) else []:\n            self.drop_trash_entry(top, stamp)\n", "", ['uppercap_two_budgets']),
     'uppercap_trash_full_unnamed': ('worktree.py', "                    write_json(os.path.join(self.upper_dir(name), 'trash.refused'), ev)\n", "", ['uppercap_two_budgets']),
+    # Behaviour slice item 1: exec -o streams the artifacts of a failing command.
+    'b1_exec_fail_no_stream': ('overlay-land.sh', '"$@" >&2 || status=$?\n', '"$@" >&2\n', ['behaviour_exec_o_failure_streams']),
+    # Behaviour slice item 2: an unlanded parent is refused before any merge.
+    'b2_unlanded_parent_merged': ('overlay-land.sh', 'if ! git -C "$repo" merge-base --is-ancestor "$parent" "$tip"; then', 'if false; then', ['behaviour_unlanded_parent_refused']),
+    # Behaviour slice item 3: remove/recover/ls accept the directory name w-NAME-src.
+    'b3_dir_alias_not_applied': ('worktree.py', "            n = check_name(alias) if alias is not None else args.name\n", "            n = args.name\n", ['behaviour_dir_name_alias']),
 }
 
 
