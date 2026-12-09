@@ -9993,7 +9993,12 @@ def reaper_locks(tmp):
         assert rc == 0, (out[-300:], err[-300:])
         assert waited, 'the watcher ran during the reaper removal'
         wout, _ = watcher['proc'].communicate(timeout=60)
-        assert 'w2' not in wout and Client_mount_state(f.path('w2')) == 'absent' and not f.path('w2').exists(), wout
+        # The watcher's sweep_uppers (slice-r4-chain) may remove the gone w2's
+        # leftover .w2.gitstate.json record and free .w2.lock; any other entry
+        # naming w2 means the watcher acted on the worktree.
+        acted = [l for l in wout.splitlines() if 'w2' in l and not (json.loads(l).get('action') == 'sweep'
+                 and json.loads(l).get('swept') in ('.w2.gitstate.json', '.w2.lock'))]
+        assert not acted and Client_mount_state(f.path('w2')) == 'absent' and not f.path('w2').exists(), wout
         done = {e['name']: e for e in (json.loads(l) for l in out.splitlines())}
         assert done['w2'].get('result') == 'removed', done['w2']
         print('PASS: W2: the watcher waits for the reaper and does not remount the worktree it removed', flush=True)
