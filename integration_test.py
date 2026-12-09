@@ -14963,7 +14963,16 @@ def review_r4_client_kill_points(tmp):
         f.wt('create', 'rw')
         r4_killed(f.wt('remove', 'rw', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False), 'remove-journaled')
         (f.path('rw') / 'late.txt').write_text('work after the crash\n')
-        assert r4_terminal(f, 'rw', r4_auto_passes(f)) == 'present'
+
+        def mount_id(path):
+            return [l.split()[0] for l in open('/proc/self/mountinfo') if l.split()[4] == str(path)]
+        before = mount_id(f.path('rw'))
+        passes = r4_auto_passes(f)
+        # Settle finds the work on the live mount and leaves it alone: no
+        # frozen copy, no detach and remount.
+        assert any('remove abandoned (work appeared' in p[2] for p in passes), passes
+        assert len(before) == 1 and mount_id(f.path('rw')) == before, (before, mount_id(f.path('rw')))
+        assert r4_terminal(f, 'rw', passes) == 'present'
         assert (f.path('rw') / 'late.txt').read_text() == 'work after the crash\n'
         f.wt('remove', 'rw', '--discard')
         print('PASS: remove killed at remove-journaled, work written before the passes: abandoned, the work kept', flush=True)
