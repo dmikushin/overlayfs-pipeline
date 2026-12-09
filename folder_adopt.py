@@ -173,6 +173,24 @@ def main():
         deleted_bytes += safepath.lstat(o.upper, q).st_size
         safepath.remove(o.upper, q)
         deleted_build.append(q)
+    # A build directory the agent created in the old worktree is opaque in its upper (the old lowers had
+    # none); emptied of its outputs, it would still hide the warm outputs of the folder's lowers and turn
+    # the one rebuild into a full one. An empty directory under the build directories goes, so the
+    # lowers' outputs show and only what the adopted sources (mtime = now, below) change is rebuilt.
+    build_dirs = [d for d in o.build_dirs.split(":") if d]
+    opened = []
+    for dirpath, _, _ in os.walk(o.upper, topdown=False):
+        rel = os.path.relpath(dirpath, o.upper)
+        if rel == "." or not any(rel == b or rel.startswith(b + "/") for b in build_dirs):
+            continue
+        fd = safepath.open_dir(o.upper, rel)
+        try:
+            names = os.listdir(fd)
+        finally:
+            os.close(fd)
+        if set(names) <= {safepath.OPAQUE_SENTINEL}:
+            safepath.remove(o.upper, rel)
+            opened.append(rel)
     for q in upper_files(o.upper):
         low = safepath.lower_shown(o.upper, lowers, q)
         if low is not None and safepath.same_as_lower(o.upper, q, low):
@@ -202,7 +220,7 @@ def main():
     print(json.dumps({"mode": "adopt", "worktree": s.get("worktree"), "head": head, "branch": s.get("branch") or "",
                       "index_tree": index, "work_tree": final, "written": written, "deleted": deleted,
                       "deleted_build_outputs": deleted_build, "deleted_build_bytes": deleted_bytes,
-                      "dropped_same_as_lower": dropped_same, "touched": touched, "ignored_kept": sorted(set(ignored) - set(deleted_build)),
+                      "dropped_same_as_lower": dropped_same, "touched": touched, "build_dirs_opened": opened, "ignored_kept": sorted(set(ignored) - set(deleted_build)),
                       "stash": len(s.get("stash") or []), "submodules": subs, "extracted": int(o.extracted),
                       "seconds": round(time.monotonic() - t0, 3)}, indent=1))
 
