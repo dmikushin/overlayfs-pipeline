@@ -8246,7 +8246,7 @@ def engine_has_no_project_identifiers(tmp):
 # Go sources (*.go) are allowed in the root for now; a later slice moves them
 # under cmd/, and then this rule drops them.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'overlay-land.sh', 'worktree.py', 'worktree_holders.py', 'folder_rechain.py', 'deploy', 'skills', 'tests', 'third_party'}
+                'overlay-land.sh', 'worktree.py', 'worktree_holders.py', 'folder_rechain.py', 'folder_safepath.py', 'deploy', 'skills', 'tests', 'third_party'}
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
