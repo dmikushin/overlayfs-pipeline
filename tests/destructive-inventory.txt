@@ -140,7 +140,7 @@ worktree.py:Client.recover	overwrite,unregister	journal
 worktree.py:Client.remove_frozen	overwrite,rename,rmtree,unlink,unregister	journal
 worktree.py:Client.remove_locked	overwrite,unlink,unregister	journal
 worktree.py:Client.report_lost_once	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.restore_from_engine_refs	overwrite,rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.restore_from_engine_refs	overwrite,rename	journal
 worktree.py:Client.apply_shadow	unlink	journal
 worktree.py:Client.restore_from_shadow	overwrite,unlink	journal
 worktree.py:Client.restore_one	overwrite,rename,rmtree,unlink,unregister	journal

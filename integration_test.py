@@ -9477,7 +9477,8 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-stray': 'review_r4_client_settle_kills',
                 'client-recover': 'review_r4_client_settle_kills',
                 'daemon-archive': 'r4_archive_kill_points',
-                'client-restore': 'r4_none_restore_kill_points'}
+                'client-restore': 'r4_none_restore_kill_points',
+                'client-engine-restore': 'r4_none_engine_restore_kill_points'}
 
 
 def journal_points():
@@ -12471,6 +12472,45 @@ def r4_none_restore_kill_points(tmp):
             assert not (w / 'vendor/lib/x.c').exists() and f.git(w, 'rev-parse', 'HEAD') == heads[n], point
             assert f.status(n)['health'] == 'ok', point
             print(f'PASS: restore killed at {point}: {state} by the automatic passes; the shadow ref unchanged', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_engine_restore_kill_points(tmp):
+    """R4 (slice r4-none): `worktree restore` from the engine refs (the upper there, the admin directory damaged), SIGKILLed at every point of its client-engine-restore family, is redone whole by the automatic passes (rolled forward): the registration intact and locked at the recorded HEAD, the commit only the damaged reflog knew kept as a lost ref, the meta's restored record written, no record left."""
+    assert kill_points('client-engine-restore') == list(_wtmod().CLIENT_KILL_POINTS['engine-restore']), kill_points('client-engine-restore')
+    f = WorktreeFixture(tmp)
+    try:
+        for i, point in enumerate(kill_points('client-engine-restore')):
+            n = f'er{i}'
+            f.wt('create', n)
+            w = f.path(n)
+            (w / 'c.txt').write_text(point)
+            f.git(w, 'add', 'c.txt')
+            f.git(w, 'commit', '-q', '-m', point)
+            head = f.git(w, 'rev-parse', 'HEAD')
+            f.wt('shadow', n)  # the engine refs record HEAD
+            (w / 'd.txt').write_text('after the check')
+            f.git(w, 'add', 'd.txt')
+            f.git(w, 'commit', '-q', '-m', 'after the check')
+            later = f.git(w, 'rev-parse', 'HEAD')
+            f.git(w, 'reset', '-q', '--hard', head)  # only the reflog knows LATER now
+            admin = _admin_of(w)
+            (admin / 'HEAD').write_text('garbage\n')  # damaged, still ours (gitdir names it)
+            r4_killed(f.wt('restore', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            assert (f.uppers / f'{n}.restoring-refs.json').exists(), point
+            passes = r4_auto_passes(f)
+            assert not (f.uppers / f'{n}.restoring-refs.json').exists(), (point, passes)
+            porcelain = f.git(f.user, 'worktree', 'list', '--porcelain')
+            block = next(b for b in porcelain.split('\n\n') if f'worktree {w}' in b.splitlines())
+            assert 'locked' in block and f'HEAD {head}' in block, (point, block)
+            assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/{n}/{later[:12]}') == later, point
+            assert json.loads((f.uppers / n / 'meta.json').read_text()).get('restored'), point
+            st = f.status(n)
+            assert st['health'] == 'restored-from-engine-refs' and st['mount'] == 'mounted', (point, st)  # as after an unkilled restore
+            print(f'PASS: engine-refs restore killed at {point}: redone by the automatic passes; registration locked at HEAD, '
+                  'the reflog-only commit kept', flush=True)
     finally:
         f.finish()
 

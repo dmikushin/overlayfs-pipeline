@@ -508,6 +508,7 @@ CLIENT_KILL_POINTS = {
     'stray': ('stray-moved',),
     'recover': ('recover-unregistered', 'recover-ensured'),
     'restore': ('restore-journaled', 'restore-created', 'restore-partial'),
+    'engine-restore': ('engine-restore-journaled', 'engine-restore-aside', 'engine-restore-written'),
 }
 
 
@@ -5703,7 +5704,7 @@ class Client:
             self.reserve.fill()
         return done
 
-    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring')
+    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring', 'restoring-refs')
 
     def unsettled(self):
         """Names with a record of an operation a crash may have interrupted:
@@ -5873,6 +5874,10 @@ class Client:
             j = self.read_op(name, 'stray-move')
             if j is not None:
                 out.append(self.settle_stray(name, j))
+            j = self.read_op(name, 'restoring-refs')
+            if j is not None and j.get('pid') != os.getpid():
+                self.restore_from_engine_refs(name, at=j.get('at'))
+                out.append('restore from engine refs finished')
             j = self.read_op(name, 'restoring')
             # Not the restore of this process: it creates the worktree with
             # its record written, and create settles the name first.
@@ -6595,8 +6600,16 @@ class Client:
             raise WtError(f'no worktree {name}')
         wt = self.wt_path(name)
         admin, _ = self.registration(wt)
-        if admin is not None and run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}',
-                                         check=False).strip():
+        # R4 (slice r4-none): a restore killed midway left its record; this
+        # run redoes it whole (rolled forward): the registration it may have
+        # completed is moved aside like a damaged one, and the reflogs of
+        # every aside of the recorded directory count as survived.
+        journal = self.op_journal(name, 'restoring-refs')
+        resuming = os.path.exists(journal)
+        if resuming:
+            at = self.read_op(name, 'restoring-refs').get('at', at)
+        if not resuming and admin is not None and \
+                run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}', check=False).strip():
             raise WtError(f'the git registration of {wt} ({admin}) is intact; nothing to restore')
         state, history, stamp = self.engine_read(name, strict=True, at=at)
         if not state or not NAME_RE.match(state.get('admin') or ''):
@@ -6618,7 +6631,6 @@ class Client:
                           '(it never writes an admin directory the pointer chooses)')
         if admin is not None and admin != target:
             raise WtError(f'{wt} is registered in {admin}, not in the recorded {target}; restore refused')
-        survived = []
         if os.path.lexists(target):
             try:
                 owner = open(os.path.join(target, 'gitdir')).read().strip()
@@ -6626,13 +6638,25 @@ class Client:
                 owner = None
             if owner not in (None, os.path.join(wt, '.git')):
                 raise WtError(f'{target} is the admin directory of {owner}, not of {wt}; restore refused')
+        # Every refusal is above: the record is written only for a restore
+        # that goes on.
+        write_json(journal, {'name': name, 'at': at, 'admin': target, 'pid': os.getpid()})
+        kill_at('engine-restore-journaled')
+        keep = os.path.join(common, 'overlayfs-pipeline-damaged')
+        if os.path.lexists(target):
             # Damaged and ours: kept aside, outside worktrees/ (prune would
             # delete it there); its reflog still tells what HEAD reached.
-            keep = os.path.join(common, 'overlayfs-pipeline-damaged')
             os.makedirs(keep, exist_ok=True)
             aside = os.path.join(keep, f'{os.path.basename(target)}-{time.time_ns()}')
             os.rename(target, aside)
-            survived = self.reflog_commits(os.path.join(aside, 'logs', 'HEAD'))
+            kill_at('engine-restore-aside')
+        # Every aside of this directory, a killed run's included.
+        survived = []
+        prefix = os.path.basename(target) + '-'
+        for e in sorted(os.listdir(keep)) if os.path.isdir(keep) else []:
+            if e.startswith(prefix) and e[len(prefix):].isdigit():
+                survived += self.reflog_commits(os.path.join(keep, e, 'logs', 'HEAD'))
+        survived = list(dict.fromkeys(survived))
         head = engine['HEAD']
         branch = next((leaf[len('branch/'):] for leaf in engine if leaf.startswith('branch/')), None)
         os.makedirs(target)
@@ -6642,6 +6666,7 @@ class Client:
             f.write('../..\n')
         with open(os.path.join(target, 'HEAD'), 'w') as f:
             f.write(f'ref: {branch}\n' if branch else f'{head}\n')
+        kill_at('engine-restore-written')
         branch_note = None
         if branch:
             tip = self.git('rev-parse', '--verify', '-q', f'{branch}^{{commit}}', check=False).strip()
@@ -6712,6 +6737,7 @@ class Client:
         m['restored'] = {k: rec[k] for k in ('engine_head', 'lost', 'branch_note', 'as_of')}
         m['restored']['at'] = datetime.datetime.now().isoformat(timespec='seconds')
         self.write_meta(name, m)
+        os.unlink(journal)
         self.try_sync(name, wt)
         self.audit('restore', **rec)
         return rec

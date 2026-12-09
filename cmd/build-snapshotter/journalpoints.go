@@ -166,4 +166,5 @@ var clientKillPoints = []struct {
 	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
 	{"restore", []string{"worktree.py:Client.restore_from_shadow"}, []string{"restore-journaled", "restore-created"}},
 	{"restore", []string{"worktree.py:Client.apply_shadow"}, []string{"restore-partial"}},
+	{"engine-restore", []string{"worktree.py:Client.restore_from_engine_refs"}, []string{"engine-restore-journaled", "engine-restore-aside", "engine-restore-written"}},
 }
