@@ -451,13 +451,26 @@ func lockFolder(cfg *Config, id string) (*os.File, error) {
 
 // projectFolders: the ids of the folder records of project NAME (down -purge
 // refuses while there is one).
+// projectFolders names the project's folders: those with a record and those
+// whose create (or adopt) is in flight — its journal <id>.create, the record
+// as planned, exists before the record does, so a down -purge checking only
+// records would delete the project under a running create.
 func projectFolders(cfg *Config, name string) []string {
 	var ids []string
+	seen := map[string]bool{}
 	files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
 	for _, f := range files {
 		id := strings.TrimSuffix(filepath.Base(f), ".json")
 		if r, err := loadFolder(cfg, id); err == nil && r.Project == name {
-			ids = append(ids, id)
+			ids, seen[id] = append(ids, id), true
+		}
+	}
+	creates, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.create"))
+	for _, f := range creates {
+		id := strings.TrimSuffix(filepath.Base(f), ".create")
+		var r folderRecord
+		if data, err := os.ReadFile(f); err == nil && json.Unmarshal(data, &r) == nil && r.Project == name && !seen[id] {
+			ids = append(ids, id+" (being created)")
 		}
 	}
 	return ids
@@ -625,6 +638,7 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		return err
 	}
 	killPoint("folder-create-journaled")
+	testPause("folder-create-journaled")
 	if err := os.MkdirAll(filepath.Dir(r.Store), 0700); err != nil {
 		return err
 	}

@@ -1325,6 +1325,42 @@ def b6life(e):
         json.dump({"seen": seen, "mounts": mounts, "final": final}, out, indent=1, sort_keys=True)
 
 
+def purgerace(e):
+    """Independent review signed-lists5 point 4: down -purge refused while the project had folder
+    records, but a create that had journaled (state/folders/<id>.create) and not yet written its
+    record was invisible to the check, so a purge in that window deleted the project under the
+    create and the create failed. A testhooks daemon holds the create at folder-create-journaled
+    (BUILD_SNAPSHOTTER_TEST_PAUSE); the purge runs there; the create is then released."""
+    pdir = os.path.join(e.svc, "pause")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, pdir)
+    e.stop_daemon()
+    e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_PAUSE=folder-create-journaled:" + pdir,))
+    reached = os.path.join(pdir, "folder-create-journaled.reached")
+    cmd = ["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + e.home,
+           "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, os.path.join(e.bin, "bs"),
+           "folder", "create", "--project", "p", "--json", "--name", "race"]
+    create = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/")
+    while e.root("test", "-e", reached, check_rc=False).returncode != 0:
+        if create.poll() is not None:
+            out, err = create.communicate()
+            raise SystemExit("folder_acceptance: purgerace: the create ended before its pause rc=%d: %s %s" % (create.returncode, out, err))
+        time.sleep(0.05)
+    rec = e.root("test", "-e", os.path.join(e.svc, "state", "folders", "race.json"), check_rc=False).returncode == 0
+    jr = e.root("test", "-e", os.path.join(e.svc, "state", "folders", "race.create"), check_rc=False).returncode == 0
+    check("purgerace_window", jr and not rec, "journal=%s record=%s" % (jr, rec))
+    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    e.root("touch", os.path.join(pdir, "folder-create-journaled.release"))
+    out, err = create.communicate()
+    check("purgerace_purge_refused", r.returncode != 0 and "race (being created)" in r.stderr and "nothing was purged" in r.stderr,
+          "rc=%d err=%r" % (r.returncode, r.stderr[-400:]))
+    check("purgerace_create_finishes", create.returncode == 0, "rc=%d out=%r err=%r" % (create.returncode, out[-300:], err[-800:]))
+    if create.returncode == 0:
+        r2 = e.bs("folder", "release", "race", check_rc=False)
+        r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+        check("purgerace_purge_after_release", r2.returncode == 0 and r.returncode == 0,
+              "release_rc=%d rc=%d err=%r %r" % (r2.returncode, r.returncode, r2.stderr[-300:], r.stderr[-300:]))
+
+
 def safepath(a):
     """Ruling F1/F2 (design/one-folder.md, after the independent review of folder-all2): service-side
     file operations on a folder refuse a symlink the client placed, and the rechain's lower-identical
@@ -1363,7 +1399,7 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/folder-all/acc")
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life", "purgerace"))
     # b6life: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
     a.add_argument("--picture-out", default="")
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
@@ -1401,6 +1437,8 @@ def main():
             reap(e)
         if a.only == "restorekill":
             restore_kills(e)
+        if a.only == "purgerace":
+            purgerace(e)
         if a.only == "b6life":
             b6life(e)
     finally:
