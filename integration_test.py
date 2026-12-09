@@ -5624,12 +5624,17 @@ def unmount_after_commit(tmp):
     try:
         # Force the detached auto-maintenance child of every commit inside a
         # worktree: gc.auto=1 makes git spawn `git maintenance run --auto
-        # --quiet --detach` after each commit; its cwd is the mount, and the
-        # unmount right after the commit fails EBUSY while it is still exiting
-        # (measured on this host: child alive ~0.7 s with cwd inside the
-        # mount). Set in the fixture's own repository config, not in the
-        # environment, so the worktree commits see it with default git.
+        # --quiet --detach` after each commit, and 8000 loose objects make
+        # that child do real work (repack), staying alive long enough that
+        # its cwd (the mount) makes the unmount right after the commit fail
+        # EBUSY while it is still exiting. Both are set in the fixture's own
+        # repository config / object store, not in the environment: the
+        # worktree commits see them with default git.
         subprocess.run(['git', '-C', str(f.user), 'config', 'gc.auto', '1'], env=f.genv, check=True, cwd='/')
+        grow = subprocess.Popen(['sh', '-c',
+                                 f'for i in $(seq 1 8000); do printf "obj%s" $i | git -C {f.user} hash-object -w --stdin >/dev/null; done'],
+                                env=f.genv, cwd='/')
+        assert grow.wait() == 0, 'growing the fixture repository failed'
         for i in range(20):
             name = f'u{i:02d}'
             f.wt('create', name)
