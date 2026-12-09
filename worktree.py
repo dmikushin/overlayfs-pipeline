@@ -1706,6 +1706,47 @@ class Chain:
                 continue
         return out
 
+    def drop_trash_bytes(self, name):
+        """B6 (slice b6-gaps): remove <layers>/trash-bytes/<uid>-<name>.json:
+        the worktree NAME is unregistered, its trash went with its upper."""
+        try:
+            os.remove(os.path.join(self.root, 'trash-bytes', f'{self.uid}-{name}.json'))
+        except FileNotFoundError:
+            pass
+
+    def sweep_trash_bytes(self):
+        """B6 (slice b6-gaps): the trash-bytes entries of names no longer
+        registered (a kill between the report and the unregister left them),
+        removed by every gc -apply round under the chain lock; the directory
+        goes when it is empty. A registered name's entry is never taken: its
+        owner may still report (op_trashbytes refuses an unregistered name,
+        so no live writer can recreate one)."""
+        d = os.path.join(self.root, 'trash-bytes')
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            return []
+        reg = self.registry()
+        removed = []
+        for f in sorted(entries):
+            if not f.endswith('.json'):
+                continue
+            uid, _, name = f.removesuffix('.json').partition('-')
+            if f'{uid}/{name}' in reg:
+                continue
+            try:
+                os.remove(os.path.join(d, f))
+                removed.append(f)
+            except FileNotFoundError:
+                pass
+        if removed:
+            try:
+                if not os.listdir(d):
+                    os.rmdir(d)
+            except OSError:
+                pass
+        return removed
+
     def op_ensure(self, args):
         """A chain of BASE; with -name also registered for the caller under
         the same lock, so no gc between the two can remove it, and the
@@ -1910,6 +1951,7 @@ class Chain:
             gone = reg.pop(f'{self.uid}/{args.name}', None)
             self.inuse_drop(args.name)
             write_json(os.path.join(self.root, 'registry.json'), reg, reserve=self.reserve)
+            self.drop_trash_bytes(args.name)  # B6 (slice b6-gaps): the trash accounting goes with the worktree
             lockfile = self.drop_lockfile(args.name)
         finally:
             os.close(fd)
@@ -2362,6 +2404,11 @@ class Chain:
                     aged.append(os.path.join(self.private, 'overlayfs-pipeline', 'worktrees'))
                 for t in stale_temps(aged):
                     os.remove(t)
+                # B6 (slice b6-gaps): trash-bytes entries of names no longer
+                # registered (a kill between the report and the unregister).
+                for f in self.sweep_trash_bytes():
+                    print(f'worktree service: gc: trash-bytes entry of an unregistered name removed: {f}',
+                          file=sys.stderr)
                 if self.private and os.path.isdir(os.path.dirname(self.private)):
                     base = os.path.basename(self.private) + '.tmp-'
                     for e in os.listdir(os.path.dirname(self.private)):

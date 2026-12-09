@@ -10,8 +10,9 @@
 # Derivation of every added or changed row, and what was only read: ~/scratch/overlayfs-pipeline/slices/lists/REPORT.md.
 # Classes with NO reclaim rule in the code are B6 defects and are deliberately NOT listed, so b6 fails if one appears:
 #   uppers/<name>.import/ after confirm+reclaim (layer.tar, manifest.json kept), uppers/<name>.stray-*,
-#   uppers/<name>.unimported-*, layers/*/trash-bytes/<uid>-<name>.json (Chain.op_trashbytes; nothing removes it, not
-#   even op_unregister), state/format_migrations.log (identity.go:journalFormat appends started/done/failed lines per
+#   uppers/<name>.unimported-* [b6-gaps resolved layers/*/trash-bytes/*.json: Chain.op_unregister ->
+#   Chain.drop_trash_bytes, and the gc sweep Chain.sweep_trash_bytes; see the row], state/format_migrations.log
+#   (identity.go:journalFormat appends started/done/failed lines per
 #   migration step at every attempt; a step that keeps failing adds lines at every daemon start; never rotated or
 #   removed), projects/*.git/objects/incoming-* after a kill
 #   (project.go:receiveObjectsFrom; inventory row `none:`), state/.fs-read-write-probe (fsread.go, main.go:dispatch:
@@ -170,6 +171,8 @@ layers/*/.relink	worktree.py:Chain.op_dedup	project lifetime	directory; links re
 layers/*/.relink/*	worktree.py:Chain.op_dedup	one dedup step	Chain.sweep_relink
 layers/*/.store-op.json	worktree.py:Chain.op_started	one store operation	Chain.op_finished; Chain.op_recover after a kill
 layers/*/.store-op.json.tmp-*	worktree.py:write_json	one store operation	Chain.op_recover
+layers/*/trash-bytes	worktree.py:Chain.op_trashbytes (makedirs)	project lifetime	directory; removed by Chain.sweep_trash_bytes (Chain.op_gc -apply) when empty
+layers/*/trash-bytes/*.json	worktree.py:Chain.op_trashbytes (Client's trash-bytes report)	while the worktree is registered	Chain.drop_trash_bytes at Chain.op_unregister (the worktree's upper and trash go with it); after a kill between the report and the unregister Chain.sweep_trash_bytes (Chain.op_gc -apply) once the name is no longer registered
 uppers	worktree.py:Client.ensure_uppers	pipeline lifetime	never
 uppers/.reaper.lock	worktree.py:Client.reaper_lock	pipeline lifetime	fixed name (bounded)
 uppers/.*.lock	worktree.py:Client.name_lock	while the name has a worktree, any <name>.* entry (record, journal, aside, orphan, discarded copy) or a holder	Client.sweep_uppers (every reaper and watcher pass): removed when free and nothing else of the name exists; name_lock rechecks the inode
