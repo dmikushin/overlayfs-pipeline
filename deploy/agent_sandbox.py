@@ -392,9 +392,9 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 def run_sandbox(bwrap, command, opts, lease, gate=None):
-    """Spawn the sandbox, wait for it, and give the lease up however the launcher ends. A stop
-    signal terminates the sandbox's supervisor (the PID namespace takes everything inside with it);
-    the exit status is then 128 + the signal."""
+    """Spawn the sandbox and wait for it; the caller gives the lease up. A stop signal terminates
+    the sandbox's supervisor (the PID namespace takes everything inside with it) and waits for it,
+    so the sandbox is gone when the launcher exits; the exit status is then 128 + the signal."""
     stopped = []
     sb = None
 
@@ -425,7 +425,6 @@ def run_sandbox(bwrap, command, opts, lease, gate=None):
         if sb is not None and sb.poll() is None:
             sb.kill()
             sb.wait()
-        lease.release()
         for s, h in old.items():
             signal.signal(s, h)
 
