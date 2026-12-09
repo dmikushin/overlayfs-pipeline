@@ -78,6 +78,8 @@ func journalPoints() []journalPoint {
 	// set of points one scenario kills (KILL_DRIVERS in integration_test.py).
 	// atomic-temp:<base> is one hook in writeAtomic named after the file it
 	// writes (atomic-temp:head, atomic-temp:<project>.claim, ...).
+	// archive (slice r4-none): ended by finishArchives in recoveryPass.
+	add("daemon-archive", envKill, []string{"archive.go:archiveSnapshot"}, "archive-partial")
 	add("daemon-purge", envKill, []string{"storeloss.go:writeStoreID"}, "storeid-pending", "storeid-store")
 	add("daemon-purge", envKill, []string{"compose.go:down"}, "purge-journaled")
 	add("daemon-purge", envKill, []string{"journal.go:runPurge"}, "purge-removing")
@@ -155,11 +157,14 @@ var clientKillPoints = []struct {
 	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-journaled"}},
 	{"undelete", []string{"worktree.py:Client.copy_rest"}, []string{"undelete-partial"}},
 	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-written"}},
-	{"trash", []string{"worktree.py:Client.expire_trash"}, []string{"trash-expiring"}},
+	{"trash", []string{"worktree.py:Client.drop_trash_entry"}, []string{"trash-expiring"}},
 	{"settle", []string{"worktree.py:Client.undo_create"}, []string{"create-undo-pruned", "create-undo-unregistered"}},
 	{"settle", []string{"worktree.py:Client.settle_rechain"}, []string{"rechain-settle-switched", "rechain-settle-released"}},
 	{"orphan-discard", []string{"worktree.py:Client.discard_orphan_locked"}, []string{"orphan-discard-marked", "orphan-discard-deleted"}},
 	{"fuse-selftest", []string{"worktree.py:Client.fuse_selftest"}, []string{"fuse-selftest-mounted"}},
 	{"stray", []string{"worktree.py:Client.clear_mountpoint"}, []string{"stray-moved"}},
 	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
+	{"restore", []string{"worktree.py:Client.restore_from_shadow"}, []string{"restore-journaled", "restore-created"}},
+	{"restore", []string{"worktree.py:Client.apply_shadow"}, []string{"restore-partial"}},
+	{"engine-restore", []string{"worktree.py:Client.restore_from_engine_refs"}, []string{"engine-restore-journaled", "engine-restore-aside", "engine-restore-written"}},
 }

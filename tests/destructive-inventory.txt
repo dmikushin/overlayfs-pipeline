@@ -11,7 +11,8 @@
 #
 # signed-by:
 #
-archive.go:archiveSnapshot	unlink	none:kill leaves <output>.partial-<id> in the caller-chosen output directory; no engine pass removes it
+archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
+archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
 compose.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
 compose.go:createCanonical	rename,rmtree	journal
 compose.go:down	overwrite,unlink	journal
@@ -45,21 +46,22 @@ journal.go:sweepGitLocks	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepMountPoints	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepRejections	unlink	idempotent:journal.go:recoveryPass
 journal.go:writePurgeJournal	overwrite	idempotent:journal.go:sweepAtomicTemps
+journal.go:sweepIncoming	unlink	idempotent:journal.go:sweepIncoming (a sweep of stale spool files; rerun at every recoveryPass)
+journal.go:sweepQuarantines	rmtree,unlink	idempotent:journal.go:sweepQuarantines (a sweep; a kill mid-pack leaves the .pack, removed last, for the next recoveryPass)
 main.go:Remove	gc	idempotent:gc.go:sweep
 main.go:dispatch	gc,overwrite,unlink	idempotent:journal.go:sweepAtomicTemps (pause), gc.go:sweep (rm)
 main.go:pluginListen	unlink	idempotent:main.go:pluginListen (removes the stale socket at every start)
 maintenance.go:startStoreMaintenance	unlink	idempotent:maintenance.go:startStoreMaintenance (request marker consumed by the periodic loop)
 modules.go:collectPins	overwrite,unlink	journal
 modules.go:liveCommits	unlink	journal
-modules.go:spool	unlink	none:kill between CreateTemp and Remove leaves a file in projects/.incoming; no pass found (not verified)
+modules.go:spool	unlink	idempotent:journal.go:sweepIncoming (recoveryPass removes projects/.incoming files older than atomicTempAge; TestSweepIncomingAfterKilledSpool)
 modules.go:touchPin	overwrite	idempotent:journal.go:sweepAtomicTemps
 ops.go:openRotatingPath	rename,unlink	journal
 ops.go:writeAtomic	overwrite,rename,unlink	journal
 project.go:Close	unlink	idempotent:project.go:upLock (marker overwritten at the next up; one per project)
 project.go:execCandidate	rmtree,unlink	idempotent:project.go:sweepExecDirs
-project.go:initBorrowing	overwrite	none:non-atomic os.WriteFile of objects/info/alternates; recovery not established
-project.go:prepared	unlink	none:kill between CreateTemp and Remove leaves a spool file in os.TempDir(); no pass
-project.go:receiveObjectsFrom	rename,rmtree	none:kill leaves objects/incoming-* quarantine (reviewer f9d9e240d2ff, G); no pass
+project.go:initBorrowing	overwrite	idempotent:project.go:sweepExecDirs (every repository it creates is inside a leased exec -commit directory, removed whole once the lease is free; daemon start and every reap interval; TestSweepExecDirsAfterKilledInitBorrowing)
+project.go:receiveObjectsFrom	rename,rmtree	idempotent:journal.go:sweepQuarantines (recoveryPass removes objects/incoming-* and .idx-less packs unchanged for gitLockAge in canonical repos and mirrors; exec repos by sweepExecDirs; TestSweepQuarantinesAfterKilledReceive)
 project.go:saveState	overwrite	idempotent:journal.go:sweepAtomicTemps
 project.go:sweepExecDirs	rmtree,unlink	idempotent:project.go:sweepExecDirs (daemon start, reap interval)
 project.go:upLock	overwrite	idempotent:journal.go:sweepAtomicTemps
@@ -92,7 +94,7 @@ worktree.go:writeMountScan	unlink	idempotent:journal.go:sweepAtomicTemps (.mount
 worktree.go:wtchain	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
 worktree.py:Chain.add_layer	overwrite,rename,rmtree	journal
 worktree.py:Chain.build_layer	rmtree	journal
-worktree.py:Chain.drop_lockfile	unlink	none:kill leaves locks/<uid>-<name>.lock; no sweep of layers/*/locks found
+worktree.py:Chain.drop_lockfile	unlink	idempotent:worktree.py:Chain.op_unregister (rerun whole by the journaled client operation that called it, settled by every pass; a rerun now removes a .busy left without .alive; tests/r4_none_unit.py test_drop_lockfile, r4_none_drop_lockfile_rerun, both fail on afdf608)
 worktree.py:Chain.op_dedup	rename	journal
 worktree.py:Chain.op_finished	unlink	idempotent:worktree.py:Chain.op_recover
 worktree.py:Chain.op_gc	rmtree,unlink	journal
@@ -112,7 +114,7 @@ worktree.py:Chain.save_chain	overwrite	journal
 worktree.py:Chain.save_inuse	overwrite	idempotent:worktree.py:Chain.op_gc
 worktree.py:Chain.store_object	rename	journal
 worktree.py:Chain.sweep_relink	unlink	idempotent:worktree.py:Chain.op_gc
-worktree.py:Client.clear_lost_registration	unregister	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.clear_lost_registration	unregister	idempotent:worktree.py:Client.create (what a kill leaves, a registration or registry entry without upper, is the state it is called to clear; the rerun of create NAME clears it and keeps the lost commits; r4_none_unregister_killed at unregister-aside and lost-registration-cleared)
 worktree.py:Client.commit	overwrite,rename	journal
 worktree.py:Client.confirm	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Client.create	overwrite,rename,unlink	journal
@@ -120,16 +122,16 @@ worktree.py:Client.discard_finish	overwrite,rename,unlink,unregister	journal
 worktree.py:Client.discard_orphan_locked	overwrite,rmtree,unlink	journal
 worktree.py:Client.discard_park	overwrite	journal
 worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
-worktree.py:Client.expire_trash	rename,rmtree	journal
+worktree.py:Client.drop_trash_entry	rename,rmtree	journal
 worktree.py:Client.finish_remove	rmtree,unlink,unregister	journal
 worktree.py:Client.forward_evictions	unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss)
 worktree.py:Client.frozen_unfinished_work	unlink	journal
 worktree.py:Client.fuse_selftest	rename,rmtree,unlink	journal
 worktree.py:Client.import_txn	overwrite,rmtree,unlink	journal
-worktree.py:Client.keep_old_lower	rename,rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
-worktree.py:Client.mount_legacy	overwrite,rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.keep_old_lower	rename,rmtree	idempotent:worktree.py:Client.recover_import (expose -> commit reruns it after phase mounted; it removes its own old-lower.tmp first, the rename is last; tests/r4_none_unit.py test_keep_old_lower)
+worktree.py:Client.mount_legacy	overwrite,rename	idempotent:worktree.py:Client.recover_import (recover_unimport/rollback rerun it; a rerun after a kill between the copy's rename and its .complete marker now writes the marker; tests/r4_none_unit.py test_mount_legacy, fails on afdf608)
 worktree.py:Client.move_stray	overwrite,rename,rmtree,unlink	idempotent:worktree.py:Client.settle_stray
-worktree.py:Client.new_upper_changed	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.new_upper_changed	unlink	idempotent:worktree.py:Client.recover_unimport (unimport_finish reruns it; it detaches a .frozen mount a killed run left before mounting; r4_none_import_kills at unimport-frozen-mounted, fails without the detach)
 worktree.py:Client.phase	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Client.rechain	overwrite,unlink	journal
 worktree.py:Client.reclaim	overwrite,rmtree	journal
@@ -138,19 +140,22 @@ worktree.py:Client.recover	overwrite,unregister	journal
 worktree.py:Client.remove_frozen	overwrite,rename,rmtree,unlink,unregister	journal
 worktree.py:Client.remove_locked	overwrite,unlink,unregister	journal
 worktree.py:Client.report_lost_once	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.restore_from_engine_refs	overwrite,rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
-worktree.py:Client.restore_from_shadow	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.restore_from_engine_refs	overwrite,rename	journal
+worktree.py:Client.apply_shadow	unlink	journal
+worktree.py:Client.restore_from_shadow	overwrite,unlink	journal
 worktree.py:Client.restore_one	overwrite,rename,rmtree,unlink,unregister	journal
 worktree.py:Client.rollback	rmtree,unlink,unregister	journal
 worktree.py:Client.settle_rechain	overwrite,unlink	journal
 worktree.py:Client.settle_remove	unlink	journal
 worktree.py:Client.settle_stray	rename,rmtree,unlink	idempotent:worktree.py:Client.settle_name
 worktree.py:Client.settle_undelete	unlink	idempotent:worktree.py:Client.settle_name
-worktree.py:Client.stage_and_verify	unlink	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.stage_and_verify	unlink	idempotent:worktree.py:Client.recover_import (rollback detaches and removes .verify; r4_none_import_kills at import-verify-mounted)
 worktree.py:Client.sweep_selftests	rmtree	idempotent:worktree.py:Client.sweep_selftests (every reaper and watcher pass)
 worktree.py:Client.sweep_uppers	unlink	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass)
 worktree.py:Client.sync_engine_refs	overwrite,unlink	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.take_shadow	overwrite,rename,rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.settle_restore	unlink	idempotent:worktree.py:Client.settle (drops or finishes the restoring record; a kill before its unlink is settled again; r4_none_restore_kill_points)
+worktree.py:Client.sweep_unregistered	rmtree	idempotent:worktree.py:Client.settle (a sweep of admin dirs already unregistered; rerun every pass)
+worktree.py:Client.take_shadow	overwrite,rename,rmtree	idempotent:worktree.py:Client.take_shadow (rerun by `shadow --all` on the shadow timer and by remove, both under the name lock: it removes <name>.tmp-XXXXXXXX left by a killed run; a killed rmtree of the old .snap is redone; r4_none_shadow_killed, fails without the sweep)
 worktree.py:Client.undelete	overwrite,unlink	journal
 worktree.py:Client.undelete_discarded	overwrite,rename,unlink	journal
 worktree.py:Client.undelete_forward	rmtree,unlink	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)
@@ -158,13 +163,14 @@ worktree.py:Client.undelete_point	overwrite	idempotent:worktree.py:Client.sweep_
 worktree.py:Client.undelete_rollback	rename,unlink,unregister	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)
 worktree.py:Client.undo_create	rmtree,unlink,unregister	journal
 worktree.py:Client.unimport_finish	overwrite,rename,unregister	journal
-worktree.py:Client.unregister	rmtree	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.unregister	rmtree	idempotent:worktree.py:Client.sweep_unregistered (the admin dir goes in one rename to <common>/overlayfs-pipeline-unregistered, then rmtree; settle sweeps what a kill leaves; a rerun finds no registration; r4_none_unregister_killed)
 worktree.py:Client.unregister_lost	unregister	idempotent:worktree.py:Client.unregister_lost (full reaper)
-worktree.py:Client.write_layer	rename	none:recovery not established by the implementer of slice r4-chain (reviewer to classify)
+worktree.py:Client.write_layer	rename	idempotent:worktree.py:Client.recover_import (a kill in phase preparing is rolled back; the reimport removes the staging dir with layer.tar.tmp, and its rerun truncates the .tmp; r4_none_import_kills at layer-tmp-written)
 worktree.py:Client.write_meta	overwrite	idempotent:worktree.py:Client.sweep_uppers
 worktree.py:Reserve.write	rename	idempotent:worktree.py:Chain.op_gc
 worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:client_main	overwrite	none:writes systemd unit files (reaper-units); temps not swept
+worktree.py:client_main	overwrite	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)
 worktree.py:rotate_log	rename	idempotent:worktree.py:rotate_log (atomic replace; rerun at the next audit line)
 worktree.py:write_json	rename,unlink	idempotent:worktree.py:Chain.op_gc (service), worktree.py:Client.sweep_uppers (client)
-worktree.py:write_json_text	rename	none:systemd unit temps in ~/.config/systemd/user; no pass
+worktree.py:drop_dead_temps	unlink	idempotent:worktree.py:drop_dead_temps (removes only temporaries of dead pids; a rerun is a no-op)
+worktree.py:write_json_text	rename	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)

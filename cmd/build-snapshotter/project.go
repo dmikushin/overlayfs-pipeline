@@ -843,20 +843,18 @@ func prepareStreams(dir, repoDir string, revs []string, commit, old string) (*os
 // host load 469 sent nothing for 10 s and the request was cut off).
 func prepared(stream *os.File, wait func() error, what string) (*os.File, error) {
 	dir := os.TempDir()
-	file, err := os.CreateTemp(dir, "build-snapshotter-"+what+"-")
+	// O_TMPFILE: the file never has a name, so a kill at any point leaves
+	// nothing in the shared directory (R4, slice r4-none: CreateTemp then
+	// unlink left a named file when killed in between, and no pass of the
+	// engine can sweep a client's TMPDIR). A filesystem without O_TMPFILE
+	// is refused with its name: set TMPDIR to one that has it.
+	fd, err := unix.Open(dir, unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		stream.Close()
 		_ = wait()
-		return nil, fmt.Errorf("client: spool %s in %s: %w", what, dir, err)
+		return nil, fmt.Errorf("client: spool %s in %s (TMPDIR): open an unnamed file (O_TMPFILE): %w", what, dir, err)
 	}
-	// Gone with the descriptor; a file that cannot be unlinked would stay
-	// behind in a shared directory: refuse.
-	if err := os.Remove(file.Name()); err != nil {
-		file.Close()
-		stream.Close()
-		_ = wait()
-		return nil, fmt.Errorf("client: spool %s: unlink %s: %w", what, file.Name(), err)
-	}
+	file := os.NewFile(uintptr(fd), filepath.Join(dir, "build-snapshotter-"+what+" (unnamed)"))
 	_, copyErr := io.Copy(file, stream)
 	// The read end is closed before waiting: a producer still writing (the
 	// copy stopped early, e.g. on ENOSPC) then gets EPIPE and exits instead

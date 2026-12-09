@@ -46,6 +46,7 @@ import concurrent.futures
 import datetime
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -506,6 +507,8 @@ CLIENT_KILL_POINTS = {
     'fuse-selftest': ('fuse-selftest-mounted',),
     'stray': ('stray-moved',),
     'recover': ('recover-unregistered', 'recover-ensured'),
+    'restore': ('restore-journaled', 'restore-created', 'restore-partial'),
+    'engine-restore': ('engine-restore-journaled', 'engine-restore-aside', 'engine-restore-written'),
 }
 
 
@@ -1757,7 +1760,14 @@ class Chain:
         except WtError:
             fd = -1
         if fd is None:
-            return None
+            # No .alive: none, or a run killed after removing it (R4, slice
+            # r4-none) left .busy, which this rerun removes (op_unregister
+            # already checked the mount tables through mount_lock_held).
+            try:
+                os.remove(path + '.busy')
+            except FileNotFoundError:
+                return None
+            return 'removed'
         try:
             if fd < 0:
                 raise FileNotFoundError
@@ -3708,8 +3718,37 @@ class Client:
         admin, _ = self.registration(wt)
         refs = self.keep_unsaved_head(name, admin)
         if admin is not None:
-            shutil.rmtree(admin)
+            # R4 (slice r4-none): one rename takes the registration away
+            # whole (an rmtree killed midway left a half admin directory git
+            # still lists, which no rerun found again); the directory is then
+            # deleted outside worktrees/, and what a kill leaves there is
+            # removed by sweep_unregistered (every settle).
+            aside_root = self.unregistered_root()
+            os.makedirs(aside_root, exist_ok=True)
+            aside = os.path.join(aside_root, f'{os.path.basename(admin)}-{time.time_ns()}')
+            os.rename(admin, aside)
+            test_barrier(name, 'unregister-aside')
+            shutil.rmtree(aside, ignore_errors=True)
         return refs
+
+    def unregistered_root(self):
+        """<common>/overlayfs-pipeline-unregistered: admin directories of
+        unregistered worktrees being deleted (outside worktrees/, so git
+        never lists them)."""
+        common = self.git('rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+        return os.path.join(common, 'overlayfs-pipeline-unregistered')
+
+    def sweep_unregistered(self):
+        """Delete what a killed unregister left in unregistered_root (its
+        registration is already gone; its commits were kept before)."""
+        root = self.unregistered_root()
+        try:
+            entries = os.listdir(root)
+        except FileNotFoundError:
+            return []
+        for e in entries:
+            shutil.rmtree(os.path.join(root, e), ignore_errors=True)
+        return entries
 
     def lock_worktree(self, wt):
         self.git('worktree', 'lock', '--reason', LOCK_REASON, wt)
@@ -4048,6 +4087,7 @@ class Client:
             # Exactly this registration, its commits kept first (unregister:
             # red-team 5, 7, never a global prune).
             kept = self.unregister(name, wt)
+            test_barrier(name, 'lost-registration-cleared')
             if self.registration(wt)[0] is not None:
                 raise WtError(f'stale git registration {admin} of {wt} survived its removal')
         if reg is not None:
@@ -4366,6 +4406,8 @@ class Client:
         m = self.meta(name)
         if m is None:
             raise WtError(f'no worktree {name}')
+        if os.path.exists(self.op_journal(name, 'restoring')):
+            return {'name': name, 'shadow': None, 'skipped': 'a restore from the shadow is unfinished; settle finishes it first'}
         wt = self.wt_path(name)
         state = self.mount_state(wt)
         if state != 'mounted':
@@ -4413,6 +4455,13 @@ class Client:
                           '(never truncated), the previous shadow stays')
         head = self.git('rev-parse', 'HEAD', cwd=wt).strip()
         d = self.ensure_shadow_dir()
+        # Staging dirs of a take_shadow of NAME killed before its rename (R4,
+        # slice r4-none): every caller holds NAME's lock, so none is live.
+        # Exactly mkdtemp's names (8 characters after the prefix): a
+        # worktree named "<name>.tmp-x..." stages under a longer name.
+        for e in os.listdir(d):
+            if e.startswith(f'{name}.tmp-') and re.fullmatch(r'[a-z0-9_]{8}', e[len(name) + 5:]):
+                shutil.rmtree(os.path.join(d, e), ignore_errors=True)
         tmp = tempfile.mkdtemp(prefix=f'{name}.tmp-', dir=d)
         vanished = []
         try:
@@ -4481,8 +4530,28 @@ class Client:
                     os.rmdir(path)  # the bare mountpoint the loss left
         info = hdr['trailers']
         base = info['Shadow-Base']
-        modes = json.loads(info.get('Shadow-Modes') or '{}')
+        # R4 (slice r4-none): journaled before the worktree is created. A
+        # kill before create finished ends rolled back (settle undoes the
+        # create, then drops this record; the shadow stays in the service); a
+        # kill after it ends rolled forward (settle_restore writes the shadow
+        # again, every step a re-do). take_shadow refuses while it exists, so
+        # a half-restored view never replaces the shadow.
+        journal = self.op_journal(name, 'restoring')
+        write_json(journal, {'name': name, 'shadow': hdr['commit'], 'pid': os.getpid()})
+        kill_at('restore-journaled')
         wt, _, _ = self.create(name, base)
+        kill_at('restore-created')
+        rec = self.apply_shadow(name, wt, hdr, recs)
+        os.unlink(journal)
+        return rec
+
+    def apply_shadow(self, name, wt, hdr, recs):
+        """Write the shadow HDR, RECS (shadowget) into the fresh view WT of
+        NAME, then HEAD and the index; every step a re-do (settle_restore
+        reruns it after a kill)."""
+        info = hdr['trailers']
+        base = info['Shadow-Base']
+        modes = json.loads(info.get('Shadow-Modes') or '{}')
         written = removed = 0
         index = []
         for r in recs[1:]:
@@ -4515,6 +4584,8 @@ class Client:
                     fh.write(blob)
                 os.chmod(full, int(modes[path], 8) if path in modes else 0o755 if mode == '100755' else 0o644)
             written += 1
+            if written == 1:
+                kill_at('restore-partial')
         head = info.get('Shadow-Head', '')
         head_restored = bool(head) and \
             subprocess.run(['git', '-C', wt, 'cat-file', '-e', head + '^{commit}'], capture_output=True).returncode == 0
@@ -5633,7 +5704,7 @@ class Client:
             self.reserve.fill()
         return done
 
-    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move')
+    SETTLED_OPS = ('creating', 'removing', 'rechaining', 'undeleting', 'stray-move', 'restoring', 'restoring-refs')
 
     def unsettled(self):
         """Names with a record of an operation a crash may have interrupted:
@@ -5662,6 +5733,13 @@ class Client:
         an operation whose name lock is held is still running and is left for
         the next pass.  Returns what it did."""
         done = self.sweep_selftests()
+        try:
+            swept = self.sweep_unregistered()
+        except (WtError, OSError) as e:  # never stops the pass
+            swept = []
+            done.append({'name': None, 'action': 'sweep', 'error': f'admin directories of killed unregisters: {e}'})
+        if swept:
+            done.append({'name': None, 'action': 'sweep', 'swept': swept, 'why': 'admin directories of killed unregisters'})
         for name in self.unsettled():
             try:
                 self.name_lock(name, 0)
@@ -5796,6 +5874,15 @@ class Client:
             j = self.read_op(name, 'stray-move')
             if j is not None:
                 out.append(self.settle_stray(name, j))
+            j = self.read_op(name, 'restoring-refs')
+            if j is not None and j.get('pid') != os.getpid():
+                self.restore_from_engine_refs(name, at=j.get('at'))
+                out.append('restore from engine refs finished')
+            j = self.read_op(name, 'restoring')
+            # Not the restore of this process: it creates the worktree with
+            # its record written, and create settles the name first.
+            if j is not None and j.get('pid') != os.getpid():
+                out.append(self.settle_restore(name, j))
             if os.path.exists(self.journal_path(name)):
                 j = self.journal(name)
                 if j['phase'] not in ('committed', 'rolled-back', 'unimported'):
@@ -5806,6 +5893,23 @@ class Client:
         finally:
             self.name_unlock(name)
         return out
+
+    def settle_restore(self, name, j):
+        """A restore from the shadow a crash interrupted (after the create
+        record was settled, so the worktree is complete or gone): without
+        the worktree it is dropped (rolled back; the shadow is still in the
+        service), with it the shadow is written again (rolled forward)."""
+        journal = self.op_journal(name, 'restoring')
+        if self.meta(name) is None:
+            os.unlink(journal)
+            return 'restore rolled back (the worktree was not created)'
+        recs = self.svc('shadowget', name=name)
+        if recs[0].get('commit') != j['shadow']:
+            raise WtError(f'{name}: the shadow is now {recs[0].get("commit")}, not the {j["shadow"]} the interrupted '
+                          f'restore wrote; {journal} is left for the operator')
+        self.apply_shadow(name, self.wt_path(name), recs[0], recs)
+        os.unlink(journal)
+        return f'restore finished from shadow {j["shadow"][:12]}'
 
     def read_op(self, name, op):
         p = self.op_journal(name, op)
@@ -6460,6 +6564,13 @@ class Client:
         (restored_from): with the upper gone (a store loss), the worktree is
         recreated from its shadow (R8; refused without one); with the upper
         there, its git registration is rebuilt from its engine refs."""
+        if os.path.exists(self.op_journal(name, 'restoring')):
+            # A restore from the shadow a crash interrupted: finished or
+            # dropped first (R4, slice r4-none).
+            settled = self.settle_name(name)
+            if self.meta(name) is not None:
+                return {'name': name, 'worktree': self.wt_path(name), 'settled': settled,
+                        'restored_from': 'shadow (an interrupted restore, finished now)'}
         if self.meta(name) is None and not os.path.exists(self.upper_dir(name)):
             return self.restore_from_shadow(name)
         rec = self.restore_from_engine_refs(name, at=at)
@@ -6489,8 +6600,16 @@ class Client:
             raise WtError(f'no worktree {name}')
         wt = self.wt_path(name)
         admin, _ = self.registration(wt)
-        if admin is not None and run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}',
-                                         check=False).strip():
+        # R4 (slice r4-none): a restore killed midway left its record; this
+        # run redoes it whole (rolled forward): the registration it may have
+        # completed is moved aside like a damaged one, and the reflogs of
+        # every aside of the recorded directory count as survived.
+        journal = self.op_journal(name, 'restoring-refs')
+        resuming = os.path.exists(journal)
+        if resuming:
+            at = self.read_op(name, 'restoring-refs').get('at', at)
+        if not resuming and admin is not None and \
+                run_git(self.repo, '--git-dir', admin, 'rev-parse', '--verify', '-q', 'HEAD^{commit}', check=False).strip():
             raise WtError(f'the git registration of {wt} ({admin}) is intact; nothing to restore')
         state, history, stamp = self.engine_read(name, strict=True, at=at)
         if not state or not NAME_RE.match(state.get('admin') or ''):
@@ -6512,7 +6631,6 @@ class Client:
                           '(it never writes an admin directory the pointer chooses)')
         if admin is not None and admin != target:
             raise WtError(f'{wt} is registered in {admin}, not in the recorded {target}; restore refused')
-        survived = []
         if os.path.lexists(target):
             try:
                 owner = open(os.path.join(target, 'gitdir')).read().strip()
@@ -6520,13 +6638,25 @@ class Client:
                 owner = None
             if owner not in (None, os.path.join(wt, '.git')):
                 raise WtError(f'{target} is the admin directory of {owner}, not of {wt}; restore refused')
+        # Every refusal is above: the record is written only for a restore
+        # that goes on.
+        write_json(journal, {'name': name, 'at': at, 'admin': target, 'pid': os.getpid()})
+        kill_at('engine-restore-journaled')
+        keep = os.path.join(common, 'overlayfs-pipeline-damaged')
+        if os.path.lexists(target):
             # Damaged and ours: kept aside, outside worktrees/ (prune would
             # delete it there); its reflog still tells what HEAD reached.
-            keep = os.path.join(common, 'overlayfs-pipeline-damaged')
             os.makedirs(keep, exist_ok=True)
             aside = os.path.join(keep, f'{os.path.basename(target)}-{time.time_ns()}')
             os.rename(target, aside)
-            survived = self.reflog_commits(os.path.join(aside, 'logs', 'HEAD'))
+            kill_at('engine-restore-aside')
+        # Every aside of this directory, a killed run's included.
+        survived = []
+        prefix = os.path.basename(target) + '-'
+        for e in sorted(os.listdir(keep)) if os.path.isdir(keep) else []:
+            if e.startswith(prefix) and e[len(prefix):].isdigit():
+                survived += self.reflog_commits(os.path.join(keep, e, 'logs', 'HEAD'))
+        survived = list(dict.fromkeys(survived))
         head = engine['HEAD']
         branch = next((leaf[len('branch/'):] for leaf in engine if leaf.startswith('branch/')), None)
         os.makedirs(target)
@@ -6536,6 +6666,7 @@ class Client:
             f.write('../..\n')
         with open(os.path.join(target, 'HEAD'), 'w') as f:
             f.write(f'ref: {branch}\n' if branch else f'{head}\n')
+        kill_at('engine-restore-written')
         branch_note = None
         if branch:
             tip = self.git('rev-parse', '--verify', '-q', f'{branch}^{{commit}}', check=False).strip()
@@ -6606,6 +6737,7 @@ class Client:
         m['restored'] = {k: rec[k] for k in ('engine_head', 'lost', 'branch_note', 'as_of')}
         m['restored']['at'] = datetime.datetime.now().isoformat(timespec='seconds')
         self.write_meta(name, m)
+        os.unlink(journal)
         self.try_sync(name, wt)
         self.audit('restore', **rec)
         return rec
@@ -7165,6 +7297,7 @@ class Client:
                             self.tar_add(tar, full, os.path.relpath(full, wt))
         with open(path + '.tmp', 'rb') as f:
             os.fsync(f.fileno())
+        test_barrier(os.path.basename(os.path.dirname(path)).removesuffix('.import'), 'layer-tmp-written')
         os.rename(path + '.tmp', path)
 
     @staticmethod
@@ -7314,8 +7447,11 @@ class Client:
         have_kept = bool(kept) and os.path.isdir(kept)
         if not os.path.isdir(lower) and have_kept:
             os.rename(kept, lower)
-            if not os.path.exists(lower + '.complete'):
-                write_json(lower + '.complete', {'oid': os.path.basename(lower), 'restored_by': 'worktree unimport'})
+            have_kept = False
+        if kept and not have_kept and os.path.isdir(lower) and not os.path.exists(lower + '.complete'):
+            # The copy went back to its place, here or in a run killed before
+            # its marker (R4, slice r4-none): the copy is complete, so is it.
+            write_json(lower + '.complete', {'oid': os.path.basename(lower), 'restored_by': 'worktree unimport'})
         elif have_kept and (not os.path.exists(lower + '.complete') or
                             self.tree_listing(lower) != self.tree_listing(kept)):
             print(f'worktree: the old lower {lower} is incomplete; mounting the copy kept at {kept}', file=sys.stderr)
@@ -7701,6 +7837,7 @@ class Client:
         tmp = upper_dir + '.verify'
         os.makedirs(tmp, exist_ok=True)
         self.mount(tmp, j['lowers'], upper_dir)
+        test_barrier(j['name'], 'import-verify-mounted')
         try:
             diff = self.compare_views(view_manifest, self.manifest(tmp, content=False), self.upper_served(upper))
         finally:
@@ -7738,9 +7875,14 @@ class Client:
                for p, v in json.load(open(os.path.join(staging, 'manifest.json'))).items()}
         upper = os.path.join(self.upper_dir(j['name']), 'upper')
         at = self.upper_dir(j['name']) + '.frozen'
+        # A run killed while its read-only mount stood left it (R4, slice
+        # r4-none): detached first, so the rerun never stacks a second one.
+        if self.mount_state(at) != 'absent':
+            self.detach_and_wait(at)
         os.makedirs(at, exist_ok=True)
         run_fuse(self.fuse_selftest(), [upper] + j['lowers'], None, None, at, os.path.join(staging, 'frozen.log'),
                  threads=FUSE_THREADS)
+        test_barrier(j['name'], 'unimport-frozen-mounted')
         try:
             return self.compare_views(ref, self.manifest(at), self.upper_served(upper))
         finally:
@@ -8180,17 +8322,34 @@ def test_barrier(name, phase):
     barrier = os.environ.get('WT_TEST_REAP_BARRIER')
     if not barrier:
         return
-    open(os.path.join(barrier, f'{name}.{phase}.reached'), 'w').close()
+    with open(os.path.join(barrier, f'{name}.{phase}.reached'), 'w') as f:
+        f.write(f'{os.getpid()}\n')  # the test may SIGKILL exactly this process
     while not os.path.exists(os.path.join(barrier, f'{name}.{phase}.release')):
         time.sleep(0.05)
 
 
 def write_json_text(path, text):
-    """Replace PATH atomically with TEXT."""
+    """Replace PATH atomically with TEXT. A writer killed between its write
+    and its rename leaves <path>.tmp-<pid>; the next write of PATH (a rerun of
+    `worktree reaper install`) removes those of processes that are gone (R4,
+    slice r4-none)."""
+    drop_dead_temps(path)
     tmp = f'{path}.tmp-{os.getpid()}'
     with open(tmp, 'w') as f:
         f.write(text)
     os.rename(tmp, path)
+
+
+def drop_dead_temps(path):
+    """Remove <path>.tmp-<pid> files whose writer PID no longer runs (a pid
+    reused by a live process keeps its file: the safe side)."""
+    for tmp in glob.glob(glob.escape(path) + '.tmp-*'):
+        pid = tmp[len(path) + len('.tmp-'):]
+        if pid.isdigit() and int(pid) != os.getpid() and proc_start(int(pid)) is None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
 
 
 def file_bytes(path):

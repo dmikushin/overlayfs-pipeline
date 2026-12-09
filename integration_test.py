@@ -9475,7 +9475,10 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'client-orphan-discard': 'review_r4_client_settle_kills',
                 'client-fuse-selftest': 'review_r4_client_settle_kills',
                 'client-stray': 'review_r4_client_settle_kills',
-                'client-recover': 'review_r4_client_settle_kills'}
+                'client-recover': 'review_r4_client_settle_kills',
+                'daemon-archive': 'r4_archive_kill_points',
+                'client-restore': 'r4_none_restore_kill_points',
+                'client-engine-restore': 'r4_none_engine_restore_kill_points'}
 
 
 def journal_points():
@@ -12236,6 +12239,280 @@ def review_r4_project_kill_points(tmp):
     r4_store_verifies(f)
     print('PASS: down killed while releasing: the round releases the rest; the store verifies', flush=True)
     f.d.stop()
+
+
+@scenario
+def r4_archive_kill_points(tmp):
+    """R4 (slice r4-none): `archive` killed at each exported point (after tar wrote <output>.partial-<id>, before the link) ends, after a daemon restart alone, with no partial and no journal left, no output, and a rerun of the archive that succeeds."""
+    assert set(kill_points('daemon-archive')) == {'archive-partial'}, kill_points('daemon-archive')
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
+    good(f.p.build('mkdir -p d && echo x > d/f', '-commit', 'x'))
+    out = Path(tmp) / 'archive-out'
+    out.mkdir()
+    target = out / 'a.tar'
+    journals = lambda: sorted((f.p.state / 'archives').glob('*.json')) if (f.p.state / 'archives').is_dir() else []
+    for point in kill_points('daemon-archive'):
+        r4_cli(f, point, 'archive', '-o', str(target), 'x')
+        assert list(out.glob('a.tar.partial-*')) and journals() and not target.exists(), (point, list(out.iterdir()), journals())
+        r4_restart(f)
+        wait_for(lambda: not list(out.glob('a.tar.partial-*')) and not journals(),
+                 f'{point}: left {list(out.iterdir())} {journals()}', 10)
+        assert not target.exists(), point
+        good(f.p.cli('archive', '-o', target, 'x'))
+        assert target.exists() and not list(out.glob('a.tar.partial-*')) and not journals()
+        target.unlink()
+        print(f'PASS: archive killed at {point}: the restart removed its partial and journal; no output; the archive reruns', flush=True)
+    f.d.stop()
+
+
+def r4n_kill_at_barrier(f, args, name, phase, env=None):
+    """Run `worktree ARGS` and SIGKILL its client process (the pid the test
+    barrier NAME.PHASE records) once it is there: a kill inside a function
+    that has no journal point of its own. Returns the command's exit code."""
+    barrier = f.tmp / f'barrier-{phase}-{time.monotonic_ns()}'
+    barrier.mkdir()
+    proc = subprocess.Popen([f.bs, 'worktree', *args], env={**f.wenv, **(env or {}), 'WT_TEST_REAP_BARRIER': str(barrier)},
+                            cwd=f.user, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    reached = barrier / f'{name}.{phase}.reached'
+
+    def there():
+        # Every other barrier on the way is released at once.
+        for other in barrier.glob('*.reached'):
+            if other != reached:
+                other.with_suffix('.release').touch()
+        return (reached.exists() and reached.read_text().strip()) or proc.poll() is not None
+    try:
+        wait_for(there, f'{args}: never reached {phase}', 120)
+    except BaseException:
+        proc.kill()  # our own child: never left waiting at a barrier
+        proc.communicate()
+        raise
+    assert proc.poll() is None, (args, phase, proc.returncode, proc.stderr.read()[-600:])
+    os.kill(int(reached.read_text()), signal.SIGKILL)
+    proc.communicate()
+    return proc.returncode
+
+
+@scenario
+def r4_none_import_kills(tmp):
+    """R4 (slice r4-none): the import killed inside write_layer (its .tmp written, not renamed) and inside stage_and_verify (its .verify mount standing) is rolled back by recover with no .verify mount or directory left, and imports again; the unimport killed inside new_upper_changed (its .frozen mount standing) is finished by recover, which detaches the leftover mount first, leaving no .frozen."""
+    f = WorktreeFixture(tmp)
+    try:
+        cfg, legacy = legacy_fixture(f)
+        for phase in ('layer-tmp-written', 'import-verify-mounted'):
+            n = 'k-' + phase
+            m = legacy_m(f, legacy, n, files={'work.txt': f'work {phase}\n'})
+            before = view_and_git(m)
+            rc = r4n_kill_at_barrier(f, ['import', str(m), '--wt-config', str(cfg)], n, phase)
+            assert rc != 0 and journal_phase(f, n) == 'preparing', (phase, rc, journal_phase(f, n))
+            verify = f.uppers / f'{n}.verify'
+            if phase == 'import-verify-mounted':
+                assert Client_mount_state(verify) == 'mounted', phase
+            else:
+                assert (f.uppers / f'{n}.import/layer.tar.tmp').exists(), phase
+            r = f.wt('recover', n, check=False)
+            assert r.returncode == 0 and journal_phase(f, n) == 'rolled-back', (phase, r.returncode, r.stderr[-400:])
+            assert Client_mount_state(verify) == 'absent' and not verify.exists(), phase
+            assert Client_mount_state(m) == 'mounted' and view_and_git(m) == before, phase
+            f.wt('import', str(m), '--wt-config', str(cfg))
+            assert view_and_git(m) == before and journal_phase(f, n) == 'committed', phase
+            assert not (f.uppers / f'{n}.import/layer.tar.tmp').exists(), phase
+            print(f'PASS: import killed at {phase}: recover rolled it back with no .verify left; it imports again', flush=True)
+        n = 'k-unimport'
+        m = legacy_m(f, legacy, n, files={'work.txt': 'work unimport\n'})
+        before = view_and_git(m)
+        f.wt('import', str(m), '--wt-config', str(cfg))
+        frozen = f.uppers / f'{n}.frozen'
+        rc = r4n_kill_at_barrier(f, ['unimport', n], n, 'unimport-frozen-mounted')
+        assert rc != 0 and journal_phase(f, n) == 'unimport-frozen' and Client_mount_state(frozen) == 'mounted', \
+            (rc, journal_phase(f, n), Client_mount_state(frozen))
+        r = f.wt('recover', n, check=False)
+        assert r.returncode == 0 and journal_phase(f, n) == 'unimported', (r.returncode, r.stdout[-400:], r.stderr[-400:])
+        assert Client_mount_state(frozen) == 'absent' and not frozen.exists(), 'a .frozen mount or directory is left'
+        assert Client_mount_state(m) == 'mounted' and view_and_git(m) == before
+        print('PASS: unimport killed with its .frozen mount standing: recover detached it and finished the unimport', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_shadow_killed(tmp):
+    """R4 (slice r4-none): `worktree shadow` killed while it stages (inside take_shadow, its <name>.tmp-* staging directory written) leaves that directory; the next shadow of the name (the shadow timer, or remove's last shadow) removes it and stores the shadow; a staging directory of another name stays."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'c')
+        (f.path('c') / 'work.txt').write_text('work\n')
+        d = f.root / f'.overlayfs-pipeline-shadow-{os.getuid()}' / f.name
+        rc = r4n_kill_at_barrier(f, ['shadow', 'c'], 'c', 'shadow-copying')
+        left = sorted(x.name for x in d.iterdir() if x.name.startswith('c.tmp-'))
+        assert rc != 0 and len(left) == 1, (rc, sorted(d.iterdir()))
+        other = d / 'c.tmp-abcdefgh.tmp-zzzzzzzz'  # a staging dir of a worktree named c.tmp-abcdefgh
+        other.mkdir()
+        for _ in range(2):
+            rec = json.loads(f.wt('shadow', 'c').stdout.splitlines()[-1])
+            assert rec.get('commit') or rec.get('unchanged'), rec
+            assert sorted(x.name for x in d.iterdir() if x.name.startswith('c.tmp-')) == [other.name], sorted(d.iterdir())
+        print('PASS: shadow killed while staging: the next shadow of the name removed its staging dir and stored the shadow', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_unregister_killed(tmp):
+    """R4 (slice r4-none): unregister takes the admin directory away in one rename, so a kill while it deletes it leaves no half registration git lists; the leftover outside worktrees/ is removed by settle (every watcher and reaper pass). clear_lost_registration (create after a store loss) killed after the unregister and before the registry entry goes is finished by the rerun of create, which also keeps the lost commit."""
+    f = WorktreeFixture(tmp)
+
+    def lose(*names):  # copied from review_r7_recreate_after_loss
+        f.d.proc.kill()
+        f.d.proc.wait()
+        for n in names:
+            subprocess.run(['fusermount3', '-u', '-z', f.path(n)], capture_output=True)
+        time.sleep(1)
+        for n in names:
+            os.rmdir(f.path(n))
+        shutil.rmtree(f.layers)
+        shutil.rmtree(f.uppers)
+        f.d = Daemon(f.p, f.bs)
+        f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
+        f.wenv = dict(f.d.env, OVERLAYFS_PIPELINE_PROJECT=f.name, OVERLAYFS_PIPELINE_FUSE=WT_FUSE,
+                      OVERLAYFS_PIPELINE_WT_UPPERS=str(f.uppers))
+
+    def registered(n):
+        return str(f.path(n)) in f.git(f.user, 'worktree', 'list', '--porcelain')
+
+    try:
+        common = Path(f.git(f.user, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+        aside = common / 'overlayfs-pipeline-unregistered'
+        f.wt('create', 'r')
+        rc = r4n_kill_at_barrier(f, ['remove', 'r'], 'r', 'unregister-aside')
+        assert rc != 0 and not registered('r') and aside.is_dir() and any(aside.iterdir()), (rc, registered('r'))
+        assert 'prunable' not in f.git(f.user, 'worktree', 'list', '--porcelain'), 'a half registration is listed'
+        f.wt('reap', '--mounts-only', '--apply')
+        assert not any(aside.iterdir()) and not f.path('r').exists() and not (f.uppers / 'r').exists(), sorted(aside.iterdir())
+        print('PASS: remove killed inside unregister: no registration listed; settle removed the leftover and finished the remove', flush=True)
+        for point in ('unregister-aside', 'lost-registration-cleared'):
+            n = 'l' + str(len(point))
+            f.wt('create', n)
+            w = f.path(n)
+            (w / 'x.txt').write_text(point)
+            f.git(w, 'add', 'x.txt')
+            f.git(w, 'commit', '-q', '-m', point)
+            head = f.git(w, 'rev-parse', 'HEAD')
+            lose(n)
+            print(f'{point}: registry after the loss: {[e["name"] for e in f.chain("list")]}', flush=True)
+            rc = r4n_kill_at_barrier(f, ['create', n], n, point)
+            assert rc != 0 and not registered(n), (point, rc)
+            print(f'{point}: registry after the kill: {[e["name"] for e in f.chain("list")]}', flush=True)
+            r = f.wt('create', n, check=False)
+            assert r.returncode == 0 and registered(n) and f.path(n).is_dir(), (point, r.returncode, r.stderr[-400:])
+            assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/{n}/{head[:12]}') == head, point
+            f.wt('reap', '--mounts-only', '--apply')
+            assert not any(aside.iterdir()), (point, sorted(aside.iterdir()))
+            print(f'PASS: create after a loss killed at {point}: the rerun of create cleared the registry entry and created; the lost commit is kept', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_drop_lockfile_rerun(tmp):
+    """R4 (slice r4-none): Chain.drop_lockfile (in the service's op_unregister) killed between its two removals leaves locks/<uid>-<name>.lock.busy. op_unregister is rerun whole by the journaled client operation that called it (here a remove killed before its unregister reached the service, finished by settle), and the rerun removes what is left; tests/r4_none_unit.py kills drop_lockfile itself."""
+    f = WorktreeFixture(tmp)
+    try:
+        f.wt('create', 'k')
+        r = f.wt('remove', 'k', '--discard', env={'WT_TEST_KILL_AT': 'remove-journaled'}, check=False)
+        assert r.returncode < 0, (r.returncode, r.stderr[-300:])
+        lock = f.layers / 'locks' / f'{os.getuid()}-k.lock'
+        # What a kill between drop_lockfile's two removals leaves.
+        Path(str(lock) + '.alive').unlink(missing_ok=True)
+        Path(str(lock) + '.busy').touch()
+        f.wt('reap', '--mounts-only', '--apply')
+        left = sorted(p.name for p in lock.parent.glob('*-k.lock*'))
+        assert not left and not (f.uppers / 'k').exists() and 'k' not in {e['name'] for e in f.chain('list')}, left
+        print('PASS: settle finished the remove; its rerun of op_unregister removed the .busy a killed drop_lockfile left', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_restore_kill_points(tmp):
+    """R4 (slice r4-none): `worktree restore` from the shadow after a store loss, SIGKILLed at every point of its client-restore family, ends after only the automatic passes in one state: before the worktree was created rolled back (no worktree, no record; a restore then works), after it rolled forward (the shadow's files, deletions and HEAD in place, no record); the shadow ref is never replaced by a half-restored view (take_shadow skips while the record exists)."""
+    assert kill_points('client-restore') == list(_wtmod().CLIENT_KILL_POINTS['restore']), kill_points('client-restore')
+    f = WorktreeFixture(tmp)
+    try:
+        points = kill_points('client-restore')
+        names = [f'rs{i}' for i in range(len(points))]
+        heads = {}
+        for n in names:
+            f.wt('create', n)
+            w = f.path(n)
+            (w / 'top.txt').write_text(f'edited {n}\n')
+            (w / 'untracked.txt').write_text('untracked\n')
+            (w / 'vendor/lib/x.c').unlink()
+            heads[n] = f.git(w, 'rev-parse', 'HEAD')
+            f.wt('shadow', n)
+        private = _private(f)
+        shadows = {n: f.git(private, 'rev-parse', f'refs/overlayfs-pipeline/shadow/{os.getuid()}/{n}') for n in names}
+        _after_store_loss(f)
+        for n, point in zip(names, points):
+            w = f.path(n)
+            r4_killed(f.wt('restore', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            assert (f.uppers / f'{n}.restoring.json').exists(), point
+            if point != 'restore-journaled':
+                assert 'skipped' in json.loads(f.wt('shadow', n).stdout.splitlines()[-1]), point
+            passes = r4_auto_passes(f)
+            assert not (f.uppers / f'{n}.restoring.json').exists(), (point, passes)
+            assert f.git(private, 'rev-parse', f'refs/overlayfs-pipeline/shadow/{os.getuid()}/{n}') == shadows[n], point
+            if point == 'restore-journaled':
+                assert not (f.uppers / n).exists(), (point, passes)
+                f.wt('restore', n)
+                state = 'rolled back, then restored'
+            else:
+                state = 'rolled forward'
+            assert (w / 'top.txt').read_text() == f'edited {n}\n' and (w / 'untracked.txt').read_text() == 'untracked\n', point
+            assert not (w / 'vendor/lib/x.c').exists() and f.git(w, 'rev-parse', 'HEAD') == heads[n], point
+            assert f.status(n)['health'] == 'ok', point
+            print(f'PASS: restore killed at {point}: {state} by the automatic passes; the shadow ref unchanged', flush=True)
+    finally:
+        f.finish()
+
+
+@scenario
+def r4_none_engine_restore_kill_points(tmp):
+    """R4 (slice r4-none): `worktree restore` from the engine refs (the upper there, the admin directory damaged), SIGKILLed at every point of its client-engine-restore family, is redone whole by the automatic passes (rolled forward): the registration intact and locked at the recorded HEAD, the commit only the damaged reflog knew kept as a lost ref, the meta's restored record written, no record left."""
+    assert kill_points('client-engine-restore') == list(_wtmod().CLIENT_KILL_POINTS['engine-restore']), kill_points('client-engine-restore')
+    f = WorktreeFixture(tmp)
+    try:
+        for i, point in enumerate(kill_points('client-engine-restore')):
+            n = f'er{i}'
+            f.wt('create', n)
+            w = f.path(n)
+            (w / 'c.txt').write_text(point)
+            f.git(w, 'add', 'c.txt')
+            f.git(w, 'commit', '-q', '-m', point)
+            head = f.git(w, 'rev-parse', 'HEAD')
+            f.wt('shadow', n)  # the engine refs record HEAD
+            (w / 'd.txt').write_text('after the check')
+            f.git(w, 'add', 'd.txt')
+            f.git(w, 'commit', '-q', '-m', 'after the check')
+            later = f.git(w, 'rev-parse', 'HEAD')
+            f.git(w, 'reset', '-q', '--hard', head)  # only the reflog knows LATER now
+            admin = _admin_of(w)
+            (admin / 'HEAD').write_text('garbage\n')  # damaged, still ours (gitdir names it)
+            r4_killed(f.wt('restore', n, env={'WT_TEST_KILL_AT': point}, check=False), point)
+            assert (f.uppers / f'{n}.restoring-refs.json').exists(), point
+            passes = r4_auto_passes(f)
+            assert not (f.uppers / f'{n}.restoring-refs.json').exists(), (point, passes)
+            porcelain = f.git(f.user, 'worktree', 'list', '--porcelain')
+            block = next(b for b in porcelain.split('\n\n') if f'worktree {w}' in b.splitlines())
+            assert 'locked' in block and f'HEAD {head}' in block, (point, block)
+            assert f.git(f.user, 'rev-parse', f'refs/overlayfs-pipeline/lost/{n}/{later[:12]}') == later, point
+            assert json.loads((f.uppers / n / 'meta.json').read_text()).get('restored'), point
+            st = f.status(n)
+            assert st['health'] == 'restored-from-engine-refs' and st['mount'] == 'mounted', (point, st)  # as after an unkilled restore
+            print(f'PASS: engine-refs restore killed at {point}: redone by the automatic passes; registration locked at HEAD, '
+                  'the reflog-only commit kept', flush=True)
+    finally:
+        f.finish()
 
 
 @scenario
