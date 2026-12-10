@@ -51,7 +51,7 @@ class AdoptEnv(fa.Env):
     def setup(self):
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py",
+        files = ["bs", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py",
                  "folder_gitstate.py", "folder_adopt.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
@@ -60,7 +60,11 @@ class AdoptEnv(fa.Env):
         self.root("install", "-m", "0755", os.path.join(here, "folder_sbx.py"), os.path.join(self.bin, "folder_sbx.py"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(here), "deploy", "agent_sandbox.py"),
                   os.path.join(self.bin, "agent_sandbox.py"))
-        for f in ("bwrap.so", "libbwrap.so.0"):
+        # bwrap.so in older builds of bubblewrap, _bwrap.so in current ones (as folder_acceptance's setup).
+        mods = [f for f in ("bwrap.so", "_bwrap.so") if os.path.exists(os.path.join(self.a.bwrap, f))]
+        if not mods:
+            raise SystemExit("folder_adopt_acceptance: neither bwrap.so nor _bwrap.so in --bwrap %s" % self.a.bwrap)
+        for f in mods[:1] + ["libbwrap.so.0"]:
             self.root("install", "-m", "0755", os.path.join(self.a.bwrap, f), os.path.join(self.bin, "py", f))
         self.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, self.svc, self.bp)
         self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, self.svc + "/projects")
@@ -129,16 +133,11 @@ build obj/libproj.a: ar obj/f.o obj/lib.o obj/util.o
 build prog: link obj/main.o obj/libproj.a
 EOF
 printf 'obj/\nprog\n.ninja_log\n.ninja_deps\n.env\nnotes/\n*.local\n' > "$P/.gitignore"
-printf '#!/bin/sh\nexec ninja\n' > "$P/tools/seed.sh"; cp "$P/tools/seed.sh" "$P/tools/verify.sh"
 printf 'tool notes\n' > "$P/tools/README"
-chmod +x "$P/tools/seed.sh" "$P/tools/verify.sh"
 cat > "$P/overlayfs-pipeline.yml" <<EOF
 version: 1
 project: p
-landing:
-  path: $BP
-  seed: tools/seed.sh
-  verify: tools/verify.sh
+path: $BP
 folder:
   max_upper_bytes: "$CAP"
   trash_max_bytes: "4194304"

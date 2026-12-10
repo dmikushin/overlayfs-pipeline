@@ -10,7 +10,7 @@ package main
 // paths; it binds the folder's parent directory into its sandbox.
 //
 //	<folders>/<id>/               parent: 0700 service, ACL u:<owner>:x; a sandbox binds it
-//	<folders>/<id>/<basename>     mountpoint; basename = basename(landing.path)
+//	<folders>/<id>/<basename>     mountpoint; basename = basename(path) of the project file
 //	<root>/folders/<id>/          service store: upper, work, trash, lock, sent.git, scratch
 //	<state>/folders/<id>.json     the folder's record
 //
@@ -590,8 +590,8 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	if err != nil {
 		return err
 	}
-	if p.file.Landing == nil {
-		return usageError{fmt.Errorf("project %s declares no landing section: a folder stands on its landing snapshots", name)}
+	if p.file.Path == "" {
+		return usageError{fmt.Errorf("project %s declares no path: a folder stands on its source snapshots", name)}
 	}
 	if id == "" {
 		id = name + "-" + newID()[:8]
@@ -616,9 +616,9 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	}
 	maxUpper, trashMax := p.folderCaps(cfg)
 	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id),
-		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Landing.Path,
+		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Path,
 		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
-	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Landing.Path))
+	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Path))
 	if r.BuildDirs, r.IgnoredWork, err = p.folderWorkRules(); err != nil {
 		return err
 	}

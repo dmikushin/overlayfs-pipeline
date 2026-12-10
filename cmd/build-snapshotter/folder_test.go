@@ -67,8 +67,8 @@ func TestFlagPairsSkipsBools(t *testing.T) {
 	if got["op"] != "create" || got["project"] != "p" || got["id"] != "w1" || got["json"] != "true" {
 		t.Errorf("flagPairs: %v", got)
 	}
-	got = flagPairs([]string{"exec", "-project", "p", "-tar-out", "--", "-x", "y"})
-	if got["project"] != "p" || got["x"] != "" {
+	got = flagPairs([]string{"folder", "-project", "p", "-json", "--", "-x", "y"})
+	if got["project"] != "p" || got["json"] != "true" || got["x"] != "" {
 		t.Errorf("flagPairs stops at --: %v", got)
 	}
 }

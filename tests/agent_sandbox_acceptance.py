@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Acceptance of slice S6 of design/one-folder.md: the launcher deploy/agent_sandbox.py, run as the
 agent with --project/--name, which asks the service for the folder, holds its lease and starts the
-sandbox (bwrap.Options + spawn, seccomp, network policy, the agent's own caches).
+sandbox (bwrap.Options + spawn, seccomp, network policy).
 
 usage: agent_sandbox_acceptance.py --tree DIR --fuse BINARY --bwrap DIR --bwrap-package DIR
                                    [--root DIR] [--only unit|main] [--keep]
@@ -68,31 +68,13 @@ def unit_tests():
     check("unit_seccomp_x32_denied", run_bpf(x86, 0x40000000 | 39, 0xC000003E) == 0x50001, "")
     six = ("mount", "umount2", "pivot_root", "ptrace", "process_vm_writev", "keyctl")
     check("unit_seccomp_brief_six_listed", all(n in A.DENIED for n in six), str(A.DENIED))
-    # The project policy and the agent's caches.
+    # The project policy: sandbox.network only.
     d = os.environ.get("TMPDIR") or "/dev/shm"
     pf = os.path.join(d, "s6-unit-project.yml")
     with open(pf, "w") as f:
-        f.write("version: 1\nproject: p\nlanding:\n  path: /b/proj\n  caches:\n    cc: /var/cache/p-cc\n"
-                "    inner: /b/proj/.cache\n    big: {path: /srv/p-big, soft_bytes: '1G'}\nsandbox:\n  network: true\n")
+        f.write("version: 1\nproject: p\npath: /b/proj\nsandbox:\n  network: true\n")
     pol = A.project_policy(pf)
-    try:
-        caches = A.agent_caches(pol, "p", "/agent/caches")
-    except SystemExit as x:
-        caches = str(x)
     check("unit_policy_network", pol["network"] is True and A.project_policy(None)["network"] is None, str(pol))
-    check("unit_agent_caches", caches == [("/agent/caches/p/big", "/srv/p-big"), ("/agent/caches/p/cc", "/var/cache/p-cc")], str(caches))
-    try:
-        A.agent_caches({"network": False, "build_path": "/b/proj", "caches": {"cc": "/x/p/cc"}}, "p", "/x")
-        refused = ""
-    except SystemExit as x:
-        refused = str(x)
-    check("unit_train_cache_never_agent_cache", "would be the landing train's cache" in refused, refused)
-    try:
-        A.check_plan([("bind", "/var/cache/p-cc", "/var/cache/p-cc")], train_caches=["/var/cache/p-cc"])
-        refused = ""
-    except SystemExit as x:
-        refused = str(x)
-    check("unit_check_plan_refuses_train_cache", "refusing to bind /var/cache/p-cc" in refused, refused)
     os.unlink(pf)
 
 
@@ -101,7 +83,6 @@ class Launcher:
     def __init__(self, e, a):
         self.e = e
         self.pkg = os.path.join(e.bin, "pkg")
-        self.cache_root = os.path.join(e.X, "agent-caches")
 
     def install(self):
         e = self.e
@@ -110,7 +91,6 @@ class Launcher:
         for f in ("__init__.py", "_bwrap.so"):
             e.root("install", "-m", "0755", os.path.join(e.a.bwrap_package, "bwrap", f), os.path.join(self.pkg, "bwrap", f))
         e.root("install", "-m", "0755", os.path.join(e.a.bwrap_package, "libbwrap.so.0"), os.path.join(self.pkg, "libbwrap.so.0"))
-        e.root("install", "-d", "-m", "0700", "-o", AGENT, self.cache_root)
 
     def argv(self, name, script, extra=()):
         e = self.e
@@ -118,8 +98,7 @@ class Launcher:
                "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, "GIT_CONFIG_NOSYSTEM=1", "BWRAP_PYTHON=" + self.pkg,
                "LD_LIBRARY_PATH=" + self.pkg]
         cmd = ["python3", os.path.join(e.bin, "agent_sandbox.py"), "--project", "p", "--name", name,
-               "--client", os.path.join(e.bin, "bs"), "--control", RUN + "/control.sock",
-               "--cache-root", self.cache_root]
+               "--client", os.path.join(e.bin, "bs"), "--control", RUN + "/control.sock"]
         for kv in IDENTITY:
             cmd += ["--env", kv]
         return env + cmd + list(extra) + ["--", "sh", "-c", script]
@@ -202,15 +181,20 @@ print("seccomp=" + [l for l in open("/proc/self/status") if l.startswith("Seccom
 def main_tests(e, L):
     pub = lambda: e.as_svc("git", "-C", os.path.join(e.svc, "projects", "p.git"), "log", "-1", "--format=%T %s", "refs/heads/published").stdout.strip()
     # 1. Launch by name: the folder is created through the API; git status, git commit, ninja -n and a
-    #    land through the agent socket.
+    #    sync through the agent socket (the engine supplies the workspace; it publishes nothing).
+    before = pub()
     r = L.run("s6a", "set -e; git status --porcelain; echo '/* s6 */' >> src/lib.c; git commit -qam 's6: agent commit'; "
-                     "ninja -n >/dev/null && echo NINJA_OK; bs agent land HEAD >/dev/null; git log -1 --format='TREE %T %s'")
+                     "ninja -n >/dev/null && echo NINJA_OK; bs agent sync >/dev/null; git log -1 --format='TREE %T %s'")
     tree = [l for l in r.stdout.splitlines() if l.startswith("TREE ")]
     ls = [f["id"] for f in json.loads(e.bs("folder", "ls", "--json").stdout)["folders"]]
     check("s6_launch_creates_folder", r.returncode == 0 and "s6a" in ls, "rc=%d ls=%s err=%r" % (r.returncode, ls, r.stderr[-600:]))
     check("s6_git_commit_ninja_in_sandbox", r.returncode == 0 and "NINJA_OK" in r.stdout and tree, "out=%r err=%r" % (r.stdout[-300:], r.stderr[-300:]))
-    check("s6_land_publishes", bool(tree) and pub() == tree[0][5:], "published=%r folder=%r" % (pub(), tree[:1]))
+    check("s6_sync_publishes_nothing", bool(tree) and pub() == before and before != tree[0][5:],
+          "published=%r before=%r folder=%r" % (pub(), before, tree[:1]))
     check("s6_lease_released_after_exit", L.lease("s6a") is None, "record=%r" % L.lease("s6a"))
+    # The owner publishes the same change the ordinary way (its own repository, `up --source`): the folder's
+    # commit is then published work, so the idle reaper may take s6a later (step 18).
+    e.publish("src/lib.c", "/* s6 */\n", append=True, msg="s6: agent commit")
     # 2. Launched again: the same folder (the commit is there), not a new one.
     r = L.run("s6a", "git log -1 --format=%s")
     n = len(json.loads(e.bs("folder", "ls", "--json").stdout)["folders"])
@@ -265,13 +249,12 @@ def main_tests(e, L):
     check("s6_network_default_loopback_only", r.returncode == 0 and ifs == ["lo"] and "HOSTLOOP_REACHED" not in r.stdout,
           "ifs=%s out=%r err=%r" % (ifs, r.stdout[-200:], r.stderr[-300:]))
     pf = os.path.join(e.home, "project-net.yml")
-    e.as_agent("sh", "-c", "cat > " + pf, inp="version: 1\nproject: p\nlanding:\n  path: %s\n  caches:\n    cc: %s\nsandbox:\n  network: true\n"
-               % (e.path, os.path.join(e.X, "train-cc")))
+    e.as_agent("sh", "-c", "cat > " + pf, inp="version: 1\nproject: p\npath: %s\nsandbox:\n  network: true\n" % e.path)
     # pasta maps the gateway's address to the host's loopback unless --no-map-gw: the listener must not
     # be reachable through the gateway either.
     gw = ("python3 -c \"import socket, subprocess\ngw = subprocess.run(['ip', '-4', 'route', 'show', 'default'], capture_output=True, text=True).stdout.split()[2]\n"
           "try:\n socket.create_connection((gw, %d), 2); print('GATEWAY_REACHED_HOST')\nexcept OSError as x: print('GATEWAY', x.errno)\"" % port)
-    r = L.run("s6a", probe + "; ip -4 route | grep -c default; " + gw + "; echo cached > %s/mark" % os.path.join(e.X, "train-cc"),
+    r = L.run("s6a", probe + "; ip -4 route | grep -c default; " + gw,
               ("--project-file", pf))
     lines = r.stdout.splitlines()
     ifs = lines[0].split() if lines else []
@@ -279,11 +262,6 @@ def main_tests(e, L):
           and "GATEWAY_REACHED_HOST" not in r.stdout and "GATEWAY " in r.stdout
           and len(lines) > 2 and lines[2].strip() != "0", "ifs=%s out=%r err=%r" % (ifs, r.stdout[-300:], r.stderr[-400:]))
     srv.close()
-    # 7. The agent's own cache: what the sandbox writes at the cache's path lands under --cache-root,
-    #    never in the train's directory.
-    agent_mark = e.root("cat", os.path.join(L.cache_root, "p", "cc", "mark"), check_rc=False).stdout.strip()
-    train = e.root("test", "-e", os.path.join(e.X, "train-cc"), check_rc=False).returncode
-    check("s6_agent_cache_namespace", agent_mark == "cached" and train != 0, "agent_mark=%r train_dir_exists=%s" % (agent_mark, train == 0))
     # 8. A second launcher of a held folder is refused, naming the holder.
     p = L.start("s6a", "exec sleep 600")
     holder = L.lease("s6a") or {}
@@ -336,10 +314,10 @@ def s6b_tests(e, L, probe):
     #     folders exceed at once (section 18).
     pf = os.path.join(e.home, "project-s6b.yml")
     r = e.as_agent("sh", "-c", "cat %s/overlayfs-pipeline.yml > %s && printf '  lease_idle_seconds: 4\n"
-                   "sandbox:\n  network: true\n' >> %s && cd %s && %s up -f %s --source ." % (
+                   "sandbox:\n  network: true\n' >> %s && cd %s && %s up -f %s" % (
                        e.src, pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
     check("s6b_up_accepts_sandbox_network", r.returncode == 0, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-600:]))
-    bad = e.as_agent("sh", "-c", "cat %s > %s.bad && printf '  bogus: 1\n' >> %s.bad && cd %s && %s up -f %s.bad --source ." % (
+    bad = e.as_agent("sh", "-c", "cat %s > %s.bad && printf '  bogus: 1\n' >> %s.bad && cd %s && %s up -f %s.bad" % (
         pf, pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
     check("s6b_up_still_rejects_unknown_sandbox_key", bad.returncode != 0 and "bogus" in bad.stderr, "rc=%d err=%r" % (bad.returncode, bad.stderr[-300:]))
     # 13. The launcher, given no --project-file, takes the policy from the folder API.
@@ -390,7 +368,7 @@ def s6b_tests(e, L, probe):
     check("s6b_unleased_after_launcher_exit", L.lease("s6a") is None, str(L.lease("s6a")))
     # 18. `up` again with an idle reap time every folder exceeds at once: the folder pass (the
     #     daemon's, and the one run here) reaps each clean folder it sees, except a leased one.
-    r = e.as_agent("sh", "-c", "sed 's/lease_idle_seconds: 4/lease_idle_seconds: 4\\n  idle_reap_hours: 0.0001/' %s > %s.reap && cd %s && %s up -f %s.reap --source ." % (
+    r = e.as_agent("sh", "-c", "sed 's/lease_idle_seconds: 4/lease_idle_seconds: 4\\n  idle_reap_hours: 0.0001/' %s > %s.reap && cd %s && %s up -f %s.reap" % (
         pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
     check("s6b_up_idle_reap", r.returncode == 0, "rc=%d err=%r" % (r.returncode, r.stderr[-400:]))
     time.sleep(3)

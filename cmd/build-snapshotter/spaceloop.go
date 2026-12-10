@@ -345,20 +345,10 @@ func (l *spaceLedger) jobExceeded() {
 	l.mu.Unlock()
 }
 
-// reservationCeiling: the smaller of the project's
-// landing.max_reservation_bytes (landings and execs) and 25 % of MemTotal;
-// 0 when neither is known.
+// reservationCeiling: 25 % of MemTotal (0 when unknown). The project's
+// landing.max_reservation_bytes went with the landing section.
 func reservationCeiling(cfg *Config, kind, project string, memTotal uint64) (uint64, string) {
-	c, why := memTotal/4, "25% of MemTotal"
-	if kind == "worktree" {
-		return c, why
-	}
-	if p, err := loadProject(cfg, project); err == nil && p.file.Landing != nil && p.file.Landing.MaxReservationBytes != "" {
-		if n, err := parseSize(p.file.Landing.MaxReservationBytes); err == nil && n > 0 && (c == 0 || uint64(n) < c) {
-			c, why = uint64(n), "landing.max_reservation_bytes"
-		}
-	}
-	return c, why
+	return memTotal / 4, "25% of MemTotal"
 }
 
 // sums returns Q x the reservations booked on dev (every dev when dev is
@@ -978,12 +968,8 @@ func enginePaths(cfg *Config) []string {
 		if p.file.Worktree != nil {
 			paths = append(paths, p.file.Worktree.Root) // where the uppers live
 		}
-		if p.file.Landing == nil {
-			continue
-		}
-		paths = append(paths, p.file.Landing.Path)
-		for _, cache := range p.file.Landing.Caches {
-			paths = append(paths, cache.Path)
+		if p.file.Path != "" {
+			paths = append(paths, p.file.Path)
 		}
 	}
 	return paths
@@ -1338,34 +1324,11 @@ func spaceSteps(cfg *Config, self string, l *spaceLedger) []reclaimStep {
 				}
 				closeConn()
 			}
-			sweepExecDirs(cfg)
 			if err := runWtchainSteps(ctx, cfg, self, []string{"recover"}, []string{"gc", "-apply"}); err != nil {
 				errs = append(errs, err.Error())
 			}
 			if errs != nil {
 				return fmt.Errorf("%s", strings.Join(errs, "; "))
-			}
-			return nil
-		}},
-		{"caches", func(ctx context.Context) error {
-			names, _ := projectNames(cfg)
-			for _, name := range names {
-				p, err := loadProject(cfg, name)
-				if err != nil || p.file.Landing == nil {
-					continue
-				}
-				for cache, volume := range p.file.Landing.Caches {
-					// Decided per cache under the ledger's lock: a project with
-					// an admitted or queued landing or exec keeps its caches;
-					// otherwise its new jobs wait until this cut is done.
-					if !l.beginTrim(name) {
-						logger.Info("reclaim: cache kept, the project has admitted jobs", "project", name, "cache", cache)
-						continue
-					}
-					n, err := trimCache(volume.Path, volume.SoftBytes)
-					l.endTrim(name)
-					logger.Info("reclaim: cache trimmed to its soft size", "project", name, "cache", cache, "soft_bytes", volume.SoftBytes, "files_removed", n, "error", errString(err))
-				}
 			}
 			return nil
 		}},

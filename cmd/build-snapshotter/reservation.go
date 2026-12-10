@@ -156,19 +156,6 @@ func (q ticketQueue) enqueue(cfg *Config) (*heldTicket, error) {
 	return t, err
 }
 
-// write replaces the data of the holder's own ticket under the queue lock, so
-// a scan never reads a torn record.
-func (q ticketQueue) write(cfg *Config, t *heldTicket, data string) error {
-	return q.withLock(cfg, func() error {
-		if err := t.file.Truncate(0); err != nil {
-			return err
-		}
-		killPoint("ticket-truncated")
-		_, err := t.file.WriteAt([]byte(data), 0)
-		return err
-	})
-}
-
 // holders names the pids holding a ticket, for refusals.
 func (q ticketQueue) holders(seq uint64) string {
 	file, err := os.Open(q.path(seq))

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh [--activate] PREFIX -- install the committed state of this
 # repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,overlay-land.sh,worktree.py,worktree_holders.py,
+# {build-snapshotter,worktree.py,worktree_holders.py,
 # folder_rechain.py,folder_safepath.py,folder_gitstate.py,folder_adopt.py,SHA256SUMS,
 # bin/fuse-overlayfs,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
@@ -248,7 +248,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter overlay-land.sh worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
+files=(build-snapshotter worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
 fork_record
 stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
@@ -314,4 +314,4 @@ if [[ -n $activate ]]; then
     "${sudo[@]}" "$release/build-snapshotter" handover "$prefix" ||
         { say "the handover of a running daemon failed (above); $prefix/current names $commit already"; exit 1; }
 fi
-printf '%s\n' "$release/build-snapshotter" "$release/overlay-land.sh"
+printf '%s\n' "$release/build-snapshotter"

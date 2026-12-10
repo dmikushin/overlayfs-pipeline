@@ -1,21 +1,15 @@
 ---
 name: overlayfs-pipeline
-description: Develop and operate the OverlayFS pipeline service in its two modes, landing (verification and Git publication of a project's published line) and worktree (agents' copy-on-write development trees over service-owned source layers); use for workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
+description: Develop and operate OverlayFS workspaces for Git projects, including bwrap launch, workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
 ---
 
 # OverlayFS pipeline
 
-One service (`build-snapshotter daemon`, its own system user) serves projects declared by `overlayfs-pipeline.yml`, in two modes a project may use together:
-
-- **Landing** (`landing:`): one published line per project, a speculative landing train that verifies each change in an OverlayFS snapshot of the published tip inside a minimal build root, and publication by compare-and-swap. Snapshots live in the service's store; builds never see it.
-- **Worktree** (`worktree:`): agents' development trees, each a fuse-overlayfs mount the CLIENT makes as itself over a chain of source layers the SERVICE builds from the canonical repository and verifies against `git ls-tree`; the upper and the mount are the caller's. Worktrees made by the predecessor tool `wt` (kept unchanged as `tests/legacy_wt.py`) can be imported live.
-
-The two share the canonical repository (`projects/<p>.git`), the control socket, the request supervisor and the config; they keep separate storage (snapshots in `root`, layers in `worktree_layers`) and separate locks. A landing through the daemon extends the project's worktree chain.
+`build-snapshotter daemon` supplies copy-on-write workspaces for projects declared by `overlayfs-pipeline.yml`. The bwrap launcher opens a folder at the top-level `path:`. Git runs the project's own commit hooks; the service neither verifies nor publishes Git commits.
 
 `README.md` at the repository root is the overview (architecture, install, quick start, threat model); this document is the operational reference. Before changing lifecycle or publication, read the commit history of the code you change (`git log -S`). Separate independently reproduced defects from hypotheses and record evidence against the exact revision.
 
-- Run builds in private mount namespaces at stable absolute paths. Reuse immutable warm build outputs and keep build caches outside snapshots (cache volumes). Do not copy the base per job or mount disk-backed project symlinks into the RAM tree.
-- Verify the exact candidate before Git publication. Never mark a rejected or stale candidate as landed. Preserve active leases and their ancestry; remove unneeded snapshots through the snapshotter API, leaf first. Do not delete backend directories or active build state directly.
+- Run project builds and ordinary Git commands inside the workspace. Preserve active leases and their ancestry; remove unneeded snapshots through the snapshotter API, leaf first. Do not delete backend directories or active workspace state directly.
 - Use a disposable backend, socket, and Git fixture for tests. Never aim a test at a live service.
 - For lifecycle changes, reproduce the failure first. Test normal operation, interrupted builds, stale publication, low space, and recovery; verify warm objects are reused and retained storage stays bounded. Report component, operation, cause, and tested outcome. Keep an audit trail with job, snapshot, and Git identifiers.
 - The coordinator owns live deployment and any changes to shared refs. Do not restart workers, migrate live storage, or push without authorization.
@@ -28,7 +22,7 @@ GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter ./cmd/build-sna
 GO111MODULE=on go test -count=1 ./...                                                                # unit: mountinfo, dqblk, config nesting, lease retry
 python3 integration_test.py OUT/build-snapshotter                     # every scenario: compose_* project files, review_* landing-side review regressions (review_w1 needs sudo for an /opt/overlayfs-pipeline-selftest-* prefix), worktree_* and review2_*..review5_* worktree mode with real FUSE mounts; about 10 min
 python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
-python3 integration_test.py BINARY -k land_adapter                      # one scenario
+python3 integration_test.py BINARY -k compose_path_only                # workspace-only registration
 python3 integration_test.py BINARY -k repo_layout                       # repository layout, README sections, deny-list in documents
 python3 integration_test.py BINARY -k engine_has_no_project_identifiers # deny-list over engine sources and documents
 deploy/selftest-isolation.sh --negative                                 # real disposable system user (sudo): kernel-permission checks + their negative controls
@@ -50,7 +44,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
   [-log-file LOG] [-min-free-bytes N] [-max-backend-bytes N] [-user-quota auto|required|off] \
   [-checkpoint-depth 24] [-maintenance-every 8] [-maintenance-min-interval 60] \
   [-lock-timeout 600] [-publication-wait 3600] [-publication-queue-max 32] [-speculation-depth 8] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]... \
-  [-projects DIR] [-project-path PREFIX]... [-control SOCKET] [-allowed-mount DIR]... [-worktree-layers DIR]
+  [-projects DIR] [-project-path PREFIX]... [-control SOCKET] [-worktree-layers DIR]
 ```
 
 `root`, `state`, `view`, `projects` (canonical repositories and project records for `daemon`) and `worktree_layers` (the worktree chains; empty: no worktree mode; init makes it setgid 2750, `provision.sh -L` gives it to the clients' group) must be disjoint, and `socket`, `log_file` and `control` must lie outside all of them. A project's build path, caches, mounts and worktree root are checked against all of these (`pipelineDirs`).
@@ -68,19 +62,17 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 | `sweep [-apply] [-everything] [ROOT...]` | Plan (default) or reclaim everything not reachable from head, config `protect`, the given roots, or a held lease. Refuses an empty root set unless `-everything`. |
 | `remove [-apply] NAME` | Delete one committed leaf that is not a root and not leased. Dry run by default. |
 | `archive -o FILE NAME` / `restore -i FILE [-head [-expect OLD]] NAME` | Tar of the merged view (sha256 printed); restore into a new snapshot, optionally publishing it as head by CAS. Both check space first (archive: on the backend's filesystem the full admission check, elsewhere free space for the chain's stored usage). `restore -head` does not take the publication reservation: it is the operator's override, and a publisher in flight then fails its CAS and is reclaimed. |
-| `train -name TRAIN -- cmd` | Land one change through the speculative landing train TRAIN (below). cmd is run once per phase with `$BUILD_SNAPSHOTTER_PHASE` = `tip`, `prepare`, `verify`, `publish` or `discard` and its operands in `$BUILD_SNAPSHOTTER_BASE` / `$BUILD_SNAPSHOTTER_CANDIDATE`; the protocol is documented at the top of `train.go`. |
 | `pin NAME -- cmd` | Keep NAME (existing or not yet committed) from sweep/remove while cmd runs. |
 | `pause -reason TEXT` / `resume` | Operator stop for admissions; maintenance still works. |
 | `check-quota-mount PATH` | The B9 precondition `provision.sh` and the unit's `ExecStartPre` run: exit 0 when the filesystem holding PATH is mounted with `usrquota`; otherwise exit 1 printing the `/etc/fstab` line with `usrquota` added (without it `setquota` fails and every build would be refused with 75). |
 | (builds) | A project build's mount worker binds its own binary read-only at `/.overlayfs-pipeline/build-snapshotter` in the minimal root, starts the build, then execs `/usr/bin/nsenter` into the build's mount namespace and continues there as `mount-worker-wait` (PID-1: reaps, forwards termination as SIGKILL, kills every remaining process of the build once its command ends, exits with the command's status; refused before the build starts when nsenter is missing): no process or file of the host tree remains, so a host FUSE mount (a worktree) unmounted while builds run is released at once. Needs util-linux `nsenter` on the host. Request supervisors use slave propagation for the same reason. A build stopped on purpose (cancelled speculative verification, down, a client that left) is logged `build cancelled` / `cancelled` at INFO, never as a failure. A rejected candidate's verify output (last `verify_log_max_bytes`, default 1 MiB) is kept in `<projects>/<project>.rejected/` (0640, the repository's group; newest `verify_log_keep`, default 20) and named in the refusal. |
 | `exec -project P -commit REV [-o DIR] -- CMD` (client) | Build an UNPUBLISHED commit of the caller's repository: its objects and submodule packs are prepared and sent as for `land`, indexed into a private directory of the request (`<state>/exec/<project>/exec-*/{repo.git,modules/}`, 0700, the canonical store and the shared mirrors as alternates; bound read-only into its own build only; nothing enters the canonical repository or the shared mirrors), built in a throwaway snapshot of the nearest first-parent ancestor of `REV^` with a generation, tree at REV, results as with `exec -o`; no ticket, ref or record change; `down` cancels it; the private directory goes with the request (a leftover, its lease free, is swept at daemon start, every reap interval and by the next exec -commit). Every git in a snapshot runs with `gc.auto=0` and `maintenance.auto=false`, and a snapshot's `.git` borrows the canonical objects (alternates), so a layer holds only what its commit adds. Caches and the build path are bound into builds alone (locked host mounts below them are covered with an empty tmpfs). |
 | `daemon` | The service (below): runs `serve` in process, serves clients on the config's `control` socket, runs client requests as itself, and maintains the worktree chains. |
-| `up [-f FILE] [--source REPO]` | Converge a project to its `overlayfs-pipeline.yml` (below): a new project gets its canonical repository with REPO's HEAD as the first published commit; an unchanged file (and unchanged hooks) changes nothing; a changed `path`, or a changed `seed` or `verify` hook (its path in the file, or its content on the published line since the last `up`), seeds a new epoch while the old generation serves; a hook change is also an audit event `project hooks changed` naming the caller's pid, uid and cmdline and the old and new hook paths and blob ids; then the train is open. The client sends the file's bytes; the service never reads user paths. |
+| `up [-f FILE] [--source REPO]` | Register or update a workspace project. The client sends its configuration and, with `--source`, the Git objects for the source checkout's HEAD. The service prepares a source-only snapshot; it does not run project build commands or commit hooks. |
 | `down PROJECT` / `down -project P -purge` | Close the train to new landings (exit 75 "project is down") and drain it: landings already in the train finish on their own merits (published or refused), bounded by `publication_wait_seconds` (when they do not finish in time `down` exits 1 naming how many remain, the project not down yet; the train stays closed, run `down` again or `up`); then mark the project down (running execs cancel). It deletes nothing: repository, stored file and snapshots stay, and `up` brings the project back. Any client may run it; `-purge` (release the snapshots, delete the repository) is the operator's. |
 | `ps`, `config [PROJECT]`, `logs [PROJECT]` | One line per project (state, epoch, published OID, generation, queue depth); the stored file; the project's last 200 audit records. |
 | `explain [-full-argv] REQUEST\|COMMIT\|TRAIN:TICKET`, `logs [-full-argv] REQUEST` | What happened to one request (who, when, command, phase, outcome, cause; for a landing ticket, candidate, base, snapshot, kept verify output; a client that left: `client_gone`), or one line per request that carried a commit or a ticket; every audit record of one request plus its transcript (what its client was shown on stderr; an `exec` command's own output goes to the client and is not retained), uncapped. Command lines show only command, project and argument count; `-full-argv` shows them (each argument cut at 200 bytes on a UTF-8 boundary) and is itself recorded (`event=full_argv`). The group-readable audit log (0640) holds a command line only as `{command, project, args: count, commits, ref}`; the full list is in `<log>-argv.jsonl` next to it (0600, the service's only, same rotation), which `-full-argv` reads. The engine does not echo arguments (the adapter logs only their count); as defense in depth every positional `exec` argument of 4 bytes or more that is not a flag and not the project's name is replaced by `<arg#N>` in the free-text fields of decoded records (`msg`, `error`, `line`, `verify_last_line`, ...) and in non-engine lines of the transcript; the engine's own fields (component, op, project, snapshot, ticket) are never rewritten (1-3 byte arguments are kept, they would mangle every line); a `land`'s positionals (commit id, targets) are not redacted. Engine messages quote a client string only up to 64 bytes. **argv is not a place for secrets**: it is visible in the process list to every uid on the host, and the engine cannot scrub a secret that a build tool prints itself; pass secrets in a file. History at the config's `previous_log_file` (set by provision.sh when it moved the log out of `private/`) is read too. Every request prints `build-snapshotter: request ID` first, and every refusal carries the ID. |
-| `land -project P COMMIT [ARG...]` | As a client: sends COMMIT (resolved in the caller's repository) as a thin pack against the published line, lands it, prints the published OID (stdout carries nothing else). ARGs are targets: each must be a file of COMMIT's tree, such a path without its extension, or a bare token `^[A-Za-z0-9][A-Za-z0-9._/+-]{0,63}$` (`all`, `gate`); anything else is refused before the build (exit 2, the target not echoed). Accepted ones go to the project's verify script verbatim. Following the line in a developer repository is the project entry point's business. |
-| `exec -project P [-o DIR] -- cmd` | Run cmd at the published tip in a throwaway snapshot at the build path; `-o DIR`: the files cmd leaves in `$OVERLAY_LAND_OUT` come back as a tar stream the client extracts into DIR. |
+| `folder create --project P --name NAME`, `folder ls --json`, `folder release NAME` | Create, list and release workspaces. The launcher normally creates or reopens the workspace for you. A live lease prevents release. |
 | `project -project P` | Print the canonical repository and the published ref (for clients that fetch it). |
 | `worktree CMD ...` | Worktree mode, run as the caller, never through the daemon (below). |
 | `wtchain -project P -op OP` | Its service side: `info ensure register unregister list gc verify` through the socket (gc as a plan); `extend compact gc -apply` are the daemon's and operators'. |
@@ -88,7 +80,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 48 in the daemon's config, 31 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 47 in the daemon's config, 18 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -125,7 +117,6 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `protect` | `null` (none) | Snapshot names every sweep keeps, with their ancestry. |
 | `projects` | absent (never written by `init`; empty: no projects) | The canonical repositories and project records; without it `land`, `exec`, `project` and `generation` are refused ("config has no projects directory"), and the daemon only serves landings and execs. |
 | `control` | `/run/overlayfs-pipeline/control.sock` | The daemon's control socket for clients; `init -control` writes it, `daemon` takes no `-control` flag. |
-| `allowed_mounts` | absent (never written by `init`; empty: no mounts at all) | The directories under which a project file may declare `landing.mounts`. |
 | `project_paths` | absent (never written by `init`; empty: no build path is allowed) | The directories under which a project file may put its build path and caches. |
 | `worktree_layers` | absent (never written by `init`; empty: no worktree mode) | The worktree layer chains and registry; `init -worktree-layers` creates it setgid 2750. |
 | `shadow_root` | absent (never written by `init`; empty: `<dir of root>/shadow` when the store is not tmpfs, otherwise `projects`) | Holds each project's private repository of worktree engine state (`<project>.shadow.git`, 0700). |
@@ -147,26 +138,13 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 
 #### Project file keys
 
-`overlayfs-pipeline.yml` in the project's repository (project.go; strict, unknown keys are errors). The file's own `path` keys (`landing.path`, `landing.caches` entries) are directories checked against `project_paths`.
+`overlayfs-pipeline.yml` in the project's repository (project.go; strict, unknown keys are errors). The mount path is checked against `project_paths`. Git commit hooks belong to the project, not this file.
 
 | Key | Default | Effect |
 |---|---|---|
 | `version` | none, required | `1`. |
 | `project` | none, required | The project name, `[a-z0-9][a-z0-9-]*`. |
-| `landing` | absent: no landing mode | The section below; a project without it cannot seed, verify or land. |
-| `landing.path` | none, required in `landing` | Absolute build path under config `project_paths`; builds see the snapshot there. A changed path seeds a new epoch. |
-| `landing.seed` | none, required in `landing` | Script in the tree (relative, no `..`) that builds the published tip into a new generation. A changed hook seeds a new epoch. |
-| `landing.verify` | none, required in `landing` | Script in the tree that judges a landing by its exit status (1..125 is a verdict); the published line's copy runs, never the candidate's. |
-| `landing.limits` | absent: the config's `speculation_depth` and `publication_queue_max` | `{speculation_depth, queue_max, quota}` for this project. |
-| `landing.max_reservation_bytes` | absent: only 25 % of MemTotal caps it | Ceiling of the reservation of this project's landings and execs (a size, `512M`, `8G`); their cgroup's `memory.max` is 2 x the capped reservation. A job ended at its own `memory.max` fails with "exceeded its memory limit N" and is counted in `status` (`space.jobs_exceeded_memory_limit`). |
-| `landing.limits.speculation_depth` | absent or 0: the config's `speculation_depth` | Train depth of this project. |
-| `landing.limits.queue_max` | absent or 0: the config's `publication_queue_max` | Live tickets this project's train accepts before refusing (75). |
-| `landing.limits.quota` | absent: no project quota | Bytes the project's snapshots may use; admission fails closed above it. |
-| `landing.caches` | absent: no cache volumes | `{NAME: DIR}` or `{NAME: {path: DIR, soft_bytes: SIZE}}`: directories kept across snapshots and epochs, writable in this project's builds, hooks get `PIPELINE_CACHE_<NAME>`. |
-| `landing.caches.path` | none, required in the `{path, soft_bytes}` form | The cache volume's absolute directory (the same as the short form `NAME: DIR`). |
-| `landing.caches.soft_bytes` | 10737418240 (10 GiB) | What the daemon's reclaim cuts a cache volume back to, least recently used files first. |
-| `landing.network` | absent: false | `true` gives this project's builds the host network; by default they get only loopback. |
-| `landing.mounts` | absent: none | Host directories bound read-only into this project's builds; each must lie under the config's `allowed_mounts`. |
+| `path` | none, required for folders | Absolute workspace mount path inside the sandbox, below an allowed `project_paths` prefix. |
 | `worktree` | absent: no worktree mode for this project (or no config `worktree_layers`: refused) | The section below. |
 | `worktree.root` | none, required in `worktree` | Where worktree mountpoints are created; under config `project_paths`, not over the pipeline's directories. |
 | `worktree.name` | none, required in `worktree` | Mountpoint name pattern with exactly one `{name}` and no `/`. |
@@ -232,14 +210,7 @@ Project file `overlayfs-pipeline.yml` (in the project's repository; strict: unkn
 ```yaml
 version: 1
 project: example                    # [a-z0-9][a-z0-9-]*
-landing:                            # optional
-  path: /dev/shm/example-warm       # absolute, under config project_paths, not over the pipeline's own directories
-  seed: tools/pipeline-seed.sh      # relative, inside the project tree, no ..
-  verify: tools/pipeline-verify.sh
-  limits: { speculation_depth: 8, queue_max: 128, quota: 64G }   # optional
-  caches: { build-cache: /dev/shm/example-cache }               # optional cache volumes
-  network: false                                                # optional; true gives builds the host network
-  mounts: [/opt/toolchains/example]                             # optional host directories, read-only
+path: /dev/shm/example/workspace     # absolute, below a configured project_paths prefix
 restart: unless-stopped             # optional: unless-stopped (default) | no (R7 restart policy)
 worktree:                           # optional; needs config worktree_layers
   root: /dev/shm                    # where mountpoints are; under config project_paths, not inside the pipeline's directories
@@ -251,26 +222,7 @@ sandbox:                            # optional; the agent sandbox (deploy/agent_
   network: false                    # optional: true gives the agent's sandbox outbound access through pasta (default false: loopback only)
 ```
 
-**Hooks, a minimal example.** The hooks are plain executables in the project tree; the pipeline runs them and reads only their exit status. A project whose build is one C file:
-
-```sh
-#!/bin/sh
-# tools/pipeline-seed.sh: build the published tip once; its outputs are the warm tree every landing starts from.
-set -eu
-mkdir -p out
-cc -O2 -o out/hello src/hello.c
-```
-
-```sh
-#!/bin/sh
-# tools/pipeline-verify.sh: rebuild on the candidate (only what changed is newer than the warm outputs) and check the result.
-set -eu
-[ out/hello -nt src/hello.c ] || cc -O2 -o out/hello src/hello.c
-./out/hello > out/actual.txt
-cmp out/actual.txt tests/expected.txt
-```
-
-Build outputs go to ignored paths (`out/` in `.gitignore`): the tree must stay clean after each hook.
+**Project hooks.** Git invokes the repository's native `pre-commit` hook on `git commit`; the service does not invoke it. See the [Hello workspace example](../../examples/hello/README.md) for a hook that builds and tests the example.
 
 **Submodules** travel like the main line: the client has every submodule commit in its own `.git/modules`, so `up --source` and `land` send packs of the submodule commits the commit names (a landing only those whose gitlink changed, thin against the old commit; nested submodules included) as a tar stream on one more descriptor. The service keeps one bare mirror per submodule path, `projects/<p>.modules/<path>.git` (service-owned, group-readable, every received commit referenced by `refs/pipeline/<oid>`), refuses a commit naming a submodule commit its mirrors lack (naming the path and commit) before any build (a changed submodule travels with its whole history, so a mirror that lacks the old commit still gets everything), and checks submodules out in seed, verify and exec from those mirrors only (each submodule URL in the snapshot's `.git/config` is set to its mirror, recursively): no network and no credentials in the service, whatever URLs `.gitmodules` records.
 
@@ -303,18 +255,6 @@ The daemon ignores SIGHUP (logged; a terminal or session that goes away does not
 - Lease acquisition verifies the locked inode and retries at most 6 times with exponential backoff when a concurrent sweep prunes the file.
 - Checkpoint: at `checkpoint_depth` layers the merged view is copied once into `flat-<parent>` (per-parent lock), after checking space for the chain's stored usage.
 - OverlayFS in a user namespace leaves `work/work` with mode 000; `serve` restores owner access before Remove/Cleanup, which otherwise left backend directories without records.
-
-## Landing adapter (`overlay-land.sh`)
-
-The daemon runs `overlay-land.sh` for a project with its settings in the environment (`project.go` `environ`: `OVERLAY_LAND_PROJECT REPO REF PATH SEED VERIFY LOCK PREFIX TRAIN TRAIN_FLAGS`, all required) and always fixes its mode:
-
-```sh
-overlay-land.sh --seed                       # (up) seed the published tip into <prefix><tip>
-overlay-land.sh --exec [--tar-out] -- CMD... # run CMD at the tip in a throwaway snapshot at the build path
-overlay-land.sh --land COMMIT [ARG]...       # land COMMIT (already in REPO); ARGs go to verify; prints the published OID
-```
-
-A landing first checks that the commit is one non-merge commit without submodule changes and not already part of the published line, then joins the project's train and implements its phases: `prepare` applies the commit to BASE with `git merge-tree`, which rebases the commit's own diff onto BASE (a diff that does not apply fails, naming the conflicting paths: "`C` does not apply to the published line at `BASE`", then "conflicting paths: ..."; one whose merge-tree fails naming no conflicting path is told in one line as "the rebase of candidate `C` (parent `P`) onto the base `BASE` cannot be computed", with git's words; a tree equal to BASE's is "already contained: the diff of `C` against its parent `P` is already contained in `BASE`, the published tip", or ", a train candidate only, not the published tip" when BASE is the candidate of a landing in front, and then "nothing to land") and creates the candidate with `commit-tree` (committer: the change's own unless `GIT_COMMITTER_*` is set); `verify` builds in a snapshot of the nearest first-parent ancestor of the candidate that has a `<prefix><oid>` snapshot (the tip, or a verified candidate in front), pinned, runs the project's verify script there and commits `<prefix><candidate>`; an existing one is reused as the verdict; `discard` removes an unpublished candidate. Publication is `git update-ref <ref> <candidate> <base>` (CAS) under `OVERLAY_LAND_LOCK`; a CAS refused because the line moved out of band exits 75 from `publish`, and the train rebuilds the landing on the new tip. `--exec --tar-out`: CMD writes its results into the empty tmpfs `$OVERLAY_LAND_OUT` (mounted over the view path once the snapshot is bound at the build path); its stdout goes to stderr and the results come out as a tar stream.
 
 ## Migrating an installation of an older binary (not tested live)
 
@@ -468,7 +408,6 @@ python3 deploy/agent_sandbox.py --folder FOLDER.json [-- CMD...]
   - A seccomp filter that returns EPERM for `mount`, `umount2`, `pivot_root`, the new mount API, `ptrace`, `process_vm_writev`, `keyctl`, `add_key` and `request_key`. It is supported on x86_64 and aarch64; on any other machine the launcher refuses to start.
   - Never bound, and refused by `check_plan`: the control socket, `docker.sock`, `/run/user`, `/dev/fuse`, an upper, `$HOME`, and the landing train's cache directories.
 - **Network.** The launcher reads `sandbox.network` from the folder API (`sandbox: {network: bool}` in the folder JSON, from the project file `up` accepted). `true` gives the sandbox outbound access: the network namespace is still the sandbox's own, and pasta attaches to it with `--no-map-gw` and no inbound ports, so the host's loopback services stay unreachable, directly and through the gateway. `false` (the default): loopback only. `--project-file FILE` overrides the API's value when the file sets `sandbox.network`.
-- **Caches.** Each `landing.caches` volume (read from `--project-file`) outside the build path is bound from the agent's own `--cache-root/<project>/<name>` (default `/var/tmp/overlayfs-pipeline-agent-<uid>`), never from the train's directory.
 - `--print` prints the plan (binds, network mode) as JSON. It takes no lease and starts no sandbox.
 
 Tests: `tests/agent_sandbox_acceptance.py` (`--only unit` needs no service) and `tests/agent_sandbox_mutants.py`.

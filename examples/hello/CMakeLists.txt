@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(pipeline_hello C)
+add_executable(hello hello.c)
+enable_testing()
+add_test(NAME hello COMMAND hello)
+set_tests_properties(hello PROPERTIES PASS_REGULAR_EXPRESSION "Hello from the workspace!")

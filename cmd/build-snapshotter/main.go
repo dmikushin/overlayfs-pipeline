@@ -52,27 +52,26 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   archive   write a committed snapshot as tar: archive -o FILE NAME
   restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME
   pin       keep NAME (existing or future) from sweep/remove while a command runs: pin NAME -- cmd...
-  train     land one change through a speculative landing train: train -name TRAIN -- cmd... (see train.go for the phase protocol)
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
   daemon    run the plugin and serve clients on the config's control socket
   check-state  exit 0 if this release accepts the state format on disk (its own or an older one), non-zero naming both formats if not
 
 Projects (declared by overlayfs-pipeline.yml in the project's repository):
-  up        converge a project to its file: up [-f FILE] [--source REPO] (--source: first published commit of a new project)
+  up        converge a project to its file: up [-f FILE] [--source REPO] (--source: HEAD of REPO becomes the source of a new project
+            or fast-forwards an existing one; its tree is checked out into a snapshot at path:,
+            no project code runs)
   down      close the project's train and release its snapshots: down PROJECT (operator: -project P -purge also deletes it)
   ps        one line per project
   config    print the stored project file: config [PROJECT]
   logs      audit records about a project: logs [-project P] (the last 200); logs [-full-argv] REQUEST (every record and the transcript of one request)
   explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT|TRAIN:TICKET (who, when, phase, outcome, cause; a landing's ticket, candidate, base, snapshot)
-  land      land one commit on the project's published line: land -project P COMMIT [ARG...] (ARGs go to its verify script)
-  exec      run a command at the tip of a project: exec -project P [-o DIR] -- cmd...
   project   print the project's canonical repository and published ref: project -project P
   worktree  worktree mode, as the caller: worktree create NAME [--base OID] | remove NAME [--discard] | ls | status [NAME] | verify | recover [NAME] | import PATH|--all [--dry-run] [--jobs N]
   wtchain   the service side of worktree mode: wtchain -project P -op OP [-base OID] [-name N] [-chain ID]
 
 Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,
-land, exec, project, status, list, head and sweep (plan only) are sent to the
+project, status, list, head and sweep (plan only) are sent to the
 daemon at $BUILD_SNAPSHOTTER_CONTROL (default
 /run/overlayfs-pipeline/control.sock). Everything else is for operators, run
 as the service user with -config.
@@ -207,17 +206,16 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
-	var generation, commit, reason, output, input, expect, trainName string
-	var publish, apply, everything, usageFlag, asJSON, setHead, tarOut, purge, fullArgv, legacyName bool
+	var generation, commit, reason, output, input, expect string
+	var publish, apply, everything, usageFlag, asJSON, setHead, purge, fullArgv, legacyName bool
 	var protect stringList
-	var speculation, queueMax int
-	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, execCommit, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt string
+	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon", "check-state":
 	case "explain":
 		flags.BoolVar(&fullArgv, "full-argv", false, "print the requests' full command lines (audited); default: command, project and argument count")
-	case "land", "exec", "project", "generation", "down", "config", "logs", "wtchain", "restore-runtime":
+	case "project", "generation", "down", "config", "logs", "wtchain", "restore-runtime":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
 		case "logs":
@@ -236,14 +234,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			flags.StringVar(&wtAt, "at", "", "op gitread: the engine-copy entry (default: the newest)")
 			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
 			flags.BoolVar(&legacyName, "legacy-name", false, "op unregister: accept a name an older client created that the name rules now refuse (audited)")
-		case "land":
-			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
-			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
-		case "exec":
-			flags.BoolVar(&tarOut, "tar-out", false, "write the files the command leaves in $OVERLAY_LAND_OUT as a tar stream to stdout")
-			flags.StringVar(&execCommit, "commit", "", "build this full commit id (unpublished; its objects on -objects-fd) instead of the published tip")
-			flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a thin pack with the commit's objects")
-			flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the commit's submodule commits")
 		case "down":
 			flags.BoolVar(&purge, "purge", false, "also delete the canonical repository and the stored file (operator only)")
 		}
@@ -253,10 +243,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		flags.StringVar(&tip, "tip", "", "the first published commit of a new project")
 		flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip")
 	case "serve", "head", "resume", "pin", "ps":
-	case "train":
-		flags.StringVar(&trainName, "name", "", "train name; landings on one name are ordered and stacked (required)")
-		flags.IntVar(&speculation, "speculation-depth", 0, "override speculation_depth for this train (0: config)")
-		flags.IntVar(&queueMax, "queue-max", 0, "override publication_queue_max for this train (0: config)")
 	case "status":
 		flags.BoolVar(&asJSON, "json", false, "print one JSON object")
 	case "list":
@@ -355,7 +341,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		audit.Close()
 	}()
 	positional := flags.Args()
-	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "train", "land", "exec", "logs", "explain"}, command) && len(positional) != 0 {
+	if !slices.Contains([]string{"run", "sweep", "remove", "archive", "restore", "pin", "logs", "explain"}, command) && len(positional) != 0 {
 		return usageError{fmt.Errorf("%s takes no positional arguments", command)}
 	}
 	if mustAnswer && readOnlyHelped[command] {
@@ -382,8 +368,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return printGeneration(ctx, cfg, projectFlag)
 	case "wtchain":
 		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, legacyName, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt)
-	case "land", "exec", "project":
-		return projectCommand(ctx, cfg, command, projectFlag, tarOut, execCommit, objectsFD, modulesFD, positional)
+	case "project":
+		return projectCommand(cfg, projectFlag)
 	case "up":
 		if fileFD < 0 {
 			return usageError{errors.New("up requires -file-fd (the client sends the project file)")}
@@ -434,21 +420,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		}
 		logger.Info("admission resumed")
 		return nil
-	case "train":
-		// flag.Parse consumes the "--" separator.
-		if len(positional) == 0 {
-			return usageError{errors.New("train requires -name TRAIN -- command [args...]")}
-		}
-		if err := checkName("train name", trainName); err != nil {
-			return err
-		}
-		if speculation > 0 {
-			cfg.SpeculationDepth = speculation
-		}
-		if queueMax > 0 {
-			cfg.PublicationQueueMax = queueMax
-		}
-		return land(ctx, cfg, trainName, positional)
 	case "pin":
 		if len(positional) < 3 || positional[1] != "--" {
 			return usageError{errors.New("pin requires NAME -- command [args...]")}

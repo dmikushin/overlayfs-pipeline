@@ -332,9 +332,9 @@ func folderAdopt(ctx context.Context, cfg *Config, uid int, name, id string, sta
 		closeFDs()
 		return err
 	}
-	if p.file.Landing == nil {
+	if p.file.Path == "" {
 		closeFDs()
-		return usageError{fmt.Errorf("project %s declares no landing section: a folder stands on its landing snapshots", name)}
+		return usageError{fmt.Errorf("project %s declares no path: a folder stands on its source snapshots", name)}
 	}
 	if !folderID.MatchString(id) {
 		closeFDs()
@@ -510,9 +510,9 @@ func newAdoptRecord(cfg *Config, p *project, uid int, name, id string) (*folderR
 	}
 	maxUpper, trashMax := p.folderCaps(cfg)
 	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id),
-		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Landing.Path,
+		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Path,
 		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
-	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Landing.Path))
+	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Path))
 	var err error
 	if r.BuildDirs, r.IgnoredWork, err = p.folderWorkRules(); err != nil {
 		return nil, err

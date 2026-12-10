@@ -145,7 +145,6 @@ storeloss.go:resetBoot	overwrite,unlink	journal
 storeloss.go:showRuntime	overwrite	idempotent:journal.go:sweepAtomicTemps
 storeloss.go:writeStoreID	overwrite,unlink	journal
 storeloss.go:writeWorktreesLost	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic temporary in state/; the list is rewritten whole by the next recordWorktreeLost or pruneWorktreesLost)
-train.go:keepRejection	overwrite,rename,unlink	journal
 worktree.go:recordDiscarded	overwrite	idempotent:journal.go:sweepAtomicTemps
 worktree.go:runMaintenanceStep	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
 worktree.go:writeMountScan	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)

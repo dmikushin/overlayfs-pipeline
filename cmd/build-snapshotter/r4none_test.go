@@ -48,41 +48,6 @@ func TestSweepIncomingAfterKilledSpool(t *testing.T) {
 	}
 }
 
-// R4 (slice r4-none): initBorrowing writes objects/info/alternates with a
-// non-atomic os.WriteFile, but every repository it creates lies in an
-// `exec -commit` directory (repo.git, modules/<path>.git) under a lease. A
-// kill mid-write leaves a free lease; sweepExecDirs (daemon start, every reap
-// interval, every exec -commit) removes the whole directory, so the next
-// request starts afresh. A held lease keeps its directory; rerun is a no-op.
-func TestSweepExecDirsAfterKilledInitBorrowing(t *testing.T) {
-	cfg := &Config{State: t.TempDir()}
-	dead := filepath.Join(execDir(cfg), "p", "exec-1")
-	stale(t, filepath.Join(dead, "repo.git", "objects", "info", "alternates"))
-	stale(t, filepath.Join(dead, "modules", "sub.git", "objects", "info", "alternates"))
-	stale(t, dead+".lease")
-	live := filepath.Join(execDir(cfg), "p", "exec-2")
-	stale(t, filepath.Join(live, "repo.git", "objects", "info", "alternates"))
-	lease, err := os.OpenFile(live+".lease", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Close()
-	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		sweepExecDirs(cfg)
-		for _, p := range []string{dead, dead + ".lease"} {
-			if _, err := os.Stat(p); !os.IsNotExist(err) {
-				t.Fatalf("killed exec request's %s kept: %v", p, err)
-			}
-		}
-		if _, err := os.Stat(filepath.Join(live, "repo.git")); err != nil {
-			t.Fatalf("live exec request's repository removed: %v", err)
-		}
-	}
-}
-
 // R4 (slice r4-none): receiveObjectsFrom killed outright leaves its
 // quarantine objects/incoming-* (its defer skipped), or, killed between its
 // renames, a pack without its .idx in objects/pack. sweepQuarantines (every

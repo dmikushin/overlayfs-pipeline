@@ -25,33 +25,38 @@ import (
 )
 
 // A project is declared by its own file, overlayfs-pipeline.yml (the
-// docker-compose analogue). The pipeline knows nothing else about it: how it
-// seeds and verifies is the business of two scripts in the project's tree,
-// run in the build sandbox at the project's build path. The service keeps,
-// under its projects directory:
+// docker-compose analogue). The service only supplies workspaces: up
+// materializes the source of the project's commit as a snapshot at the
+// project's path (a checkout, no project code runs) and folders stand on it.
+// Verification and publication belong to ordinary Git remotes and their own
+// hooks, never to the service. The service keeps, under its projects
+// directory:
 //
-//	<project>.git    the canonical bare repository; its one published line is
-//	                 publishedRef, owned by the train
+//	<project>.git    the canonical bare repository; publishedRef is the
+//	                 commit whose source up materialized (internal)
 //	<project>.json   the project's one state record: the accepted project
 //	                 file, the active epoch and the down flag, replaced
 //	                 atomically and changed only under the project's state lock
 //
-// Decisions that pair the record with the published line (publication,
-// epoch activation, a sweep's protected generations) are made under the
-// state lock (locks/project-<project>.lock); up and down as a whole are
-// serialized by locks/project-<project>.up.lock.
+// Decisions that pair the record with the published line (epoch activation,
+// a sweep's protected generations) are made under the state lock
+// (locks/project-<project>.lock); up and down as a whole are serialized by
+// locks/project-<project>.up.lock.
 //
 // Snapshots of a project are named <project>.<epoch>.git-<oid>; the epoch
-// changes when a changed seed or build path requires a new seed, so the old
+// changes when a changed path requires a new checkout, so the old
 // generation keeps serving until the new one is committed.
 const publishedRef = "refs/heads/published"
 
 var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 type projectFile struct {
-	Version  int           `yaml:"version"`
-	Project  string        `yaml:"project"`
-	Landing  *landingSpec  `yaml:"landing"`
+	Version int    `yaml:"version"`
+	Project string `yaml:"project"`
+	// Path: where the project tree appears in its folders (absolute, under
+	// config project_paths). The service only supplies workspaces there;
+	// verification and publication belong to ordinary Git remotes and hooks.
+	Path     string        `yaml:"path"`
 	Worktree *worktreeSpec `yaml:"worktree"`
 	// Folder bounds the project's agent folders (folder.go).
 	Folder *folderSpec `yaml:"folder"`
@@ -116,8 +121,8 @@ type worktreeSpec struct {
 
 // folderSpec: a folder's upper cap (the fork's max_upper_bytes, the trash
 // not counted; "": Q x default_worktree_reservation_bytes), its trash
-// bound ("": 1 GiB) and the project's build and cache directories inside
-// the tree (BuildDirs: relative to landing.path, e.g. "build", "out/obj").
+// bound ("": 1 GiB) and the project's build directories inside
+// the tree (BuildDirs: relative to path, e.g. "build", "out/obj").
 // BuildDirs are the fork's trash_exclude prefixes (design C4) and the only
 // places a rechain deletes ignored files from (C2 as corrected: ignored
 // files anywhere else are the agent's work, A5); none declared: a rechain
@@ -129,8 +134,7 @@ type folderSpec struct {
 	// (a directory covers everything below it; a file names itself). Removals
 	// there make no trash entry (C4), a rechain deletes ignored files only
 	// there (C2 as corrected), and ignored files there are not work for the
-	// shadow and the reaper (A5). The project's cache volumes that lie inside
-	// the build path count too (folderBuildPaths: the one reader).
+	// shadow and the reaper (A5); folderBuildPaths is the one reader.
 	BuildDirs []string `yaml:"build_dirs"`
 	// IgnoredWork: globs (path.Match, against the path relative to the tree
 	// root) of ignored files that count as work even below a build directory.
@@ -166,8 +170,8 @@ func (p *project) folderIdleReapHours() float64 {
 	return defaultIdleReapHours
 }
 
-// folderBuildPaths: the build directories (folder.build_dirs) and the cache
-// volumes inside the build path, relative to the tree root, normalized.
+// folderBuildPaths: the build directories (folder.build_dirs), relative to
+// the tree root, normalized.
 func (p *project) folderBuildPaths() []string {
 	var out []string
 	add := func(rel string) {
@@ -181,82 +185,11 @@ func (p *project) folderBuildPaths() []string {
 			add(d)
 		}
 	}
-	if l := p.file.Landing; l != nil {
-		for _, c := range l.Caches {
-			if rel, err := filepath.Rel(l.Path, c.Path); err == nil && !strings.HasPrefix(rel, "..") {
-				add(rel)
-			}
-		}
-	}
 	slices.Sort(out)
 	return out
 }
 
-type landingSpec struct {
-	Path   string      `yaml:"path"`
-	Seed   string      `yaml:"seed"`
-	Verify string      `yaml:"verify"`
-	Limits *limitsSpec `yaml:"limits"`
-	// Caches are the project's cache volumes: name -> absolute directory,
-	// created by up like the build path, writable in this project's builds
-	// only, kept across snapshots and epochs, removed by down -purge.
-	Caches map[string]cacheVolume `yaml:"caches"`
-	// Network gives the project's builds the host network (default: only
-	// loopback, in a network namespace of their own).
-	Network *bool `yaml:"network"`
-	// Mounts are host directories the project's builds need besides the
-	// system directories (a toolchain, an SDK), bound read-only.
-	Mounts []string `yaml:"mounts"`
-	// MaxReservationBytes caps the reservation of the project's landings and
-	// execs (a size: "8G", "512M"); their cgroup's memory.max is Q x the
-	// capped number. Unset: only the host cap (25 % of MemTotal) applies.
-	MaxReservationBytes string `yaml:"max_reservation_bytes"`
-}
-
-var cacheName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
-
-// defaultCacheSoftBytes is a cache volume's soft size when its soft_bytes
-// is not given (ENGINE-GOALS B4 (2)).
-const defaultCacheSoftBytes = 10 << 30
-
-// cacheVolume is one entry of landing.caches: either its directory alone
-// (`NAME: DIR`) or `NAME: {path: DIR, soft_bytes: SIZE}`. Reclaim (B4 step
-// 2) cuts the volume back to soft_bytes, least recently used files first.
-type cacheVolume struct {
-	Path      string
-	SoftBytes uint64
-}
-
-func (c *cacheVolume) UnmarshalYAML(node *yaml.Node) error {
-	c.SoftBytes = defaultCacheSoftBytes
-	switch node.Kind {
-	case yaml.ScalarNode:
-		return node.Decode(&c.Path)
-	case yaml.MappingNode:
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			key, value := node.Content[i].Value, node.Content[i+1]
-			switch key {
-			case "path":
-				if err := value.Decode(&c.Path); err != nil {
-					return err
-				}
-			case "soft_bytes":
-				size, err := parseSize(value.Value)
-				if err != nil {
-					return fmt.Errorf("line %d: soft_bytes: %v", value.Line, err)
-				}
-				c.SoftBytes = size
-			default:
-				return fmt.Errorf("line %d: field %s not found in a cache volume (path, soft_bytes)", node.Content[i].Line, key)
-			}
-		}
-		return nil
-	}
-	return fmt.Errorf("line %d: a cache volume is a directory or {path: DIR, soft_bytes: SIZE}", node.Line)
-}
-
-// pathProblems checks a directory a project file names (its build path or a
-// cache): under an allowed prefix, and never over or around the pipeline's
+// pathProblems checks the directory a project file names (its path): under an allowed prefix, and never over or around the pipeline's
 // own directories.
 func pathProblems(cfg *Config, key, dir string) []string {
 	if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(dir, prefix+"/") }) {
@@ -271,18 +204,10 @@ func pathProblems(cfg *Config, key, dir string) []string {
 	return problems
 }
 
-type limitsSpec struct {
-	SpeculationDepth int    `yaml:"speculation_depth"`
-	QueueMax         int    `yaml:"queue_max"`
-	Quota            string `yaml:"quota"`
-}
-
 type projectState struct {
 	File  string `json:"file"`
 	Epoch int    `json:"epoch"`
 	Down  bool   `json:"down"`
-	// Hooks: the seed and verify hooks at the last up (R8).
-	Hooks hookState `json:"hooks,omitzero"`
 }
 
 // reservedPrefixes are the managed and checkpoint prefixes of snapshot
@@ -398,55 +323,11 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 			}
 		}
 	}
-	if l := file.Landing; l != nil {
-		if l.MaxReservationBytes != "" {
-			if n, err := parseSize(l.MaxReservationBytes); err != nil || n <= 0 {
-				problems = append(problems, fmt.Sprintf("landing.max_reservation_bytes %q must be a positive size", l.MaxReservationBytes))
-			}
-		}
-		if !absolute(l.Path) {
-			problems = append(problems, fmt.Sprintf("landing.path %q must be an absolute canonical path", l.Path))
+	if file.Path != "" {
+		if !absolute(file.Path) {
+			problems = append(problems, fmt.Sprintf("path %q must be an absolute canonical path", file.Path))
 		} else {
-			problems = append(problems, pathProblems(cfg, "landing.path", l.Path)...)
-		}
-		for name, cache := range l.Caches {
-			dir := cache.Path
-			switch {
-			case !cacheName.MatchString(name):
-				problems = append(problems, fmt.Sprintf("landing.caches: cache name %q must match %s", name, cacheName))
-			case !absolute(dir):
-				problems = append(problems, fmt.Sprintf("landing.caches.%s %q must be an absolute canonical path", name, dir))
-			default:
-				problems = append(problems, pathProblems(cfg, "landing.caches."+name, dir)...)
-				if dir == l.Path || strings.HasPrefix(dir, l.Path+"/") || strings.HasPrefix(l.Path, dir+"/") {
-					problems = append(problems, fmt.Sprintf("landing.caches.%s %q overlaps landing.path", name, dir))
-				}
-			}
-		}
-		for _, dir := range l.Mounts {
-			if !absolute(dir) {
-				problems = append(problems, fmt.Sprintf("landing.mounts entry %q must be an absolute canonical path", dir))
-				continue
-			}
-			if !slices.ContainsFunc(cfg.AllowedMounts, func(prefix string) bool { return dir == prefix || strings.HasPrefix(dir, prefix+"/") }) {
-				problems = append(problems, fmt.Sprintf("landing.mounts entry %q is not under an operator-allowed prefix (config allowed_mounts: %s)", dir, strings.Join(cfg.AllowedMounts, " ")))
-				continue
-			}
-		}
-		for _, hook := range []struct{ key, value string }{{"seed", l.Seed}, {"verify", l.Verify}} {
-			if hook.value == "" || path.IsAbs(hook.value) || path.Clean(hook.value) != hook.value || slices.Contains(strings.Split(hook.value, "/"), "..") {
-				problems = append(problems, fmt.Sprintf("landing.%s %q must be a relative path inside the project tree, without ..", hook.key, hook.value))
-			}
-		}
-		if lim := l.Limits; lim != nil {
-			if lim.SpeculationDepth < 0 || lim.QueueMax < 0 {
-				problems = append(problems, "landing.limits must not be negative")
-			}
-			if lim.Quota != "" {
-				if _, err := parseSize(lim.Quota); err != nil {
-					problems = append(problems, fmt.Sprintf("landing.limits.quota: %v", err))
-				}
-			}
+			problems = append(problems, pathProblems(cfg, "path", file.Path)...)
 		}
 	}
 	if len(problems) != 0 {
@@ -474,9 +355,6 @@ type project struct {
 	file       *projectFile
 	state      projectState
 	cfg        *Config
-	// modulesOverride: the root of a request's private mirrors (exec
-	// -commit); "" for the project's shared mirrors.
-	modulesOverride string
 }
 
 func projectsDir(cfg *Config) (string, error) {
@@ -530,219 +408,111 @@ func (p *project) saveState() error {
 	return writeAtomic(p.recordPath(), append(data, '\n'))
 }
 
-// environ is the adapter's environment for the given epoch.
-func (p *project) environ(epoch int) ([]string, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	l := p.file.Landing
-	if l == nil {
-		return nil, fmt.Errorf("project %s declares no landing section", p.name)
-	}
-	env := append(os.Environ(), "BUILD_SNAPSHOTTER="+self, configEnv+"="+p.cfg.path,
-		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_REF="+publishedRef, "OVERLAY_LAND_MODULES="+p.modulesDir(),
-		"OVERLAY_LAND_PATH="+l.Path, "OVERLAY_LAND_SEED="+l.Seed, "OVERLAY_LAND_VERIFY="+l.Verify,
-		"OVERLAY_LAND_LOCK="+p.lockPath(), "OVERLAY_LAND_MAINT_LOCK="+p.cfg.maintLock(),
-		"OVERLAY_LAND_LOCK_TIMEOUT="+strconv.Itoa(p.cfg.LockTimeoutSeconds), "OVERLAY_LAND_PREFIX="+p.prefix(epoch), "OVERLAY_LAND_EPOCH="+strconv.Itoa(epoch),
-		"OVERLAY_LAND_TRAIN="+p.name)
-	var caches []string
-	for _, cache := range l.Caches {
-		caches = append(caches, cache.Path)
-	}
-	slices.Sort(caches)
-	// The hooks' view of the project: its build path and cache volumes.
-	env = append(env, "PIPELINE_PATH="+l.Path)
-	for name, cache := range l.Caches {
-		env = append(env, "PIPELINE_CACHE_"+strings.ToUpper(strings.ReplaceAll(name, "-", "_"))+"="+cache.Path)
-	}
-	env = append(env, "OVERLAY_LAND_MOUNTS="+strings.Join(l.Mounts, string(filepath.ListSeparator)),
-		"OVERLAY_LAND_NETWORK="+strconv.FormatBool(l.Network != nil && *l.Network),
-		"OVERLAY_LAND_CACHES="+strings.Join(caches, string(filepath.ListSeparator)))
-	// Test builds only: the harness's I/O volume `testio` stays shared in
-	// verification folders (isolation.go), so its gates can report.
-	if io, ok := l.Caches["testio"]; ok && testHooksBuilt {
-		env = append(env, "OVERLAY_LAND_TEST_IO="+io.Path)
-	}
-	var train []string
-	if lim := l.Limits; lim != nil {
-		if lim.SpeculationDepth > 0 {
-			train = append(train, "-speculation-depth", strconv.Itoa(lim.SpeculationDepth))
-		}
-		if lim.QueueMax > 0 {
-			train = append(train, "-queue-max", strconv.Itoa(lim.QueueMax))
-		}
-	}
-	return append(env, "OVERLAY_LAND_TRAIN_FLAGS="+strings.Join(train, " ")), nil
-}
-
-func adapterPath() (string, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	script := filepath.Join(filepath.Dir(self), "overlay-land.sh")
-	if _, err := os.Stat(script); err != nil {
-		return "", fmt.Errorf("overlay-land.sh is installed next to the binary: %w", err)
-	}
-	return script, nil
-}
-
-// adapter runs overlay-land.sh for the project; mode is always fixed here.
-func (p *project) adapterCmd(epoch int, args ...string) (*exec.Cmd, error) {
-	env, err := p.environ(epoch)
-	if err != nil {
-		return nil, err
-	}
-	script, err := adapterPath()
-	if err != nil {
-		return nil, err
-	}
-	cmd := sessionCommand(script, args...)
-	cmd.Env, cmd.Dir = env, p.repo
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd, nil
-}
-
-// adapter runs overlay-land.sh as a child whose stdout is buffered for the
-// client (printed when this process ends) and whose stderr goes through
-// buildOutput: whatever the client does with its descriptors, the landing
-// reaches its outcome, and its exit status is relayed unchanged.
-func (p *project) adapter(ctx context.Context, args ...string) error {
-	cmd, err := p.adapterCmd(p.state.Epoch, args...)
-	if err != nil {
-		return err
-	}
-	cmd.Stdout, cmd.Stderr = clientStdout, buildOutput
-	// Once the adapter has exited, wait for its output only briefly: on a
-	// hang-up its train and build may still hold the pipes; they end with the
-	// request's PID namespace when this process exits.
-	cmd.WaitDelay = time.Second
-	// The arguments are not logged: the audit log is the group's to read.
-	logger.Info("running landing adapter", "project", p.name, "arguments", len(args))
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	// Cancelled with SIGTERM, which the adapter passes on to its train.
-	stop := context.AfterFunc(ctx, func() { _ = cmd.Process.Signal(syscall.SIGTERM) })
-	defer stop()
-	err = cmd.Wait()
-	// The adapter's own status decides. A pipe still held by a process it left
-	// behind (a hook's background job) only cut the wait for its output short.
-	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil {
-		logger.Warn("adapter output still open after it exited (a process it started holds it); not waited for", "adapter_exit", cmd.ProcessState.ExitCode())
-		if cmd.ProcessState.Success() {
-			return nil
-		}
-		return exitStatus(exitStatusOf(cmd.ProcessState))
-	}
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			return exitStatus(exitStatusOf(exit.ProcessState))
-		}
-		return err
-	}
-	return nil
-}
-
-// checkQuota refuses work (exit 75) while the project's snapshots use more
-// than its limits.quota.
-func (p *project) checkQuota(ctx context.Context) error {
-	l := p.file.Landing
-	if l == nil || l.Limits == nil || l.Limits.Quota == "" {
-		return nil
-	}
-	quota, _ := parseSize(l.Limits.Quota)
-	sn, closeConn, err := dial(p.cfg)
-	if err != nil {
-		return err
-	}
-	defer closeConn()
-	var used uint64
-	err = sn.Walk(ctx, func(ctx context.Context, info snapshots.Info) error {
-		if strings.HasPrefix(info.Name, p.name+".") || strings.HasPrefix(info.Name, "flat-"+p.name+".") {
-			usage, err := sn.Usage(ctx, info.Name)
-			if err == nil {
-				used += uint64(usage.Size)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if used > quota {
-		return refusal{fmt.Errorf("project %s uses %d bytes of snapshots, over its quota %s; a sweep or down releases them", p.name, used, l.Limits.Quota)}
-	}
-	return nil
-}
-
-// projectCommand runs the project commands as the service.
-func projectCommand(ctx context.Context, cfg *Config, command, name string, tarOut bool, execCommit string, objectsFD, modulesFD int, positional []string) error {
+// projectCommand prints the project's record (`project -project P`).
+func projectCommand(cfg *Config, name string) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
 	}
-	switch command {
-	case "project":
-		fmt.Fprintf(clientStdout, "repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
-		return nil
-	case "exec":
-		if len(positional) == 0 {
-			return usageError{errors.New("exec requires -project P -- command [args...]")}
-		}
-		if err := p.requireRuntime(ctx); err != nil {
-			return err
-		}
-		args := []string{"--exec"}
-		if tarOut {
-			args = append(args, "--tar-out")
-		}
-		if execCommit != "" {
-			return p.execCandidate(ctx, cfg, execCommit, objectsFD, modulesFD, args, positional)
-		}
-		return p.exec(ctx, append(append(args, "--"), positional...))
+	fmt.Fprintf(clientStdout, "repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
+	return nil
+}
+
+// sourceCheckout is the script `run -commit` executes in a fresh snapshot
+// inside the build sandbox to materialize a commit's source at the project
+// path: the commit from the canonical repository (borrowed through an
+// alternate) and its submodules from the service mirrors only (no network,
+// no credentials). Nothing of the project runs: no hook, no build script.
+const sourceCheckout = `
+path=$1 repo=$2 tip=$3 mirrors=$4
+modules() {
+    local dir=$1 prefix=$2 key name path
+    [ -f "$dir/.gitmodules" ] || return 0
+    git -C "$dir" config -f .gitmodules --get-regexp "^submodule\..*\.path$" | while read -r key path; do
+        name=${key#submodule.}
+        name=${name%.path}
+        git -C "$dir" config "submodule.$name.url" "$mirrors/$prefix$path.git"
+        [ ! -e "$dir/$path/.git" ] || git -C "$dir/$path" remote set-url origin "$mirrors/$prefix$path.git"
+        git -C "$dir" -c protocol.file.allow=always -c core.hooksPath=/dev/null submodule update -q --init -- "$path"
+        modules "$dir/$path" "$prefix$path/"
+    done
+}
+mount --bind "$PWD" "$path"
+cd "$path"
+git init -q .
+git config core.hooksPath /dev/null
+alt=.git/objects/info/alternates
+grep -qxF "$repo/objects" "$alt" 2>/dev/null || echo "$repo/objects" >> "$alt"
+git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"
+git checkout -q --detach "$tip"
+modules . ""
+dirty=$(git status --porcelain --ignore-submodules=none)
+test -z "$dirty" || { printf "build-snapshotter: the checkout of %s is not clean:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
+`
+
+// seedCmd materializes TIP's source as the committed snapshot
+// <prefix(epoch)><TIP> (no-op when it exists): `run -commit` of this binary
+// in the build sandbox, the project path, repository and mirrors exposed.
+// Callers (up, the store-loss restore) hold the project's up lock and lease
+// the snapshot until the epoch is recorded.
+func (p *project) seedCmd(ctx context.Context, epoch int, tip string) (*exec.Cmd, error) {
+	if p.file.Path == "" {
+		return nil, fmt.Errorf("project %s declares no path", p.name)
 	}
-	// land
-	if len(positional) < 1 {
-		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
-	}
-	if err := p.requireRuntime(ctx); err != nil {
-		return err
-	}
-	if err := p.checkQuota(ctx); err != nil {
-		return err
-	}
-	// The client's streams are read completely first, holding no lock.
-	var objects, modules *os.File
-	if objectsFD >= 0 {
-		if objects, err = spool(cfg, objectsFD, "objects"); err != nil {
-			return err
-		}
-	}
-	if modulesFD >= 0 {
-		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
-			return err
-		}
-	}
-	if objects != nil {
-		if err := receiveObjects(p.repo, objects); err != nil {
-			return err
-		}
-	}
-	// The landing's submodule commits stay pinned while it is in flight.
-	live, err := p.holdModules(positional[0])
+	self, err := os.Executable()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer live.Close()
-	// Every submodule commit the change names must be in the mirrors before
-	// anything is built: the build has no other source for it.
-	if err := p.importModules(modules, positional[0]); err != nil {
-		return err
+	name := p.prefix(epoch) + tip
+	sn, closeConn, err := dial(p.cfg)
+	if err != nil {
+		return nil, err
 	}
-	return p.adapter(ctx, append([]string{"--land"}, positional...)...)
+	info, statErr := sn.Stat(ctx, name)
+	if statErr == nil && info.Kind == snapshots.KindCommitted {
+		closeConn()
+		return sessionCommandContext(ctx, "true"), nil
+	}
+	// The checkout of TIP is a layer over the nearest first-parent ancestor's
+	// checkout in this epoch (when there is one): a new tip costs its change,
+	// not a copy of the tree, and the chain flattens at checkpoint_depth.
+	records, err := walkRecords(ctx, sn)
+	closeConn()
+	if err != nil {
+		return nil, err
+	}
+	argv := []string{"run", "-config", p.cfg.path, "-commit", name}
+	if parent := p.ancestorCheckout(ctx, epoch, tip, records); parent != "" {
+		argv = append(argv, "-generation", parent)
+	}
+	argv = append(argv, "--", "bash", "-euc", sourceCheckout, "seed", p.file.Path, p.repo, tip, p.modulesDir())
+	cmd := sessionCommandContext(ctx, self, argv...)
+	// The sandbox's view of the project (isolation.go) and git's: no
+	// automatic gc or maintenance writes into the snapshot.
+	cmd.Env = append(os.Environ(), configEnv+"="+p.cfg.path,
+		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_MODULES="+p.modulesDir(), "OVERLAY_LAND_PATH="+p.file.Path,
+		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=gc.auto", "GIT_CONFIG_VALUE_0=0", "GIT_CONFIG_KEY_1=maintenance.auto", "GIT_CONFIG_VALUE_1=false")
+	cmd.Dir = p.repo
+	return cmd, nil
+}
+
+// ancestorCheckout is the committed checkout (or its flat- checkpoint) of
+// the nearest proper first-parent ancestor of TIP in EPOCH; "" when none of
+// the 256 nearest has one.
+func (p *project) ancestorCheckout(ctx context.Context, epoch int, tip string, records map[string]snapshots.Info) string {
+	out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", tip+"^", "--").Output()
+	if err != nil {
+		return "" // a root commit, or no history: a checkout from nothing
+	}
+	for _, oid := range strings.Fields(string(out)) {
+		name := p.prefix(epoch) + oid
+		for _, candidate := range []string{name, "flat-" + name} {
+			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
+				return candidate
+			}
+		}
+	}
+	return ""
 }
 
 // client runs a client command through the daemon.
@@ -750,8 +520,6 @@ func client(ctx context.Context, command string, args []string) error {
 	switch command {
 	case "folder":
 		return folderClient(ctx, args)
-	case "land":
-		return clientLand(ctx, args)
 	case "up":
 		return clientUp(ctx, args)
 	case "down", "config", "logs":
@@ -767,21 +535,6 @@ func client(ctx context.Context, command string, args []string) error {
 			}
 		}
 		return relay(ctx, append([]string{command}, argv...))
-	case "exec":
-		flags := flag.NewFlagSet("exec", flag.ContinueOnError)
-		name := flags.String("project", "", "project name")
-		out := flags.String("o", "", "extract the files the command writes to $OVERLAY_LAND_OUT into this directory")
-		commit := flags.String("commit", "", "build this commit of the caller's repository (unpublished; nothing is landed) instead of the published tip")
-		if err := flags.Parse(args); err != nil {
-			return usageError{err}
-		}
-		if *commit != "" {
-			return clientExecCommit(ctx, *name, *commit, *out, flags.Args())
-		}
-		if *out == "" {
-			return relay(ctx, append([]string{command}, args...))
-		}
-		return clientExecOut(ctx, *name, *out, flags.Args())
 	}
 	return relay(ctx, append([]string{command}, args...))
 }
@@ -790,76 +543,6 @@ func relay(ctx context.Context, argv []string, extra ...*os.File) error {
 	code, err := call(ctx, argv, os.Stdin, os.Stdout, os.Stderr, extra...)
 	if err != nil {
 		return err
-	}
-	return statusError(code)
-}
-
-// clientExecCommit builds an unpublished commit of the caller's repository:
-// its objects and submodule packs are prepared (as `land` prepares them)
-// before connecting; with OUT the results are extracted there.
-func clientExecCommit(ctx context.Context, name, rev, out string, command []string) error {
-	if len(command) == 0 {
-		return usageError{errors.New("exec -commit requires -project P -commit REV [-o DIR] -- COMMAND [ARG...]")}
-	}
-	commit, objects, modules, err := candidateStreams(ctx, name, rev)
-	if err != nil {
-		return err
-	}
-	defer objects.Close()
-	defer modules.Close()
-	argv := []string{"exec", "-project", name, "-commit", commit, "-objects-fd", "3", "-modules-fd", "4"}
-	if out == "" {
-		return relay(ctx, append(append(argv, "--"), command...), objects, modules)
-	}
-	if err := os.MkdirAll(out, 0755); err != nil {
-		return err
-	}
-	r, w, err := os.Pipe()
-	if err != nil {
-		return err
-	}
-	tar := sessionCommand("tar", "-x", "-C", out)
-	tar.Stdin, tar.Stdout, tar.Stderr = r, os.Stderr, os.Stderr
-	if err := tar.Start(); err != nil {
-		return err
-	}
-	r.Close()
-	code, err := call(ctx, append(append(argv, "-tar-out", "--"), command...), os.Stdin, w, os.Stderr, objects, modules)
-	w.Close()
-	terr := tar.Wait()
-	if err != nil {
-		return err
-	}
-	if code == 0 && terr != nil {
-		return fmt.Errorf("client: extract results into %s: %w", out, terr)
-	}
-	return statusError(code)
-}
-
-// clientExecOut runs exec with its tar stream on a pipe and extracts it into
-// dir as the client: the daemon never writes the client's directories.
-func clientExecOut(ctx context.Context, name, dir string, command []string) error {
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	r, w, err := os.Pipe()
-	if err != nil {
-		return err
-	}
-	tar := sessionCommand("tar", "-x", "-C", dir)
-	tar.Stdin, tar.Stdout, tar.Stderr = r, os.Stderr, os.Stderr
-	if err := tar.Start(); err != nil {
-		return err
-	}
-	r.Close()
-	code, err := call(ctx, append([]string{"exec", "-project", name, "-tar-out", "--"}, command...), os.Stdin, w, os.Stderr)
-	w.Close()
-	terr := tar.Wait()
-	if err != nil {
-		return err
-	}
-	if code == 0 && terr != nil {
-		return fmt.Errorf("client: extract results into %s: %w", dir, terr)
 	}
 	return statusError(code)
 }
@@ -1000,96 +683,12 @@ func packObjects(dir string, revs ...string) (*os.File, func() error, error) {
 	return r, pack.Wait, nil
 }
 
-// candidateStreams resolves REV in the caller's repository and prepares its
-// objects as a thin pack against the project's published line, and its
-// submodule packs, as `land` sends them (exec -commit sends the same).
-func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, *os.File, error) {
-	text, err := capture(ctx, []string{"project", "-project", name})
-	if err != nil {
-		return "", nil, nil, err
-	}
-	info := map[string]string{}
-	for _, line := range strings.Split(text, "\n") {
-		if key, value, ok := strings.Cut(line, "="); ok {
-			info[key] = value
-		}
-	}
-	if info["repo"] == "" || info["ref"] == "" {
-		return "", nil, nil, fmt.Errorf("client: project %s did not name its repository and ref (got %q)", name, text)
-	}
-	commit, _, err := gitOutputStderr("", "rev-parse", "--verify", rev+"^{commit}")
-	if err != nil {
-		return "", nil, nil, err
-	}
-	// The pack excludes what the published line already has. The canonical
-	// repository belongs to the service user: git refuses to read a
-	// repository owned by another user unless it is named safe.
-	// The tip is read with ls-remote and the objects fetched without
-	// writing FETCH_HEAD: several landings (or any other fetch) in one
-	// repository must not read each other's FETCH_HEAD (measured: a
-	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
-	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
-	if err != nil {
-		return "", nil, nil, err
-	}
-	tip, _, _ := strings.Cut(listed, "\t")
-	if !oidPattern.MatchString(tip) {
-		return "", nil, nil, fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
-	}
-	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
-		return "", nil, nil, err
-	}
-	exclude := "^" + tip
-	if _, err := gitOutput("", "cat-file", "-e", tip+"^{commit}"); err != nil {
-		exclude = "" // the line moved since ls-remote: send without exclusion
-	}
-	revs := []string{commit}
-	if exclude != "" {
-		revs = append(revs, exclude)
-	}
-	// A root commit has no parent: all its submodule commits are sent.
-	parent, _ := gitOutput("", "rev-parse", "--verify", "--quiet", commit+"^")
-	objects, modules, err := prepareStreams("", ".", revs, commit, parent)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	return commit, objects, modules, nil
-}
-
-// clientLand sends COMMIT (resolved in the caller's repository) as a thin pack
-// against the published line and lands it; the daemon prints the published
-// OID. Following the line in a developer repository is the project's own
-// business.
-func clientLand(ctx context.Context, args []string) error {
-	flags := flag.NewFlagSet("land", flag.ContinueOnError)
-	name := flags.String("project", "", "project name")
-	if err := flags.Parse(args); err != nil {
-		return usageError{err}
-	}
-	positional := flags.Args()
-	if *name == "" || len(positional) < 1 {
-		return usageError{errors.New("land requires -project P COMMIT [ARG...]")}
-	}
-	commit, objects, modules, err := candidateStreams(ctx, *name, positional[0])
-	if err != nil {
-		return err
-	}
-	code, err := call(ctx, append([]string{"land", "-project", *name, "-objects-fd", "3", "-modules-fd", "4", commit}, positional[1:]...),
-		os.Stdin, os.Stdout, os.Stderr, objects, modules)
-	objects.Close()
-	modules.Close()
-	if err != nil {
-		return err
-	}
-	return statusError(code)
-}
-
 // clientUp sends the project file (and, with --source, the source's HEAD as
 // the first published commit of a new project) to the daemon.
 func clientUp(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("up", flag.ContinueOnError)
 	file := flags.String("f", "overlayfs-pipeline.yml", "project file")
-	source := flags.String("source", "", "repository whose HEAD becomes the first published commit of a new project")
+	source := flags.String("source", "", "repository whose HEAD becomes the source of a new project, or fast-forwards an existing one")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
@@ -1339,109 +938,60 @@ func upLock(cfg *Config, name, what string) (*heldUpLock, error) {
 	return &heldUpLock{file: file, marker: marker}, nil
 }
 
-// execDir holds the private directories of `exec -commit` requests of
-// every project, in the service's state (0700, never bound into builds):
-// <state>/exec/<project>/exec-*/{repo.git,modules/} with a lease
-// exec-*.lease each. Only the request's own directory is bound into its
-// build, read-only (OVERLAY_LAND_EXEC_DIR); other builds of the project and
-// other users never see a candidate's contents.
-func execDir(cfg *Config) string { return filepath.Join(cfg.State, "exec") }
-
-func (p *project) execRepoDir() string { return filepath.Join(execDir(p.cfg), p.name) }
-
-// execCandidate builds an unpublished commit: its objects go into a private
-// repository of this request (its own object store, the canonical one as an
-// alternate, the commit referenced only there), its submodule commits into
-// private mirrors (each borrowing the shared mirror's objects), never into
-// the canonical repository or the shared mirrors; no ref, record or train
-// changes. The private directory is removed when the request ends; one left
-// by a request killed outright is removed at the daemon's start, every
-// reap interval, or by the next exec -commit (its lease is free).
-func (p *project) execCandidate(ctx context.Context, cfg *Config, commit string, objectsFD, modulesFD int, args, command []string) error {
-	if !oidPattern.MatchString(commit) {
-		return usageError{fmt.Errorf("exec -commit %q: a full commit id is required", commit)}
-	}
-	if objectsFD < 0 {
-		return usageError{errors.New("exec -commit requires -objects-fd (the client sends the commit's objects)")}
-	}
-	if err := p.checkQuota(ctx); err != nil {
-		return err
-	}
-	objects, err := spool(cfg, objectsFD, "objects")
+// candidateStreams resolves REV in the caller's repository and prepares its
+// objects as a thin pack against the project's published line, and its
+// submodule packs, as `land` sends them (exec -commit sends the same).
+func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, *os.File, error) {
+	text, err := capture(ctx, []string{"project", "-project", name})
 	if err != nil {
-		return err
+		return "", nil, nil, err
 	}
-	var modules *os.File
-	if modulesFD >= 0 {
-		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
-			objects.Close()
-			return err
+	info := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			info[key] = value
 		}
 	}
-	if err := os.MkdirAll(p.execRepoDir(), 0700); err != nil {
-		return err
+	if info["repo"] == "" || info["ref"] == "" {
+		return "", nil, nil, fmt.Errorf("client: project %s did not name its repository and ref (got %q)", name, text)
 	}
-	sweepExecDirs(cfg)
-	// The lease first (created and locked), then the directory it names:
-	// a sweep never sees a directory without its locked lease.
-	lease, err := os.CreateTemp(p.execRepoDir(), "exec-*.lease")
+	commit, _, err := gitOutputStderr("", "rev-parse", "--verify", rev+"^{commit}")
 	if err != nil {
-		return err
+		return "", nil, nil, err
 	}
-	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
-		lease.Close()
-		os.Remove(lease.Name())
-		return err
-	}
-	dir := strings.TrimSuffix(lease.Name(), ".lease")
-	defer func() {
-		os.RemoveAll(dir)
-		os.Remove(lease.Name())
-		lease.Close()
-	}()
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return err
-	}
-	repo := filepath.Join(dir, "repo.git")
-	testPause("exec-repo-created")
-	if err := initBorrowing(repo, filepath.Join(p.repo, "objects")); err != nil {
-		return err
-	}
-	if err := receiveObjects(repo, objects); err != nil {
-		return err
-	}
-	if out, err := sessionCommand("git", "-C", repo, "update-ref", "refs/pipeline/exec", commit).CombinedOutput(); err != nil {
-		return usageError{fmt.Errorf("exec -commit: %s is not a commit the client sent: %v: %s", commit, err, strings.TrimSpace(string(out)))}
-	}
-	// The shared mirrors' objects the candidate borrows stay pinned while it
-	// builds (the marker names the private repository); its own submodule
-	// commits go into private mirrors only.
-	live, err := p.holdModulesIn(commit, repo)
+	// The pack excludes what the published line already has. The canonical
+	// repository belongs to the service user: git refuses to read a
+	// repository owned by another user unless it is named safe.
+	// The tip is read with ls-remote and the objects fetched without
+	// writing FETCH_HEAD: several landings (or any other fetch) in one
+	// repository must not read each other's FETCH_HEAD (measured: a
+	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
+	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
 	if err != nil {
-		return err
+		return "", nil, nil, err
 	}
-	defer live.Close()
-	private := *p
-	private.modulesOverride = filepath.Join(dir, "modules")
-	if err := private.privateMirrors(repo, commit, ""); err != nil {
-		return err
+	tip, _, _ := strings.Cut(listed, "\t")
+	if !oidPattern.MatchString(tip) {
+		return "", nil, nil, fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
 	}
-	if modules != nil {
-		if err := private.receiveModules(modules); err != nil {
-			return err
-		}
-		// Nested submodules of the received commits.
-		if err := private.privateMirrors(repo, commit, ""); err != nil {
-			return err
-		}
+	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
+		return "", nil, nil, err
 	}
-	if err := private.checkModules(repo, commit, ""); err != nil {
-		return err
+	exclude := "^" + tip
+	if _, err := gitOutput("", "cat-file", "-e", tip+"^{commit}"); err != nil {
+		exclude = "" // the line moved since ls-remote: send without exclusion
 	}
-	os.Setenv("OVERLAY_LAND_EXEC_DIR", dir)
-	os.Setenv("OVERLAY_LAND_EXEC_REPO", repo)
-	os.Setenv("OVERLAY_LAND_EXEC_MODULES", private.modulesOverride)
-	return p.exec(ctx, append(append(args, "--commit", commit, "--"), command...))
+	revs := []string{commit}
+	if exclude != "" {
+		revs = append(revs, exclude)
+	}
+	// A root commit has no parent: all its submodule commits are sent.
+	parent, _ := gitOutput("", "rev-parse", "--verify", "--quiet", commit+"^")
+	objects, modules, err := prepareStreams("", ".", revs, commit, parent)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return commit, objects, modules, nil
 }
 
 // initBorrowing creates a bare repository whose object store borrows from
@@ -1460,134 +1010,6 @@ func initBorrowing(repo, objects string) error {
 		return nil
 	}
 	return os.WriteFile(filepath.Join(repo, "objects", "info", "alternates"), []byte(objects+"\n"), 0600)
-}
-
-// privateMirrors creates, for every submodule the commit names
-// (recursively, as far as the commits are known), a private mirror that
-// borrows the shared mirror's objects, so the build finds every submodule
-// under one private root.
-func (p *project) privateMirrors(dir, commit, prefix string) error {
-	links, err := gitlinks(dir, commit)
-	if err != nil {
-		return err
-	}
-	shared := project{cfg: p.cfg, name: p.name}
-	for _, l := range links {
-		mirror := p.mirrorPath(prefix + l.path)
-		if err := p.privateMirror(shared, prefix+l.path); err != nil {
-			return err
-		}
-		if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err == nil {
-			if err := p.privateMirrors(mirror, l.commit, prefix+l.path+"/"); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// privateMirror creates the private mirror of modPath (if missing), borrowing
-// the shared mirror's objects when there is one.
-func (p *project) privateMirror(shared project, modPath string) error {
-	mirror := p.mirrorPath(modPath)
-	if dirExists(mirror) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(mirror), 0700); err != nil {
-		return err
-	}
-	borrow := ""
-	if sharedMirror := shared.mirrorPath(modPath); dirExists(sharedMirror) {
-		borrow = filepath.Join(sharedMirror, "objects")
-	}
-	return initBorrowing(mirror, borrow)
-}
-
-// sweepExecDirs removes the private directories of exec -commit requests
-// that ended without removing them (killed outright): their lease is free.
-func sweepExecDirs(cfg *Config) {
-	leases, _ := filepath.Glob(filepath.Join(execDir(cfg), "*", "exec-*.lease"))
-	for _, name := range leases {
-		f, err := os.OpenFile(name, os.O_RDWR, 0)
-		if err != nil {
-			continue
-		}
-		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
-			os.RemoveAll(strings.TrimSuffix(name, ".lease"))
-			os.Remove(name)
-		}
-		f.Close()
-	}
-}
-
-// execLock is held shared by every exec of the project; down takes it
-// exclusively once running ones are cancelled.
-func execLock(cfg *Config, name string, how int, timeout time.Duration) (*os.File, error) {
-	return lockFile(cfg, "project-"+name+".exec.lock", how, timeout, "project "+name+" exec")
-}
-
-// exec runs a command at the project's tip while the project is up: it holds
-// the exec lock shared (down waits for it exclusively) and cancels the
-// command (SIGTERM, then SIGKILL after cleanup_timeout_seconds) as soon as
-// it sees the project down, which for a project already down is at once.
-func (p *project) exec(ctx context.Context, args []string) error {
-	lock, err := execLock(p.cfg, p.name, unix.LOCK_SH, p.cfg.lockTimeout())
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	// Only the record's Down flag means down; a record that cannot be read
-	// is a read failure, reported with its cause.
-	checkDown := func() (bool, error) {
-		current, err := loadProject(p.cfg, p.name)
-		if err != nil {
-			return false, err
-		}
-		return current.state.Down, nil
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	plain, err := p.adapterCmd(p.state.Epoch, args...)
-	if err != nil {
-		return err
-	}
-	cmd := sessionCommandContext(ctx, plain.Path, plain.Args[1:]...)
-	cmd.Env, cmd.Dir = plain.Env, plain.Dir
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = p.cfg.cleanupTimeout()
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	wentDown := make(chan struct{})
-	var readErr error // set before stopped is closed
-	stopped := make(chan struct{})
-	go func() {
-		for ctx.Err() == nil {
-			down, err := checkDown()
-			if err != nil {
-				readErr = err
-				close(stopped)
-				cancel()
-				return
-			}
-			if down {
-				close(wentDown)
-				cancel()
-				return
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-	}()
-	err = cmd.Wait()
-	select {
-	case <-wentDown:
-		return refusal{fmt.Errorf("project %s is down; exec cancelled", p.name)}
-	case <-stopped:
-		return fmt.Errorf("exec cancelled: could not read the record of project %s to check that it is still up: %w", p.name, readErr)
-	default:
-	}
-	return err
 }
 
 // pipelineDirs are the pipeline's own directories, which no project file may

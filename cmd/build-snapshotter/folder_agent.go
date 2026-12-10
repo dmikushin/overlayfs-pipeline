@@ -12,15 +12,13 @@ package main
 // runs it through the daemon's normal path (runRequest: admission, ledger,
 // request supervisor) as the folder's owner. It accepts only:
 //
-//	land OID [ARG...]       OID's objects: the client's pack on descriptor 3, imported into a git view of the request's own
-//	measure OID -- CMD...   exec -commit OID, objects as for land
 //	status                  folder -op status -id ID
 //	ls [-json]              folder -op ls -id ID
-//	explain KEY             a commit (its pack on descriptor 3, as for land), or a request this channel forwarded
+//	explain KEY             a commit (its pack on descriptor 3), or a request this channel forwarded
 //	undelete [PATH...]      folder -op undelete -id ID
 //	sync                    the client's pack only: the folder's new objects for the shadow and the jobs waiting for them
 //
-// Only land, measure, explain and sync carry a pack (design/one-folder.md
+// Only explain and sync carry a pack (design/one-folder.md
 // amendment N1): status, ls and undelete never wait for the folder's
 // history. A pack is incremental: every reply names the folder's head, the
 // commits whose objects the service holds, and the client's next pack leaves
@@ -55,7 +53,7 @@ import (
 )
 
 // agentChannelOps: what the proxy forwards.
-var agentChannelOps = []string{"land", "measure", "status", "ls", "explain", "undelete", "sync"}
+var agentChannelOps = []string{"status", "ls", "explain", "undelete", "sync"}
 
 var agentChannelsPtr atomic.Pointer[agentChannels]
 
@@ -238,7 +236,7 @@ func (a *agentChannels) handle(id string, conn *net.UnixConn) {
 		reply(controlReply{Exit: exitUsage, Error: agentRefusal(id, "%v", err).Error()})
 		return
 	}
-	// land, measure, explain and sync carry the client's pack on descriptor 3
+	// explain and sync carry the client's pack on descriptor 3
 	// (agentClient makes it inside the sandbox; ruling F8: the engine takes
 	// the client's objects only from these deliveries).
 	wantFiles := 3
@@ -305,7 +303,7 @@ func agentRequestKnown(cfg *Config, id, request string) bool {
 	return err == nil && slices.Contains(strings.Split(string(data), "\n"), request)
 }
 
-// agentNeedsPack: land, measure, explain and sync carry the client's pack
+// agentNeedsPack: explain and sync carry the client's pack
 // (ruling F8, amendment N1): the objects of the commit they name and of the
 // folder's refs, reflogs and index the service does not hold yet, which the
 // engine's background jobs read only from such deliveries; these requests
@@ -313,15 +311,14 @@ func agentRequestKnown(cfg *Config, id, request string) bool {
 // status, ls and undelete never carry one: their cost does not grow with the
 // folder's history.
 func agentNeedsPack(argv []string) bool {
-	return len(argv) >= 1 && slices.Contains([]string{"land", "measure", "explain", "sync"}, argv[0])
+	return len(argv) >= 1 && slices.Contains([]string{"explain", "sync"}, argv[0])
 }
 
 // maxAgentTips bounds the commits a request names as its pack's tips.
 const maxAgentTips = 1024
 
 // agentTranslate turns an agent's request into the control request for its
-// folder, with the descriptors the proxy adds (for land and measure, a pack
-// the engine made from what it imported out of CLIENTPACK).
+// folder.
 // A sync returns no control request (nil argv): its delivery is the whole
 // request. REQUEST names the delivery; TIPS are the commits the pack
 // completes (controlRequest.Tips).
@@ -390,25 +387,6 @@ func agentTranslate(cfg *Config, r *folderRecord, request string, argv []string,
 		return nil
 	}
 	switch op {
-	case "land", "measure":
-		if len(args) == 0 {
-			return nil, nil, agentRefusal(id, "%s needs a full commit id", op)
-		}
-		oid := args[0]
-		if err := inRepo(oid); err != nil {
-			return nil, nil, err
-		}
-		if op == "measure" && (len(args) < 3 || args[1] != "--") {
-			return nil, nil, agentRefusal(id, "measure OID -- COMMAND [ARG...]")
-		}
-		pack, err := folderPack(r, view, oid)
-		if err != nil {
-			return nil, nil, agentRefusal(id, "%s: pack commit %s from the request's git view: %v", op, oid, err)
-		}
-		if op == "land" {
-			return append([]string{"land", "-project", r.Project, "-objects-fd", "3", oid}, args[1:]...), []*os.File{pack}, nil
-		}
-		return append([]string{"exec", "-project", r.Project, "-commit", oid, "-objects-fd", "3"}, args[1:]...), []*os.File{pack}, nil
 	case "sync":
 		if len(args) != 0 {
 			return nil, nil, agentRefusal(id, "sync takes no arguments")
@@ -457,37 +435,6 @@ func agentTranslateNoPack(cfg *Config, r *folderRecord, op string, args []string
 		return append([]string{"folder", "-op", "undelete", "-id", id}, args...), nil, nil
 	}
 	return nil, nil, agentRefusal(id, "%q is not allowed", op)
-}
-
-// folderPack prepares OID's objects from the request's git VIEW as a thin
-// pack against the published line (what `land` sends), spooled to an
-// unlinked file.
-func folderPack(r *folderRecord, view, oid string) (*os.File, error) {
-	revs := []string{oid}
-	if tip, err := gitOutput(r.Canonical, "rev-parse", "--verify", "--quiet", publishedRef+"^{commit}"); err == nil && oidPattern.MatchString(tip) {
-		revs = append(revs, "^"+tip)
-	}
-	rd, w, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	cmd := serviceGit(r, view, "pack-objects", "--stdout", "--revs", "--thin", "-q")
-	cmd.Stdin = strings.NewReader(strings.Join(revs, "\n") + "\n")
-	cmd.Stdout = w
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		rd.Close()
-		w.Close()
-		return nil, err
-	}
-	w.Close()
-	return prepared(rd, func() error {
-		if err := cmd.Wait(); err != nil {
-			return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
-		}
-		return nil
-	}, "objects")
 }
 
 // folderPaths: undelete's paths, relative, without "." or ".." components.
@@ -730,7 +677,7 @@ func removeWhiteoutNoFollow(upper, rel string) error {
 
 // agentClient is `agent OP ...`, run inside a folder's sandbox: one request
 // to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT, default
-// /run/agent.sock). A revision of land, measure and explain is resolved in
+// /run/agent.sock). A revision given to explain is resolved in
 // the folder's repository (the current directory) first.
 func agentClient(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("agent", flag.ContinueOnError)
@@ -739,9 +686,9 @@ func agentClient(ctx context.Context, args []string) error {
 	}
 	args = flags.Args()
 	if len(args) == 0 {
-		return usageError{errors.New("usage: agent land REV [ARG...] | measure REV -- CMD... | sync | status | ls [-json] | explain KEY | undelete [PATH...]")}
+		return usageError{errors.New("usage: agent sync | status | ls [-json] | explain KEY | undelete [PATH...]")}
 	}
-	if (args[0] == "land" || args[0] == "measure" || args[0] == "explain") && len(args) > 1 &&
+	if args[0] == "explain" && len(args) > 1 &&
 		!oidPattern.MatchString(args[1]) && !requestIDPattern.MatchString(args[1]) {
 		oid, err := gitOutput("", "rev-parse", "--verify", args[1]+"^{commit}")
 		if err != nil {
@@ -815,7 +762,7 @@ func clientDelivery(gitDir string, args []string) (*os.File, []string, error) {
 	// The commit the request names goes into the pack as it is (pack-objects
 	// stops on one this repository does not hold), and is a tip only when it
 	// is not one already.
-	if (args[0] == "land" || args[0] == "measure" || args[0] == "explain") && len(args) > 1 && oidPattern.MatchString(args[1]) &&
+	if args[0] == "explain" && len(args) > 1 && oidPattern.MatchString(args[1]) &&
 		!slices.Contains(tips, args[1]) {
 		tips = append(tips, args[1])
 	}
@@ -927,7 +874,7 @@ func lockShadowObjects(repo string) (*os.File, error) {
 
 // shadowCapError: a delivered pack refused because it would take the
 // folder's shadow repository over its cap (amendment N1). Nothing of the
-// pack is kept; a sync may send a smaller pack, a land fails with this.
+// pack is kept; a sync may send a smaller pack.
 type shadowCapError struct {
 	repo                       string
 	held, added, received, cap uint64

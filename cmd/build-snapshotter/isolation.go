@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -66,32 +65,20 @@ var devices = []string{"null", "zero", "full", "random", "urandom", "tty"}
 type cover struct {
 	Dir      string `json:"dir"`
 	Writable bool   `json:"writable"`
-	// Mount marks a landing.mounts entry: checked by identity against
-	// Forbidden when it is opened for the build.
-	Mount bool `json:"mount"`
 	// Single binds the directory alone (no MS_REC): a mount placed inside it
-	// (a worktree's FUSE mount under a cache or the build path) is not
+	// (a worktree's FUSE mount under the build path) is not
 	// carried into the build.
 	Single bool `json:"single,omitempty"`
-	// Private (a cache volume in a verification folder): the directory is
-	// the read-only lower of an overlay whose upper is a private tmpfs of
-	// this build, so the build writes to it and nothing reaches the shared
-	// directory; the upper goes with the build's mount namespace.
-	Private bool `json:"private,omitempty"`
 }
 
-// privateUppers is where a verification folder's cache uppers live while
-// they are mounted (detached again before the build starts).
-const privateUppers = "/.overlayfs-pipeline/cache-uppers"
-
 // isolation covers the backend, the state, the plugin socket's, the audit
-// log's and the daemon's control socket directories, other projects' cache
-// volumes, and the projects directory, binding back only the build's own
-// project's canonical repository and submodule mirrors (read-only). A project
-// build without network: true also gets a read-only empty /run, a private
-// /tmp and a private tmpfs over every project_paths prefix, in which only
-// the snapshot view, its own build path and its own caches are bound back:
-// no host Unix socket is reachable by path.
+// log's and the daemon's control socket directories, other projects' paths,
+// and the projects directory, binding back only the build's own project's
+// canonical repository and submodule mirrors (read-only). A project build
+// (the source checkout of up) gets no network, a read-only empty /run, a
+// private /tmp and a private tmpfs over every project_paths prefix, in which
+// only the snapshot view and its own path are bound back: no host Unix
+// socket is reachable by path.
 func (c *Config) isolation() *isolation {
 	ro := []string{c.Root, c.State, filepath.Dir(c.Socket)}
 	if c.LogFile != "" {
@@ -146,31 +133,13 @@ func (c *Config) isolation() *isolation {
 	if current != "" {
 		// A project build gets a minimal root, with or without network:
 		// nothing of the host but the system directories, its own view,
-		// build path, caches, repository, mirrors and declared mounts.
+		// path, repository and mirrors.
 		iso.MinimalRoot = true
-		iso.Network = os.Getenv("OVERLAY_LAND_NETWORK") == "true"
+		// The source checkout needs no network: objects come from the
+		// canonical repository and the submodule mirrors only.
+		iso.Network = false
 		iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")},
 			cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true, Single: true})
-		// An exec -commit request's own private directory (its candidate's
-		// repository and mirrors), read-only, to its own build only.
-		if dir := os.Getenv("OVERLAY_LAND_EXEC_DIR"); dir != "" {
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Single: true})
-		}
-		// A verification folder (verify, exec) gets each cache volume as a
-		// read-only lower with a private upper (design C6, A8): the build
-		// writes its caches as usual and reads its own writes back, and nothing that code in
-		// a verification writes (the candidate's build, the client's exec
-		// command) reaches the shared directory a later verdict reads. Only
-		// the seed (`up`) writes the shared cache volumes.
-		private := os.Getenv("OVERLAY_LAND_CACHES_PRIVATE") == "1"
-		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_CACHES")) {
-			// Test builds only: the harness's I/O volume stays shared.
-			shared := !private || testHooksBuilt && dir == os.Getenv("OVERLAY_LAND_TEST_IO")
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Writable: shared, Single: true, Private: !shared})
-		}
-		for _, dir := range filepath.SplitList(os.Getenv("OVERLAY_LAND_MOUNTS")) {
-			iso.Exposes = append(iso.Exposes, cover{Dir: dir, Mount: true})
-		}
 	}
 	iso.Exposes = slices.DeleteFunc(iso.Exposes, func(e cover) bool { return !absolute(e.Dir) })
 	// A directory inside another covered one is already covered; mounting
@@ -389,12 +358,6 @@ func (iso *isolation) pivot() error {
 		if err != nil {
 			return fmt.Errorf("mount worker: %s for the build: %w", ex.Dir, err)
 		}
-		if ex.Mount {
-			if err := checkMountIdentity(fd, ex.Dir, iso.Forbidden); err != nil {
-				unix.Close(fd)
-				return fmt.Errorf("mount worker: %w", err)
-			}
-		}
 		sources = append(sources, source{cover: ex, fd: fd})
 	}
 	devs := devices
@@ -471,7 +434,6 @@ func (iso *isolation) pivot() error {
 			return fmt.Errorf("mount worker: private %s: %w", dir.path, err)
 		}
 	}
-	uppers := 0
 	for _, src := range sources {
 		target := at(src.Dir)
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
@@ -490,27 +452,10 @@ func (iso *isolation) pivot() error {
 		} else if err := os.MkdirAll(target, 0755); err != nil {
 			return err
 		}
-		if src.Private {
-			err := privateOverlay(src.fd, target, at(privateUppers), &uppers)
-			if err == nil {
-				continue
-			}
-			if !errors.Is(err, unix.EINVAL) {
-				return fmt.Errorf("mount worker: private overlay of %s: %w", src.Dir, err)
-			}
-			// A mount below the cache directory that came from the host is
-			// locked in this namespace, and overlayfs refuses a lower with
-			// locked mounts below it (EINVAL, measured with a FUSE mount
-			// under a cache: exec_commit_cache_mounts). The cache is then
-			// bound read-only with those mounts covered, never shared
-			// writable: the build's writes to it fail.
-			fmt.Fprintf(os.Stderr, "mount worker: cache volume %s has a mount below it, so it cannot have a private upper; bound read-only\n", src.Dir)
-			src.Writable = false
-		}
-		// A declared mount is bound alone (no MS_REC): a mount placed inside
+		// A Single source is bound alone (no MS_REC): a mount placed inside
 		// it later is not carried into the build.
 		flags := uintptr(unix.MS_BIND | unix.MS_REC)
-		if src.Mount || src.Single {
+		if src.Single {
 			flags = unix.MS_BIND
 		}
 		err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", src.fd), target, "", flags, "")
@@ -534,12 +479,6 @@ func (iso *isolation) pivot() error {
 			if err := unix.Mount("", target, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|uintptr(st.Flags)&lockedFlags, ""); err != nil {
 				return fmt.Errorf("mount worker: remount %s read-only: %w", src.Dir, err)
 			}
-		}
-	}
-	if uppers > 0 {
-		// The overlays hold their uppers; the build never sees the tmpfs.
-		if err := unix.Unmount(at(privateUppers), unix.MNT_DETACH); err != nil {
-			return fmt.Errorf("mount worker: detach the cache uppers: %w", err)
 		}
 	}
 	if forkBinary >= 0 {
@@ -628,140 +567,4 @@ func openNoSymlinks(dir string) (int, error) {
 		return -1, fmt.Errorf("%s runs through a symlink; symlinks are refused in declared paths: %w", dir, err)
 	}
 	return fd, err
-}
-
-type fileID struct{ dev, ino uint64 }
-
-// chain returns the identities of the directory open as fd and of all its
-// ancestors up to the root.
-func chain(fd int) ([]fileID, error) {
-	var ids []fileID
-	cur, err := unix.Dup(fd)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		var st unix.Stat_t
-		if err := unix.Fstat(cur, &st); err != nil {
-			unix.Close(cur)
-			return nil, err
-		}
-		id := fileID{st.Dev, st.Ino}
-		if len(ids) > 0 && ids[len(ids)-1] == id {
-			unix.Close(cur)
-			return ids, nil
-		}
-		ids = append(ids, id)
-		parent, err := unix.Openat(cur, "..", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		unix.Close(cur)
-		if err != nil {
-			return nil, err
-		}
-		cur = parent
-	}
-}
-
-// checkMountIdentity refuses a declared mount (open as fd) that is, lies
-// inside or contains any forbidden directory, comparing device and inode
-// numbers along both ancestor chains: a bind mount or a renamed path cannot
-// disguise it.
-func checkMountIdentity(fd int, dir string, forbidden []string) error {
-	mine, err := chain(fd)
-	if err != nil {
-		return fmt.Errorf("landing.mounts %s: %w", dir, err)
-	}
-	// /dev may not be mounted or contained (device nodes); directories under
-	// it (/dev/shm) are as allowed as allowed_mounts says.
-	for _, f := range append(slices.Clone(forbidden), "/dev") {
-		ffd, err := unix.Open(f, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			continue // absent: nothing to protect
-		}
-		theirs, err := chain(ffd)
-		unix.Close(ffd)
-		if err != nil {
-			return fmt.Errorf("landing.mounts %s: %w", dir, err)
-		}
-		if f == "/dev" && mine[0] == theirs[0] || f != "/dev" && slices.Contains(mine, theirs[0]) {
-			return fmt.Errorf("landing.mounts %s is or lies inside %s, which no build may see", dir, f)
-		}
-		if slices.Contains(theirs, mine[0]) {
-			return fmt.Errorf("landing.mounts %s contains %s, which no build may see", dir, f)
-		}
-	}
-	return nil
-}
-
-// rootOnly refuses a directory unless it and every ancestor is a real
-// directory (no symlink) owned by root and writable by no one else: then only
-// the operator can place, rename or replace anything there, and nothing the
-// pipeline must hide can be moved inside it later.
-//
-// It must run outside a request's user namespace (in the daemon): inside,
-// root and every other unmapped owner appear as the same overflow uid.
-func rootOnly(dir string) error {
-	if !absolute(dir) && dir != "/" {
-		return fmt.Errorf("%s is not an absolute canonical path", dir)
-	}
-	path := "/"
-	parts := strings.Split(strings.TrimPrefix(dir, "/"), "/")
-	if dir == "/" {
-		parts = nil
-	}
-	for i := 0; ; i++ {
-		var st unix.Stat_t
-		if err := unix.Lstat(path, &st); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		switch {
-		case st.Mode&unix.S_IFMT != unix.S_IFDIR:
-			return fmt.Errorf("%s is not a directory (a symlink?); only root may place material there", path)
-		case st.Uid != 0:
-			return fmt.Errorf("%s belongs to uid %d; only root may place material there", path, st.Uid)
-		case st.Mode&0o022 != 0:
-			return fmt.Errorf("%s is writable by group or others (mode %o); only root may place material there", path, st.Mode&0o7777)
-		}
-		if i == len(parts) {
-			return nil
-		}
-		path = filepath.Join(path, parts[i])
-	}
-}
-
-// privateOverlay mounts at TARGET an overlay whose lower is the directory
-// open as FD and whose upper and workdir are new directories on the build's
-// private tmpfs at privateUppers (mounted at the first call; *N counts).
-// The tmpfs is charged to the build's own memory cgroup and goes with the
-// build's mount namespace. A mount below the lower directory is not part of
-// the overlay (an overlay layer does not cross mounts), as a bind without
-// MS_REC.
-func privateOverlay(fd int, target, root string, n *int) error {
-	if *n == 0 {
-		if err := os.MkdirAll(root, 0700); err != nil {
-			return err
-		}
-		if err := unix.Mount("build-snapshotter-cache-uppers", root, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
-			return err
-		}
-	}
-	up, work := filepath.Join(root, strconv.Itoa(*n), "up"), filepath.Join(root, strconv.Itoa(*n), "work")
-	*n++
-	for _, dir := range []string{up, work} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
-	}
-	// The overlay's root shows the upper's mode: the shared directory's.
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if err := os.Chmod(up, os.FileMode(st.Mode&0o7777)); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(target, 0755); err != nil {
-		return err
-	}
-	opts := fmt.Sprintf("lowerdir=/proc/self/fd/%d,upperdir=%s,workdir=%s,userxattr", fd, up, work)
-	return unix.Mount("build-snapshotter-cache", target, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts)
 }

@@ -108,17 +108,15 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	}
 	defer lock.Close()
 	p := &project{name: spec.Project, repo: filepath.Join(cfg.Projects, spec.Project+".git"), cfg: cfg, file: spec}
-	if spec.Landing != nil {
-		if err := preparePath(spec.Landing.Path); err != nil {
+	if spec.Path != "" {
+		if err := preparePath(spec.Path); err != nil {
 			return err
-		}
-		for _, cache := range spec.Landing.Caches {
-			if err := preparePath(cache.Path); err != nil {
-				return err
-			}
 		}
 	}
 	old, oldErr := loadProject(cfg, spec.Project)
+	// advanced: --source moved the published line of an existing project
+	// forward; its new tip gets a source checkout of its own.
+	advanced := false
 	if _, err := os.Stat(p.repo); errors.Is(err, os.ErrNotExist) {
 		if objects == nil {
 			return usageError{fmt.Errorf("up: project %s is new; give its first published commit with --source REPO", spec.Project)}
@@ -129,9 +127,11 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		killPoint("up-canonical")
 		logger.Info("project created", "project", p.name, "tip", tip)
 	} else if objects != nil {
-		fmt.Fprintf(os.Stderr, "up: project %s exists; --source ignored\n", p.name)
+		if advanced, err = advanceCanonical(cfg, p, objects, tip); err != nil {
+			return err
+		}
 	}
-	if spec.Landing != nil {
+	if spec.Path != "" {
 		published, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		if err != nil {
 			return fmt.Errorf("up: read the published line of %s: %w", p.name, err)
@@ -142,35 +142,20 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 	} else if modules != nil {
 		modules.Close()
 	}
-	// R8: the seed and verify hooks as they are on the published line. A
-	// changed hook, by path or by content, is a new epoch (the generation was
-	// seeded, and is verified, by the hooks it was made with) and an audit
-	// event naming the caller.
-	var hooks hookState
-	if spec.Landing != nil {
-		hooks = hooksAt(p.repo, publishedRef, spec.Landing)
-	}
-	epoch, fresh, hooksChanged := 1, true, false
+	// The epoch changes when the path changes (a generation's checkout lives
+	// at its path) or the project comes back from down.
+	epoch, fresh := 1, true
 	if oldErr == nil {
 		epoch, fresh = old.state.Epoch, old.state.Down
-		if spec.Landing != nil {
-			was := old.state.Hooks
-			if was == (hookState{}) && old.file.Landing != nil {
-				// A record from before hooks were recorded: its hooks' paths
-				// at the current tip (a content change is not knowable).
-				was = hooksAt(p.repo, publishedRef, old.file.Landing)
-			}
-			hooksChanged = old.file.Landing == nil || was != hooks
-			if hooksChanged || old.file.Landing == nil || old.file.Landing.Path != spec.Landing.Path {
-				epoch, fresh = epoch+1, true
-			}
+		if spec.Path != "" && old.file.Path != spec.Path {
+			epoch, fresh = epoch+1, true
 		}
 	}
 	// A no-op up (same file, same hooks, same epoch, project up, generation
 	// present) changes nothing and takes no maintenance or state lock.
-	if oldErr == nil && old.state.File == string(data) && old.state.Hooks == hooks && !fresh && epoch == old.state.Epoch {
+	if oldErr == nil && old.state.File == string(data) && !fresh && !advanced && epoch == old.state.Epoch {
 		generation := ""
-		if spec.Landing != nil {
+		if spec.Path != "" {
 			sn, closeConn, err := dial(cfg)
 			if err != nil {
 				return err
@@ -184,8 +169,10 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 				return err
 			}
 		}
-		if spec.Landing == nil || generation != "" {
-			published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+		// The published tip itself has its checkout (a source checkout killed
+		// after --source moved the line leaves only an ancestor's: rerun it).
+		if spec.Path == "" || generation == old.prefix(epoch)+published {
 			fmt.Fprintf(clientStdout, "project %s is up to date (epoch %d, published %s)\n", p.name, epoch, published)
 			logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", false, "unchanged", true)
 			return nil
@@ -198,7 +185,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			return fmt.Errorf("up: read the published line of %s: %w", p.name, err)
 		}
 		var lease *os.File
-		if spec.Landing != nil {
+		if spec.Path != "" {
 			probe := *p
 			probe.state.Epoch = epoch
 			sn, closeConn, err := dial(cfg)
@@ -214,16 +201,15 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			if err != nil {
 				return err
 			}
-			if fresh && generation != probe.prefix(epoch)+current || generation == "" {
-				if err := probe.checkQuota(ctx); err != nil {
-					return err
-				}
+			// Every up leaves the published tip with a checkout of its own: a
+			// rechain needs the tip's snapshot, and only up moves the line.
+			if generation != probe.prefix(epoch)+current {
 				// Leased from before the seed until the epoch is recorded, so no
 				// sweep can take it in between.
 				if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {
 					return err
 				}
-				cmd, err := probe.adapterCmd(epoch, "--seed", current)
+				cmd, err := probe.seedCmd(ctx, epoch, current)
 				if err != nil {
 					lease.Close()
 					return err
@@ -231,10 +217,10 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 				// The seed runs under the project's up lock: its output must not
 				// wait for the client.
 				cmd.Stdout, cmd.Stderr = buildOutput, buildOutput
-				logger.Info("seeding project", "project", p.name, "epoch", epoch, "tip", current)
+				logger.Info("materializing project source", "project", p.name, "epoch", epoch, "tip", current)
 				if err := cmd.Run(); err != nil {
 					lease.Close()
-					return fmt.Errorf("up: seed of project %s (epoch %d) failed; the project keeps its previous state: %w", p.name, epoch, err)
+					return fmt.Errorf("up: source checkout of project %s (epoch %d) failed; the project keeps its previous state: %w", p.name, epoch, err)
 				}
 				seeded = true
 			}
@@ -263,7 +249,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			return err
 		}
 		now, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-		if fresh && spec.Landing != nil && now != current {
+		if (fresh || advanced) && spec.Path != "" && now != current {
 			state.Close()
 			maint.Close()
 			lease.Close()
@@ -274,7 +260,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			continue
 		}
 		unchanged := oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch && !seeded
-		p.state = projectState{File: string(data), Epoch: epoch, Down: false, Hooks: hooks}
+		p.state = projectState{File: string(data), Epoch: epoch, Down: false}
 		err = p.saveState()
 		if err == nil {
 			killPoint("up-state-saved")
@@ -293,17 +279,6 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if err != nil {
 			return err
 		}
-		if hooksChanged {
-			pid, uid, cmdline := caller()
-			was := old.state.Hooks
-			if old.file.Landing != nil {
-				was.SeedPath, was.VerifyPath = old.file.Landing.Seed, old.file.Landing.Verify
-			}
-			logger.Warn("project hooks changed", "project", p.name, "epoch", epoch,
-				"seed_path", hooks.SeedPath, "seed_hook", hooks.Seed, "verify_path", hooks.VerifyPath, "verify_hook", hooks.Verify,
-				"old_seed_path", was.SeedPath, "old_seed_hook", was.Seed, "old_verify_path", was.VerifyPath, "old_verify_hook", was.Verify,
-				"caller_pid", pid, "caller_uid", uid, "caller_cmdline", cmdline)
-		}
 		if unchanged {
 			fmt.Fprintf(clientStdout, "project %s is up to date (epoch %d, published %s)\n", p.name, epoch, now)
 		} else {
@@ -312,28 +287,6 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		logger.Info("project up", "project", p.name, "epoch", epoch, "seeded", seeded, "unchanged", unchanged)
 		return nil
 	}
-}
-
-// hookState is what a project's hooks were at its last up: their paths and
-// the git blob ids of their content on the published line.
-type hookState struct {
-	SeedPath   string `json:"seed_path,omitempty"`
-	Seed       string `json:"seed,omitempty"`
-	VerifyPath string `json:"verify_path,omitempty"`
-	Verify     string `json:"verify,omitempty"`
-}
-
-// hooksAt reads the hooks of landing at rev; a hook missing there is
-// recorded as missing, so its later appearance is a change too.
-func hooksAt(repo, rev string, landing *landingSpec) hookState {
-	blob := func(path string) string {
-		oid, err := gitText(repo, "rev-parse", "--verify", "-q", rev+":"+path)
-		if err != nil || oid == "" {
-			return "missing"
-		}
-		return oid
-	}
-	return hookState{SeedPath: landing.Seed, Seed: blob(landing.Seed), VerifyPath: landing.Verify, Verify: blob(landing.Verify)}
 }
 
 // preparePath creates the build path (0700, the service's) without following
@@ -363,9 +316,9 @@ func preparePath(path string) error {
 		unix.Close(fd)
 		if err != nil {
 			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-				return usageError{fmt.Errorf("up: landing.path %s: %s is a symlink or not a directory; symlinks are refused in the build path", path, "/"+strings.Join(components[:i+1], "/"))}
+				return usageError{fmt.Errorf("up: path %s: %s is a symlink or not a directory; symlinks are refused in the build path", path, "/"+strings.Join(components[:i+1], "/"))}
 			}
-			return fmt.Errorf("up: landing.path %s: %w", path, err)
+			return fmt.Errorf("up: path %s: %w", path, err)
 		}
 		fd = next
 	}
@@ -375,7 +328,7 @@ func preparePath(path string) error {
 		return err
 	}
 	if int(st.Uid) != os.Geteuid() {
-		return usageError{fmt.Errorf("up: landing.path %s belongs to uid %d, not to the service", path, st.Uid)}
+		return usageError{fmt.Errorf("up: path %s belongs to uid %d, not to the service", path, st.Uid)}
 	}
 	return unix.Fchmod(fd, 0700)
 }
@@ -458,6 +411,46 @@ func gitText(dir string, args ...string) (string, error) {
 
 // createCanonical makes the bare canonical repository of a new project with
 // tip, received as a pack, as the first published commit.
+// advanceCanonical moves the published line of an existing project forward
+// to TIP, whose objects the client sent (up --source on an existing project):
+// a fast-forward only, compare-and-swap under the project's state lock.
+// Reports whether the line moved.
+func advanceCanonical(cfg *Config, p *project, objects *os.File, tip string) (bool, error) {
+	if !oidPattern.MatchString(tip) {
+		objects.Close()
+		return false, usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}
+	}
+	old, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
+	if err != nil {
+		objects.Close()
+		return false, fmt.Errorf("up: read the published line of %s: %w", p.name, err)
+	}
+	if old == tip {
+		// Already the published tip: nothing to import.
+		objects.Close()
+		return false, nil
+	}
+	if err := receiveObjects(p.repo, objects); err != nil {
+		return false, err
+	}
+	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", old, tip).Run(); err != nil {
+		return false, usageError{fmt.Errorf("up: --source HEAD %s does not descend from the published %s of project %s; only a fast-forward is accepted", tip, old, p.name)}
+	}
+	state, err := stateLock(cfg, p.name, unix.LOCK_EX)
+	if err != nil {
+		return false, err
+	}
+	defer state.Close()
+	if out, err := sessionCommand("git", "-C", p.repo, "update-ref", publishedRef, tip, old).CombinedOutput(); err != nil {
+		return false, fmt.Errorf("up: move the published line of %s from %s to %s: %w: %s", p.name, old, tip, err, out)
+	}
+	if err := fsyncRef(p.repo, publishedRef); err != nil {
+		return false, fmt.Errorf("up: move the published line of %s to %s: %w", p.name, tip, err)
+	}
+	logger.Info("published line advanced", "project", p.name, "from", old, "to", tip)
+	return true, nil
+}
+
 func createCanonical(repo string, objects *os.File, tip string) error {
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
@@ -556,13 +549,6 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	unfinished := func(what string, err error) error {
 		return fmt.Errorf("project %s is down (train closed, %d landings drained); but %s (run down again): %w", name, drained, what, err)
 	}
-	// Running execs see the down flag and cancel themselves; they hold the
-	// exec lock shared until they are gone.
-	execs, err := execLock(cfg, name, unix.LOCK_EX, cfg.publicationWait())
-	if err != nil {
-		return unfinished("execs are still running", err)
-	}
-	execs.Close()
 	if purge {
 		// The purge removes the folder-private directory (folder
 		// repositories, git views, shadow repositories): refused while a
@@ -586,11 +572,6 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		defer mods.Close()
 		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
 			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock", cfg.folderPrivate(name)}
-		if p.file.Landing != nil {
-			for _, cache := range p.file.Landing.Caches {
-				paths = append(paths, cache.Path)
-			}
-		}
 		// Journaled before the first removal: a kill midway is rolled
 		// forward by the daemon (finishPurges) or by the next up.
 		if err := writePurgeJournal(cfg, name, paths); err != nil {
@@ -790,16 +771,12 @@ func mentionsProject(line, name string) bool {
 	})
 }
 
-// claims returns the directories a project file claims (build path, caches).
+// claims returns the directories a project file claims (its path).
 func claims(spec *projectFile) []string {
-	if spec.Landing == nil {
+	if spec.Path == "" {
 		return nil
 	}
-	dirs := []string{filepath.Clean(spec.Landing.Path)}
-	for _, cache := range spec.Landing.Caches {
-		dirs = append(dirs, filepath.Clean(cache.Path))
-	}
-	return dirs
+	return []string{filepath.Clean(spec.Path)}
 }
 
 // worktreeClaim is what a project's worktree mode claims: its root and its
@@ -898,16 +875,12 @@ func claim(cfg *Config, spec *projectFile) error {
 	}
 	mine := claims(spec)
 	myWorktree := worktreeClaim(spec)
-	var mounts []string
-	if spec.Landing != nil {
-		mounts = spec.Landing.Mounts
-	}
 	var problems []string
 	for other, theirs := range claimed {
 		if other == spec.Project {
 			continue
 		}
-		for _, dir := range append(slices.Clone(mine), mounts...) {
+		for _, dir := range mine {
 			for _, their := range theirs {
 				if pattern, root, ok := parseWorktreeClaim(their); ok {
 					if worktreeConflicts(dir, pattern, root) {
@@ -938,32 +911,6 @@ func claim(cfg *Config, spec *projectFile) error {
 				}
 			}
 		}
-	}
-	// Declared mounts are checked by what they are, not by their path: no
-	// symlink on the way, and not the pipeline's directories, the kernel and
-	// runtime trees or another project's claim (equal, inside or around).
-	forbidden := append(pipelineDirs(cfg), "/run", "/proc", "/sys")
-	for other, theirs := range claimed {
-		if other != spec.Project {
-			for _, their := range theirs {
-				if _, root, ok := parseWorktreeClaim(their); ok {
-					forbidden = append(forbidden, root) // no build mounts another project's worktrees
-				} else {
-					forbidden = append(forbidden, their)
-				}
-			}
-		}
-	}
-	for _, dir := range mounts {
-		fd, err := openNoSymlinks(dir)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("landing.mounts: %v", err))
-			continue
-		}
-		if err := checkMountIdentity(fd, dir, forbidden); err != nil {
-			problems = append(problems, err.Error())
-		}
-		unix.Close(fd)
 	}
 	testPause("claim-checked")
 	if len(problems) != 0 {

@@ -381,7 +381,7 @@ func emptyPack(t *testing.T) *os.File {
 	return packOf(t, d, "")
 }
 
-// Ruling F3: the commit of `agent land/measure/explain` comes from the pack the client sent, imported with
+// Ruling F3: the commit of `agent explain` comes from the pack the client sent, imported with
 // index-pack --strict into the request's view; the engine never reads the folder's object store in place.
 func TestAgentRequestImportsClientPack(t *testing.T) {
 	r, d := gitViewFixture(t)
@@ -417,29 +417,21 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
 		t.Fatalf("explain with an empty pack: want a refusal, got %v", err)
 	}
-	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"land", commit}, nil, nil); err == nil || !strings.Contains(err.Error(), "no pack on descriptor 3") {
-		t.Fatalf("land without a pack: want a refusal, got %v", err)
+	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, nil); err == nil || !strings.Contains(err.Error(), "no pack on descriptor 3") {
+		t.Fatalf("explain without a pack: want a refusal, got %v", err)
 	}
-	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects.
-	argv, extra, err := agentTranslate(nil, r, "testrequest", []string{"land", commit}, nil, packOf(t, r.Repo, commit+"\n", "--revs", "--local"))
-	if err != nil || len(extra) != 1 || argv[0] != "land" || argv[len(argv)-1] != commit {
-		t.Fatalf("land with the client's pack: %v %v %v", argv, extra, err)
+	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects;
+	// imported, the commit is found.
+	argv, extra, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, packOf(t, r.Repo, commit+"\n", "--revs", "--local"))
+	if err != nil || len(extra) != 0 || len(argv) != 2 || argv[0] != "explain" || argv[1] != commit {
+		t.Fatalf("explain with the client's pack: %v %v %v", argv, extra, err)
 	}
-	// The engine's pack for the landing holds the commit.
-	check := filepath.Join(d, "check.git")
-	if out, err := exec.Command("git", "init", "-q", "--bare", check).CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, out)
+	// The retired land and measure are refused by the channel.
+	for _, op := range []string{"land", "measure"} {
+		if _, _, err := agentTranslate(nil, r, "testrequest", []string{op, commit}, nil, nil); err == nil || !strings.Contains(err.Error(), "is not allowed") {
+			t.Fatalf("%s: want the channel's refusal, got %v", op, err)
+		}
 	}
-	c := exec.Command("git", "index-pack", "--stdin")
-	c.Env = append(os.Environ(), "GIT_DIR="+check, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+filepath.Join(canon, "objects"))
-	c.Stdin = extra[0]
-	if out, err := c.CombinedOutput(); err != nil {
-		t.Fatalf("index-pack of the engine's pack: %v %s", err, out)
-	}
-	if got := gitIn(check, "", "cat-file", "-t", commit); got != "commit" {
-		t.Fatalf("the engine's pack lacks the commit: %q", got)
-	}
-	extra[0].Close()
 	// A commit naming an object neither the pack nor the canonical objects hold: index-pack --strict refuses.
 	broken := gitIn(r.Repo, "tree "+tree+"\nparent 1234567890123456789012345678901234567890\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nbroken\n",
 		"hash-object", "-t", "commit", "-w", "--stdin")

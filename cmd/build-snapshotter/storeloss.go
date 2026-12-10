@@ -439,7 +439,7 @@ func checkAdoption(ctx context.Context, cfg *Config) error {
 		if err != nil {
 			return err
 		}
-		if p.file.Landing == nil {
+		if p.file.Path == "" {
 			continue
 		}
 		_, generationMissing, err := p.missingRuntime(ctx)
@@ -481,22 +481,14 @@ func (p *project) restarts() bool {
 // nothing): its landing path, a cache directory, the generation of its
 // published line (generationMissing). An error means the check itself failed.
 func (p *project) missingRuntime(ctx context.Context) (missing string, generationMissing bool, err error) {
-	if p.file.Landing == nil {
+	if p.file.Path == "" {
 		return "", false, nil
 	}
 	var parts []string
-	if _, err := boundedStat(p.cfg, p.file.Landing.Path); errors.Is(err, os.ErrNotExist) {
-		parts = append(parts, "its landing path "+p.file.Landing.Path)
+	if _, err := boundedStat(p.cfg, p.file.Path); errors.Is(err, os.ErrNotExist) {
+		parts = append(parts, "its path "+p.file.Path)
 	} else if err != nil {
-		return "", false, fmt.Errorf("stat landing path %s: %w", p.file.Landing.Path, err)
-	}
-	for name, cache := range p.file.Landing.Caches {
-		dir := cache.Path
-		if _, err := boundedStat(p.cfg, dir); errors.Is(err, os.ErrNotExist) {
-			parts = append(parts, fmt.Sprintf("its cache %s (%s)", name, dir))
-		} else if err != nil {
-			return "", false, fmt.Errorf("stat cache %s: %w", dir, err)
-		}
+		return "", false, fmt.Errorf("stat path %s: %w", p.file.Path, err)
 	}
 	sn, closeConn, err := dial(p.cfg)
 	if err != nil {
@@ -690,7 +682,7 @@ func checkRuntimes(ctx context.Context, cfg *Config) {
 			showRuntime(cfg, name, "state unknown", err.Error())
 			continue
 		}
-		if p.state.Down || p.file.Landing == nil {
+		if p.state.Down || p.file.Path == "" {
 			continue
 		}
 		restorer.Lock()
@@ -893,19 +885,11 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 	if p.state.Down {
 		return nil // stopped meanwhile: not brought back
 	}
-	if err := preparePath(p.file.Landing.Path); err != nil {
+	if err := preparePath(p.file.Path); err != nil {
 		return err
-	}
-	for _, cache := range p.file.Landing.Caches {
-		if err := preparePath(cache.Path); err != nil {
-			return err
-		}
 	}
 	_, generationMissing, err := p.missingRuntime(ctx)
 	if err != nil || !generationMissing {
-		return err
-	}
-	if err := p.checkQuota(ctx); err != nil {
 		return err
 	}
 	current, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
@@ -917,7 +901,7 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 		return err
 	}
 	defer lease.Close()
-	cmd, err := p.adapterCmd(p.state.Epoch, "--seed", current)
+	cmd, err := p.seedCmd(ctx, p.state.Epoch, current)
 	if err != nil {
 		return err
 	}
@@ -937,10 +921,10 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
 		<-waited
-		return fmt.Errorf("the seed of %s at %s was stopped (%v): %s", name, current[:12], ctx.Err(), tail(strings.TrimSpace(out.String()), 400))
+		return fmt.Errorf("the source checkout of %s at %s was stopped (%v): %s", name, current[:12], ctx.Err(), tail(strings.TrimSpace(out.String()), 400))
 	}
 	if err != nil {
-		return fmt.Errorf("the seed of %s at %s failed (%v): %s", name, current[:12], err, tail(strings.TrimSpace(out.String()), 400))
+		return fmt.Errorf("the source checkout of %s at %s failed (%v): %s", name, current[:12], err, tail(strings.TrimSpace(out.String()), 400))
 	}
 	return nil
 }
@@ -964,7 +948,7 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 	if errors.Is(err, errFSUnresponsive) {
 		return fmt.Sprintf("runtime gate of project %s: %v; nothing was built", name, err)
 	}
-	if err != nil || p.state.Down || p.file.Landing == nil {
+	if err != nil || p.state.Down || p.file.Path == "" {
 		return "" // the request itself reports these
 	}
 	missing, generationMissing, err := p.missingRuntime(ctx)
@@ -1003,10 +987,8 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 				return fmt.Sprintf("project %s: its runtime lacks %s and its up lock is held (an up or a restore of it runs): %v; retry when it is done", name, missing, err), nil
 			}
 			defer lock.Close()
-			for _, dir := range append([]string{p.file.Landing.Path}, mapValues(p.file.Landing.Caches)...) {
-				if err := preparePath(dir); err != nil {
-					return fmt.Sprintf("project %s: recreating %s: %v", name, dir, err), nil
-				}
+			if err := preparePath(p.file.Path); err != nil {
+				return fmt.Sprintf("project %s: recreating %s: %v", name, p.file.Path, err), nil
 			}
 			return "", nil
 		})
@@ -1029,41 +1011,16 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 	}
 }
 
-func mapValues(m map[string]cacheVolume) []string {
-	out := make([]string, 0, len(m))
-	for _, v := range m {
-		out = append(out, v.Path)
-	}
-	return out
-}
-
-// requireRuntime is land's and exec's own check (also when run directly
-// with -config, without the daemon): a project whose runtime lacks something
-// is refused with the cause (75), before anything is built and before a
-// landing enters the train.
-func (p *project) requireRuntime(ctx context.Context) error {
-	if p.state.Down {
-		return nil // the down project's own refusal follows
-	}
-	missing, _, err := p.missingRuntime(ctx)
-	if err != nil {
-		return refusal{fmt.Errorf("project %s: its runtime cannot be checked (%v); nothing was built and no landing entered the train", p.name, err)}
-	}
-	if missing != "" {
-		return refusal{fmt.Errorf("project %s is down: %s missing; nothing was built and no landing entered the train; the service recorded it",
-			p.name, missing)}
-	}
-	return nil
-}
-
 // gatedRequest: the requests a missing runtime would make fail or mislead
-// (landing, exec, the generation, and the worktree operations that build or
-// hand out chains). Read-only ones (status, logs, config, ls, info, list) and
-// up and down stay available.
+// (the generation, a folder's creation on the project's checkouts, and the
+// worktree operations that build or hand out chains). Read-only ones
+// (status, logs, config, ls, info, list) and up and down stay available.
 func gatedRequest(argv []string) bool {
 	switch argv[0] {
-	case "land", "exec", "generation":
+	case "generation":
 		return true
+	case "folder":
+		return flagValue(argv[1:], "op") == "create"
 	case "wtchain":
 		switch flagValue(argv[1:], "op") {
 		case "ensure", "register", "extend", "compact", "rechain", "switch", "dedup":

@@ -48,8 +48,8 @@ func TestSpaceBreakdownSums(t *testing.T) {
 		Projects: filepath.Join(dir, "projects"), WorktreeLayers: filepath.Join(dir, "layers"),
 		LogFile: filepath.Join(dir, "log", "audit.jsonl"), ProjectPaths: []string{dir}, LogMaxBytes: 1 << 20, LogKeep: 2}
 	wtRoot := filepath.Join(dir, "wt")
-	yml := fmt.Sprintf("version: 1\nproject: p\nworktree:\n  root: %s\n  name: w-{name}\nlanding:\n  path: %s\n  seed: s.sh\n  verify: v.sh\n  caches:\n    cc: %s\n",
-		wtRoot, filepath.Join(dir, "land"), filepath.Join(dir, "cache", "cc"))
+	yml := fmt.Sprintf("version: 1\nproject: p\nworktree:\n  root: %s\n  name: w-{name}\npath: %s\n",
+		wtRoot, filepath.Join(dir, "land"))
 	if _, err := parseProjectFile(&cfg, []byte(yml)); err != nil {
 		t.Fatal(err)
 	}
@@ -72,10 +72,8 @@ func TestSpaceBreakdownSums(t *testing.T) {
 	}
 	write(filepath.Join(layer, "own"), 48*k)
 	write(filepath.Join(cfg.View, "v", "x"), 4*k)
-	write(filepath.Join(execDir(&cfg), "p", "req", "x"), 28*k)
 	write(filepath.Join(cfg.State, "head"), 4*k)
 	write(cfg.LogFile, 16*k)
-	write(filepath.Join(dir, "cache", "cc", "blob"), 72*k)
 	uppers := filepath.Join(wtRoot, fmt.Sprintf(".overlayfs-pipeline-wt-%d", os.Getuid()), "p")
 	write(filepath.Join(uppers, "big", "upper", "f"), 300*k)
 	write(filepath.Join(uppers, "big", "trash", "1-1", "t"), 40*k)
@@ -98,11 +96,10 @@ func TestSpaceBreakdownSums(t *testing.T) {
 		"store.blob_objects":    200 * k,
 		"store.worktree_layers": 48 * k,
 		"store.snapshots":       132 * k,
-		"store.temporary":       32 * k,
+		"store.temporary":       4 * k,
 		"store.repositories":    16 * k,
 		"engine.state":          4 * k,
 		"engine.logs":           16 * k,
-		"cache_volumes":         72 * k,
 		"worktree.uppers":       308 * k,
 		"worktree.trash":        40 * k,
 	}

@@ -10,8 +10,8 @@
 #   -s STORE    directory under which the service's store (STORE/NAME) lives
 #               (default /dev/shm; created root:root 0755 when missing)
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
-#   -w DIR      directory under which project files may put their build path
-#               (landing.path; repeatable; only when the config is created)
+#   -w DIR      directory under which project files may put their path
+#               (path:; repeatable; only when the config is created)
 #   -N          do not enable and start the unit
 #
 # Layout:

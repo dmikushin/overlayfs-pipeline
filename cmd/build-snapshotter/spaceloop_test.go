@@ -38,7 +38,7 @@ func fakeLedger(f *fakeFS, warm uint64, order *[]string, frees map[string]int64)
 	l.defaultReserve = 1
 	l.warm = func(string, string) uint64 { return warm }
 	l.consumers = func(fsView, bool) string { return "/fake/filler 900 bytes" }
-	for _, name := range []string{"garbage", "caches", "dedup", "worktrees"} {
+	for _, name := range []string{"garbage", "dedup", "worktrees"} {
 		l.steps = append(l.steps, reclaimStep{name, func(context.Context) error {
 			*order = append(*order, name)
 			f.add(frees[name])
@@ -60,15 +60,15 @@ func reclaimOnTrigger(ctx context.Context, l *spaceLedger) {
 	}
 }
 
-// B4: reclaim runs garbage, caches, dedup, worktrees in this order and stops
-// as soon as HIGH holds: here caches suffice, so worktrees never run.
+// B4: reclaim runs garbage, dedup, worktrees in this order and stops as
+// soon as HIGH holds: here dedup suffices, so worktrees never run.
 func TestSpaceReclaimOrder(t *testing.T) {
 	f := &fakeFS{free: 40 * mib, freeInodes: 90000}
 	var order []string
-	l := fakeLedger(f, 0, &order, map[string]int64{"garbage": 100 * mib, "caches": 200 * mib, "dedup": 0, "worktrees": 500 * mib})
+	l := fakeLedger(f, 0, &order, map[string]int64{"garbage": 100 * mib, "dedup": 200 * mib, "worktrees": 500 * mib})
 	l.episode(context.Background())
-	if strings.Join(order, ",") != "garbage,caches" {
-		t.Fatalf("reclaim order %v, want garbage,caches (stop at HIGH, worktrees last)", order)
+	if strings.Join(order, ",") != "garbage,dedup" {
+		t.Fatalf("reclaim order %v, want garbage,dedup (stop at HIGH, worktrees last)", order)
 	}
 	if !l.healthy(f.sample()) {
 		t.Fatalf("HIGH not reached: free %d", f.sample().FS[0].Free)
@@ -458,7 +458,7 @@ func TestSpaceMemoryThresholdsFromMemory(t *testing.T) {
 	}
 }
 
-// A reservation never exceeds its ceiling (landing.max_reservation_bytes,
+// A reservation never exceeds its ceiling (here a stand-in of
 // 25 % of MemTotal): a measured or warm-tree number otherwise ratchets up.
 func TestSpaceReservationCeiling(t *testing.T) {
 	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
@@ -466,8 +466,8 @@ func TestSpaceReservationCeiling(t *testing.T) {
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.defaultReserve = 64 * mib
 	l.history["exec/p"] = []uint64{500 * mib}
-	l.ceiling = func(kind, project string) (uint64, string) { return 100 * mib, "landing.max_reservation_bytes" }
-	if r, basis := l.reservation("exec", "p"); r != 100*mib || basis != "measured, capped at landing.max_reservation_bytes" {
+	l.ceiling = func(kind, project string) (uint64, string) { return 100 * mib, "25% of MemTotal" }
+	if r, basis := l.reservation("exec", "p"); r != 100*mib || basis != "measured, capped at 25% of MemTotal" {
 		t.Fatalf("reservation %d (%s), want the 100 MiB ceiling", r, basis)
 	}
 	l.warm = func(string, string) uint64 { return 300 * mib }

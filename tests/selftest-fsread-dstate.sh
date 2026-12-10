@@ -17,7 +17,7 @@
 #   commands head, list, ps, logs, config, explain through the daemon are
 #            refused with 75 naming the command within their bound; the
 #            second head is refused at once (its helper is in flight);
-#   gate     `exec -project q` through the daemon is refused with 75 by the
+#   gate     `folder create --project q` through the daemon is refused with 75 by the
 #            runtime gate within the bound (+ 0.5 s gate grace);
 #   audit    (slice-auditbound) with the LOG filesystem frozen (a second dm
 #            device under the log directory, state on $W): a request through
@@ -181,10 +181,10 @@ done
 bounded $W/cmd-head2.out $W/cmd-head2.err resume_dev $BS head
 grep -q "earlier command has not returned" $W/cmd-head2.err; found=$?
 check cmd-head-one-in-flight $([ $t -lt 1000 ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) "second head exited $rc after ${t} ms"
-# The runtime gate (H6): exec of project q, whose record the gate cannot read.
-bounded $W/gate.out $W/gate.err resume_dev $BS exec -project q -- true
+# The runtime gate (H6): a folder create of project q, whose record the gate cannot read.
+bounded $W/gate.out $W/gate.err resume_dev $BS folder create --project q
 grep -q "runtime gate of project q" $W/gate.err; found=$?
-check gate $([ $t -lt $LIMIT_MS ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) "exec -project q exited $rc after ${t} ms: $(grep -o 'runtime gate.*' $W/gate.err | head -1 | cut -c1-140)"
+check gate $([ $t -lt $LIMIT_MS ] && [ $rc = 75 ] && [ $found = 0 ] && echo 0 || echo 1) "folder create --project q exited $rc after ${t} ms: $(grep -o 'runtime gate.*' $W/gate.err | head -1 | cut -c1-140)"
 sudo dmsetup resume $DEV
 unset BUILD_SNAPSHOTTER_CONTROL
 # The audit section starts its own daemon in DP: stop this one first, or it

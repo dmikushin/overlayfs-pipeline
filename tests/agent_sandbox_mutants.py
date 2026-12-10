@@ -27,7 +27,6 @@ MUTANTS = {
     "no_pasta": ("        if gate is not None:\n            gate.open()\n",
                  "        if gate is not None:\n            os.close(gate.info_w); os.close(gate.block_r); os.write(gate.block_w, b'x')\n",
                  "s6_network_allowed_by_project"),
-    "train_cache_bound": ("        source = os.path.join(cache_root, project, name)\n", "        source = path\n", "s6_agent_cache_namespace"),
     "no_clearenv": ("    o.clearenv()\n", "", "s6_recipe_properties"),
     "tmp_unbounded": ("    o.next_size(tmp_size)\n", "", "s6_recipe_properties"),
     "userns_allowed": ("    o.disable_userns()\n", "", "s6_recipe_properties"),

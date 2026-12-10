@@ -105,11 +105,8 @@ type Config struct {
 	// Control is the daemon's control socket for clients; builds never see its
 	// directory, and no project may name or mount it.
 	Control string `json:"control"`
-	// AllowedMounts are the directories under which a project file may
-	// declare landing.mounts (host directories its builds read).
-	AllowedMounts []string `json:"allowed_mounts,omitempty"`
 	// ProjectPaths are the directories under which a project file may put
-	// its build path (landing.path).
+	// its path.
 	ProjectPaths []string `json:"project_paths,omitempty"`
 	// WorktreeLayers holds, per project, the source-layer chains of worktree
 	// mode (flat bases and delta layers, owned by the service and readable by
@@ -353,11 +350,6 @@ func (c *Config) validate() error {
 	if !absolute(c.Control) {
 		problems = append(problems, fmt.Sprintf("control must be an absolute canonical path other than /, got %q", c.Control))
 	}
-	for _, prefix := range c.AllowedMounts {
-		if !absolute(prefix) {
-			problems = append(problems, fmt.Sprintf("allowed_mounts entry %q must be an absolute canonical path other than /", prefix))
-		}
-	}
 	for _, prefix := range c.ProjectPaths {
 		if !absolute(prefix) {
 			problems = append(problems, fmt.Sprintf("project_paths entry %q must be an absolute canonical path other than /", prefix))
@@ -533,17 +525,15 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.RestoreTimeoutSeconds, "restore-timeout", 1800, "seconds one project's restore (its seed) may run after a store loss before it is killed and retried later")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
 	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "period of the clients' reaper timers and of the daemon's registration watch (stale-registration after 2 periods without mountpoint)")
-	var protect, projectPaths, allowedMounts stringList
+	var protect, projectPaths stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
-	flags.Var(&projectPaths, "project-path", "directory under which project build paths may lie (repeatable)")
-	flags.Var(&allowedMounts, "allowed-mount", "directory under which project files may declare landing.mounts (repeatable)")
+	flags.Var(&projectPaths, "project-path", "directory under which project paths may lie (repeatable)")
 	flags.StringVar(&cfg.Control, "control", defaultControl, "the daemon's control socket for clients")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
 	cfg.Protect = protect
 	cfg.ProjectPaths = projectPaths
-	cfg.AllowedMounts = allowedMounts
 	if flags.NArg() != 0 || !absolute(*out) {
 		return usageError{errors.New("init requires an absolute -config path and no positional arguments")}
 	}

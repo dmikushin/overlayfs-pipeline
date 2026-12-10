@@ -100,10 +100,8 @@ func journalPoints() []journalPoint {
 	add("daemon-store", envKill, []string{"reservation.go:enqueue"}, "ticket-created")
 	add("daemon-store", envKill, []string{"reservation.go:release"}, "ticket-releasing")
 	add("daemon-store", envKill, []string{"reservation.go:scan"}, "ticket-discarding")
-	add("daemon-store", envKill, []string{"reservation.go:write"}, "ticket-truncated")
 	add("daemon-pins", envKill, []string{"modules.go:receiveModules"}, "modules-ref-created")
 	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
-	add("daemon-rejection", envKill, []string{"train.go:keepRejection"}, "rejection-tmp", "rejection-evicting")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
 	// A folder's rechain (folder.go): journal <state>/folders/<id>.rechain,
 	// ended by folderRecover in recoveryPass: rolled back before the job's

@@ -192,48 +192,6 @@ func TestResolverDirs(t *testing.T) {
 	}
 }
 
-// The kept tail is exact, and writing is O(len): 256 MiB in 4 KiB writes
-// into a 1 MiB tail takes well under a second (a copy of the whole buffer on
-// every write took 15 s for 64 MiB).
-func TestTailBuffer(t *testing.T) {
-	const max = 1 << 20
-	b := newTailBuffer(max)
-	chunk := make([]byte, 4096)
-	start := time.Now()
-	var total int64
-	for i := 0; total < 256<<20; i++ {
-		for j := range chunk {
-			chunk[j] = byte(i + j)
-		}
-		b.Write(chunk)
-		total += int64(len(chunk))
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("256 MiB into the tail took %s", d)
-	}
-	kept, dropped := b.tail()
-	if int64(len(kept)) != max || dropped != total-max {
-		t.Fatalf("kept %d dropped %d of %d", len(kept), dropped, total)
-	}
-	// The kept bytes are the last max bytes written.
-	last := (256<<20)/4096 - 1
-	for j := range chunk {
-		if kept[len(kept)-4096+j] != byte(last+j) {
-			t.Fatalf("tail byte %d is %d, want %d", j, kept[len(kept)-4096+j], byte(last+j))
-		}
-	}
-	// A single write larger than the cap keeps its own last max bytes.
-	big := make([]byte, 3*max)
-	for j := range big {
-		big[j] = byte(j / 7)
-	}
-	b.Write(big)
-	kept, _ = b.tail()
-	if !bytes.Equal(kept, big[2*max:]) {
-		t.Fatal("a write larger than the cap did not keep its last bytes")
-	}
-}
-
 // slice-linebuf: the pending line an asyncWriter keeps is bounded. A command
 // that prints 1 GiB without a newline must not make the writer hold more than
 // the bound plus one chunk: past the bound it flushes what it has as one line
@@ -657,17 +615,17 @@ func TestGitFsyncCovers(t *testing.T) {
 // struct left out of the map at all.
 var configStructs = map[string]string{
 	"Config":      "config.go",
-	"projectFile": "project.go", "landingSpec": "project.go", "limitsSpec": "project.go", "worktreeSpec": "project.go", "cacheVolume": "project.go",
+	"projectFile": "project.go", "worktreeSpec": "project.go",
 }
 
 // configPrefix is how a struct's keys are written in SKILL.md: the project
-// file's sections are dotted paths ("landing.limits.quota").
+// file's sections are dotted paths ("worktree.quota").
 var configPrefix = map[string]string{
-	"landingSpec": "landing.", "limitsSpec": "landing.limits.", "worktreeSpec": "worktree.", "cacheVolume": "landing.caches.",
+	"worktreeSpec": "worktree.",
 }
 
 // customKeys: keys a struct reads in its own UnmarshalYAML, not through tags.
-var customKeys = map[string][]string{"cacheVolume": {"path", "soft_bytes"}}
+var customKeys = map[string][]string{}
 
 // settingsSection names the SKILL.md section that documents the settings of
 // each source.

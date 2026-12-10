@@ -13,7 +13,8 @@ service's group). Everything else lives under --root (default /dev/shm/slice-fol
 The fixture is the feasibility experiment's (slices/onefolder-experiment/step1.sh): a C project
 built with ninja, with a submodule; k+1 changes line 3 of src/f.c and include/lib.h, k+2 changes
 src/main.c; the agent edits line 1 of src/f.c. The published line is made by the engine itself:
-`up` seeds k, `land` verifies and publishes k+1 and k+2, so every lower is a real landing snapshot.
+`up --source` checks k out (source only, no project code runs in the service), and moving the project forward
+with `up --source` at k+1 and k+2 checks those out, so every lower is a source checkout of the engine.
 
 Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
 """
@@ -65,7 +66,7 @@ class Env:
         self.home = os.path.join(self.X, "agent")
         self.config = os.path.join(self.svc, "config.json")
         self.bp = os.path.join(self.X, "bp")
-        self.path = os.path.join(self.bp, "proj")  # landing.path
+        self.path = os.path.join(self.bp, "proj")  # the project file's path
         self.daemon_unit = SVC + "-acc-daemon.service"
         self.xdg = "/run/user/%d" % self.svc_uid
 
@@ -108,7 +109,7 @@ class Env:
         # b6life picture (picture()) names it as tests/lifecycle-table.txt does.
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "overlay-land.sh", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py", "folder_gitstate.py", "folder_adopt.py"]
+        files = ["bs", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py", "folder_gitstate.py", "folder_adopt.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
@@ -166,14 +167,14 @@ class Env:
         self.root("systemctl", "stop", self.daemon_unit, check_rc=False)
 
     def fixture(self):
-        """step1.sh of the experiment, as the agent, then up (seeds k) and two landings."""
+        """step1.sh of the experiment, as the agent, then up (checks k out)."""
         S, P = self.home + "/subrepo", self.home + "/src"
         script = r'''
 set -eu
 git init -q -b main "$S"
 printf 'int util_twice(int x) { return 2 * x; }\n' > "$S/util.c"
 git -C "$S" add -A; git -C "$S" commit -qm sub-init
-git init -q -b main "$P"; mkdir -p "$P/include" "$P/src" "$P/tools"
+git init -q -b main "$P"; mkdir -p "$P/include" "$P/src"
 cat > "$P/include/lib.h" <<'EOF'
 #pragma once
 #define LIBVER 1
@@ -216,15 +217,10 @@ build obj/libproj.a: ar obj/f.o obj/lib.o obj/util.o
 build prog: link obj/main.o obj/libproj.a
 EOF
 printf 'obj/\nprog\n.ninja_log\n.ninja_deps\n.env\nnotes/\n*.local\n' > "$P/.gitignore"
-printf '#!/bin/sh\nexec ninja\n' > "$P/tools/seed.sh"; cp "$P/tools/seed.sh" "$P/tools/verify.sh"
-chmod +x "$P/tools/seed.sh" "$P/tools/verify.sh"
 cat > "$P/overlayfs-pipeline.yml" <<EOF
 version: 1
 project: p
-landing:
-  path: $BP
-  seed: tools/seed.sh
-  verify: tools/verify.sh
+path: $BP
 folder:
   max_upper_bytes: "$CAP"
   trash_max_bytes: "4194304"
@@ -251,10 +247,38 @@ git -C "$P" checkout -q k
         if r.returncode != 0:
             raise SystemExit("folder_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
 
-    def land(self, tag):
-        r = self.as_agent("sh", "-c", "cd %s && %s land -project p %s" % (self.src, os.path.join(self.bin, "bs"), self.oid[tag]), check_rc=False)
+    def publisher(self):
+        """The owner's publishing clone of the agent's repository (with its submodule), made once: what moves the
+        project forward goes through it, so the repository the tests compare (self.src) is never touched."""
+        pub = self.home + "/pub"
+        self.as_agent("sh", "-c", '[ -d "$2/.git" ] || git -c protocol.file.allow=always clone -q --recurse-submodules "$1" "$2"', "clone", self.src, pub)
+        return pub
+
+    def _up_from(self, pub, what):
+        bs = os.path.join(self.bin, "bs")
+        r = self.as_agent("sh", "-c", 'cd "$1" && git -c protocol.file.allow=always submodule update -q --init --recursive && "$2" up -f overlayfs-pipeline.yml --source .',
+                          "up", pub, bs, check_rc=False)
         if r.returncode != 0:
-            raise SystemExit("folder_acceptance: land %s failed rc=%d: %s %s" % (tag, r.returncode, r.stdout[-2000:], r.stderr[-3000:]))
+            raise SystemExit("folder_acceptance: up --source (%s) failed rc=%d: %s %s" % (what, r.returncode, r.stdout[-2000:], r.stderr[-3000:]))
+
+    def land(self, tag):
+        """Move the project forward to TAG the ordinary way: the publishing clone at TAG, then `up --source`
+        (a fast-forward of the published line; up checks the new tip out, no project code runs)."""
+        pub = self.publisher()
+        self.as_agent("sh", "-c", 'cd "$1" && git -c protocol.file.allow=always fetch -q --tags origin && git -c protocol.file.allow=always fetch -q origin HEAD && git checkout -q --detach "$2"', "land", pub, self.oid[tag])
+        self._up_from(pub, tag)
+
+    def publish(self, path, text, append=False, msg="published"):
+        """Publish a change the ordinary way: a commit in the publishing clone on top of the published tip (PATH
+        gets TEXT, appended when APPEND), then `up --source`. Returns the new published commit."""
+        canon = os.path.join(self.svc, "projects", "p.git")
+        tip = self.as_svc("git", "--git-dir", canon, "rev-parse", "refs/heads/published").stdout.strip()
+        pub = self.publisher()
+        self.as_agent("sh", "-c", 'cd "$1" && { git cat-file -e "$2^{commit}" 2>/dev/null || git -c protocol.file.allow=always fetch -q origin; } && '
+                      'git checkout -q --detach "$2" && if [ "$5" = 1 ]; then printf %s "$4" >> "$3"; else printf %s "$4" > "$3"; fi && '
+                      'git add -- "$3" && git commit -qm "$6"', "publish", pub, tip, path, text, "1" if append else "0", msg)
+        self._up_from(pub, msg)
+        return self.as_svc("git", "--git-dir", canon, "rev-parse", "refs/heads/published").stdout.strip()
 
     def teardown(self, quiet=False):
         st = os.path.join(self.svc, "state", "folders")
@@ -534,6 +558,9 @@ def s2(e):
     for f in (fa, fsw, fto):
         r = agent_edit_and_build(e, f)
         check("s2_agent_build_k_" + f["id"], r.returncode == 0 and r.stdout.strip() == "value=103", r.stdout.strip() + r.stderr[-200:])
+    # Source-only generations never contain outputs. After rechain, the old
+    # upper's outputs must not hide targets that need a fresh build.
+    cold_targets = {"obj/f.o", "obj/lib.o", "obj/util.o", "obj/main.o", "obj/libproj.a", "prog"}
     lowers_k = record(e, fa["id"])["lowers"]
     for step, tag in ((1, "k1"), (2, "k2")):
         e.land(tag)
@@ -548,11 +575,10 @@ def s2(e):
         check("s2_rechain%d_view_equals_ls_tree" % step, vt == exp_tree, "view=%s expected=%s" % (vt, exp_tree))
         lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(fa["mount"], "src/f.c")).stdout.split("\n")
         check("s2_rechain%d_f_has_both_lines" % step, lines[:2] == ["#define AGENT 1", "#define UP 1"], repr(lines[:2]))
-        targets, pr = plan(e, fa)
-        want = {"obj/f.o", "obj/libproj.a", "prog"}
-        check("s2_rechain%d_rebuilds_exactly_what_changed" % step, targets == want, "plan=%s want=%s; dropped_same=%s deleted_build_outputs=%d"
-              % (sorted(targets), sorted(want), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_build_outputs", []))))
-        b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 || cat /tmp/ninja.log; ./prog", check_rc=False)
+        targets, _ = plan(e, fa)
+        check("s2_rechain%d_invalidates_old_outputs" % step, targets == cold_targets, "plan=%s want=%s; dropped_same=%s deleted_build_outputs=%d"
+              % (sorted(targets), sorted(cold_targets), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_build_outputs", []))))
+        b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 && ./prog", check_rc=False)
         expect_out = {"k1": "value=116", "k2": "VALUE=119"}[tag]
         check("s2_rechain%d_build" % step, b.returncode == 0 and b.stdout.strip() == expect_out, "%r want %r %s" % (b.stdout.strip(), expect_out, b.stderr[-200:]))
         ref = reference(e, tag, exp)
@@ -606,10 +632,10 @@ def s2(e):
         check("s2_offline_view_equals_ls_tree", vt == x_tree and fo["head"] == x and head[0] == x and head[1] == "",
               "view=%s want=%s head=%s status=%r generation=%s materialized=%s" % (vt, x_tree, head[0], head[1:], fo["generation"], fo["materialized"]))
         targets, _ = plan(e, fo)
-        want = {"obj/f.o", "obj/lib.o", "obj/main.o", "obj/libproj.a", "prog"}
-        check("s2_offline_rebuilds_exactly_what_differs", targets == want, "plan=%s want=%s" % (sorted(targets), sorted(want)))
-        b = e.sandbox(fo, "ninja >/tmp/n.log 2>&1 || cat /tmp/n.log; ./prog", check_rc=False)
-        check("s2_offline_build", b.stdout.strip().endswith("value=1016"), b.stdout.strip()[-300:])
+        check("s2_offline_builds_from_source", targets == cold_targets,
+              "plan=%s want=%s" % (sorted(targets), sorted(cold_targets)))
+        b = e.sandbox(fo, "ninja >/tmp/n.log 2>&1 && ./prog", check_rc=False)
+        check("s2_offline_build", b.returncode == 0 and b.stdout.strip() == "value=1016", b.stdout.strip()[-300:] + b.stderr[-200:])
         e.bs("folder", "release", fo["id"], check_rc=False)
     for f in (fa, fsw, fto, fc, fsh):
         e.bs("folder", "release", f["id"], check_rc=False)
@@ -1131,13 +1157,16 @@ def reap(e):
              # Amendment N2: the published line has a commit whose change differs from the agent's only in
              # whitespace (the agent's line is indented: a different program for a whitespace-sensitive
              # language); `patch-id --stable` matched them. The agent's commit is its own work: kept.
-             # A new file, so the landing does not touch src/main.c, which rp-landed lands into.
-             "rp-whitespace": "printf 'if x:\\n    y = 1\\nz = 1\\n' > ws.py && git add ws.py && git commit -qm pub "
-                              "&& bs agent land HEAD >/dev/null && git reset -q --hard HEAD^ "
-                              "&& printf 'if x:\\n    y = 1\\n    z = 1\\n' > ws.py && git add ws.py && git commit -qm ws",
-             # Ruling F9: a commit that landed (the train publishes its own commit of the candidate, a new id)
-             # is no longer the folder's own work: this folder is reaped, rp-commit (unlanded) is kept.
-             "rp-landed": "echo '/* landed */' >> src/main.c && git commit -qam landed && bs agent land HEAD >/dev/null"}
+             # A new file, so the publication does not touch src/main.c, which rp-landed's change goes into.
+             # The published ws.py (PUBLISHED below) differs from this one only in whitespace.
+             "rp-whitespace": "printf 'if x:\\n    y = 1\\n    z = 1\\n' > ws.py && git add ws.py && git commit -qm ws && bs agent sync >/dev/null",
+             # Ruling F9: a change that was published (the ordinary way: the owner's repository and
+             # `up --source`, a commit with another id) is no longer the folder's own work: this folder is
+             # reaped, rp-commit (unpublished) is kept.
+             "rp-landed": "echo '/* landed */' >> src/main.c && git commit -qam landed && bs agent sync >/dev/null"}
+    # What the owner publishes after a folder's script: (path, text, append).
+    published = {"rp-whitespace": ("ws.py", "if x:\n    y = 1\nz = 1\n", False),
+                 "rp-landed": ("src/main.c", "/* landed */\n", True)}
     fs = {}
     for n, script in scripts.items():
         fs[n] = create(e, "--name", n)
@@ -1178,6 +1207,8 @@ def reap(e):
         r = e.sandbox(fs[n], script, check_rc=False)
         if r.returncode != 0:
             raise SystemExit("folder_acceptance: %s: %s %s" % (n, r.stdout[-300:], r.stderr[-300:]))
+        if n in published:
+            e.publish(*published[n], msg=n)
     time.sleep(20)
     t = svc_folder(e, "-op", "tick", "-json", check_rc=False)
     left = ls_views(e)
@@ -1275,10 +1306,9 @@ def b6life(e):
                      "&& git rev-parse HEAD", check_rc=False)
     check("b6life_commit", r.returncode == 0, r.stdout[-200:] + r.stderr[-300:])
     snap("commit")
-    r = e.sandbox(f, "bs agent land HEAD", check_rc=False)
-    check("b6life_land", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
-    snap("land")
     e.land("k1")
+    e.publish("b6.txt", "one\n", msg="b6")
+    snap("publish")
     r = e.bs("folder", "rechain", "b6a", "--json", check_rc=False)
     check("b6life_rechain", r.returncode == 0, (r.stdout[-300:] + r.stderr[-400:]).replace("\n", " "))
     snap("rechain")

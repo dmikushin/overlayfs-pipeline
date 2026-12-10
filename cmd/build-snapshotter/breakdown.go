@@ -202,7 +202,6 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 		name   string
 		layers string
 		root   string
-		caches map[string]cacheVolume
 	}
 	var projects []wtProject
 	if names, err := projectNames(cfg); err == nil {
@@ -217,9 +216,6 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 				if cfg.WorktreeLayers != "" {
 					wp.layers = filepath.Join(cfg.WorktreeLayers, name)
 				}
-			}
-			if p.file.Landing != nil {
-				wp.caches = p.file.Landing.Caches
 			}
 			projects = append(projects, wp)
 		}
@@ -244,24 +240,17 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 			map[string]bool{filepath.Join(p.layers, "objects"): true, filepath.Join(p.layers, ".reserve"): true})
 	}
 	w.measure(cfg.Root, "store.snapshots", "", "snapshots no root or lease holds: `build-snapshotter sweep -apply` (also run in the background every maintenance_min_interval_seconds)", nil)
-	temp := "temporary: build views and exec -commit directories of finished requests are removed every reap_interval_seconds; a held one belongs to a running request"
+	temp := "temporary: build views of finished requests are removed every reap_interval_seconds; a held one belongs to a running request"
 	w.measure(cfg.View, "store.temporary", "", temp, nil)
-	w.measure(execDir(cfg), "store.temporary", "", temp, nil)
 	if cfg.Projects != "" {
 		w.measure(cfg.Projects, "store.repositories", "", "canonical repositories and project records: `build-snapshotter down -project P -purge` (operator) for a project no longer needed", nil)
 	}
 	w.measure(cfg.State, "engine.state", "", "leases, locks, journals and records; not reclaimable while the engine runs",
-		map[string]bool{execDir(cfg): true, reserve: true})
+		map[string]bool{reserve: true})
 	if cfg.LogFile != "" {
 		logs, _ := filepath.Glob(cfg.LogFile + "*")
 		for _, log := range logs {
 			w.measure(log, "engine.logs", "", fmt.Sprintf("audit log, rotated at log_max_bytes=%d keeping log_keep=%d", cfg.LogMaxBytes, cfg.LogKeep), nil)
-		}
-	}
-	for _, p := range projects {
-		for _, name := range slices.Sorted(mapKeys(p.caches)) {
-			w.measure(p.caches[name].Path, "cache_volumes", p.name,
-				fmt.Sprintf("rebuildable cache volumes: empty a volume while no build of %s runs, or `build-snapshotter down -project %s -purge`", p.name, p.name), nil)
 		}
 	}
 	for _, p := range projects {

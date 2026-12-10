@@ -50,9 +50,9 @@ const (
 // clientCommands are the commands a client may ask the daemon to run; each
 // request is a typed operation checked field by field against its schema
 // before anything runs. Operator-only (sudo -u the service user, with
-// -config): serve, init, run, pin, train, restore, remove, archive, pause,
+// -config): serve, init, run, pin, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"land", "exec", "up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain", "folder"}
+var clientCommands = []string{"up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain", "folder"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -92,24 +92,6 @@ func onlyNames(kind string, min, max int) func([]string) error {
 }
 
 var requestSchemas = map[string]requestSchema{
-	// land: a full commit id, then the landing's own arguments, passed to
-	// the project's verify script verbatim (opaque to the pipeline; the
-	// adapter's mode is fixed by the daemon, so no argument can select one).
-	"land": {values: map[string]*regexp.Regexp{"project": projectName, "objects-fd": fdPattern, "modules-fd": regexp.MustCompile(`^4$`)},
-		needs: []string{"project", "objects-fd"}, extra: []int{1, 2},
-		positional: func(args []string) error {
-			if len(args) < 1 || !oidPattern.MatchString(args[0]) {
-				return errors.New("expects a full commit id (40 or 64 hex digits), then the landing's arguments")
-			}
-			return nil
-		}},
-	// exec -commit OID: an unpublished candidate, its objects as a pack on
-	// descriptor 3 and its submodule packs on 4, built and discarded.
-	"exec": {bools: []string{"tar-out"}, values: map[string]*regexp.Regexp{"project": projectName, "commit": oidPattern,
-		"objects-fd": regexp.MustCompile(`^3$`), "modules-fd": regexp.MustCompile(`^4$`)},
-		needs: []string{"project"}, command: true, extra: []int{0, 1, 2},
-		requires: map[string][]string{"commit": {"objects-fd"}, "objects-fd": {"commit"}, "modules-fd": {"objects-fd"}},
-		fdFlags:  []string{"objects-fd", "modules-fd"}},
 	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	// up: the project file on descriptor 3; a new project's first commit as
 	// a pack on descriptor 4 with its id.
@@ -313,12 +295,6 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 			logger.Info("daemon stopping", "signal", sig.String())
 		}
 	}()
-	// Only operator-placed material may ever be mounted into builds.
-	for _, prefix := range cfg.AllowedMounts {
-		if err := rootOnly(prefix); err != nil {
-			return usageError{fmt.Errorf("daemon: allowed_mounts entry %s: %v", prefix, err)}
-		}
-	}
 	if !absolute(control) {
 		return usageError{fmt.Errorf("daemon requires an absolute -control socket path, got %q", control)}
 	}
@@ -868,11 +844,8 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	startRegistrationWatch(ctx, cfg)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
-	// Private directories of exec -commit requests killed outright: swept at
-	// start and every reap interval (and by the next exec -commit).
 	// Journals of destructive actions killed midway (R4) and writeAtomic
 	// temporaries: finished or swept at start and every reap interval.
-	sweepExecDirs(cfg)
 	recoveryPass(ctx, cfg)
 	agentChannelsPtr.Load().sync()
 	go func() {
@@ -883,7 +856,6 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				sweepExecDirs(cfg)
 				recoveryPass(ctx, cfg)
 				agentChannelsPtr.Load().sync()
 			}
@@ -1725,14 +1697,6 @@ func strictMountOwners(cfg *Config, files []*os.File) (string, error) {
 	spec, err := parseProjectFile(cfg, data)
 	if err != nil {
 		return "", nil // the command reports what is wrong with the file
-	}
-	if spec.Landing == nil {
-		return spec.Project, nil
-	}
-	for _, dir := range spec.Landing.Mounts {
-		if err := rootOnly(dir); err != nil {
-			return "", fmt.Errorf("up: landing.mounts %s: %v", dir, err)
-		}
 	}
 	return spec.Project, nil
 }

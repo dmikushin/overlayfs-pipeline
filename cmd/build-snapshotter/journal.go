@@ -268,7 +268,7 @@ func finishExistingUp(ctx context.Context, cfg *Config, name string) error {
 	if err != nil {
 		return err
 	}
-	if p.file.Landing != nil {
+	if p.file.Path != "" {
 		if err := restoreProject(ctx, cfg, name); err != nil {
 			return err
 		}

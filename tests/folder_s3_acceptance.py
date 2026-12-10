@@ -69,20 +69,16 @@ def main_tests(e):
     # The commit went into the folder's repository (host view of the service).
     c = e.as_svc("git", "--git-dir", rec["repo"], "cat-file", "-t", commit, check_rc=False)
     check("s3_commit_in_folder_repo", c.stdout.strip() == "commit", c.stdout + c.stderr)
-    # 3. Through the agent channel: land, measure, status, explain, ls, undelete.
-    r = e.sandbox(fa_, "bs agent land HEAD", check_rc=False)
-    tip = published_tip(e)
-    # land publishes its own commit of the candidate's tree (same parent, same message).
-    pub = e.as_svc("git", "-C", canon(e), "log", "-1", "--format=%T %P %s", "refs/heads/published").stdout.strip()
-    mine = e.as_svc("env", "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + os.path.join(canon(e), "objects"),
-                    "git", "--git-dir", rec["repo"], "log", "-1", "--format=%T %P %s", commit).stdout.strip()
-    landed = pub == mine and pub != ""
-    check("s3_land_published", r.returncode == 0 and landed,
-          "rc=%d published=%s commit=%s err=%s" % (r.returncode, tip[:12], commit[:12], r.stderr[-500:]))
-    r = e.sandbox(fa_, "echo '/* measured */' >> src/main.c && git commit -qam measure && bs agent measure HEAD -- sh -c 'echo MEASURED; grep -c measured src/main.c'",
-                  check_rc=False)
-    check("s3_measure", r.returncode == 0 and "MEASURED" in r.stdout and r.stdout.strip().endswith("1"),
-          "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-500:]))
+    # 3. Through the agent channel: sync, status, explain, ls, undelete. The engine supplies the workspace and
+    #    publishes nothing: a sync delivers the folder's objects and leaves the published line where it was;
+    #    the retired land and measure are refused by the proxy.
+    before = published_tip(e)
+    r = e.sandbox(fa_, "bs agent sync", check_rc=False)
+    check("s3_sync_publishes_nothing", r.returncode == 0 and published_tip(e) == before,
+          "rc=%d published=%s before=%s err=%s" % (r.returncode, published_tip(e)[:12], before[:12], r.stderr[-500:]))
+    for op in ("land", "measure"):
+        r = e.sandbox(fa_, "bs agent %s HEAD -- true" % op, check_rc=False)
+        check("s3_refused_" + op, proxy_refused(r, a), "rc=%d %r" % (r.returncode, (r.stdout + r.stderr)[-300:]))
     r = e.sandbox(fa_, "bs agent status", check_rc=False)
     try:
         status = json.loads(r.stdout)
@@ -123,20 +119,20 @@ def main_tests(e):
     rb = e.sandbox(fb, "set -e; echo '/* b */' >> src/f.c; git commit -qam 'b: secret'; git rev-parse HEAD", check_rc=False)
     bcommit = rb.stdout.strip().split()[-1] if rb.stdout.strip() else ""
     rbrec = record(e, fb["id"])
-    r = e.sandbox(fa_, "ls %s; git --git-dir=%s rev-parse HEAD 2>&1; git cat-file -t %s 2>&1; bs agent land %s 2>&1; echo end" % (
+    r = e.sandbox(fa_, "ls %s; git --git-dir=%s rev-parse HEAD 2>&1; git cat-file -t %s 2>&1; bs agent explain %s 2>&1; echo end" % (
         os.path.dirname(rec["repo"]), rbrec["repo"], bcommit, bcommit), check_rc=False)
     out = r.stdout
     check("s3_other_refs_unreachable", len(bcommit) == 40 and "s3b.git\n" not in out
           and "not a git repository" in out and "could not get object info" in out
           # The pack of the commit is made inside the sandbox (ruling F3), where the other folder's
-          # objects are not: `agent land` stops there. The proxy's refusal of a commit its pack does not
+          # objects are not: `agent explain` stops there. The proxy's refusal of a commit its pack does not
           # carry is TestAgentRequestImportsClientPack.
           and "bad object %s" % bcommit in out,
           "b=%s out=%r" % (bcommit[:12], out[-700:]))
     # A client that skips the sandbox's pack (a `git` shim answering pack-objects with an empty pack): the
     # proxy imports what it got and refuses the commit, which neither that pack nor the canonical objects hold.
     r = e.sandbox(fa_, "mkdir -p /tmp/shim; printf '#!/bin/sh\\ncase \"$1\" in pack-objects) exec /usr/bin/git pack-objects --stdout -q </dev/null;; esac\\n"
-                       "exec /usr/bin/git \"$@\"\\n' > /tmp/shim/git; chmod +x /tmp/shim/git; PATH=/tmp/shim:$PATH bs agent land %s 2>&1; echo rc=$?" % bcommit,
+                       "exec /usr/bin/git \"$@\"\\n' > /tmp/shim/git; chmod +x /tmp/shim/git; PATH=/tmp/shim:$PATH bs agent explain %s 2>&1; echo rc=$?" % bcommit,
                   check_rc=False)
     check("s3_other_commit_refused_by_proxy", "commit %s is not in this folder's repository" % bcommit in r.stdout and "rc=0" not in r.stdout,
           r.stdout[-500:])
@@ -176,6 +172,9 @@ def main_tests(e):
     attr = e.as_svc("git", "--git-dir", rec["repo"], "check-attr", "filter", "src/main.c", check_rc=False).stdout.strip()
     check("s3_filter_planted_valid", planted == "touch %s && cat" % mark and attr == "src/main.c: filter: evil", "%r %r" % (planted, attr))
     e.sandbox(fa_, "echo dirty >> src/main.c")
+    # A new published tip to rechain onto (the ordinary way: up --source in the owner's repository).
+    e.land("k1")
+    tip = published_tip(e)
     r = e.bs("folder", "rechain", a, "--base", tip, "--json", check_rc=False)
     ran = e.root("test", "-e", mark, check_rc=False).returncode == 0
     cfg_after = e.root("cat", os.path.join(rec["repo"], "config")).stdout
@@ -306,15 +305,15 @@ def remove_kill_tests(e):
 
 
 def submodule_tests(e):
-    """A landing that moves the submodule, then a folder on the new tip: the folder's repository gets
-    modules/sub from the whole chain (the landed layer holds only sub's index and config, no HEAD), so
+    """A published commit that moves the submodule (`up --source`), then a folder on the new tip: the folder's
+    repository gets modules/sub from the whole chain (the new layer holds only sub's index and config, no HEAD), so
     `git submodule status` is clean and a commit inside the submodule works."""
     S, P = e.home + "/subrepo", e.src
     script = r'''
 set -eu
 printf 'int util_thrice(int x) { return 3 * x; }\n' >> "$S/util.c"
 git -C "$S" commit -qam sub-2
-git -C "$P" checkout -q k
+git -C "$P" checkout -q "$T"
 git -C "$P/sub" -c protocol.file.allow=always fetch -q origin
 git -C "$P/sub" checkout -q "$(git -C "$S" rev-parse HEAD)"
 git -C "$P" add sub
@@ -322,7 +321,8 @@ git -C "$P" commit -qm ksub
 git -C "$P" rev-parse HEAD
 git -C "$S" rev-parse HEAD
 '''
-    out = e.as_agent("env", "S=" + S, "P=" + P, "sh", "-c", script).stdout.split()
+    # On top of the published tip: `up --source` accepts only a fast-forward.
+    out = e.as_agent("env", "S=" + S, "P=" + P, "T=" + published_tip(e), "sh", "-c", script).stdout.split()
     e.oid["ksub"], sub = out[-2], out[-1]
     e.land("ksub")
     tip = published_tip(e)

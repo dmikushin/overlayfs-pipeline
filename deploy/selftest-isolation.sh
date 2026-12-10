@@ -7,12 +7,9 @@
 # dirs, quota, unit) and brings a fixture project up as the client (`up`), then
 # checks, as the client user (the caller, made a member of the group):
 #   store_rm        rm -rf of the snapshot store fails with EACCES
-#   warm_write      writing into the warm tree fails with EACCES
+#   warm_write      writing into the project path fails with EACCES
 #   canonical_write writing the canonical repository fails with EACCES
 #   private_write   writing the service's private state/config fails with EACCES
-#   build_hidden    a build command sees an empty backend and state, and cannot write the canonical repo
-#   land            a landing through the socket publishes on the canonical repo's line and prints its OID
-#   hangup          SIGKILL of the client kills the build; its active snapshot is removed
 #   allowlist       the daemon refuses serve, init and remove -apply
 #   quota           the service has its own /dev/shm quota and admission reads it
 #   service_config  the service user cannot replace its config (rename over it)
@@ -153,48 +150,20 @@ fi
 layers_dir=/var/lib/$name-layers
 planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot"
 
-# Fixture project: two sources, a plain sh build (tools/build.sh: a source
-# target is checked and copied to build/<source>.out; `all` builds both; `gate`
-# blocks, as a shell whose command line carries the marker selftest-gate), its
-# seed (build all) and verify (build the named targets) scripts.
+# Fixture project: two sources and nothing else; up checks out its source
+# only (no project code runs in the service).
 fixture=$work/src
 git init -q -b main "$fixture"
-mkdir -p "$fixture/src" "$fixture/tools"
+mkdir -p "$fixture/src"
 printf 'a1\n' >"$fixture/src/a.txt"
 printf 'b1\n' >"$fixture/src/b.txt"
 printf 'build/\n' >"$fixture/.gitignore"
-cat >"$fixture/tools/build.sh" <<'BUILD'
-#!/bin/sh
-set -eu
-for t in "$@"; do
-    case $t in
-    all) "$0" src/a.txt src/b.txt ;;
-    src/*.txt) ! grep -q BROKEN "$t"; mkdir -p build/src; cp "$t" "build/$t.out" ;;
-    gate) sh -c 'sleep 600; true selftest-gate' ;;
-    *) echo "build: unknown target $t" >&2; exit 1 ;;
-    esac
-done
-BUILD
-cat >"$fixture/tools/pipeline-seed.sh" <<'SEED'
-#!/bin/sh
-set -eu
-tools/build.sh all
-SEED
-cat >"$fixture/tools/pipeline-verify.sh" <<'VERIFY'
-#!/bin/sh
-set -eu
-tools/build.sh "$@"
-VERIFY
-chmod +x "$fixture/tools/build.sh" "$fixture/tools/pipeline-seed.sh" "$fixture/tools/pipeline-verify.sh"
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" add -A
 GIT_CONFIG_GLOBAL=/dev/null git -C "$fixture" -c user.name=t -c user.email=t@t commit -qm base
 cat >"$work/p.yml" <<YML
 version: 1
 project: p
-landing:
-  path: $warm
-  seed: tools/pipeline-seed.sh
-  verify: tools/pipeline-verify.sh
+path: $warm
 YML
 # The daemon opens its socket before its first start attempt has succeeded
 # (gated start: requests get "starting" until then): wait until status answers.
@@ -228,70 +197,6 @@ permission_checks() {
     denied private_write "touch $home/private/x" touch "$home/private/x"
 }
 permission_checks
-
-# --- the build cannot see the store --------------------------------------------
-out=$work/out
-as_client "$bs" exec -project p -o "$out" -- sh -c "
-    ls -A $store/backend > \"\$OVERLAY_LAND_OUT/backend\"
-    ls -A $home/private/state > \"\$OVERLAY_LAND_OUT/state\"
-    if touch $canonical/refs/heads/x 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/canonical\"
-    if touch $home/config.json 2>/dev/null; then echo writable; else echo denied; fi > \"\$OVERLAY_LAND_OUT/config\"
-    id -u > \"\$OVERLAY_LAND_OUT/uid\"" 2>"$work/exec.err"
-if [[ ! -s $out/backend && ! -s $out/state && $(cat "$out/canonical") == denied && $(cat "$out/config") == denied && -e $out/uid ]]; then
-    record build_hidden 0 "build saw backend='' state='' canonical=denied config=denied"
-else
-    record build_hidden 1 "build saw backend='$(tr '\n' ' ' <"$out/backend")' state='$(tr '\n' ' ' <"$out/state")' canonical=$(cat "$out/canonical" 2>/dev/null) config=$(cat "$out/config" 2>/dev/null)"
-fi
-
-# --- a landing through the socket ----------------------------------------------
-user=$work/user
-cgit() { as_client git -c safe.directory="$canonical" -C "$canonical" "$@"; }
-as_client git -c safe.directory="$canonical" clone -q "$canonical" "$user"
-as_client git -C "$user" worktree add -q -b w "$work/worker"
-printf 'a2\n' >"$work/worker/src/a.txt"
-as_client git -C "$work/worker" commit -qam good
-base=$(cgit rev-parse refs/heads/published)
-printed=$(cd "$work/worker" && as_client "$bs" land -project p HEAD src/a.txt 2>"$work/land.err") || true
-published=$(cgit rev-parse refs/heads/published)
-if [[ $published != "$base" && $(cgit rev-parse refs/heads/published^) == "$base" && $printed == "$published" ]]; then
-    record land 0 "published line $base -> $published; land printed the published OID"
-else
-    record land 1 "published line $base -> $published, printed '$printed'; $(tail -3 "$work/land.err")"
-fi
-
-# --- the client's death kills its build ----------------------------------------
-as_client git -C "$work/worker" reset -q --hard HEAD^
-printf 'b2\n' >"$work/worker/src/b.txt"
-as_client git -C "$work/worker" commit -qam slow
-(cd "$work/worker" && as_client sh -c 'echo $$ > "$1"; exec "$2" land -project p HEAD gate' sh "$work/client.pid" "$bs") \
-    >/dev/null 2>"$work/hangup.err" &
-deadline=$((SECONDS + 60))
-while [[ -z $(service_pids_matching selftest-gate) ]]; do
-    if (( SECONDS >= deadline )); then
-        record hangup 1 "the gate build did not start: $(tail -3 "$work/hangup.err")"
-        kill -KILL "$(cat "$work/client.pid")" || true   # the client process started above
-        break
-    fi
-    sleep 0.1
-done
-if [[ -n $(service_pids_matching selftest-gate) ]]; then
-    active=$(as_client "$bs" list | awk '$1 ~ /^build-/ {print $1}')
-    pid=$(cat "$work/client.pid")
-    kill -KILL "$pid"   # the client process started above, owned by the caller
-    deadline=$((SECONDS + 60))
-    while [[ -n $(service_pids_matching selftest-gate) ]] || as_client "$bs" list | grep -q '^build-'; do
-        (( SECONDS < deadline )) || break
-        sleep 0.1
-    done
-    left=$(service_pids_matching selftest-gate | tr '\n' ' ')
-    remaining=$(as_client "$bs" list | awk '$1 ~ /^build-/ {print $1}' | tr '\n' ' ')
-    if [[ -n $active && -z $left && -z $remaining && $(cgit rev-parse refs/heads/published) == "$published" ]]; then
-        record hangup 0 "client pid $pid killed: build processes gone, active snapshot $active removed, published line unchanged"
-    else
-        record hangup 1 "after killing client $pid: build pids '$left', active snapshots '$remaining' (was '$active')"
-    fi
-fi
-wait || true
 
 # --- allow-list ----------------------------------------------------------------
 refusals=""
