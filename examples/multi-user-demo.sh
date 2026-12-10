@@ -5,6 +5,28 @@ demo_main() {
   : "${WORKSPACE_DEMO_STATE:?Set the test service state directory for read-only overlay inspection}"
   # Set BWRAP_PYTHON for the native module and BWRAP_BIN for YAML cache priming.
   root=$(mktemp -d "$HOME/workspace-demo.XXXXXX")
+  prefix=demo-$(basename "$root" | tr '[:upper:].' '[:lower:]-')
+  owned=
+  cleanup() {
+    status=$?
+    trap - EXIT
+    stop_failed=no
+    for role in $owned; do
+      if ! run down "$prefix-$role"; then stop_failed=yes; fi
+    done
+    if [ "$stop_failed" = yes ]; then
+      printf '%s: could not stop all containers; keeping %s\n' "$prefix" "$root" >&2
+      [ "$status" -ne 0 ] || status=1
+    elif ! rm -rf -- "$root"; then
+      printf '%s: could not remove temporary directory %s\n' "$prefix" "$root" >&2
+      [ "$status" -ne 0 ] || status=1
+    fi
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   src=$root/src
   exchange=$root/exchange
   mkdir "$src" "$exchange"
@@ -15,16 +37,8 @@ demo_main() {
   git -C "$src" add .
   git -C "$src" -c user.name=Example -c user.email=example@localhost commit -qm Base
   git clone -q --bare "$src" "$exchange/origin.git"
-  prefix=demo-$(basename "$root" | tr '[:upper:].' '[:lower:]-')
   source_volume=$prefix-src
   cache_volume=$prefix-cache
-  owned=
-  cleanup() {
-    for role in $owned; do run down "$prefix-$role"; done
-  }
-  trap cleanup EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
 
   # Generate only fixture paths and role; preserve native operation order.
   config() {
@@ -82,10 +96,11 @@ PY
   }
   start_role alice
   start_role bob
-  start_role fresh
-  wait_for fresh.source
+  # Read the base only after both private edits are committed.
   wait_for alice.commit
   wait_for bob.commit
+  start_role fresh
+  wait_for fresh.source
   cmp "$src/hello.c" "$exchange/fresh.source"
   for role in alice bob; do
     case "$role" in alice) edit=ALICE; other=BOB ;; bob) edit=BOB; other=ALICE ;; esac
