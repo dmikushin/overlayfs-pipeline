@@ -19,31 +19,34 @@ Workspace owns volume storage, attachment, and container lifecycle. Bubblewrap o
 
 Persistent here means independent of the container process, not independent of the storage backend. If the operator selects volatile storage, Workspace must state that limitation and report loss rather than silently recreating an empty layer as if it were the original.
 
-### Git and ccache volumes
+### Git volumes and named caches
 
-Both types use the same overlay mechanism: a read-only base plus a private writable layer per container. The proposed `workspace volume create --type git|ccache NAME DIRECTORY` selects the initialization and data contract. Container YAML attaches either by name without repeating its type.
+A volume is a Git source: a read-only base plus a private writable layer per container. Source edits and local commits are user work; Workspace never discards them to refresh a build. Shared Git objects are read-only; private Git state lives in the container's layer.
 
-| Difference | `git` volume (`/work/src`) | `ccache` volume (`/work/ccache`) |
-|---|---|---|
-| Initial content | A snapshot of the selected Git revision. | An ordinary cache directory, initially empty or explicitly prepopulated; no Git repository is required. |
-| Writes | Source edits and private Git state; shared Git objects are read-only. | Compiler cache entries and metadata, written by ccache via `CCACHE_DIR`. Not the build graph, objects or executable produced by the build. |
-| Consumer | The developer and Git; Git runs the project's commit hooks. | The compiler launcher uses the cache. Workspace does not invoke ccache or the build system. |
-| Retention | Source edits and local commits are user work. Never discard them to refresh a build. | Cache data is replaceable and can be cleared independently of source work. The type does not authorize implicit deletion or writable sharing. |
-| Restart | The same container gets its private source edits and Git state back. | The same container gets its private cache back and can reuse it even with a fresh build directory. |
+A compiler cache is not a volume. It is a **named cache**: a Unix socket of a shared cache service that the operator runs outside Workspace, for example a Redis-compatible server that listens only on that socket. `workspace cache create NAME SOCKET` registers an **operator-approved** endpoint for the caller; registering a socket is the operator's statement that every container naming it may use that service. Workspace refuses the storage service's control socket (the configured `BUILD_SNAPSHOTTER_CONTROL` and the default `/run/overlayfs-pipeline/control.sock`), also through a symlink, `..`, a hard link or a bind of the same socket, and otherwise does not judge what a socket serves. Container YAML attaches the cache by name under `caches`. Every container naming the same cache reaches the same service, so one container's compiled results serve the others, including fresh build directories.
 
-The [two-volume example](examples/hello-two-volumes/README.md) puts the actual CMake build directory on `/tmp/build`, outside both volumes, so a restart can demonstrate a cache hit even though the binary must be rebuilt.
+| Aspect | Named cache |
+|---|---|
+| Endpoint | Only the recorded socket, bound at the declared target. The bind is read-only only in that the container cannot replace the target: connecting to a socket ignores a read-only mount, so it does **not** restrict what a client sends. The service's directory, its database files and its TCP ports are not exposed; containers keep their own network namespace. |
+| Trust | All containers naming one cache, under the caller's uid, form one writable trust domain: each can store, overwrite or delete any entry the service lets its clients touch, and so can poison another container's results. Workspace adds no isolation between them; the service's own access control is the only limit (the example allows only the four key commands the storage helper uses on its key prefix, so clients cannot flush, reconfigure or stop the server, but can still overwrite entries). |
+| Lifetime | Owned by the operator. Workspace does not start, stop, configure or clear the service. `down` of one container leaves the service to the others; `cache rm` forgets the name only. |
+| Consumer | The compiler launcher, configured by native environment fields. Workspace does not invoke the launcher or the build system. |
+| Failure | A missing name, a path that is no longer the registered socket (another inode) or a control socket fails `up` before the payload starts. The check and the bind are separate steps, so a swap between them by the same uid is not detected. |
+
+The [two-volume example](examples/hello-two-volumes/README.md) uses a disposable server, the launcher's remote-only mode and its Redis storage helper, and a fresh `/tmp/build` in each container, so a reused result can only come from the shared service.
 
 ## 3. Container file
 
-A document defines one container. Workspace consumes **only** `volumes`. It passes all other fields to the native bwrap configuration API. There is no `sandbox:` wrapper and no Workspace copy of the bwrap option list, defaults, or validators. The canonical reference is `docs/configuration.md` in `dmikushin/bubblewrap`, introduced with the unified configuration catalog at `54d7fe3a6ca9`.
+A document defines one container. Workspace consumes **only** `volumes` and `caches`. It passes all other fields to the native bwrap configuration API. There is no `sandbox:` wrapper and no Workspace copy of the bwrap option list, defaults, or validators. The canonical reference is `docs/configuration.md` in `dmikushin/bubblewrap`, introduced with the unified configuration catalog at `54d7fe3a6ca9`.
 
 ```yaml
 from: host
 volumes:
   - name: hello-src
     target: /work/src
-  - name: hello-ccache
-    target: /work/ccache
+caches:
+  - name: hello-cache
+    target: /run/cache/redis.sock
 options:
   - ro-bind: [/usr, /usr]
   - ro-bind-try: [/lib64, /lib64]
@@ -54,6 +57,8 @@ command: [/usr/bin/sleep, infinity]
 
 This example illustrates the format; the exact runtime mounts needed for an executable depend on the host or image. `command` is the native literal argument vector, not shell text. Other native fields, including `writable`, retain bwrap semantics; `writable` describes the image root, not a Workspace volume. Workspace preserves the order and repetition of native operations and the text of scalar arguments.
 
+`caches`, when present, is a list of `{name, target}` entries naming recorded caches; the same name and target rules apply, and cache targets must not overlap volume targets.
+
 `volumes`, when present, is a list of `{name, target}` entries. Names must refer to existing volumes. Targets must be canonical absolute container paths other than `/`. Workspace rejects duplicate volume names, duplicate or nested targets, and conflicts with its own managed mounts. It must not silently replace a native operation to resolve a conflict. It validates the complete configuration and authorization before starting the payload. An invalid native field is a bwrap configuration error; a missing volume is a Workspace error.
 
 ## 4. Commands
@@ -62,7 +67,9 @@ The public executable is **`workspace`**, implemented in Go. The table includes 
 
 | Command | Contract |
 |---|---|
-| `workspace volume create --type git\|ccache NAME DIRECTORY` | Create a named base from the explicit host directory according to its type. `.` is a valid positional argument. No `--source` and no container launch. A duplicate name does not overwrite an existing base. |
+| `workspace volume create NAME DIRECTORY` | Create a named base from the Git checkout in the explicit host directory. `.` is a valid positional argument. No `--source` and no container launch. A duplicate name does not overwrite an existing base. |
+| `workspace cache create NAME SOCKET` | Register an operator-approved Unix socket under NAME, recording its resolved path and inode. Refuse a path that is not a socket, the storage service's control socket under any path, and a duplicate name. |
+| `workspace cache rm NAME` | Forget the name. The service and its socket are untouched. |
 | `workspace volume ls` | List volume names and their attachment counts. |
 | `workspace volume rm NAME` | Remove an unreferenced volume. If a running **or stopped** container still references it, refuse and identify that container. |
 | `workspace up -f FILE --name NAME` | Create or restart the caller's named container. Resolve volumes from `FILE`, not a `--volume` flag. Reuse existing private layers. Refuse a second running instance of the same name. Report startup failure as failure, not merely successful submission to systemd. |
@@ -97,6 +104,7 @@ The service records owner, container, volume and operation in lifecycle diagnost
 | Two containers, two shared bases | Distinct private writes on **both** mounts; neither container sees the other's changes; a new attachment and the original source directories still show the base. |
 | Stop, exit, restart | Stopping one container does not stop the other. Both layers reappear on restart. Natural exit also ends attachment leases. Manager errors cannot be mistaken for confirmed exit. |
 | Failed start and concurrent start | A missing second volume or a native bwrap error leaves no live partial instance. A concurrent second `up` cannot take over the first instance's resources. Existing writes survive rollback. |
+| Named cache | Two containers naming one cache, each with a fresh build directory and no local cache, reuse a priming build's result and miss for their own edits. After one is stopped, the other reuses a result only the stopped one stored. `cache create` refuses the control socket under every alias. |
 | Native configuration | An actual bwrap configuration runs with equivalent native fields, repeated ordered options and literal arguments. Removing `volumes` changes no native setting. Malformed native fields are rejected by bwrap. |
 | Git and hooks | `git status` operates on the private view. A successful project hook lets Git create the commit; a failing hook leaves `HEAD` unchanged. Neither requires a Workspace publication command. |
 | Removal and recovery | `volume rm` refuses live and stopped references; explicit container removal releases the references. A service restart and cleanup pass do not erase retained data or break a running mount. A representative migration preserves staged, unstaged and untracked changes. |
@@ -104,7 +112,8 @@ The service records owner, container, volume and operation in lifecycle diagnost
 
 ## 8. Decisions still open
 
-- **Import detail:** the current prototype imports Git `HEAD` for every volume and does not yet implement `--type`. The `ccache` type must accept an ordinary cache directory without Git. Selecting a Git revision other than `HEAD` is not specified here.
+- **Import detail:** the current prototype imports Git `HEAD` for every volume. Selecting a Git revision other than `HEAD` is not specified here.
+- **Cache sharing across users:** the cache registry is per caller. Sharing one service between different uids needs a socket permission and authorization policy.
 - **Volume updates:** no implicit refresh, rebase or live mount replacement is part of `up`. A future explicit update command needs a contract for existing private layers and conflicts.
 - **Operation policy:** the exact operator authorization rules for native bwrap operations that touch host resources need a review. They belong to Workspace policy, not a fork of the bwrap format.
 - **Migration and guarantees:** the current working tree has a prototype and does not yet satisfy the Git, removal, remount, installation, or Go-only acceptance criteria. Passing prototype tests does not close those items.

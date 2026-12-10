@@ -4,9 +4,16 @@ demo_main() {
   # Use a disposable service. sudo is only for reading its private FUSE state.
   : "${WORKSPACE_DEMO_STATE:?Set the test service state directory for read-only overlay inspection}"
   # Set BWRAP_PYTHON for the native module and BWRAP_BIN for YAML cache priming.
+  if [ "$mode" = cache ]; then
+    # A disposable Redis-compatible server and the ccache storage helper (ccache/ccache-storage-redis).
+    : "${WORKSPACE_DEMO_REDIS_SERVER:?Set the redis-server or valkey-server binary for the disposable cache}"
+    : "${CCACHE_STORAGE_REDIS:?Set the ccache-storage-redis helper binary}"
+  fi
   root=$(mktemp -d "$HOME/workspace-demo.XXXXXX")
   prefix=demo-$(basename "$root" | tr '[:upper:].' '[:lower:]-')
   owned=
+  redis_pid=
+  cache_name=
   cleanup() {
     status=$?
     trap - EXIT
@@ -14,8 +21,17 @@ demo_main() {
     for role in $owned; do
       if ! run down "$prefix-$role"; then stop_failed=yes; fi
     done
+    [ -z "$cache_name" ] || run cache rm "$cache_name" || stop_failed=yes
+    # The cache service stops only after every container that used it has stopped.
+    if [ -n "$redis_pid" ] && [ "$stop_failed" = no ]; then
+      kill "$redis_pid" && wait "$redis_pid" || true
+      if kill -0 "$redis_pid" 2>/dev/null; then
+        printf '%s: cache server %s did not stop\n' "$prefix" "$redis_pid" >&2; stop_failed=yes
+      fi
+    fi
     if [ "$stop_failed" = yes ]; then
-      printf '%s: could not stop all containers; keeping %s\n' "$prefix" "$root" >&2
+      printf '%s: could not stop all containers; keeping %s%s\n' "$prefix" "$root" \
+        "${redis_pid:+ and the cache server (pid $redis_pid, still running)}" >&2
       [ "$status" -ne 0 ] || status=1
     elif ! rm -rf -- "$root"; then
       printf '%s: could not remove temporary directory %s\n' "$prefix" "$root" >&2
@@ -38,46 +54,76 @@ demo_main() {
   git -C "$src" -c user.name=Example -c user.email=example@localhost commit -qm Base
   git clone -q --bare "$src" "$exchange/origin.git"
   source_volume=$prefix-src
-  cache_volume=$prefix-cache
 
   # Generate only fixture paths and role; preserve native operation order.
   config() {
-    python3 - "$here/container.yml" "$root/$1.yml" "$1" "$mode" "$src" "$exchange" "$root/cache" "$source_volume" "$cache_volume" <<'PY'
+    python3 - "$here/container.yml" "$root/$1.yml" "$1" "$src" "$exchange" "$socket" "$source_volume" "$cache_name" "${CCACHE_STORAGE_REDIS:-}" <<'PY'
 import json, sys, yaml
 from pathlib import Path
-source, output, role, mode, src, exchange, cache, source_volume, cache_volume = sys.argv[1:]
+source, output, role, src, exchange, socket, source_volume, cache_name, helper = sys.argv[1:]
 spec = yaml.load(Path(source).read_text(), Loader=yaml.BaseLoader)
 spec['options'] += [{'bind': [exchange, '/exchange']}, {'setenv': ['EXAMPLE_ROLE', role]}]
+if helper:
+    spec['options'].append({'ro-bind': [helper, '/opt/ccache/ccache-storage-redis']})
 if role == 'prime':
+    # Priming runs without Workspace: bind the source and the cache socket natively.
     del spec['volumes']
-    spec['options'] += [{'ro-bind': [src, '/work/src']}, {'bind': [cache, '/work/ccache']}]
+    target = spec.pop('caches')[0]['target']
+    spec['options'] += [{'ro-bind': [src, '/work/src']}, {'ro-bind': [socket, target]}]
 else:
     for volume in spec['volumes']:
-        volume['name'] = cache_volume if volume['target'] == '/work/ccache' else source_volume
+        volume['name'] = source_volume
+    for cache in spec.get('caches', []):
+        cache['name'] = cache_name
 Path(output).write_text(json.dumps(spec))
 PY
   }
+  # One unit's result: EXPECTED 1 = served from the remote cache, 0 = remote miss and compilation.
+  # Local storage must stay unused (remote_only).
   stats() {
     awk -v expected="$2" '
       $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hits += $2; seen++ }
       $1 == "cache_miss" { misses = $2; seen++ }
-      END { exit !(seen == 3 && hits == expected && misses == 1-expected) }
-    ' "$exchange/$1.stats"
+      $1 == "remote_storage_hit" { rhits = $2; seen++ }
+      $1 == "remote_storage_miss" { rmisses = $2; seen++ }
+      $1 == "local_storage_hit" || $1 == "local_storage_write" { local += $2; seen++ }
+      END { exit !(seen == 7 && hits == expected && misses == 1-expected &&
+                   rhits == expected && rmisses == 1-expected && local == 0) }
+    ' "$exchange/$1.stats" || {
+      printf '%s: %s is not a remote %s\n' "$prefix" "$1" "$([ "$2" = 1 ] && echo hit || echo miss)" >&2
+      grep -E 'cache_(hit|miss)|storage_(hit|miss|write|error)' "$exchange/$1.stats" >&2; return 1; }
+    printf '%s: %s\n' "$1" "$(awk '$1 ~ /^(direct_cache_hit|cache_miss|remote_storage_(hit|miss|write)|local_storage_write)$/ { printf "%s=%s ", $1, $2 }' "$exchange/$1.stats")"
+    # The storage helper, not a builtin backend, serves the container (the first build starts it).
+    grep -q 'Server listening' "$exchange/${1%%[-.]*}.helper.log"
   }
+  socket=
   if [ "$mode" = cache ]; then
-    # Prime both units at the exact container build paths before importing the cache.
-    mkdir "$root/cache"
+    # A disposable server: Unix socket only, no TCP port, no persistence, bounded memory. Its
+    # clients may only read and write ccache keys (the helper's GET/SET/DEL/EXISTS); flushing,
+    # configuring or stopping the server is refused. Writes still let any container overwrite any
+    # entry: all containers naming this cache trust each other.
+    mkdir -m 700 "$root/cache-service" "$root/cache-service/data"
+    socket=$root/cache-service/redis.sock
+    "$WORKSPACE_DEMO_REDIS_SERVER" --port 0 --unixsocket "$socket" --unixsocketperm 600 \
+      --save '' --appendonly no --maxmemory 64mb --maxmemory-policy allkeys-lru --maxclients 32 \
+      --dir "$root/cache-service/data" --logfile "$root/cache-service/server.log" \
+      --user default reset on nopass resetchannels '~ccache:*' +get +set +del +exists +ping +hello '+client|setinfo' \
+      </dev/null >/dev/null 2>&1 &
+    redis_pid=$!
+    wait_for_socket=0
+    while [ ! -S "$socket" ]; do
+      kill -0 "$redis_pid" 2>/dev/null && [ "$wait_for_socket" -lt 100 ] || {
+        printf '%s: cache server did not create %s; see %s\n' "$prefix" "$socket" "$root/cache-service/server.log" >&2
+        return 1; }
+      wait_for_socket=$((wait_for_socket + 1)); sleep 0.05
+    done
+    cache_name=$prefix-cache
+    run cache create "$cache_name" "$socket"
+    # Prime both units at the exact container build paths.
     config prime
     "${BWRAP_BIN:-bwrap}" "$root/prime.yml"
     stats prime.hello 0
     stats prime.unchanged 0
-    # ccache leaves an empty lock directory; Git cannot snapshot it.
-    if [ -d "$root/cache/lock" ]; then rmdir "$root/cache/lock"; fi
-    # The prototype imports Git HEAD even for a cache base.
-    git -C "$root/cache" init -qb main
-    git -C "$root/cache" add -f .
-    git -C "$root/cache" -c user.name=Example -c user.email=example@localhost commit -qm 'Primed ccache'
-    run volume create "$cache_volume" "$root/cache"
   fi
   run volume create "$source_volume" "$src"
 
@@ -150,21 +196,29 @@ PY
     for role in alice bob; do
       stats "$role.hello" 0
       stats "$role.unchanged" 1
-      inspect "$role" "$cache_volume"
-      printf '%s: hello.c miss; unchanged.c hit in the imported cache\n' "$role"
+      run ps | awk -v name="$prefix-$role" -v cache="$cache_name:/run/cache/redis.sock" '$1 == name && $4 == cache { found=1 } END { exit !found }'
+      printf '%s: hello.c remote miss and compiled; unchanged.c served by the shared cache %s\n' "$role" "$cache_name"
     done
-    { IFS= read -r alice_cache; IFS= read -r alice_cache_upper; } < "$root/alice-$cache_volume.layers"
-    { IFS= read -r bob_cache; IFS= read -r bob_cache_upper; } < "$root/bob-$cache_volume.layers"
-    [ "$alice_cache" = "$bob_cache" ] && [ "$alice_cache_upper" != "$bob_cache_upper" ]
-    # Compare the mounted cache lower to the original primed cache, excluding Git metadata.
-    sudo -n diff -qr --exclude=.git "$root/cache" "${alice_cache%%:*}"
-    printf 'Shared primed cache lower: %s\nAlice cache upper: %s\nBob cache upper: %s\n' \
-      "$alice_cache" "$alice_cache_upper" "$bob_cache_upper"
   fi
 
   touch "$exchange/publish"
   wait_for alice.done
   wait_for bob.done
+  if [ "$mode" = cache ]; then
+    # Stopping Alice leaves the cache service to Bob.
+    run down "$prefix-alice"
+    owned=$(printf '%s\n' $owned | grep -vx alice | tr '\n' ' ')
+    kill -0 "$redis_pid"
+    touch "$exchange/probe"
+    wait_for bob.probed
+    stats bob-probe.unchanged 1
+    stats bob-probe.hello 0
+    # Alice's own hello.c result was stored only by Alice's build (priming and Bob compiled other text).
+    cmp "$exchange/alice.source" "$exchange/bob-alice.source"
+    stats bob-alice.hello 1
+    stats bob-alice.unchanged 1
+    printf 'After alice is down, bob rebuilt in fresh directories: unchanged.c and Alice-only hello.c served by %s\n' "$cache_name"
+  fi
   alice=$(cat "$exchange/alice.commit")
   bob=$(cat "$exchange/bob.commit")
   rebased=$(cat "$exchange/bob.rebased")

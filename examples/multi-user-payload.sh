@@ -33,4 +33,16 @@ demo_run() {
     git rev-parse HEAD > /exchange/bob.rebased
   fi
   touch "/exchange/$role.done"
+
+  # Bob builds again after the operator has stopped Alice: the shared cache must still answer.
+  if [ "$role" = bob ]; then
+    while [ ! -f /exchange/probe ]; do sleep 0.1; done
+    demo_build -probe
+    # Alice's commit at the same source path: only Alice's build stored its hello.c result.
+    git checkout -q --detach "$(cat /exchange/alice.commit)"
+    cp hello.c /exchange/bob-alice.source
+    demo_build -alice
+    git checkout -q -
+    touch /exchange/bob.probed
+  fi
 }

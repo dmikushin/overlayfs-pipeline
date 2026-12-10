@@ -1,8 +1,9 @@
 volumes:
   - name: hello-src
     target: /work/src
-  - name: hello-ccache
-    target: /work/ccache
+caches:
+  - name: hello-cache
+    target: /run/cache/redis.sock
 options:
   - unshare-all: []
   - new-session: []
@@ -10,6 +11,9 @@ options:
   - clearenv: []
   - setenv: [PATH, /usr/bin]
   - setenv: [HOME, /tmp]
+  - setenv: [CCACHE_DIR, /tmp/ccache]
+  - setenv: [CCACHE_REMOTE_ONLY, 'true']
+  - setenv: [CCACHE_REMOTE_STORAGE, 'redis+unix:/run/cache/redis.sock helper=/opt/ccache/ccache-storage-redis']
   - ro-bind: [/usr, /usr]
   - symlink: [usr/bin, /bin]
   - symlink: [usr/lib, /lib]
@@ -25,12 +29,13 @@ command:
   - -ec
   - |
     demo_build() {
-      export CCACHE_DIR=/work/ccache
-      cmake -S /work/src -B /tmp/build -G Ninja -DCMAKE_C_COMPILER_LAUNCHER=ccache >/dev/null
-      cmake --build /tmp/build >/dev/null
-      /tmp/build/hello
+      build=/tmp/build$1
+      export CRSH_LOGFILE="/exchange/$EXAMPLE_ROLE$1.helper.log"
+      cmake -S /work/src -B "$build" -G Ninja -DCMAKE_C_COMPILER_LAUNCHER=ccache >/dev/null
+      cmake --build "$build" >/dev/null
+      "$build/hello"
       for unit in hello unchanged; do
-        CCACHE_STATSLOG="/tmp/build/$unit.ccache.log" ccache --print-log-stats > "/exchange/$EXAMPLE_ROLE.$unit.stats"
+        CCACHE_STATSLOG="$build/$unit.ccache.log" ccache --print-log-stats > "/exchange/$EXAMPLE_ROLE$1.$unit.stats"
       done
     }
     . /exchange/payload.sh

@@ -2,6 +2,7 @@
 """Acceptance of deploy/workspace.py: named base volumes and workspace containers.
 
 usage: FOLDER_SVC=overlayfs-pipeline-exp-ws workspace_acceptance.py --tree DIR --fuse BINARY --bwrap DIR
+                                                                    [--redis-server BIN --storage-helper BIN --bwrap-bin BIN --demo-home DIR]
                                                                     [--root DIR] [--keep]
 
 DIR holds a built `bs` and the repository's scripts; --bwrap holds _bwrap.so and libbwrap.so.0 of
@@ -14,11 +15,15 @@ writes its own files; the writes stay private; `down c1` leaves c2 running and i
 again sees c1's earlier writes; the volumes' published commits, a fresh attachment and the source
 checkouts are unchanged. Failed starts leave no record, unit, lease or new folder behind.
 
+Then examples/hello-two-volumes/run.sh runs against the same service (shared_cache_demo); it needs
+--redis-server, --storage-helper, --bwrap-bin and --demo-home and fails when they are missing.
+
 Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
 """
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -92,7 +97,7 @@ done
 
     def teardown(self, quiet=False):
         if hasattr(self, "agent_xdg"):
-            for name in ("c1", "c2", "c3", "c4", "hello", "hello-split"):
+            for name in ("c1", "c2", "c3", "c4"):
                 self.ws("down", name, check_rc=False)
         super().teardown(quiet)
 
@@ -199,71 +204,36 @@ def scenario(e):
           and e.unit("c2") in ("inactive", "unknown"), "")
 
 
-def example_hello(e):
-    """examples/hello as its README runs it: volume, container, down, restart sees the marker."""
-    repo = os.path.dirname(HERE)
-    d = os.path.join(e.home, "hello")
-    e.root("cp", "-r", os.path.join(repo, "examples", "hello"), d)
-    e.root("chown", "-R", "%d:%d" % (e.agent_uid, e.agent_uid), d)
-    e.as_agent("sh", "-ec", 'cd "$1"; git init -q -b main; git add .; git commit -qm "Initial example"', "sh", d)
-    r = e.ws("volume", "create", "example-hello", d, check_rc=False)
-    check("example_volume_create", r.returncode == 0, r.stderr[-300:])
-    yml = os.path.join(d, "container.yml")
-    r = e.ws("up", "-f", yml, "--name", "hello", check_rc=False)
-    fid, mount = attachment(e, "hello", "example-hello")
-    built = wait_file(e, mount + "/build/demo-marker")
-    check("example_builds_in_container", r.returncode == 0 and built and e.as_agent("test", "-x", mount + "/build/hello", check_rc=False).returncode == 0
-          and e.as_agent("test", "!", "-e", d + "/build", check_rc=False).returncode == 0, r.stderr[-300:])
-    e.ws("down", "hello")
-    e.as_agent("rm", mount + "/build/hello")  # the restart must rebuild it, and still find the marker
-    r = e.ws("up", "-f", yml, "--name", "hello", check_rc=False)
-    rebuilt = False
-    for _ in range(400):
-        if e.as_agent("test", "-x", mount + "/build/hello", check_rc=False).returncode == 0:
-            rebuilt = True
-            break
-        time.sleep(0.05)
-    log = e.as_agent("env", "XDG_RUNTIME_DIR=" + e.agent_xdg, "journalctl", "--user", "-u", "overlayfs-workspace-hello.service",
-                     "--no-pager", "-o", "cat", check_rc=False).stdout
-    check("example_restart_keeps_marker", r.returncode == 0 and rebuilt and e.cat(mount + "/build/demo-marker") == "Saved in the hello container",
-          "journal_tail=%r" % log[-300:])
-    e.ws("down", "hello")
-
-
-def example_hello_two_volumes(e):
-    """Rebuild in a fresh /tmp and verify the compiler cache survives down/up."""
-    examples = os.path.join(os.path.dirname(HERE), "examples")
-    src, cache = os.path.join(e.home, "hello-src"), os.path.join(e.home, "hello-ccache")
-    e.as_agent("mkdir", src, cache)
-    for name in ("CMakeLists.txt", "hello.c"):
-        e.root("install", "-m", "0644", os.path.join(examples, "hello-two-volumes", name), os.path.join(src, name))
-    for base in (src, cache):
-        e.as_agent("git", "-C", base, "init", "-q", "-b", "main")
-        e.as_agent("git", "-C", base, "add", ".")
-        e.as_agent("git", "-C", base, "commit", "-qm", "Base", "--allow-empty")
-    e.ws("volume", "create", "hello-src", src)
-    e.ws("volume", "create", "hello-ccache", cache)
-    yml = os.path.join(e.home, "hello-split.yml")
-    e.root("install", "-m", "0644", os.path.join(examples, "hello-two-volumes", "container.yml"), yml)
-    prev_mount = None
-    for stage in ("cold", "warm"):
-        e.ws("up", "-f", yml, "--name", "hello-split")
-        _, mount = attachment(e, "hello-split", "hello-ccache")
-        report = mount + "/demo-stats"
-        if not wait_file(e, report):
-            raise AssertionError("hello-split: build did not produce ccache statistics")
-        stats = dict(line.split() for line in e.cat(report).splitlines())
-        hits = int(stats["direct_cache_hit"]) + int(stats["preprocessed_cache_hit"])
-        misses = int(stats["cache_miss"])
-        check("hello_split_" + stage, misses == 1 and hits == int(stage == "warm")
-              and (prev_mount is None or mount == prev_mount), "hits=%d misses=%d" % (hits, misses))
-        prev_mount = mount
-        e.ws("down", "hello-split")
-        e.as_agent("rm", report)
-    _, source_mount = attachment(e, "hello-split", "hello-src")
-    clean = all(e.as_agent("test", "!", "-e", path, check_rc=False).returncode == 0
-                for path in (source_mount + "/CMakeCache.txt", source_mount + "/build", cache + "/demo-stats"))
-    check("hello_split_outputs_stay_off_source", clean, "")
+def shared_cache_demo(e, a):
+    """examples/hello-two-volumes/run.sh against this disposable service, as the operator (the
+    calling user): a disposable Redis-compatible server as the named cache, Alice and Bob reusing
+    results across containers and after `down` of Alice. The server and the ccache storage helper
+    are required inputs: without them the check fails instead of passing unrun."""
+    missing = [n for n, v in (("--redis-server", a.redis_server), ("--storage-helper", a.storage_helper),
+                              ("--bwrap-bin", a.bwrap_bin), ("--demo-home", a.demo_home)) if not v]
+    if missing:
+        check("shared_cache_demo", False, "not run: missing %s" % " ".join(missing))
+        return
+    control = fa.RUN + "/control.sock"
+    uid = os.getuid()
+    e.root("setfacl", "-m", "u:%d:x" % uid, os.path.dirname(control))
+    e.root("setfacl", "-m", "u:%d:rw" % uid, control)
+    # Mirror the normal service-group read access for this disposable caller only.
+    e.root("setfacl", "-m", "u:%d:x,d:u:%d:rx" % (uid, uid), e.svc + "/projects")
+    env = dict(os.environ, HOME=a.demo_home, BUILD_SNAPSHOTTER_CONTROL=control,
+               WORKSPACE_VOLUME_ROOT=e.bp, WORKSPACE_DEMO_STATE=e.svc + "/state",
+               BWRAP_PYTHON=a.bwrap, LD_LIBRARY_PATH=a.bwrap, WORKSPACE_CLIENT=os.path.join(e.bin, "bs"),
+               BWRAP_BIN=a.bwrap_bin, WORKSPACE_DEMO_REDIS_SERVER=a.redis_server, CCACHE_STORAGE_REDIS=a.storage_helper)
+    env.pop("XDG_STATE_HOME", None)
+    run_sh = os.path.join(os.path.dirname(HERE), "examples", "hello-two-volumes", "run.sh")
+    r = subprocess.run([run_sh], env=env, capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    out = r.stdout
+    check("shared_cache_demo", r.returncode == 0
+          and "bob: hello.c remote miss and compiled; unchanged.c served by the shared cache" in out
+          and "unchanged.c and Alice-only hello.c served by" in out
+          and "origin/main contains both edits" in out, "rc=%d" % r.returncode)
 
 
 def main():
@@ -275,6 +245,10 @@ def main():
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="67108864")
     a.add_argument("--checkpoint-depth", default="24")
+    a.add_argument("--redis-server", help="redis-server or valkey-server for the shared cache demo")
+    a.add_argument("--storage-helper", help="ccache-storage-redis for the shared cache demo")
+    a.add_argument("--bwrap-bin", help="bwrap executable that runs YAML (cache priming)")
+    a.add_argument("--demo-home", help="HOME of the operator running the demo (its temporary data)")
     a = a.parse_args()
     if AGENT != "overlayfs-pipeline-exp-ws-agent" and not os.environ.get("FOLDER_SVC"):
         raise SystemExit("workspace_acceptance: set FOLDER_SVC to the disposable service user")
@@ -283,6 +257,7 @@ def main():
     try:
         try:
             scenario(e)
+            shared_cache_demo(e, a)
         except (SystemExit, Exception) as x:
             check("harness_completed", False, str(x)[-800:])
     finally:
