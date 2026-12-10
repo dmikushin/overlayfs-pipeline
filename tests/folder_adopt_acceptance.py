@@ -18,10 +18,15 @@ folder work (the program prints the value of the adopted sources); the old workt
 adopt refuses, naming the folder.
 
 kill (a testhooks build): an adopt killed at every exported point of families folder-adopt and
-client-adopt (journal-points), then the next start (a daemon restart for its recovery pass, and the
-client's settle pass `worktree reap --mounts-only --apply`) ends in exactly one state: the old worktree
+worktree-adopt (journal-points), then the next start (a daemon restart for its recovery pass, and the
+client's settle pass `folder adopt-worktree --settle PATH`) ends in exactly one state: the old worktree
 mounted with the same git state and no folder, or the folder adopted with the same git state and the old
 worktree retired.
+
+The adopt is the Go client's `workspace folder adopt-worktree PATH` (folder_adopt_worktree.go, --client go,
+the default) or, while worktree.py is still shipped, its reference `worktree adopt NAME` (--client py: kill
+family client-adopt, settle pass `worktree reap --mounts-only --apply`). Old-mode worktrees are made by
+worktree.py (`bs worktree create`), the fixture, in both.
 
 Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
 """
@@ -167,6 +172,15 @@ git -C "$P" checkout -q k
         cmd = " ".join(map(shlex.quote, self.wt_env(extra) + [os.path.join(self.bin, "bs"), "worktree"] + list(args)))
         return self.as_agent("sh", "-c", "cd %s && %s" % (shlex.quote(self.src), cmd), **kw)
 
+    def adopt(self, name, *args, extra=(), **kw):
+        """`bs folder adopt-worktree [ARGS] <worktree NAME's path>` as the agent, in its repository
+        (--client py: `bs worktree adopt NAME [ARGS]`)."""
+        if self.a.client == "py":
+            return self.worktree("adopt", name, *args, extra=extra, **kw)
+        cmd = " ".join(map(shlex.quote, self.wt_env(extra) + [os.path.join(self.bin, "bs"), "folder", "adopt-worktree"]
+                           + list(args) + [self.wt_path(name)]))
+        return self.as_agent("sh", "-c", "cd %s && %s" % (shlex.quote(self.src), cmd), **kw)
+
     def wt_path(self, name):
         return os.path.join(self.wtroot, "w-" + name)
 
@@ -238,7 +252,7 @@ def main_case(e):
     had_outputs = e.as_agent("test", "-e", os.path.join(upper, "obj", "f.o"), check_rc=False).returncode == 0
     opaque = e.as_agent("sh", "-c", "getfattr -d -m - --absolute-names %s 2>/dev/null; ls -a %s" % (
         os.path.join(upper, "tools"), os.path.join(upper, "tools")), check_rc=False).stdout
-    r = e.worktree("adopt", name, check_rc=False)
+    r = e.adopt(name, check_rc=False)
     out = json.loads(r.stdout) if r.returncode == 0 else {}
     check("adopt_rc", r.returncode == 0 and out.get("folder") == fid,
           "rc=%d out=%s err=%s upper_had_build_outputs=%s opaque_marker=%r" % (r.returncode, r.stdout[-600:], r.stderr[-1500:], had_outputs, opaque[-200:]))
@@ -273,7 +287,11 @@ def main_case(e):
     reg = e.as_agent("git", "-C", e.src, "worktree", "list", "--porcelain").stdout
     mark = e.as_agent("cat", os.path.join(e.uppers(), ".adopted", name + ".json"), check_rc=False).stdout
     gone = e.as_agent("test", "-e", os.path.join(e.uppers(), name), check_rc=False).returncode != 0
-    check("adopt_old_worktree_retired", e.wt_path(name) not in reg and '"folder": "%s"' % fid in mark and gone,
+    try:
+        marked = json.loads(mark).get("folder")
+    except ValueError:
+        marked = None
+    check("adopt_old_worktree_retired", e.wt_path(name) not in reg and marked == fid and gone,
           "registered=%s marker=%r upper_gone=%s" % (e.wt_path(name) in reg, mark, gone))
     # adopt-state waits for the folder's lock within lock_timeout_seconds (slice folder-r4): the folder pass
     # holds it for seconds right after a restart, and folder-main measured adopt-state answering pending then
@@ -286,11 +304,11 @@ def main_case(e):
     waited = time.time() - t0
     holder.wait()
     check("adopt_state_waits_for_lock", held == "adopted" and waited >= 1.0, "state=%s waited=%.1fs" % (held, waited))
-    r2 = e.worktree("adopt", name, check_rc=False)
+    r2 = e.adopt(name, check_rc=False)
     check("adopt_second_refused", r2.returncode != 0 and ("folder " + fid) in r2.stderr, "rc=%d err=%r" % (r2.returncode, r2.stderr[-400:]))
     # The same refusal at the service for another worktree aimed at the existing folder id.
     shape(e, "other", full=False)
-    r3 = e.worktree("adopt", "other", "--folder", fid, check_rc=False)
+    r3 = e.adopt("other", "--folder", fid, check_rc=False)
     st = e.worktree("status", "other", check_rc=False)
     check("adopt_existing_folder_refused", r3.returncode != 0 and ("folder " + fid) in r3.stderr and '"health": "ok"' in st.stdout,
           "rc=%d err=%r status=%r" % (r3.returncode, r3.stderr[-400:], st.stdout[-300:]))
@@ -332,7 +350,7 @@ def b6adopt(e):
     snap("setup")
     shape(e, name, full=False)
     snap("worktree")
-    r = e.worktree("adopt", name, check_rc=False)
+    r = e.adopt(name, check_rc=False)
     check("b6adopt_adopted", r.returncode == 0 and folder_json(e, name) is not None, r.stderr[-400:])
     p = snap("adopt")
     parked = [k for k in p["paths"] if k.startswith("uppers/.adopted/" + name)]
@@ -357,12 +375,19 @@ def journal_points(e, family):
             if l.startswith(family + "\t")]
 
 
-FORWARD = {"adopt-sent", "adopt-unregistered", "adopt-parked"}
+FORWARD = {"worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked",
+           "adopt-sent", "adopt-unregistered", "adopt-parked"}
+# The client's points, in their order (folder_adopt_worktree.go): back before the service has the folder,
+# forward from worktree-adopt-sent on (the old mount is detached only after the service adopted).
+CLIENT_POINTS = ["worktree-adopt-journaled", "worktree-adopt-state-written", "worktree-adopt-upper-written",
+                 "worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked"]
 
 
 def kills(e):
-    svc_points, client_points = journal_points(e, "folder-adopt"), journal_points(e, "client-adopt")
-    check("adopt_kill_points_exported", len(svc_points) == 8 and len(client_points) == 5, str(svc_points + client_points))
+    py = e.a.client == "py"
+    svc_points, client_points = journal_points(e, "folder-adopt"), journal_points(e, "client-adopt" if py else "worktree-adopt")
+    check("adopt_kill_points_exported", len(svc_points) == 8 and (len(client_points) == 5 if py else client_points == CLIENT_POINTS),
+          str(svc_points + client_points))
     kdir = os.path.join(e.X, "killonce")
     e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
     for n, point in enumerate(svc_points + client_points):
@@ -372,7 +397,8 @@ def kills(e):
         if not client:
             e.stop_daemon()
             e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
-        r = e.worktree("adopt", name, extra=(["WT_TEST_KILL_AT=" + point] if client else []), check_rc=False)
+        hook = "WT_TEST_KILL_AT=" if py else "BUILD_SNAPSHOTTER_TEST_KILL_AT="
+        r = e.adopt(name, extra=([hook + point] if client else []), check_rc=False)
         killed = (r.returncode == -9 or r.returncode == 137) if client else \
             e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
         # The next start: the daemon (its recovery pass), then the client's settle pass.
@@ -383,9 +409,11 @@ def kills(e):
             if e.root("test", "-e", journal, check_rc=False).returncode != 0:
                 break
             time.sleep(0.1)
-        s = e.worktree("reap", "--mounts-only", "--apply", check_rc=False)
+        s = e.worktree("reap", "--mounts-only", "--apply", check_rc=False) if py else e.adopt(name, "--settle", check_rc=False)
         state = adopt_state(e, name)
         pending = e.as_agent("test", "-e", os.path.join(e.uppers(), name + ".adopting.json"), check_rc=False).returncode == 0
+        # The adopt's work directory (the two tars) goes with the journal, rolled back or finished.
+        pending = pending or e.as_agent("test", "-e", os.path.join(e.uppers(), ".adopt-" + name), check_rc=False).returncode == 0
         if point in FORWARD:
             f = folder_json(e, name)
             after = e.sandbox(f, STATE, check_rc=False).stdout if f else ""
@@ -411,6 +439,8 @@ def main():
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-adopt/acc")
     a.add_argument("--only", choices=("main", "kill", "b6adopt"))
+    # Which client adopts: go (`folder adopt-worktree`) or py (worktree.py's reference `worktree adopt`).
+    a.add_argument("--client", choices=("go", "py"), default="go")
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--cap", default="67108864")
     a.add_argument("--keep", action="store_true")

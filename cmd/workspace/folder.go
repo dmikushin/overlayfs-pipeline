@@ -273,8 +273,11 @@ func folderClient(ctx context.Context, args []string) error {
 	if len(args) > 0 && (args[0] == "adopt" || args[0] == "adopt-state") {
 		return folderAdoptClient(ctx, args[0], args[1:])
 	}
+	if len(args) > 0 && args[0] == "adopt-worktree" {
+		return adoptWorktreeCommand(ctx, args[1:])
+	}
 	if len(args) == 0 || !folderOps.MatchString(args[0]) {
-		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]")}
+		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder adopt-worktree [--project P] [--folder ID] [--branch REF]... [--settle] WORKTREE-PATH | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]")}
 	}
 	op := args[0]
 	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)

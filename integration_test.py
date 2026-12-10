@@ -5371,7 +5371,7 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',
                 'verify-folder': 's4_verify_kill_points',
-                'folder-adopt': 'folder_adopt_kill_points', 'client-adopt': 'folder_adopt_kill_points',
+                'folder-adopt': 'folder_adopt_kill_points', 'client-adopt': 'folder_adopt_kill_points', 'worktree-adopt': 'folder_adopt_kill_points',
                 'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points'}
 
 
@@ -8311,24 +8311,28 @@ def folder_create_kill_points(tmp):
 
 @scenario
 def folder_adopt_kill_points(tmp):
-    """R4 for `folder adopt` (F6): an adopt SIGKILLed at each exported point of families folder-adopt (the service) and
-    client-adopt (worktree.py) ends, after the next daemon start and the client's settle pass, either with the old worktree
-    mounted and unchanged and no folder, or with the folder adopted (same git state) and the old worktree retired. Runs
-    tests/folder_adopt_acceptance.py --only kill ($FOLDER_FUSE, $FOLDER_BWRAP and the disposable users of $FOLDER_SVC as
+    """R4 for `folder adopt` (F6): an adopt SIGKILLed at each exported point of families folder-adopt (the service),
+    worktree-adopt (the Go client, `folder adopt-worktree`) and client-adopt (worktree.py's reference client) ends, after
+    the next daemon start and the client's settle pass, either with the old worktree mounted and unchanged and no folder,
+    or with the folder adopted (same git state) and the old worktree retired. Runs tests/folder_adopt_acceptance.py
+    --only kill once per client ($FOLDER_FUSE, $FOLDER_BWRAP and the disposable users of $FOLDER_SVC as
     folder_create_kill_points)."""
-    points = kill_points('folder-adopt') + kill_points('client-adopt')
     fuse, bwrap = os.environ.get('FOLDER_FUSE', ''), os.environ.get('FOLDER_BWRAP', '')
     assert fuse and bwrap, 'folder_adopt_kill_points needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
     tree = release_dir(tmp).parent
     if not (tree / 'bs').exists():
         (tree / 'bs').symlink_to(binary.name)
-    r = subprocess.run([sys.executable, str(HERE / 'tests/folder_adopt_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
-                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-adopt')],
-                       capture_output=True, text=True)
-    passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
-    missing = [p for p in points if 'kill_adopt_' + p not in passed]
-    assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
-    print(f'PASS: folder adopt killed at {len(points)} points, each ending rolled back or adopted', flush=True)
+    total = 0
+    for client, points in (('go', kill_points('folder-adopt') + kill_points('worktree-adopt')),
+                           ('py', kill_points('folder-adopt') + kill_points('client-adopt'))):
+        r = subprocess.run([sys.executable, str(HERE / 'tests/folder_adopt_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
+                            '--bwrap', bwrap, '--only', 'kill', '--client', client,
+                            '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-adopt')], capture_output=True, text=True)
+        passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
+        missing = [p for p in points if 'kill_adopt_' + p not in passed]
+        assert r.returncode == 0 and not missing, (client, r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
+        total += len(points)
+    print(f'PASS: folder adopt killed at {total} points (both clients), each ending rolled back or adopted', flush=True)
 
 
 def folder_kill_driver(tmp, family, points, script, only, prefix, root):
