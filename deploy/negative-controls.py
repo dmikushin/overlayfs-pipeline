@@ -42,7 +42,7 @@ from pathlib import Path
 
 # The Go daemon's sources live under this directory; mutant entries name the
 # file relative to it.
-GO_DIR = 'cmd/build-snapshotter'
+GO_DIR = 'cmd/workspace'
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tests'))
 import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or CHECKOUT/.scratch)
 
@@ -729,11 +729,11 @@ def run(name, work, src, binary_dir):
     log = work / f'{name}.log'
     log.write_text('')
     goenv = dict(os.environ, GO111MODULE='on')
-    err = build_step(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/build-snapshotter'], tree, goenv, log, 'go build')
+    err = build_step(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/workspace'], tree, goenv, log, 'go build')
     if err is None and any(s.startswith('go:') for s in scenarios):
         # The test binary, compiled once: `go test` would fold a compile or
         # vet failure into the same non-zero exit as a failing test.
-        err = build_step(['go', 'test', '-c', '-vet=off', '-o', tree / 'bs.test', './cmd/build-snapshotter'], tree, goenv, log, 'go test -c')
+        err = build_step(['go', 'test', '-c', '-vet=off', '-o', tree / 'bs.test', './cmd/workspace'], tree, goenv, log, 'go test -c')
     if err is None and file.startswith(fork + '/'):
         target = work / 'cargo-target' / name
         err = build_step(['cargo', 'build', '--release', '--locked', '--offline'], tree / fork,

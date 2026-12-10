@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Run an agent's command in the sandbox of one working folder (design/one-folder.md section 4,
-amendments A3, D2, D3, S1-S4, S6, C7; slice S3).
+"""TEST FIXTURE ONLY (not installed): run an agent's command in the sandbox of one working folder
+(design/one-folder.md section 4, amendments A3, D2, D3, S1-S4, S6, C7; slice S3). The public
+interface is deploy/workspace.py; the folder test suites keep this launcher to exercise the folder
+agent channel, repository protections and leases it binds.
 
 usage: agent_sandbox.py --project P [--name N] [--base REV] [--release] [options] [-- CMD...]
        agent_sandbox.py --folder FOLDER.json [options] [-- CMD...]
@@ -39,8 +41,7 @@ interactive(), which cannot unshare the network from Python):
   /opt/agent/bs                    the client (--client), read-only; `bs agent ...` talks to the
                                    channel
   /tmp                             a tmpfs of --tmp-size bytes (default 1 GiB)
-  network                          unshared (S3); with the project's sandbox.network: true (from the
-                                   folder API's sandbox.network, or --project-file), outbound
+  network                          unshared (S3); with --network, outbound
                                    through pasta (A7), never the host's loopback services
   seccomp                          mount, umount2, pivot_root, the new mount API, ptrace,
                                    process_vm_writev, keyctl, add_key, request_key: EPERM (S6)
@@ -86,23 +87,6 @@ def plan(folder, client=None):
     return steps
 
 
-# ------------------------------------------------------------------ the project's sandbox policy
-def project_policy(path):
-    """Read the optional sandbox.network override from the project file."""
-    policy = {"network": None}
-    if not path:
-        return policy
-    import yaml
-    with open(path) as f:
-        doc = yaml.safe_load(f) or {}
-    sb = doc.get("sandbox") or {}
-    net = sb.get("network")
-    if net is not None and not isinstance(net, bool):
-        raise SystemExit("agent_sandbox: %s: sandbox.network must be true or false, got %r" % (path, net))
-    policy["network"] = net
-    return policy
-
-
 def check_plan(steps, control=None, home=None):
     """Refuse a plan that would bind something no sandbox may see: the control socket, docker.sock,
     /run/user, /dev/fuse, $HOME, an upper."""
@@ -123,7 +107,7 @@ def check_plan(steps, control=None, home=None):
 
 
 def options(bwrap, folder, steps, env, tmp_size):
-    """The bwrap.Options of the sandbox. The network is always unshared: with sandbox.network the
+    """The bwrap.Options of the sandbox. The network is always unshared: with --network the
     launcher gives the new namespace outbound access through pasta (attach_pasta)."""
     o = bwrap.Options()
     # /proc, /dev and /tmp first: a later mount over a bind target's parent would hide the bind
@@ -211,12 +195,12 @@ def seccomp_fd(machine=None):
     return fd
 
 
-# ------------------------------------------------------------------ outbound network (sandbox.network)
+# ------------------------------------------------------------------ outbound network (--network)
 PASTA = ("pasta", "--config-net", "--quiet", "--no-map-gw", "-t", "none", "-u", "none", "-T", "none", "-U", "none")
 
 
 class NetworkGate:
-    """With sandbox.network the sandbox starts in its own network namespace as always, and its
+    """With --network the sandbox starts in its own network namespace as always, and its
     command waits (bwrap's block fd) until pasta, attached to the namespaces of bwrap's child (the
     pid comes from the info fd), has configured an interface with the host's addresses and routes.
     --no-map-gw keeps the host's loopback services out of reach; no port is forwarded inward."""
@@ -376,7 +360,7 @@ def import_bwrap(path, debug=False):
                      % (" or ".join(BWRAP_MODULE_NAMES), path))
 
 
-def run_sandbox(bwrap, command, opts, gate=None):
+def run_sandbox(bwrap, command, opts, gate=None, *, config=None):
     """Spawn the sandbox and wait for it; the caller gives the lease up. A stop signal terminates
     the sandbox's supervisor (the PID namespace takes everything inside with it) and waits for it,
     so the sandbox is gone when the launcher exits; the exit status is then 128 + the signal."""
@@ -391,7 +375,7 @@ def run_sandbox(bwrap, command, opts, gate=None):
     old = {s: signal.signal(s, stop) for s in STOP_SIGNALS}
     old[signal.SIGINT] = signal.signal(signal.SIGINT, lambda *_: None)
     try:
-        sb = bwrap.spawn(command, opts)
+        sb = bwrap.spawn_config(config) if config is not None else bwrap.spawn(command, opts)
         if gate is not None:
             gate.open()
         if stopped:
@@ -423,7 +407,7 @@ def main(argv=None):
     a.add_argument("--release", action="store_true", help="`folder release` the folder after the sandbox ends")
     a.add_argument("--client", default=shutil.which("build-snapshotter") or "build-snapshotter",
                    help="the build-snapshotter client: runs the folder API and is bound read-only at /opt/agent/bs")
-    a.add_argument("--project-file", help="the project file (as given to `up -f`): its sandbox.network, when set, overrides the folder API's")
+    a.add_argument("--network", action="store_true", help="outbound network through pasta (default: loopback only)")
     a.add_argument("--tmp-size", type=int, default=1 << 30, help="bytes of the sandbox's /tmp (default 1 GiB)")
     a.add_argument("--env", action="append", default=[], help="K=V for the command (after clearenv)")
     a.add_argument("--control", default=os.environ.get("BUILD_SNAPSHOTTER_CONTROL", "/run/overlayfs-pipeline/control.sock"),
@@ -459,15 +443,13 @@ def main(argv=None):
     else:
         folder = create_folder(o.client, o.project, None, o.base)
     try:
-        policy = project_policy(o.project_file)
         steps = plan(folder, o.client if os.path.exists(o.client) else None)
         check_plan(steps, o.control, os.environ.get("HOME"))
-        net = policy["network"]
-        if net is None:
-            net = (folder.get("sandbox") or {}).get("network", False) is True
+        net = o.network
         network = "pasta" if net else "unshared"
+        tmp_size = o.tmp_size
         if o.print:
-            print(json.dumps({"folder": folder["id"], "steps": steps, "tmp_size": o.tmp_size, "network": network}, indent=1))
+            print(json.dumps({"folder": folder["id"], "steps": steps, "tmp_size": tmp_size, "network": network}, indent=1))
             return 0
         lease = Lease(o.client, folder["id"])
         lease.acquire()
@@ -483,7 +465,7 @@ def main(argv=None):
         for kv in o.env:
             k, v = kv.split("=", 1)
             env[k] = v
-        opts = options(bwrap, folder, steps, env, o.tmp_size)
+        opts = options(bwrap, folder, steps, env, tmp_size)
         gate = NetworkGate(opts) if net else None
         status = run_sandbox(bwrap, command or agent_shell(), opts, gate)
     finally:

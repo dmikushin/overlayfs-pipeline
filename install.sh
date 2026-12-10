@@ -248,7 +248,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
+files=(build-snapshotter workspace worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
 fork_record
 stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
@@ -284,13 +284,15 @@ else
         # checksum database, root's own build cache.
         "${sudo[@]}" GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             GOMODCACHE="$prefix/.gomodcache" GOCACHE="$prefix/.gocache" \
-            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o build-snapshotter ./cmd/build-snapshotter' build "$stage" "$ldflags"
+            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o build-snapshotter ./cmd/workspace' build "$stage" "$ldflags"
     else
-        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter ./cmd/build-snapshotter )
+        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter ./cmd/workspace )
     fi
     "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$stage/release" "$stage/release/bin"
     for file in "${files[@]}"; do
-        "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$file" "$stage/release/$file"
+        source=$file
+        [[ $file != workspace ]] || source=deploy/workspace.py
+        "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$source" "$stage/release/$file"
     done
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"

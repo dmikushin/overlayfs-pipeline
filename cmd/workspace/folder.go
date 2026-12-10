@@ -1343,9 +1343,8 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		// Ruling F8: jobs waiting for the folder's next request.
 		"waiting":         r.Waiting,
 		"waiting_rechain": r.WaitingRechain,
-		// S5: the lease (holder, liveness), A7: the sandbox's network policy.
-		"lease":   leaseView(cfg, r),
-		"sandbox": map[string]any{"network": folderSandboxNetwork(cfg, r)},
+		// S5: the lease (holder, liveness).
+		"lease": leaseView(cfg, r),
 	}
 }
 

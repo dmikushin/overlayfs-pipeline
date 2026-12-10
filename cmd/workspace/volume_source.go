@@ -121,13 +121,13 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if objects == nil {
 			return usageError{fmt.Errorf("up: project %s is new; give its first published commit with --source REPO", spec.Project)}
 		}
-		if err := createCanonical(p.repo, objects, tip); err != nil {
+		if err := createVolumeSourceRepository(p.repo, objects, tip); err != nil {
 			return err
 		}
 		killPoint("up-canonical")
 		logger.Info("project created", "project", p.name, "tip", tip)
 	} else if objects != nil {
-		if advanced, err = advanceCanonical(cfg, p, objects, tip); err != nil {
+		if advanced, err = fastForwardVolumeSource(cfg, p, objects, tip); err != nil {
 			return err
 		}
 	}
@@ -209,7 +209,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 				if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {
 					return err
 				}
-				cmd, err := probe.seedCmd(ctx, epoch, current)
+				cmd, err := probe.prepareSourceSnapshotCommand(ctx, epoch, current)
 				if err != nil {
 					lease.Close()
 					return err
@@ -409,13 +409,13 @@ func gitText(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// createCanonical makes the bare canonical repository of a new project with
+// createVolumeSourceRepository makes the bare canonical repository of a new project with
 // tip, received as a pack, as the first published commit.
-// advanceCanonical moves the published line of an existing project forward
+// fastForwardVolumeSource moves the published line of an existing project forward
 // to TIP, whose objects the client sent (up --source on an existing project):
 // a fast-forward only, compare-and-swap under the project's state lock.
 // Reports whether the line moved.
-func advanceCanonical(cfg *Config, p *project, objects *os.File, tip string) (bool, error) {
+func fastForwardVolumeSource(cfg *Config, p *project, objects *os.File, tip string) (bool, error) {
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
 		return false, usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}
@@ -451,7 +451,7 @@ func advanceCanonical(cfg *Config, p *project, objects *os.File, tip string) (bo
 	return true, nil
 }
 
-func createCanonical(repo string, objects *os.File, tip string) error {
+func createVolumeSourceRepository(repo string, objects *os.File, tip string) error {
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
 		return usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}

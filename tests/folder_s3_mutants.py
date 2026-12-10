@@ -25,7 +25,7 @@ MUTANTS = {
                       "func sanitizeFolderRepo(repo, emptyHooks string) error {\n\tif !strings.HasSuffix(repo, \".tmp\") {\n\t\treturn nil\n\t}\n")],
                     MAIN, "s3_engine_git_ignores_planted_filter"),
     "no_protect": ([("folder.go", '"protect=" + strings.Join(folderGitProtect, ":"), ', "")], MAIN, "s3_config_protected_on_host"),
-    "sandbox_rw_config": ([("deploy/agent_sandbox.py", '    for name in ("config", "hooks"):\n', '    for name in ():\n')],
+    "sandbox_rw_config": ([("tests/agent_sandbox.py", '    for name in ("config", "hooks"):\n', '    for name in ():\n')],
                           # Re-pointed: s3_config_hooks_readonly_in_sandbox cannot see this layer since the git
                           # mount's recursive protect= refuses the same writes one layer lower (folder-git's
                           # report: ESCAPED); the mountinfo check looks at the sandbox's binds themselves.

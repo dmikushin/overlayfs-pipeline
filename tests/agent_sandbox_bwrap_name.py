@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that deploy/agent_sandbox.py imports the bubblewrap module under either of its names and
+"""Check that tests/agent_sandbox.py imports the bubblewrap module under either of its names and
 starts a sandbox with it, and that it refuses a directory holding neither.
 
 usage: agent_sandbox_bwrap_name.py [--expect NAME] DIR [[--expect NAME] DIR]... [--missing DIR]
@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEPLOY = os.path.join(os.path.dirname(HERE), "deploy")
+DEPLOY = HERE
 
 # Run in the child: import through the launcher, start a sandbox (PID and net namespaces, clearenv,
 # read-only /usr), print its pid there (1 or 2:

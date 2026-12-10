@@ -1,6 +1,6 @@
 # overlayfs-pipeline
 
-A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. The bwrap launcher mounts that folder at the project's configured path and runs the agent's command there.
+A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. `deploy/workspace.py` attaches such folders to native bubblewrap containers as named volumes and runs the container as the caller.
 
 The service does not build, verify or publish commits. Run ordinary build commands in the workspace and let Git run the project's own commit hooks.
 
@@ -10,7 +10,7 @@ A shared read-only source tree with a private writable layer for each workspace.
 
 ## Quick start
 
-The [Hello workspace example](examples/hello/README.md) contains a real project file, a small buildable program and a repository-owned `pre-commit` hook. It shows how to register the project, open it in bwrap, commit a change and reopen the same workspace. The example does not require a Git remote.
+The [Hello workspace example](examples/hello/README.md) shows two containers editing the same file independently and exchanging commits through a disposable local Git remote. The [two-volume example](examples/hello-two-volumes/README.md) also verifies reuse of a shared compiler cache. See the [target Workspace specification](WORKSPACE-SPEC.md) for the intended interface.
 
 ## Project file reference
 
@@ -22,22 +22,33 @@ project: example-hello
 path: /dev/shm/pipeline-example-hello/workspace
 folder:
   build_dirs: [build]
-sandbox:
-  network: false
 ```
 
-`path` is the workspace's absolute path **inside bwrap**, below a prefix in the service's `project_paths`. `build-snapshotter up -f overlayfs-pipeline.yml --source .` imports source from a Git checkout; it does not run project build commands. Unknown keys, including the retired `landing:` section, are errors.
+`path` is the service-side build path of the project's source snapshot, below a prefix in the service's `project_paths`. `build-snapshotter up -f overlayfs-pipeline.yml --source .` imports source from a Git checkout; it does not run project build commands. Unknown keys, including the retired `landing:` and `sandbox:` sections, are errors.
+
+## Workspace containers over named volumes
+
+`deploy/workspace.py` (bubblewrap 54d7fe3a6ca9 or later: `parse_config`, `spawn_config`):
+
+```
+workspace.py volume create NAME DIRECTORY   # HEAD of the Git checkout becomes volume NAME
+workspace.py up -f FILE --name NAME         # start container NAME
+workspace.py down NAME                      # stop it; its uppers are kept
+workspace.py ps
+```
+
+A volume is a project of the service; `volume create` imports it with `up --source` (no project code runs) at the build path `<volume root>/NAME`, where the root (`--volume-root` or `$WORKSPACE_VOLUME_ROOT`) must lie under the service's `project_paths`. FILE is a native bubblewrap configuration plus `volumes: [{name, target}]`; `volumes` is removed and the rest goes to `bwrap.parse_config` unchanged; the volume binds are appended after the native options. Each attachment is a private, persistent upper (a folder owned by the caller) per caller, container and volume; containers never share a writable layer, and the next `up` of the same name reattaches the same uppers. The container runs with the caller's credentials in the caller's systemd user manager (`overlayfs-workspace-NAME.service`), never as the service user. `up` reserves the container's record and its folders and leases them before the sandbox starts, and undoes a failed start; `down` waits for the unit to exit before it drops the leases. Acceptance: `tests/workspace_acceptance.py`.
 
 ## Architecture
 
 - `build-snapshotter daemon` runs under its own system user. Clients connect through its group-restricted control socket; the store and state belong to the service.
-- The fuse-overlayfs fork mounts a writable folder over shared source layers. The launcher requests the folder and takes a lease for the duration of the sandbox. The service refuses to release a leased folder, and the idle reaper keeps it.
-- `deploy/agent_sandbox.py` calls `bwrap.spawn()` with the folder's mount, read-only system directories and a private, size-limited `/tmp`. It does not mount the control socket or the owner's home. Network access is off by default. See the [launcher reference](skills/overlayfs-pipeline/SKILL.md#agent-sandbox-launcher-deployagent_sandboxpy) for the options.
-- The folder's restricted agent socket is separate from the control socket. It supports workspace operations such as syncing Git objects to the service for recovery; it is not a Git remote.
+- The fuse-overlayfs fork mounts a writable folder over shared source layers. `workspace.py up` creates the folder and leases it on the container's unit for as long as the container runs. The service refuses to release a leased folder, and the idle reaper keeps it.
+- `deploy/workspace.py` runs the container with the caller's credentials in the caller's systemd user manager through `bwrap.spawn_config()`; its native options decide mounts, `/tmp` and network, and the folder mounts are bound at their targets. See the [workspace reference](skills/overlayfs-pipeline/SKILL.md#workspace-containers-deployworkspacepy).
+- The folder's restricted agent socket is separate from the control socket. It supports workspace operations such as syncing Git objects to the service for recovery; it is not a Git remote. Workspace containers do not bind it.
 
 ## Install
 
-Linux with user namespaces and FUSE, Go (see `go.mod`), Git and Python 3 are required. Building the fuse-overlayfs fork requires Rust. The sandbox launcher also needs the bwrap Python module. See [system service setup](skills/overlayfs-pipeline/SKILL.md#system-service-daemon) and [release installation](skills/overlayfs-pipeline/SKILL.md#deploying).
+Linux with user namespaces and FUSE, Go (see `go.mod`), Git and Python 3 are required. Building the fuse-overlayfs fork requires Rust. Workspace containers also need the bwrap Python module (bubblewrap 54d7fe3a6ca9 or later) and a systemd user manager. See [system service setup](skills/overlayfs-pipeline/SKILL.md#system-service-daemon) and [release installation](skills/overlayfs-pipeline/SKILL.md#deploying).
 
 The installer builds an immutable release from the committed tree. For experimentation use a disposable instance (`deploy/provision.sh -n NAME`) and set `BUILD_SNAPSHOTTER_CONTROL` to **that instance's socket**. Clients need membership in its service group. Do not use the live instance for the example.
 
@@ -60,20 +71,20 @@ Use service commands to release folders and reclaim snapshots; do not remove mou
 ## Development
 
 ```sh
-GO111MODULE=on go build -o OUT/build-snapshotter ./cmd/build-snapshotter
+GO111MODULE=on go build -o OUT/build-snapshotter ./cmd/workspace
 GO111MODULE=on go test -count=1 ./...
 python3 integration_test.py OUT/build-snapshotter -k NAME
 ```
 
-Put `OUT` outside the checkout. The folder acceptance tests use their own disposable service and sockets; see `tests/folder_acceptance.py` and `tests/agent_sandbox_acceptance.py` for fixture arguments.
+Put `OUT` outside the checkout. The folder acceptance tests use their own disposable service and sockets; see `tests/folder_acceptance.py`, `tests/workspace_acceptance.py` and `tests/agent_sandbox_acceptance.py` for fixture arguments.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `cmd/build-snapshotter/` | daemon and snapshot lifecycle |
+| `cmd/workspace/` | daemon and snapshot lifecycle |
 | `worktree.py` | worktree tooling and source layer chains |
-| `deploy/agent_sandbox.py` | bwrap workspace launcher |
+| `deploy/workspace.py` | workspace containers over named volumes |
 | `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
 | `examples/` | runnable project examples |
 | `tests/`, `integration_test.py` | acceptance and integration tests |

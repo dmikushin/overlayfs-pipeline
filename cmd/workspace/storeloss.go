@@ -901,7 +901,7 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 		return err
 	}
 	defer lease.Close()
-	cmd, err := p.seedCmd(ctx, p.state.Epoch, current)
+	cmd, err := p.prepareSourceSnapshotCommand(ctx, p.state.Epoch, current)
 	if err != nil {
 		return err
 	}

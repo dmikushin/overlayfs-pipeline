@@ -1,7 +1,0 @@
-version: 1
-project: example-hello
-path: /dev/shm/pipeline-example-hello/workspace
-folder:
-  build_dirs: [build]
-sandbox:
-  network: false

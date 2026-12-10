@@ -88,7 +88,7 @@ class Env:
 
     def sandbox(self, folder, script, env=(), **kw):
         """Run SCRIPT (sh -c) as the agent in the folder's sandbox, built by the recipe
-        deploy/agent_sandbox.py (S3): the folder's parent and its repository's mount parent bound,
+        tests/agent_sandbox.py (S3): the folder's parent and its repository's mount parent bound,
         config and hooks read-only, the canonical repository at /git-store, /run/agent.sock, the
         client at /opt/agent/bs."""
         spec = os.path.join(self.home, "folder-%s.json" % folder["id"])
@@ -115,7 +115,7 @@ class Env:
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.abspath(__file__)), "folder_sbx.py"),
                   os.path.join(self.bin, "folder_sbx.py"))
-        self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "agent_sandbox.py"),
+        self.root("install", "-m", "0755", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "agent_sandbox.py"),
                   os.path.join(self.bin, "agent_sandbox.py"))
         # The module is bwrap.so in older builds of bubblewrap and _bwrap.so (registered as bwrap._bwrap) in
         # current ones; agent_sandbox.py and folder_sbx.py import either name.
@@ -1425,7 +1425,7 @@ def safepath(a):
               r.get("rc"), r.get("dropped"), r.get("shows_d"), r.get("stderr", "")[-300:]))
     for check_name, tests in (("safepath_undelete_refused", "TestUndelete"), ("safepath_repo_sanitize_refused", "TestSanitize"),
                               ("safepath_submodule_links_refused", "TestLinkSubmodules")):
-        p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "./cmd/build-snapshotter"], cwd=here, capture_output=True, text=True,
+        p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "./cmd/workspace"], cwd=here, capture_output=True, text=True,
                            env=dict(os.environ, GO111MODULE="on"))
         fails = [l.strip() for l in p.stdout.splitlines() if l.startswith("--- FAIL") or "_test.go:" in l]
         check(check_name, p.returncode == 0 and "--- PASS" in p.stdout, "rc=%d %s" % (p.returncode, " | ".join(fails)[:400] or p.stderr[-300:]))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutants of deploy/agent_sandbox.py against tests/agent_sandbox_acceptance.py (slice S6): each
+"""Mutants of tests/agent_sandbox.py against tests/agent_sandbox_acceptance.py (slice S6): each
 mutant removes one element of the launcher, and the check that must catch it has to fail.
 
 usage: agent_sandbox_mutants.py --work DIR [--only NAME]... -- ACCEPTANCE-ARGS...
@@ -23,10 +23,10 @@ MUTANTS = {
     "no_lease_acquire": ("        lease.acquire()\n", "", "s6_second_launcher_refused"),
     "no_lease_renewal": ("        if idle > 0:\n            self.renewer", "        if False:\n            self.renewer", "s6b_launcher_renews"),
     "network_shared": ("    o.unshare(bwrap.UNSHARE_NET)\n", "", "s6_network_default_loopback_only"),
-    "pasta_maps_gateway": ('"--no-map-gw", ', "", "s6_network_allowed_by_project"),
+    "pasta_maps_gateway": ('"--no-map-gw", ', "", "s6_network_allowed_by_flag"),
     "no_pasta": ("        if gate is not None:\n            gate.open()\n",
                  "        if gate is not None:\n            os.close(gate.info_w); os.close(gate.block_r); os.write(gate.block_w, b'x')\n",
-                 "s6_network_allowed_by_project"),
+                 "s6_network_allowed_by_flag"),
     "no_clearenv": ("    o.clearenv()\n", "", "s6_recipe_properties"),
     "tmp_unbounded": ("    o.next_size(tmp_size)\n", "", "s6_recipe_properties"),
     "userns_allowed": ("    o.disable_userns()\n", "", "s6_recipe_properties"),
@@ -57,7 +57,7 @@ def main():
         shutil.rmtree(d, ignore_errors=True)
         for sub in ("tests", "deploy"):
             shutil.copytree(os.path.join(ROOT, sub), os.path.join(d, sub))
-        path = os.path.join(d, "deploy", "agent_sandbox.py")
+        path = os.path.join(d, "tests", "agent_sandbox.py")
         src = open(path).read()
         if src.count(old) != 1:
             print("BROKEN %s: the text to mutate occurs %d times" % (name, src.count(old)), flush=True)

@@ -1,6 +1,0 @@
-#!/bin/sh
-set -eu
-printf '%s\n' 'hello: checking the CMake project before commit'
-cmake -S . -B build -G Ninja
-cmake --build build
-ctest --test-dir build --output-on-failure

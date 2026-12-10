@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Acceptance of slice S3 of design/one-folder.md: the folder's own repository and its agent channel,
-everything run from inside the sandbox deploy/agent_sandbox.py builds.
+everything run from inside the sandbox tests/agent_sandbox.py builds.
 
 usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|submodule] [--keep]
 

@@ -1,0 +1,37 @@
+volumes:
+  - name: hello-src
+    target: /work/src
+  - name: hello-ccache
+    target: /work/ccache
+options:
+  - unshare-all: []
+  - new-session: []
+  - die-with-parent: []
+  - clearenv: []
+  - setenv: [PATH, /usr/bin]
+  - setenv: [HOME, /tmp]
+  - ro-bind: [/usr, /usr]
+  - symlink: [usr/bin, /bin]
+  - symlink: [usr/lib, /lib]
+  - symlink: [usr/lib, /lib64]
+  - ro-bind: [/etc, /etc]
+  - proc: [/proc]
+  - dev: [/dev]
+  - size: ['67108864']
+  - tmpfs: [/tmp]
+  - chdir: [/work/src]
+command:
+  - /usr/bin/sh
+  - -ec
+  - |
+    demo_build() {
+      export CCACHE_DIR=/work/ccache
+      cmake -S /work/src -B /tmp/build -G Ninja -DCMAKE_C_COMPILER_LAUNCHER=ccache >/dev/null
+      cmake --build /tmp/build >/dev/null
+      /tmp/build/hello
+      for unit in hello unchanged; do
+        CCACHE_STATSLOG="/tmp/build/$unit.ccache.log" ccache --print-log-stats > "/exchange/$EXAMPLE_ROLE.$unit.stats"
+      done
+    }
+    . /exchange/payload.sh
+    demo_run

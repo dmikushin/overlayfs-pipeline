@@ -4650,7 +4650,7 @@ def engine_has_no_project_identifiers(tmp):
     found = deny_hits(sources)
     assert not found, found
     print(f'PASS: no project identifier ({", ".join(DENY)}) in {len(sources)} engine sources and documents', flush=True)
-    # Negative control: a Go file outside cmd/build-snapshotter/ naming a build system is caught.
+    # Negative control: a Go file outside cmd/workspace/ naming a build system is caught.
     probe = Path(tmp) / 'probe.go'
     probe.write_text('package main // cmake ccache\n')
     hit = deny_hits([probe])
@@ -4659,11 +4659,11 @@ def engine_has_no_project_identifiers(tmp):
 
 
 # The repository's root: what belongs there and what a reader finds first.
-# Go sources live under cmd/build-snapshotter/ only; a *.go file anywhere else
+# Go sources live under cmd/workspace/ only; a *.go file anywhere else
 # (the root included) is a layout violation.
-ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
+ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'WORKSPACE-SPEC.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
                 'worktree.py', 'worktree_holders.py', 'folder_rechain.py', 'folder_safepath.py', 'folder_gitstate.py', 'folder_adopt.py', 'deploy', 'skills', 'tests', 'third_party'}
-GO_PACKAGE_DIR = 'cmd/build-snapshotter'  # the only directory allowed to hold Go sources
+GO_PACKAGE_DIR = 'cmd/workspace'  # the only directory allowed to hold Go sources
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
@@ -4934,7 +4934,7 @@ def r4_store_verifies(f):
 
 @scenario
 def review_r4_project_kill_points(tmp):
-    """R4: up (new project and existing), claim, createCanonical, down and its release killed at each exported point end,
+    """R4: up (new project and existing), claim, createVolumeSourceRepository, down and its release killed at each exported point end,
     after a daemon restart and one round, in one terminal state: a new project rolled back (name free, up works again);
     an existing one with its train flag agreeing with its record; a killed down's release finished."""
     # The exported daemon-project family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).

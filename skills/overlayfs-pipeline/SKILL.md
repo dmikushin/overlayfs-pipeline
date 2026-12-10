@@ -1,11 +1,11 @@
 ---
 name: overlayfs-pipeline
-description: Develop and operate OverlayFS workspaces for Git projects, including bwrap launch, workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
+description: Develop and operate OverlayFS workspaces for Git projects, including workspace containers over named volumes, workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
 ---
 
 # OverlayFS pipeline
 
-`build-snapshotter daemon` supplies copy-on-write workspaces for projects declared by `overlayfs-pipeline.yml`. The bwrap launcher opens a folder at the top-level `path:`. Git runs the project's own commit hooks; the service neither verifies nor publishes Git commits.
+`build-snapshotter daemon` supplies copy-on-write workspaces for projects declared by `overlayfs-pipeline.yml`. `deploy/workspace.py` runs native bubblewrap containers whose named volumes are those projects, each attachment a private folder. Git runs the project's own commit hooks; the service neither verifies nor publishes Git commits.
 
 `README.md` at the repository root is the overview (architecture, install, quick start, threat model); this document is the operational reference. Before changing lifecycle or publication, read the commit history of the code you change (`git log -S`). Separate independently reproduced defects from hypotheses and record evidence against the exact revision.
 
@@ -18,7 +18,7 @@ description: Develop and operate OverlayFS workspaces for Git projects, includin
 ## Build and test
 
 ```sh
-GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter ./cmd/build-snapshotter   # OUT: any directory outside the checkout; test build for integration_test.py; install.sh builds the release without hooks
+GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter ./cmd/workspace   # OUT: any directory outside the checkout; test build for integration_test.py; install.sh builds the release without hooks
 GO111MODULE=on go test -count=1 ./...                                                                # unit: mountinfo, dqblk, config nesting, lease retry
 python3 integration_test.py OUT/build-snapshotter                     # every scenario: compose_* project files, review_* landing-side review regressions (review_w1 needs sudo for an /opt/overlayfs-pipeline-selftest-* prefix), worktree_* and review2_*..review5_* worktree mode with real FUSE mounts; about 10 min
 python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
@@ -33,7 +33,7 @@ python3 tests/import_measure.py SOURCE_REPO BINARY                     # one rea
 python3 tests/ensure_measure.py SOURCE_REPO BASES_FILE                  # the serial base phase of an import (chains of the planned bases, newest first), disposable
 ```
 
-The worktree scenarios need the fork's fuse-overlayfs (`$WT_TEST_FUSE`; the default, the build for the submodule commit HEAD records, is `SCRATCH/fuse-build/fuse-overlayfs-<commit>` (`tests/scratch_paths.py`, where SCRATCH is `$OVERLAYFS_PIPELINE_SCRATCH`, default `CHECKOUT/.scratch`; `python3 tests/scratch_paths.py` prints the defaults); built by `deploy/build-fuse-overlayfs.sh SCRATCH/fuse-build`; `tests/fuse_overlayfs_regress.py BINARY` must pass 24/24) and copy `tests/legacy_wt.py` (the predecessor tool `wt`, unchanged) as the old-style fixture. Each scenario runs its own `serve` in a private `/dev/shm/bs-*` directory (real files, no symlinks) and removes it; `quota_reading` additionally uses a temporary directory under `$BS_DISK_TMP` (default SCRATCH) to check a filesystem without quota accounting. The maintenance scripts (`deploy/selftest-isolation.sh`, `tests/selftest-worktree-crossuid.sh`, `tests/worktree_stress.py`, `tests/import_measure.py`, `deploy/negative-controls.py`) take their host paths from SCRATCH too; `cmd/build-snapshotter/host_paths_test.go` refuses a host's home directory in the code of tracked files. `--containerd` adds the proxy-plugin check; containerd usually cannot start as an unprivileged user, so it is skipped by default. Every safety mechanism needs a negative control: remove the mechanism and show the matching scenario fails.
+The worktree scenarios need the fork's fuse-overlayfs (`$WT_TEST_FUSE`; the default, the build for the submodule commit HEAD records, is `SCRATCH/fuse-build/fuse-overlayfs-<commit>` (`tests/scratch_paths.py`, where SCRATCH is `$OVERLAYFS_PIPELINE_SCRATCH`, default `CHECKOUT/.scratch`; `python3 tests/scratch_paths.py` prints the defaults); built by `deploy/build-fuse-overlayfs.sh SCRATCH/fuse-build`; `tests/fuse_overlayfs_regress.py BINARY` must pass 24/24) and copy `tests/legacy_wt.py` (the predecessor tool `wt`, unchanged) as the old-style fixture. Each scenario runs its own `serve` in a private `/dev/shm/bs-*` directory (real files, no symlinks) and removes it; `quota_reading` additionally uses a temporary directory under `$BS_DISK_TMP` (default SCRATCH) to check a filesystem without quota accounting. The maintenance scripts (`deploy/selftest-isolation.sh`, `tests/selftest-worktree-crossuid.sh`, `tests/worktree_stress.py`, `tests/import_measure.py`, `deploy/negative-controls.py`) take their host paths from SCRATCH too; `cmd/workspace/host_paths_test.go` refuses a host's home directory in the code of tracked files. `--containerd` adds the proxy-plugin check; containerd usually cannot start as an unprivileged user, so it is skipped by default. Every safety mechanism needs a negative control: remove the mechanism and show the matching scenario fails.
 
 ## Configuration
 
@@ -65,13 +65,13 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 | `pin NAME -- cmd` | Keep NAME (existing or not yet committed) from sweep/remove while cmd runs. |
 | `pause -reason TEXT` / `resume` | Operator stop for admissions; maintenance still works. |
 | `check-quota-mount PATH` | The B9 precondition `provision.sh` and the unit's `ExecStartPre` run: exit 0 when the filesystem holding PATH is mounted with `usrquota`; otherwise exit 1 printing the `/etc/fstab` line with `usrquota` added (without it `setquota` fails and every build would be refused with 75). |
-| (snapshot jobs) | The mount worker uses util-linux `nsenter` on the host. The workspace launcher is separate and runs agent commands with bwrap. |
+| (snapshot jobs) | The mount worker uses util-linux `nsenter` on the host. Workspace containers are separate: deploy/workspace.py runs them as the caller. |
 | `daemon` | The service (below): runs `serve` in process, serves clients on the config's `control` socket, runs client requests as itself, and maintains the worktree chains. |
 | `up [-f FILE] [--source REPO]` | Register or update a workspace project. The client sends its configuration and, with `--source`, the Git objects for the source checkout's HEAD. For an existing project, `up --source` accepts only a fast-forward of the service's source ref. The service prepares a source-only snapshot; it does not run project build commands or commit hooks. |
 | `down -project P` / `down -project P -purge` | Stop the project; `up` brings it back. The operator-only `-purge` removes the project's stored data and refuses while the project still has folders. |
 | `ps`, `config [PROJECT]`, `logs [PROJECT]` | One line per project (state, epoch, published OID, generation, queue depth); the stored file; the project's last 200 audit records. |
 | `explain [-full-argv] REQUEST\|COMMIT\|TRAIN:TICKET`, `logs [-full-argv] REQUEST` | What happened to one request (who, when, command, phase, outcome, cause; for a landing ticket, candidate, base, snapshot, kept verify output; a client that left: `client_gone`), or one line per request that carried a commit or a ticket; every audit record of one request plus its transcript (what its client was shown on stderr; an `exec` command's own output goes to the client and is not retained), uncapped. Command lines show only command, project and argument count; `-full-argv` shows them (each argument cut at 200 bytes on a UTF-8 boundary) and is itself recorded (`event=full_argv`). The group-readable audit log (0640) holds a command line only as `{command, project, args: count, commits, ref}`; the full list is in `<log>-argv.jsonl` next to it (0600, the service's only, same rotation), which `-full-argv` reads. The engine does not echo arguments (the adapter logs only their count); as defense in depth every positional `exec` argument of 4 bytes or more that is not a flag and not the project's name is replaced by `<arg#N>` in the free-text fields of decoded records (`msg`, `error`, `line`, `verify_last_line`, ...) and in non-engine lines of the transcript; the engine's own fields (component, op, project, snapshot, ticket) are never rewritten (1-3 byte arguments are kept, they would mangle every line); a `land`'s positionals (commit id, targets) are not redacted. Engine messages quote a client string only up to 64 bytes. **argv is not a place for secrets**: it is visible in the process list to every uid on the host, and the engine cannot scrub a secret that a build tool prints itself; pass secrets in a file. History at the config's `previous_log_file` (set by provision.sh when it moved the log out of `private/`) is read too. Every request prints `build-snapshotter: request ID` first, and every refusal carries the ID. |
-| `folder create --project P --name NAME`, `folder ls --json`, `folder release NAME` | Create, list and release workspaces. The launcher normally creates or reopens the workspace for you. A live lease prevents release. |
+| `folder create --project P --name NAME`, `folder ls --json`, `folder release NAME` | Create, list and release workspaces. `workspace.py up` creates or reattaches the folders of a container. A live lease prevents release. |
 | `project -project P` | Print the canonical repository and the published ref (for clients that fetch it). |
 | `worktree CMD ...` | Worktree mode, run as the caller, never through the daemon (below). |
 | `wtchain -project P -op OP` | Its service side: `info ensure register unregister list gc verify` through the socket (gc as a plan); `extend compact gc -apply` are the daemon's and operators'. |
@@ -79,7 +79,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 47 in the daemon's config, 18 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 47 in the daemon's config, 17 in the project file, 25 in a client's environment. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -157,7 +157,6 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `worktree.shadow_worktree_max_bytes` | absent: 256 MiB | Caps one worktree's engine state (its changes and index); a larger shadow is refused whole, never truncated. |
 | `worktree.discard_hours` | absent: 24 (`0`: kept until removed by hand) | How long `worktree remove --discard` keeps the upper and its trash parked under `<uppers>/.discarded`; `worktree undelete NAME --discarded` restores it meanwhile. The parked upper of an adopted worktree (`<uppers>/.adopted/<name>` and its marker) expires after the same time. |
 | `folder` | absent: folders take the defaults of the `folder:` section below | Bounds the project's agent folders (`max_upper_bytes`, `trash_max_bytes`, `build_dirs`, `ignored_work`, ...; see "Agent folders"). |
-| `sandbox` | absent: `network: false` | The agent sandbox's policy (deploy/agent_sandbox.py): `network: true` gives the agent's sandbox outbound access through pasta; otherwise loopback only (see "Agent sandbox launcher"). |
 | `restart` | absent: `unless-stopped` | `unless-stopped`: after a store loss the daemon restores a project that is up; `no`: it does not. |
 
 #### Caller environment keys
@@ -217,11 +216,11 @@ worktree:                           # optional; needs config worktree_layers
   quota: 32G                        # optional: bytes of the project's lower layers (ensure exits 75 above it)
 folder:                             # optional; agent folders (folder.go)
   lease_idle_seconds: 300           # optional: a folder lease not renewed that long is free (default 300; 0: only when its holder exits)
-sandbox:                            # optional; the agent sandbox (deploy/agent_sandbox.py)
-  network: false                    # optional: true gives the agent's sandbox outbound access through pasta (default false: loopback only)
 ```
 
-**Project hooks.** Git invokes the repository's native `pre-commit` hook on `git commit`; the service does not invoke it. See the [Hello workspace example](../../examples/hello/README.md) for a hook that builds and tests the example.
+The `sandbox:` section is retired (an error, like `landing:`): a workspace container takes its network and `/tmp` from its native bubblewrap options.
+
+**Project hooks.** Git invokes the repository's native `pre-commit` hook on `git commit`; the service does not invoke it.
 
 **Submodules.** `up --source` sends the objects for the source commit and its submodules, including nested ones. The service stores submodule objects in bare mirrors under `projects/<p>.modules/` and materializes the tree from those mirrors, without fetching from URLs in `.gitmodules`.
 
@@ -229,7 +228,7 @@ Client streams (the main pack, submodule packs) are read completely into an anon
 
 **Claims.** `up` checks the workspace path and any worktree mountpoint pattern against other projects' claims, under `locks/projects.lock`. Claims are recorded in `projects/<p>.claim`; `down -purge` removes the project's claim.
 
-**What a workspace command sees.** The [agent sandbox launcher](#agent-sandbox-launcher-deployagent_sandboxpy) sets the filesystem and network view. The service's source-materialization job is separate and does not execute project builds.
+**What a workspace command sees.** The container's native bubblewrap options set the filesystem and network view ([Workspace containers](#workspace-containers-deployworkspacepy)). The service's source-materialization job is separate and does not execute project builds.
 
 The imported source ref is `refs/heads/published` in the service's `<p>.git`; it is not a remote publication target. The service names source snapshots `<p>.<epoch>.git-<oid>`. The project record `<p>.json` stores the accepted file, epoch and down flag. `up` and `down` are serialized by `locks/project-<p>.up.lock`. `up` prepares the mount path without following symlinks and holds the snapshot's lease until it records the epoch.
 
@@ -369,29 +368,20 @@ A sandbox that works in a folder holds it through a lease that the service recor
 - A lease is free, and treated as absent, when its holder pid is gone, when the pid was reused (different start time), or when it was not renewed within `folder.lease_idle_seconds` (default 300; 0: no time expiry).
 - Client requests run in their own PID namespace with their own `/proc`, so the daemon reads the processes a `folder` request may ask about (its `-pid` and every recorded holder) in the host's namespace and passes them in `BUILD_SNAPSHOTTER_HOST_PROCS`. A holder in a PID namespace the daemon does not share is refused as not existing.
 
-## Agent sandbox launcher (`deploy/agent_sandbox.py`)
-
-Starts one agent in a bubblewrap sandbox whose working folder comes from the service (design/one-folder.md section 4, S3, S5, S6, A7, C6, C7). It runs as the agent and uses the bwrap Python module (`bwrap.Options` + `spawn`, never `docker_image()`/`interactive()`).
+## Workspace containers (`deploy/workspace.py`)
 
 ```
-python3 deploy/agent_sandbox.py --project P [--name N] [--base REV] [--release] [--project-file FILE] [-- CMD...]
-python3 deploy/agent_sandbox.py --folder FOLDER.json [-- CMD...]
+python3 deploy/workspace.py volume create NAME DIRECTORY
+python3 deploy/workspace.py up -f FILE --name NAME
+python3 deploy/workspace.py down NAME
+python3 deploy/workspace.py ps
 ```
 
-- **The folder.** `--name N` launches folder N again if `folder ls --json` lists it, otherwise `folder create --project P --name N [--base REV] --json` makes it (if that create fails because another launcher created it meanwhile, the launcher lists again). Without `--name`, every launch creates a new folder. `--base` is used only at create; it is resolved in the current directory's repository. `--release` runs `folder release` after the sandbox ends. `--folder` takes a folder JSON the caller already has.
-- **CMD.** Defaults to the agent's login shell, or `/bin/sh` when that shell is `nologin`/`false`. The exit status is CMD's; when the launcher is stopped by SIGTERM or SIGHUP, it is 128 + the signal. SIGINT is left to the job in the sandbox.
-- **Lease.** Before the sandbox starts, the launcher runs `folder lease ID --pid <its pid> --label agent_sandbox@<host> --json` through `--client`; a refusal (another live holder) stops it, naming the holder. A thread renews the lease every third of its `idle_seconds`. On exit, SIGTERM or SIGHUP the launcher terminates the sandbox, waits for it, and runs `folder unlease`. A launcher killed outright leaves a lease whose holder pid is gone, which the service treats as free. There is no launcher-side lock file and no `--lease-dir`.
-- **Inside the sandbox:**
-  - `/usr` and `/etc` read-only.
-  - The folder's parent bound at the project's build path, and the folder's repository mount parent.
-  - `config` and `hooks` read-only.
-  - The canonical repository read-only at `/git-store`.
-  - `/run/agent.sock` (use `bs agent ...`, client at `/opt/agent/bs`).
-  - A tmpfs `/tmp` of `--tmp-size` bytes (default 1 GiB).
-  - The module's forced PID namespace, die-with-supervisor, clearenv (only PATH, HOME=/tmp, the agent socket, `--env K=V`) and `disable_userns`.
-  - A seccomp filter that returns EPERM for `mount`, `umount2`, `pivot_root`, the new mount API, `ptrace`, `process_vm_writev`, `keyctl`, `add_key` and `request_key`. It is supported on x86_64 and aarch64; on any other machine the launcher refuses to start.
-  - Never bound, and refused by `check_plan`: the control socket, `docker.sock`, `/run/user`, `/dev/fuse`, an upper, and `$HOME`.
-- **Network.** The launcher reads `sandbox.network` from the folder API (`sandbox: {network: bool}` in the folder JSON, from the project file `up` accepted). `true` gives the sandbox outbound access: the network namespace is still the sandbox's own, and pasta attaches to it with `--no-map-gw` and no inbound ports, so the host's loopback services stay unreachable, directly and through the gateway. `false` (the default): loopback only. `--project-file FILE` overrides the API's value when the file sets `sandbox.network`.
-- `--print` prints the plan (binds, network mode) as JSON. It takes no lease and starts no sandbox.
+- **Volume.** A project of the service. `volume create` writes `version: 1, project: NAME, path: <root>/NAME` (root: `--volume-root` or `$WORKSPACE_VOLUME_ROOT`, under `project_paths`) and runs `up -f FILE --source DIRECTORY`; the service checks HEAD out into its source snapshot. No project code runs.
+- **Container file.** Native bubblewrap YAML plus `volumes: [{name, target}]`. It is read with YAML's BaseLoader (scalars stay strings, order kept; anchors, aliases, tags and duplicate keys refused); `volumes` is removed and the remainder goes to `bwrap.parse_config` unchanged (bubblewrap 54d7fe3a6ca9 or later). Targets are canonical absolute paths, not `/`, not overlapping. A `command` is required.
+- **Attachments.** One folder per caller uid, container and volume: id `w` + the first 20 hex of sha256(uid, container, volume). Owned by the caller (the daemon's owner check); kept by `down`; reattached by the next `up` of the same name. Two containers never share a writable layer. The folder's mount is bound at the target after the native options.
+- **Lifecycle.** `up` validates the native configuration, takes `NAME.lock`, refuses while the unit runs, writes the record (`$XDG_STATE_HOME/overlayfs-pipeline/workspaces/NAME.json`), creates missing folders, starts `overlayfs-workspace-NAME.service` in the caller's systemd user manager (`systemd-run --user`, Type=exec), leases every folder on the unit's main pid, then releases the bridge (`workspace.py bridge`), which renews the leases, checks it holds them, binds and spawns, and reports ready. Any failure before that: the unit is stopped and waited for, the leases dropped, the folders this attempt created released, the record restored. The bridge gives up when `up` dies before releasing it. `down` stops the unit, waits until it is inactive, then drops any lease left. A sandbox that exits by itself ends the unit; the bridge unleases.
+- **Credentials.** Everything in the container file runs as the caller; nothing of it runs as the service user.
+- **Not available inside a container:** git on the volume (the folder's `.git` names the service's repository, which is not bound), the agent channel (`/run/agent.sock`, `bs agent sync`), `/git-store`, and the launcher's fixed seccomp filter and forbidden-bind check (the native options decide).
 
-Tests: `tests/agent_sandbox_acceptance.py` (`--only unit` needs no service) and `tests/agent_sandbox_mutants.py`.
+Tests: `tests/workspace_acceptance.py`. The folder suites keep a test-only launcher, `tests/agent_sandbox.py`, for the agent channel, repository protections and leases (`tests/agent_sandbox_acceptance.py`, `tests/agent_sandbox_mutants.py`).

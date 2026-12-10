@@ -60,8 +60,6 @@ type projectFile struct {
 	Worktree *worktreeSpec `yaml:"worktree"`
 	// Folder bounds the project's agent folders (folder.go).
 	Folder *folderSpec `yaml:"folder"`
-	// Sandbox: the agent sandbox's policy (deploy/agent_sandbox.py, A7).
-	Sandbox *sandboxSpec `yaml:"sandbox"`
 	// Restart is the restart policy (as compose's restart:): unless-stopped
 	// (default) or no; see storeloss.go.
 	Restart string `yaml:"restart"`
@@ -147,19 +145,6 @@ type folderSpec struct {
 	// (folder_lease.go); absent: defaultLeaseIdleSeconds; 0: never expires
 	// by time (only when its holder exits).
 	LeaseIdleSeconds *float64 `yaml:"lease_idle_seconds"`
-}
-
-// sandboxSpec: sandbox.network: the sandbox gets outbound network access
-// (default false: loopback only).
-type sandboxSpec struct {
-	Network bool `yaml:"network"`
-}
-
-// folderSandboxNetwork: the folder project's sandbox.network (false when the
-// project cannot be loaded).
-func folderSandboxNetwork(cfg *Config, r *folderRecord) bool {
-	p, err := loadProject(cfg, r.Project)
-	return err == nil && p.file.Sandbox != nil && p.file.Sandbox.Network
 }
 
 // folderIdleReapHours: the project's folder.idle_reap_hours, default 24.
@@ -450,12 +435,12 @@ dirty=$(git status --porcelain --ignore-submodules=none)
 test -z "$dirty" || { printf "build-snapshotter: the checkout of %s is not clean:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
 `
 
-// seedCmd materializes TIP's source as the committed snapshot
+// prepareSourceSnapshotCommand materializes TIP's source as the committed snapshot
 // <prefix(epoch)><TIP> (no-op when it exists): `run -commit` of this binary
 // in the build sandbox, the project path, repository and mirrors exposed.
 // Callers (up, the store-loss restore) hold the project's up lock and lease
 // the snapshot until the epoch is recorded.
-func (p *project) seedCmd(ctx context.Context, epoch int, tip string) (*exec.Cmd, error) {
+func (p *project) prepareSourceSnapshotCommand(ctx context.Context, epoch int, tip string) (*exec.Cmd, error) {
 	if p.file.Path == "" {
 		return nil, fmt.Errorf("project %s declares no path", p.name)
 	}

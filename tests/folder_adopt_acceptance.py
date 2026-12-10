@@ -58,7 +58,7 @@ class AdoptEnv(fa.Env):
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
         here = os.path.dirname(os.path.abspath(__file__))
         self.root("install", "-m", "0755", os.path.join(here, "folder_sbx.py"), os.path.join(self.bin, "folder_sbx.py"))
-        self.root("install", "-m", "0755", os.path.join(os.path.dirname(here), "deploy", "agent_sandbox.py"),
+        self.root("install", "-m", "0755", os.path.join(os.path.dirname(here), "tests", "agent_sandbox.py"),
                   os.path.join(self.bin, "agent_sandbox.py"))
         # bwrap.so in older builds of bubblewrap, _bwrap.so in current ones (as folder_acceptance's setup).
         mods = [f for f in ("bwrap.so", "_bwrap.so") if os.path.exists(os.path.join(self.a.bwrap, f))]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance of slice S6 of design/one-folder.md: the launcher deploy/agent_sandbox.py, run as the
+"""Acceptance of slice S6 of design/one-folder.md: the launcher tests/agent_sandbox.py, run as the
 agent with --project/--name, which asks the service for the folder, holds its lease and starts the
 sandbox (bwrap.Options + spawn, seccomp, network policy).
 
@@ -25,7 +25,6 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "deploy"))
 import agent_sandbox as A  # noqa: E402
 import folder_acceptance as fa  # noqa: E402
 from folder_acceptance import AGENT, RUN, check, results  # noqa: E402
@@ -68,14 +67,6 @@ def unit_tests():
     check("unit_seccomp_x32_denied", run_bpf(x86, 0x40000000 | 39, 0xC000003E) == 0x50001, "")
     six = ("mount", "umount2", "pivot_root", "ptrace", "process_vm_writev", "keyctl")
     check("unit_seccomp_brief_six_listed", all(n in A.DENIED for n in six), str(A.DENIED))
-    # The project policy: sandbox.network only.
-    d = os.environ.get("TMPDIR") or "/dev/shm"
-    pf = os.path.join(d, "s6-unit-project.yml")
-    with open(pf, "w") as f:
-        f.write("version: 1\nproject: p\npath: /b/proj\nsandbox:\n  network: true\n")
-    pol = A.project_policy(pf)
-    check("unit_policy_network", pol["network"] is True and A.project_policy(None)["network"] is None, str(pol))
-    os.unlink(pf)
 
 
 # ------------------------------------------------------------------ live
@@ -236,7 +227,6 @@ def main_tests(e, L):
           and all(res.get(n) == "Operation not permitted" for n in ("ptrace", "keyctl", "mount", "umount2", "pivot_root", "process_vm_writev")),
           "sandbox=%s host=%s err=%r" % (res, hres, r.stderr[-300:]))
     check("s6_seccomp_control_on_host", hres.get("ptrace") == "ok" and hres.get("keyctl") == "ok", "host=%s %r" % (hres, host.stderr[-300:]))
-    check("s6b_api_network_default_false", (L.folder("s6a") or {}).get("sandbox") == {"network": False}, str((L.folder("s6a") or {}).get("sandbox")))
     # 6. Network: loopback only by default; the host's loopback services are unreachable either way.
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
@@ -248,17 +238,15 @@ def main_tests(e, L):
     ifs = r.stdout.splitlines()[0].split() if r.stdout else []
     check("s6_network_default_loopback_only", r.returncode == 0 and ifs == ["lo"] and "HOSTLOOP_REACHED" not in r.stdout,
           "ifs=%s out=%r err=%r" % (ifs, r.stdout[-200:], r.stderr[-300:]))
-    pf = os.path.join(e.home, "project-net.yml")
-    e.as_agent("sh", "-c", "cat > " + pf, inp="version: 1\nproject: p\npath: %s\nsandbox:\n  network: true\n" % e.path)
     # pasta maps the gateway's address to the host's loopback unless --no-map-gw: the listener must not
     # be reachable through the gateway either.
     gw = ("python3 -c \"import socket, subprocess\ngw = subprocess.run(['ip', '-4', 'route', 'show', 'default'], capture_output=True, text=True).stdout.split()[2]\n"
           "try:\n socket.create_connection((gw, %d), 2); print('GATEWAY_REACHED_HOST')\nexcept OSError as x: print('GATEWAY', x.errno)\"" % port)
     r = L.run("s6a", probe + "; ip -4 route | grep -c default; " + gw,
-              ("--project-file", pf))
+              ("--network",))
     lines = r.stdout.splitlines()
     ifs = lines[0].split() if lines else []
-    check("s6_network_allowed_by_project", r.returncode == 0 and len(ifs) >= 2 and "HOSTLOOP_REACHED" not in r.stdout
+    check("s6_network_allowed_by_flag", r.returncode == 0 and len(ifs) >= 2 and "HOSTLOOP_REACHED" not in r.stdout
           and "GATEWAY_REACHED_HOST" not in r.stdout and "GATEWAY " in r.stdout
           and len(lines) > 2 and lines[2].strip() != "0", "ifs=%s out=%r err=%r" % (ifs, r.stdout[-300:], r.stderr[-400:]))
     srv.close()
@@ -309,30 +297,19 @@ def main_tests(e, L):
 
 
 def s6b_tests(e, L, probe):
-    """Slice S6b: the service-side lease and sandbox.network in the project file."""
-    # 12. `up` again with sandbox.network: true, a short lease idle time and an idle reap time the
-    #     folders exceed at once (section 18).
+    """Slice S6b: the service-side lease (the project file's sandbox: section is retired: workspace
+    containers take their network from the native bubblewrap options)."""
+    # 12. `up` again with a short lease idle time and an idle reap time the folders exceed at once
+    #     (section 18).
     pf = os.path.join(e.home, "project-s6b.yml")
-    r = e.as_agent("sh", "-c", "cat %s/overlayfs-pipeline.yml > %s && printf '  lease_idle_seconds: 4\n"
-                   "sandbox:\n  network: true\n' >> %s && cd %s && %s up -f %s" % (
+    r = e.as_agent("sh", "-c", "cat %s/overlayfs-pipeline.yml > %s && printf '  lease_idle_seconds: 4\n' >> %s && cd %s && %s up -f %s" % (
                        e.src, pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
-    check("s6b_up_accepts_sandbox_network", r.returncode == 0, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-600:]))
-    bad = e.as_agent("sh", "-c", "cat %s > %s.bad && printf '  bogus: 1\n' >> %s.bad && cd %s && %s up -f %s.bad" % (
+    check("s6b_up_accepts_lease_idle", r.returncode == 0, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-600:]))
+    bad = e.as_agent("sh", "-c", "cat %s > %s.bad && printf 'sandbox:\n  network: true\n' >> %s.bad && cd %s && %s up -f %s.bad" % (
         pf, pf, pf, e.src, os.path.join(e.bin, "bs"), pf), check_rc=False)
-    check("s6b_up_still_rejects_unknown_sandbox_key", bad.returncode != 0 and "bogus" in bad.stderr, "rc=%d err=%r" % (bad.returncode, bad.stderr[-300:]))
-    # 13. The launcher, given no --project-file, takes the policy from the folder API.
+    check("s6b_up_rejects_retired_sandbox_section", bad.returncode != 0 and "sandbox" in bad.stderr, "rc=%d err=%r" % (bad.returncode, bad.stderr[-300:]))
+    # 13. A held folder for sections 14 and 15.
     p = L.start("s6l", "exec sleep 600")
-    f = L.folder("s6l") or {}
-    check("s6b_api_network_true", f.get("sandbox") == {"network": True}, str(f.get("sandbox")))
-    r = L.run("s6a", probe)
-    ifs = r.stdout.splitlines()[0].split() if r.stdout else []
-    check("s6b_network_from_api", r.returncode == 0 and len(ifs) >= 2 and "HOSTLOOP_REACHED" not in r.stdout,
-          "ifs=%s out=%r err=%r" % (ifs, r.stdout[-200:], r.stderr[-300:]))
-    pfoff = os.path.join(e.home, "project-off.yml")
-    e.as_agent("sh", "-c", "printf 'version: 1\nproject: p\nsandbox:\n  network: false\n' > " + pfoff)
-    r = L.run("s6a", probe, ("--project-file", pfoff))
-    ifs = r.stdout.splitlines()[0].split() if r.stdout else []
-    check("s6b_project_file_overrides_api", r.returncode == 0 and ifs == ["lo"], "ifs=%s err=%r" % (ifs, r.stderr[-300:]))
     # 16. The lease API directly: a second holder is refused; a lease not renewed expires after
     #     lease_idle_seconds; another holder may then take it, and unlease by its holder clears it.
     h1 = subprocess.Popen(["sudo", "-n", "-u", AGENT, "sleep", "600"])

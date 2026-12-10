@@ -137,7 +137,7 @@ MUTANTS = {
                                   ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_whitespace"),
     # Amendment N1: without the launcher's post-commit sync a commit stays undelivered (kept as waiting,
     # not as unlanded work).
-    "no_commit_sync": ("deploy/agent_sandbox.py", '"GIT_CONFIG_COUNT": "2",', '"GIT_CONFIG_COUNT": "0",',
+    "no_commit_sync": ("tests/agent_sandbox.py", '"GIT_CONFIG_COUNT": "2",', '"GIT_CONFIG_COUNT": "0",',
                        ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_hooked"),
     # Ruling F8: the jobs' view borrows the client's objects again (as on folder-all4): the owner's rechain of a
     # folder whose commit only the client holds no longer waits for the folder's next request.
@@ -165,8 +165,8 @@ def tree(dest, edits):
     archive = subprocess.run(["git", "-C", HERE, "archive", "HEAD"], check=True, capture_output=True).stdout
     subprocess.run(["tar", "-x", "-C", dest], input=archive, check=True)
     for f, old, new in edits:
-        # Go sources live under cmd/build-snapshotter (slice-layout); mutants name them by file name.
-        path = os.path.join(dest, "cmd", "build-snapshotter", f) if f.endswith(".go") else os.path.join(dest, f)
+        # Go sources live under cmd/workspace (slice-layout); mutants name them by file name.
+        path = os.path.join(dest, "cmd", "workspace", f) if f.endswith(".go") else os.path.join(dest, f)
         text = open(path).read()
         if text.count(old) != 1:
             raise SystemExit("folder_mutants: %r occurs %d times in %s" % (old, text.count(old), f))

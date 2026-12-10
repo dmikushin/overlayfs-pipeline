@@ -83,7 +83,7 @@ func hostPathHits(checkout string) ([]string, error) {
 // from naming one host's scratch directory: the scratch root is
 // $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch.
 func TestNoHostScratchPathInTrackedFiles(t *testing.T) {
-	// The test runs in cmd/build-snapshotter/ (repo_layout keeps Go sources
+	// The test runs in cmd/workspace/ (repo_layout keeps Go sources
 	// there); the checkout is two levels up.
 	checkout, err := filepath.Abs("../..")
 	if err != nil {

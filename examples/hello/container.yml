@@ -1,0 +1,31 @@
+volumes:
+  - name: example-hello
+    target: /work
+options:
+  - unshare-all: []
+  - new-session: []
+  - die-with-parent: []
+  - clearenv: []
+  - setenv: [PATH, /usr/bin]
+  - setenv: [HOME, /tmp]
+  - ro-bind: [/usr, /usr]
+  - symlink: [usr/bin, /bin]
+  - symlink: [usr/lib, /lib]
+  - symlink: [usr/lib, /lib64]
+  - ro-bind: [/etc, /etc]
+  - proc: [/proc]
+  - dev: [/dev]
+  - size: ['67108864']
+  - tmpfs: [/tmp]
+  - chdir: [/work]
+command:
+  - /usr/bin/sh
+  - -ec
+  - |
+    demo_build() {
+      cmake -S . -B /tmp/build -G Ninja >/dev/null
+      cmake --build /tmp/build >/dev/null
+      /tmp/build/hello
+    }
+    . /exchange/payload.sh
+    demo_run
