@@ -1084,9 +1084,9 @@ def review_o7_rollback(tmp):
     def rollback(*args):
         return subprocess.run([install, '--rollback', *args, '--config', p.config, '--unit', 'none', prefix], text=True, capture_output=True)
 
-    # A runs and writes state: the daemon records its state format, a publication moves the head.
+    # A runs and writes state: the daemon records its state format, a build commits a snapshot.
     d = Daemon(p, prefix / 'current' / 'build-snapshotter')
-    good(p.build('echo one > f', '-publish'))
+    good(p.build('echo one > f', '-commit', 'one'))
     head = p.head()
     d.stop()
     assert (p.state / 'format_version').read_text().strip() == '1', list(p.state.iterdir())
@@ -4985,11 +4985,11 @@ def review_r4_project_kill_points(tmp):
 
 @scenario
 def review_r4_store_kill_points(tmp):
-    """R4: the daemon's control socket, sweep, remove, builds, the publication queue and single-file records killed at each
-    exported point end, after a daemon restart and one round, with no ticket, mount point, temporary or stale lease left
-    and a store whose records match its directories."""
+    """R4: the daemon's control socket, sweep, remove, builds and single-file records killed at each exported point end,
+    after a daemon restart and one round, with no mount point, temporary or stale lease left and a store whose records
+    match its directories."""
     # The exported daemon-store family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
-    assert set(kill_points('daemon-store')) == {'transient-close', 'ticket-created', 'ticket-releasing', 'control-removed', 'remove-snapshot-removed', 'prune-lease-removed', 'live-marker-removed', 'atomic-temp:<base>', 'sweep-removed', 'ticket-discarding', 'build-lease-left'}, ('daemon-store', set(kill_points('daemon-store')) ^ {'transient-close', 'ticket-created', 'ticket-releasing', 'control-removed', 'remove-snapshot-removed', 'prune-lease-removed', 'live-marker-removed', 'atomic-temp:<base>', 'sweep-removed', 'ticket-discarding', 'build-lease-left'})
+    assert set(kill_points('daemon-store')) == {'transient-close', 'control-removed', 'remove-snapshot-removed', 'prune-lease-removed', 'atomic-temp:<base>', 'sweep-removed', 'build-lease-left'}, ('daemon-store', set(kill_points('daemon-store')) ^ {'transient-close', 'control-removed', 'remove-snapshot-removed', 'prune-lease-removed', 'atomic-temp:<base>', 'sweep-removed', 'build-lease-left'})
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
     env, reached = r4_once(f, 'control-removed')
     f.d.stop()
@@ -5011,32 +5011,20 @@ def review_r4_store_kill_points(tmp):
     r4_store_verifies(f)
     print('PASS: remove killed after the snapshot went: removed; the store verifies', flush=True)
 
-    queue = f.p.state / 'locks' / 'publication.queue'
-    tickets = lambda: sorted(queue.glob('*.ticket')) if queue.is_dir() else []
-    for point in ('ticket-created', 'ticket-releasing', 'atomic-temp:next', 'atomic-temp:admissions', 'build-lease-left'):
-        r4_cli(f, point, 'run', '-publish', '--', 'true')
+    for n, point in enumerate(('atomic-temp:admissions', 'build-lease-left')):
+        r4_cli(f, point, 'run', '-commit', f'k{n}', '--', 'true')
         r4_backdate_temps(f, f.p.state)
         old = time.time() - 120
         for lease in (f.p.state / 'leases').glob('*.lease'):
             os.utime(lease, (old, old))
         r4_restart(f)
         mnt = f.p.state / 'mnt'
-        wait_for(lambda: not tickets() and not r4_temps(f.p.state) and not (mnt.is_dir() and any(mnt.iterdir())),
-                 f'{point}: left {tickets()} {r4_temps(f.p.state)} {list(mnt.iterdir()) if mnt.is_dir() else []}', 10)
+        wait_for(lambda: not r4_temps(f.p.state) and not (mnt.is_dir() and any(mnt.iterdir())),
+                 f'{point}: left {r4_temps(f.p.state)} {list(mnt.iterdir()) if mnt.is_dir() else []}', 10)
         wait_for(lambda: not [l for l in (f.p.state / 'leases').glob('build-*')], f'{point}: build lease left', 10)
-        good(f.p.build('true', '-publish'))
+        good(f.p.build('true', '-commit', f'k{n}b'))
         r4_store_verifies(f)
-        print(f'PASS: run -publish killed at {point}: no ticket, temporary, mount point or lease left; a publication works', flush=True)
-    # A dead ticket, and the daemon itself killed while its round discards it.
-    r4_cli(f, 'ticket-created', 'run', '-publish', '--', 'true')
-    assert tickets()
-    env, reached = r4_once(f, 'ticket-discarding')
-    f.d.stop()
-    proc = subprocess.run([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, **env), capture_output=True, text=True)
-    assert proc.returncode == -9 and reached(), proc.stderr[-300:]
-    restart_daemon(f)
-    wait_for(lambda: not tickets(), f'ticket-discarding: {tickets()}', 10)
-    print('PASS: the round killed while discarding a dead ticket: the next start discards it', flush=True)
+        print(f'PASS: run -commit killed at {point}: no temporary, mount point or lease left; a build works', flush=True)
     f.d.stop()
     env, reached = r4_once(f, 'atomic-temp:p.json')
     proc = subprocess.Popen([f.bs, 'daemon', '-config', f.p.config], env=dict(os.environ, **env), stderr=subprocess.DEVNULL)
@@ -5048,7 +5036,8 @@ def review_r4_store_kill_points(tmp):
     json.loads((f.p.state / 'runtime' / 'p.json').read_text())
     print('PASS: the daemon killed writing a runtime record: the temporary is swept, the record parses', flush=True)
     good(f.p.build('true', '-commit', 'z'))
-    for point, args in (('atomic-temp:head', ('run', '-publish', '--', 'true')),
+    good(f.p.cli('archive', '-o', str(f.tmp / 'z0.tar'), 'z'))
+    for point, args in (('atomic-temp:head', ('restore', '-i', str(f.tmp / 'z0.tar'), '-head', 'zh')),
                         ('atomic-temp:maintenance.stamp', ('sweep', '-apply')),
                         ('transient-close', ('archive', '-o', str(f.tmp / 'z.tar'), 'z'))):
         r4_cli(f, point, *args)
@@ -5070,13 +5059,6 @@ def review_r4_store_kill_points(tmp):
     assert not stale.exists()
     r4_store_verifies(f)
     print('PASS: sweep killed after pruning a lease: pruned; the store verifies', flush=True)
-    live = f.projects / 'p.live'
-    live.mkdir(exist_ok=True)
-    (live / 'landing-dead').write_text(f.main() + '\n')
-    r4_cli(f, 'live-marker-removed', 'sweep', '-apply')
-    r4_restart(f)
-    assert not (live / 'landing-dead').exists()
-    print('PASS: pin collection killed after dropping a dead landing marker: dropped', flush=True)
     f.d.stop()
 
 @scenario

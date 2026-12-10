@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"bytes"
 	"fmt"
 	"go/ast"
@@ -121,8 +122,8 @@ func TestInterpretQuota(t *testing.T) {
 func validConfig() Config {
 	return Config{Root: "/p/backend", Socket: "/p/run/s.sock", State: "/p/state", View: "/p/view", LogFile: "/p/log/audit.jsonl",
 		LogMaxBytes: 4096, LogKeep: 1, CheckpointDepth: 2, UserQuota: "off", MaintenanceEvery: 1,
-		LockTimeoutSeconds: 1, LockWaitSeconds: 1, PublicationQueueMax: 1, CleanupTimeoutSeconds: 1,
-		MaxClients: 1, RequestTimeoutSeconds: 1, ReapIntervalSeconds: 1, SweepTimeoutSeconds: 1, RestoreTimeoutSeconds: 1, MaxAttempts: 1, ModulePinRetentionSeconds: 1, Control: "/run/c/control.sock"}
+		LockTimeoutSeconds: 1, LockWaitSeconds: 1, CleanupTimeoutSeconds: 1,
+		MaxClients: 1, RequestTimeoutSeconds: 1, ReapIntervalSeconds: 1, SweepTimeoutSeconds: 1, RestoreTimeoutSeconds: 1, ModulePinRetentionSeconds: 1, Control: "/run/c/control.sock"}
 }
 
 func TestValidateNesting(t *testing.T) {
@@ -878,5 +879,29 @@ func TestAsyncWriterLineBoundOutputOrder(t *testing.T) {
 		if cut != 2 {
 			t.Fatalf("write size %d: %d cut lines kept as decisive, want 2", size, cut)
 		}
+	}
+}
+
+// The previous release wrote publication_queue_max, speculation_depth and
+// max_attempts (the live config carries all three): they still load and are
+// ignored; any other unknown key is still refused.
+func TestRetiredConfigKeysLoad(t *testing.T) {
+	cfg := validConfig()
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"publication_queue_max", "speculation_depth", "max_attempts"} {
+		if strings.Contains(string(data), key) {
+			t.Fatalf("a new config still writes %s: %s", key, data)
+		}
+	}
+	old := strings.TrimSuffix(string(data), "}") + `,"publication_queue_max":32,"speculation_depth":8,"max_attempts":32}`
+	if _, err := parseConfig("old.json", []byte(old)); err != nil {
+		t.Fatalf("a config of the previous release is refused: %v", err)
+	}
+	unknown := strings.TrimSuffix(string(data), "}") + `,"no_such_key":1}`
+	if _, err := parseConfig("bad.json", []byte(unknown)); err == nil {
+		t.Fatal("an unknown key was accepted")
 	}
 }

@@ -192,7 +192,7 @@ func TestRuntimeGateHungProjectLoad(t *testing.T) {
 func TestStatusHungReadGroups(t *testing.T) {
 	groups := map[string][]string{
 		"state":     {"daemon_pid", "head", "paused", "admissions_counter", "last_sweep", "discarded_bytes", "space", "audit_records_dropped"},
-		"dirs":      {"backend_dirs", "leases_held", "lease_files", "publication_queue_depth"},
+		"dirs":      {"backend_dirs", "leases_held", "lease_files"},
 		"projects":  {"stale_registrations", "owner_passes", "reserves", "repos_without_fsync"},
 		"breakdown": {"space_breakdown"},
 		"quota":     {"quota"},

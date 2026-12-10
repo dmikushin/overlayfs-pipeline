@@ -93,13 +93,9 @@ func journalPoints() []journalPoint {
 	add("daemon-store", envKill, []string{"gc.go:sweep"}, "sweep-removed")
 	add("daemon-store", envKill, []string{"gc.go:pruneLeases"}, "prune-lease-removed")
 	add("daemon-store", envKill, []string{"gc.go:safeRemove"}, "remove-snapshot-removed")
-	add("daemon-store", envKill, []string{"modules.go:liveCommits"}, "live-marker-removed")
 	add("daemon-store", envKill, []string{"ops.go:writeAtomic", "reserve.go:writeReserved"}, "atomic-temp:<base>")
 	add("daemon-store", envKill, []string{"publication.go:runBuild"}, "build-lease-left")
 	add("daemon-store", envKill, []string{"publication.go:close"}, "transient-close")
-	add("daemon-store", envKill, []string{"reservation.go:enqueue"}, "ticket-created")
-	add("daemon-store", envKill, []string{"reservation.go:release"}, "ticket-releasing")
-	add("daemon-store", envKill, []string{"reservation.go:scan"}, "ticket-discarding")
 	add("daemon-pins", envKill, []string{"modules.go:receiveModules"}, "modules-ref-created")
 	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
@@ -136,7 +132,7 @@ func journalPoints() []journalPoint {
 	// A verification folder (forkmount.go, design S4): a build killed at
 	// each point leaves no daemon and no mount (they die with its PID
 	// namespace); the active snapshot goes by the next sweep once the build's
-	// lease is free; the train releases the landing's ticket.
+	// lease is free.
 	add("verify-folder", envKill, []string{"publication.go:runBuild"}, "vfolder-prepared", "vfolder-ran", "vfolder-committed")
 	add("verify-folder", envKill, []string{"forkmount.go:mount"}, "vfolder-mounted")
 	// Slice discard: `worktree remove --discard` parks the upper under

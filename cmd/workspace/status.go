@@ -52,7 +52,7 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 	}{
 		{"state", &st, []string{"daemon_pid", "head", "paused", "admissions_counter", "admissions_counter_valid", "last_sweep",
 			"discarded_bytes", "discarded_records", "space", "audit_records_dropped"}},
-		{"dirs", &dirs, []string{"backend_dirs", "leases_held", "lease_files", "publication_queue_depth"}},
+		{"dirs", &dirs, []string{"backend_dirs", "leases_held", "lease_files"}},
 		{"projects", &projects, []string{"stale_registrations", "owner_passes", "reserves", "repos_without_fsync"}},
 		{"breakdown", &space, []string{"space_breakdown"}},
 		{"quota", &quota, []string{"quota"}},
@@ -143,9 +143,6 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		facts["leases_held"] = strings.Join(dirs.LeasesHeld, ",")
 		if dirs.LeaseFiles != nil {
 			facts["lease_files"] = *dirs.LeaseFiles
-		}
-		if dirs.PublicationDepth != nil {
-			facts["publication_queue_depth"] = *dirs.PublicationDepth
 		}
 	}
 	if ok["projects"] {
@@ -288,12 +285,11 @@ func readStatusState(cfg *Config) statusStateFacts {
 }
 
 // statusDirFacts is the fs-read group "dirs": the backend directories, the
-// leases and the queues, read without taking a lock or removing anything.
+// and the leases, read without taking a lock or removing anything.
 type statusDirFacts struct {
-	BackendDirs      *int     `json:"backend_dirs,omitempty"`
-	LeasesHeld       []string `json:"leases_held"`
-	LeaseFiles       *int     `json:"lease_files,omitempty"`
-	PublicationDepth *int     `json:"publication_depth,omitempty"`
+	BackendDirs *int     `json:"backend_dirs,omitempty"`
+	LeasesHeld  []string `json:"leases_held"`
+	LeaseFiles  *int     `json:"lease_files,omitempty"`
 }
 
 // heldReadOnly reports whether someone holds a lock on PATH, opening it
@@ -316,28 +312,6 @@ func heldReadOnly(path string) (bool, error) {
 	return false, nil
 }
 
-// liveTickets counts the held tickets of a queue directory (status's depth:
-// no queue lock, no removal of a dead holder's ticket).
-func liveTickets(dir string) (int, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	live := 0
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".ticket") {
-			continue
-		}
-		if held, err := heldReadOnly(filepath.Join(dir, entry.Name())); err == nil && held {
-			live++
-		}
-	}
-	return live, nil
-}
-
 func readStatusDirs(cfg *Config) statusDirFacts {
 	var d statusDirFacts
 	if dirs, err := os.ReadDir(filepath.Join(cfg.Root, "snapshots")); err == nil {
@@ -353,9 +327,6 @@ func readStatusDirs(cfg *Config) statusDirFacts {
 		slices.Sort(d.LeasesHeld)
 		n := len(entries)
 		d.LeaseFiles = &n
-	}
-	if depth, err := liveTickets(publicationQueue(cfg).dir); err == nil {
-		d.PublicationDepth = &depth
 	}
 	return d
 }

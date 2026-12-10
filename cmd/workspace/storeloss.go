@@ -38,10 +38,9 @@ import (
 // missing): its landing path and cache directories, and the generation of its
 // published tip. That is the container's start, not `up`: no ref moves, the
 // epoch and the project record do not change. With `restart: no` nothing
-// is restored: the project's land and exec refuse with 75 naming the
-// missing part and its time; the service records it (status, logs). No
-// refusal to a client names an operator command. No environment fault reaches the train:
-// no rejection log ever blames a candidate for it.
+// is restored: the project's requests refuse with 75 naming the missing
+// part and its time; the service records it (status, logs). No refusal to
+// a client names an operator command.
 
 func storeIDPath(cfg *Config) string    { return filepath.Join(cfg.Root, ".store-id") }
 func recordedIDPath(cfg *Config) string { return filepath.Join(cfg.State, "store-id") }

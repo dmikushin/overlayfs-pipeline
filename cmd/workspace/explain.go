@@ -3,7 +3,7 @@ package main
 // One request, one id (ENGINE-GOALS I2). The daemon gives every client
 // request an id, passes it to the request's processes in $requestEnv, and
 // every audit record they write carries it next to the writer's own
-// invocation id, pid and (for a landing) the train ticket. The first process
+// invocation id and pid. The first process
 // of the request prints the id to the client and keeps the request's
 // transcript (everything it wrote to the client's stderr) in
 // <log dir>/requests/<id>.log. `explain` and `logs ID` answer from these

@@ -32,7 +32,15 @@
 # Slice train-removal (~/scratch/overlayfs-pipeline/train-removal/REPORT.md, unsigned) removed the rows of
 # journal.go:reconcileTrains and journal.go:sweepRejections (deleted with the landing train), journal.go:finishExistingUp
 # (its only unlink, of the train-*.closed flag, is gone) and narrowed volume_source.go:down to unlink.
-# signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
+# Slice train2 (~/scratch/overlayfs-pipeline/train2/REPORT.md, unsigned) removed the rows of reservation.go:enqueue,
+# reservation.go:release, reservation.go:scan (run -publish and its reservation queue deleted), modules.go:liveCommits
+# (the landing markers it read are no longer written), jobcgroup.go:create (per-request job cgroups of land/exec deleted),
+# and project.go:execCandidate, project.go:sweepExecDirs (functions gone since exec -commit was removed); rewrote the
+# guard of project.go:initBorrowing (it named the missing sweepExecDirs and a test that does not exist) and dropped the
+# sweepExecDirs clause from project.go:receiveObjectsFrom. 201 rows, one per derived function, KINDS equal to the
+# derivation (check_inv.py in the slice directory).
+# Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
+#   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
@@ -90,7 +98,6 @@ identity.go:journalFormat	rename	idempotent:identity.go:journalFormat (the renam
 identity.go:migrateStateTo	overwrite	idempotent:identity.go:migrateStateTo (journalFormat started/done; rerun at daemon start) + journal.go:sweepAtomicTemps
 identity.go:writeDaemonRecord	overwrite	idempotent:journal.go:sweepAtomicTemps
 isolation.go:pivot	overwrite,unlink	idempotent:namespace-private (worker mount namespace; nothing persists)
-jobcgroup.go:create	overwrite	idempotent:kernel-state (cgroup control files rewritten at every job)
 jobcgroup.go:killableByOOM	overwrite	idempotent:kernel-state (own oom_score_adj)
 jobcgroup.go:limitDaemonLeaf	overwrite	idempotent:kernel-state (daemon leaf memory.max and memory.swap.max, rewritten at every daemon start, daemon.go:daemon)
 jobcgroup.go:setupJobCgroups	overwrite	idempotent:kernel-state (cgroup control files, rewritten at daemon start)
@@ -111,17 +118,14 @@ main.go:dispatch	gc,overwrite,unlink	idempotent:journal.go:sweepAtomicTemps (pau
 main.go:pluginListen	unlink	idempotent:main.go:pluginListen (removes the stale socket at every start)
 maintenance.go:startStoreMaintenance	unlink	idempotent:maintenance.go:startStoreMaintenance (request marker consumed by the periodic loop)
 modules.go:collectPins	overwrite,unlink	journal
-modules.go:liveCommits	unlink	journal
 modules.go:spool	unlink	idempotent:journal.go:sweepIncoming (recoveryPass removes projects/.incoming files older than atomicTempAge; TestSweepIncomingAfterKilledSpool)
 modules.go:touchPin	overwrite	idempotent:journal.go:sweepAtomicTemps
 ops.go:openRotatingPath	rename,unlink	journal
 ops.go:writeAtomic	overwrite,rename,unlink	journal
 project.go:Close	unlink	idempotent:project.go:upLock (marker overwritten at the next up; one per project)
-project.go:execCandidate	rmtree,unlink	idempotent:project.go:sweepExecDirs
-project.go:initBorrowing	overwrite	idempotent:project.go:sweepExecDirs (every repository it creates is inside a leased exec -commit directory, removed whole once the lease is free; daemon start and every reap interval; TestSweepExecDirsAfterKilledInitBorrowing)
-project.go:receiveObjectsFrom	rename,rmtree	idempotent:journal.go:sweepQuarantines (recoveryPass removes objects/incoming-* and .idx-less packs unchanged for gitLockAge in canonical repos and mirrors; exec repos by sweepExecDirs; TestSweepQuarantinesAfterKilledReceive)
+project.go:initBorrowing	overwrite	idempotent:folder.go:recoverCreate (its only repository is <backend>/folders/<id>/sent.git inside the folder's store: folderCreate's rollback, and folder.go:recoverCreate -> undoCreate after a kill, remove the store through the folder job op remove (folder.go:folderRemove), as release does)
+project.go:receiveObjectsFrom	rename,rmtree	idempotent:journal.go:sweepQuarantines (recoveryPass removes objects/incoming-* and .idx-less packs unchanged for gitLockAge in canonical repos and mirrors; TestSweepQuarantinesAfterKilledReceive)
 project.go:saveState	overwrite	idempotent:journal.go:sweepAtomicTemps
-project.go:sweepExecDirs	rmtree,unlink	idempotent:project.go:sweepExecDirs (daemon start, reap interval)
 project.go:upLock	overwrite	idempotent:journal.go:sweepAtomicTemps
 publication.go:close	unlink	journal
 publication.go:countAdmission	overwrite	idempotent:journal.go:sweepAtomicTemps
@@ -129,9 +133,6 @@ publication.go:publishHead	overwrite	idempotent:journal.go:sweepAtomicTemps
 publication.go:runBuild	unlink	journal
 reaper.go:reap	gc,unlink	idempotent:reaper.go:reap (periodic)
 reaper.go:watchRegistrations	overwrite,rename	idempotent:reaper.go:watchRegistrations (fixed-name temp rewritten every pass)
-reservation.go:enqueue	overwrite,unlink	journal
-reservation.go:release	unlink	journal
-reservation.go:scan	unlink	journal
 reserve.go:writeReserved	overwrite,rename,unlink	journal
 spaceloop.go:publish	overwrite	idempotent:journal.go:sweepAtomicTemps
 spaceloop.go:trimCache	unlink	idempotent:spaceloop.go:trimCache (periodic reclaim)

@@ -24,8 +24,8 @@ spec.loader.exec_module(nc)
 
 FIXTURES = {
     # The package itself does not compile: an undefined identifier.
-    'fixture_no_compile': ('reservation.go', 'func publicationQueue(cfg *Config) ticketQueue {\n',
-                           'var _ = undefinedByFixture\n\nfunc publicationQueue(cfg *Config) ticketQueue {\n', ['go:TestTailBuffer']),
+    'fixture_no_compile': ('publication.go', 'func publishHead(state, expected, next string) error {\n',
+                           'var _ = undefinedByFixture\n\nfunc publishHead(state, expected, next string) error {\n', ['go:TestTailBuffer']),
     # Only the test files do not compile: `go build` passes, `go test` fails to build.
     'fixture_test_no_compile': ('spaceloop_test.go', 'func TestSpaceReclaimOrder(t *testing.T) {\n',
                                 'func TestSpaceReclaimOrder(t *testing.T) {\n\tundefinedByFixture()\n', ['go:TestSpaceReclaimOrder']),

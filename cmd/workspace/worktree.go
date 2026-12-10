@@ -538,7 +538,7 @@ var worktreeMaintenance = struct {
 
 // extendWorktreeChain appends the published line's new commits to the
 // project's worktree chain, compacts it and collects unused layers, as the
-// service, after a landing and every reap interval. Each step is bounded
+// service, every reap interval and after a store-loss restore. Each step is bounded
 // (publication_wait_seconds; the chain lock itself waits at most
 // lock_timeout_seconds) and ends with the daemon; failures are logged and the
 // next round retries.

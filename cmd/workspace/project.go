@@ -925,7 +925,7 @@ func upLock(cfg *Config, name, what string) (*heldUpLock, error) {
 
 // candidateStreams resolves REV in the caller's repository and prepares its
 // objects as a thin pack against the project's published line, and its
-// submodule packs, as `land` sends them (exec -commit sends the same).
+// submodule packs (folder -op create -base sends them).
 func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, *os.File, error) {
 	text, err := capture(ctx, []string{"project", "-project", name})
 	if err != nil {

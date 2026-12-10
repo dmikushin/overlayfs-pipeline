@@ -47,7 +47,6 @@ func readHead(state string) (string, error) {
 
 type buildOptions struct {
 	parent, name string
-	publish      bool
 	protect      []string
 	args         []string
 }
@@ -187,16 +186,6 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	if err := admit(ctx, cfg, sn); err != nil {
 		return err
 	}
-	if o.publish {
-		// Depth-1 base reservation: one publisher at a time reads head, builds
-		// on it and publishes, so concurrent publishers queue instead of losing
-		// the compare-and-swap. The wait is bounded and names the holder.
-		r, err := reserve(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		defer r.release()
-	}
 	id := newID()
 	active := "build-" + id
 	log := logger.With("build", active)
@@ -275,7 +264,7 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	if err != nil {
 		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)
 	}
-	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name, "publish", o.publish)
+	log.Info("build prepared", "parent", parent, "layer", physical, "commit", o.name)
 	killPoint("vfolder-prepared")
 	// Test builds: the mount worker cannot reach the KILL_ONCE directory
 	// after its pivot, so the once-only claim of its point is made here.
@@ -296,47 +285,26 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	killPoint("vfolder-ran")
 	if err != nil {
 		if ctx.Err() != nil {
-			// Killed because this build was cancelled (the train cancels a
-			// verification whose base the landing in front invalidated),
-			// not because the build failed: "signal: killed" is not an OOM.
+			// Killed because this build was cancelled (its request was
+			// stopped), not because the build failed: "signal: killed" is
+			// not an OOM.
 			log.Info("build cancelled", "build_exit", err.Error())
 			return fmt.Errorf("build cancelled (its request was stopped): %w", err)
 		}
 		log.Warn("build command failed", "error", err)
 		return fmt.Errorf("build command: %w", err)
 	}
-	if o.name == "" && !o.publish {
-		log.Info("build finished; result discarded")
-		return nil
-	}
 	if maint, err = lockMaintenance(cfg, unix.LOCK_SH); err != nil {
 		return err
 	}
 	defer maint.Close()
 	target := o.name
-	if target == "" {
-		target = "gen-" + id
-	}
 	if err := sn.Commit(ctx, target, active); err != nil {
 		return fmt.Errorf("commit snapshot %q: %w", target, err)
 	}
 	active = ""
 	killPoint("vfolder-committed")
 	log.Info("snapshot committed", "snapshot", target, "parent", parent)
-	if !o.publish {
-		return nil
-	}
-	if err := publishHead(cfg.State, parent, target); err != nil {
-		// Rename may have succeeded even if syncing the directory failed.
-		// A stale publisher never changed head, so only then reclaim.
-		if errors.Is(err, errStaleHead) {
-			cleanup, cancel := context.WithTimeout(context.Background(), cfg.cleanupTimeout())
-			defer cancel()
-			return errors.Join(err, sn.Remove(cleanup, target))
-		}
-		return err
-	}
-	log.Info("published", "snapshot", target, "previous", parent)
 	return nil
 }
 
@@ -344,26 +312,11 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 // physical parent layer. compact means the parent chain reached
 // checkpoint_depth and must be flattened first.
 func resolveBuild(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, o buildOptions) (physical, parent string, compact bool, err error) {
-	head, err := readHead(cfg.State)
-	if err != nil {
-		return "", "", false, err
-	}
 	parent = o.parent
-	if parent == "" && o.name == "" {
-		parent = head
-	}
-	if head == "" && parent == "" && !o.publish && o.name == "" {
-		return "", "", false, usageError{errors.New("no base generation; initialize with run -publish, run -commit or restore")}
-	}
-	if o.publish && parent != head {
-		return "", "", false, fmt.Errorf("publication requires the current head: expected %q, got %q", head, parent)
-	}
-	if o.name != "" {
-		if _, err := sn.Stat(ctx, o.name); err == nil {
-			return "", "", false, fmt.Errorf("snapshot %q already exists; refusing to run build", o.name)
-		} else if !errdefs.IsNotFound(err) {
-			return "", "", false, fmt.Errorf("inspect destination %q: %w", o.name, err)
-		}
+	if _, err := sn.Stat(ctx, o.name); err == nil {
+		return "", "", false, fmt.Errorf("snapshot %q already exists; refusing to run build", o.name)
+	} else if !errdefs.IsNotFound(err) {
+		return "", "", false, fmt.Errorf("inspect destination %q: %w", o.name, err)
 	}
 	physical, depth, err := snapshotDepth(ctx, sn, parent)
 	if err != nil {

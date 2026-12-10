@@ -34,7 +34,7 @@ import (
 // The daemon is the pipeline running as its own system user. Clients (the
 // same binary without a config) connect to its control socket, send one
 // request line {"argv": [...]} together with their stdin, stdout and stderr
-// (and, for land, one more descriptor carrying the change's objects) by
+// (and, for up and folder, descriptors carrying objects) by
 // SCM_RIGHTS, and receive one reply line {"exit": N}. The daemon executes
 // `build-snapshotter ARGV[0] -config CONFIG ARGV[1:]...` as itself on those
 // descriptors, so every existing command runs unchanged but always as one uid
@@ -314,8 +314,8 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fmt.Errorf("daemon: another daemon holds %s (pids %s): %w", lock.Name(), lockHolders(lock), err)
 	}
-	// B3 (a): the daemon moves into <its cgroup>/daemon before it starts any
-	// child, so every landing and exec can run in a bounded cgroup of its own.
+	// The daemon moves into <its cgroup>/daemon before it starts any child,
+	// so its own leaf can be capped (limitDaemonLeaf).
 	// The daemon's own memory.max (its leaf, the unit's backstop) must be
 	// able to kill it: started from an OOM-protected session (oom_score_adj
 	// -1000, inherited) it would livelock at the limit instead (measured on
@@ -324,7 +324,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	killableByOOM()
 	theCgroups = setupJobCgroups()
 	if theCgroups.err != nil {
-		logger.Error("cgroup delegation missing: landings and execs are refused with exit 78 until the unit has Delegate=yes; worktrees are served", "error", theCgroups.err)
+		logger.Error("cgroup delegation missing: the daemon's own memory limit is not applied until the unit has Delegate=yes", "error", theCgroups.err)
 	} else if err := limitDaemonLeaf(theCgroups.service, cfg.serviceMemoryMax()); err != nil {
 		logger.Error("daemon memory limit not applied", "error", err)
 	}
@@ -836,8 +836,8 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	startGate.Lock()
 	startGate.reap = reap
 	startGate.Unlock()
-	// Worktree chains catch up even when a post-landing run was refused (no
-	// space, a crash): the same maintenance, every reap interval.
+	// Worktree chains catch up with the published line (the same
+	// maintenance, every reap interval).
 	startWorktreeMaintenance(ctx, cfg, self)
 	// S5: folders' shadows, lost-store restore, reaper and ledger charges.
 	defer startFolderPass(ctx, cfg, self)
@@ -1184,7 +1184,7 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	}()
 	// R7: while a project's lost store is being re-seeded (or its re-seed
 	// failed), every request to it is refused here, before anything of it
-	// runs: no landing enters the train, no verify runs, no rejection log.
+	// runs.
 	// `up` stays allowed: it is the operator's remedy.
 	if name := flagValue(req.Argv[1:], "project"); name != "" && gatedRequest(req.Argv) {
 		// The gate runs within gate_timeout (request_timeout_seconds) and
@@ -1261,21 +1261,10 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 			}
 		}
 	}
-	// B3: landings, execs and worktree creates are admitted against the
-	// ledger. A landing or exec runs in its own cgroup bounded by Q x its
-	// reservation and is measured by that cgroup's shmem + anon; a worktree
-	// stays booked from its create until it is unregistered. Without cgroup
-	// delegation a landing or exec is a configuration error (78), never a
-	// "retry later" (75).
-	if k := admissionKind(req.Argv); (k == "land" || k == "exec") && theCgroups != nil && theCgroups.err != nil {
-		err := fmt.Errorf("%s: %v", delegationMissing, theCgroups.err)
-		log.Error("client request refused: cgroup delegation missing", "argv", req.Argv, "error", err)
-		reply(controlReply{Exit: exitConfig, Error: err.Error()})
-		return
-	}
+	// B3: worktree and folder creates are admitted against the ledger and
+	// stay booked until they are unregistered or released.
 	kind := admissionKind(req.Argv)
 	var job *spaceJob
-	var jobCg *jobCgroup
 	if kind != "" && theLedger != nil {
 		var err error
 		key := worktreeKey
@@ -1283,13 +1272,6 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 			key = flags["id"]
 		}
 		job, err = theLedger.admit(ctx, kind, flags["project"], key)
-		if err == nil && kind != "worktree" && kind != "folder" {
-			jobCg, err = theCgroups.create(job.id, reservationFactor*job.reserve)
-			if err != nil {
-				theLedger.finish(job, 0)
-				err = refusal{fmt.Errorf("admission refused (enforcement): %w", err)}
-			}
-		}
 		if err != nil {
 			log.Warn("client request refused: space", "argv", req.Argv, "error", err)
 			reply(controlReply{Exit: exitTempfail, Error: err.Error()})
@@ -1330,21 +1312,13 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	// A session of its own (and so a process group of its own): a signal a
 	// project's code sends to its group (kill(0)) never reaches the daemon.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM, Setsid: true}
-	if jobCg != nil {
-		cmd.SysProcAttr.UseCgroupFD, cmd.SysProcAttr.CgroupFD = true, jobCg.fd
-	}
-	// The job's reservation ends with the request, measured by its cgroup.
-	jobEnded := func(ok bool) (written, ooms, kills uint64) {
-		switch {
-		case job == nil:
-		case jobCg != nil:
-			written, ooms, kills = jobCg.finish()
-			theLedger.finish(job, written)
-		default:
+	// The create's booking turns into the created worktree's or folder's
+	// (or is dropped) when the request ends.
+	jobEnded := func(ok bool) {
+		if job != nil {
 			theLedger.worktreeCreated(job, ok)
 		}
 		job = nil
-		return written, ooms, kills
 	}
 	defer jobEnded(false)
 	runtime.LockOSThread()
@@ -1403,33 +1377,15 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 			signaled = status.Signal().String()
 		}
 	}
-	limit := uint64(0)
-	if jobCg != nil {
-		limit = jobCg.limit
-	}
-	if written, ooms, kills := jobEnded(code == 0); exceeded(code, ooms, kills) {
-		// B3 (a): the job failed at its cgroup's memory.max (a write that
-		// could not be charged, or the OOM killer: memory.oom.group ends all
-		// of it). Not retried automatically; the next reservation of this
-		// kind is what it had written, so a retry gets Q times more.
-		msg := fmt.Sprintf("exceeded its memory limit %d (memory.max of its cgroup, %d x its reservation %d: what it wrote to tmpfs and its processes' memory; %d charges failed, %d processes OOM-killed)",
-			limit, reservationFactor, limit/reservationFactor, ooms, kills)
-		if theLedger != nil {
-			theLedger.jobExceeded()
-		}
-		log.Warn("client request exceeded its memory limit", "argv", req.Argv, "memory_max", limit, "written", written, "ooms", ooms, "oom_kills", kills, "supervisor_signal", signaled)
-		reply(controlReply{Exit: max(code, 1), Error: msg})
-	} else {
-		// supervisor_signal: the request's supervisor itself died by a signal
-		// (empty: it exited and relayed its command's status).
-		log.Info("client request finished", "argv", req.Argv, "exit", code, "supervisor_signal", signaled, "memory_max", limit, "written", written)
-		reply(controlReply{Exit: code})
-	}
+	jobEnded(code == 0)
+	// supervisor_signal: the request's supervisor itself died by a signal
+	// (empty: it exited and relayed its command's status).
+	log.Info("client request finished", "argv", req.Argv, "exit", code, "supervisor_signal", signaled)
+	reply(controlReply{Exit: code})
 	// The records this request produced (started/finished, the argv ref)
 	// must be on disk before a reader can observe the reply's effect:
 	// flush before the post-reply actions whose side effects are observable
-	// (dropWorktree writes the ledger, extendWorktreeChain appends to the
-	// project's chain).
+	// (dropWorktree writes the ledger).
 	flushAudit()
 	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
 		theLedger.dropWorktree(flags["project"], worktreeKey)
@@ -1450,11 +1406,6 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 		// re-seed failed: its gate goes once its generation exists.
 		recheckAfterUp(ctx, cfg)
 	}
-	if req.Argv[0] == "land" && code == 0 {
-		// A publication appends the published commit's delta layer to the
-		// project's worktree source chain (and compacts it), in the background.
-		go extendWorktreeChain(ctx, cfg, self, flagValue(req.Argv[1:], "project"))
-	}
 	// The request's processes are gone (its PID namespace ended): let the
 	// reaper remove what it left, without waiting here.
 	reap.trigger()
@@ -1462,7 +1413,7 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 
 // terminate sends SIGTERM to the request's supervisor, which passes it to
 // every descendant (the existing cancellation path: pin and run remove their
-// active snapshot, the train discards its candidate) and kills what is left
+// active snapshot) and kills what is left
 // after cleanup_timeout_seconds. Should the supervisor itself not finish in
 // that time plus a margin, it is killed.
 // awaitSupervisor waits for a request's supervisor once it has reported the

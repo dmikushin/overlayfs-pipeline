@@ -109,7 +109,7 @@ func superviseRequest(args []string) error {
 	os.Unsetenv(supervisorInitEnv)
 	// Slave, not private: nothing mounted here reaches the host, but the
 	// host's unmounts reach this copy of its mount table. With private
-	// propagation a request (a landing waiting in its train, any request)
+	// propagation a request
 	// kept every host mount that existed when it started, and a worktree's
 	// FUSE daemon lived until the request ended. (A build's own mount
 	// namespace still keeps such mounts until the build ends: its copy is

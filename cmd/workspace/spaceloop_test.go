@@ -86,15 +86,15 @@ func TestSpaceReservationRefuses(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
-	j1, err := l.admit(ctx, "exec", "p", "")
+	j1, err := l.admit(ctx, "job", "p", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	j2, err := l.admit(ctx, "exec", "p", "")
+	j2, err := l.admit(ctx, "job", "p", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = l.admit(ctx, "exec", "p", "")
+	_, err = l.admit(ctx, "job", "p", "")
 	if err == nil {
 		t.Fatal("third job admitted although free - 2 x reservations - E <= LOW")
 	}
@@ -107,9 +107,10 @@ func TestSpaceReservationRefuses(t *testing.T) {
 		t.Fatalf("refused before reclaim ran every step: %v", order)
 	}
 	l.defaultReserve = 15 * mib // a floor below what was measured
-	l.finish(j1, 10*mib)
-	l.finish(j2, 20*mib)
-	j, err := l.admit(ctx, "exec", "p", "")
+	l.history["job/p"] = []uint64{10 * mib, 20 * mib} // what noteUpper remembers
+	l.worktreeCreated(j1, false)
+	l.worktreeCreated(j2, false)
+	j, err := l.admit(ctx, "job", "p", "")
 	if err != nil {
 		t.Fatalf("after release the job is refused: %v", err)
 	}
@@ -181,8 +182,8 @@ func TestSpaceFuseMountLimit(t *testing.T) {
 		t.Fatalf("reclaim ran for a mount limit: %v", order)
 	}
 	l.worktreeCreated(j, false)
-	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
-		t.Fatalf("an exec is not limited by FUSE mounts: %v", err)
+	if _, err := l.admit(ctx, "job", "p", ""); err != nil {
+		t.Fatalf("a job is not limited by FUSE mounts: %v", err)
 	}
 }
 
@@ -212,11 +213,11 @@ func TestSpaceDefaultReservation(t *testing.T) {
 	var order []string
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.defaultReserve = 64 * mib
-	if r, basis := l.reservation("exec", "p"); r != 64*mib || basis != "default" {
+	if r, basis := l.reservation("job", "p"); r != 64*mib || basis != "default" {
 		t.Fatalf("reservation %d (%s), want the default 64 MiB", r, basis)
 	}
 	l.warm = func(string, string) uint64 { return 100 * mib }
-	if r, basis := l.reservation("exec", "p"); r != 100*mib || basis != "warm tree" {
+	if r, basis := l.reservation("job", "p"); r != 100*mib || basis != "warm tree" {
 		t.Fatalf("reservation %d (%s), want the warm tree 100 MiB", r, basis)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -225,7 +226,7 @@ func TestSpaceDefaultReservation(t *testing.T) {
 	l.warm = func(string, string) uint64 { return 0 }
 	admitted := 0
 	for range 150 {
-		if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
+		if _, err := l.admit(ctx, "job", "p", ""); err != nil {
 			break
 		}
 		admitted++
@@ -252,10 +253,10 @@ func TestSpaceMemoryAdmission(t *testing.T) {
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
 	// 300 - 128 - 50 = 122 > 100: admitted; a second: 300 - 256 - 50 < 100.
-	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
+	if _, err := l.admit(ctx, "job", "p", ""); err != nil {
 		t.Fatalf("first job refused: %v", err)
 	}
-	_, err := l.admit(ctx, "exec", "p", "")
+	_, err := l.admit(ctx, "job", "p", "")
 	if err == nil || !strings.Contains(err.Error(), "admission refused (memory)") || !strings.Contains(err.Error(), "headroom 314572800 bytes (cgroup)") {
 		t.Fatalf("want a memory refusal, got %v", err)
 	}
@@ -265,7 +266,7 @@ func TestSpaceMemoryAdmission(t *testing.T) {
 		s.MemHeadroom, s.MemSource, s.PSIMem = headroom, "cgroup", 35
 		return s
 	}
-	_, err = l.admit(ctx, "exec", "p", "")
+	_, err = l.admit(ctx, "job", "p", "")
 	if err == nil || !strings.Contains(err.Error(), "PSI memory some avg10=35.00") {
 		t.Fatalf("want a PSI refusal, got %v", err)
 	}
@@ -320,10 +321,10 @@ func TestSpaceCacheTrimExclusion(t *testing.T) {
 		t.Fatal("trim refused for an idle project")
 	}
 	got := make(chan error, 1)
-	go func() { _, err := l.admit(ctx, "exec", "p", ""); got <- err }()
+	go func() { _, err := l.admit(ctx, "job", "p", ""); got <- err }()
 	select {
 	case err := <-got:
-		t.Fatalf("exec admitted (%v) while its caches are being cut", err)
+		t.Fatalf("job admitted (%v) while its caches are being cut", err)
 	case <-time.After(400 * time.Millisecond):
 	}
 	l.endTrim("p")
@@ -331,13 +332,13 @@ func TestSpaceCacheTrimExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	if l.beginTrim("p") {
-		t.Fatal("trim allowed while the project has a live exec")
+		t.Fatal("trim allowed while the project has a live job")
 	}
 }
 
 // SP-2: a worktree's upper bytes are already out of free space; only the
 // rest of its allowance is booked. 150 worktrees of 256 MiB each on a
-// 512 GiB filesystem with 200 GiB used leave an exec admissible.
+// 512 GiB filesystem with 200 GiB used leave a job admissible.
 func TestSpaceWorktreeBookingNoDoubleCount(t *testing.T) {
 	const gib = 1 << 30
 	free := uint64(312 * gib)
@@ -366,8 +367,8 @@ func TestSpaceWorktreeBookingNoDoubleCount(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
-		t.Fatalf("exec refused with 312 GiB free: %v", err)
+	if _, err := l.admit(ctx, "job", "p", ""); err != nil {
+		t.Fatalf("job refused with 312 GiB free: %v", err)
 	}
 }
 
@@ -395,28 +396,10 @@ func TestSpaceUpperReportBounded(t *testing.T) {
 		t.Fatalf("booked %d after a refused report", booked)
 	}
 	// Even unclamped values never wrap the sum to less.
-	l.live[99] = &spaceJob{id: 99, kind: "exec", dev: 1, reserve: 1 << 63}
-	l.live[100] = &spaceJob{id: 100, kind: "exec", dev: 1, reserve: 1 << 63}
+	l.live[99] = &spaceJob{id: 99, kind: "job", dev: 1, reserve: 1 << 63}
+	l.live[100] = &spaceJob{id: 100, kind: "job", dev: 1, reserve: 1 << 63}
 	if booked, _ := l.sums(1, nil); booked != math.MaxUint64 {
 		t.Fatalf("sum of huge bookings wrapped to %d", booked)
-	}
-}
-
-// SP-1: the write volume is shmem + anon, not page cache; only oom_kill
-// fails a job.
-func TestJobCgroupAccounting(t *testing.T) {
-	stat := "anon 2097152\nfile 734003200\nkernel 1000\nshmem 1048576\nfile_mapped 0\n"
-	if got := writtenBytes(stat); got != 3*mib {
-		t.Fatalf("written %d, want shmem + anon = 3 MiB", got)
-	}
-	if ooms, kills := oomCounts("low 0\nhigh 0\nmax 881\noom 74\noom_kill 0\noom_group_kill 0\n"); ooms != 74 || kills != 0 {
-		t.Fatalf("read oom=%d oom_kill=%d", ooms, kills)
-	}
-	if exceeded(0, 74, 0) {
-		t.Fatal("a job that exited 0 with oom events and no kill counted as exceeded")
-	}
-	if !exceeded(1, 3, 0) || !exceeded(137, 0, 2) || exceeded(1, 0, 0) {
-		t.Fatal("exceeded: a failed charge or a kill must name the reservation; a plain failure must not")
 	}
 }
 
@@ -426,9 +409,10 @@ func TestSpaceDefaultIsFloor(t *testing.T) {
 	var order []string
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.defaultReserve = 64 * mib
-	j, _ := l.admit(context.Background(), "exec", "p", "")
-	l.finish(j, 15*mib)
-	if r, basis := l.reservation("exec", "p"); r != 64*mib || basis != "default" {
+	j, _ := l.admit(context.Background(), "job", "p", "")
+	l.history["job/p"] = []uint64{15 * mib}
+	l.worktreeCreated(j, false)
+	if r, basis := l.reservation("job", "p"); r != 64*mib || basis != "default" {
 		t.Fatalf("after measuring 15 MiB the reservation is %d (%s), want the 64 MiB floor", r, basis)
 	}
 }
@@ -450,7 +434,7 @@ func TestSpaceMemoryThresholdsFromMemory(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go reclaimOnTrigger(ctx, l)
-	if _, err := l.admit(ctx, "exec", "p", ""); err != nil {
+	if _, err := l.admit(ctx, "job", "p", ""); err != nil {
 		t.Fatalf("job refused on an 8 GiB host with 7 GiB available: %v", err)
 	}
 	if th := l.measure().memory(); th.Low != 8<<30/10 || th.Critical != th.Low/2 {
@@ -465,14 +449,14 @@ func TestSpaceReservationCeiling(t *testing.T) {
 	var order []string
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.defaultReserve = 64 * mib
-	l.history["exec/p"] = []uint64{500 * mib}
+	l.history["job/p"] = []uint64{500 * mib}
 	l.ceiling = func(kind, project string) (uint64, string) { return 100 * mib, "25% of MemTotal" }
-	if r, basis := l.reservation("exec", "p"); r != 100*mib || basis != "measured, capped at 25% of MemTotal" {
+	if r, basis := l.reservation("job", "p"); r != 100*mib || basis != "measured, capped at 25% of MemTotal" {
 		t.Fatalf("reservation %d (%s), want the 100 MiB ceiling", r, basis)
 	}
 	l.warm = func(string, string) uint64 { return 300 * mib }
-	delete(l.history, "exec/p")
-	if r, _ := l.reservation("exec", "p"); r != 100*mib {
+	delete(l.history, "job/p")
+	if r, _ := l.reservation("job", "p"); r != 100*mib {
 		t.Fatalf("warm-tree reservation %d, want the 100 MiB ceiling", r)
 	}
 	if c, why := reservationCeiling(&Config{}, "worktree", "p", 64<<30); c != 16<<30 || why != "25% of MemTotal" {

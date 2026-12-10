@@ -55,10 +55,10 @@ type Config struct {
 	// MinFreeBytes must stay available on the backend filesystem (and in the
 	// user quota, when one is enforced) before a build is admitted.
 	MinFreeBytes uint64 `json:"min_free_bytes"`
-	// DefaultReservationBytes is the reservation of a landing, exec or
-	// worktree whose kind was never measured for its project, when the warm
-	// tree is smaller or unknown (B3); 0: 1 GiB. A landing's or exec's
-	// memory.max is Q times its reservation.
+	// DefaultReservationBytes is the reservation floor of a ledger job kind
+	// other than worktree and folder (B3); 0: 1 GiB. The daemon admits only
+	// worktrees (default_worktree_reservation_bytes) and folders (their
+	// cap), so no admitted request uses it now.
 	DefaultReservationBytes uint64 `json:"default_reservation_bytes,omitempty"`
 	// DefaultWorktreeReservationBytes is the same for a worktree never
 	// measured for its project; 0: 256 MiB. A worktree is booked for its
@@ -79,25 +79,27 @@ type Config struct {
 	MaintenanceIntervalSeconds int `json:"maintenance_interval_seconds,omitempty"`
 	// LockTimeoutSeconds bounds every wait for the maintenance lock.
 	LockTimeoutSeconds int `json:"lock_timeout_seconds"`
-	// LockWaitSeconds bounds the long lock waits: a -publish build's wait for
-	// the publication reservation, an up's wait for maintenance after seeding,
+	// LockWaitSeconds bounds the long lock waits: an up's wait for
+	// maintenance after seeding,
 	// the projects, modules and worktree-chain locks. The JSON key is historic
 	// (it named the publication wait); existing config files carry it.
 	LockWaitSeconds int `json:"publication_wait_seconds"`
-	// PublicationQueueMax refuses a new publisher at once when this many are
-	// already queued for the publication reservation (run -publish).
-	PublicationQueueMax int `json:"publication_queue_max"`
-	// SpeculationDepth is read and ignored: the key of the retired landing
-	// train, still present in config files written before its removal, which
-	// loadConfig's DisallowUnknownFields would otherwise refuse.
-	SpeculationDepth int `json:"speculation_depth,omitempty"`
+	// Accepted and ignored: publication_queue_max (the retired `run -publish`
+	// reservation queue), speculation_depth (the retired landing train) and
+	// max_attempts (the retired landing's rebuild bound). They are kept only
+	// so a config written by the previous release still loads under
+	// loadConfig's DisallowUnknownFields; nothing reads them and `init` no
+	// longer writes them.
+	IgnoredPublicationQueueMax int `json:"publication_queue_max,omitempty"`
+	IgnoredSpeculationDepth    int `json:"speculation_depth,omitempty"`
+	IgnoredMaxAttempts         int `json:"max_attempts,omitempty"`
 	// CleanupTimeoutSeconds bounds RPCs issued while unwinding a failure.
 	CleanupTimeoutSeconds int `json:"cleanup_timeout_seconds"`
 	// Protect lists snapshot names every sweep keeps, with their ancestry.
 	Protect []string `json:"protect"`
 	// Projects holds one bare canonical repository <project>.git and one
 	// settings file <project>.env per project served by `daemon`; empty
-	// disables the project commands (land, exec, seed, project).
+	// disables the project commands (up, down, project).
 	Projects string `json:"projects,omitempty"`
 	// Control is the daemon's control socket for clients; builds never see its
 	// directory, and no project may name or mount it.
@@ -159,12 +161,9 @@ type Config struct {
 	// with that error, and the next maintenance round retries it. 0 (a
 	// config written before the key existed) means 1800.
 	RestoreTimeoutSeconds int `json:"restore_timeout_seconds"`
-	// MaxAttempts bounds a landing's rebuilds (its line moved, or a landing
-	// in front was rejected); past it the landing exits 75.
-	MaxAttempts int `json:"max_attempts"`
 	// ModulePinRetentionSeconds keeps a submodule commit pinned in a mirror
 	// this long after it was last received, even when the published tip no
-	// longer uses it (landings in flight still may).
+	// longer uses it.
 	ModulePinRetentionSeconds int `json:"module_pin_retention_seconds"`
 	// QuotaBytes is the service's configured user quota (provision.sh -q);
 	// the unit re-applies it at start. With user_quota=required a limit of 0
@@ -408,9 +407,6 @@ func (c *Config) validate() error {
 	if c.LockTimeoutSeconds < 1 {
 		problems = append(problems, "lock_timeout_seconds must be at least 1")
 	}
-	if c.PublicationQueueMax < 1 {
-		problems = append(problems, "publication_queue_max must be at least 1")
-	}
 	if c.LockWaitSeconds < 1 {
 		problems = append(problems, "publication_wait_seconds must be at least 1")
 	}
@@ -422,9 +418,6 @@ func (c *Config) validate() error {
 	}
 	if c.ModulePinRetentionSeconds < 1 {
 		problems = append(problems, "module_pin_retention_seconds must be at least 1")
-	}
-	if c.MaxAttempts < 1 {
-		problems = append(problems, "max_attempts must be at least 1")
 	}
 	if c.ReadonlyPluginTimeoutSeconds < 0 {
 		problems = append(problems, "readonly_plugin_timeout_seconds must not be negative (0 means 10)")
@@ -477,7 +470,7 @@ func initPipeline(args []string) error {
 	flags.Int64Var(&cfg.LineMaxBytes, "line-max-bytes", 0, "bound of one pending output line held in memory while a child prints without newlines (0: 1 MiB)")
 	flags.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", 24, "flatten a parent chain of this many layers")
 	flags.Uint64Var(&cfg.MinFreeBytes, "min-free-bytes", 1<<30, "free bytes required to admit a build")
-	flags.Uint64Var(&cfg.DefaultReservationBytes, "default-reservation-bytes", 1<<30, "reservation of a landing or exec never measured for its project (B3)")
+	flags.Uint64Var(&cfg.DefaultReservationBytes, "default-reservation-bytes", 1<<30, "reservation floor of a ledger job kind other than worktree and folder (B3; none is admitted now)")
 	flags.Uint64Var(&cfg.DefaultWorktreeReservationBytes, "default-worktree-reservation-bytes", 256<<20, "reservation of a worktree never measured for its project (B3)")
 	flags.Uint64Var(&cfg.MaxBackendBytes, "max-backend-bytes", 0, "cap on total snapshot usage; 0 disables")
 	flags.StringVar(&cfg.UserQuota, "user-quota", "auto", "auto, required or off")
@@ -485,15 +478,13 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.MaintenanceMinIntervalSeconds, "maintenance-min-interval", 60, "seconds between sweeps forced by low space")
 	flags.IntVar(&cfg.MaintenanceIntervalSeconds, "maintenance-interval", 300, "seconds between background sweeps of the serving process")
 	flags.IntVar(&cfg.LockTimeoutSeconds, "lock-timeout", 600, "seconds to wait for the maintenance lock")
-	flags.IntVar(&cfg.LockWaitSeconds, "publication-wait", 3600, "seconds the long lock waits are bounded by (the publication reservation among them)")
-	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the publication reservation")
+	flags.IntVar(&cfg.LockWaitSeconds, "publication-wait", 3600, "seconds the long lock waits are bounded by")
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.MaxClientsPerUID, "max-clients-per-uid", 0, "of max_clients, connections one peer uid holds at once (0: min(64, max_clients))")
 	flags.IntVar(&cfg.ReadOnlyClients, "read-only-clients", 0, "connections kept beside max_clients for read-only commands (0: 16)")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
 	flags.IntVar(&cfg.ModulePinRetentionSeconds, "module-pin-retention", 7*24*3600, "seconds a submodule commit the published tip does not use stays pinned")
-	flags.IntVar(&cfg.MaxAttempts, "max-attempts", 32, "rebuilds one landing may make before it gives up (exit 75)")
 	flags.IntVar(&cfg.ReadonlyPluginTimeoutSeconds, "readonly-plugin-timeout", 10, "seconds each plugin call of status, list and ps may take before it fails naming the operation")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")

@@ -65,6 +65,8 @@ This example illustrates the format; the exact runtime mounts needed for an exec
 
 The public executable is **`workspace`**, implemented in Go. The table includes proposed names for the removal and diagnostics commands; the core create/up/down syntax is agreed.
 
+The current prototype (`deploy/workspace.py`, Python, over `build-snapshotter`) implements only `volume create`, `cache create`, `cache rm`, `up`, `down` and `ps`; `volume ls`, `volume rm`, `rm` and `logs` below do not exist yet.
+
 | Command | Contract |
 |---|---|
 | `workspace volume create NAME DIRECTORY` | Create a named base from the Git checkout in the explicit host directory. `.` is a valid positional argument. No `--source` and no container launch. A duplicate name does not overwrite an existing base. |

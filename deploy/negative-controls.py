@@ -48,7 +48,7 @@ import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or 
 
 MUTANTS = {
     # R4 and project namespaces.
-    'no_path_chmod': ('compose.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
+    'no_path_chmod': ('volume_source.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
     'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {\n\t\tself, err := os.Executable()', '\tif false {\n\t\tself, err := os.Executable()', ['review_s5_supervisor_killed']),
     'request_no_pid_namespace': ('supervisor.go', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,',
                                  ['review_r5_supervisor', 'review_s5_supervisor_killed']),
@@ -71,18 +71,18 @@ MUTANTS = {
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
-    'streams_read_under_lock': ('compose.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
+    'streams_read_under_lock': ('volume_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
                                 '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
                                 ['review_s4_slow_modules_stream']),
     'client_flags_changed': ('modules.go', '\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', '\t_ = unix.SetNonblock(fd, true)\n\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', ['review_x20_client_flags']),
     'worktree_without_layers': ('project.go', '\t\tif cfg.WorktreeLayers == "" {', '\t\tif false {', ['worktree_project_file']),
-    'seed_not_leased': ('compose.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
+    'seed_not_leased': ('volume_source.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
                         'if lease, err = os.Open(os.DevNull); err != nil {', ['review_w1c_seed_kept_until_active']),
-    'path_follows_symlinks': ('compose.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
+    'path_follows_symlinks': ('volume_source.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
     'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
-    'noop_up_takes_locks': ('compose.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && !advanced && epoch == old.state.Epoch {', '\tif false {',
+    'noop_up_takes_locks': ('volume_source.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && !advanced && epoch == old.state.Epoch {', '\tif false {',
                             ['review_y1_up_behind_maintenance']),
-    'activation_short_wait': ('compose.go', 'unix.LOCK_SH, cfg.publicationWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
+    'activation_short_wait': ('volume_source.go', 'unix.LOCK_SH, cfg.lockWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
     'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef',
                                  ['review_z2_sweep_hung_git']),
@@ -168,10 +168,10 @@ MUTANTS = {
     'r5_reclaim_all_unconfirmed': ('worktree.py', "                if args.all and (j.get('reclaimed') or j.get('phase') != 'committed' or not j.get('confirmed')):", "                if args.all and (j.get('reclaimed') or j.get('phase') in ('rolled-back', 'unimported')):", ['review5_reclaim_all_skips_unconfirmed']),
     # Release review round 1.
     'rel1_layers_not_pipeline_dir': ('project.go', 'cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', 'cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', ['release1_landing_in_layers']),
-    'rel1_worktree_not_claimed': ('compose.go', '\tif myWorktree != "" {\n\t\tmine = append(mine, myWorktree)\n\t}\n', '', ['release1_worktree_claims']),
+    'rel1_worktree_not_claimed': ('volume_source.go', '\tif myWorktree != "" {\n\t\tmine = append(mine, myWorktree)\n\t}\n', '', ['release1_worktree_claims']),
     'rel1_layers_setgid_unchecked': ('worktree.py', "            if not os.stat(parent).st_mode & stat.S_ISGID:", "            if False:", ['release1_layers_setgid']),
     # Release review round 2.
-    'rel2_worktree_roots_same_root_only': ('compose.go', '\t\t\t\t\tcase worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):', '\t\t\t\t\tcase false:', ['release1_worktree_claims']),
+    'rel2_worktree_roots_same_root_only': ('volume_source.go', '\t\t\t\t\tcase worktreeConflicts(root, tpattern, troot) || worktreeConflicts(troot, pattern, root):', '\t\t\t\t\tcase false:', ['release1_worktree_claims']),
     'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
     'space_s3_no_admission': ('worktree.py', '        if free < need:\n            raise Refusal(f\'{self.info["root"]} has {free} bytes free', '        if False:\n            raise Refusal(f\'{self.info["root"]} has {free} bytes free', ['space_create_admission']),
     'space_s2_dead_kept': ('worktree.py', "        elif rec['mount'] in ('stale', 'absent') and rec['registered']:\n            action = 'remount'", "        elif False:\n            action = 'remount'", ['space_reaper']),
@@ -319,12 +319,9 @@ MUTANTS = {
     'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
                                ['go:TestSpaceMemoryAdmission']),
     'sl_trim_no_exclusion': ('spaceloop.go', " && l.rateOK(now) && !l.trimming[project] {", " && l.rateOK(now) {", ['go:TestSpaceCacheTrimExclusion']),
-    # Review of 366ad7e4d7fc (gpt-5.6-sol): SP-1 reservation from shmem + anon, oom events are not failures;
-    # SP-2 no double count of a worktree's upper, reports bounded, sums saturate; SP-3 no delegation -> 78.
-    'sl_reserve_counts_page_cache': ('jobcgroup.go', 'if ok && (key == "shmem" || key == "anon") {', 'if ok && (key == "shmem" || key == "anon" || key == "file") {',
-                                     ['go:TestJobCgroupAccounting']),
-    'sl_oom_event_fails_job': ('jobcgroup.go', "\treturn kills != 0 || exitCode != 0 && ooms != 0", "\treturn kills != 0 || ooms != 0",
-                               ['go:TestJobCgroupAccounting']),
+    # Review of 366ad7e4d7fc (gpt-5.6-sol): SP-2 no double count of a worktree's upper, reports bounded, sums saturate.
+    # (SP-1, the job cgroups' shmem + anon accounting, and SP-3, no delegation -> 78, went with the land/exec job
+    # cgroups in slice train2; their mutants sl_reserve_counts_page_cache and sl_oom_event_fails_job with them.)
     'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_oom_killable']),
     'sl_upper_double_counted': ('spaceloop.go', "\tif j.kind == \"worktree\" {\n\t\tb -= min(b, j.upper)\n\t}\n", "",
                                 ['go:TestSpaceWorktreeBookingNoDoubleCount', 'spaceloop_unsaved_work']),
@@ -439,7 +436,7 @@ MUTANTS = {
     'gs_lockfile_blocking_open': ('worktree.py', "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC\n", "    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC\n", ['review_gs_lock_robust']),
     'gs_gitstate_under_chain_lock': ('worktree.py', "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        fd = self.private_lock()", "        pack = self.read_bounded(sys.stdin.buffer, self.shadow_max_bytes, 'gitstate: the pack')\n        os.close(self.lock())\n        fd = self.private_lock()", ['review_gs_watcher_cheap']),
     'gs_shadow_no_cap': ('worktree.py', "            while size > self.shadow_max_bytes:", "            while False:", ['review_gs_shadow_bounded']),
-    'gs_purge_keeps_shadow': ('compose.go', "\t\t\tcfg.shadowRepo(name), cfg.shadowRepo(name) + \".lock\"}", "\t\t}", ['review_gs_shadow_bounded']),
+    'gs_purge_keeps_shadow': ('volume_source.go', "\t\t\tcfg.shadowRepo(name), cfg.shadowRepo(name) + \".lock\", cfg.folderPrivate(name)}", "\t\t\tcfg.folderPrivate(name)}", ['review_gs_shadow_bounded']),
     'gs_pack_read_first': ('worktree.py', "        self.registered_here(args.name, 'gitstate')\n        pack = self.read_bounded(", "        pack0 = sys.stdin.buffer.read()\n        self.registered_here(args.name, 'gitstate')\n        pack = pack0 or self.read_bounded(", ['review_gs_private_repo']),
     'gs_create_fails_on_sync': ('worktree.py', "            print(f'worktree: engine state of {name} not recorded yet ({e}); the next `worktree gitstate` sends it',\n                  file=sys.stderr)", "            raise", ['review_gs_create_sync_fails']),
     # Owner follow-up: engine-copy entries listed with pid and time; restore --at.
@@ -462,7 +459,7 @@ MUTANTS = {
     'trash_refusal_forwarded_as_eviction': ('worktree.py', "            if 'evicted' not in ev:\n", "            if False:\n", ['review_e1_trash']),
     # R4 daemon slice: kill points of writeStoreID, down -purge, writeAtomic finished by the automatic passes.
     'r4d_store_id_unfinished': ('storeloss.go', "\tif err := finishStoreID(cfg); err != nil {\n\t\treturn err\n\t}\n", "", ['review_r4_daemon_kill_points']),
-    'r4d_purge_not_journaled': ('compose.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil {", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_journaled': ('volume_source.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil || paths == nil {", ['review_r4_daemon_kill_points']),
     # r4d_purge_not_finished, r4d_git_locks_kept re-pointed by integrate-g10: slice-r4-none added finishArchives and
     # sweepIncoming (2783b6b, fec4450) beside the calls they remove; same mutations on the new text.
     'r4d_purge_not_finished': ('journal.go', "\tfinishPurges(cfg)\n\tfinishArchives(cfg)\n", "\tfinishArchives(cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_maintenance_round']),

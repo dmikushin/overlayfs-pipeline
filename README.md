@@ -66,6 +66,8 @@ The installer builds an immutable release from the committed tree. For experimen
 | Release an unleased folder | `build-snapshotter folder release ID` |
 | Plan snapshot cleanup | `build-snapshotter sweep` |
 
+Without a config, `up`, `down`, `ps`, `config`, `logs`, `explain`, `project`, `status`, `list`, `head`, `sweep` (plan only), `wtchain` and `folder` go to the daemon's control socket; every other command is the operator's or the engine's own (`build-snapshotter help` lists them). There is no `land`, `exec` or `run -publish`: Git and its hooks own commit verification and publication.
+
 ## Limits and threat model
 
 Use service commands to release folders and reclaim snapshots; do not remove mounted directories by hand. A tmpfs backend loses its contents on reboot; workspace recovery has its own limits and is not a substitute for saving work with Git. Command-line arguments may be visible on the host; do not pass secrets in them.

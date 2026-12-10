@@ -36,10 +36,10 @@ const secretMinLen = 4
 // (defense in depth; the engine does not echo arguments): for exec, whose
 // command is arbitrary, every positional argument (after exec's own flags,
 // whose values the daemon checks against fixed patterns) of at least
-// secretMinLen bytes that is not itself a flag. A land's positionals are a
-// commit id and targets the adapter checks (overlay-land.sh), not secrets:
-// redacting them would mangle every line naming a target. The key is the
-// argument's index in argv.
+// secretMinLen bytes that is not itself a flag. Only `exec` requests had
+// such arguments; no client can send one any more, but audit logs written by
+// a previous release still hold them, and explain/logs of such a request
+// must still hide them. The key is the argument's index in argv.
 func requestSecrets(argv []string) map[int]string {
 	out := map[int]string{}
 	if len(argv) == 0 || argv[0] != "exec" {

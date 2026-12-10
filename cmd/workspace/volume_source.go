@@ -21,10 +21,10 @@ import (
 // analogue): a new project gets its canonical repository with the client's
 // source tip as the first published commit; an unchanged file changes
 // nothing; a changed seed or build path seeds again in a new epoch (the old
-// generation keeps serving until the new one is active); finally the
-// project's train is open. A fresh epoch (new, changed, or after down) is
-// activated only if the published line still is the tip it seeded; when a
-// landing published meanwhile, the new tip is seeded too. The seeded
+// generation keeps serving until the new one is active). A fresh epoch
+// (new, changed, or after down) is activated only if the published line
+// still is the tip it seeded; when the line moved meanwhile, the new tip is
+// seeded too. The seeded
 // snapshot stays leased until its epoch is recorded.
 func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip string) (err error) {
 	if _, err := projectsDir(cfg); err != nil {
@@ -481,8 +481,7 @@ func createVolumeSourceRepository(repo string, objects *os.File, tip string) err
 	return fsyncRef(filepath.Dir(repo), filepath.Base(repo)) // the rename, recorded in the projects directory
 }
 
-// down marks the project down, so running execs cancel themselves. It
-// deletes nothing: the canonical repository, the stored file and every
+// down marks the project down. It deletes nothing: the canonical repository, the stored file and every
 // snapshot stay, and up brings the project back. purge (operator only, never
 // through the socket) deletes the project.
 func down(ctx context.Context, cfg *Config, name string, purge bool) error {

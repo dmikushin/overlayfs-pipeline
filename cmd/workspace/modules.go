@@ -21,8 +21,8 @@ import (
 )
 
 // Submodules travel like the main line: the client has every submodule
-// commit in its own .git/modules, so `up --source` and `land` send packs of
-// the submodule commits a commit names, as one tar stream on a descriptor
+// commit in its own .git/modules, so `up --source` and `folder -op create`
+// send packs of the submodule commits a commit names, as one tar stream on a descriptor
 // (an entry <path>.pack per submodule, nested paths joined with /). The
 // service keeps one bare mirror per submodule path, projects/<p>.modules/
 // <path>.git (service-owned, group-readable), and seed, verify and exec
@@ -230,7 +230,7 @@ func (p *project) checkModules(dir, commit, prefix string) error {
 	for _, l := range links {
 		mirror := p.mirrorPath(prefix + l.path)
 		if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
-			return fmt.Errorf("submodule %s%s at %s is not available to the pipeline: the client did not send it (its checkout lacks that commit); fetch the submodule and land again",
+			return fmt.Errorf("submodule %s%s at %s is not available to the pipeline: the client did not send it (its checkout lacks that commit); fetch the submodule and send it again",
 				prefix, l.path, l.commit)
 		}
 		if err := p.checkModules(mirror, l.commit, prefix+l.path+"/"); err != nil {
@@ -326,83 +326,15 @@ func readIdle(fd int, idle time.Duration, limit int64, w io.Writer) error {
 
 // modulesLock serializes changes to a project's submodule mirrors (import,
 // collection, purge). Order: a project's up lock, if held, before it; it is
-// released before the maintenance, state and train locks are taken.
+// released before the maintenance and state locks are taken.
 func modulesLock(cfg *Config, name string, how int) (*os.File, error) {
 	return lockFile(cfg, "project-"+name+".modules.lock", how, cfg.lockWait(), "project "+name+" modules")
 }
 
-// liveModulesDir holds one lease per landing in flight: a file naming its
-// commit, held locked by the landing until it ends. Pin collection keeps
-// every submodule commit such a commit (recursively) names, whatever its age.
+// liveModulesDir is where a previous release kept one marker per landing
+// in flight (projects/<p>.live); nothing writes it now. `down -purge`
+// removes it with the project.
 func (p *project) liveModulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".live") }
-
-// holdModules marks a landing's commit as live; the returned file is the
-// lease (closed when the landing process ends, however it ends).
-func (p *project) holdModules(commit string) (*os.File, error) {
-	return p.holdModulesIn(commit, "")
-}
-
-// holdModulesIn is holdModules for a commit that lives in REPO (an exec
-// -commit request's private repository; "": the canonical one), recorded
-// in the marker so pin collection reads its gitlinks there.
-func (p *project) holdModulesIn(commit, repo string) (*os.File, error) {
-	// Created, written and locked under the modules lock: pin collection
-	// (which takes it too) never sees an unlocked marker of a live landing.
-	lock, err := modulesLock(p.cfg, p.name, unix.LOCK_EX)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-	if err := os.MkdirAll(p.liveModulesDir(), 0700); err != nil {
-		return nil, err
-	}
-	lease, err := os.CreateTemp(p.liveModulesDir(), "landing-*")
-	if err != nil {
-		return nil, err
-	}
-	if _, err := lease.WriteString(strings.TrimSpace(commit + " " + repo)); err != nil {
-		lease.Close()
-		return nil, err
-	}
-	testPause("live-marker-written")
-	if err := unix.Flock(int(lease.Fd()), unix.LOCK_EX); err != nil {
-		lease.Close()
-		return nil, err
-	}
-	return lease, nil
-}
-
-// liveCommits lists the commits of landings in flight; stale markers (their
-// landing is gone: the lock is free) are removed.
-// liveCommit is a commit in flight and the repository that has it.
-type liveCommit struct{ commit, repo string }
-
-func (p *project) liveCommits() []liveCommit {
-	files, _ := filepath.Glob(filepath.Join(p.liveModulesDir(), "landing-*"))
-	var commits []liveCommit
-	for _, file := range files {
-		f, err := os.Open(file)
-		if err != nil {
-			continue
-		}
-		if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
-			_ = os.Remove(file)
-			f.Close()
-			killPoint("live-marker-removed")
-			continue
-		}
-		data, _ := io.ReadAll(f)
-		f.Close()
-		commit, repo, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
-		if !oidLine.MatchString(commit) {
-			continue
-		}
-		// Every live commit lives in the canonical repository.
-		repo = p.repo
-		commits = append(commits, liveCommit{commit, repo})
-	}
-	return commits
-}
 
 // importModules stores a spooled submodule stream (if any) in the mirrors and
 // checks that commit's submodule commits are all there, under the modules
@@ -455,14 +387,11 @@ func touchPin(mirror, commit string) error {
 }
 
 // usedModules maps each submodule path (nested joined with /) to the commits
-// the published tip and the landings in flight use, recursively.
+// the published tip uses, recursively.
 func (p *project) usedModules() (map[string]map[string]bool, error) {
 	used := map[string]map[string]bool{}
-	// private: the root is an exec -commit candidate, whose own submodule
-	// commits live in its private mirrors, not the shared ones walked here:
-	// a commit the shared mirror lacks is the candidate's own, not an error.
-	var walk func(dir, commit, prefix string, private bool) error
-	walk = func(dir, commit, prefix string, private bool) error {
+	var walk func(dir, commit, prefix string) error
+	walk = func(dir, commit, prefix string) error {
 		links, err := gitlinks(dir, commit)
 		if err != nil {
 			return err
@@ -473,25 +402,15 @@ func (p *project) usedModules() (map[string]map[string]bool, error) {
 			}
 			used[prefix+l.path][l.commit] = true
 			if mirror := p.mirrorPath(prefix + l.path); dirExists(mirror) {
-				if private {
-					if _, err := gitIn(mirror, "cat-file", "-e", l.commit+"^{commit}"); err != nil {
-						continue
-					}
-				}
-				if err := walk(mirror, l.commit, prefix+l.path+"/", private); err != nil {
+				if err := walk(mirror, l.commit, prefix+l.path+"/"); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	// The published tip and every landing in flight.
-	roots := p.liveCommits()
 	if tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef); err == nil {
-		roots = append(roots, liveCommit{tip, p.repo})
-	}
-	for _, root := range roots {
-		if err := walk(root.repo, root.commit, "", root.repo != p.repo); err != nil {
+		if err := walk(p.repo, tip, ""); err != nil {
 			return used, err
 		}
 	}

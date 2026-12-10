@@ -54,7 +54,6 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	finishUps(ctx, cfg)
 	finishReleases(ctx, cfg)
 	finishPinCollections(cfg)
-	scanQueues(cfg)
 	sweepMountPoints(cfg)
 	sweepAtomicTemps(cfg)
 	sweepGitLocks(cfg)
@@ -435,22 +434,6 @@ func finishPinCollections(cfg *Config) {
 	}
 }
 
-// --- ticket queues -------------------------------------------------------
-
-// scanQueues discards the tickets of dead holders in the publication queue,
-// as the next arrival would; a queue nobody joins again is cleaned too.
-// Queue directories of the retired landing train (locks/train-*.queue) are
-// left as they are: nothing reads or writes them any more.
-func scanQueues(cfg *Config) {
-	q := publicationQueue(cfg)
-	if _, err := os.Stat(q.dir); err != nil {
-		return
-	}
-	if err := q.withLock(cfg, func() error { _, err := q.scan(); return err }); err != nil {
-		logger.Warn("queue scan failed; retried next round", "queue", q.what, "error", err)
-	}
-}
-
 // --- transient mount points ----------------------------------------------
 
 // sweepMountPoints removes empty mount points of transients whose lease is
@@ -484,7 +467,7 @@ func sweepMountPoints(cfg *Config) {
 func sweepAtomicTemps(cfg *Config) {
 	dirs := []string{cfg.State, cfg.lockDir(), purgeDir(cfg), releaseDir(cfg), filepath.Join(cfg.State, "runtime"),
 		filepath.Join(cfg.State, "restore"), discardedDir(cfg), archiveDir(cfg),
-		filepath.Join(cfg.lockDir(), "publication.queue"), cfg.Root,
+		cfg.Root,
 		// The folders' records and journals (saveFolder, saveJournal,
 		// saveCreateJournal, saveRestoreJournal, removeFolder): slice
 		// folder-r4 found this directory unswept.
@@ -585,8 +568,7 @@ func sweepIncoming(cfg *Config) {
 // such a pack, nothing else removes it). Only what has not changed for
 // gitLockAge is taken: a live index-pack writes its pack all along. The
 // client resends the objects, so removing them loses nothing; a rerun is a
-// no-op (R4, slice r4-none). exec -commit repositories are swept whole by
-// sweepExecDirs.
+// no-op (R4, slice r4-none).
 func sweepQuarantines(cfg *Config) {
 	for _, repo := range gitRepos(cfg) {
 		store := filepath.Join(repo, "objects")

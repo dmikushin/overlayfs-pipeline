@@ -77,8 +77,7 @@ func setupLogging(cfg *Config, op string) io.Closer {
 	invocation := newID()[:12]
 	invocationID = invocation
 	// One request id per client request: the daemon chooses it and passes
-	// it down; every invocation the request starts (train, phases, nested
-	// commands) records it next to its own invocation id. A command run
+	// it down; every invocation the request starts (nested commands) records it next to its own invocation id. A command run
 	// without the daemon is its own request.
 	requestID = os.Getenv(requestEnv)
 	topOfRequest := requestID != "" && os.Getenv(requestTopEnv) == ""
@@ -419,8 +418,7 @@ func writeAtomic(path string, data []byte) error {
 // writer never waits for out's reader. Overflow is dropped and counted. Lines
 // that decide or explain an outcome (decisive) are also kept aside: when
 // anything was dropped they are written again at the end, after the count,
-// so the client always learns why. Adapter lines (overlay-land:) also go to
-// the audit log. The incomplete last line is kept in partial, bounded by
+// so the client always learns why. The incomplete last line is kept in partial, bounded by
 // lineMax: a command that prints without newlines cannot grow it without
 // limit; past the bound the writer flushes what it has as one line with a
 // truncation marker and keeps going.
@@ -479,7 +477,7 @@ func (w *asyncWriter) setLineMax(n int) {
 }
 
 func isDecisive(line []byte) bool {
-	return bytes.HasPrefix(line, []byte("overlay-land:")) || bytes.Contains(line, []byte("level=ERROR")) || cutLine(line)
+	return bytes.Contains(line, []byte("level=ERROR")) || cutLine(line)
 }
 
 // emitLine handles one complete line (ending in '\n') out of partial.
@@ -491,9 +489,6 @@ func (w *asyncWriter) emitLine(line []byte) {
 		w.decisive = append(w.decisive, line)
 		if len(w.decisive) > keptLines {
 			w.decisive = w.decisive[len(w.decisive)-keptLines:]
-		}
-		if bytes.HasPrefix(line, []byte("overlay-land:")) {
-			auditLogger.Info("adapter", "line", string(bytes.TrimSpace(line)))
 		}
 	}
 }
@@ -626,10 +621,10 @@ func (b *lockedBuffer) flush() {
 	b.buf.Reset()
 }
 
-// buildOutput carries the output of the train's phases (the project's
-// verify build among them) to the client without ever blocking the train,
-// which holds a ticket every later landing waits for. It drops and counts
-// only beyond 65536 queued writes.
+// buildOutput carries the output of a source checkout (`run -commit` of
+// prepareSourceSnapshotCommand) to the client without ever blocking it,
+// while it holds the project's up lock. It drops and counts only beyond
+// 65536 queued writes.
 var buildOutput = transcribed(newAsyncWriter("build output", os.Stderr, 65536))
 
 func transcribed(w *asyncWriter) *asyncWriter {

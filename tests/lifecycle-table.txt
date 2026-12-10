@@ -40,8 +40,13 @@
 # Slice train-removal (~/scratch/overlayfs-pipeline/train-removal/REPORT.md, unsigned) removed the rows of
 # state/locks/train-* (queue, next, tickets, temporaries) and projects/*.rejected (directory, logs, temporaries):
 # the code no longer creates them (train.go and the rejection log were deleted with the landing train).
+# Slice train2 (~/scratch/overlayfs-pipeline/train2/REPORT.md, unsigned) removed the rows of state/locks/publication.queue
+# (directory, lock, next, tickets, temporaries: run -publish and reservation.go deleted), state/exec (5 rows: exec -commit
+# and its functions were already gone) and projects/*.live (2 rows: holdModulesIn and liveCommits deleted, nothing writes
+# the markers); dropped execLock (no such function) from state/locks/project-*.lock and the retired landing from two rows.
 # Previous signature (covers the table of a7ea45a2c1e5, none of the b6-folder rows): GLM-5.3 (Dario agent, independent reviewer signed-lists3) 2026-12-09 a7ea45a2c1e5
-# signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
+# Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
+#   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
 backend/.store-id	storeloss.go:writeStoreID	pipeline lifetime, replaced on store loss	writeAtomic overwrite (one file)
 backend/.*-[0-9]*	ops.go:writeAtomic (temporary of backend/.store-id)	one write	removed by writeAtomic's defer; after a kill by journal.go:sweepAtomicTemps (recoveryPass; cfg.Root is in its list) once older than atomicTempAge
@@ -83,17 +88,8 @@ state/locks/maintenance.gate	ops.go:lockMaintenance	pipeline lifetime	fixed name
 state/locks/worktrees-lost.lock	storeloss.go:recordWorktreeLost, storeloss.go:pruneWorktreesLost	pipeline lifetime	fixed name (bounded)
 state/locks/projects.lock	volume_source.go:claim	pipeline lifetime	fixed name (bounded)
 state/locks/admission.lock	publication.go:countAdmission	pipeline lifetime	fixed name (bounded)
-state/locks/project-*.lock	project.go:stateLock, upLock, execLock, modules.go:modulesLock	project lifetime	fixed names per project (bounded by project count); not removed by down -purge
-state/locks/publication.queue	reservation.go:enqueue	pipeline lifetime	directory
-state/locks/publication.queue.lock	reservation.go:enqueue	pipeline lifetime	fixed name
-state/locks/publication.queue/next	reservation.go:enqueue	pipeline lifetime	overwrite (writeAtomic)
-state/locks/publication.queue/*.ticket	reservation.go:enqueue	one publisher	reservation.go:release; a ticket whose lock is free: reservation.go:scan
+state/locks/project-*.lock	project.go:stateLock, upLock, modules.go:modulesLock	project lifetime	fixed names per project (bounded by project count); not removed by down -purge
 state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	gc.go:pruneFlatLocks in every sweep -apply when unheld
-state/exec	project.go:execCandidate	pipeline lifetime	never
-state/exec/*	project.go:execCandidate	pipeline lifetime (one per project)	never (bounded by project count)
-state/exec/*/exec-*.lease	project.go:execCandidate	one exec -commit request	defer in execCandidate; project.go:sweepExecDirs (daemon start, every reap interval, every exec -commit) when its lock is free
-state/exec/*/exec-*	project.go:execCandidate	one exec -commit request	removed with its lease (same reclaim)
-state/exec/*/exec-*/**	project.go:execCandidate (private repository and mirrors, git)	one exec -commit request	removed with its lease (same reclaim)
 state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
 state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
 state/format_migrations.log	identity.go:journalFormat	pipeline lifetime (one line per migration attempt)	rotated at migrations_log_max_bytes (0: 1 MiB) into format_migrations.log.1 by identity.go:journalFormat (one generation kept, like rotate_log caps the other logs)
@@ -108,7 +104,6 @@ state/discarded/*	worktree.go:recordDiscarded	project and uid lifetime	overwrite
 state/worktrees-lost.jsonl	storeloss.go:writeWorktreesLost (from recordWorktreeLost)	for the life of the service; each entry 30 days	storeloss.go:pruneWorktreesLost, every background maintenance round (maintenance.go:finishMaintenanceRound) and every append atomically drop entries older than 30 days (worktreesLostKeep)
 state/.*-[0-9]*	ops.go:writeAtomic	one write	removed by writeAtomic's defer; after a kill journal.go:sweepAtomicTemps (recoveryPass) once older than atomicTempAge
 state/locks/.*-[0-9]*	ops.go:writeAtomic	one write	journal.go:sweepAtomicTemps
-state/locks/publication.queue/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps
 state/purges/.*-[0-9]*	ops.go:writeAtomic (journal.go:writePurgeJournal)	one write	journal.go:sweepAtomicTemps
 state/archives	archive.go:beginArchive (MkdirAll)	pipeline lifetime	never (directory; its entries are bounded below)
 state/archives/*.json	archive.go:beginArchive (writeAtomic; journal of archive.go:archiveSnapshot)	one archive of a transient snapshot	archive.go:endArchive at the archive's end; after a kill archive.go:finishArchives (recoveryPass) once the transient's lease is free
@@ -142,7 +137,7 @@ projects/.*-[0-9]*	ops.go:writeAtomic (project.go:saveState, volume_source.go:cl
 projects/*.claim	volume_source.go:claim	project lifetime	volume_source.go:up (failed new project), volume_source.go:down -purge
 projects/*.json	project.go:saveState	project lifetime	volume_source.go:down -purge
 projects/*.git	volume_source.go:createVolumeSourceRepository	project lifetime	volume_source.go:down -purge
-projects/*.git/**	git (createVolumeSourceRepository, receiveObjectsFrom, landing)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer; after a kill by journal.go:sweepQuarantines (recoveryPass) once unchanged for gitLockAge
+projects/*.git/**	git (createVolumeSourceRepository, receiveObjectsFrom)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer; after a kill by journal.go:sweepQuarantines (recoveryPass) once unchanged for gitLockAge
 projects/*.new	volume_source.go:createVolumeSourceRepository	one up	removed (RemoveAll) at the next createVolumeSourceRepository, renamed into place on success
 projects/*.new/**	git (volume_source.go:createVolumeSourceRepository)	one up	with projects/*.new
 projects/*.shadow.git	worktree.py:Chain.private_repo	project lifetime	volume_source.go:down -purge (journaled paths)
@@ -151,8 +146,6 @@ projects/*.shadow.git.tmp-*	worktree.py:Chain.private_repo	one creation of the p
 projects/*.shadow.git.lock	worktree.py:Chain.private_lock	project lifetime	fixed name per project; volume_source.go:down -purge
 projects/*.modules	modules.go:receiveModules	project lifetime	pins dropped by modules.go:collectPins (gc --prune=now); dir removed by down -purge
 projects/*.modules/**	modules.go:receiveModules (mirrors, git), modules.go:touchPin	project lifetime	modules.go:collectPins; down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
-projects/*.live	modules.go:holdModulesIn	project lifetime	down -purge
-projects/*.live/landing-*	modules.go:holdModulesIn	one landing	modules.go:liveCommits removes when the flock is free
 layers	config.go:initPipeline	pipeline lifetime	never
 layers/.mount-scan-*.json	worktree.go:writeMountScan	one wtchain request	removed by its caller's defer (worktree.go:wtchain, runMaintenanceStep); after a kill journal.go:sweepAtomicTemps once older than atomicTempAge
 layers/*	worktree.py:Chain.__init__	project lifetime	never (one per project with worktree mode)
@@ -174,7 +167,7 @@ layers/*/locks	worktree.py:Chain.lockfile	project lifetime	directory
 layers/*/locks/*.lock.alive	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile at Chain.op_unregister once no daemon holds .alive; a kill there is undone by the rerun of Chain.op_unregister, which reruns drop_lockfile and removes a .busy left without .alive (inventory row Chain.drop_lockfile, idempotent:worktree.py:Chain.op_unregister)
 layers/*/locks/*.lock.busy	worktree.py:Chain.lockfile (op_ensure)	while registered	worktree.py:Chain.drop_lockfile (as .alive)
 layers/*/chains	worktree.py:Chain.__init__	project lifetime	directory
-layers/*/chains/*.json	worktree.py:Chain.save_chain	while a registration or the published tip uses it	worktree.py:Chain.op_gc (maintenance: worktree.go:maintainWorktreeChain every reap interval and after landings)
+layers/*/chains/*.json	worktree.py:Chain.save_chain	while a registration or the published tip uses it	worktree.py:Chain.op_gc (maintenance: worktree.go:maintainWorktreeChain every reap interval)
 layers/*/chains/*.json.tmp-*	worktree.py:write_json (Chain.save_chain)	one record write	Chain.op_gc
 layers/*/layers	worktree.py:Chain.__init__	project lifetime	directory
 layers/*/layers/base-*	worktree.py:Chain.add_layer	while a chain uses it or a pin holds it	Chain.op_gc

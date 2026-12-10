@@ -46,7 +46,8 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   status    show configuration, head, pause flag, space and inventory
   head      print the published generation
   list      list snapshots (-usage adds bytes and inodes)
-  run       build in a mounted snapshot: run [-publish|-commit NAME] [-generation G] [-protect R]... -- cmd...
+  run       commit a command's result in a mounted snapshot as NAME (up uses it to materialize a
+            volume's source): run -commit NAME [-generation G] [-protect R]... -- cmd...
   sweep     reclaim unprotected snapshots: sweep [-apply] [-everything] [ROOT...]
   remove    delete one unprotected committed leaf: remove [-apply] NAME
   archive   write a committed snapshot as tar: archive -o FILE NAME
@@ -56,6 +57,8 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   resume    admit builds again
   daemon    run the plugin and serve clients on the config's control socket
   check-state  exit 0 if this release accepts the state format on disk (its own or an older one), non-zero naming both formats if not
+  handover  PREFIX: hand the serving daemons over to the release PREFIX/current names (install.sh --activate, systemctl reload)
+  generation  print the generation of a project's published line: generation -project P
 
 Projects (declared by overlayfs-pipeline.yml in the project's repository):
   up        converge a project to its file: up [-f FILE] [--source REPO] (--source: HEAD of REPO becomes the source of a new project
@@ -69,12 +72,20 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   project   print the project's canonical repository and published ref: project -project P
   worktree  worktree mode, as the caller: worktree create NAME [--base OID] | remove NAME [--discard] | ls | status [NAME] | verify | recover [NAME] | import PATH|--all [--dry-run] [--jobs N]
   wtchain   the service side of worktree mode: wtchain -project P -op OP [-base OID] [-name N] [-chain ID]
+  folder    agent folders: folder create --project P [--name N] [--base REV] | release ID | ls | status ID |
+            rechain ID [--base REV] | lease ID | unlease ID | adopt | adopt-state  [--json]
+  agent     inside a folder's sandbox: one request to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT): agent OP ...
 
 Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,
-project, status, list, head and sweep (plan only) are sent to the
-daemon at $BUILD_SNAPSHOTTER_CONTROL (default
+explain, project, status, list, head, sweep (plan only), wtchain and folder
+are sent to the daemon at $BUILD_SNAPSHOTTER_CONTROL (default
 /run/overlayfs-pipeline/control.sock). Everything else is for operators, run
 as the service user with -config.
+
+Internal (started by the engine itself, not for users): folder-mount,
+folder-job, mount-worker, mount-worker-wait, fork-mount-helper,
+build-exec-gate, request-supervisor, fs-read, audit-append, restore-runtime
+(a project's restore after a store loss).
 
 Exit status: 0 success, 1 failure, 2 usage, 75 refused for now (paused, low
 space, lock timeout); a failing build command keeps its own status.
@@ -101,8 +112,8 @@ func main() {
 	switch {
 	case finalLogged || errors.As(err, &status):
 	case ctx.Err() != nil:
-		// Stopped on purpose (SIGTERM/SIGINT): a speculative build the
-		// train cancels, an exec the client left, a down. Not a failure.
+		// Stopped on purpose (SIGTERM/SIGINT): a request the client left,
+		// a daemon stopping. Not a failure.
 		logger.Info("cancelled", "after", err.Error(), "exit", code)
 	default:
 		logger.Error(err.Error(), "exit", code)
@@ -207,7 +218,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	var generation, commit, reason, output, input, expect string
-	var publish, apply, everything, usageFlag, asJSON, setHead, purge, fullArgv, legacyName bool
+	var apply, everything, usageFlag, asJSON, setHead, purge, fullArgv, legacyName bool
 	var protect stringList
 	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
@@ -249,7 +260,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		flags.BoolVar(&usageFlag, "usage", false, "add size and inode columns (scans active uppers)")
 	case "run":
 		flags.StringVar(&generation, "generation", "", "committed parent; defaults to current head")
-		flags.BoolVar(&publish, "publish", false, "commit and publish as head only after the command exits zero")
 		flags.StringVar(&commit, "commit", "", "commit a named snapshot without updating head")
 		flags.Var(&protect, "protect", "root kept by automatic maintenance (repeatable)")
 	case "sweep", "remove":
@@ -429,11 +439,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		}
 		return pin(ctx, cfg, positional[0], positional[2:])
 	case "run":
-		if len(positional) == 0 {
-			return usageError{errors.New("run requires -- command [args...]")}
-		}
-		if commit != "" && publish {
-			return usageError{errors.New("-commit and -publish are mutually exclusive")}
+		if len(positional) == 0 || commit == "" {
+			return usageError{errors.New("run requires -commit NAME -- command [args...]")}
 		}
 		for _, name := range append([]string{commit, generation}, protect...) {
 			if name != "" {
@@ -442,7 +449,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 				}
 			}
 		}
-		return runBuild(ctx, cfg, buildOptions{parent: generation, name: commit, publish: publish, protect: protect, args: positional})
+		return runBuild(ctx, cfg, buildOptions{parent: generation, name: commit, protect: protect, args: positional})
 	}
 	sn, closeConn, err := dial(cfg)
 	if err != nil {

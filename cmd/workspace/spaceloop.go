@@ -9,8 +9,8 @@ package main
 //	B2  one ledger under one mutex holds every admitted (live) and queued
 //	    job's reservation; it lives in memory only and starts empty with the
 //	    daemon (no job outlives the daemon that admitted it);
-//	B3  a landing, an exec and a worktree create (`wtchain -op ensure -name`)
-//	    state a reservation and are admitted only while
+//	B3  a worktree create (`wtchain -op ensure -name`) and a folder create
+//	    or adopt state a reservation and are admitted only while
 //	    free - SUM(Q x reservation) - E > LOW on the filesystem they write,
 //	    and free inodes - E_inodes > LOW_inodes;
 //	B4  reclaim, started by the sampler when bytes, inodes or memory are short
@@ -133,7 +133,7 @@ func (s spaceSample) memoryShort() bool {
 
 type spaceJob struct {
 	id      uint64
-	kind    string // land, exec, worktree, folder
+	kind    string // worktree, folder
 	project string
 	key     string // worktree: "<uid>/<name>"
 	reserve uint64
@@ -210,16 +210,15 @@ type spaceLedger struct {
 	// registered lists the "<uid>/<name>" keys of a project's registered
 	// worktrees (nil: unknown, nothing is dropped).
 	registered func(project string) map[string]bool
-	// defaultReserve: the reservation of a landing or exec never measured
-	// whose warm tree is unknown or smaller (never 0); defaultWorktree the
-	// same for a worktree.
+	// defaultReserve: the reservation of a job of another kind (unit tests;
+	// the daemon admits only worktrees and folders) never measured whose
+	// warm tree is unknown or smaller (never 0); defaultWorktree the same
+	// for a worktree.
 	defaultReserve, defaultWorktree uint64
 	// ceiling is the absolute cap of a reservation and what sets it (nil:
 	// none): a measured or warm-tree reservation otherwise ratchets up with
 	// every job, and its memory.max (Q x it) with it.
 	ceiling func(kind, project string) (uint64, string)
-	// exceeded counts the jobs their own cgroup ended at memory.max.
-	exceeded uint64
 	// folderCap: a folder's booking, its project's upper cap (folder.go).
 	folderCap func(project string) uint64
 	// fsSize is the size of the filesystem a job kind of a project writes:
@@ -233,7 +232,7 @@ type spaceLedger struct {
 	trimming map[string]bool
 	// statePath: where every sample and the ledger are written for status.
 	statePath string
-	// delegation: "ok", or why landings and execs are refused (status).
+	// delegation: "ok", or why the daemon's own leaf is not capped (status).
 	delegation string
 
 	live    map[uint64]*spaceJob
@@ -264,8 +263,6 @@ func newSpaceLedger() *spaceLedger {
 // requests that are not admitted against space.
 func admissionKind(argv []string) string {
 	switch argv[0] {
-	case "land", "exec":
-		return argv[0]
 	case "folder":
 		// A folder books its upper cap from its create (or adopt) to its release.
 		if flags := flagPairs(argv); flags["op"] == "create" || flags["op"] == "adopt" {
@@ -337,16 +334,7 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 	return r, basis
 }
 
-// jobExceeded counts a job its own cgroup ended at memory.max (status:
-// jobs_exceeded_memory_limit).
-func (l *spaceLedger) jobExceeded() {
-	l.mu.Lock()
-	l.exceeded++
-	l.mu.Unlock()
-}
-
-// reservationCeiling: 25 % of MemTotal (0 when unknown). The project's
-// landing.max_reservation_bytes went with the landing section.
+// reservationCeiling: 25 % of MemTotal (0 when unknown).
 func reservationCeiling(cfg *Config, kind, project string, memTotal uint64) (uint64, string) {
 	return memTotal / 4, "25% of MemTotal"
 }
@@ -564,22 +552,6 @@ func (l *spaceLedger) remember(kind, project string, measured uint64) {
 		h = h[len(h)-reservationHistory:]
 	}
 	l.history[key] = h
-}
-
-// finish ends a landing or exec: measured is its cgroup's memory.peak, the
-// next reservation basis (0: not measured, nothing remembered).
-func (l *spaceLedger) finish(j *spaceJob, measured uint64) {
-	if j == nil {
-		return
-	}
-	l.mu.Lock()
-	if measured > 0 {
-		l.remember(j.kind, j.project, measured)
-	}
-	delete(l.live, j.id)
-	l.cond.Broadcast()
-	l.mu.Unlock()
-	l.publish()
 }
 
 // worktreeCreated ends a worktree create request: a created worktree stays
@@ -809,7 +781,7 @@ func (l *spaceLedger) view() map[string]any {
 		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "mem_total": l.sample.MemSize, "daemon_memory_max": l.sample.DaemonMemMax, "daemon_memory_current": l.sample.DaemonMemCurrent, "psi_memory_some_avg10": l.sample.PSIMem,
 		"psi_cpu_some_avg10": l.sample.PSICPU, "swap_used": l.sample.SwapUsed, "fds": l.sample.FDs, "procs": l.sample.Procs,
 		"fuse_mounts": l.sample.FuseMounts, "fuse_mount_max": l.sample.FuseMountMax, "memory_short": l.sample.memoryShort(),
-		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "jobs_exceeded_memory_limit": l.exceeded, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
+		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
 }
 
 // publish writes the view for status (a report, never read back by the
@@ -1390,7 +1362,7 @@ func registeredWorktrees(cfg *Config, project string) map[string]bool {
 // delegationMissing starts every refusal and status line about it.
 const delegationMissing = "cgroup delegation missing: the unit needs Delegate=yes"
 
-// theCgroups bounds and measures every landing and exec (B3 (a)).
+// theCgroups is the daemon's delegated cgroup (jobcgroup.go).
 var theCgroups *jobCgroups
 
 // startSpaceLoop builds the daemon's ledger (with the registered worktrees,
@@ -1458,8 +1430,8 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	return l
 }
 
-// warmSize is the first-time reservation: the project's generation snapshot
-// for a landing or exec, its worktree layers for a worktree.
+// warmSize is the first-time reservation: its worktree layers for a
+// worktree, the project's generation snapshot otherwise.
 func warmSize(ctx context.Context, cfg *Config, kind, project string) uint64 {
 	if kind == "worktree" {
 		dir := filepath.Join(cfg.WorktreeLayers, project)
