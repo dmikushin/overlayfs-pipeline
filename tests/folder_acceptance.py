@@ -576,6 +576,9 @@ def s2(e):
         lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(fa["mount"], "src/f.c")).stdout.split("\n")
         check("s2_rechain%d_f_has_both_lines" % step, lines[:2] == ["#define AGENT 1", "#define UP 1"], repr(lines[:2]))
         targets, _ = plan(e, fa)
+        if step == 1:
+            dropped = info["rechain"].get("dropped_same_as_new_lower", [])
+            check("s2_rechain1_drops_redundant_header", "include/lib.h" in dropped, repr(dropped))
         check("s2_rechain%d_invalidates_old_outputs" % step, targets == cold_targets, "plan=%s want=%s; dropped_same=%s deleted_build_outputs=%d"
               % (sorted(targets), sorted(cold_targets), info["rechain"].get("dropped_same_as_new_lower"), len(info["rechain"].get("deleted_build_outputs", []))))
         b = e.sandbox(fa, "ninja >/tmp/ninja.log 2>&1 && ./prog", check_rc=False)
