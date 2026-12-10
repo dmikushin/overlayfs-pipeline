@@ -233,7 +233,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		// reads the new epoch.
 		// After seeding, wait as long as a publication may (a sweep is bounded
 		// by sweep_timeout_seconds) instead of giving up with the seed done.
-		maint, err := lockFile(cfg, filepath.Base(cfg.maintLock()), unix.LOCK_SH, cfg.publicationWait(), "maintenance")
+		maint, err := lockFile(cfg, filepath.Base(cfg.maintLock()), unix.LOCK_SH, cfg.lockWait(), "maintenance")
 		if err != nil {
 			if lease != nil {
 				lease.Close()
@@ -266,10 +266,6 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			killPoint("up-state-saved")
 			// A down killed while releasing is superseded by this up.
 			_ = os.Remove(releaseJournalPath(cfg, p.name))
-			err = os.Remove(trainClosedPath(cfg, p.name))
-			if errors.Is(err, os.ErrNotExist) {
-				err = nil
-			}
 		}
 		state.Close()
 		maint.Close()
@@ -485,18 +481,10 @@ func createVolumeSourceRepository(repo string, objects *os.File, tip string) err
 	return fsyncRef(filepath.Dir(repo), filepath.Base(repo)) // the rename, recorded in the projects directory
 }
 
-func trainClosedPath(cfg *Config, name string) string {
-	return filepath.Join(cfg.lockDir(), trainPrefix+name+".closed")
-}
-
-// down closes the project's train to new landings (exit 75 "project is
-// down") and drains it: the landings already in it finish on their own merits
-// (published or refused), bounded by publication_wait_seconds. Only then is
-// the project marked down, so running execs cancel themselves. It deletes
-// nothing: the canonical repository, the stored file and every snapshot stay,
-// and up brings the project back. A drain that does not finish in time is
-// refused with 75; the train stays closed (run down again, or up). purge
-// (operator only, never through the socket) deletes the project.
+// down marks the project down, so running execs cancel themselves. It
+// deletes nothing: the canonical repository, the stored file and every
+// snapshot stay, and up brings the project back. purge (operator only, never
+// through the socket) deletes the project.
 func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	lock, err := upLock(cfg, name, "going down")
 	if err != nil {
@@ -508,28 +496,6 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err
-	}
-	if err := writeAtomic(trainClosedPath(cfg, name), []byte("project is down\n")); err != nil {
-		return err
-	}
-	q := trainQueue(cfg, name)
-	depth, err := q.depth(cfg)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	drained := depth
-	logger.Info("train closed; draining", "project", name, "in_train", depth)
-	deadline := time.Now().Add(cfg.publicationWait())
-	for depth > 0 {
-		if time.Now().After(deadline) {
-			// Not a refusal (75 is for requests that changed nothing): the
-			// train is closed, the project is not down yet.
-			return fmt.Errorf("down: project %s is not down yet: %d landings of project %s are still in the train after %s (publication_wait_seconds); the train stays closed to new landings (run down again to keep draining, or up to reopen it)", name, depth, name, cfg.publicationWait())
-		}
-		time.Sleep(trainPoll)
-		if depth, err = q.depth(cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
 	}
 	state, err := stateLock(cfg, name, unix.LOCK_EX)
 	if err != nil {
@@ -547,7 +513,7 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	// From here the project is down: every later failure says so, with
 	// exit 1, never 75 (retry), which is for requests that changed nothing.
 	unfinished := func(what string, err error) error {
-		return fmt.Errorf("project %s is down (train closed, %d landings drained); but %s (run down again): %w", name, drained, what, err)
+		return fmt.Errorf("project %s is down; but %s (run down again): %w", name, what, err)
 	}
 	if purge {
 		// The purge removes the folder-private directory (folder
@@ -570,7 +536,7 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			return unfinished("its mirrors could not be locked, so nothing was purged", err)
 		}
 		defer mods.Close()
-		paths := []string{p.repo, p.recordPath(), trainClosedPath(cfg, name), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
+		paths := []string{p.repo, p.recordPath(), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
 			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock", cfg.folderPrivate(name)}
 		// Journaled before the first removal: a kill midway is rolled
 		// forward by the daemon (finishPurges) or by the next up.
@@ -581,12 +547,12 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 		if err := runPurge(cfg, name); err != nil {
 			return unfinished("the purge failed", err)
 		}
-		fmt.Fprintf(clientStdout, "project %s is purged: train drained (%d landings finished), %d snapshots released, canonical repository deleted\n", name, drained, removed)
-		logger.Info("project down", "project", name, "drained", drained, "purge", true, "released", removed)
+		fmt.Fprintf(clientStdout, "project %s is purged: %d snapshots released, canonical repository deleted\n", name, removed)
+		logger.Info("project down", "project", name, "purge", true, "released", removed)
 		return nil
 	}
-	fmt.Fprintf(clientStdout, "project %s is down: train drained (%d landings finished), nothing deleted; up brings it back\n", name, drained)
-	logger.Info("project down", "project", name, "drained", drained, "purge", false)
+	fmt.Fprintf(clientStdout, "project %s is down: nothing deleted; up brings it back\n", name)
+	logger.Info("project down", "project", name, "purge", false)
 	return nil
 }
 
@@ -654,7 +620,7 @@ func ps(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(clientStdout, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION\tQUEUED")
+	fmt.Fprintln(clientStdout, "PROJECT\tSTATE\tEPOCH\tPUBLISHED\tGENERATION")
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
 		if err != nil {
@@ -675,8 +641,7 @@ func ps(ctx context.Context, cfg *Config) error {
 		}
 		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		generation, _ := generationOf(ctx, p, records)
-		depth, _ := trainQueue(cfg, name).depth(cfg)
-		fmt.Fprintf(clientStdout, "%s\t%s\t%d\t%s\t%s\t%d\n", name, state, p.state.Epoch, published, generation, depth)
+		fmt.Fprintf(clientStdout, "%s\t%s\t%d\t%s\t%s\n", name, state, p.state.Epoch, published, generation)
 	}
 	// A new project being brought up has no record yet: shown by its marker.
 	markers, _ := filepath.Glob(filepath.Join(cfg.State, "runtime", "*.up.json"))
@@ -686,7 +651,7 @@ func ps(ctx context.Context, cfg *Config) error {
 			continue
 		}
 		if activity := upActivity(cfg, name); activity != "" {
-			fmt.Fprintf(clientStdout, "%s\tnew (%s)\t-\t-\t-\t0\n", name, activity)
+			fmt.Fprintf(clientStdout, "%s\tnew (%s)\t-\t-\t-\n", name, activity)
 		}
 	}
 	return nil
@@ -839,7 +804,7 @@ func overlaps(a, b string) bool {
 // runs under the global projects lock, so two ups cannot both claim one
 // directory; a claim stays until down -purge.
 func claim(cfg *Config, spec *projectFile) error {
-	lock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.publicationWait(), "projects")
+	lock, err := lockFile(cfg, "projects.lock", unix.LOCK_EX, cfg.lockWait(), "projects")
 	if err != nil {
 		return err
 	}

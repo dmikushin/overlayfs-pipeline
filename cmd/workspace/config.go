@@ -39,11 +39,6 @@ type Config struct {
 	// (one generation kept) by identity.go:journalFormat, so a migration step
 	// that keeps failing cannot grow it without bound. 0: 1 MiB.
 	MigrationsLogMaxBytes int64 `json:"migrations_log_max_bytes,omitempty"`
-	// VerifyLogMaxBytes bounds the output kept for each rejected candidate
-	// (its last bytes; 0: 1 MiB); VerifyLogKeep is how many rejection logs a
-	// project keeps (0: 20).
-	VerifyLogMaxBytes int64 `json:"verify_log_max_bytes,omitempty"`
-	VerifyLogKeep     int   `json:"verify_log_keep,omitempty"`
 	// ServiceMemoryMaxBytes caps the daemon's own memory (and its
 	// maintenance children's): memory.max of its leaf <service>/daemon (no
 	// memory.high: see limitDaemonLeaf); 0: 16 GiB. Jobs are capped by their own
@@ -84,16 +79,18 @@ type Config struct {
 	MaintenanceIntervalSeconds int `json:"maintenance_interval_seconds,omitempty"`
 	// LockTimeoutSeconds bounds every wait for the maintenance lock.
 	LockTimeoutSeconds int `json:"lock_timeout_seconds"`
-	// PublicationWaitSeconds bounds how long a -publish build waits for the
-	// publication reservation, and each wait of a train landing for a
-	// speculation slot or for the landings in front of it.
-	PublicationWaitSeconds int `json:"publication_wait_seconds"`
+	// LockWaitSeconds bounds the long lock waits: a -publish build's wait for
+	// the publication reservation, an up's wait for maintenance after seeding,
+	// the projects, modules and worktree-chain locks. The JSON key is historic
+	// (it named the publication wait); existing config files carry it.
+	LockWaitSeconds int `json:"publication_wait_seconds"`
 	// PublicationQueueMax refuses a new publisher at once when this many are
-	// already queued for the reservation or for one landing train.
+	// already queued for the publication reservation (run -publish).
 	PublicationQueueMax int `json:"publication_queue_max"`
-	// SpeculationDepth is how many landings at the front of a train verify
-	// at once, each on top of the candidates in front of it.
-	SpeculationDepth int `json:"speculation_depth"`
+	// SpeculationDepth is read and ignored: the key of the retired landing
+	// train, still present in config files written before its removal, which
+	// loadConfig's DisallowUnknownFields would otherwise refuse.
+	SpeculationDepth int `json:"speculation_depth,omitempty"`
 	// CleanupTimeoutSeconds bounds RPCs issued while unwinding a failure.
 	CleanupTimeoutSeconds int `json:"cleanup_timeout_seconds"`
 	// Protect lists snapshot names every sweep keeps, with their ancestry.
@@ -182,8 +179,8 @@ func (c *Config) lockTimeout() time.Duration {
 	return time.Duration(c.LockTimeoutSeconds) * time.Second
 }
 
-func (c *Config) publicationWait() time.Duration {
-	return time.Duration(c.PublicationWaitSeconds) * time.Second
+func (c *Config) lockWait() time.Duration {
+	return time.Duration(c.LockWaitSeconds) * time.Second
 }
 
 func (c *Config) readonlyPluginTimeout() time.Duration {
@@ -219,12 +216,6 @@ func (c *Config) readOnlyClients() int {
 }
 
 func (c *Config) leaseDir() string { return filepath.Join(c.State, "leases") }
-func (c *Config) verifyLogMaxBytes() int64 {
-	if c.VerifyLogMaxBytes > 0 {
-		return c.VerifyLogMaxBytes
-	}
-	return 1 << 20
-}
 
 // migrationsLogMaxBytes is the bound of <state>/format_migrations.log (0: 1 MiB).
 func (c *Config) migrationsLogMaxBytes() int64 {
@@ -232,13 +223,6 @@ func (c *Config) migrationsLogMaxBytes() int64 {
 		return c.MigrationsLogMaxBytes
 	}
 	return 1 << 20
-}
-
-func (c *Config) verifyLogKeep() int {
-	if c.VerifyLogKeep > 0 {
-		return c.VerifyLogKeep
-	}
-	return 20
 }
 
 // lineMaxBytes is the bound of one pending line in every asyncWriter (ops.go).
@@ -392,9 +376,6 @@ func (c *Config) validate() error {
 	if c.LogMaxBytes < 4096 {
 		problems = append(problems, "log_max_bytes must be at least 4096")
 	}
-	if c.VerifyLogMaxBytes < 0 || c.VerifyLogKeep < 0 {
-		problems = append(problems, "verify_log_max_bytes and verify_log_keep must not be negative (0: default)")
-	}
 	if c.ServiceMemoryMaxBytes != 0 && c.ServiceMemoryMaxBytes < 1<<30 {
 		problems = append(problems, "service_memory_max_bytes must be at least 1 GiB (0: 16 GiB)")
 	}
@@ -430,10 +411,7 @@ func (c *Config) validate() error {
 	if c.PublicationQueueMax < 1 {
 		problems = append(problems, "publication_queue_max must be at least 1")
 	}
-	if c.SpeculationDepth < 1 {
-		problems = append(problems, "speculation_depth must be at least 1")
-	}
-	if c.PublicationWaitSeconds < 1 {
+	if c.LockWaitSeconds < 1 {
 		problems = append(problems, "publication_wait_seconds must be at least 1")
 	}
 	if c.MaxClients < 1 {
@@ -496,8 +474,6 @@ func initPipeline(args []string) error {
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
 	flags.Int64Var(&cfg.MigrationsLogMaxBytes, "migrations-log-max-bytes", 0, "bound of <state>/format_migrations.log (0: 1 MiB)")
-	flags.Int64Var(&cfg.VerifyLogMaxBytes, "verify-log-max-bytes", 0, "bytes of output kept per rejected candidate (0: 1 MiB)")
-	flags.IntVar(&cfg.VerifyLogKeep, "verify-log-keep", 0, "rejection logs kept per project (0: 20)")
 	flags.Int64Var(&cfg.LineMaxBytes, "line-max-bytes", 0, "bound of one pending output line held in memory while a child prints without newlines (0: 1 MiB)")
 	flags.IntVar(&cfg.CheckpointDepth, "checkpoint-depth", 24, "flatten a parent chain of this many layers")
 	flags.Uint64Var(&cfg.MinFreeBytes, "min-free-bytes", 1<<30, "free bytes required to admit a build")
@@ -509,9 +485,8 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.MaintenanceMinIntervalSeconds, "maintenance-min-interval", 60, "seconds between sweeps forced by low space")
 	flags.IntVar(&cfg.MaintenanceIntervalSeconds, "maintenance-interval", 300, "seconds between background sweeps of the serving process")
 	flags.IntVar(&cfg.LockTimeoutSeconds, "lock-timeout", 600, "seconds to wait for the maintenance lock")
-	flags.IntVar(&cfg.PublicationWaitSeconds, "publication-wait", 3600, "seconds a -publish build waits for the publisher in front of it")
-	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the reservation or one landing train")
-	flags.IntVar(&cfg.SpeculationDepth, "speculation-depth", 8, "landings at the front of a train verified at once, stacked")
+	flags.IntVar(&cfg.LockWaitSeconds, "publication-wait", 3600, "seconds the long lock waits are bounded by (the publication reservation among them)")
+	flags.IntVar(&cfg.PublicationQueueMax, "publication-queue-max", 32, "publishers allowed to queue for the publication reservation")
 	flags.IntVar(&cfg.CleanupTimeoutSeconds, "cleanup-timeout", 30, "seconds allowed for failure-path RPCs")
 	flags.IntVar(&cfg.MaxClients, "max-clients", 256, "client connections the daemon serves at once")
 	flags.IntVar(&cfg.MaxClientsPerUID, "max-clients-per-uid", 0, "of max_clients, connections one peer uid holds at once (0: min(64, max_clients))")

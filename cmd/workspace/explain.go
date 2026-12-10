@@ -271,19 +271,19 @@ func readAudit(cfg *Config, fn func(auditRecord)) (notes []string, err error) {
 
 // requestSummary is what explain reports about one request.
 type requestSummary struct {
-	id, who, start, end, phase, outcome, cause   string
-	words                                        []string
-	argvObj                                      map[string]any
-	ticket, candidate, base, snapshot, verifyLog string
-	exit                                         string
-	invocations                                  []string
-	records                                      int
+	id, who, start, end, phase, outcome, cause string
+	words                                      []string
+	argvObj                                    map[string]any
+	snapshot                                   string
+	exit                                       string
+	invocations                                []string
+	records                                    int
 }
 
 func summarize(id string, records []auditRecord, fullArgs map[string][]string) requestSummary {
 	s := requestSummary{id: id, records: len(records)}
-	var lastError, rejected, refusedWhy, clientGone string
-	published, finished := false, false
+	var lastError, refusedWhy, clientGone string
+	finished := false
 	for _, r := range records {
 		msg := r.str("msg")
 		if s.start == "" {
@@ -299,35 +299,14 @@ func summarize(id string, records []auditRecord, fullArgs map[string][]string) r
 		if s.words == nil && s.argvObj == nil {
 			s.words, s.argvObj = recordArgv(r, "argv", fullArgs)
 		}
-		if t := r.str("ticket"); t != "" && r.str("train") != "" {
-			s.ticket = r.str("train") + ":" + t
-		}
-		for key, dst := range map[string]*string{"candidate": &s.candidate, "base": &s.base, "verify_log": &s.verifyLog} {
-			if v := r.str(key); v != "" {
-				*dst = v
-			}
-		}
 		switch {
-		case msg == "running landing adapter":
-			s.phase = "admitted"
-		case msg == "attempt":
-			s.phase = "build (attempt " + r.str("n") + ")"
-		case strings.HasPrefix(msg, "build cancelled"), strings.HasPrefix(msg, "base is no longer"), strings.HasPrefix(msg, "publication refused"):
-			s.phase = "rebuild"
-		case msg == "rejected":
-			s.phase = "verify"
-			rejected = "verify failed (" + r.str("error") + ")"
-			if last := r.str("verify_last_line"); last != "" {
-				rejected += ": " + last
-			}
+		case strings.HasPrefix(msg, "build cancelled"):
+			s.phase = "build"
 		case msg == "snapshot committed":
 			s.phase = "publish"
 			s.snapshot = r.str("snapshot")
 		case msg == "published":
 			s.phase = "published"
-			if r.str("train") != "" {
-				published = true
-			}
 			if v := r.str("snapshot"); v != "" {
 				s.snapshot = v
 			}
@@ -360,10 +339,6 @@ func summarize(id string, records []auditRecord, fullArgs map[string][]string) r
 	case !finished:
 		s.outcome = "unfinished (no terminal record: running, or its daemon stopped)"
 		s.cause = lastError
-	case published:
-		s.outcome = "published"
-	case rejected != "":
-		s.outcome, s.cause = "rejected", rejected
 	case s.exit == "0":
 		s.outcome = "succeeded"
 	case s.exit == fmt.Sprint(exitTempfail):
@@ -377,11 +352,8 @@ func summarize(id string, records []auditRecord, fullArgs map[string][]string) r
 	return s
 }
 
-// ticketPattern: TRAIN:N, a train's ticket (numbers restart per train).
-var ticketPattern = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,63}):([0-9]{1,20})$`)
-
 func explainKey(s string) bool {
-	return requestIDPattern.MatchString(s) || oidPattern.MatchString(s) || ticketPattern.MatchString(s)
+	return requestIDPattern.MatchString(s) || oidPattern.MatchString(s)
 }
 
 // argvLimit bounds each argument shown by -full-argv.
@@ -466,10 +438,10 @@ func hideSecrets(records []auditRecord, fullArgs map[string][]string) {
 }
 
 // explain prints what happened to one request (by its id), or one line per
-// request that carried a commit or a ticket TRAIN:N.
+// request that carried a commit.
 func explain(cfg *Config, args []string, full bool) error {
 	if len(args) != 1 || !explainKey(args[0]) {
-		return usageError{errors.New("explain takes one request id (12 hex digits), one full commit id or one ticket TRAIN:N")}
+		return usageError{errors.New("explain takes one request id (12 hex digits), or one full commit id")}
 	}
 	key := args[0]
 	if full {
@@ -482,7 +454,6 @@ func explain(cfg *Config, args []string, full bool) error {
 	if ferr != nil && full {
 		return fmt.Errorf("explain -full-argv: %w", ferr)
 	}
-	ticket := ticketPattern.FindStringSubmatch(key)
 	byID := map[string][]auditRecord{}
 	var order, carried []string
 	notes, err := readAudit(cfg, func(r auditRecord) {
@@ -494,13 +465,7 @@ func explain(cfg *Config, args []string, full bool) error {
 			order = append(order, id)
 		}
 		byID[id] = append(byID[id], r)
-		match := false
-		if ticket != nil {
-			match = r.str("train") == ticket[1] && r.str("ticket") == ticket[2]
-		} else if len(key) > 12 {
-			match = r.mentions(key)
-		}
-		if match && !slices.Contains(carried, id) {
+		if len(key) > 12 && r.mentions(key) && !slices.Contains(carried, id) {
 			carried = append(carried, id)
 		}
 	})
@@ -532,11 +497,7 @@ func explain(cfg *Config, args []string, full bool) error {
 		line("phase", s.phase)
 		line("outcome", s.outcome)
 		line("cause", s.cause)
-		line("ticket", s.ticket)
-		line("candidate", s.candidate)
-		line("base", s.base)
 		line("snapshot", s.snapshot)
-		line("verify_log", s.verifyLog)
 		line("processes", strings.Join(s.invocations, " "))
 		line("log", fmt.Sprintf("build-snapshotter logs %s (%d audit records)", s.id, s.records))
 		return nil
@@ -544,10 +505,7 @@ func explain(cfg *Config, args []string, full bool) error {
 	if len(carried) == 0 {
 		return fmt.Errorf("explain: no request in %s (rotated files included) carried %s", cfg.LogFile, key)
 	}
-	what := "commit"
-	if ticket != nil {
-		what = "ticket"
-	}
+	const what = "commit"
 	const screen = 20
 	if len(carried) > screen {
 		fmt.Fprintf(out, "%s %s: %d requests, the last %d shown\n", what, key, len(carried), screen)
@@ -563,9 +521,6 @@ func explain(cfg *Config, args []string, full bool) error {
 		fmt.Fprintf(out, "%s %s %s | %s | %s", id, s.start, s.who, shownCommand(s.words, s.argvObj, full), s.outcome)
 		if s.cause != "" {
 			fmt.Fprintf(out, " | cause: %s", s.cause)
-		}
-		if s.ticket != "" {
-			fmt.Fprintf(out, " | ticket %s", s.ticket)
 		}
 		if s.snapshot != "" {
 			fmt.Fprintf(out, " | snapshot %s", s.snapshot)

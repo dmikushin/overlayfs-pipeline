@@ -4936,7 +4936,7 @@ def r4_store_verifies(f):
 def review_r4_project_kill_points(tmp):
     """R4: up (new project and existing), claim, createVolumeSourceRepository, down and its release killed at each exported point end,
     after a daemon restart and one round, in one terminal state: a new project rolled back (name free, up works again);
-    an existing one with its train flag agreeing with its record; a killed down's release finished."""
+    an existing one up or down as its record says; a killed down's release finished."""
     # The exported daemon-project family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
     assert set(kill_points('daemon-project')) == {'up-journaled', 'canonical-staged', 'down-state-saved', 'up-state-saved', 'up-canonical', 'down-released-one'}, ('daemon-project', set(kill_points('daemon-project')) ^ {'up-journaled', 'canonical-staged', 'down-state-saved', 'up-state-saved', 'up-canonical', 'down-released-one'})
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
@@ -4955,35 +4955,21 @@ def review_r4_project_kill_points(tmp):
         wait_for(lambda: not left(), f'{point}: not rolled back: {left()}', 10)
         good(f.d.client('up', '-f', str(file), '--source', str(src)))
         print(f'PASS: up of a new project killed at {point}: rolled back by the automatic passes; up works again', flush=True)
-    closed = f.p.state / 'locks' / 'train-p.closed'
     good(f.d.client('down', 'p'))
     reached = r4_daemon_killing(f, 'up-state-saved')
     r = f.d.client('up', '-f', str(f.tmp / 'p.yml'))
     assert r.returncode != 0 and reached(), r.stderr[-300:]
-    assert closed.exists()
     r4_restart(f)
-    wait_for(lambda: not closed.exists(), 'up-state-saved: the train stayed closed', 10)
+    assert re.search(r'^p\tup\t', good(f.d.client('ps')), re.M)
     good(f.advance('src/a.c', 'after up kill\n', 'after up kill'))
     assert f.show('src/a.c') == 'after up kill\n' and f.snap(f.main()) in f.p.names()
-    print('PASS: up killed after its record: the round opens the train; up moves the project forward', flush=True)
+    print('PASS: up killed after its record: ps shows the project up; up moves the project forward', flush=True)
     reached = r4_daemon_killing(f, 'down-state-saved')
     r = f.d.client('down', 'p')
-    # down closes and drains the train before its record says down (slice
-    # harmless), so a kill after the record leaves the two agreeing; the
-    # round must keep it so (and not reopen it).
-    assert r.returncode != 0 and reached() and closed.exists(), r.stderr[-300:]
+    assert r.returncode != 0 and reached(), r.stderr[-300:]
     r4_restart(f)
-    assert closed.exists(), 'down-state-saved: the train of a down project was opened'
     assert re.search(r'^p\tdown\t', good(f.d.client('ps')), re.M)
-    print('PASS: down killed after its record: the round keeps the train closed; ps shows the project down', flush=True)
-    # Since R8 (90b1a32) down closes the train before its record says down, so no kill of down leaves the record down
-    # with the train open; that state comes only from the flag going missing (an operator, a partly restored state).
-    # The round closes it again (record wins): without the flag a landing of a down project enters the train and
-    # builds and verifies a candidate before its publication is refused (measured: exit 77 at publish, then 75).
-    closed.unlink()
-    r4_restart(f)
-    assert closed.exists(), 'the train of a down project stayed open: the round did not reconcile it with the record'
-    print('PASS: a down project whose train flag went missing: the round closes the train again', flush=True)
+    print('PASS: down killed after its record: ps shows the project down after a restart', flush=True)
     good(f.d.client('up', '-f', str(f.tmp / 'p.yml')))
     good(f.advance('src/b.c', 'more\n', 'more'))
     # Only down -purge releases snapshots (a plain down deletes nothing).
@@ -4993,7 +4979,6 @@ def review_r4_project_kill_points(tmp):
     r4_restart(f)
     mine = lambda: [n for n in f.p.names() if n.startswith('p.') or n.startswith('flat-p.')]
     wait_for(lambda: not (f.p.state / 'releases' / 'p').exists() and not mine(), f'down-released-one: release not finished: {mine()}', 15)
-    assert closed.exists()
     r4_store_verifies(f)
     print('PASS: down killed while releasing: the round releases the rest; the store verifies', flush=True)
     f.d.stop()
@@ -5145,26 +5130,11 @@ def review_r4_pins_kill_points(tmp):
     f.d.stop()
 
 @scenario
-def review_r4_rejection_and_log_kill_points(tmp):
-    """R4: a rejection record killed before its rename or while evicting, and an audit-log rotation killed after its
-    shifts, end in one terminal state: no temporary, verify_log_keep files, and every rotated log kept exactly once."""
+def review_r4_log_kill_points(tmp):
+    """R4: an audit-log rotation killed after its shifts ends in one terminal state: every rotated log kept exactly once."""
     # The exported daemon-rejection family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
-    assert set(kill_points('daemon-rejection')) == {'log-rotating', 'rejection-evicting', 'rejection-tmp'}, ('daemon-rejection', set(kill_points('daemon-rejection')) ^ {'log-rotating', 'rejection-evicting', 'rejection-tmp'})
-    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1, verify_log_keep=1)
-    rejected = f.projects / 'p.rejected'
-    r = f.run_land(f.side('src/b.c', 'BROKEN\n', 'bad0'), 'src/b.c')
-    assert r.returncode == 1, r.stderr[-300:]
-    for point in ('rejection-tmp', 'rejection-evicting'):
-        reached = r4_daemon_killing(f, point)
-        r = f.run_land(f.side('src/b.c', 'BROKEN\n', point), 'src/b.c')
-        assert r.returncode != 0 and reached(), (point, r.stderr[-300:])
-        old = time.time() - 120
-        for x in rejected.glob('*.tmp'):
-            os.utime(x, (old, old))
-        r4_restart(f)
-        wait_for(lambda: not list(rejected.glob('*.tmp')) and len(list(rejected.glob('*.log'))) == 1,
-                 f'{point}: {sorted(x.name for x in rejected.iterdir())}', 10)
-        print(f'PASS: rejection record killed at {point}: no temporary, verify_log_keep=1 file kept', flush=True)
+    assert set(kill_points('daemon-rejection')) == {'log-rotating'}, ('daemon-rejection', set(kill_points('daemon-rejection')) ^ {'log-rotating'})
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
     f.d.stop()
     p = Pipeline(Path(tmp) / 'rot', log_max_bytes=4096, log_keep=3)
     log = p.log
@@ -5186,12 +5156,11 @@ def review_r4_rejection_and_log_kill_points(tmp):
 @scenario
 def review_r4_existing_up_kill_points(tmp):
     """R4: an up of an existing (down) project killed at each exported point is rolled forward by one round of the
-    daemon, with no operator command: the project is up, has a generation, its train is open and up moves it forward;
+    daemon, with no operator command: the project is up, has a generation and up moves it forward;
     a down issued after the killed up supersedes it (the round leaves the project down)."""
     # The exported daemon-up-existing family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
     assert set(kill_points('daemon-up-existing')) == {'up-seeded'}, ('daemon-up-existing', set(kill_points('daemon-up-existing')) ^ {'up-seeded'})
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
-    closed = f.p.state / 'locks' / 'train-p.closed'
     record = lambda: json.loads((f.projects / 'p.json').read_text())
     for i, point in enumerate(('up-journaled', 'up-seeded', 'up-state-saved')):
         good(f.d.client('down', 'p'))
@@ -5202,12 +5171,12 @@ def review_r4_existing_up_kill_points(tmp):
 
         def done():
             g = f.p.cli('generation', '-project', 'p')
-            return (not record().get('down') and not closed.exists() and g.returncode == 0 and g.stdout.strip()
+            return (not record().get('down') and g.returncode == 0 and g.stdout.strip()
                     and not (f.p.state / 'ups' / 'p.json').exists())
-        wait_for(done, f'{point}: not rolled forward: record={record()} closed={closed.exists()}', 30)
+        wait_for(done, f'{point}: not rolled forward: record={record()}', 30)
         good(f.advance('src/a.c', f'up {i}\n', f'up {i}'))
         assert f.show('src/a.c') == f'up {i}\n' and f.snap(f.main()) in f.p.names()
-        print(f'PASS: up of an existing project killed at {point}: one round brought it up (generation, open train); up moves it forward', flush=True)
+        print(f'PASS: up of an existing project killed at {point}: one round brought it up (generation); up moves it forward', flush=True)
     f.d.stop()
     # A down after the killed up supersedes it: rounds only at start here, so the down lands before any round.
     c = json.loads(Path(f.p.config).read_text())
@@ -5221,7 +5190,7 @@ def review_r4_existing_up_kill_points(tmp):
     assert (f.p.state / 'ups' / 'p.json').exists()
     good(f.d.client('down', 'p'))
     r4_restart(f)
-    assert record().get('down') and closed.exists() and not (f.p.state / 'ups' / 'p.json').exists(), record()
+    assert record().get('down') and not (f.p.state / 'ups' / 'p.json').exists(), record()
     print('PASS: a down after a killed up supersedes it: the round leaves the project down', flush=True)
     f.d.stop()
 
@@ -5397,7 +5366,7 @@ KILL_DRIVERS = {'import': 'review2_sigkill_phases', 'unimport': 'review3_legacy_
                 'daemon-purge': 'review_r4_daemon_kill_points', 'daemon-project': 'review_r4_project_kill_points',
                 'daemon-up-existing': 'review_r4_existing_up_kill_points', 'daemon-store': 'review_r4_store_kill_points',
                 'discard': 'review_discard_killed', 'undelete-discarded': 'review_discard_undelete_killed',
-                'daemon-pins': 'review_r4_pins_kill_points', 'daemon-rejection': 'review_r4_rejection_and_log_kill_points',
+                'daemon-pins': 'review_r4_pins_kill_points', 'daemon-rejection': 'review_r4_log_kill_points',
                 'chain': 'r4_chain_kill_points', 'reap-rerun': 'r4_restore_reaping_kill_points',
                 'client-create': 'review_r4_client_kill_points',
                 'client-remove': 'review_r4_client_kill_points',
@@ -8000,8 +7969,7 @@ def review_r4_maintenance_round(tmp):
     # running daemon would otherwise finish a killed purge before the up can take the lock).
     journal = f.p.state / 'purges' / 'p.json'
     journal.parent.mkdir(exist_ok=True)
-    journal.write_text(json.dumps({'project': 'p', 'paths': [str(projects / x) for x in ('p.git', 'p.json', 'p.modules', 'p.live', 'p.claim')]
-                                   + [str(f.p.state / 'locks' / 'train-p.closed')]}) + '\n')
+    journal.write_text(json.dumps({'project': 'p', 'paths': [str(projects / x) for x in ('p.git', 'p.json', 'p.modules', 'p.live', 'p.claim')]}) + '\n')
     time.sleep(2.5)  # two reap rounds while the up holds the lock
     assert journal.exists() and (projects / 'p.git').exists(), 'a round purged under an up that holds the lock'
     release(pause2, 'up-purging')

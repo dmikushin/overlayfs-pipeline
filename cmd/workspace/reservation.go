@@ -22,8 +22,7 @@ import (
 // to dead holders and are discarded. Arrival order is service order.
 //
 // Two kinds of queue use it: the publication reservation of `run -publish`
-// (the lowest live ticket owns head) and the landing trains of `train`, where
-// a ticket also carries its holder's speculative candidate for the successor.
+// (the lowest live ticket owns head).
 type ticketQueue struct {
 	dir  string // ticket files and the `next` counter
 	lock string // file in the lock directory serializing ticket creation, writes and scans
@@ -190,7 +189,7 @@ func reserve(ctx context.Context, cfg *Config) (*heldTicket, error) {
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(cfg.publicationWait())
+	deadline := time.Now().Add(cfg.lockWait())
 	announced := false
 	for {
 		var ahead []uint64
@@ -236,9 +235,9 @@ func reserve(ctx context.Context, cfg *Config) (*heldTicket, error) {
 			})
 			t.release()
 			if changed {
-				return nil, refusal{fmt.Errorf("publication queue saturated: waited %s (publication_wait_seconds); the queue changed just now (the publisher ahead finished); retry", cfg.publicationWait())}
+				return nil, refusal{fmt.Errorf("publication queue saturated: waited %s (publication_wait_seconds); the queue changed just now (the publisher ahead finished); retry", cfg.lockWait())}
 			}
-			return nil, refusal{fmt.Errorf("publication queue saturated: waited %s (publication_wait_seconds) with %d publishers still ahead; the reservation is held by pids %s", cfg.publicationWait(), len(ahead), holders)}
+			return nil, refusal{fmt.Errorf("publication queue saturated: waited %s (publication_wait_seconds) with %d publishers still ahead; the reservation is held by pids %s", cfg.lockWait(), len(ahead), holders)}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

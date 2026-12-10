@@ -37,6 +37,9 @@
 # --only b6adopt) and added, from the code only, the rows of the non-tmpfs layout shadow/<p> (Config.shadowRepo).
 # No row says NONE. Evidence: slices/b6-folder/REPORT.md, slices/b6-leaks/REPORT.md.
 #
+# Slice train-removal (~/scratch/overlayfs-pipeline/train-removal/REPORT.md, unsigned) removed the rows of
+# state/locks/train-* (queue, next, tickets, temporaries) and projects/*.rejected (directory, logs, temporaries):
+# the code no longer creates them (train.go and the rejection log were deleted with the landing train).
 # Previous signature (covers the table of a7ea45a2c1e5, none of the b6-folder rows): GLM-5.3 (Dario agent, independent reviewer signed-lists3) 2026-12-09 a7ea45a2c1e5
 # signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
@@ -85,9 +88,6 @@ state/locks/publication.queue	reservation.go:enqueue	pipeline lifetime	directory
 state/locks/publication.queue.lock	reservation.go:enqueue	pipeline lifetime	fixed name
 state/locks/publication.queue/next	reservation.go:enqueue	pipeline lifetime	overwrite (writeAtomic)
 state/locks/publication.queue/*.ticket	reservation.go:enqueue	one publisher	reservation.go:release; a ticket whose lock is free: reservation.go:scan
-state/locks/train-*	train.go:trainQueue, volume_source.go:down	project lifetime	queue directory and its lock: fixed names per project; .closed: volume_source.go:up removes, down -purge removes
-state/locks/train-*/next	reservation.go:enqueue	project lifetime	overwrite (writeAtomic)
-state/locks/train-*/*.ticket	reservation.go:enqueue	one lander	reservation.go:release; reservation.go:scan (free lock)
 state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	gc.go:pruneFlatLocks in every sweep -apply when unheld
 state/exec	project.go:execCandidate	pipeline lifetime	never
 state/exec/*	project.go:execCandidate	pipeline lifetime (one per project)	never (bounded by project count)
@@ -109,7 +109,6 @@ state/worktrees-lost.jsonl	storeloss.go:writeWorktreesLost (from recordWorktreeL
 state/.*-[0-9]*	ops.go:writeAtomic	one write	removed by writeAtomic's defer; after a kill journal.go:sweepAtomicTemps (recoveryPass) once older than atomicTempAge
 state/locks/.*-[0-9]*	ops.go:writeAtomic	one write	journal.go:sweepAtomicTemps
 state/locks/publication.queue/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps
-state/locks/train-*/.*-[0-9]*	ops.go:writeAtomic (reservation.go:enqueue next)	one write	journal.go:sweepAtomicTemps (each project's trainQueue dir)
 state/purges/.*-[0-9]*	ops.go:writeAtomic (journal.go:writePurgeJournal)	one write	journal.go:sweepAtomicTemps
 state/archives	archive.go:beginArchive (MkdirAll)	pipeline lifetime	never (directory; its entries are bounded below)
 state/archives/*.json	archive.go:beginArchive (writeAtomic; journal of archive.go:archiveSnapshot)	one archive of a transient snapshot	archive.go:endArchive at the archive's end; after a kill archive.go:finishArchives (recoveryPass) once the transient's lease is free
@@ -154,9 +153,6 @@ projects/*.modules	modules.go:receiveModules	project lifetime	pins dropped by mo
 projects/*.modules/**	modules.go:receiveModules (mirrors, git), modules.go:touchPin	project lifetime	modules.go:collectPins; down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
 projects/*.live	modules.go:holdModulesIn	project lifetime	down -purge
 projects/*.live/landing-*	modules.go:holdModulesIn	one landing	modules.go:liveCommits removes when the flock is free
-projects/*.rejected	train.go:keepRejection	project lifetime	never (directory)
-projects/*.rejected/*.log	train.go:keepRejection	verify_log_keep newest	train.go:keepRejection removes the oldest beyond verify_log_keep; journal.go:sweepRejections (recoveryPass) too
-projects/*.rejected/*.log.tmp	train.go:keepRejection	one rejection	renamed into place; after a kill journal.go:sweepRejections (recoveryPass) once older than atomicTempAge
 layers	config.go:initPipeline	pipeline lifetime	never
 layers/.mount-scan-*.json	worktree.go:writeMountScan	one wtchain request	removed by its caller's defer (worktree.go:wtchain, runMaintenanceStep); after a kill journal.go:sweepAtomicTemps once older than atomicTempAge
 layers/*	worktree.py:Chain.__init__	project lifetime	never (one per project with worktree mode)

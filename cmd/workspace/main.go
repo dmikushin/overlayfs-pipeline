@@ -61,11 +61,11 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   up        converge a project to its file: up [-f FILE] [--source REPO] (--source: HEAD of REPO becomes the source of a new project
             or fast-forwards an existing one; its tree is checked out into a snapshot at path:,
             no project code runs)
-  down      close the project's train and release its snapshots: down PROJECT (operator: -project P -purge also deletes it)
+  down      mark the project down: down PROJECT (operator: -project P -purge also deletes it)
   ps        one line per project
   config    print the stored project file: config [PROJECT]
   logs      audit records about a project: logs [-project P] (the last 200); logs [-full-argv] REQUEST (every record and the transcript of one request)
-  explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT|TRAIN:TICKET (who, when, phase, outcome, cause; a landing's ticket, candidate, base, snapshot)
+  explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT (who, when, phase, outcome, cause, snapshot)
   project   print the project's canonical repository and published ref: project -project P
   worktree  worktree mode, as the caller: worktree create NAME [--base OID] | remove NAME [--discard] | ls | status [NAME] | verify | recover [NAME] | import PATH|--all [--dry-run] [--jobs N]
   wtchain   the service side of worktree mode: wtchain -project P -op OP [-base OID] [-name N] [-chain ID]

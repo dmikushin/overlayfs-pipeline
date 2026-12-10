@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -54,9 +53,7 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	finishArchives(cfg)
 	finishUps(ctx, cfg)
 	finishReleases(ctx, cfg)
-	reconcileTrains(cfg)
 	finishPinCollections(cfg)
-	sweepRejections(cfg)
 	scanQueues(cfg)
 	sweepMountPoints(cfg)
 	sweepAtomicTemps(cfg)
@@ -242,7 +239,7 @@ func finishUps(ctx context.Context, cfg *Config) {
 
 // finishExistingUp rolls forward an up of a project that has a record: the
 // project is marked up (its record's file and epoch: the killed up's upload
-// is gone), its train opened, and its generation restored by the same code
+// is gone) and its generation restored by the same code
 // as the restart policy's restore. A down after the killed up removed the
 // journal, so a project the operator stopped is not brought back.
 func finishExistingUp(ctx context.Context, cfg *Config, name string) error {
@@ -257,11 +254,6 @@ func finishExistingUp(ctx context.Context, cfg *Config, name string) error {
 			p.state.Down = false
 			err = p.saveState()
 			state.Close()
-		}
-	}
-	if err == nil {
-		if rerr := os.Remove(trainClosedPath(cfg, name)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			err = rerr
 		}
 	}
 	lock.Close()
@@ -394,46 +386,6 @@ func finishReleases(ctx context.Context, cfg *Config) {
 	}
 }
 
-// reconcileTrains makes the train's closed flag agree with the project's
-// record: up and down each write the record first and the flag second, so a
-// kill between the two leaves them disagreeing, and the record wins.
-func reconcileTrains(cfg *Config) {
-	names, _ := projectNames(cfg)
-	disagree := func(name string) bool {
-		p, err := loadProject(cfg, name)
-		_, serr := os.Stat(trainClosedPath(cfg, name))
-		return err == nil && p.state.Down != (serr == nil)
-	}
-	for _, name := range names {
-		// Checked without the lock first: the up lock is taken only for a
-		// project that needs it, so up and down are not refused every round.
-		if !disagree(name) {
-			continue
-		}
-		lock, err := upLock(cfg, name, "reconciling the train")
-		if err != nil {
-			continue
-		}
-		p, err := loadProject(cfg, name)
-		if err == nil {
-			_, serr := os.Stat(trainClosedPath(cfg, name))
-			closed := serr == nil
-			switch {
-			case p.state.Down && !closed:
-				if writeAtomic(trainClosedPath(cfg, name), []byte("project is down\n")) == nil {
-					logger.Warn("train of a down project was open (killed down); closed", "project", name)
-				}
-			// Not reopened when the record says up and the train is closed:
-			// that is a down still draining or one that ran out of
-			// publication_wait (slice harmless: the train stays closed until
-			// down runs again or up reopens it). A killed up is rolled
-			// forward by finishUps (its journal), which opens the train.
-			}
-		}
-		lock.Close()
-	}
-}
-
 // --- submodule pins ------------------------------------------------------
 
 const pinsCollecting = "pins.collecting"
@@ -483,48 +435,19 @@ func finishPinCollections(cfg *Config) {
 	}
 }
 
-// --- rejected verification output ---------------------------------------
-
-func sweepRejections(cfg *Config) {
-	if cfg.Projects == "" {
-		return
-	}
-	dirs, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.rejected"))
-	for _, dir := range dirs {
-		tmps, _ := filepath.Glob(filepath.Join(dir, "*.log.tmp"))
-		for _, tmp := range tmps {
-			if info, err := os.Stat(tmp); err == nil && timeSince(info.ModTime()) >= atomicTempAge {
-				if os.Remove(tmp) == nil {
-					logger.Info("temporary of a killed rejection record removed", "path", tmp)
-				}
-			}
-		}
-		logs, _ := filepath.Glob(filepath.Join(dir, "*.log"))
-		sort.Strings(logs)
-		for len(logs) > cfg.verifyLogKeep() {
-			_ = os.Remove(logs[0])
-			logs = logs[1:]
-		}
-	}
-}
-
 // --- ticket queues -------------------------------------------------------
 
-// scanQueues discards the tickets of dead holders in every queue, as the next
-// arrival would; a queue nobody joins again is cleaned too.
+// scanQueues discards the tickets of dead holders in the publication queue,
+// as the next arrival would; a queue nobody joins again is cleaned too.
+// Queue directories of the retired landing train (locks/train-*.queue) are
+// left as they are: nothing reads or writes them any more.
 func scanQueues(cfg *Config) {
-	queues := []ticketQueue{publicationQueue(cfg)}
-	names, _ := projectNames(cfg)
-	for _, name := range names {
-		queues = append(queues, trainQueue(cfg, name))
+	q := publicationQueue(cfg)
+	if _, err := os.Stat(q.dir); err != nil {
+		return
 	}
-	for _, q := range queues {
-		if _, err := os.Stat(q.dir); err != nil {
-			continue
-		}
-		if err := q.withLock(cfg, func() error { _, err := q.scan(); return err }); err != nil {
-			logger.Warn("queue scan failed; retried next round", "queue", q.what, "error", err)
-		}
+	if err := q.withLock(cfg, func() error { _, err := q.scan(); return err }); err != nil {
+		logger.Warn("queue scan failed; retried next round", "queue", q.what, "error", err)
 	}
 }
 
@@ -577,10 +500,6 @@ func sweepAtomicTemps(cfg *Config) {
 		dirs = append(dirs, cfg.Projects)
 		mirrors, _ := filepath.Glob(filepath.Join(cfg.Projects, "*.modules", "*.git"))
 		dirs = append(dirs, mirrors...)
-	}
-	names, _ := projectNames(cfg)
-	for _, name := range names {
-		dirs = append(dirs, trainQueue(cfg, name).dir)
 	}
 	// worktree.go:writeMountScan's ".mount-scan-<project>-<digits>.json"
 	// beside the projects' layer stores: removed by its caller's defer, which

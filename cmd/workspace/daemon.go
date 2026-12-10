@@ -110,7 +110,7 @@ var requestSchemas = map[string]requestSchema{
 		}},
 	"explain": {bools: []string{"full-argv"}, positional: func(args []string) error {
 		if len(args) != 1 || !explainKey(args[0]) {
-			return errors.New("takes one request id (12 hex digits), one full commit id or one ticket TRAIN:N")
+			return errors.New("takes one request id (12 hex digits), or one full commit id")
 		}
 		return nil
 	}},

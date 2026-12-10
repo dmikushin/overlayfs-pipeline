@@ -328,7 +328,7 @@ func readIdle(fd int, idle time.Duration, limit int64, w io.Writer) error {
 // collection, purge). Order: a project's up lock, if held, before it; it is
 // released before the maintenance, state and train locks are taken.
 func modulesLock(cfg *Config, name string, how int) (*os.File, error) {
-	return lockFile(cfg, "project-"+name+".modules.lock", how, cfg.publicationWait(), "project "+name+" modules")
+	return lockFile(cfg, "project-"+name+".modules.lock", how, cfg.lockWait(), "project "+name+" modules")
 }
 
 // liveModulesDir holds one lease per landing in flight: a file naming its

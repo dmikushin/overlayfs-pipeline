@@ -587,7 +587,7 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 			var exit *exec.ExitError
 			switch {
 			case timedOut:
-				logger.Error("worktree chain maintenance timed out", "project", name, "op", op[0], "bound", cfg.publicationWait().String())
+				logger.Error("worktree chain maintenance timed out", "project", name, "op", op[0], "bound", cfg.lockWait().String())
 			case errors.As(err, &exit):
 				logger.Error("worktree chain maintenance failed", "project", name, "op", op[0], "exit", exit.ExitCode(), "output", string(out))
 			default:
@@ -611,7 +611,7 @@ func maintainWorktreeChain(ctx context.Context, cfg *Config, self, name string) 
 // this thread (parent-death SIGTERM), so nothing of a step outlives it or
 // keeps the chain lock.
 func runMaintenanceStep(ctx context.Context, cfg *Config, self, name string, op []string) ([]byte, error, bool) {
-	cctx, cancel := context.WithTimeout(ctx, cfg.publicationWait())
+	cctx, cancel := context.WithTimeout(ctx, cfg.lockWait())
 	defer cancel()
 	argv := append([]string{"request-supervisor", strconv.Itoa(cfg.CleanupTimeoutSeconds), "0",
 		self, "wtchain", "-config", cfg.path, "-project", name, "-op"}, op...)

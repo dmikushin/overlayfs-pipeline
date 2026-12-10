@@ -29,13 +29,16 @@
 # by sweepAtomicTemps (the rows of saveFolder, saveJournal, saveCreateJournal claimed it) and added it.
 # Slice b6-leaks (slices/b6-leaks/REPORT.md) added folder.go:forgetFolder, folder_shadow.go:removeShadowRepo and
 # worktree.py:Client.expire_adopted, the reclaim rules of the five b6-folder leaks.
+# Slice train-removal (~/scratch/overlayfs-pipeline/train-removal/REPORT.md, unsigned) removed the rows of
+# journal.go:reconcileTrains and journal.go:sweepRejections (deleted with the landing train), journal.go:finishExistingUp
+# (its only unlink, of the train-*.closed flag, is gone) and narrowed volume_source.go:down to unlink.
 # signed-by: GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
 volume_source.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
 volume_source.go:createVolumeSourceRepository	rename,rmtree	journal
-volume_source.go:down	overwrite,unlink	journal
+volume_source.go:down	unlink	journal
 volume_source.go:releaseProjectSnapshots	gc	journal
 volume_source.go:testMark	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
 volume_source.go:testPause	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
@@ -94,17 +97,14 @@ jobcgroup.go:setupJobCgroups	overwrite	idempotent:kernel-state (cgroup control f
 journal.go:beginRelease	overwrite	idempotent:journal.go:sweepAtomicTemps
 journal.go:dropKilledUp	unlink	idempotent:journal.go:finishUps
 journal.go:endUpJournal	unlink	idempotent:journal.go:finishUps
-journal.go:finishExistingUp	unlink	idempotent:journal.go:finishUps
 journal.go:finishReleases	unlink	idempotent:journal.go:recoveryPass
 journal.go:finishUps	rmtree,unlink	idempotent:journal.go:recoveryPass
-journal.go:reconcileTrains	overwrite	idempotent:journal.go:recoveryPass
 journal.go:runPurge	rmtree,unlink	journal
 journal.go:sweepAtomicTemps	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepGitLocks	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepIncoming	unlink	idempotent:journal.go:sweepIncoming (a sweep of stale spool files; rerun at every recoveryPass)
 journal.go:sweepMountPoints	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepQuarantines	rmtree,unlink	idempotent:journal.go:sweepQuarantines (a sweep; a kill mid-pack leaves the .pack, removed last, for the next recoveryPass)
-journal.go:sweepRejections	unlink	idempotent:journal.go:recoveryPass
 journal.go:writePurgeJournal	overwrite	idempotent:journal.go:sweepAtomicTemps
 main.go:Remove	gc	idempotent:gc.go:sweep
 main.go:dispatch	gc,overwrite,unlink	idempotent:journal.go:sweepAtomicTemps (pause), gc.go:sweep (rm)

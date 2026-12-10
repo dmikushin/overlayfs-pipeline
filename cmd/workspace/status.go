@@ -52,7 +52,7 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 	}{
 		{"state", &st, []string{"daemon_pid", "head", "paused", "admissions_counter", "admissions_counter_valid", "last_sweep",
 			"discarded_bytes", "discarded_records", "space", "audit_records_dropped"}},
-		{"dirs", &dirs, []string{"backend_dirs", "leases_held", "lease_files", "publication_queue_depth", "train_queue_depth"}},
+		{"dirs", &dirs, []string{"backend_dirs", "leases_held", "lease_files", "publication_queue_depth"}},
 		{"projects", &projects, []string{"stale_registrations", "owner_passes", "reserves", "repos_without_fsync"}},
 		{"breakdown", &space, []string{"space_breakdown"}},
 		{"quota", &quota, []string{"quota"}},
@@ -146,9 +146,6 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		}
 		if dirs.PublicationDepth != nil {
 			facts["publication_queue_depth"] = *dirs.PublicationDepth
-		}
-		if dirs.TrainDepths != nil {
-			facts["train_queue_depth"] = dirs.TrainDepths
 		}
 	}
 	if ok["projects"] {
@@ -293,11 +290,10 @@ func readStatusState(cfg *Config) statusStateFacts {
 // statusDirFacts is the fs-read group "dirs": the backend directories, the
 // leases and the queues, read without taking a lock or removing anything.
 type statusDirFacts struct {
-	BackendDirs      *int           `json:"backend_dirs,omitempty"`
-	LeasesHeld       []string       `json:"leases_held"`
-	LeaseFiles       *int           `json:"lease_files,omitempty"`
-	PublicationDepth *int           `json:"publication_depth,omitempty"`
-	TrainDepths      map[string]int `json:"train_depths,omitempty"`
+	BackendDirs      *int     `json:"backend_dirs,omitempty"`
+	LeasesHeld       []string `json:"leases_held"`
+	LeaseFiles       *int     `json:"lease_files,omitempty"`
+	PublicationDepth *int     `json:"publication_depth,omitempty"`
 }
 
 // heldReadOnly reports whether someone holds a lock on PATH, opening it
@@ -360,14 +356,6 @@ func readStatusDirs(cfg *Config) statusDirFacts {
 	}
 	if depth, err := liveTickets(publicationQueue(cfg).dir); err == nil {
 		d.PublicationDepth = &depth
-	}
-	if names, err := trainNames(cfg); err == nil {
-		d.TrainDepths = map[string]int{}
-		for _, name := range names {
-			if depth, err := liveTickets(trainQueue(cfg, name).dir); err == nil {
-				d.TrainDepths[name] = depth
-			}
-		}
 	}
 	return d
 }

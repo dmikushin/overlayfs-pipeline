@@ -23,21 +23,6 @@ func records(t *testing.T, lines ...string) []auditRecord {
 	return out
 }
 
-// A rejected landing: the cause is the verify's verdict and last line, not
-// the relayed exit statuses every process of the request repeats.
-func TestSummarizeRejected(t *testing.T) {
-	s := summarize("abcdefabcdef", records(t,
-		`{"time":"t1","msg":"client request started","op":"daemon","request":"abcdefabcdef","peer_uid":1000,"peer_pid":7,"argv":["land","-project","p"]}`,
-		`{"time":"t2","msg":"attempt","op":"train","invocation":"i1","train":"p","ticket":3,"n":1,"base":"b"}`,
-		`{"time":"t3","level":"WARN","msg":"rejected","op":"train","invocation":"i1","train":"p","ticket":3,"base":"b","candidate":"c","error":"exit status 1","verify_last_line":"cover: no"}`,
-		`{"time":"t4","level":"ERROR","msg":"exit status 1","op":"land","invocation":"i2"}`,
-		`{"time":"t5","msg":"client request finished","op":"daemon","request":"abcdefabcdef","exit":1}`), nil)
-	if s.outcome != "rejected (exit 1)" || s.cause != "verify failed (exit status 1): cover: no" || s.ticket != "p:3" ||
-		s.candidate != "c" || s.who != "uid 1000 pid 7" || s.phase != "verify" {
-		t.Fatalf("%+v", s)
-	}
-}
-
 // A client that left: the cause says so (review E-5).
 func TestSummarizeClientGone(t *testing.T) {
 	s := summarize("abcdefabcdef", records(t,
@@ -48,9 +33,9 @@ func TestSummarizeClientGone(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	s = summarize("abcdefabcdef", records(t,
-		`{"time":"t1","msg":"build cancelled (base invalidated by the landing in front)","op":"train"}`,
+		`{"time":"t1","msg":"build cancelled","op":"run"}`,
 		`{"time":"t2","msg":"client hung up; terminating its command","event":"client_gone","op":"daemon"}`), nil)
-	if s.outcome != "cancelled: client gone during rebuild" {
+	if s.outcome != "cancelled: client gone during build" {
 		t.Fatalf("%+v", s)
 	}
 }

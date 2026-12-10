@@ -121,7 +121,7 @@ func TestInterpretQuota(t *testing.T) {
 func validConfig() Config {
 	return Config{Root: "/p/backend", Socket: "/p/run/s.sock", State: "/p/state", View: "/p/view", LogFile: "/p/log/audit.jsonl",
 		LogMaxBytes: 4096, LogKeep: 1, CheckpointDepth: 2, UserQuota: "off", MaintenanceEvery: 1,
-		LockTimeoutSeconds: 1, PublicationWaitSeconds: 1, PublicationQueueMax: 1, SpeculationDepth: 1, CleanupTimeoutSeconds: 1,
+		LockTimeoutSeconds: 1, LockWaitSeconds: 1, PublicationQueueMax: 1, CleanupTimeoutSeconds: 1,
 		MaxClients: 1, RequestTimeoutSeconds: 1, ReapIntervalSeconds: 1, SweepTimeoutSeconds: 1, RestoreTimeoutSeconds: 1, MaxAttempts: 1, ModulePinRetentionSeconds: 1, Control: "/run/c/control.sock"}
 }
 
@@ -140,7 +140,7 @@ func TestValidateNesting(t *testing.T) {
 		"log inside root":             func(c *Config) { c.LogFile = "/p/backend/a.log" },
 		"log inside view":             func(c *Config) { c.LogFile = "/p/view/a.log" },
 		"log inside state":            func(c *Config) { c.LogFile = "/p/state/a.log" },
-		"publication wait < 1":        func(c *Config) { c.PublicationWaitSeconds = 0 },
+		"lock wait < 1":               func(c *Config) { c.LockWaitSeconds = 0 },
 		"readonly plugin timeout < 0": func(c *Config) { c.ReadonlyPluginTimeoutSeconds = -1 },
 	}
 	for name, mutate := range bad {
