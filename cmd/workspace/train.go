@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,9 +36,4 @@ func trainNames(cfg *Config) ([]string, error) {
 		}
 	}
 	return names, nil
-}
-
-// trainClosed is the refusal of a closed train (exit 75).
-func trainClosed(name string) error {
-	return refusal{fmt.Errorf("train %s is closed: the project is down", name)}
 }
