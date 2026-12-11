@@ -366,8 +366,11 @@ func buildOutputs(ignored, dirs, work []string) []string {
 		}
 		keep := false
 		for _, g := range work {
-			ok, _ := filepath.Match(g, q)
-			keep = keep || ok
+			// globCase, not filepath.Match: the Python matches ignored-work
+			// globs with fnmatchcase (folder_rechain.py:325), where '*' crosses
+			// '/'; filepath.Match would let a rechain delete build/keep.local
+			// that the shadow keeps as work under the glob '*.local'.
+			keep = keep || globCase(g, q)
 		}
 		if !keep {
 			out = append(out, q)
@@ -741,10 +744,17 @@ func viewRefs(gitDir string, prefixes ...string) map[string]string {
 // index's blobs the service does not have, recovered from the folder's tree
 // where the file the view shows still hashes to the index's blob; written into
 // the job's object directory. Returns the paths still missing.
-func (s *shadowTake) recoverIndexBlobs() []string {
+//
+// The tree is read the way folder_safepath does, never through a link: a
+// mode-120000 entry contributes its LINK TARGET (readlink of the link itself),
+// as the Python's os.readlink(name, dir_fd=...) does, and every other entry its
+// regular file's bytes. A git failure is an error, not an empty answer: the
+// Python runs ls-files and hash-object with check=True (exit 2), and reporting
+// "nothing missing" would store a shadow whose index was never checked.
+func (s *shadowTake) recoverIndexBlobs() ([]string, error) {
 	listed, err := s.out(s.view, "", "ls-files", "-s", "-z")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	type entry struct{ mode, path string }
 	need := map[string]entry{}
@@ -764,11 +774,11 @@ func (s *shadowTake) recoverIndexBlobs() []string {
 		}
 	}
 	if len(oids) == 0 {
-		return nil
+		return nil, nil
 	}
 	check, err := s.git([]byte(strings.Join(oids, "\n")+"\n"), "", "", "cat-file", "--batch-check")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var still []string
 	for _, l := range strings.Split(check, "\n") {
@@ -780,23 +790,49 @@ func (s *shadowTake) recoverIndexBlobs() []string {
 		if !ok {
 			continue
 		}
+		// folder_safepath.read_file / the symlink branch of recover_index_blobs:
+		// absent or another kind of entry contributes nothing.
 		var data []byte
 		if ent.mode == "120000" {
-			if st, e := lstatNoFollow(s.view, ent.path); e == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
-				data, _ = os.ReadFile(filepath.Join(s.view, ent.path))
+			st, e := lstatNoFollow(s.view, ent.path)
+			if e == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				target, te := readlinkNoFollow(s.view, ent.path)
+				if te != nil {
+					return nil, te
+				}
+				data = []byte(target)
 			}
 		} else {
-			data, _ = os.ReadFile(filepath.Join(s.view, ent.path))
+			st, e := lstatNoFollow(s.view, ent.path)
+			if errors.Is(e, os.ErrNotExist) {
+				still = append(still, ent.path)
+				continue
+			}
+			if e != nil {
+				return nil, e
+			}
+			if st.Mode&unix.S_IFMT != unix.S_IFREG {
+				still = append(still, ent.path)
+				continue
+			}
+			d, re := readFileNoFollow(s.view, ent.path)
+			if re != nil {
+				return nil, re
+			}
+			data = d
 		}
 		if data != nil {
 			got, e := s.git(data, "", "", "hash-object", "-w", "--no-filters", "--stdin")
-			if e == nil && got == oid {
+			if e != nil {
+				return nil, e
+			}
+			if got == oid {
 				continue
 			}
 		}
 		still = append(still, ent.path)
 	}
-	return still
+	return still, nil
 }
 
 // shadowIgnored: the upper's files git ignores in VIEW, decided per repository
@@ -883,7 +919,10 @@ func globCase(pattern, name string) bool {
 			ni++
 		case pi < len(pattern) && pattern[pi] == '[':
 			cls, next, negate := "", pi+1, false
-			if next < len(pattern) && (pattern[next] == '!' || pattern[next] == '^') {
+			// fnmatchcase negates on '!' only: '^' is an ordinary member of the
+			// class (measured: fnmatchcase('abc', '[^a]bc') is True, and
+			// '[a^]bc' matches '^bc').
+			if next < len(pattern) && pattern[next] == '!' {
 				negate, next = true, next+1
 			}
 			if next < len(pattern) && pattern[next] == ']' {
@@ -1019,8 +1058,12 @@ func (s *shadowTake) takeShadow() (shadowReport, error) {
 	missing := gitStateMissing(&gitStateRepo{r: s.r, gitdir: s.gitView, work: s.view, objects: s.objects,
 		alternates: append([]string{filepath.Join(s.gitView, "objects"), filepath.Join(s.shadow, "objects"), s.store}, s.extra...)}, tips, s.base)
 	if len(missing) == 0 {
+		still, rerr := s.recoverIndexBlobs()
+		if rerr != nil {
+			return rep, rerr
+		}
 		var gone []string
-		for _, p := range s.recoverIndexBlobs() {
+		for _, p := range still {
 			if len(p) > 3 {
 				p = p[:3]
 			}

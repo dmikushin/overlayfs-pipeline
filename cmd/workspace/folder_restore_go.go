@@ -265,9 +265,16 @@ func (x *restoreRunner) planRestore(s *shadowSnapshot) (*restorePlan, error) {
 	if p.Entries, err = parseDiff(d); err != nil {
 		return nil, err
 	}
-	for _, q := range p.Entries {
-		if strings.Contains(q.OldMode, "160000") || strings.Contains(q.Mode, "160000") {
-			p.Gitlinks = append(p.Gitlinks, q.Path)
+	// gitlinks: every 160000 entry of T (folder_rechain.py:518 lists T with
+	// ls-tree, not the diff), so a submodule the plan does not touch is still
+	// reported.
+	tree, err := x.git("", obj, "", "ls-tree", "-r", "-z", tTree)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range strings.Split(string(tree), "\x00") {
+		if _, q, ok := strings.Cut(l, "\t"); ok && strings.HasPrefix(l, "160000 ") {
+			p.Gitlinks = append(p.Gitlinks, q)
 		}
 	}
 	puts := make([]overlayPutEntry, 0, len(p.Entries))

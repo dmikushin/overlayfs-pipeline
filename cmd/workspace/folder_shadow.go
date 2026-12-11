@@ -962,7 +962,16 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	}
 	var out bytes.Buffer
 	store := filepath.Join(r.Canonical, "objects")
-	if err := runShadowGo(r, fov, store, r.Base, &out); err != nil {
+	// The boundary is the published tip takeFolderShadow put in Pending.Base,
+	// as the Python launcher passed it: the shadow's pack leaves out what the
+	// published objects already hold, so r.Base (the folder's own base, which
+	// an off-line base need not equal) would exclude history only the client
+	// still holds and leave the shadow unreadable once the store is lost.
+	base := r.Base
+	if r.Pending != nil && r.Pending.Base != "" {
+		base = r.Pending.Base
+	}
+	if err := runShadowGo(r, fov, store, base, &out); err != nil {
 		return err
 	}
 	var report map[string]any
