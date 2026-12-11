@@ -891,11 +891,22 @@ def keep(e):
             check("keep_build_output_rebuilt", "obj/f.o" in targets and bb.stdout.strip() == "value=116" and in_upper(e, f, "obj/f.o"),
                   "plan=%s prog=%r f.o in upper=%s" % (sorted(targets), bb.stdout.strip(), in_upper(e, f, "obj/f.o")))
     e.bs("folder", "release", f["id"], check_rc=False)
-    # A project that declares no build_dirs: same tree, its own landing path.
+    # A project that declares no build_dirs: same tree, its own way forward. pnb is created on k
+    # (the tree the fixture is checked out at), then moved to k+1 as land() moves a project: the
+    # owner's publishing clone at k+1 and `up --source`, a fast-forward of pnb's published line
+    # whose new tip up checks out (no project code runs).
+    # The file's keys start at column 0 (path: is top level, not under folder:), so both sed
+    # patterns anchor there; a two-space `path:` pattern matches nothing and leaves pnb claiming
+    # p's path, which the create of the claim refuses ("overlaps the claim of project p").
     nb = os.path.join(e.home, "nb.yml")
-    e.as_agent("sh", "-c", "sed -e 's/^project: p$/project: pnb/' -e 's#^  path: .*#  path: %s#' -e '/build_dirs/d' %s/overlayfs-pipeline.yml > %s"
+    e.as_agent("sh", "-c", "sed -e 's/^project: p$/project: pnb/' -e 's#^path: .*#path: %s#' -e '/build_dirs/d' %s/overlayfs-pipeline.yml > %s"
                % (e.path + "-nb", e.src, nb))
-    r = e.as_agent("sh", "-c", "cd %s && %s up -f %s --source . && %s land -project pnb %s" % (e.src, os.path.join(e.bin, "bs"), nb, os.path.join(e.bin, "bs"), e.oid["k1"]), check_rc=False)
+    pub = e.publisher()
+    e.as_agent("sh", "-c", 'cd "$1" && git -c protocol.file.allow=always fetch -q --tags origin && git checkout -q --detach "$2" && '
+                           'git -c protocol.file.allow=always submodule update -q --init --recursive',
+               "pnb-k1", pub, e.oid["k1"])
+    r = e.as_agent("sh", "-c", 'cd "$1" && "$2" up -f "$3" --source . && "$2" up -f "$3" --source "$4"',
+                   "pnb-up", e.src, os.path.join(e.bin, "bs"), nb, pub, check_rc=False)
     if not check("keep_nb_project_up", r.returncode == 0, (r.stdout + r.stderr)[-400:]):
         return
     r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, os.path.join(e.bin, "bs"), e.oid["k"]), check_rc=False)
