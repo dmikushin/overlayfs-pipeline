@@ -6,13 +6,15 @@ package main
 // folders, starts the unit whose main process is `workspace bridge`, leases
 // every folder on that process and waits for the bridge's READY.
 //
-// What the Python tool (deploy/workspace.py) does, in order: load_container,
-// cache_socket per cache, native_spec (bwrap.parse_config), Locked, load_record,
-// refuse while the unit runs, reset-failed, folder_id per attachment, save the
-// record, create missing folders, mkfifo, systemd-run the bridge, lease on the
-// unit's MainPID, write "go", wait for READY; on any failure stop the unit and
-// wait, drop the leases, release the folders this attempt created, restore or
-// remove the record.
+// The order below is the one the Python client used, kept because the files
+// and the handshake are: read the container file, resolve the socket of every
+// cache, check the native document, take the container's lock, load its
+// record, refuse while the unit runs, reset-failed, compute the folder id of
+// every attachment, save the record, create the missing folders, make the
+// fifo, start the unit whose main process is `workspace bridge`, lease the
+// folders on the unit's MainPID, write "go", wait for READY; on any failure
+// stop the unit and wait, drop the leases, release the folders this attempt
+// created, restore or remove the record.
 //
 // The native document is checked by bwrap itself, through `bwrap --check`
 // (bubblewrap b1-config-check 4e6a68f): the same reader, catalog and source
@@ -73,10 +75,10 @@ type workspaceMountEntry struct {
 	Target string
 }
 
-// loadWorkspaceContainer reads FILE the way deploy/workspace.py does: YAML with
-// every scalar kept as its text (a YAML BaseLoader), the top level one mapping,
-// no aliases, anchors or explicit tags, no duplicate keys; `volumes` and
-// `caches` are taken out and validated, and the remainder is the native
+// loadWorkspaceContainer reads FILE as a container document: YAML with every
+// scalar kept as its text (never a number or a bool), the top level one
+// mapping, no aliases, anchors or explicit tags, no duplicate keys; `volumes`
+// and `caches` are taken out and validated, and the remainder is the native
 // document handed to bwrap unchanged.
 func loadWorkspaceContainer(filename string) (native json.RawMessage, attachments []workspaceAttachment, caches []workspaceCache, err error) {
 	data, err := os.ReadFile(filename)
@@ -123,8 +125,7 @@ func loadWorkspaceContainer(filename string) (native json.RawMessage, attachment
 // workspaceYAMLValue walks one YAML node into the plain Go values the native
 // document is made of: every scalar is its text (the file's string, never a
 // number or a bool), a sequence is a slice, a mapping is a map. Anchors,
-// aliases, explicit tags and duplicate keys are refused, as the Python tool's
-// loader refuses them.
+// aliases, explicit tags and duplicate keys are refused.
 func workspaceYAMLValue(n *yaml.Node) (any, error) {
 	if n.Kind == yaml.AliasNode || n.Anchor != "" || n.Style&yaml.TaggedStyle != 0 {
 		return nil, errors.New("YAML aliases, anchors and explicit tags are not supported")
@@ -352,7 +353,8 @@ func workspaceUp(ctx context.Context, o workspaceUpOptions) error {
 	return nil
 }
 
-// workspaceUnitActive: the unit states deploy/workspace.py counts as up.
+// workspaceUnitActive: the unit states in which a value is on its way up or
+// up; a loaded unit in any other state is down.
 func workspaceUnitActive(state string) bool {
 	switch state {
 	case "active", "activating", "deactivating", "reloading":
@@ -494,9 +496,8 @@ func workspaceUnwind(ctx context.Context, name, unit string, old *workspaceRecor
 	return cause
 }
 
-// workspaceUnitEnv is the caller's environment the unit and the bridge inherit,
-// as the Python tool passes it: only the variables the sandbox needs, and only
-// when they are set.
+// workspaceUnitEnv is the caller's environment the unit and the bridge inherit:
+// only the variables the sandbox needs, and only when they are set.
 func workspaceUnitEnv(bwrapBin string) []string {
 	var env []string
 	for _, k := range []string{"BUILD_SNAPSHOTTER_CONTROL", "PATH", "HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"} {

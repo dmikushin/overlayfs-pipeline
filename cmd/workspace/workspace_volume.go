@@ -1,13 +1,11 @@
 package main
 
-// The "volume" commands, slice S2 of the W1 workspace-spec. The `workspace`
-// entry point, the rest of the command surface, the records and the paths
-// belong to W2 (workspace.go, workspace_command.go); this file adds only
-// `volume create`, which the service already implements as an ordinary
-// project: HEAD of the checkout is imported with `up --source`. The Python
-// client's --client and --bwrap-python options are gone with it: the binary
-// is installed under the name `workspace`, and it reaches the service through
-// $BUILD_SNAPSHOTTER_CONTROL like every other client command.
+// The `volume` commands of the `workspace` binary. `volume create` is the
+// service's own project import with a name in front: HEAD of the checkout is
+// imported with `up --source`, so HEAD of DIRECTORY becomes the volume's
+// published commit. The binary is installed under the name `workspace` and
+// reaches the service through $BUILD_SNAPSHOTTER_CONTROL like every other
+// client command.
 
 import (
 	"context"
@@ -58,10 +56,9 @@ func workspaceVolumeMain(ctx context.Context, args []string) error {
 	return workspaceVolumeCreate(ctx, volumeRoot, rest[1:])
 }
 
-// workspaceVolumeCreate was deploy/workspace.py:cmd_volume_create: it writes a
-// one-project file in the runtime directory and runs `up -f FILE --source DIR`
-// in DIRECTORY (clientUp, project.go), so HEAD of the checkout is published and
-// checked out at <root>/NAME.
+// workspaceVolumeCreate writes a one-project file in the runtime directory and
+// runs `up -f FILE --source DIR` in DIRECTORY (clientUp, project.go), so HEAD
+// of the checkout is published and checked out at <root>/NAME.
 func workspaceVolumeCreate(ctx context.Context, volumeRoot string, args []string) error {
 	if len(args) != 2 {
 		return workspaceUsageError("volume create takes NAME DIRECTORY")
@@ -82,7 +79,7 @@ func workspaceVolumeCreate(ctx context.Context, volumeRoot string, args []string
 	if info, err := os.Stat(src); err != nil || !info.IsDir() {
 		return workspaceUsageError("volume create: %s is not a directory", src)
 	}
-	runtime, err := workspaceRuntime()
+	runtime, err := workspaceRuntimeDir()
 	file := filepath.Join(runtime, fmt.Sprintf("volume-%s-%d.yml", name, os.Getpid()))
 	body := fmt.Sprintf("version: 1\nproject: %s\npath: %s/%s\n", name, root, name)
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
@@ -100,20 +97,6 @@ func workspaceVolumeCreate(ctx context.Context, volumeRoot string, args []string
 	}
 	defer os.Chdir(wd)
 	return clientUp(ctx, []string{"-f", file, "--source", src})
-}
-
-// workspaceRuntime was deploy/workspace.py:runtime_dir: the caller's runtime
-// directory, which holds this run's temporary project file.
-func workspaceRuntime() (string, error) {
-	base := os.Getenv("XDG_RUNTIME_DIR")
-	if base == "" {
-		base = fmt.Sprintf("/run/user/%d", os.Getuid())
-	}
-	dir := filepath.Join(base, "overlayfs-workspace")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("workspace: create the runtime directory: %w", err)
-	}
-	return dir, nil
 }
 
 func workspaceUsageError(format string, a ...any) error {

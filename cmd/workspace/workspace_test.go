@@ -15,16 +15,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// S1 of the Workspace port (W1 workspace-spec): the container records and the
-// cache registry the Python client wrote are the Go code's, and `ps` prints
-// the Python tool's rows for them. The fixture records are written by the
-// Python tool itself, and the Python tool reads back what the Go code wrote.
+// The container records and the cache registry of the `workspace` command,
+// and `ps`. What the Python client wrote and printed before it was removed is
+// recorded under testdata (records, `ps` rows, the folder id, the registry
+// document), so every case here runs against those bytes: the goldens hold the
+// old files' content, not a description of it.
 
 // workspaceFixture is one caller's state and runtime directories, and a
 // systemctl for its PATH: the units below are INACTIVE, FAILED or ACTIVE there,
-// one is unknown, and the fixture records the calls it is given, so the Go code
-// and the Python tool can be compared on the same scripted replies (no user
-// manager answers in a Go test).
+// one is unknown, and the fixture records the calls it is given, so each case
+// asserts against one scripted manager's replies (no user manager answers in a
+// Go test).
 type workspaceFixture struct {
 	t       *testing.T
 	home    string
@@ -92,8 +93,9 @@ func (f *workspaceFixture) calls() string {
 	return string(data)
 }
 
-// golden reads one recorded file of testdata: what the Python client wrote or
-// printed for the fixture records, before deploy/workspace.py was removed.
+// golden reads one recorded file of testdata: a record the Python client
+// wrote, the `ps` rows it printed for those records, its folder id and its
+// registry document, recorded before it was removed.
 func golden(t *testing.T, name string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("testdata", name))
@@ -104,7 +106,7 @@ func golden(t *testing.T, name string) string {
 }
 
 // writeRecords places the recorded records in the state directory: c1 (one
-// volume and one cache, written by deploy/workspace.py), c2 (no attachments)
+// volume and one cache), c2 (no attachments)
 // and k1 (an attachment the record names, unknown to the scripted manager).
 func (f *workspaceFixture) writeRecords() {
 	f.t.Helper()
@@ -123,8 +125,8 @@ func (f *workspaceFixture) writeRecords() {
 // c1 active, c2 failed, k1 unknown to systemd (down).
 func (f *workspaceFixture) wantPs() string { return golden(f.t, "ps.golden") }
 
-// TestWorkspacePsGolden: the rows for the records deploy/workspace.py wrote,
-// as that tool printed them before it was removed (testdata/ps.golden).
+// TestWorkspacePsGolden: the rows for the recorded records are the recorded
+// rows (testdata/ps.golden), which the Python client printed for them.
 func TestWorkspacePsGolden(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
@@ -181,9 +183,9 @@ func TestWorkspaceSweepRecordTemps(t *testing.T) {
 	}
 }
 
-// TestWorkspaceRecordGoldenRoundTrip: the recorded native document is read as
-// the Python tool held it (every scalar its text), and after this code writes
-// the record again the rows are still the recorded ones.
+// TestWorkspaceRecordGoldenRoundTrip: the recorded native document is read
+// with every scalar as its text, and after this code writes the record again
+// the rows are still the recorded ones.
 func TestWorkspaceRecordGoldenRoundTrip(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
@@ -221,8 +223,8 @@ func TestWorkspaceRecordGoldenRoundTrip(t *testing.T) {
 }
 
 // TestWorkspaceCacheRecordGolden: the registry file this code writes is the
-// document the Python tool wrote and read back - the same keys, the resolved
-// socket and the device and inode of the socket, placeholdered in the golden.
+// recorded document - the same keys and JSON shape, and the socket's device and
+// inode in the placeholders the golden leaves for them.
 func TestWorkspaceCacheRecordGolden(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
@@ -325,8 +327,8 @@ func TestWorkspaceCacheRefusesControlSocket(t *testing.T) {
 	}
 }
 
-// TestWorkspaceCacheRegistryCases: the cases the Python registry suite kept
-// besides the ones above - a hard link and a symlink to the control socket, a
+// TestWorkspaceCacheRegistryCases: the registry's edge cases besides the
+// ones above - a hard link and a symlink to the control socket, a
 // name that is too long, a socket reached through a symlink (recorded
 // resolved), a recorded socket swapped for a link to the control socket, and
 // the control socket list itself with and without the configured one.
@@ -513,7 +515,7 @@ func TestWorkspaceLockExcludes(t *testing.T) {
 func TestWorkspaceFolderID(t *testing.T) {
 	want := strings.TrimSpace(golden(t, "folder-id.golden"))
 	if id := workspaceFolderID(4242, "c1", "p"); id != want {
-		t.Fatalf("folder id %q, the recorded deploy/workspace.py id %q", id, want)
+		t.Fatalf("folder id %q, the recorded Python client id %q", id, want)
 	}
 }
 

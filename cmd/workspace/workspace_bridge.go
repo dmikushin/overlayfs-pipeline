@@ -9,10 +9,11 @@ package main
 // terminates the sandbox and is reported as 128 + the signal; the leases are
 // dropped when the sandbox has ended.
 //
-// This is the Python client's cmd_bridge and wait_go, moved to Go with the
-// same files and the same handshake: <runtime>/NAME.go (fifo), NAME.ready (the
-// start report) and NAME.yml (the document handed to bwrap; the .yml suffix is
-// what makes the CLI read it as a document rather than run it as a command).
+// The handshake keeps the files the Python client used, so a unit or a
+// sandbox started by it is found where this code looks: <runtime>/NAME.go
+// (fifo), NAME.ready (the start report) and NAME.yml (the document handed to
+// bwrap; the .yml suffix is what makes the CLI read it as a document rather
+// than run it as a command).
 
 import (
 	"context"
@@ -151,9 +152,9 @@ type workspaceLeaseHold struct {
 	done   chan struct{}
 }
 
-// workspaceHoldFolder leases FOLDER on this pid, as the Python client's Lease
-// does: a folder leased by another live holder is refused by the service, and a
-// thread re-leases at a third of the lease's idle_seconds while the bridge lives.
+// workspaceHoldFolder leases FOLDER on this pid: a folder leased by another
+// live holder is refused by the service, and a thread re-leases at a third of
+// the lease's idle_seconds while the bridge lives.
 func workspaceHoldFolder(ctx context.Context, folder, label string) (*workspaceLeaseHold, error) {
 	idle, err := workspaceLeaseNow(ctx, folder, label)
 	if err != nil {
@@ -250,11 +251,11 @@ func workspaceRunViews(ctx context.Context) (map[string]*workspaceRunView, error
 	return byID, nil
 }
 
-// workspaceRunDocument is the native document with the Workspace mounts
-// appended, as deploy/workspace.py's cmd_bridge builds it: every attachment's
-// folder is bound at its target, the worktree that owns the chdir also gets its
-// repository and the read-only /git-store objects, and every cache's socket is
-// bound read-only at its target.
+// workspaceRunDocument is the recorded native document with the Workspace
+// mounts appended: every attachment's folder is bound at its target, the
+// worktree that owns the chdir also gets its repository and the read-only
+// /git-store objects, and every cache's socket is bound read-only at its
+// target. TestWorkspaceRunDocument checks the document it builds.
 func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string) ([]byte, error) {
 	doc := map[string]any{}
 	if len(rec.Native) > 0 {
