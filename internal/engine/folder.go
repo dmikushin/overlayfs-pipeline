@@ -667,22 +667,29 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		gid, _ = strconv.Atoi(u.Gid)
 	}
 	maxUpper, trashMax := p.folderCaps(cfg)
-	// Every folder this release creates is a git folder: its kind and the
-	// kind's part of the record are written here, before anything of it is.
+	// The record's kind is the base kind's, and its part of the record is the
+	// kind's: a git folder carries the repository it builds, an overlay folder
+	// carries none (its base has no repository at all). Written here, before
+	// anything of the folder is.
 	kind, err := folderKindForBase(p.state.Kind)
 	if err != nil {
 		return err
 	}
 	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id), Kind: kind.Kind(),
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Path,
-		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339), Git: &folderGit{}}
+		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
+	if kind.Kind() == (gitFolder{}).Kind() {
+		r.Git = &folderGit{}
+	}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Path))
 	if r.BuildDirs, r.IgnoredWork, err = p.folderWorkRules(); err != nil {
 		return err
 	}
-	r.Git.Repo, r.Git.EmptyHooks, r.Git.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
-	r.Git.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
-	r.Git.RepoMount = filepath.Join(r.Git.RepoParent, id+".git")
+	if r.Git != nil {
+		r.Git.Repo, r.Git.EmptyHooks, r.Git.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
+		r.Git.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
+		r.Git.RepoMount = filepath.Join(r.Git.RepoParent, id+".git")
+	}
 	r.Views = 1
 	r.View = fmt.Sprintf("folder-%s-%d", id, r.Views)
 	// The create's journal (the record as planned) exists before anything of
@@ -719,6 +726,49 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 			}
 		}
 	}()
+	bk, err := kindOf(p)
+	if err != nil {
+		return err
+	}
+	if bk.Kind() == overlayKindName {
+		// An overlay base has no repository and no published line: the folder
+		// pins the base's current version (the base kind's Generation, the
+		// version key) and the layers of that version. Nothing of the git base
+		// resolution below runs for it -- that path is where the defect this
+		// fixes came from: create walked refs/heads/published in a repository
+		// that does not exist.
+		if base != "" {
+			return usageError{fmt.Errorf("folder: project %s is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of", name)}
+		}
+		gen, e := overlayCreateBase(ctx, cfg, sn, p, r, base)
+		if e != nil {
+			return e
+		}
+		killPoint("folder-create-view")
+		r.Pending = &folderPending{Op: "prepare", Base: gen}
+		if e := saveFolder(cfg, r); e != nil {
+			return e
+		}
+		var report map[string]any
+		if e := folderJob(ctx, cfg, r, r.Pending, &report); e != nil {
+			return e
+		}
+		r.Pending = nil
+		if e := saveFolder(cfg, r); e != nil {
+			return e
+		}
+		killPoint("folder-create-prepared")
+		if e := startFolderMount(cfg, r); e != nil {
+			return e
+		}
+		killPoint("folder-create-mounted")
+		if e := os.Remove(folderCreatePath(cfg, id)); e != nil {
+			return e
+		}
+		created = true
+		logger.Info("folder created", "folder", id, "project", name, "owner_uid", uid, "base", gen, "generation", r.Generation, "lowers", len(r.Lowers), "kind", kind.Kind())
+		return printFolder(cfg, r, asJSON)
+	}
 	repo := p.repo
 	if base == "" {
 		if base, err = gitOutput(p.repo, "rev-parse", "--verify", publishedRef+"^{commit}"); err != nil {
@@ -781,6 +831,39 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	created = true
 	logger.Info("folder created", "folder", id, "project", name, "owner_uid", uid, "base", base, "generation", r.Generation, "lowers", len(r.Lowers))
 	return printFolder(cfg, r, asJSON)
+}
+
+// overlayCreateBase: what a folder of an OVERLAY base takes from its base at
+// create -- the base's current version (the base kind's Generation, the version
+// key) and the layers of that version, pinned in the record. It is the kind's
+// answer in place of the git published line, which an overlay base does not have
+// (the defect it fixes: create walked refs/heads/published in a repository that
+// does not exist).
+func overlayCreateBase(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, p *project, r *folderRecord, base string) (string, error) {
+	if base != "" {
+		return "", usageError{fmt.Errorf("folder: project %s is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of", p.name)}
+	}
+	records, err := walkRecords(ctx, sn)
+	if err != nil {
+		return "", err
+	}
+	bk, err := kindOf(p)
+	if err != nil {
+		return "", err
+	}
+	gen, err := bk.Generation(ctx, p, records)
+	if err != nil {
+		return "", err
+	}
+	if gen == "" {
+		return "", usageError{fmt.Errorf("folder: project %s has no version yet; up it with a tar first", p.name)}
+	}
+	r.Generation = gen
+	if r.Lowers, err = chainLowers(ctx, cfg, sn, gen, r.View); err != nil {
+		return "", err
+	}
+	r.Pending = &folderPending{Op: "prepare", Base: gen}
+	return gen, nil
 }
 
 func folderCreatePath(cfg *Config, id string) string {
