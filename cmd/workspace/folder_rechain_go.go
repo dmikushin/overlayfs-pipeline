@@ -496,8 +496,35 @@ func (x *rechainRunner) apply(p *rechainPlan) (map[string]any, error) {
 		}
 	}
 	killPoint("folder-applied")
-	return map[string]any{"written": written, "deleted": deleted, "skipped_gitlinks": skipped, "deleted_build_outputs": db, "deleted_build_bytes": bytesN, "dropped_same_as_new_lower": ds, "touched": touched}, nil
+	return rechainReport(written, deleted, skipped, db, ds, touched, bytesN), nil
 }
+
+// rechainList: a list of the rechain report is [] when empty, never null. The contract is the
+// Python report's, which the Go rechain replaced (folder_rechain.py:552, :613 initialised all
+// six as []): every consumer reads the report's lists, and a null where a list is promised made
+// folder_acceptance's keep_no_build_dirs_loses_nothing compare a project's
+// deleted_build_outputs with [] and fail on a no-build_dirs project.
+func rechainList(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+// rechainReport is the rechain job's report (folderJob unmarshals it, `folder rechain --json`
+// prints it under "rechain").
+func rechainReport(written, deleted, skipped, deletedBuild, droppedSame, touched []string, bytes uint64) map[string]any {
+	return map[string]any{
+		"written":                   rechainList(written),
+		"deleted":                   rechainList(deleted),
+		"skipped_gitlinks":          rechainList(skipped),
+		"deleted_build_outputs":     rechainList(deletedBuild),
+		"deleted_build_bytes":       bytes,
+		"dropped_same_as_new_lower": rechainList(droppedSame),
+		"touched":                   rechainList(touched),
+	}
+}
+
 func mustUpperFiles(root string) []string { q, _ := upperFiles(root); return q }
 func runRechainGo(r *folderRecord, fov, mode, store string, old, next []string, base string, out io.Writer) error {
 	x := &rechainRunner{r: r, fov: fov, mode: mode, store: store, old: old, next: next, base: base}
