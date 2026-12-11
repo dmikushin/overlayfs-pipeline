@@ -107,7 +107,7 @@ def main_tests(e):
     # 5. Another folder's socket: not in the sandbox; on the host the peer check refuses a non-owner.
     r = e.sandbox(fa_, "ls %s 2>&1; BUILD_SNAPSHOTTER_AGENT=%s bs agent status 2>&1; echo rc=$?" % (fb["agent_socket"], fb["agent_socket"]), check_rc=False)
     check("s3_other_socket_unreachable", "No such file or directory" in r.stdout and "rc=0" not in r.stdout, r.stdout[-400:])
-    r = e.as_svc("env", "BUILD_SNAPSHOTTER_AGENT=" + fa_["agent_socket"], os.path.join(e.bin, "bs"), "agent", "status", check_rc=False)
+    r = e.as_svc("env", "BUILD_SNAPSHOTTER_AGENT=" + fa_["agent_socket"], e.service_bs, "agent", "status", check_rc=False)
     check("s3_peer_check_refuses_non_owner", proxy_refused(r, a) and "is not the folder's owner" in r.stderr, r.stderr[-300:])
     mode = e.root("stat", "-c", "%a %U", fa_["agent_socket"]).stdout.split()
     acl = e.root("getfacl", "-cn", fa_["agent_socket"]).stdout
@@ -221,7 +221,7 @@ def main_tests(e):
 def kill_tests(e):
     """A create killed at every point of family folder-create leaves nothing after the recovery
     pass: no record, store, repository (.tmp), view, unit or socket."""
-    points = [l.split("\t")[1] for l in fa.sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+    points = [l.split("\t")[1] for l in fa.sh([e.service_bs, "journal-points"]).stdout.splitlines()
               if l.startswith("folder-create\t")]
     check("kill_create_points_exported", len(points) == 5, str(points))
     kdir = os.path.join(e.X, "killonce")
@@ -264,7 +264,7 @@ def kill_tests(e):
 def remove_kill_tests(e):
     """R4 (slice folder-r4): a release killed at every point of family folder-remove is finished by the next
     daemon start: no record, journal, store, repository, shadow repository, git view, view, unit or socket."""
-    points = [l.split("\t")[1] for l in fa.sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+    points = [l.split("\t")[1] for l in fa.sh([e.service_bs, "journal-points"]).stdout.splitlines()
               if l.startswith("folder-remove\t")]
     check("kill_remove_points_exported", len(points) == 4, str(points))
     kdir = os.path.join(e.X, "killonce-remove")
@@ -380,7 +380,7 @@ def joblock_tests(e, mode="joblock"):
 
     def release_bg(fid):
         return subprocess.Popen(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + e.home,
-                                 "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, os.path.join(e.bin, "bs"), "folder", "release", fid],
+                                 "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, e.service_bs, "folder", "release", fid],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/")
 
     def next_round_removes(fid):
@@ -474,7 +474,7 @@ def lockname_tests(e):
     e.as_svc("sh", "-c", ': > "$1"', "x", legacy)
     inode = e.as_svc("stat", "-c", "%i", legacy).stdout.strip()
     create(e, "--name", "orphan")
-    r = e.as_agent(os.path.join(e.bin, "bs"), "folder", "release", "orphan", check_rc=False)
+    r = e.as_agent(e.service_bs, "folder", "release", "orphan", check_rc=False)
     exists = e.as_svc("test", "-e", legacy, check_rc=False).returncode == 0
     after = e.as_svc("stat", "-c", "%i", legacy, check_rc=False).stdout.strip() if exists else ""
     check("lockname_orphan_legacy_inode", r.returncode == 0 and exists and after == inode,

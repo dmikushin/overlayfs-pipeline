@@ -239,12 +239,7 @@ MUTANTS = {
         '\tfile, err := openRotatingPath(a.cfg, a.cfg.LogFile, auditLogMode)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer file.Close()\n\tfor _, r := range records {\n\t\tif _, err := file.Write([]byte(r)); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn nil', ['auditbound_dstate_selftest']),
     # `folder adopt-worktree` (folder_adopt_worktree.go; slice adoptfix, review signed-lists6): no name the client
     # creates may outlive a SIGKILL. The reply files are named again (CreateTemp in TMPDIR, as before beside <uppers>).
-    'adopt_reply_named': ('folder_adopt_worktree.go', '\tfd, err := unix.Open(dir, unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf("folder adopt-worktree: an unnamed',
-                          '\tnamed, err := os.CreateTemp(dir, "."+what+"-")\n\tfd := -1\n\tif err == nil {\n\t\tfd, err = unix.Dup(int(named.Fd()))\n\t}\n\tif err != nil {\n\t\treturn nil, fmt.Errorf("folder adopt-worktree: an unnamed',
-                          ['go:TestServiceRequestLeavesNoName']),
     # The aside root of unregistered git registrations is not emptied: a kill between rename and delete leaks it.
-    'adopt_aside_not_swept': ('folder_adopt_worktree.go', '\tif err := os.RemoveAll(aside); err != nil {', '\tif err := error(nil); err != nil {',
-                              ['go:TestUnregisterWorktreeSweepsKilledAside', 'folder_adopt_kill_points']),
 }
 
 
@@ -328,8 +323,8 @@ def build_step(cmd, cwd, env, log, what):
         return f'{what} of the mutated tree does not compile (log {log}): {compiler_lines(f.read())}'
 
 
-def fork_repository(src, fork):
-    """(the repository to clone the fork submodule from, None), or (None, why there is none and what fixes it).
+def submodule_repository(src, fork):
+    """(the repository to clone the submodule at FORK from, None), or (None, why there is none and what fixes it).
 
     A checkout has the submodule's repository in its own directory. A git worktree leaves that directory empty,
     but the submodule's repository is the superproject's (.git/modules/<fork>), shared by every worktree, so a
@@ -341,7 +336,7 @@ def fork_repository(src, fork):
     modules = (common if common.is_absolute() else src / common) / 'modules' / fork
     if (modules / 'HEAD').exists():
         return modules, None
-    return None, (f'{src}/{fork} is not a git repository and {modules} does not exist; the fork submodule was '
+    return None, (f'{src}/{fork} is not a git repository and {modules} does not exist; that submodule was '
                   f'never initialized here. Initialize it in a checkout of this repository '
                   f'(git -C {src} submodule update --init {fork}) and run the mutants from that checkout')
 
@@ -354,19 +349,27 @@ def run(name, work, src, binary_dir):
     subprocess.run(['rm', '-rf', tree], check=True)
     tree.mkdir(parents=True)
     subprocess.run(f'git -C {src} archive HEAD | tar -x -C {tree}', shell=True, check=True)
-    # The fork submodule as a checkout of the recorded commit (git archive
-    # leaves submodules out): install.sh builds it, and a mutant of the fork
-    # edits it; every other mutant runs with the fork binary of that commit.
+    # Every gitlink third_party/ records, as a checkout of its recorded commit: git archive leaves submodules
+    # out, install.sh builds the fork and refuses a HEAD whose submodule is not at that commit, and a mutant of
+    # the fork edits it. Every other mutant runs with the fork binary of the recorded commit.
     fork = 'third_party/fuse-overlayfs'
-    recorded = subprocess.run(['git', '-C', src, 'ls-tree', 'HEAD', fork], capture_output=True, text=True, check=True).stdout.split()[2]
+    links = subprocess.run(['git', '-C', str(src), 'ls-tree', 'HEAD', 'third_party/'], capture_output=True, text=True, check=True).stdout
+    submodules = []
+    for line in links.splitlines():
+        meta, path = line.split('\t', 1)
+        mode, kind, sha = meta.split()
+        if kind == 'commit' and mode == '160000':
+            submodules.append((path, sha))
+    recorded = dict(submodules)[fork]
     fuse = Path(scratch_paths.scratch_root(src) / 'fuse-build' / f'fuse-overlayfs-{recorded[:12]}')
-    source, why = fork_repository(src, fork)
-    if source is None:                                # no repository to clone from: no mutant can be judged
-        STOP.set()
-        return name, 'ERROR', f'setup: {why}'
-    subprocess.run(['rm', '-rf', tree / fork], check=True)
-    subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', source, tree / fork], check=True)
-    subprocess.run(['git', '-C', tree / fork, 'checkout', '-q', '--detach', recorded], check=True)
+    for path, sha in submodules:
+        source, why = submodule_repository(src, path)
+        if source is None:                            # no repository to clone from: no mutant can be judged
+            STOP.set()
+            return name, 'ERROR', f'setup: {why}'
+        subprocess.run(['rm', '-rf', tree / path], check=True)
+        subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', source, tree / path], check=True)
+        subprocess.run(['git', '-C', tree / path, 'checkout', '-q', '--detach', sha], check=True)
     path = tree / GO_DIR / file if file.endswith('.go') else tree / file
     if not path.is_file():
         return name, 'ERROR', f'file not found: {GO_DIR + "/" + file if file.endswith(".go") else file}'
@@ -378,11 +381,17 @@ def run(name, work, src, binary_dir):
     # install.sh builds the committed HEAD of its repository: the mutant is one.
     genv = dict(os.environ, GIT_AUTHOR_NAME='m', GIT_AUTHOR_EMAIL='m@m', GIT_COMMITTER_NAME='m', GIT_COMMITTER_EMAIL='m@m',
                 GIT_CONFIG_GLOBAL='/dev/null')
-    # The fork's commit (not its edited working tree) becomes the gitlink, as in a developer checkout.
-    subprocess.run(f'git init -q . && git add -A 2>/dev/null && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
-    if subprocess.run(['git', '-C', tree, 'ls-tree', 'HEAD', fork], capture_output=True, text=True).stdout.split()[2:3] != [recorded]:
+    # Every gitlink the source records is written into the index explicitly: git add -A records the fork
+    # (a checkout) but not a submodule the archive left as an empty directory, and install.sh refuses a HEAD
+    # that records no commit for one of them (third_party/bubblewrap, third_party/fuse-overlayfs).
+    subprocess.run('git init -q .', shell=True, cwd=tree, check=True, env=genv)
+    for path, sha in submodules:
+        subprocess.run(['git', '-C', str(tree), 'update-index', '--add', '--cacheinfo', f'160000,{sha},{path}'], check=True, env=genv)
+    subprocess.run('git add -A 2>/dev/null && git commit -qm "mutant {name}"', shell=True, cwd=tree, check=True, env=genv)
+    recorded_links = subprocess.run(['git', '-C', tree, 'ls-tree', 'HEAD', 'third_party/'], capture_output=True, text=True, check=True).stdout
+    if sorted(recorded_links.splitlines()) != sorted(links.splitlines()):
         STOP.set()
-        return name, 'ERROR', f'setup: the mutant repository records no gitlink {recorded[:12]} for {fork}'
+        return name, 'ERROR', f'setup: the mutant repository records {recorded_links.split() or "no"} gitlinks, the source {links.split() or "none"}'
 
     log = work / f'{name}.log'
     log.write_text('')

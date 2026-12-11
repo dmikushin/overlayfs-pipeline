@@ -62,6 +62,10 @@ class Env:
         self.svc_uid = uid_of(SVC)
         self.agent_uid = uid_of(AGENT)
         self.bin = os.path.join(self.X, "bin")
+        # R3: the release ships two programs; the service one runs the daemon, init and the jobs,
+        # the client one the user's and the operator's commands (through the control socket).
+        self.service_bs = os.path.join(self.bin, "workspaced")
+        self.client_bs = os.path.join(self.bin, "workspace")
         self.svc = os.path.join(self.X, "svc")
         self.home = os.path.join(self.X, "agent")
         self.config = os.path.join(self.svc, "config.json")
@@ -84,7 +88,7 @@ class Env:
                    "GIT_COMMITTER_EMAIL=agent@x"] + list(cmd), **kw)
 
     def bs(self, *args, **kw):
-        return self.as_agent(os.path.join(self.bin, "bs"), *args, **kw)
+        return self.as_agent(self.service_bs, *args, **kw)
 
     def sandbox(self, folder, script, env=(), **kw):
         """Run SCRIPT (sh -c) as the agent in the folder's sandbox, built by the recipe
@@ -100,7 +104,7 @@ class Env:
         return self.as_agent("env", "BWRAP_PYTHON=" + os.path.join(self.bin, "py"),
                              "LD_LIBRARY_PATH=" + os.path.join(self.bin, "py"),
                              "python3", os.path.join(self.bin, "agent_sandbox.py"), "--folder", spec,
-                             "--client", os.path.join(self.bin, "bs"), "--control", RUN + "/control.sock",
+                             "--client", self.service_bs, "--control", RUN + "/control.sock",
                              *extra, "--", "sh", "-c", script, **kw)
 
     # ------------------------------------------------------------ setup
@@ -109,7 +113,7 @@ class Env:
         # b6life picture (picture()) names it as tests/lifecycle-table.txt does.
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs"]
+        files = ["workspaced", "workspace"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
@@ -128,7 +132,7 @@ class Env:
         self.root("install", "-d", "-m", "0750", "-o", SVC, "-g", SVC, self.svc + "/projects")  # as provision.sh
         self.root("install", "-d", "-m", "0700", "-o", AGENT, self.home)
         self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
-        self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
+        self.as_svc(self.service_bs, "init", "-config", self.config, "-root", self.svc + "/backend",
                     "-socket", self.svc + "/run/plugin.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
                     "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
@@ -153,7 +157,7 @@ class Env:
                   # needs headroom above E (8 GiB) + LOW (16 GiB) + a folder's cap (measured: 8G refused
                   # every folder create, "headroom - booked - E = -48336896 <= LOW").
                   "-p", "MemoryMax=32G", "-p", "MemorySwapMax=0", "-E", "GOMEMLIMIT=6GiB",
-                  "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
+                  "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, self.service_bs, "daemon", "-config", self.config)
         if ready:
             self.wait_ready(armed=any(kv.startswith("BUILD_SNAPSHOTTER_TEST_KILL_AT=") for kv in env))
 
@@ -257,7 +261,7 @@ git -C "$P" checkout -q k
         self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "IDLE=" + getattr(self.a, "idle_reap_hours", ""), "sh", "-c", script)
         self.src = P
         self.oid = {t: self.as_agent("git", "-C", P, "rev-parse", t).stdout.strip() for t in ("k", "k1", "k2")}
-        r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
+        r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, self.service_bs), check_rc=False)
         if r.returncode != 0:
             raise SystemExit("folder_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
 
@@ -269,7 +273,7 @@ git -C "$P" checkout -q k
         return pub
 
     def _up_from(self, pub, what):
-        bs = os.path.join(self.bin, "bs")
+        bs = self.service_bs   # up --source imports a source generation: the service program's command
         r = self.as_agent("sh", "-c", 'cd "$1" && git -c protocol.file.allow=always submodule update -q --init --recursive && "$2" up -f overlayfs-pipeline.yml --source .',
                           "up", pub, bs, check_rc=False)
         if r.returncode != 0:
@@ -299,7 +303,7 @@ git -C "$P" checkout -q k
         if self.root("test", "-d", st, check_rc=False).returncode == 0:
             for f in [x for x in self.root("ls", st).stdout.split() if x.endswith(".json")]:
                 self.root("sudo", "-n", "-u", SVC, "env", "-i", "PATH=/usr/bin", "XDG_RUNTIME_DIR=" + self.xdg,
-                          os.path.join(self.bin, "bs"), "folder", "-config", self.config, "-op", "release",
+                          self.service_bs, "folder", "-config", self.config, "-op", "release",
                           "-id", f[:-5], check_rc=False)
         self.stop_daemon()
         units = self.as_svc("systemctl", "--user", "list-units", "--plain", "--no-legend", "--all", SVC + "-folder*", check_rc=False).stdout
@@ -505,7 +509,7 @@ def restart_with_lowers(e, fid, lowers, touch_paths=()):
     e.as_svc("python3", "-c", "import json,sys; open(sys.argv[1],'w').write(sys.argv[2])", path, json.dumps(rec))
     e.as_svc("systemd-run", "--user", "--quiet", "--collect", "--unit=" + unit, "-p", "Type=forking",
              "-p", "ExecStopPost=-/usr/bin/fusermount3 -u -z " + rec["mount"],
-             os.path.join(e.bin, "bs"), "folder-mount", "-config", e.config, "-id", fid)
+             e.service_bs, "folder-mount", "-config", e.config, "-id", fid)
     for p in touch_paths:
         e.as_agent("touch", os.path.join(rec["mount"], p))
 
@@ -645,7 +649,7 @@ def s2(e):
     # on the line) and the difference is materialized with mtime = now.
     x = e.as_agent("sh", "-c", "set -eu; cd %s; git checkout -q k1; sed -i 's/f_value() +/f_value() + 1000 +/' src/lib.c; "
                    "git commit -qam offline; git rev-parse HEAD; git checkout -q k" % e.src).stdout.strip()
-    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name s2-offline --base %s --json" % (e.src, os.path.join(e.bin, "bs"), x), check_rc=False)
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name s2-offline --base %s --json" % (e.src, e.service_bs, x), check_rc=False)
     if check("s2_offline_create", r.returncode == 0, r.stderr[-400:]):
         fo = json.loads(r.stdout)
         x_tree = e.as_agent("git", "-C", e.src, "rev-parse", x + "^{tree}").stdout.strip()
@@ -676,7 +680,7 @@ def kills(e):
     """R4: SIGKILL at every exported point of family folder-rechain (journal-points; a testhooks
     build), then a daemon restart (recoveryPass): the rechain ends rolled back (before its plan)
     or rolled forward (from it), the agent's work in the same shape, one view, the mount up."""
-    points = [l.split("\t")[1] for l in sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+    points = [l.split("\t")[1] for l in sh([e.service_bs, "journal-points"]).stdout.splitlines()
               if l.startswith("folder-rechain\t")]
     check("kill_points_exported", len(points) == 9, str(points))
     e.land("k1")
@@ -687,7 +691,7 @@ def kills(e):
     for n, point in enumerate(points):
         e.stop_daemon()
         e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
-        r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, os.path.join(e.bin, "bs"), n, k))
+        r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, e.service_bs, n, k))
         f = json.loads(r.stdout)
         before = shape_prepare(e, f)
         deliver(e, f)  # ruling F8: the agent's commit reaches the engine only in a request's pack
@@ -732,7 +736,7 @@ def s4(e):
     line = published(e)
     names = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
     check("s4_checkpoint_made", "flat-p.1.git-" + line[1] in names, "flat=%s line=%s" % ([n for n in names if n.startswith("flat-")], line))
-    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
     after = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
     check("s4_sweep_keeps_folder_layers", sw.returncode == 0 and all("p.1.git-" + c in after for c in line[:2]),
           "kept=%s %s" % (sorted(after), sw.stderr[-300:].replace("\n", " ")))
@@ -751,7 +755,7 @@ def s4(e):
     for f in (fk, fk1, f2):
         e.bs("folder", "release", f["id"], check_rc=False)
     # Control: with no folder left, the sweep reclaims the flattened k+1 layer (what the folders kept).
-    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
     after = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines()]
     check("s4_control_sweep_reclaims_unreferenced", "p.1.git-" + line[1] not in after, "left=%s" % sorted(after))
 
@@ -772,12 +776,12 @@ def restart(e):
     m = e.as_svc("env", "GIT_AUTHOR_NAME=svc", "GIT_AUTHOR_EMAIL=svc@x", "GIT_COMMITTER_NAME=svc", "GIT_COMMITTER_EMAIL=svc@x",
                  "git", "-C", canon, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "out of band").stdout.strip()
     e.as_svc("git", "-C", canon, "update-ref", "refs/heads/published", m, tip)
-    gen = lambda: e.as_svc(os.path.join(e.bin, "bs"), "generation", "-config", e.config, "-project", "p", check_rc=False)
+    gen = lambda: e.as_svc(e.service_bs, "generation", "-config", e.config, "-project", "p", check_rc=False)
     e.stop_daemon()
     e.start_daemon()
     g = gen()
     check("rs_a_no_reseed_ancestor_generation", g.returncode == 0 and g.stdout.strip().endswith(tip), g.stdout.strip() + g.stderr[-200:])
-    sw = e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply", check_rc=False)
+    sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
     kept = all(e.root("test", "-d", d, check_rc=False).returncode == 0 for d in lowers)
     check("rs_a_folder_layers_kept", sw.returncode == 0 and kept, "lowers_exist=%s %s" % (kept, sw.stderr[-200:].replace("\n", " ")))
     lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(f["mount"], "src/f.c")).stdout.split("\n")
@@ -915,10 +919,10 @@ def keep(e):
                            'git -c protocol.file.allow=always submodule update -q --init --recursive',
                "pnb-k1", pub, e.oid["k1"])
     r = e.as_agent("sh", "-c", 'cd "$1" && "$2" up -f "$3" --source . && "$2" up -f "$3" --source "$4"',
-                   "pnb-up", e.src, os.path.join(e.bin, "bs"), nb, pub, check_rc=False)
+                   "pnb-up", e.src, e.service_bs, nb, pub, check_rc=False)
     if not check("keep_nb_project_up", r.returncode == 0, (r.stdout + r.stderr)[-400:]):
         return
-    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, os.path.join(e.bin, "bs"), e.oid["k"]), check_rc=False)
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, e.service_bs, e.oid["k"]), check_rc=False)
     if not check("keep_nb_create", r.returncode == 0, r.stderr[-300:]):
         return
     g = json.loads(r.stdout)
@@ -939,7 +943,7 @@ def keep(e):
 # ------------------------------------------------------------------ S5
 def svc_folder(e, *args, **kw):
     """`folder -config C -op ...` as the service (its own ops: shadow, tick)."""
-    return e.as_svc(os.path.join(e.bin, "bs"), "folder", "-config", e.config, *args, **kw)
+    return e.as_svc(e.service_bs, "folder", "-config", e.config, *args, **kw)
 
 
 def shadow_now(e, fid):
@@ -1056,7 +1060,7 @@ def restore_kills(e):
     """R4 (slice folder-r4): a restore after a store loss SIGKILLed at every point of family folder-restore ends,
     after the next daemon start, restored: mounted, the agent's work as the shadow holds it, no journal, one view.
     Needs a testhooks build."""
-    points = [l.split("\t")[1] for l in sh([os.path.join(e.bin, "bs"), "journal-points"]).stdout.splitlines()
+    points = [l.split("\t")[1] for l in sh([e.service_bs, "journal-points"]).stdout.splitlines()
               if l.startswith("folder-restore\t")]
     check("kill_restore_points_exported", len(points) == 3, str(points))
     kdir = os.path.join(e.X, "killonce-restore")
@@ -1378,13 +1382,13 @@ def b6life(e):
     # while a folder of the project exists.
     priv = os.path.join(e.svc, "projects", "p")
     c = create(e, "--name", "b6c")
-    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    r = e.as_svc(e.service_bs, "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
     has = e.root("test", "-d", priv, check_rc=False).returncode == 0
     check("b6life_purge_refused_with_folder", r.returncode != 0 and "b6c" in r.stderr and has,
           "rc=%d priv_kept=%s err=%r" % (r.returncode, has, r.stderr[-300:]))
     snap("purge-refused")
     r2 = e.bs("folder", "release", c["id"], check_rc=False)
-    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    r = e.as_svc(e.service_bs, "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
     has = e.root("test", "-e", priv, check_rc=False).returncode == 0
     check("b6life_purge_removes_folder_private", r2.returncode == 0 and r.returncode == 0 and not has,
           "release_rc=%d rc=%d priv_left=%s err=%r" % (r2.returncode, r.returncode, has, r.stderr[-300:]))
@@ -1405,7 +1409,7 @@ def purgerace(e):
     e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_PAUSE=folder-create-journaled:" + pdir,))
     reached = os.path.join(pdir, "folder-create-journaled.reached")
     cmd = ["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + e.home,
-           "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, os.path.join(e.bin, "bs"),
+           "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, e.service_bs,
            "folder", "create", "--project", "p", "--json", "--name", "race"]
     create = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/")
     while e.root("test", "-e", reached, check_rc=False).returncode != 0:
@@ -1416,7 +1420,7 @@ def purgerace(e):
     rec = e.root("test", "-e", os.path.join(e.svc, "state", "folders", "race.json"), check_rc=False).returncode == 0
     jr = e.root("test", "-e", os.path.join(e.svc, "state", "folders", "race.create"), check_rc=False).returncode == 0
     check("purgerace_window", jr and not rec, "journal=%s record=%s" % (jr, rec))
-    r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+    r = e.as_svc(e.service_bs, "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
     e.root("touch", os.path.join(pdir, "folder-create-journaled.release"))
     out, err = create.communicate()
     check("purgerace_purge_refused", r.returncode != 0 and "race (being created)" in r.stderr and "nothing was purged" in r.stderr,
@@ -1424,7 +1428,7 @@ def purgerace(e):
     check("purgerace_create_finishes", create.returncode == 0, "rc=%d out=%r err=%r" % (create.returncode, out[-300:], err[-800:]))
     if create.returncode == 0:
         r2 = e.bs("folder", "release", "race", check_rc=False)
-        r = e.as_svc(os.path.join(e.bin, "bs"), "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
+        r = e.as_svc(e.service_bs, "down", "-config", e.config, "-project", "p", "-purge", check_rc=False)
         check("purgerace_purge_after_release", r2.returncode == 0 and r.returncode == 0,
               "release_rc=%d rc=%d err=%r %r" % (r2.returncode, r.returncode, r2.stderr[-300:], r.stderr[-300:]))
 
