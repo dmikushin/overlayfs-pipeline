@@ -40,7 +40,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -105,110 +104,26 @@ var (
 
 func (r *folderRecord) adoptDir() string { return filepath.Join(r.Store, "adopt") }
 
-// ---------------------------------------------------------------- client
-
-// folderAdoptClient: `folder adopt --project P --name ID --state FILE --upper
-// FILE [--json]` (run by `folder adopt-worktree`, which prepares both files) and
-// `folder adopt-state ID`.
-func folderAdoptClient(ctx context.Context, op string, args []string) error {
-	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
-	project := flags.String("project", "", "project name")
-	name := flags.String("name", "", "folder id")
-	state := flags.String("state", "", "the git state tar (folder adopt-worktree writes it)")
-	upper := flags.String("upper", "", "the old upper as a tar (folder adopt-worktree writes it)")
-	asJSON := flags.Bool("json", false, "print one JSON object")
-	if err := flags.Parse(args); err != nil {
-		return usageError{err}
-	}
-	if op == "adopt-state" {
-		if flags.NArg() != 1 {
-			return usageError{errors.New("folder adopt-state ID")}
-		}
-		return relay(ctx, []string{"folder", "-op", "adopt-state", "-id", flags.Arg(0)})
-	}
-	if *project == "" || *name == "" || *state == "" || *upper == "" || flags.NArg() != 0 {
-		return usageError{errors.New("folder adopt --project P --name ID --state FILE --upper FILE [--json] (the client runs it: `folder adopt-worktree PATH`)")}
-	}
-	sf, err := os.Open(*state)
+// spoolFile reads the client's descriptor FD into the new file PATH with
+// spool (modules.go), which bounds the stream as every client stream is
+// bounded (maxSpoolBytes, the request's idle deadline).
+func spoolFile(cfg *Config, fd int, path, what string) error {
+	f, err := spool(cfg, fd, what)
 	if err != nil {
 		return err
 	}
-	defer sf.Close()
-	uf, err := os.Open(*upper)
+	if err := os.Rename(f.Name(), path); err == nil {
+		return f.Close()
+	}
+	// A spool file is anonymous (modules.go: unlinked at once): where the
+	// projects directory is another filesystem than the folder's store, the
+	// rename above refuses with EXDEV and the bytes are copied instead.
+	w, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return err
+		return errors.Join(err, f.Close())
 	}
-	defer uf.Close()
-	argv := []string{"folder", "-op", "adopt", "-project", *project, "-id", *name, "-objects-fd", "3", "-upper-fd", "4"}
-	if *asJSON {
-		argv = append(argv, "-json")
-	}
-	return relay(ctx, argv, sf, uf)
-}
-
-// ---------------------------------------------------------------- service
-
-// folderAdoptState prints the adopt's state of folder ID for its owner:
-// pending (an adopt or create holds the folder's lock, or its create journal
-// waits for recovery), adopted (with the record's `adopted`), other (a folder
-// not made by an adopt), absent. The client decides from it whether to keep
-// its old worktree (absent) or retire it (adopted); pending decides nothing.
-func folderAdoptState(cfg *Config, uid int, id string) error {
-	out := map[string]any{"id": id}
-	// The lock is waited for within the client's bound (cfg.lockTimeout, as
-	// every client request on a folder waits): the folder pass (folderTick:
-	// a shadow, a restore) holds it for seconds right after a restart, and a
-	// zero timeout answered pending then, so the client's settle left an
-	// adopt that had in fact finished (measured: folder-main's adopt kill
-	// points adopt-sent, adopt-unregistered and adopt-parked, audit "folder
-	// shadow taken" while adopt-state answered pending).
-	lock, err := lockFolderWithin(cfg, id, cfg.lockTimeout())
-	if err != nil {
-		out["state"] = "pending"
-		out["why"] = "the folder's lock stayed held for lock_timeout_seconds: an adopt or create is running"
-		return json.NewEncoder(os.Stdout).Encode(out)
-	}
-	defer lock.Close()
-	switch r, err := loadFolder(cfg, id); {
-	case fileExists(folderCreatePath(cfg, id)):
-		out["state"] = "pending"
-		out["why"] = "a create journal waits for the recovery pass (it undoes the interrupted adopt)"
-	case err != nil && errors.As(err, new(usageError)):
-		out["state"] = "absent"
-	case err != nil:
-		return err
-	case folderAllowed(r, uid) != nil:
-		return folderAllowed(r, uid)
-	case r.Adopted == nil:
-		out["state"] = "other"
-	default:
-		out["state"] = "adopted"
-		out["adopted"] = r.Adopted
-	}
-	return json.NewEncoder(os.Stdout).Encode(out)
-}
-
-// spoolInto reads descriptor FD (the client's) into a new file PATH, bounded
-// like every client stream (maxSpoolBytes, the request's idle deadline).
-func spoolInto(cfg *Config, fd int, path, what string) error {
-	defer unix.Close(fd)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
-	rerr := readIdle(fd, idle, maxSpoolBytes, f)
-	if err := errors.Join(rerr, f.Sync(), f.Close()); err != nil {
-		var over errTooLarge
-		if errors.As(rerr, &over) {
-			return usageError{fmt.Errorf("folder adopt: receive %s: more than %d bytes", what, int64(maxSpoolBytes))}
-		}
-		if errors.Is(rerr, errIdle) {
-			return refusal{fmt.Errorf("folder adopt: receive %s: the client sent nothing for %s (request_timeout_seconds); cut off", what, idle)}
-		}
-		return fmt.Errorf("folder adopt: receive %s: %w", what, err)
-	}
-	return nil
+	_, err = io.Copy(w, f)
+	return errors.Join(err, w.Sync(), w.Close(), f.Close())
 }
 
 // readAdoptState reads state.json from the state tar and checks every field
@@ -270,24 +185,19 @@ func (s *adoptState) check() error {
 		}
 	}
 	for _, m := range s.Submodules {
-		if !oidPattern.MatchString(m.Head) || !adoptPackName.MatchString(m.Pack) || !safeRelPath(m.Path) {
+		if !oidPattern.MatchString(m.Head) || !adoptPackName.MatchString(m.Pack) || !safeSubmodulePath(m.Path) {
 			return bad("submodule %q head %q pack %q", m.Path, m.Head, m.Pack)
 		}
 	}
 	return nil
 }
 
-// safeRelPath: a clean relative path without "..", "." or ".git" components.
-func safeRelPath(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || path.Clean(p) != p {
-		return false
-	}
-	for _, c := range strings.Split(p, "/") {
-		if c == ".." || c == "." || c == ".git" || c == "" {
-			return false
-		}
-	}
-	return true
+// safeSubmodulePath: P is P's own clean relative form (splitRel, folder_safepath.go,
+// drops empty, "." and ".." components, so any change refuses) and has no
+// ".git" component, which the adopt leaves out of the upper (ruling F10).
+func safeSubmodulePath(p string) bool {
+	parts, err := splitRel(p)
+	return err == nil && strings.Join(parts, "/") == p && !slices.Contains(parts, ".git")
 }
 
 // extractTarMember writes the tar member NAME of TARPATH into DST.
@@ -408,8 +318,8 @@ func folderAdopt(ctx context.Context, cfg *Config, uid int, name, id string, sta
 		return err
 	}
 	stateTar, upperTar := filepath.Join(r.adoptDir(), "state.tar"), filepath.Join(r.adoptDir(), "upper.tar")
-	serr := spoolInto(cfg, stateFD, stateTar, "the git state")
-	uerr := spoolInto(cfg, upperFD, upperTar, "the upper")
+	serr := spoolFile(cfg, stateFD, stateTar, "git-state")
+	uerr := spoolFile(cfg, upperFD, upperTar, "upper")
 	if err := errors.Join(serr, uerr); err != nil {
 		return err
 	}
@@ -509,8 +419,8 @@ func folderAdopt(ctx context.Context, cfg *Config, uid int, name, id string, sta
 // newAdoptRecord is folderCreate's record as planned, for an adopt.
 func newAdoptRecord(cfg *Config, p *project, uid int, name, id string) (*folderRecord, error) {
 	gid := uid
-	if g, err := lookupGID(uid); err == nil {
-		gid = g
+	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil {
+		gid, _ = strconv.Atoi(u.Gid)
 	}
 	maxUpper, trashMax := p.folderCaps(cfg)
 	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id),
@@ -649,19 +559,17 @@ func adoptMountView(r *folderRecord, fov, view string) error {
 	if err != nil {
 		return fmt.Errorf("%v; engine git follows no gitdir the client placed (ruling F3)", err)
 	}
-	return (&rechainRunner{r: r, fov: fov}).mount(view, strings.Join(append(append([]string{mask}, r.upper()), r.Lowers...)[boolInt(mask == ""):], ":"), false)
-}
-
-func boolInt(b bool) int {
-	if b {
-		return 1
+	lower := slices.Concat([]string{mask}, []string{r.upper()}, r.Lowers)
+	if mask == "" {
+		lower = lower[1:]
 	}
-	return 0
+	return (&rechainRunner{r: r, fov: fov}).mount(view, strings.Join(lower, ":"), false)
 }
 
+// adoptUnmount unmounts VIEW lazily (-z), as unmountQuietly does.
 func adoptUnmount(view string) error {
-	if out, err := sessionCommand("fusermount3", "-u", view).CombinedOutput(); err != nil {
-		return fmt.Errorf("fusermount3 -u %s: %w: %s", view, err, strings.TrimSpace(string(out)))
+	if out, err := sessionCommand("fusermount3", "-u", "-z", view).CombinedOutput(); err != nil {
+		return fmt.Errorf("fusermount3 -u -z %s: %w: %s", view, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -1039,15 +947,6 @@ func adoptRemove(root, rel string) error {
 	return removeTreeAt(fd, name)
 }
 
-// lookupGID: the primary group of UID (as folderCreate takes it).
-func lookupGID(uid int) (int, error) {
-	u, err := user.LookupId(strconv.Itoa(uid))
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(u.Gid)
-}
-
 // opaqueXattrs: how an overlay upper marks a directory opaque; the
 // unprivileged fork writes and reads the user.* names.
 var opaqueXattrs = map[string]bool{"trusted.overlay.opaque": true, "user.overlay.opaque": true, "user.fuseoverlayfs.opaque": true}
@@ -1097,11 +996,16 @@ func extractUpperTar(upper, tarPath string) (int, error) {
 		if name == "" || name == "." {
 			continue
 		}
-		if !upperRelPath(name) {
-			return n, refuse(h.Name, "not a clean relative path")
+		parts, err := splitRel(name)
+		if err == nil && strings.Join(parts, "/") != name {
+			err = fmt.Errorf("%q is not %q", name, strings.Join(parts, "/"))
+		}
+		if err != nil {
+			return n, refuse(h.Name, "not a clean relative path ("+err.Error()+")")
 		}
 		base := path.Base(name)
-		if hasGitComponent(name) || h.Typeflag == tar.TypeLink && hasGitComponent(strings.TrimPrefix(h.Linkname, "./")) {
+		if slices.Contains(strings.Split(name, "/"), ".git") ||
+			h.Typeflag == tar.TypeLink && slices.Contains(strings.Split(strings.TrimPrefix(h.Linkname, "./"), "/"), ".git") {
 			continue // the folder's `.git` files are written by buildFolderRepo; nothing else of a .git is adopted
 		}
 		dir := path.Dir(name)
@@ -1153,7 +1057,7 @@ func extractUpperTar(upper, tarPath string) (int, error) {
 				return unix.Symlinkat(h.Linkname, dfd, base)
 			case tar.TypeLink:
 				target := strings.TrimPrefix(h.Linkname, "./")
-				if !upperRelPath(target) {
+				if parts, err := splitRel(target); err != nil || strings.Join(parts, "/") != target {
 					return fmt.Errorf("hard link to %q", h.Linkname)
 				}
 				tdir := path.Dir(target)
@@ -1192,21 +1096,4 @@ func extractUpperTar(upper, tarPath string) (int, error) {
 		}
 	}
 	return n, nil
-}
-
-func upperRelPath(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || path.Clean(p) != p {
-		return false
-	}
-	for _, c := range strings.Split(p, "/") {
-		if c == ".." || c == "." || c == "" {
-			return false
-		}
-	}
-	return true
-}
-
-// hasGitComponent: the slash-separated path P has a ".git" component.
-func hasGitComponent(p string) bool {
-	return slices.Contains(strings.Split(p, "/"), ".git")
 }
