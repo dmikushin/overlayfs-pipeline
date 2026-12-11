@@ -139,7 +139,8 @@ class Env:
         self.as_svc(self.service_bs, "init", "-config", self.config, "-root", self.svc + "/backend",
                     "-socket", self.svc + "/run/plugin.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
-                    "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
+                    "-user-quota", "off", "-project-path", self.bp, "-project-path", self.svc + "/projects",
+                    "-log-file", self.svc + "/audit.jsonl",
                     "-checkpoint-depth", self.a.checkpoint_depth)
         self.start_daemon()
         self.fixture()
