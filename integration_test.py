@@ -1063,27 +1063,13 @@ def review_o7_rollback(tmp):
     assert os.readlink(prefix / 'current') == f'releases/{A}' and os.readlink(prefix / 'previous') == f'releases/{B}'
     print('PASS: O7 --rollback without a release returns to previous and records the one left', flush=True)
 
-    # Every activation records previous. The host's own daemon is deliberately left
-    # alone: install.sh --activate runs `workspaced handover PREFIX` after switching
-    # current, and this host runs a live daemon of the old release under
-    # /opt/overlayfs-pipeline, whose handover this release must not perform as a test.
-    services = Path(tmp) / 'services'
-    services.mkdir()
-    log = services / 'systemctl.log'
-    (services / 'systemd-run').write_text('#!/bin/sh\nexit 0\n')
-    (services / 'systemctl').write_text(
-        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> ' + str(log) + '\n'
-        'case " $* " in *" restart "*) exit 1;; esac\n'
-        'case " $* " in *" show "*) printf "LoadedUnit=not-found\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n";; esac\n'
-        'exit 0\n')
-    for f in services.iterdir():
-        f.chmod(0o755)
-    os.symlink(prefix / 'current' / 'workspaced', services / 'workspaced')
-    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True,
-                       env=dict(os.environ, PATH=f'{services}:{os.environ["PATH"]}'))
-    assert r.returncode != 0 and 'handover' in r.stderr, (r.returncode, r.stderr[-400:])
-    assert os.readlink(prefix / 'current') != f'releases/{A}', r.stderr
-    print('PASS: O7 --activate switches current and meets a running daemon handover it must report (no live daemon touched)', flush=True)
+    # --activate runs `workspaced handover PREFIX` after switching current and reports what it found:
+    # with no daemon under this prefix (a7a1909's test assumed a live daemon of this release there, which
+    # --activate then fails on: on a host without one it succeeds and says "nothing handed over", so a
+    # mutant of the activation path passed through that step).
+    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
+    assert r.returncode == 0 and 'nothing handed over' in r.stderr, (r.returncode, r.stderr[-600:])
+    print('PASS: O7 --activate with no daemon under the prefix hands nothing over and says so', flush=True)
 
 
 @scenario
