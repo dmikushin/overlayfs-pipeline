@@ -40,7 +40,7 @@ func TestFolderListOnlyId(t *testing.T) {
 	t.Setenv(configEnv, configPath)
 	owner := 4242
 	for _, id := range []string{"a", "b"} {
-		r := &folderRecord{ID: id, Project: "p", OwnerUID: owner, Mount: filepath.Join(dir, id)}
+		r := &folderRecord{ID: id, Project: "p", OwnerUID: owner, Mount: filepath.Join(dir, id), Git: &folderGit{}}
 		if err := saveFolder(cfg, r); err != nil {
 			t.Fatal(err)
 		}
@@ -248,5 +248,55 @@ func TestFolderJobEndsStubbornChild(t *testing.T) {
 	<-done
 	if left != nil || took < folderJobGrace || took > folderJobCancelBound {
 		t.Fatalf("left=%v took=%v: want none left, SIGKILL after the grace %v, within %v", left, took, folderJobGrace, folderJobCancelBound)
+	}
+}
+
+// TestFolderRecordWithoutGitRefused: a folder record written before the kinds
+// held the git fields under Git (no "git" object, "base" at the top) is refused
+// by loadFolder, naming the file, and not read as a folder without state
+// (ruling R6: no migration). A record with the git part is read.
+func TestFolderRecordWithoutGitRefused(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{State: dir}
+	path := folderRecordPath(cfg, "old")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The shape a record had before the split: the git fields at the top.
+	old := `{"id": "old", "project": "p", "owner_uid": 1000, "base": "0123", "generation": "p.1.git-0123",
+ "lowers": [], "view": "folder-old-1", "repo": "/x/folders/old.git", "shadow": null}
+`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadFolder(cfg, "old"); err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "predates") {
+		t.Fatalf("loadFolder of a pre-split record: %v, want a refusal naming %s", err, path)
+	}
+	// The same folder, written by this release, is read.
+	if err := saveFolder(cfg, &folderRecord{ID: "old", Project: "p", OwnerUID: 1000, Git: &folderGit{Base: "0123"}}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := loadFolder(cfg, "old")
+	if err != nil || r.Git == nil || r.Git.Base != "0123" {
+		t.Fatalf("the record this release writes: %+v %v", r, err)
+	}
+}
+
+// TestFolderKindOf: a record without a kind is a git folder (every folder made
+// before the kinds is git's); one naming a kind this release does not know is
+// refused, naming itself.
+func TestFolderKindOf(t *testing.T) {
+	for _, kind := range []string{"", "git"} {
+		k, err := folderKindOf(&folderRecord{ID: "f", Kind: kind})
+		if err != nil || k.Kind() != "git" {
+			t.Fatalf("kind %q: %v %v", kind, k, err)
+		}
+	}
+	if _, err := folderKindOf(&folderRecord{ID: "f", Kind: "overlay"}); err == nil || !strings.Contains(err.Error(), `"overlay"`) {
+		t.Fatalf("an unknown kind: %v", err)
+	}
+	k, p, err := baseKindOf(&Config{Projects: t.TempDir()}, "absent")
+	if err == nil || k != nil || p != nil {
+		t.Fatalf("baseKindOf of an absent base: %v %v %v", k, p, err)
 	}
 }

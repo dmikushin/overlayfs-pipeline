@@ -257,6 +257,14 @@ func loadFolder(cfg *Config, id string) (*folderRecord, error) {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, fmt.Errorf("folder %s: parse its record: %w", id, err)
 	}
+	// A record written before the kinds held the git fields under Git has no
+	// "git" object (it carries "base" at the top), and no folder of this
+	// release writes one: it is refused, naming its file, rather than read as
+	// a folder without state (ruling R6: no migration; the store starts empty
+	// with this format).
+	if r.Git == nil {
+		return nil, fmt.Errorf("folder %s: its record %s predates this release's format (no \"git\" object) and is not migrated; release the folder and create it again", id, folderRecordPath(cfg, id))
+	}
 	return &r, nil
 }
 
