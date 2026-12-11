@@ -62,9 +62,11 @@ MUTANTS = {
     'no_max_clients': ('daemon.go', 'func (a *admission) connect(uid uint32) (func(), string) {\n', 'func (a *admission) connect(uid uint32) (func(), string) {\n\treturn func() {}, ""\n',
                        ['review_r6_request_limits']),
     'descriptor_cap_per_message': ('daemon.go', '\t\tif len(files) > maxDescriptors {', '\t\tif false {', ['review_s3_descriptor_fragments']),
-    # reply_no_write_deadline deleted (slice adoptfix): every reply quotes client text clipped (clipClient), so none
-    # outgrows the socket send buffer and no scenario can show the write deadline since 74cd3ca removed the only
-    # unclipped refusal (review_t3_unread_large_reply); signed-lists6 measured NOT SHOWN.
+    # The reply's write deadline: onlyNames (sweep roots) quotes client text unclipped, so a 60 KB request earns a
+    # ~360 KB refusal, beyond the 212992-byte send buffer; a client that never reads held its handler and slot
+    # until it closed (slice replydeadline measured it on a live daemon). The deadline line is the one in handle's reply.
+    'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n\t\t_, _ = conn.Write(append(data, \'\\n\'))\n\t}\n\t// An idle',
+                                '\t\t_, _ = conn.Write(append(data, \'\\n\'))\n\t}\n\t// An idle', ['go:TestUnreadOversizedReply']),
     'no_ctrunc_check': ('daemon.go', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 {', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 && false {',
                         ['review_t4_truncated_descriptors']),
     'ctrunc_fds_not_taken': ('daemon.go', 'return req, files, fmt.Errorf("request carries more than %d descriptors in one message', 'return req, nil, fmt.Errorf("request carries more than %d descriptors in one message',
