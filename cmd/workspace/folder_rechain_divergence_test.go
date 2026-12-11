@@ -4,26 +4,54 @@ package main
 // INTENDED, each measured, so a later change that silently removes one is
 // visible here:
 //
-//  1. upperFiles: a symlink to a directory. Python's upper_files walks with
-//     os.walk, which puts a symlink-to-directory in `dirs` (measured:
-//     dirs=['dirlink','real'], files=['dangling','filelink']), so the link is
+//  1. upperFiles: a symlink to a directory. Python's upper_files walked with
+//     os.walk, which puts a symlink-to-directory in `dirs`, so the link was
 //     never listed; Go's filepath.WalkDir reports it as a non-directory entry
 //     (DirEntry.IsDir is false for a link), so Go lists it. An ignored
-//     symlink-to-directory is therefore work Go keeps and Python loses. Go's
+//     symlink-to-directory is therefore work Go keeps and Python lost. Go's
 //     behaviour is the one intended: the agent's link is its own escape hatch
 //     and dropping it on a rechain would be a silent loss.
 //
+// The Python answers this test compares against are recorded, not run:
+// testdata/divergence/ carries what folder_rechain.py answered at revision
+// 9fe5f92 (the last revision that shipped it), measured on the fixture each
+// test builds. The script is deleted; the record is the oracle now.
+//
 // restore's report derives `gitlinks` from ls-tree of T on both sides
-// (folder_rechain.py:518, folder_restore_go.go planRestore); an earlier port
-// took them from the diff and that was fixed, not kept.
+// (folder_restore_go.go planRestore); an earlier port took them from the diff
+// and that was fixed, not kept.
 
 import (
+	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// divergenceRecord: one recorded Python answer (testdata/divergence/<name>.json).
+type divergenceRecord struct {
+	Oracle   string   `json:"oracle"`
+	What     string   `json:"what"`
+	Measured []string `json:"measured"`
+	Fixture  []string `json:"fixture"`
+}
+
+func readDivergence(t *testing.T, name string) divergenceRecord {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "divergence", name))
+	if err != nil {
+		t.Fatalf("the recorded Python answer %s: %v", name, err)
+	}
+	var rec divergenceRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if rec.Oracle == "" || len(rec.Measured) == 0 {
+		t.Fatalf("%s: no oracle revision or no measured answer: %+v", name, rec)
+	}
+	return rec
+}
 
 func TestDivergenceUpperFilesListsASymlinkToADirectory(t *testing.T) {
 	d := t.TempDir()
@@ -39,31 +67,21 @@ func TestDivergenceUpperFilesListsASymlinkToADirectory(t *testing.T) {
 	// Go's set: all three links and the regular file.
 	want := []string{"dangling", "dirlink", "filelink", "real/x"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("upperFiles = %v, want %v (Go lists the symlink-to-directory; Python's os.walk does not)", got, want)
+		t.Fatalf("upperFiles = %v, want %v (Go lists the symlink-to-directory; Python's os.walk did not)", got, want)
 	}
-	// Python's set, measured through the same tree: the link to a directory
-	// is absent.
-	out, err := exec.Command("python3", "-c", `
-import os, sys
-root = sys.argv[1]
-out = []
-for r, dirs, files in os.walk(root):
-    if ".git" in dirs:
-        dirs.remove(".git")
-    for fn in files:
-        if fn == ".git" or fn.startswith(".wh."):
-            continue
-        out.append(os.path.relpath(os.path.join(r, fn), root))
-print(",".join(sorted(out)))
-`, d).Output()
-	if err != nil {
-		t.Skipf("python3: %v", err)
-	}
-	py := strings.TrimSpace(string(out))
+	// Python's set, as folder_rechain.py answered it at the recorded revision on
+	// this same fixture: the link to a directory is absent.
+	rec := readDivergence(t, "upper_files.json")
+	py := strings.Join(rec.Measured, ",")
 	if py != "dangling,filelink,real/x" {
-		t.Fatalf("python's upper_files = %q, want dangling,filelink,real/x: the divergence changed — re-measure before trusting it", py)
+		t.Fatalf("the record says python's upper_files = %q (oracle %s), want dangling,filelink,real/x", py, rec.Oracle)
 	}
-	if strings.Contains(py, "dirlink") {
-		t.Fatalf("python now lists the symlink-to-directory: the divergence is gone, drop this test")
+	for _, q := range rec.Measured {
+		if q == "dirlink" {
+			t.Fatalf("the record has python listing the symlink-to-directory: the divergence is gone, drop this test")
+		}
+	}
+	if len(rec.Fixture) != 4 || len(got) != 4 {
+		t.Fatalf("the fixture moved: the record was measured on %v, this test builds %v", rec.Fixture, got)
 	}
 }

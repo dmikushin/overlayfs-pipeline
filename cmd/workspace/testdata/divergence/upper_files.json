@@ -1,0 +1,16 @@
+{
+ "fixture": [
+  "real/x",
+  "dirlink -\u003e real",
+  "dangling -\u003e nowhere",
+  "filelink -\u003e real/x"
+ ],
+ "measured": [
+  "dangling",
+  "filelink",
+  "real/x"
+ ],
+ "note": "measured with python3 on the fixture below, and it is the set the divergence is about: the symlink-to-a-directory (dirlink) is absent because os.walk puts it in dirs",
+ "oracle": "9fe5f92",
+ "what": "folder_rechain.py upper_files (os.walk over the raw upper: .git removed from dirs, .git and .wh.-prefixed files skipped)"
+}
