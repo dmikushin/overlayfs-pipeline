@@ -37,7 +37,7 @@ The [two-volume example](examples/hello-two-volumes/README.md) uses a disposable
 
 ## 3. Container file
 
-A document defines one container. Workspace consumes **only** `volumes` and `caches`. It passes all other fields to the native bwrap configuration API. There is no `sandbox:` wrapper and no Workspace copy of the bwrap option list, defaults, or validators. The canonical reference is `docs/configuration.md` in `dmikushin/bubblewrap`, introduced with the unified configuration catalog at `54d7fe3a6ca9`.
+A document defines one container. Workspace consumes **only** `volumes` and `caches`. It passes all other fields to the native bwrap configuration API. There is no Workspace wrapper section and no Workspace copy of the bwrap option list, defaults, or validators. The canonical reference is `docs/configuration.md` in `dmikushin/bubblewrap`, introduced with the unified configuration catalog at `54d7fe3a6ca9`.
 
 ```yaml
 from: host
@@ -65,7 +65,7 @@ This example illustrates the format; the exact runtime mounts needed for an exec
 
 The public executable is **`workspace`**, implemented in Go. The table includes proposed names for the removal and diagnostics commands; the core create/up/down syntax is agreed.
 
-What exists today, so a reader can tell the contract from the state: the user command is still `deploy/workspace.py` (Python) over the Go engine, and it implements `volume create`, `cache create`, `cache rm`, `up`, `down` and `ps`. `volume ls`, `volume rm`, `rm` and `logs` do not exist yet. The Go engine also carries `folder adopt-worktree` (the legacy migration, `cmd/workspace/folder_adopt_worktree.go`), which the Python command does not wrap. The old worktree mode, the landing train and the engine's own `land`/`exec` are gone; `run -commit` stays internal, as the way a volume's source snapshot is materialized. There is no compiled `workspace` executable yet: the Go sources live in `cmd/workspace` and still build the `build-snapshotter` binary.
+What exists today, so a reader can tell the contract from the state: the user command is still `deploy/workspace.py` (Python) over the Go engine, and it implements `volume create`, `cache create`, `cache rm`, `up`, `down` and `ps`. `volume ls`, `volume rm`, `rm` and `logs` do not exist yet. The Go engine also carries `folder adopt-worktree` (the legacy migration, `cmd/workspace/folder_adopt_worktree.go`), which the Python command does not wrap, and `run -commit`, which stays internal as the way a volume's source snapshot is materialized. There is no compiled `workspace` executable yet: the Go sources live in `cmd/workspace` and build the `build-snapshotter` binary, and `install.sh` installs `deploy/workspace.py` in the release under the name `workspace`.
 
 | Command | Contract |
 |---|---|
@@ -96,7 +96,7 @@ The service records owner, container, volume and operation in lifecycle diagnost
 
 - Git-backed volumes must support ordinary `git status`, staging and `git commit` at the mount target, including the repository's own configured `pre-commit` hook. The container must not get writable access to the volume's shared Git objects, another container's Git state, or the storage daemon's administrative socket. A folder that contains a `.git` file but cannot run Git does not meet the contract.
 - Native bwrap parsing validates configuration, not authority. Workspace authorizes volume and container operations using caller identity. Untrusted agent code runs inside the container; it does not gain an operator interface merely by being in the container. The launch definition belongs to an authorized caller. Workspace must not execute arbitrary caller options as the storage-service UID.
-- One installed Go entry point owns the user workflow. There is no installed Python launcher, `build-snapshotter` alias, engine `run` build workflow, verification train or new-worktree mode. Internal snapshot, admission, cleanup and recovery operations remain where Workspace needs them; they are not a second product. Migration must be tested before removing the only code that can recover old user data.
+- One installed Go entry point owns the user workflow. Internal snapshot, admission, cleanup and recovery operations remain where Workspace needs them; they are not a second product. Migration must be tested before removing the only code that can recover old user data.
 - First-party implementation and automated tests are Go; remove obsolete Python and shell rather than porting them mechanically. Declarative YAML and systemd units and the upstream FUSE/bwrap dependencies are outside that language constraint. The installed binary, service definitions, examples and documentation must agree on the same interface.
 
 ## 7. Acceptance

@@ -24,7 +24,7 @@ folder:
   build_dirs: [build]
 ```
 
-`path` is the service-side build path of the project's source snapshot, below a prefix in the service's `project_paths`. `build-snapshotter up -f overlayfs-pipeline.yml --source .` imports source from a Git checkout; it does not run project build commands. Unknown keys, including the retired `landing:` and `sandbox:` sections, are errors.
+`path` is the service-side build path of the project's source snapshot, below a prefix in the service's `project_paths`. `build-snapshotter up -f overlayfs-pipeline.yml --source .` imports source from a Git checkout; it does not run project build commands. Unknown keys are errors.
 
 ## Workspace containers over named volumes
 
@@ -66,7 +66,7 @@ The installer builds an immutable release from the committed tree. For experimen
 | Release an unleased folder | `build-snapshotter folder release ID` |
 | Plan snapshot cleanup | `build-snapshotter sweep` |
 
-Without a config, `up`, `down`, `ps`, `config`, `logs`, `explain`, `project`, `status`, `list`, `head`, `sweep` (plan only) and `folder` go to the daemon's control socket; every other command is the operator's or the engine's own (`build-snapshotter help` lists them). There is no `land`, `exec` or `run -publish`: Git and its hooks own commit verification and publication.
+Without a config, `up`, `down`, `ps`, `config`, `logs`, `explain`, `project`, `status`, `list`, `head`, `sweep` (plan only) and `folder` go to the daemon's control socket; every other command is the operator's or the engine's own (`build-snapshotter help` lists them). Git and its hooks own commit verification and publication.
 
 ## Limits and threat model
 
@@ -87,7 +87,7 @@ Put `OUT` outside the checkout. The folder acceptance tests use their own dispos
 | Path | Contents |
 |---|---|
 | `cmd/workspace/` | daemon and snapshot lifecycle |
-| `folder_*.py` | the service's folder helpers (adopt, rechain, git state, safe paths) |
+| `folder_*.py` | the service's folder helpers still shipped in a release: `folder_rechain.py`, `folder_safepath.py` |
 | `deploy/workspace.py` | workspace containers over named volumes |
 | `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
 | `examples/` | runnable project examples |
