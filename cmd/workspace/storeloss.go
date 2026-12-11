@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"runtime"
 	"strconv"
 	"strings"
@@ -158,9 +157,6 @@ type lossRecord struct {
 	// ObservedTime is the clock's time when it was older than the last
 	// record's (Time then repeats the last record's).
 	ObservedTime string `json:"observed_time,omitempty"`
-	// Worktrees per project, as uid/name, from the worktree registry when it
-	// survived the loss; a project whose registry is gone is absent.
-	Worktrees map[string][]string `json:"worktrees,omitempty"`
 }
 
 // lossJournalKeep is how many records the journal keeps (the oldest go).
@@ -240,39 +236,19 @@ func readLosses(cfg *Config) ([]lossRecord, error) {
 	return out, nil
 }
 
-// projectsUp lists the projects recorded up (not down), with their worktrees
-// as the surviving worktree registries name them.
-func projectsUp(cfg *Config) ([]string, map[string][]string) {
+// projectsUp lists the projects recorded up (not down).
+func projectsUp(cfg *Config) []string {
 	loaded, _, err := loadProjectsForPass(cfg, "store-loss record")
 	if err != nil {
 		logger.Warn("store-loss record: list projects", "error", err)
 	}
 	up := []string{}
-	worktrees := map[string][]string{}
 	for _, p := range loaded {
-		name := p.name
-		if p.state.Down {
-			continue
-		}
-		up = append(up, name)
-		if cfg.WorktreeLayers == "" {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(cfg.WorktreeLayers, name, "registry.json"))
-		if err != nil {
-			continue
-		}
-		var reg map[string]json.RawMessage
-		if json.Unmarshal(data, &reg) == nil {
-			keys := make([]string, 0, len(reg))
-			for k := range reg {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			worktrees[name] = keys
+		if !p.state.Down {
+			up = append(up, p.name)
 		}
 	}
-	return up, worktrees
+	return up
 }
 
 // currentBootID is the kernel's boot id (a test names another one with
@@ -394,9 +370,9 @@ func recoverStore(cfg *Config) error {
 	// The recorded id changes only when a recovery completes, so a record
 	// with this recorded id is this loss's, written by a killed start.
 	if n := len(losses); n == 0 || losses[n-1].Cause != lossMismatch || losses[n-1].RecordedID != recorded {
-		projects, worktrees := projectsUp(cfg)
+		projects := projectsUp(cfg)
 		rec := lossRecord{Time: time.Now().UTC().Format(time.RFC3339), Cause: lossMismatch, RecordedID: recorded,
-			StoreID: current, Projects: projects, Worktrees: worktrees}
+			StoreID: current, Projects: projects}
 		if err := appendLoss(cfg, rec); err != nil {
 			return fmt.Errorf("store recovery: %w", err)
 		}
@@ -430,7 +406,7 @@ func checkAdoption(ctx context.Context, cfg *Config) error {
 	if when == "" {
 		return nil
 	}
-	projects, worktrees := projectsUp(cfg)
+	projects := projectsUp(cfg)
 	var lacking []string
 	for _, name := range projects {
 		p, err := loadProject(cfg, name)
@@ -457,7 +433,7 @@ func checkAdoption(ctx context.Context, cfg *Config) error {
 		}
 		if n := len(losses); n == 0 || losses[n-1].Cause != lossAdopted || losses[n-1].Adoption != adoption {
 			if err := appendLoss(cfg, lossRecord{Time: when, Cause: lossAdopted, StoreID: readTrim(storeIDPath(cfg)),
-				Projects: lacking, Adoption: adoption, Worktrees: worktrees}); err != nil {
+				Projects: lacking, Adoption: adoption}); err != nil {
 				return err
 			}
 			logger.Error("store lost: the store had no id and projects recorded up lack their generation", "time", when, "projects", lacking)
