@@ -312,31 +312,6 @@ func TestOverlayPythonDifferential(t *testing.T) {
 // trees must be the same tree, and each side must read the other's shadow
 // record (folder_rechain.shadow_record vs shadowRecordOf).
 
-// shadowFuse: the fork's fuse-overlayfs the shadow job mounts with (the
-// harness's --fuse). Skips without one: the job reads the folder through a
-// read-only overlay mount.
-func shadowFuse(t *testing.T) string {
-	t.Helper()
-	for _, name := range []string{"FOLDER_FUSE_OVERLAYFS", "FOLDER_FUSE"} {
-		if p := os.Getenv(name); p != "" {
-			return p
-		}
-	}
-	// The checkout's own build of the fork first, then whatever is in PATH: the
-	// pinned fork (third_party/fuse-overlayfs) is what the release runs.
-	for _, p := range []string{filepath.Join(os.Getenv("HOME"), "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs"),
-		"/usr/bin/fuse-overlayfs", "/usr/local/bin/fuse-overlayfs"} {
-		if p, err := filepath.EvalSymlinks(p); err == nil {
-			return p
-		}
-	}
-	if p, err := exec.LookPath("fuse-overlayfs"); err == nil {
-		return p
-	}
-	t.Skip("shadow differential: no fuse-overlayfs (set FOLDER_FUSE_OVERLAYFS)")
-	return ""
-}
-
 // gitRun runs git in DIR with the engine's neutral author and no global config
 // and returns its trimmed stdout.
 func gitRun(t *testing.T, dir string, args ...string) string {
@@ -695,7 +670,7 @@ print(json.dumps({"commit": commit, "record": rec if isinstance(rec, dict) else 
 // TestShadowGoMatchesPython: the Go shadow port against folder_rechain.py's
 // --mode shadow on two identical fixtures.
 func TestShadowGoMatchesPython(t *testing.T) {
-	fuse := shadowFuse(t)
+	fuse := testFuseOverlayfs(t)
 	repoRoot(t)
 	base := t.TempDir()
 	tmpl := filepath.Join(base, "tmpl")
@@ -766,7 +741,7 @@ func shadowFixtureRecord(t *testing.T, root string) (*folderRecord, string) {
 // objects the service does not have: both implementations report the same
 // waiting reason and write nothing.
 func TestShadowWaitsOnMissingObjectsWhenPythonDoes(t *testing.T) {
-	fuse := shadowFuse(t)
+	fuse := testFuseOverlayfs(t)
 	repoRoot(t)
 	base := t.TempDir()
 	tmpl := filepath.Join(base, "tmpl")

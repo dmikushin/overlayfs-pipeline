@@ -10,8 +10,10 @@ package main
 // moves, and the same recorder then serves a Go port, which runs instead of the
 // script here and is compared against the same outcome.
 //
-// The script mounts with the fork's fuse-overlayfs, so FOLDER_TEST_FUSE names
-// it (the folder job's --fov); without it the test skips.
+// The script mounts with the fork's fuse-overlayfs: testFuseOverlayfs finds it
+// (FOLDER_TEST_FUSE names it; set empty, it is the marker that the host has
+// none and the test skips; unset, a host without one fails the test, so the
+// harness cannot pass by skipping).
 
 import (
 	"encoding/json"
@@ -71,11 +73,44 @@ type shadowSeed struct {
 	taken string
 }
 
-func TestFolderRestoreDifferential(t *testing.T) {
-	fov := os.Getenv("FOLDER_TEST_FUSE")
-	if fov == "" {
-		t.Skip("FOLDER_TEST_FUSE (the fork's fuse-overlayfs) not set")
+// testFuseOverlayfs: the fork's fuse-overlayfs a differential test mounts with.
+// FOLDER_TEST_FUSE names it; FOLDER_TEST_FUSE="" (set, empty) is the explicit
+// marker that the host has none, and the test skips. Unset, the binary is
+// looked for in the places this estate builds it, and a host with none fails
+// the test: a differential harness that skips whenever it cannot find its
+// oracle's mount passes without proving anything (measured: it skipped on
+// every run of `go test ./cmd/workspace` before this).
+func testFuseOverlayfs(t *testing.T) string {
+	t.Helper()
+	if fov, explicit := os.LookupEnv("FOLDER_TEST_FUSE"); explicit {
+		if fov == "" {
+			t.Skip("FOLDER_TEST_FUSE is set empty: this host has no fuse-overlayfs")
+		}
+		if _, err := os.Stat(fov); err != nil {
+			t.Fatalf("FOLDER_TEST_FUSE=%s: %v", fov, err)
+		}
+		return fov
 	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs"),
+		"/usr/local/bin/fuse-overlayfs", "/usr/bin/fuse-overlayfs",
+	}
+	for _, p := range candidates {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return resolved
+		}
+	}
+	if p, err := exec.LookPath("fuse-overlayfs"); err == nil {
+		return p
+	}
+	t.Fatalf("no fuse-overlayfs found for the differential test (it mounts with the fork): tried %v; "+
+		"set FOLDER_TEST_FUSE to the binary, or FOLDER_TEST_FUSE= to declare that this host has none", candidates)
+	return ""
+}
+
+func TestFolderRestoreDifferential(t *testing.T) {
+	fov := testFuseOverlayfs(t)
 	script, err := filepath.Abs("../../folder_rechain.py")
 	if err != nil || !fileExists(script) {
 		t.Fatalf("folder_rechain.py: %v", err)
