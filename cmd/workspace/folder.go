@@ -31,7 +31,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1894,54 +1893,6 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 		return runShadowGo(r, fov, store, base, os.Stdout)
 	}
 	return runRechainGo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
-}
-
-// runRechainScriptTo is runRechainScript with the report written to OUT: no
-// mode reaches its Python launch any more, and the next commit removes it.
-func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string, out io.Writer) error {
-	if mode == "shadow" {
-		return runShadowGo(r, fov, store, base, out)
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	scratch := r.scratch()
-	args := []string{filepath.Join(filepath.Dir(self), "folder_rechain.py"), "--mode", mode,
-		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
-		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
-		"--scratch", scratch, "--plan", r.planDir(), "--fov", fov,
-		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks,
-		"--build-dirs", strings.Join(r.BuildDirs, ":"), "--ignored-work", strings.Join(r.IgnoredWork, ":")}
-	if r.Repo != "" {
-		// Engine-side git runs on the service-owned git view, never on the
-		// repository the client writes (ruling F3; folder_gitview.go).
-		view, err := buildFolderGitView(r)
-		if err != nil {
-			return err
-		}
-		for i, a := range args {
-			if a == "--git-dir" {
-				args[i+1] = view
-			}
-		}
-	}
-	cmd := sessionCommand("/usr/bin/python3", args...)
-	cmd.Stdout, cmd.Stderr = out, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return err
-	}
-	if r.Repo != "" {
-		// The objects the job made (the rechain's merge and index commits,
-		// a materialized base's, blobs recovered from the tree) go into the
-		// folder's shadow repository too: the next job reads them from there,
-		// never from the client's repository (ruling F8).
-		if err := keepPlanObjects(r); err != nil {
-			return err
-		}
-		return syncBackFolderGitView(r, r.gitView())
-	}
-	return nil
 }
 
 // keepPlanObjects copies the objects of the job's plan into the folder's

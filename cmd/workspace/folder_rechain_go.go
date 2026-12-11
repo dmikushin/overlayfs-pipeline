@@ -1226,7 +1226,7 @@ func (s *shadowTake) takeShadow() (shadowReport, error) {
 	return rep, nil
 }
 
-// runShadowGo is the shadow job's entry (runRechainScriptTo): the scratch of
+// runShadowGo is the shadow job's entry (folderShadowJob): the scratch of
 // its own (never the rechain's), the report on OUT. Nothing of the folder's
 // state is written; a kill leaves the scratch, which the next run removes.
 func runShadowGo(r *folderRecord, fov, store, base string, out io.Writer) error {

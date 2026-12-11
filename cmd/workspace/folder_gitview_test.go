@@ -240,8 +240,8 @@ mkdir -p upper/sub work && echo out > upper/sub/out.o && echo "AGENT EDIT" > upp
 echo $C
 `
 
-// The shadow job runs on the git view (runRechainScriptTo passes it as
-// --git-dir): the client's module config is not there, so the command the
+// The shadow job runs on the git view (runShadowGo works there): the
+// client's module config is not there, so the command the
 // review saw executed does not run. The control runs the same script on the
 // repository itself and must execute it (the vector is live).
 func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {

@@ -202,14 +202,14 @@ backend/folders/*/lock.*	fork fuse-overlayfs (lockfile=<store>/lock: lock.alive,
 backend/folders/*/git-lower	folder_repo.go:buildFolderRepo	with its store	removed with the store
 backend/folders/*/git-lower/**	folder_repo.go:buildFolderRepo (the repository's lower)	with its store	removed with the store
 backend/folders/*/git-lock.*	fork fuse-overlayfs of the git mount (folder.go:folderGitMount lockfile=<store>/git-lock)	with its store	removed with the store
-backend/folders/*/scratch	folder.go:runRechainScriptTo (folder_rechain.py --scratch; rechain, materialize, restore)	one script run	folder.go:folderUnitCommand settle (fusermount3 -u -z of scratch/view and scratch/mnt, RemoveAll); folder.go:folderRemove
-backend/folders/*/scratch/**	folder_rechain.py (view, mnt and its staging)	one script run	with scratch (same reclaim)
-backend/folders/*/scratch-shadow	folder.go:runRechainScriptTo (mode shadow)	one shadow run	folder.go:folderRemove unmounts scratch-shadow/view and removes the store; NOT found by reading: a removal of a scratch-shadow left by a killed shadow run other than with the store
-backend/folders/*/scratch-shadow/**	folder_rechain.py --mode shadow	one shadow run	with scratch-shadow (same reclaim)
+backend/folders/*/scratch	folder.go:runRechainScript -> folder_rechain_go.go:runRechainGo (rechain, materialize) and folder_restore_go.go:runRestoreGo (restore) write <store>/scratch	one job	folder.go:folderUnitCommand settle (fusermount3 -u -z of scratch/view and scratch/mnt, RemoveAll); folder.go:folderRemove
+backend/folders/*/scratch/**	folder_rechain_go.go (view, mnt and its staging)	one job	with scratch (same reclaim)
+backend/folders/*/scratch-shadow	folder.go:runRechainScript -> folder_rechain_go.go:runShadowGo (<store>/scratch-shadow)	one shadow run	folder.go:folderRemove unmounts scratch-shadow/view and removes the store; NOT found by reading: a removal of a scratch-shadow left by a killed shadow run other than with the store
+backend/folders/*/scratch-shadow/**	folder_rechain_go.go:runShadowGo (view, objects, staging)	one shadow run	with scratch-shadow (same reclaim)
 backend/folders/*/scratch-gitstate	folder_gitstate_go.go:folderGitState (<store>/scratch-gitstate, called from folder_shadow.go:folderShadowJob; objects/info, index-edits, gitmask, view)	one shadow job	folder_gitstate_go.go:folderGitState: deferred unmount and RemoveAll on return, and unmount + RemoveAll at the start of the next call; after a killed job the next shadow job; with the store (folder.go:folderRemove)
 backend/folders/*/scratch-gitstate/**	folder_gitstate_go.go:folderGitState, folder_overlay.go:overlayGitfileMask (gitmask)	with scratch-gitstate	with scratch-gitstate (same reclaim)
-backend/folders/*/rechain-plan	folder_rechain.py --plan (folder.go:runRechainScriptTo)	one rechain or restore	folder.go:finishRechain, rollBackRechain, materialize (RemoveAll planDir); folderUnitCommand settle; with the store
-backend/folders/*/rechain-plan/**	folder_rechain.py (plan.json, objects)	with rechain-plan	with rechain-plan (same reclaim)
+backend/folders/*/rechain-plan	folder_rechain_go.go:plan (rechain) and folder_restore_go.go:planRestore (restore) rename <store>/rechain-plan.tmp here	a rechain or a restore	folder.go:finishRechain, rollBackRechain, materialize (RemoveAll planDir); folderUnitCommand settle; with the store
+backend/folders/*/rechain-plan/**	folder_rechain_go.go / folder_restore_go.go (plan.json, objects)	with rechain-plan	with rechain-plan (same reclaim)
 backend/folders/*/rechain-plan.tmp	folder_rechain.py	one plan write	folder.go:folderUnitCommand settle; with the store
 backend/folders/*/rechain-plan.tmp/**	folder_rechain.py	with rechain-plan.tmp	with it
 backend/folders/*/adopt	folder_adopt.go:folderAdopt (state.tar, upper.tar, objects.pack, module.pack)	one adopt	folder_adopt.go:folderAdopt (RemoveAll adoptDir at its end); with the store

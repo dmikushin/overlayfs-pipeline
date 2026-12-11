@@ -962,12 +962,12 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	}
 	var out bytes.Buffer
 	store := filepath.Join(r.Canonical, "objects")
-	if err := runRechainScriptTo(r, fov, "shadow", store, r.Lowers, r.Lowers, r.Base, &out); err != nil {
+	if err := runShadowGo(r, fov, store, r.Base, &out); err != nil {
 		return err
 	}
 	var report map[string]any
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
-		return fmt.Errorf("folder %s: folder_rechain.py --mode shadow printed no report: %w: %q", r.ID, err, out.String())
+		return fmt.Errorf("folder %s: the shadow job printed no report: %w: %q", r.ID, err, out.String())
 	}
 	if why, _ := report["waiting"].(string); why != "" {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"waiting": why})
