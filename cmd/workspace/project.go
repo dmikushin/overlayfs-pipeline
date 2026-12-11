@@ -320,9 +320,6 @@ func projectsDir(cfg *Config) (string, error) {
 
 func (p *project) recordPath() string { return filepath.Join(p.cfg.Projects, p.name+".json") }
 func (p *project) modulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".modules") }
-func stateLockPath(cfg *Config, name string) string {
-	return filepath.Join(cfg.lockDir(), "project-"+name+".lock")
-}
 
 // prefix names the project's snapshots of one epoch.
 func (p *project) prefix(epoch int) string { return fmt.Sprintf("%s.%d.git-", p.name, epoch) }

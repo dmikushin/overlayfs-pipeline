@@ -141,13 +141,6 @@ func setupLogging(cfg *Config, op string) io.Closer {
 	return closer
 }
 
-// openRotating opens the audit log for appending. Rotation happens at open
-// time under a lock, so the file is bounded by log_max_bytes plus the output
-// of the invocations that opened it before it crossed the limit.
-func openRotating(cfg *Config) (*os.File, error) {
-	return openRotatingPath(cfg, cfg.LogFile, auditLogMode)
-}
-
 // openRotatingPath opens path for appending with the audit log's rotation
 // (log_max_bytes, log_keep) and keeps it at mode.
 func openRotatingPath(cfg *Config, path string, mode os.FileMode) (*os.File, error) {

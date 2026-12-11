@@ -137,7 +137,7 @@ state/releases/.*-[0-9]*	ops.go:writeAtomic (journal.go:beginRelease)	one write	
 state/runtime/.*-[0-9]*	ops.go:writeAtomic (storeloss.go:showRuntime)	one write	journal.go:sweepAtomicTemps
 state/restore/.*-[0-9]*	ops.go:writeAtomic (storeloss.go:persistRestore)	one write	journal.go:sweepAtomicTemps
 log	config.go:initPipeline	pipeline lifetime	never
-log/audit.jsonl	ops.go:openRotating	pipeline lifetime	rotated at log_max_bytes by ops.go:openRotatingPath
+log/audit.jsonl	ops.go:openRotatingPath	pipeline lifetime	rotated at log_max_bytes (openRotatingPath)
 log/audit.jsonl.[0-9]*	ops.go:openRotatingPath	log_keep rotations	ops.go:openRotatingPath removes .log_keep+1
 log/audit.jsonl.lock	ops.go:openRotatingPath	pipeline lifetime	fixed name
 log/requests	explain.go:requestsDir	pipeline lifetime	directory

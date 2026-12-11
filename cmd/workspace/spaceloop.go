@@ -155,20 +155,13 @@ func (j *spaceJob) booked() uint64 {
 	return j.reserve
 }
 
-// satAdd and satMul saturate at the largest uint64 instead of wrapping
-// (review SP-2: a reported 2^63 wrapped a sum of bookings to less).
+// satAdd saturates at the largest uint64 instead of wrapping (review SP-2:
+// a reported 2^63 wrapped a sum of bookings to less).
 func satAdd(a, b uint64) uint64 {
 	if a > math.MaxUint64-b {
 		return math.MaxUint64
 	}
 	return a + b
-}
-
-func satMul(a, b uint64) uint64 {
-	if a != 0 && b > math.MaxUint64/a {
-		return math.MaxUint64
-	}
-	return a * b
 }
 
 // satSub is a - b, or a negative number when b is larger, for messages.
@@ -1017,43 +1010,6 @@ func largestConsumers(v fsView, byInodes bool) string {
 }
 
 // ---------------------------------------------------------------- reclaim steps
-
-// trimCache removes the least recently used files of dir (by the later of
-// atime and mtime) until it holds at most soft bytes.
-func trimCache(dir string, soft uint64) (removed int, err error) {
-	type file struct {
-		path  string
-		used  int64
-		bytes uint64
-	}
-	var files []file
-	var total uint64
-	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		var st unix.Stat_t
-		if unix.Lstat(path, &st) != nil {
-			return nil
-		}
-		used := max(st.Atim.Sec, st.Mtim.Sec)
-		size := uint64(st.Blocks) * 512
-		files = append(files, file{path, used, size})
-		total += size
-		return nil
-	})
-	slices.SortFunc(files, func(a, b file) int { return cmp.Compare(a.used, b.used) })
-	for _, f := range files {
-		if total <= soft {
-			break
-		}
-		if os.Remove(f.path) == nil {
-			total -= f.bytes
-			removed++
-		}
-	}
-	return removed, err
-}
 
 func spaceSteps(cfg *Config, self string, l *spaceLedger) []reclaimStep {
 	return []reclaimStep{

@@ -56,6 +56,9 @@
 # signed-by: Dario agent (independent reviewer signed-lists8, subagent of adc6b3d7) 2026-12-11 389c4b6
 # signed-by: Dario agent (independent reviewer signed-lists11, subagent of adc6b3d7) 2026-12-11 2b86103
 # signed-by: Dario agent (independent reviewer signed-lists12, subagent of adc6b3d7) 2026-12-11 4e7a3ae
+# Slice swarm F29 (unsigned) removed the row of spaceloop.go:trimCache: its only caller, the caches reclaim step,
+# went with the retired landing adapter (74cd3ca); the function could not run. 116 rows, one per derived function,
+# KINDS equal to the derivation (~/scratch/overlayfs-pipeline/swarm/F29/parity.py: stale=0 missing=0 kinds=0).
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
@@ -164,7 +167,6 @@ publication.go:runBuild	unlink	journal
 reaper.go:reap	gc,unlink	idempotent:reaper.go:reap (periodic)
 reserve.go:writeReserved	overwrite,rename,unlink	journal
 spaceloop.go:publish	overwrite	idempotent:journal.go:sweepAtomicTemps
-spaceloop.go:trimCache	unlink	idempotent:spaceloop.go:trimCache (periodic reclaim)
 storeloss.go:appendLoss	overwrite	idempotent:journal.go:sweepAtomicTemps
 storeloss.go:checkAdoption	unlink	journal
 storeloss.go:dropStaleLeases	unlink	idempotent:storeloss.go:dropStaleLeases
