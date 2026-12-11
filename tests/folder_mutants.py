@@ -168,8 +168,8 @@ GO_RECHAIN = [
 for name, f, old, new, args, target in GO_RECHAIN:
     MUTANTS[name] = (f, old, new, args, target)
 
-NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',
-         '\n\t}, ",") + folderClassifierOptions(r)')
+NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + classifier + trashExclude(r.BuildDirs)',
+         '\n\t}, ",") + classifier + trashExclude(r.BuildDirs)')
 
 
 def summary_total(stdout):
