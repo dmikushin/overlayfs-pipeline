@@ -146,13 +146,18 @@ func folderStamp(r *folderRecord) int64 {
 		})
 	}
 	walk(r.upper())
-	for _, name := range []string{"HEAD", "index", "packed-refs"} {
-		note(filepath.Join(r.Repo, name))
+	// A folder whose record names no repository (created before S3) has no
+	// HEAD, index or refs to note: filepath.Join("", "HEAD") is "HEAD", which
+	// is a path of this process's working directory, never of the folder.
+	if r.Repo != "" {
+		for _, name := range []string{"HEAD", "index", "packed-refs"} {
+			note(filepath.Join(r.Repo, name))
+		}
+		// A pack the client delivered over the channel (keepClientPack): a
+		// job waiting for objects (ruling F8) is retried.
+		note(filepath.Join(r.shadowRepo(), deliveredMarker))
+		walk(filepath.Join(r.Repo, "refs"))
 	}
-	// A pack the client delivered over the channel (keepClientPack): a job
-	// waiting for objects (ruling F8) is retried.
-	note(filepath.Join(r.shadowRepo(), deliveredMarker))
-	walk(filepath.Join(r.Repo, "refs"))
 	return newest
 }
 
@@ -562,6 +567,12 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 // in the shadow repository (written and fsynced by the job). Otherwise it is
 // mounted again. Either way an audit line says why.
 func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours float64) (string, error) {
+	if r.Repo == "" {
+		// No repository, hence no shadow and nothing to reap into: keeping it
+		// is the only outcome that does not lose the folder's upper. (No such
+		// folder is created now; one written before S3 still lists.)
+		return "kept: it has no repository of its own, so no shadow can be taken (created before S3)", nil
+	}
 	waitKeep := func() string {
 		keep := "it waits for its next request (ruling F8): " + r.Waiting.Reason
 		logger.Info("folder reaper: idle folder kept", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID,

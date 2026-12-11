@@ -1738,11 +1738,30 @@ func folderMountOptions(r *folderRecord) string {
 // directory no sandbox binds, and the folder's HEAD as of its last shadow
 // (shadowHeadRef). The classifier never reads the root `.git` the client
 // writes. Before the first shadow the ref is absent: every entry is precious.
+//
+// git_dir= is passed in every case (red-team finding, 2026-12-11): without
+// it the fork falls back to the root `.git` of the merged view, which the
+// client writes and which can name any directory (gitdir:). The classifier
+// then runs git there and marks a removed entry user.trash.class="in-git",
+// i.e. evictable, although the client never committed it. A folder whose
+// record names no repository (created before S3; no such folder is created
+// now) gets a git_dir= that cannot exist: those classifier calls fail and
+// every trash entry stays precious. Measured against the pinned fork: the
+// same client .git gives "in-git" without git_dir= and "precious" with it,
+// whether the named directory exists, is empty, or holds a repository.
 func folderClassifierOptions(r *folderRecord) string {
 	if r.Repo == "" {
-		return ",git_refs=HEAD"
+		return folderNoRepoGitDir(r) + ",git_refs=HEAD"
 	}
 	return ",git_dir=" + r.shadowRepo() + ",git_refs=" + shadowHeadRef + r.ID
+}
+
+// folderNoRepoGitDir: a path under the folder's own store that never exists
+// (the service never creates <store>/no-gitdir), so it cannot point at a
+// client-written directory; not under /dev/null either, so no classifier git
+// runs against the device.
+func folderNoRepoGitDir(r *folderRecord) string {
+	return ",git_dir=" + filepath.Join(r.Store, "no-gitdir")
 }
 
 // trashExclude: the fork's trash_exclude option for the build directories
