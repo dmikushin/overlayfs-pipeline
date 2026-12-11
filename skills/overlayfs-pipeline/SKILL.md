@@ -262,6 +262,13 @@ directly: `workspace folder create --project P [--name N] [--base REV]`, `folder
 `folder rechain ID [--base REV] [--json]`, `folder status ID` (also prints the folder unit's state, so it
 needs the caller's user manager).
 
+The project file's optional `folder:` block bounds a base's agent folders (see the settings reference):
+
+```yaml
+folder:
+  lease_idle_seconds: 300   # optional: a lease not renewed that long is free (default 300; 0: only when its holder exits)
+```
+
 - **Rechain.** An agent's commit moves the folder's view onto the base's newest version by a three-way merge
   in Go (`internal/engine/folder_rechain_go.go`); the folder pass reconciles and later settles it. Conflicts
   are reported, never resolved silently.

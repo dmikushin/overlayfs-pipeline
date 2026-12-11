@@ -657,3 +657,25 @@ func TestWorkspaceUpArgs(t *testing.T) {
 		t.Fatalf("flag parsing: %v, want the file to be the first failure", err)
 	}
 }
+
+// TestWorkspaceBridgeUsesTheRecordedControlSocket: the record's control_socket
+// is what the bridge's control requests go to. The unit's environment is the
+// user manager's — per-user, not per-session — so it may name another socket
+// or none at all when this instance's is not the default; the bridge then asked
+// the wrong daemon and its first lease was refused before the sandbox started.
+func TestWorkspaceBridgeUsesTheRecordedControlSocket(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	t.Setenv("BUILD_SNAPSHOTTER_CONTROL", "/some/other/socket")
+	rec := &workspaceRecord{Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
+		ControlSocket: "/run/instance/control.sock"}
+	if err := saveWorkspaceRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspaceBridge(context.Background(), "c1", os.Getpid(), "/bin/true"); err == nil {
+		t.Fatal("the bridge returned without what its requests need")
+	}
+	if got := os.Getenv("BUILD_SNAPSHOTTER_CONTROL"); got != "/run/instance/control.sock" {
+		t.Fatalf("the bridge asks %q, want the record's /run/instance/control.sock", got)
+	}
+}

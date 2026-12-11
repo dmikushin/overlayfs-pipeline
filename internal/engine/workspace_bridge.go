@@ -60,6 +60,11 @@ func workspaceBridge(ctx context.Context, name string, upPid int, bwrapBin strin
 	if rec == nil || rec.UID != os.Getuid() {
 		return fmt.Errorf("workspace: bridge %s: no record of this caller", name)
 	}
+	// The service this container belongs to: the one its up recorded. The unit's environment is the user
+	// manager's and may name another (or none), and the default socket need not be this instance's.
+	if rec.ControlSocket != "" {
+		os.Setenv(controlEnv, rec.ControlSocket)
+	}
 	if err := workspaceWaitGo(ctx, name, upPid); err != nil {
 		return err
 	}

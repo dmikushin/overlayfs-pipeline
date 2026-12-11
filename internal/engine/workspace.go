@@ -57,6 +57,9 @@ type workspaceRecord struct {
 	Native      json.RawMessage       `json:"native,omitempty"`
 	Attachments []workspaceAttachment `json:"attachments"`
 	Caches      []workspaceCache      `json:"caches"`
+	// ControlSocket: the service socket this container's up reached; the bridge it starts asks the
+	// service through it. Empty in a record of an earlier release: the default then.
+	ControlSocket string `json:"control_socket,omitempty"`
 }
 
 // workspaceCacheRecord is <state>/../caches/<name>.json: what `cache create`

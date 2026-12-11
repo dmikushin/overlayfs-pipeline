@@ -357,13 +357,23 @@ func workspaceUp(ctx context.Context, o workspaceUpOptions) error {
 	for i := range attachments {
 		attachments[i].Folder = workspaceFolderID(os.Getuid(), o.name, attachments[i].Git)
 	}
+	// ControlSocket: the socket this up's control requests went to. The unit runs the bridge as the user
+	// manager's environment carries it, and that manager is per-user, not per-session: without this the
+	// bridge would fall back to the default socket, which is not the one this up reached (a disposable
+	// instance, or any $BUILD_SNAPSHOTTER_CONTROL), and its first lease would be refused "permission
+	// denied" or "no such file" before the sandbox starts.
+	controlSocket := os.Getenv(controlEnv)
+	if controlSocket == "" {
+		controlSocket = defaultControl
+	}
 	rec := &workspaceRecord{
-		Name:        o.name,
-		UID:         os.Getuid(),
-		Unit:        unit,
-		Native:      native,
-		Attachments: attachments,
-		Caches:      caches,
+		Name:          o.name,
+		UID:           os.Getuid(),
+		Unit:          unit,
+		Native:        native,
+		Attachments:   attachments,
+		Caches:        caches,
+		ControlSocket: controlSocket,
 	}
 	attempt := &workspaceAttempt{created: nil, leased: nil}
 	err = workspaceReserve(ctx, o, unit, bwrapBin, rec, attempt)
