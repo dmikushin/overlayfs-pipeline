@@ -459,6 +459,13 @@ func (p *project) collectPins() (dropped int, err error) {
 		var drop []string
 		for _, oid := range strings.Fields(refs) {
 			live[oid] = true
+			if _, pinned := pins[oid]; !pinned && used[modPath][oid] {
+				// A ref without its pin that the published tip uses: a
+				// receive killed at modules-ref-created after up --source
+				// had moved the line. Pin it, or every round finds it again.
+				pins[oid] = time.Now().Unix()
+				changed = true
+			}
 			if used[modPath][oid] || time.Since(time.Unix(pins[oid], 0)) < retention {
 				continue
 			}

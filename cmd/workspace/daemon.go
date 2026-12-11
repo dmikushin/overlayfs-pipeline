@@ -1347,6 +1347,13 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 		}
 	}
 	jobEnded(code == 0)
+	if req.Argv[0] == "up" && code == 0 {
+		// An operator's up may have re-seeded a project whose automatic
+		// re-seed failed: its gate goes once its generation exists. Before
+		// the reply: a request the client sends after a successful up must
+		// not be refused restoring-failed (R7: up ends the series).
+		recheckAfterUp(ctx, cfg)
+	}
 	// supervisor_signal: the request's supervisor itself died by a signal
 	// (empty: it exited and relayed its command's status).
 	log.Info("client request finished", "argv", req.Argv, "exit", code, "supervisor_signal", signaled)
@@ -1366,11 +1373,6 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	if req.Argv[0] == "folder" && (flags["op"] == "create" || flags["op"] == "adopt" || flags["op"] == "release") && code == 0 {
 		// The folder's agent channel opens with the folder and closes with it.
 		agentChannelsPtr.Load().sync()
-	}
-	if req.Argv[0] == "up" && code == 0 {
-		// An operator's up may have re-seeded a project whose automatic
-		// re-seed failed: its gate goes once its generation exists.
-		recheckAfterUp(ctx, cfg)
 	}
 	// The request's processes are gone (its PID namespace ended): let the
 	// reaper remove what it left, without waiting here.

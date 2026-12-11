@@ -1906,6 +1906,7 @@ def review_r4_store_kill_points(tmp):
     f.d.stop()
 
 @scenario
+@via_identical
 def review_r4_pins_kill_points(tmp):
     """R4: pin collection and submodule receive killed at each exported point are finished by the daemon's round: no
     collection marker, no pin without its ref, no ref without its pin, only the published tip's submodule commit kept."""
@@ -1924,7 +1925,8 @@ def review_r4_pins_kill_points(tmp):
             (src / 'lib' / 'lib.txt').write_text(f'lib{n[0]}\n')
             git(src / 'lib', 'commit', '-qam', f'lib{n[0]}')
             git(src, 'commit', '-qam', f'bump lib {n[0]}')
-            good(f.d.client('land', '-project', 'sm', 'HEAD', cwd=src))
+            # up --source moves the published line forward and receives the submodule commits (pins them).
+            good(f.d.client('up', '-f', str(file), '--source', str(src)))
 
     def settled():
         refs = set(f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split())
@@ -1948,11 +1950,13 @@ def review_r4_pins_kill_points(tmp):
     (src / 'lib' / 'lib.txt').write_text(f'lib{n[0]}\n')
     git(src / 'lib', 'commit', '-qam', f'lib{n[0]}')
     git(src, 'commit', '-qam', f'bump lib {n[0]}')
-    r = f.d.client('land', '-project', 'sm', 'HEAD', cwd=src)
+    r = f.d.client('up', '-f', str(file), '--source', str(src))
     assert r.returncode != 0 and reached(), r.stderr[-300:]
     r4_restart(f)
     wait_for(lambda: settled()[0], f'modules-ref-created: {settled()[1]}', 20)
-    print('PASS: a receive killed between its ref and its pin: the round collects the unpinned ref', flush=True)
+    # up --source moved the published line before its receive was killed: the tip uses the unpinned ref, so the
+    # round pins it (an unused one it drops, as old pins).
+    print('PASS: a receive killed between its ref and its pin: the round pins the ref the tip uses and drops the rest', flush=True)
     f.d.stop()
 
 @scenario
@@ -2022,6 +2026,7 @@ def review_r4_existing_up_kill_points(tmp):
     f.d.stop()
 
 @scenario
+@via_identical
 def review_r7_restore_state_persists(tmp):
     """R7: a project's restore series survives a daemon restart: killed when a restore started (kill point restore-started), the next daemon resumes with attempt 2; a failed restore's error and retry time are kept, so after a restart a folder create still ends with 75 restoring-failed and the source checkout's error."""
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=600)
@@ -2051,6 +2056,9 @@ def review_r7_restore_state_persists(tmp):
     print('PASS: after a restart the failed restore\'s error and attempt count are kept; a folder create ends with 75 restoring-failed', flush=True)
     (f.tmp / 'warm-q').unlink()
     good(f.d.client('up', '-f', str(qfile)))
+    # The series ends before up answers: the next request is not refused restoring-failed.
+    reply = create()
+    assert 'restoring' not in reply.get('error', ''), reply
     assert generation_back(f, 'q')
     assert not state.exists()
     print('PASS: up ends the series; its state file is gone', flush=True)

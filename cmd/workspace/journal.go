@@ -404,7 +404,8 @@ func finishPinCollections(cfg *Config) {
 		name := p.name
 		// A collection was killed (pins.collecting), or a receive was killed
 		// between its ref and its pin (a ref without a pin: unused, it is
-		// past retention and collected now).
+		// past retention and collected now; used by the published tip, which
+		// up --source moves before it receives, it is pinned).
 		marked := false
 		_ = filepath.WalkDir(p.modulesDir(), func(path string, d os.DirEntry, err error) error {
 			if err != nil || marked {
