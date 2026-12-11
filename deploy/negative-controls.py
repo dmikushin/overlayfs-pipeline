@@ -20,9 +20,11 @@ at the recorded commit (install.sh needs it), like a developer checkout. A
 scenario whose output carries a setup-failure signature (SETUP_SIGNATURES: a
 missing commit, binary, toolchain...) proves nothing about the mutated
 mechanism: the mutant is reported ERROR, never HOLDS, and the run stops (no
-further mutant starts) and exits 2. The no-op mutant NOOP_CONTROL (a change
-that alters nothing) always runs too: it must be NOT SHOWN; if it HOLDS, the
-scenarios fail for a reason of the runner's, and the run exits 2.
+further mutant starts) and exits 2. A scenario name the tree's integration_test.py
+no longer defines runs nothing there (it exits 0 with total=0) and is ERROR by the
+same rule, so a name a rewrite dropped cannot pass for a witness. The no-op mutant
+NOOP_CONTROL (a change that alters nothing) always runs too: it must be NOT SHOWN;
+if it HOLDS, the scenarios fail for a reason of the runner's, and the run exits 2.
 
 Nothing runs at import (a tool that loads this module starts no mutant, no
 build and no mount); --list names every mutant without running one.
@@ -256,11 +258,16 @@ SETUP_SIGNATURES = (
 SCENARIO_SETUP_SIGNATURES = (
     r'admission refused \(memory\)',
 )
+# The harness's summary when -k named no scenario of the tree: it runs nothing and exits 0, which the block
+# below would read as the scenario passing. A name a rewrite dropped from integration_test.py is a broken
+# manifest, not a witness (74cd3ca removed the handover_activation scenario and left it named here). Only
+# integration_test.py prints this line; no go: test does (grep 'total=' cmd/workspace/*_test.go is empty).
+NO_SCENARIO = 'total=0 passed=0 failed=0'
 
 # The self-check: a mutant that changes nothing, over scenarios that use install.sh and a Go test.
 NOOP_CONTROL = 'noop_control'
 MUTANTS[NOOP_CONTROL] = ('README.md', '\n## Operations\n', '\n## Operations\n',
-                         ['review_r9_release_manifest', 'handover_activation', 'go:TestFlagValuePairs'])
+                         ['review_r9_release_manifest', 'review_o7_rollback', 'go:TestFlagValuePairs'])
 
 STOP = threading.Event()
 
@@ -382,6 +389,10 @@ def run(name, work, src, binary_dir):
             text = slog.read_text(errors='replace')
             out.write(text)
             out.flush()
+            if NO_SCENARIO in text:
+                STOP.set()
+                return name, 'ERROR', (f'setup: {scenario} names no scenario of this tree\'s integration_test.py '
+                                       f'(the harness reported {NO_SCENARIO!r}); it cannot judge {name} (log {log})')
             if r.returncode:
                 hit = next((sig for sig in SETUP_SIGNATURES + (() if scenario.startswith('go:') else SCENARIO_SETUP_SIGNATURES) if re.search(sig, text)), None)
                 if hit:
