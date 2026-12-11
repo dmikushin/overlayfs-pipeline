@@ -431,12 +431,14 @@ func requestArgv(records []auditRecord, fullArgs map[string][]string) []string {
 // hideSecrets hides an exec request logged by an earlier release in the
 // free-text fields (msg, error, cause, ...) of its decoded records: the
 // records themselves still hold what requestSecrets hid when they were
-// written (74cd3ca; negative control x4_raw_text_redaction).
-func hideSecrets(records []auditRecord, fullArgs map[string][]string) {
+// written (74cd3ca; negative control x4_raw_text_redaction). It returns the
+// redactor, for a caller that shows the request's transcript too (logs).
+func hideSecrets(records []auditRecord, fullArgs map[string][]string) *strings.Replacer {
 	hide := dedentArgv(requestArgv(records, fullArgs))
 	for _, r := range records {
 		redactFreeText(r.fields, hide)
 	}
+	return hide
 }
 
 // explain prints what happened to one request (by its id), or one line per
@@ -555,15 +557,13 @@ func logsOfRequest(cfg *Config, id string, full bool) error {
 	for _, n := range notes {
 		fmt.Fprintf(clientStdout, "# note: %s\n", n)
 	}
-	argv := requestArgv(records, fullArgs)
-	// An exec's argv from an earlier release: its positionals are still
-	// hidden in the transcript.
-	hide := dedentArgv(argv)
-	if full {
-		hide = strings.NewReplacer()
-	} else {
-		hideSecrets(records, fullArgs)
+	// An exec's argv from an earlier release: its secrets stay hidden in the
+	// records' free text (hideSecrets) and in the transcript (hide).
+	hide := strings.NewReplacer()
+	if !full {
+		hide = hideSecrets(records, fullArgs)
 	}
+	argv := requestArgv(records, fullArgs)
 	first := ""
 	for _, r := range records {
 		if _, obj := recordArgv(r, "argv", nil); obj != nil && first == "" {

@@ -160,15 +160,6 @@ func (h *redactingHandler) WithGroup(name string) slog.Handler {
 	return &redactingHandler{inner: h.inner.WithGroup(name), sink: h.sink}
 }
 
-// ownRequestArgv is the client's request as this process received it from
-// the daemon: os.Args = [self, ARGV0, -config, PATH, ARGV1...].
-func ownRequestArgv() []string {
-	if len(os.Args) < 4 || os.Args[2] != "-config" {
-		return nil
-	}
-	return append([]string{os.Args[1]}, os.Args[4:]...)
-}
-
 // fullArgv reads the service-only file(s): ref -> argv. An error names the
 // file and why (a caller that is not the service cannot read it).
 func fullArgv(cfg *Config) (map[string][]string, error) {
