@@ -95,6 +95,9 @@ type folderRestored struct {
 // shadowRepo: <private>/<project>/shadows/<id>.git (Repo is
 // <private>/<project>/folders/<id>.git).
 func (r *folderRecord) shadowRepo() string {
+	if r.Git == nil {
+		return "" // a kind with no repository (overlay) has no shadow either
+	}
 	return filepath.Join(filepath.Dir(filepath.Dir(r.Git.Repo)), "shadows", r.ID+".git")
 }
 
@@ -185,8 +188,8 @@ func upperBytes(r *folderRecord) uint64 {
 // takeFolderShadow runs the shadow job (the folder's lock held) and records
 // the result; it returns the job's report.
 func takeFolderShadow(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any, error) {
-	if r.Git.Repo == "" {
-		return nil, fmt.Errorf("folder %s was created before S3 and has no repository of its own; no shadow", r.ID)
+	if r.Git == nil || r.Git.Repo == "" {
+		return nil, fmt.Errorf("folder %s has no repository of its own (created before S3, or a kind without one); no shadow", r.ID)
 	}
 	published, err := gitOutput(r.Git.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
 	if err != nil {
@@ -529,8 +532,8 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	if why := folderLostReason(r); why != "" {
 		return k.RestoreLost(ctx, cfg, r, why)
 	}
-	if r.Git.Repo == "" {
-		return nil, nil
+	if r.Git == nil || r.Git.Repo == "" {
+		return nil, nil // no repository: no shadow, nothing to tick
 	}
 	return folderTickAfter(ctx, cfg, r, k)
 }
@@ -695,7 +698,7 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 		return err
 	}
 	killPoint("folder-remove-store-removed")
-	if r.Git.Repo != "" {
+	if r.Git != nil && r.Git.Repo != "" {
 		if err := removeShadowRepo(r.shadowRepo()); err != nil {
 			return fmt.Errorf("folder %s: %w", r.ID, err)
 		}
@@ -856,7 +859,7 @@ func runFolderPass(ctx context.Context, cfg *Config, self string) {
 	for _, f := range files {
 		if r, err := loadFolder(cfg, strings.TrimSuffix(filepath.Base(f), ".json")); err == nil {
 			charged[r.ID] = upperBytes(r)
-			if r.Git.Repo != "" {
+			if r.Git != nil && r.Git.Repo != "" {
 				// The device of the directory that holds the shadow repositories.
 				dev, _ := deviceOf(filepath.Dir(filepath.Dir(r.Git.Repo)))
 				shadows[r.ID] = folderShadowBooking{project: r.Project, cap: r.shadowCap(), bytes: dirBytes(r.shadowRepo()), dev: dev}

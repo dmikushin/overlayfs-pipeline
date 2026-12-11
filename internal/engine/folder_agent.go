@@ -88,7 +88,9 @@ func (a *agentChannels) sync() {
 	for _, f := range files {
 		id := strings.TrimSuffix(filepath.Base(f), ".json")
 		r, err := loadFolder(a.cfg, id)
-		if err != nil || r.Git.Repo == "" || fileExists(folderCreatePath(a.cfg, id)) {
+		// A folder without a repository of its own (the overlay kind) has no
+		// channel: the record carries no git part at all.
+		if err != nil || r.Git == nil || r.Git.Repo == "" || fileExists(folderCreatePath(a.cfg, id)) {
 			continue
 		}
 		live[id] = true

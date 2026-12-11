@@ -176,3 +176,76 @@ func TestOverlayPrepareReportsAndMakesTheStoreDirs(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentChannelSyncSkipsAFolderWithoutARepository: the daemon's post-request
+// hook opens the agent channel of every folder after a create (daemon.go
+// agentChannelsPtr.sync). An overlay folder has no repository and no git part,
+// and the sync dereferenced r.Git.Repo there: the daemon died right after the
+// create, so the client never got its reply (O5: "create ... closed the
+// connection without an exit status: EOF", with the folder created in the log
+// one line before).
+func TestAgentChannelSyncSkipsAFolderWithoutARepository(t *testing.T) {
+	d := t.TempDir()
+	cfg := &Config{Root: filepath.Join(d, "root"), State: filepath.Join(d, "state"), View: filepath.Join(d, "view"),
+		Projects: filepath.Join(d, "projects"), ProjectPaths: []string{d}, Folders: filepath.Join(d, "run-folders")}
+	for _, dir := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.folderStateDir(), cfg.foldersDir()} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An overlay record as the create writes it: kind overlay, a version pin,
+	// no git part at all.
+	r := &folderRecord{ID: "fov", Project: "ov", OwnerUID: 1000, OwnerGID: 1000, Kind: (overlayFolder{}).Kind(),
+		Generation: "ov.1.dir-1", Store: cfg.folderStore("fov"), Parent: filepath.Join(cfg.foldersDir(), "fov"),
+		Mount: filepath.Join(cfg.foldersDir(), "fov", "p"), Views: 1, View: "folder-fov-1",
+		MaxUpperBytes: 64 << 20, TrashMaxBytes: 4 << 20, Created: "2026-01-01T00:00:00Z"}
+	if err := saveFolder(cfg, r); err != nil {
+		t.Fatal(err)
+	}
+	// And a git folder beside it, which must still get its channel attempt (the
+	// sync keeps its behaviour for a folder that has a repository).
+	g := &folderRecord{ID: "fgit", Project: "g", OwnerUID: 1000, OwnerGID: 1000, Kind: gitFolder{}.Kind(),
+		Store: cfg.folderStore("fgit"), Parent: filepath.Join(cfg.foldersDir(), "fgit"),
+		Mount: filepath.Join(cfg.foldersDir(), "fgit", "p"), Views: 1, View: "folder-fgit-1",
+		Git: &folderGit{Repo: filepath.Join(cfg.foldersDir(), "fgit.git")}, MaxUpperBytes: 64 << 20,
+		TrashMaxBytes: 4 << 20, Created: "2026-01-01T00:00:00Z"}
+	if err := saveFolder(cfg, g); err != nil {
+		t.Fatal(err)
+	}
+	ch := newAgentChannels(context.Background(), cfg, "/bin/true", nil)
+	ch.sync() // must not panic
+	if _, ok := ch.open["fov"]; ok {
+		t.Fatalf("an agent channel was opened for a folder without a repository")
+	}
+	if _, ok := ch.open["fgit"]; ok {
+		t.Fatalf("a channel was opened for a git folder whose directories do not exist yet (retried next sync)")
+	}
+}
+
+// TestOverlayRecordHasNoShadowOrGitView: the generic paths that run for a folder
+// of any kind must answer "no repository" instead of dereferencing the git part.
+// Measured before: the folder pass panicked on r.Git.Repo (runFolderPass), and
+// printFolder read r.Git fields for the text form of a create.
+func TestOverlayRecordHasNoShadowOrGitView(t *testing.T) {
+	r := &folderRecord{ID: "fov", Project: "ov", Kind: (overlayFolder{}).Kind(), Generation: "ov.1.dir-1",
+		Store: t.TempDir(), Parent: t.TempDir(), Mount: filepath.Join(t.TempDir(), "p"), Views: 1, View: "folder-fov-1"}
+	if got := r.shadowRepo(); got != "" {
+		t.Fatalf("shadowRepo = %q, want none for a folder without a repository", got)
+	}
+	if got := r.gitView(); got != "" {
+		t.Fatalf("gitView = %q, want none for a folder without a repository", got)
+	}
+	// The text form of the record (create without --json) must not panic.
+	out, err := os.CreateTemp(t.TempDir(), "print")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	old := os.Stdout
+	os.Stdout = out
+	printErr := printFolder(&Config{}, r, false)
+	os.Stdout = old
+	if printErr != nil {
+		t.Fatalf("printFolder: %v", printErr)
+	}
+}

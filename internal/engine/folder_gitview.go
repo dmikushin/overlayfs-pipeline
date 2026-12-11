@@ -70,6 +70,9 @@ var folderGitProtect = []string{
 const objectsLinkGuard = ".overlayfs-pipeline-no-link"
 
 func (r *folderRecord) gitView() string {
+	if r.Git == nil {
+		return "" // a kind with no repository (overlay) has no view of one
+	}
 	return filepath.Join(filepath.Dir(filepath.Dir(r.Git.Repo)), "gitviews", r.ID+".git")
 }
 

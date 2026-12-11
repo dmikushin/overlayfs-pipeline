@@ -1576,6 +1576,13 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 
 func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	if r.Git == nil {
+		// A record of a kind with no git part (overlay): the text form prints the
+		// zero values, as folderView does for its JSON form.
+		r2 := *r
+		r2.Git = &folderGit{}
+		r = &r2
+	}
+	if r.Git == nil {
 		r2 := *r
 		r2.Git = &folderGit{}
 		r = &r2
@@ -1698,7 +1705,7 @@ func folderUnitCommand(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if r.Git.Repo != "" {
+		if r.Git != nil && r.Git.Repo != "" {
 			if err := sanitizeFolderRepo(r.Git.Repo, r.Git.EmptyHooks); err != nil {
 				return err
 			}
