@@ -94,10 +94,10 @@ type folderRecord struct {
 	Created       string `json:"created"`
 	Rechains      int    `json:"rechains"`
 	// BuildDirs: the project's build paths inside the tree as of create or
-	// restore (folderBuildPaths: folder.build_dirs plus the cache volumes
-	// inside the tree): the fork's trash_exclude prefixes (C4), the only
-	// places a rechain deletes ignored files (C2 as corrected), and where
-	// ignored files are not work for the shadow and the reaper (A5).
+	// restore (project.folderWorkRules: folder.build_dirs plus the cache
+	// volumes inside the tree): the fork's trash_exclude prefixes (C4), the
+	// only places a rechain deletes ignored files (C2 as corrected), and
+	// where ignored files are not work for the shadow and the reaper (A5).
 	// IgnoredWork: folder.ignored_work, globs of ignored files that are work
 	// even there. Cleaned: what the last rechain deleted, so the removal is
 	// shown by ls/status and never silent.
@@ -395,10 +395,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	if !(folderOps.MatchString(*op) || folderServiceOps.MatchString(*op) && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 && *op != "undelete" {
 		return usageError{errors.New("folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]")}
 	}
-	if *op == "shadow" && *id == "" {
-		return usageError{errors.New("folder -op shadow needs -id")}
-	}
-	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "undelete" || *op == "adopt" || *op == "adopt-state") && *id == "" {
+	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "adopt" || *op == "adopt-state") && *id == "" {
 		return usageError{fmt.Errorf("folder -op %s needs -id", *op)}
 	}
 	cfg, err := loadConfig(*configPath)
@@ -444,7 +441,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	case "undelete":
 		return folderUndeleteCommand(ctx, cfg, uid, *id, flags.Args())
 	}
-	return folderList(cfg, uid, *id, *asJSON)
+	return folderList(cfg, uid, *asJSON)
 }
 
 // operator: the service itself (a direct call with -config) may act on any
@@ -460,8 +457,6 @@ func lockFolder(cfg *Config, id string) (*os.File, error) {
 	return lockFolderWithin(cfg, id, cfg.lockTimeout())
 }
 
-// projectFolders: the ids of the folder records of project NAME (down -purge
-// refuses while there is one).
 // projectFolders names the project's folders: those with a record and those
 // whose create (or adopt) is in flight — its journal <id>.create, the record
 // as planned, exists before the record does, so a down -purge checking only
@@ -1221,7 +1216,7 @@ func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r
 		logger.Warn("folder: old view not removed", "folder", r.ID, "view", j.OldView, "error", err)
 	}
 	killPoint("folder-old-view-removed")
-	if err := ensureFolderMount(cfg, r); err != nil {
+	if err := startFolderMount(cfg, r); err != nil {
 		return err
 	}
 	if err := os.RemoveAll(r.planDir()); err != nil {
@@ -1243,17 +1238,13 @@ func rollBackRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 	if err := saveFolder(cfg, r); err != nil {
 		return err
 	}
-	if err := ensureFolderMount(cfg, r); err != nil {
+	if err := startFolderMount(cfg, r); err != nil {
 		return fmt.Errorf("%w; and the folder could not be mounted again: %v", cause, err)
 	}
 	if err := os.Remove(folderJournalPath(cfg, r.ID)); err != nil {
 		return err
 	}
 	return cause // nil: a rechain deferred to the next request (ruling F8)
-}
-
-func ensureFolderMount(cfg *Config, r *folderRecord) error {
-	return startFolderMount(cfg, r)
 }
 
 // folderRecover ends every rechain a kill interrupted (ID "": all), rolled
@@ -1485,7 +1476,7 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	return nil
 }
 
-func folderList(cfg *Config, uid int, only string, asJSON bool) error {
+func folderList(cfg *Config, uid int, asJSON bool) error {
 	files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
 	if err != nil {
 		return err
@@ -1497,7 +1488,7 @@ func folderList(cfg *Config, uid int, only string, asJSON bool) error {
 		if err != nil {
 			return err
 		}
-		if folderAllowed(r, uid) != nil || only != "" && r.ID != only {
+		if folderAllowed(r, uid) != nil {
 			continue
 		}
 		if asJSON {
@@ -1725,16 +1716,6 @@ func folderJobChildren(cfg *Config, id string) []int {
 		}
 	}
 	return pids
-}
-
-// zombie: PID has exited and waits to be reaped (it holds nothing).
-func zombie(pid int) bool {
-	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return true // gone
-	}
-	i := bytes.LastIndexByte(stat, ')')
-	return i >= 0 && len(stat) > i+2 && stat[i+2] == 'Z'
 }
 
 // emptyDir removes everything below DIR. The fork at 0b11d53a8dab leaves
