@@ -14,8 +14,7 @@ import re
 import subprocess
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-DEPLOY = HERE
+HERE = os.path.dirname(os.path.abspath(__file__))   # holds agent_sandbox.py, the module the child imports
 
 # Run in the child: import through the launcher, start a sandbox (PID and net namespaces, clearenv,
 # read-only /usr), print its pid there (1 or 2:
@@ -42,7 +41,7 @@ sys.exit(bwrap.spawn(["sh", "-c", "echo inside-pid=$$"], o).wait())
 
 def run(d):
     env = dict(os.environ, LD_LIBRARY_PATH=d)
-    return subprocess.run([sys.executable, "-c", CHILD, DEPLOY, d], env=env, capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-c", CHILD, HERE, d], env=env, capture_output=True, text=True)
 
 
 def main(argv):
