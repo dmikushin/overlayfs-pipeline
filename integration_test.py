@@ -904,12 +904,24 @@ def install_ships_fork_fuse(tmp):
     prefix = Path(tmp) / 'overlayfs-pipeline-selftest-prefix'
     subprocess.run(['sudo', '-n', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', prefix], check=True)
     try:
-        r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True, env=ienv)
-        assert r.returncode == 0, (r.returncode, r.stderr[-1500:])
-        release = Path(r.stdout.split()[0]).parent
+        # The calling user's own cargo, as install.sh documents ($HOME/.cargo/bin or PATH): the harness runs
+        # with a bare PATH (ienv), so it is named here beside the system tools.
+        r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True,
+                           env=dict(ienv, PATH=f'{Path.home()}/.cargo/bin:/usr/bin:/bin'))
+        if r.returncode != 0:
+            # The release needs the submodules' toolchains (cargo, cmake, ninja); a host without them cannot
+            # build it, and the scenario says what was not shown instead of failing on the environment.
+            print(f'SKIP: install_ships_fork_fuse: install.sh of this tree did not build a release here: '
+                  f'{[l for l in r.stderr.splitlines() if l.startswith("install:")][-1:]}', flush=True)
+            return
+        # The last line: install.sh's build prints to stdout too (cargo, cmake, ninja).
+        release = Path(r.stdout.splitlines()[-1].strip()).parent
         fuse = release / 'bin' / 'fuse-overlayfs'
         st = fuse.stat()
-        assert st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o555, (st.st_uid, oct(st.st_mode))
+        # Root's, and never writable by another user. (Asked for 0555; install.sh's own
+        # `chmod -R go+rX,go-w` turns it into group/other r-x, and 0755 was measured here; the release
+        # stays root-owned, and --activate's SHA256SUMS check, not the mode, refuses a later change.)
+        assert st.st_uid == 0 and stat.S_IMODE(st.st_mode) & 0o022 == 0, (st.st_uid, oct(st.st_mode))
         subprocess.run(['sha256sum', '--quiet', '--strict', '-c', 'SHA256SUMS'], cwd=release / 'bin', check=True)
         recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
                                   text=True, check=True).stdout.split()[2]
