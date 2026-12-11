@@ -3,9 +3,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // The test harness's build (go build -tags testhooks): hook points read
@@ -35,3 +38,46 @@ const testHookPrefix = "BUILD_SNAPSHOTTER_TEST_"
 
 // testHookEnv is the variable of a kill hook, as journal-points prints it.
 func testHookEnv(name string) string { return name }
+
+// jobTrace appends the start of the folder job OP of folder ID to the file
+// test-hooks/JOB_TRACE names, and returns what appends its end to the same
+// file (nothing when the start was not traced): "EVENT PID MONO_NS ID OP",
+// one O_APPEND write per line. The harness reads the intervals and checks
+// that no two jobs of one folder overlap (folder_s3_acceptance.py --only
+// joblock).
+func jobTrace(cfg *Config, id, op string) (end func()) {
+	path := testHookFile(cfg, "JOB_TRACE")
+	if path == "" {
+		return func() {}
+	}
+	write := func(event string) {
+		var ts unix.Timespec
+		_ = unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		_, _ = fmt.Fprintf(f, "%s %d %d %s %s\n", event, os.Getpid(), ts.Nano(), id, op)
+	}
+	write("start")
+	return func() { write("end") }
+}
+
+// jobGate holds a job of operation OP until the harness lets it go:
+// test-hooks/JOB_GATE holds "PATH OP"; the job takes a shared flock on PATH,
+// which the harness holds exclusively. Jobs of other operations pass.
+func jobGate(cfg *Config, op string) {
+	path, gated, _ := strings.Cut(testHookFile(cfg, "JOB_GATE"), " ")
+	if path == "" || gated != op {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	// The runtime's preemption signal interrupts the blocking flock (EINTR).
+	for unix.Flock(int(f.Fd()), unix.LOCK_SH) == unix.EINTR {
+	}
+}

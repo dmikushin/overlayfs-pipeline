@@ -2,7 +2,7 @@
 """Acceptance of slice S3 of design/one-folder.md: the folder's own repository and its agent channel,
 everything run from inside the sandbox tests/agent_sandbox.py builds.
 
-usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|submodule] [--keep]
+usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|submodule|removekill|joblock] [--keep]
 
 Environment, fixture and helpers: tests/folder_acceptance.py (Env). `--only kill` needs a testhooks
 build (journal-points family folder-create).
@@ -306,6 +306,167 @@ def remove_kill_tests(e):
     check("kill_remove_then_create", r.returncode == 0 and "OK" in r.stdout, r.stdout[-200:] + r.stderr[-300:])
 
 
+def joblock_tests(e):
+    """A folder's jobs never overlap (task #110): a job unit outlives a SIGKILLed daemon, and the next daemon's
+    recovery job of the same folder must not run beside it. Every job of a testhooks build appends its start and
+    end (pid, CLOCK_MONOTONIC ns, folder, op) to the file test-hooks/JOB_TRACE names and, after its start, waits
+    for a shared flock on test-hooks/JOB_GATE, which this test holds; the detector checks that no two recorded
+    intervals of one folder overlap. Also: the job lock is free after a job (a) ends, (b) is SIGKILLed, (c) has
+    its unit stopped, and the folder's next job then runs (its removal finishes)."""
+    import subprocess
+    hooks = os.path.join(e.svc, "test-hooks")
+    trace, gate = os.path.join(hooks, "trace"), os.path.join(hooks, "gate")
+    e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, hooks)
+    e.as_svc("sh", "-c", ': > "$1"; : > "$2"', "x", trace, gate)
+    killed = {}  # pid -> CLOCK_MONOTONIC ns by which the test saw it dead
+
+    def hooks_on():
+        e.as_svc("sh", "-c", 'printf "%s\\n" "$1" > "$3/JOB_TRACE"; printf "%s remove\\n" "$2" > "$3/JOB_GATE"', "x", trace, gate, hooks)
+
+    def hold_gate():
+        p = subprocess.Popen(["sudo", "-n", "-u", SVC, "flock", "-x", gate, "cat"], stdin=subprocess.PIPE, cwd="/")
+        for _ in range(100):
+            if e.as_svc("flock", "-n", "-s", gate, "true", check_rc=False).returncode != 0:
+                return p
+            time.sleep(0.05)
+        raise SystemExit("joblock: the gate was not taken by pid %d" % p.pid)
+
+    def open_gate(p):
+        p.stdin.close()
+        p.wait()
+
+    def events():
+        out = []
+        for line in e.root("cat", trace).stdout.splitlines():
+            ev, pid, ns, fid, op = line.split()
+            out.append((ev, int(pid), int(ns), fid, op))
+        return out
+
+    def intervals(fid):
+        """[start, end) per job pid of folder FID; a job without an end ends when the test saw it killed, else never."""
+        iv = {}
+        for ev, pid, ns, f, op in events():
+            if f != fid:
+                continue
+            a = iv.setdefault(pid, [None, None, op])
+            a[0 if ev == "start" else 1] = ns
+        return [(pid, a[0], a[1] if a[1] is not None else killed.get(pid, 1 << 62), a[2]) for pid, a in sorted(iv.items(), key=lambda kv: kv[1][0])]
+
+    def overlaps(fid):
+        iv = intervals(fid)
+        return [(x, y) for i, x in enumerate(iv) for y in iv[i + 1:] if x[1] < y[2] and y[1] < x[2]]
+
+    def wait_start(fid, n, seconds=30):
+        for _ in range(int(seconds / 0.05)):
+            starts = [ev for ev in events() if ev[0] == "start" and ev[3] == fid and ev[4] == "remove"]
+            if len(starts) >= n:
+                return starts[n - 1][1]
+            time.sleep(0.05)
+        raise SystemExit("joblock: no job start %d of folder %s within %ds; trace: %s" % (n, fid, seconds, e.root("cat", trace).stdout))
+
+    def alive(pid):
+        return e.root("kill", "-0", str(pid), check_rc=False).returncode == 0
+
+    def wait_dead(pid):
+        for _ in range(200):
+            if not alive(pid):
+                killed.setdefault(pid, time.monotonic_ns())
+                return True
+            time.sleep(0.05)
+        return False
+
+    def lock_free(fid):
+        path = os.path.join(e.svc, "state", "locks", "folder-job-" + fid)
+        r = e.as_svc("flock", "-n", "-x", path, "true", check_rc=False)
+        return r.returncode == 0, "%s rc=%d %s" % (path, r.returncode, r.stderr.strip())
+
+    def release_bg(fid):
+        return subprocess.Popen(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + e.home,
+                                 "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, os.path.join(e.bin, "bs"), "folder", "release", fid],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/")
+
+    def next_round_removes(fid):
+        """The next round (a daemon start runs the recovery pass) finishes the removal: no journal, no record."""
+        e.stop_daemon()
+        e.start_daemon()
+        journal = os.path.join(e.svc, "state", "folders", fid + ".remove")
+        for _ in range(600):
+            if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+                break
+            time.sleep(0.1)
+        left = [p for p in (journal, os.path.join(e.svc, "state", "folders", fid + ".json")) if e.root("test", "-e", p, check_rc=False).returncode == 0]
+        return left
+
+    def daemon_log(since):
+        return e.root("journalctl", "-u", e.daemon_unit, "--since", since, "-o", "cat", "--no-pager", check_rc=False).stdout
+
+    # -- the daemon SIGKILLed while the folder's remove job runs; the next daemon's recovery round
+    fid = "jl0"
+    create(e, "--name", fid)
+    g = hold_gate()
+    hooks_on()
+    rel = release_bg(fid)
+    pid1 = wait_start(fid, 1)
+    since = e.root("date", "+%Y-%m-%d %H:%M:%S").stdout.strip()
+    dpid = e.root("systemctl", "show", "-p", "MainPID", "--value", e.daemon_unit).stdout.strip()
+    e.root("kill", "-KILL", dpid)
+    rel.communicate()
+    for _ in range(200):
+        if e.root("systemctl", "is-active", "--quiet", e.daemon_unit, check_rc=False).returncode != 0:
+            break
+        time.sleep(0.05)
+    check("joblock_job_outlives_daemon", alive(pid1), "job pid=%d daemon pid=%s SIGKILLed" % (pid1, dpid))
+    # Not waited for: the start's recovery pass runs before readiness, and a recovery job that waits
+    # at the gate beside the old one (no job lock) would hold the start until the gate opens.
+    e.start_daemon(ready=False)
+    # The start's recovery round: either a second job of jl0 started (overlap), or the round deferred it.
+    deferred = second = False
+    for _ in range(600):
+        second = len([ev for ev in events() if ev[0] == "start" and ev[3] == fid and ev[4] == "remove"]) >= 2
+        deferred = "job deferred" in daemon_log(since)
+        if second or deferred:
+            break
+        time.sleep(0.05)
+    print("joblock: after the restart second_job_started=%s deferred_logged=%s" % (second, deferred), flush=True)
+    open_gate(g)
+    ended = wait_dead(pid1)
+    e.wait_ready()
+    free_a, why_a = lock_free(fid)
+    check("joblock_release_a_normal_end", ended and free_a and any(ev[0] == "end" and ev[1] == pid1 for ev in events()), why_a)
+    left = next_round_removes(fid)
+    ov = overlaps(fid)
+    check("joblock_no_overlap_after_daemon_kill", ov == [], "intervals=%s overlaps=%s" % (intervals(fid), ov))
+    lines = [l for l in daemon_log(since).splitlines() if "job deferred" in l]
+    check("joblock_deferred_logged", deferred and lines != [], (lines[:1] or ["<none>"])[0][-400:])
+    check("joblock_next_job_after_a", left == [] and len(intervals(fid)) >= 2, "left=%s intervals=%s" % (left, intervals(fid)))
+
+    # -- (b) the job SIGKILLed, (c) the job's unit stopped
+    for case, fid in (("b_killed", "jl1"), ("c_unit_stopped", "jl2")):
+        e.root("sh", "-c", 'rm -f "$1/JOB_TRACE" "$1/JOB_GATE"', "x", hooks)
+        create(e, "--name", fid)
+        g = hold_gate()
+        hooks_on()
+        rel = release_bg(fid)
+        pid = wait_start(fid, 1)
+        if case == "b_killed":
+            e.root("kill", "-KILL", str(pid))
+            how = "kill -KILL %d" % pid
+        else:
+            units = e.as_svc("systemctl", "--user", "list-units", "--plain", "--no-legend", "--all", "%s-folder-job@%s.*" % (SVC, fid)).stdout.split()
+            unit = [u for u in units if u.endswith(".service")]
+            e.as_svc("systemctl", "--user", "stop", *unit)
+            how = "systemctl --user stop %s" % unit
+        dead = wait_dead(pid)
+        free, why = lock_free(fid)
+        out, err = rel.communicate()
+        open_gate(g)
+        left = next_round_removes(fid)
+        ov = overlaps(fid)
+        check("joblock_release_" + case, dead and free and rel.returncode != 0 and left == [] and ov == [] and len(intervals(fid)) >= 2,
+              "%s dead=%s lock_free=%s (%s) release_rc=%d left=%s intervals=%s overlaps=%s" % (how, dead, free, why, rel.returncode, left, intervals(fid), ov))
+    e.root("sh", "-c", 'rm -f "$1/JOB_TRACE" "$1/JOB_GATE"', "x", hooks)
+
+
 def submodule_tests(e):
     """A published commit that moves the submodule (`up --source`), then a folder on the new tip: the folder's
     repository gets modules/sub from the whole chain (the new layer holds only sub's index and config, no HEAD), so
@@ -346,7 +507,7 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
-    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill"))
+    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill", "joblock"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")
     # fa.Env.setup (S4) passes it to `bs init`; same default as folder_acceptance.py.
@@ -362,6 +523,8 @@ def main():
                 kill_tests(e)
             if a.only == "removekill":
                 remove_kill_tests(e)
+            if a.only == "joblock":
+                joblock_tests(e)
             if a.only in (None, "submodule"):
                 submodule_tests(e)
         except SystemExit as x:

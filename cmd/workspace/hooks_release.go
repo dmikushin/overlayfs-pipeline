@@ -14,6 +14,10 @@ func testHook(string) string { return "" }
 
 func testHookFile(*Config, string) string { return "" }
 
+func jobTrace(*Config, string, string) func() { return func() {} }
+
+func jobGate(*Config, string) {}
+
 // scrubEnv removes every variable whose name contains _TEST_ from env, so
 // no test hook of a script the daemon or the worktree client runs
 // (the retired worktree client's WTP_TEST_*, WT_TEST_*, OVERLAYFS_PIPELINE_TEST_*) is

@@ -170,6 +170,11 @@ type Config struct {
 	// read while this is set fails closed (a tmpfs quota is lost at reboot).
 	QuotaBytes uint64 `json:"quota_bytes,omitempty"`
 	path       string
+	// folderJobWait bounds folderJob's wait for the folder's job lock: a
+	// request's (folderCommand) waits as long as for the folder lock
+	// (lockTimeout); a round's (recover, tick, and any other caller) waits 0
+	// and defers, as the round defers a busy folder lock.
+	folderJobWait time.Duration
 }
 
 const configEnv = "BUILD_SNAPSHOTTER_CONFIG"

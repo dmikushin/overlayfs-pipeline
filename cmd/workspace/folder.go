@@ -405,6 +405,9 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	if *op != "recover" && *op != "tick" {
+		cfg.folderJobWait = cfg.lockTimeout()
+	}
 	audit := setupLogging(cfg, "folder")
 	defer func() {
 		if err != nil {
@@ -490,6 +493,28 @@ func folderLockPath(cfg *Config, id string) string {
 	return filepath.Join(cfg.lockDir(), "folder-"+id)
 }
 
+// folderJobLockPath: the folder's job lock, state/locks/folder-job-<id>. The
+// job's own process (folder-job, in its unit) holds it for its whole life, so
+// it outlives the daemon that started the job and goes with the job's process
+// however that ends (exit, SIGKILL, the unit stopped). The folder lock
+// (folder-<id>) is the daemon's and dies with it; without this one the next
+// daemon's recovery started a job of the folder beside a job still running in
+// its unit (task #110). Unit names give no exclusion: every attempt has its own
+// (folderJobUnit).
+func folderJobLockPath(cfg *Config, id string) string {
+	return filepath.Join(cfg.lockDir(), "folder-job-"+id)
+}
+
+// lockFolderJobWithin takes the folder's job lock (timeout 0: one try;
+// lockVerified: forgetFolder unlinks the file). A busy lock is a refusal
+// naming the holders' pids.
+func lockFolderJobWithin(cfg *Config, id string, timeout time.Duration) (*os.File, error) {
+	if err := os.MkdirAll(cfg.lockDir(), 0700); err != nil {
+		return nil, err
+	}
+	return lockVerified(folderJobLockPath(cfg, id), unix.LOCK_EX, timeout, "folder "+id+" job lock", nil)
+}
+
 // lockFolderWithin takes the folder's lock state/locks/folder-<id> (timeout
 // 0: one try). forgetFolder unlinks the file while holding it when the folder
 // is released, reaped or its create undone, so the lock is verified
@@ -508,7 +533,7 @@ func lockFolderWithin(cfg *Config, id string, timeout time.Duration) (*os.File, 
 // caller holds (see lockFolderWithin). Called at the end of removeFolder
 // (release, reap, recoverRemove) and of undoCreate.
 func forgetFolder(cfg *Config, id string) error {
-	for _, p := range []string{agentRequestsPath(cfg, id), folderLockPath(cfg, id)} {
+	for _, p := range []string{agentRequestsPath(cfg, id), folderJobLockPath(cfg, id), folderLockPath(cfg, id)} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("folder %s: remove %s: %w", id, p, err)
 		}
@@ -826,7 +851,22 @@ func jsonStrings(v any) []string {
 
 // folderJob runs `folder-job` for R's pending operation in the job unit and
 // waits for it; its JSON report (stdout) goes into REPORT.
+//
+// A job of the folder still running (started by a daemon that was stopped or
+// died since; its unit outlives it) holds the folder's job lock. A round
+// (recover, tick) does not wait: the job is not started and the operation
+// stays pending — its journal, or the next tick — for the next round, as the
+// round defers a folder whose lock is busy (folderRecover); a round at the
+// daemon's start must not hold its readiness. A request waits for it as long
+// as it waits for the folder lock (cfg.folderJobWait), then answers the
+// refusal. The record's pending operation is not rewritten under the running
+// job.
 func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map[string]any) error {
+	probe, err := lockFolderJobWithin(cfg, r.ID, cfg.folderJobWait)
+	if err != nil {
+		return fmt.Errorf("folder %s: %s job deferred (pending, the next round retries): a previous job of the folder still runs: %w", r.ID, pending.Op, err)
+	}
+	probe.Close()
 	r.Pending = pending
 	if err := saveFolder(cfg, r); err != nil {
 		return err
@@ -1441,6 +1481,15 @@ func folderUnitCommand(command string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if command == "folder-job" {
+		// Before the record is read: a job that waited out another reads
+		// the record that job left. Held until this process ends.
+		lock, err := lockFolderJobWithin(cfg, *id, 0)
+		if err != nil {
+			return fmt.Errorf("folder-job: %w", err)
+		}
+		defer lock.Close()
+	}
 	r, err := loadFolder(cfg, *id)
 	if err != nil {
 		return err
@@ -1458,6 +1507,8 @@ func folderUnitCommand(command string, args []string) error {
 	if r.Pending == nil {
 		return fmt.Errorf("folder-job: folder %s has no pending operation", r.ID)
 	}
+	defer jobTrace(cfg, r.ID, r.Pending.Op)()
+	jobGate(cfg, r.Pending.Op)
 	switch r.Pending.Op {
 	case "prepare":
 		return folderPrepare(cfg, r, fov)

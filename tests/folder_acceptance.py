@@ -136,10 +136,11 @@ class Env:
         self.start_daemon()
         self.fixture()
 
-    def start_daemon(self, env=()):
+    def start_daemon(self, env=(), ready=True):
         """The daemon as a system service with the properties of deploy/overlayfs-pipeline.service
         that matter to folders: User, RuntimeDirectory (/run/<name>, removed at every stop),
-        Delegate, KillMode=control-group. ENV: test hooks (a testhooks build)."""
+        Delegate, KillMode=control-group. ENV: test hooks (a testhooks build). READY: wait for its
+        readiness (False: the caller observes the start itself, folder_s3_acceptance.py joblock)."""
         extra = []
         # The agent's identity (clearenv leaves none).
         for kv in ("GIT_AUTHOR_NAME=agent", "GIT_AUTHOR_EMAIL=agent@x", "GIT_COMMITTER_NAME=agent", "GIT_COMMITTER_EMAIL=agent@x") + tuple(env):
@@ -153,7 +154,8 @@ class Env:
                   # every folder create, "headroom - booked - E = -48336896 <= LOW").
                   "-p", "MemoryMax=32G", "-p", "MemorySwapMax=0", "-E", "GOMEMLIMIT=6GiB",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
-        self.wait_ready(armed=any(kv.startswith("BUILD_SNAPSHOTTER_TEST_KILL_AT=") for kv in env))
+        if ready:
+            self.wait_ready(armed=any(kv.startswith("BUILD_SNAPSHOTTER_TEST_KILL_AT=") for kv in env))
 
     def wait_ready(self, armed=False, seconds=90):
         """Until the daemon's first start attempt succeeded: its ready step writes RUN/control.sock.pid
