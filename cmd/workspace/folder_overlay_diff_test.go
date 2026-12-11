@@ -464,7 +464,11 @@ func shadowFixture(t *testing.T, root string) (*folderRecord, string) {
 	// must not copy.
 	mkdirAllT(t, canon)
 	gitRun(t, canon, "init", "-q", "--bare")
-	gitRun(t, work, "push", "-q", canon, published+":refs/heads/published")
+	// The ref carries the TIP, not the folder's base: the shadow's boundary is
+	// the published line as the engine reads it (publishedRef), so the fixture
+	// must publish the advance there or the two boundaries coincide and nothing
+	// about them can be tested.
+	gitRun(t, work, "push", "-q", canon, tip+":refs/heads/published")
 	// The folder's repository is the working clone's git directory (the engine
 	// keeps it bare-like: HEAD, objects, refs, index and modules/<sub>).
 	if err := os.MkdirAll(filepath.Dir(repo), 0755); err != nil {

@@ -57,7 +57,20 @@ type restoreFixture struct {
 	noShadowRepo   bool   // the folder has no shadow repository at all
 	rerun          bool   // run the script twice (the second run resumes the plan)
 	modesNil       bool   // the record names no "modes" (a record not written by take_shadow)
-	want           restoreOutcome
+	oldBase        string // the store-loss record's old_base ("" = the new base)
+	// advance: files of a commit published ON TOP of base, which becomes the
+	// restore's new base. The folder's state and its shadow stay at base, and
+	// the store-loss record's old_base is base, so OldBase != Base.
+	advance map[string][2]string
+	// agent: files of a commit the agent made on top of base, which becomes the
+	// shadow's HEAD (the record's head).
+	agent map[string][2]string
+	// recordBase: the shadow record's "base" ("" = base). With advance set and
+	// recordBase = the advance, the record names the NEW base while the
+	// store-loss record's old_base names the folder's old one -- the two values
+	// the restore takes apart (folder_rechain.py's --new-base and --old-base).
+	recordBase string
+	want       restoreOutcome
 }
 
 // upperEntry is one entry the fixture writes into the raw upper before the run.
@@ -165,8 +178,28 @@ func compareOutcome(t *testing.T, who string, got, want restoreOutcome) {
 	}
 	// canonicalJSON drops the ids and the duration; every other field
 	// compares exactly.
-	if g, w := canonicalJSON(got.Report), canonicalJSON(want.Report); g != w {
+	// M_tree has its own check below (only where the fixture names one), so it
+	// is left out of the field-by-field comparison.
+	stripM := func(m map[string]any) map[string]any {
+		out := map[string]any{}
+		for k, v := range m {
+			if k != "M_tree" {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	if g, w := canonicalJSON(stripM(got.Report)), canonicalJSON(stripM(want.Report)); g != w {
 		t.Errorf("%s: report differs:\n got %s\nwant %s", who, g, w)
+	}
+	// M_tree: the merge's result tree, compared only where the fixture names
+	// the expected one (it is run-specific whenever the merge conflicts, and
+	// every fixture would otherwise need a recorded id). It is the field that
+	// shows WHICH BASE a merge ran from.
+	if wantM, ok := want.Report["M_tree"]; ok {
+		if got.Report["M_tree"] != wantM {
+			t.Errorf("%s: M_tree: got %v, want %v (the merge ran from the wrong base)", who, got.Report["M_tree"], wantM)
+		}
 	}
 	if strings.Join(got.Upper, "\n") != strings.Join(want.Upper, "\n") {
 		t.Errorf("%s: upper differs:\n got %q\nwant %q", who, got.Upper, want.Upper)
@@ -190,7 +223,7 @@ func sortedKeys(m map[string]restoreFixture) []string {
 // share them, and a report lacking one of them is what a port must not do.
 func canonicalJSON(v map[string]any) string {
 	ids := map[string]bool{"seconds": true, "base": true, "head_before": true, "head": true, "I": true, "I_tree": true,
-		"W": true, "W_tree": true, "M_tree": true, "T_tree": true, "index_tree": true, "shadow": true}
+		"W": true, "W_tree": true, "T_tree": true, "index_tree": true, "shadow": true}
 	small := map[string]any{}
 	for k, x := range v {
 		if !ids[k] {
@@ -204,9 +237,9 @@ func canonicalJSON(v map[string]any) string {
 // restoreSeed is a fixture's fresh state: the paths the Python argv and the
 // Go record both name.
 type restoreSeed struct {
-	d, canon, lower, upper, shadow, repo, hooks, plan, base string
-	config                                                  *Config
-	record                                                  *folderRecord
+	d, canon, lower, upper, shadow, repo, hooks, plan, base, oldBase string
+	config                                                           *Config
+	record                                                           *folderRecord
 }
 
 // seedRestoreFixture seeds the fixture in a fresh directory, the way
@@ -223,6 +256,19 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 		return restoreGit(t, canon, nil, "commit-tree", mkTree(t, canon, files), "-m", msg)
 	}
 	base := commitOf(f.base, "base")
+	// The published advance: the shadow is taken at base (below), the restore's
+	// new base is the advance, and the store-loss record's old_base is base.
+	newBase := base
+	if f.advance != nil {
+		files := map[string][2]string{}
+		for k, v := range f.base {
+			files[k] = v
+		}
+		for k, v := range f.advance {
+			files[k] = v
+		}
+		newBase = restoreGit(t, canon, nil, "commit-tree", mkTree(t, canon, files), "-p", base, "-m", "published advance")
+	}
 	lowerFiles := f.lower
 	if len(lowerFiles) == 0 {
 		lowerFiles = f.base
@@ -298,6 +344,16 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 		}
 	}
 	head := f.shadow.head
+	if f.agent != nil {
+		files := map[string][2]string{}
+		for k, v := range f.base {
+			files[k] = v
+		}
+		for k, v := range f.agent {
+			files[k] = v
+		}
+		head = restoreGit(t, canon, nil, "commit-tree", mkTree(t, canon, files), "-p", base, "-m", "agent")
+	}
 	if head == "" {
 		head = base
 	}
@@ -306,9 +362,16 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 	// the index's tree, and its message holds the record.
 	if !f.noShadowRepo {
 		itree := git(canon, "rev-parse", base+"^{tree}")
+		if f.agent != nil {
+			itree = git(canon, "rev-parse", head+"^{tree}")
+		}
 		ic := restoreGit(t, shadow, nil, "commit-tree", itree, "-p", head, "-m", "folder shadow: index")
 		wtree := mkTree(t, shadow, f.shadow.w)
-		rec := map[string]any{"folder": "f", "base": base, "head": head, "index_tree": itree,
+		recBase := base
+		if f.recordBase != "" {
+			recBase = newBase
+		}
+		rec := map[string]any{"folder": "f", "base": recBase, "head": head, "index_tree": itree,
 			"refs": map[string]string{}, "modes": f.shadow.modes, "taken": f.shadow.taken}
 		if f.modesNil {
 			delete(rec, "modes")
@@ -357,8 +420,12 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 			t.Fatal(err)
 		}
 	}
+	ob := f.oldBase
+	if ob == "" {
+		ob = base
+	}
 	return restoreSeed{d: d, canon: canon, lower: lower, upper: record.upper(), shadow: shadow, repo: record.Repo,
-		hooks: hooks, plan: plan, base: base, record: record}
+		hooks: hooks, plan: plan, base: newBase, oldBase: ob, record: record}
 }
 
 // runRestoreFixture runs the script the way runRechainScript did for a restore
@@ -373,7 +440,7 @@ func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) resto
 		"--scratch", filepath.Join(seed.d, "scratch"), "--plan", seed.plan, "--fov", fov,
 		"--git-dir", seed.repo, "--hooks-dir", seed.hooks,
 		"--shadow-repo", seed.shadow, "--shadow-ref", "refs/overlayfs-pipeline/shadow/f",
-		"--old-base", seed.base, "--extra-objects", filepath.Join(seed.shadow, "objects")}
+		"--old-base", seed.oldBase, "--extra-objects", filepath.Join(seed.shadow, "objects")}
 	run := func() (int, string, string) {
 		cmd := exec.Command("/usr/bin/python3", append([]string{script}, scriptArgs...)...)
 		cmd.Env = gitEnv()
@@ -406,7 +473,7 @@ func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) resto
 func runRestoreGoFixture(t *testing.T, fov string, f restoreFixture) restoreOutcome {
 	t.Helper()
 	seed := seedRestoreFixture(t, f)
-	seed.record.Pending = &folderPending{Op: "restore", Base: seed.base, OldBase: seed.base}
+	seed.record.Pending = &folderPending{Op: "restore", Base: seed.base, OldBase: seed.oldBase}
 	run := func() (int, string, string) {
 		var stdout, stderr strings.Builder
 		if err := runRestoreGoWith(seed.record, fov, seed.record.Pending.OldBase, &stdout, &stderr); err != nil {
@@ -563,6 +630,34 @@ func restoreFixtures() map[string]restoreFixture {
 	return map[string]restoreFixture{
 		// The working tree's shadow restored over an empty upper: its files
 		// written, HEAD the shadow's, the odd permission bit applied.
+		// mE: the published line moved past the folder's old base; the agent
+		// committed n.txt and the advance added p.txt. Merging the agent's HEAD
+		// with the advance FROM the folder's own base keeps BOTH (and is
+		// conflict-free, so M is deterministic); merging from the advance
+		// itself keeps only p.txt and drops the agent's commit. M_tree is
+		// compared, so the wrong base shows even though the upper can agree
+		// (measured with git merge-tree: the two bases give two trees here).
+		"old-base-below-published": {
+			base:    b,
+			advance: map[string][2]string{"p.txt": {"100644", "P\n"}},
+			agent:   map[string][2]string{"n.txt": {"100644", "N-agent\n"}},
+			// The record names the NEW base, the store-loss record the old one:
+			// the two inputs the restore must keep apart.
+			recordBase: "advance",
+			shadow: shadowSeed{w: map[string][2]string{"a.txt": {"100644", "A\n"}, "bin/r.sh": {"100755", "echo\n"},
+				"sub/s.txt": {"100644", "S\n"}, "node": {"120000", "a.txt"}, "n.txt": {"100644", "N-agent\n"}},
+				index: b, modes: map[string]string{}, taken: "2026-01-01T00:00:00Z"},
+			want: restoreOutcome{Exit: 0, Plan: true,
+				Report: func() map[string]any {
+					r := restoreReport(map[string]any{}, []string{"n.txt"}, []string{"n.txt"})
+					// The merge of HEAD with the advance FROM the folder's own
+					// base: both n.txt (the agent's) and p.txt survive. From
+					// the advance M would hold p.txt alone -- a different tree.
+					r["M_tree"] = "fbc660d36c3395c9a3fbf01e638ecd69476a4e29"
+					return r
+				}(),
+				Upper: []string{"n.txt -rw-r--r-- N-agent\n"}},
+		},
 		"edited-index-odd-mode": {
 			base: b,
 			shadow: shadowSeed{w: both, index: b, modes: map[string]string{"a.txt": "0600"},

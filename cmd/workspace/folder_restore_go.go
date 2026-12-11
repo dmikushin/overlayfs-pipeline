@@ -250,6 +250,12 @@ func (x *restoreRunner) planRestore(s *shadowSnapshot) (*restorePlan, error) {
 		return nil, err
 	}
 	p.Head, p.MTree, p.TTree, p.IndexTree = gitLine(m), mTree, tTree, ipTree
+	// Both, as folder_rechain.py:503: head_conflicts is its own field (the
+	// conflicts of merging HEAD with the new base) and conflicts is the union
+	// with T's. Reporting only the union leaves head_conflicts empty, which the
+	// differential harness shows against a restore whose old base differs from
+	// the new one.
+	p.HeadConf = headConf
 	p.Conflicts = append(conflicts, headConf...)
 	slices.Sort(p.Conflicts)
 	p.Conflicts = slices.Compact(p.Conflicts)
