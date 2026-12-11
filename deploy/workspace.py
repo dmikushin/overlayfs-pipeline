@@ -9,10 +9,10 @@ usage: workspace.py volume create NAME DIRECTORY
        workspace.py ps
 
 A named base volume is a project of the service: `volume create` imports HEAD of the Git checkout
-DIRECTORY with the existing `up --source` path (compose.go), so the service checks the tree out into
-its source snapshot. No project code runs. The volume's build path is <volume root>/NAME (the
-service needs a path under its project_paths; the root comes from --volume-root or
-$WORKSPACE_VOLUME_ROOT).
+DIRECTORY with the existing `up --source` path (project.go, volume_source.go), so the service checks
+the tree out into its source snapshot. No project code runs. The volume's build path is
+<volume root>/NAME (the service needs a path under its project_paths; the root comes from
+--volume-root or $WORKSPACE_VOLUME_ROOT).
 
 A container is a native bubblewrap configuration (bwrap.parse_config / bwrap.spawn_config) with one
 extra key, `volumes: [{name, target}]`, that this tool removes before passing the remainder to the
@@ -52,7 +52,6 @@ import re
 import select
 import shutil
 import signal
-import socket
 import threading
 import subprocess
 import sys
@@ -68,24 +67,22 @@ def die(msg):
     raise SystemExit("workspace: " + msg)
 
 
-# ------------------------------------------------------------------ taken from the retired launcher
-# (deploy/agent_sandbox.py at 5348a13): the folder API, the lease (design S5), the module import,
-# the sandbox's run.
+# ------------------------------------------------------------------ folder lease (design S5)
 class Lease:
     """`sandbox holds folder`: the service records the lease (`folder lease ID --pid PID --json`), with
-    the launcher's pid as the holder, before the sandbox starts; a thread renews it at a third of
-    the lease's idle_seconds while the launcher lives, and `folder unlease` gives it up when the
-    sandbox has ended. A launcher killed outright needs no cleanup: the service treats a lease
-    whose holder pid is gone as free. A lease held by another live launcher is refused by the
+    the bridge's pid as the holder, before the sandbox starts; a thread renews it at a third of
+    the lease's idle_seconds while the bridge lives, and `folder unlease` gives it up when the
+    sandbox has ended. A bridge killed outright needs no cleanup: the service treats a lease
+    whose holder pid is gone as free. A lease held by another live bridge is refused by the
     service, naming the holder."""
 
-    def __init__(self, client, folder_id):
+    def __init__(self, client, folder_id, label):
         self.client = client
         self.folder_id = folder_id
         self.held = False
         self.stop = threading.Event()
         self.renewer = None
-        self.label = "workspace@" + socket.gethostname()[:100]
+        self.label = label
 
     def _call(self, op):
         return subprocess.run([self.client, "folder", op, self.folder_id, "--pid", str(os.getpid())]
@@ -141,7 +138,6 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 BWRAP_MODULE_NAMES = ("bwrap", "_bwrap")
 
 
-
 def import_bwrap(path):
     """The bubblewrap Python module from PATH, under either of its names: `bwrap` (the package of
     the current build, bwrap/__init__.py + bwrap/_bwrap.so, or an older flat bwrap.so) or `_bwrap`
@@ -163,7 +159,7 @@ def import_bwrap(path):
 def run_sandbox(bwrap, config):
     """Spawn the sandbox and wait for it; the caller gives the lease up. A stop signal terminates
     the sandbox's supervisor (the PID namespace takes everything inside with it) and waits for it,
-    so the sandbox is gone when the launcher exits; the exit status is then 128 + the signal."""
+    so the sandbox is gone when the bridge exits; the exit status is then 128 + the signal."""
     stopped = []
     sb = None
 
@@ -634,8 +630,7 @@ def cmd_bridge(o):
     leases = []
     try:
         for a in rec["attachments"]:
-            lease = Lease(o.client, a["folder"])   # renews the lease `up` took on this pid
-            lease.label = "workspace:%s" % o.name
+            lease = Lease(o.client, a["folder"], "workspace:%s" % o.name)   # renews `up`'s lease on this pid
             lease.acquire()
             leases.append(lease)
         spec = native_spec(bwrap, rec["native"], "container %s" % o.name)
