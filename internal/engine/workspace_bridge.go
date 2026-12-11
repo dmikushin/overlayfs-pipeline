@@ -292,7 +292,7 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 	// that mount is supplied for the worktree containing the initial directory.
 	// Only a GIT attachment has one: an overlay folder (overlays:) carries no
 	// repository, so it is bound as its upper's mount alone, with no git bind.
-	if worktree := workspaceWorktree(gitAttachments(rec.Attachments), options); worktree != nil {
+	if worktree := workspaceGitWorktree(gitAttachments(rec.Attachments), options); worktree != nil {
 		v := views[worktree.Folder]
 		repo, store := v.Repo, v.GitStore
 		objects := store.Target + "/objects"
@@ -329,9 +329,17 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 	return json.Marshal(doc)
 }
 
-// workspaceWorktree is the attachment whose target contains the document's last
-// chdir: the only one when there is one git base, else the one the chdir names.
-func workspaceWorktree(attachments []workspaceAttachment, options []any) *workspaceAttachment {
+// workspaceGitWorktree is the git attachment whose target contains the
+// document's last chdir: the only one when there is one git base, else the one
+// the chdir names, and none when the chdir names no git base. Its argument is
+// gitAttachments, never the whole attachment list: with one git base beside an
+// overlay base the old "the only one" rule picked the OVERLAY (git) attachment,
+// and the repository bind, its gitfile check and /git-store went to a folder
+// that has none, leaving the git base without its repository (measured: a
+// container with overlays: + gits: got its overlay folder mounted and no git
+// bind, a stray /a/git-store in the sandbox, and the bridge refused
+// "/a/.git names no repository" once a client ran git there).
+func workspaceGitWorktree(attachments []workspaceAttachment, options []any) *workspaceAttachment {
 	chdir := ""
 	for _, op := range options {
 		m, ok := op.(map[string]any)

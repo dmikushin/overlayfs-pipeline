@@ -796,3 +796,63 @@ func TestWorkspaceOverlaysKeyNotInTheNativeDocument(t *testing.T) {
 		t.Fatalf("attachments %v, caches %v", atts, caches)
 	}
 }
+
+// TestWorkspaceRunDocumentGitBesideOverlayBindsTheRepository: with one git
+// base beside an overlay base and no chdir, the repository bind, the object
+// store and the gitfile check belong to the GIT base. The container test's
+// case had them go to the overlay attachment (the "only one git base" rule
+// saw the overlay first, since loadWorkspaceContainer records gits: before
+// overlays:): /a existed while /a/git-store and the repository bind did not
+// (git_beside_overlay_bound measured a git folder with no mount in its
+// view), and a client running git in /a got "/a/.git names no repository".
+func TestWorkspaceRunDocumentGitBesideOverlayBindsTheRepository(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	fo := workspaceFolderID(os.Getuid(), "c1", "o")
+	fg := workspaceFolderID(os.Getuid(), "c1", "g")
+	// The order loadWorkspaceContainer builds: the gits: entry first.
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[
+	  {"id":%q,"mount":"/mnt/g","lease":{"pid":%d,"live":true},
+	   "repo":"/srv/store/root","repo_mount":"/srv/store","git_store":{"source":"/srv/canon","target":"/git-store"}},
+	  {"id":%q,"mount":"/mnt/o","lease":{"pid":%d,"live":true},
+	   "repo":"","repo_mount":"","git_store":{"source":"","target":"/git-store"}}]}`,
+		fg, os.Getpid(), fo, os.Getpid()))
+	rec := &workspaceRecord{
+		Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
+		Native: json.RawMessage(`{"options":[{"proc":["/proc"]}],"command":["/bin/true"]}`),
+		Attachments: []workspaceAttachment{
+			{Kind: attachmentGit, Git: "g", Target: "/a", Folder: fg},
+			{Kind: attachmentOverlay, Git: "o", Target: "/o", Folder: fo},
+		},
+		Caches: []workspaceCache{},
+	}
+	doc, err := workspaceRunDocument(context.Background(), rec, "c1")
+	if err != nil {
+		t.Fatalf("the repository of the git base was not bound: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(doc, &out); err != nil {
+		t.Fatal(err)
+	}
+	opts := out["options"].([]any)
+	if len(opts) != 5 {
+		t.Fatalf("options %v: want native, git bind, overlay bind, repository bind, objects ro-bind", opts)
+	}
+	for i, want := range map[int]struct{ src, dst string }{
+		1: {"/mnt/g", "/a"},
+		2: {"/mnt/o", "/o"},
+		3: {"/srv/store", "/srv/store/root"},
+	} {
+		got, _ := opts[i].(map[string]any)["bind"].([]any)
+		if len(got) != 2 || got[0] != want.src || got[1] != want.dst {
+			t.Fatalf("bind %d = %v, want %s at %s: %v", i, got, want.src, want.dst, opts)
+		}
+	}
+	// The object store of the GIT base's canonical repository (the port the
+	// document carries: /srv/canon), inside the git base's repository mount.
+	if got, _ := opts[4].(map[string]any)["ro-bind"].([]any); len(got) != 2 || got[0] != "/srv/canon/objects" || got[1] != "/git-store/objects" {
+		t.Fatalf("objects ro-bind %v: the git base's store", got)
+	}
+}
