@@ -75,8 +75,9 @@ type projectFile struct {
 }
 
 // folderSpec: a folder's upper cap (the fork's max_upper_bytes, the trash
-// not counted; "": Q x default_worktree_reservation_bytes), its trash
-// bound ("": 1 GiB) and the project's build directories inside
+// not counted; "": Q x default_worktree_reservation_bytes, folderCaps in
+// folder.go, which reaches it through cfg.defaultWorktreeReservation), its
+// trash bound ("": 1 GiB) and the project's build directories inside
 // the tree (BuildDirs: relative to path, e.g. "build", "out/obj").
 // BuildDirs are the fork's trash_exclude prefixes (design C4) and the only
 // places a rechain deletes ignored files from (C2 as corrected: ignored
@@ -478,7 +479,8 @@ func projectCommand(cfg *Config, name string) error {
 }
 
 // sourceCheckout is the script `run -commit` executes in a fresh snapshot
-// inside the build sandbox to materialize a commit's source at the project
+// inside the source materialization's sandbox (isolation.go, narrowed by the
+// OVERLAY_LAND_* environment) to materialize a commit's source at the project
 // path: the commit from the canonical repository (borrowed through an
 // alternate) and its submodules from the service mirrors only (no network,
 // no credentials). Nothing of the project runs: no hook, no build script.
@@ -511,7 +513,8 @@ test -z "$dirty" || { printf "build-snapshotter: the checkout of %s is not clean
 
 // prepareSourceSnapshotCommand materializes TIP's source as the committed snapshot
 // <prefix(epoch)><TIP> (no-op when it exists): `run -commit` of this binary
-// in the build sandbox, the project path, repository and mirrors exposed.
+// in the source snapshotter's sandbox, the project path, repository and
+// mirrors exposed.
 // Callers (up, the store-loss restore) hold the project's up lock and lease
 // the snapshot until the epoch is recorded.
 func (p *project) prepareSourceSnapshotCommand(ctx context.Context, epoch int, tip string) (*exec.Cmd, error) {
@@ -546,8 +549,9 @@ func (p *project) prepareSourceSnapshotCommand(ctx context.Context, epoch int, t
 	}
 	argv = append(argv, "--", "bash", "-euc", sourceCheckout, "seed", p.file.Path, p.repo, tip, p.modulesDir())
 	cmd := sessionCommandContext(ctx, self, argv...)
-	// The sandbox's view of the project (isolation.go) and git's: no
-	// automatic gc or maintenance writes into the snapshot.
+	// The sandbox's view of the project (isolation.go, which reads the
+	// OVERLAY_LAND_* names) and git's: no automatic gc or maintenance writes
+	// into the snapshot.
 	cmd.Env = append(os.Environ(), configEnv+"="+p.cfg.path,
 		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_REPO="+p.repo, "OVERLAY_LAND_MODULES="+p.modulesDir(), "OVERLAY_LAND_PATH="+p.file.Path,
 		"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=gc.auto", "GIT_CONFIG_VALUE_0=0", "GIT_CONFIG_KEY_1=maintenance.auto", "GIT_CONFIG_VALUE_1=false")
@@ -794,7 +798,7 @@ func receiveObjectsFrom(repo string, objects io.Reader) error {
 	}
 	defer os.RemoveAll(quarantine)
 	// --strict: fsck every object, so a tree with "..", ".git" or an absolute
-	// name (which would write outside a worktree layer) never enters.
+	// name (which would write outside a folder's upper) never enters.
 	index := sessionCommand("git", "-C", repo, "index-pack", "--stdin", "--fix-thin", "--strict")
 	index.Env = append(os.Environ(), "GIT_OBJECT_DIRECTORY="+quarantine, "GIT_ALTERNATE_OBJECT_DIRECTORIES="+store)
 	var indexErr bytes.Buffer
@@ -1031,7 +1035,7 @@ func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, 
 	// repository belongs to the service user: git refuses to read a
 	// repository owned by another user unless it is named safe.
 	// The tip is read with ls-remote and the objects fetched without
-	// writing FETCH_HEAD: several landings (or any other fetch) in one
+	// writing FETCH_HEAD: several folder creates (or any other fetch) in one
 	// repository must not read each other's FETCH_HEAD (measured: a
 	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
 	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
