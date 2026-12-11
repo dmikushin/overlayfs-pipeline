@@ -65,7 +65,7 @@ This example illustrates the format; the exact runtime mounts needed for an exec
 
 The public executable is **`workspace`**, implemented in Go. The table includes proposed names for the removal and diagnostics commands; the core create/up/down syntax is agreed.
 
-The current prototype (`deploy/workspace.py`, Python, over `build-snapshotter`) implements only `volume create`, `cache create`, `cache rm`, `up`, `down` and `ps`; `volume ls`, `volume rm`, `rm` and `logs` below do not exist yet.
+What exists today, so a reader can tell the contract from the state: the user command is still `deploy/workspace.py` (Python) over the Go engine, and it implements `volume create`, `cache create`, `cache rm`, `up`, `down` and `ps`. `volume ls`, `volume rm`, `rm` and `logs` do not exist yet. The Go engine also carries `folder adopt-worktree` (the legacy migration, `cmd/workspace/folder_adopt_worktree.go`), which the Python command does not wrap. The old worktree mode, the landing train and the engine's own `land`/`exec` are gone; `run -commit` stays internal, as the way a volume's source snapshot is materialized. There is no compiled `workspace` executable yet: the Go sources live in `cmd/workspace` and still build the `build-snapshotter` binary.
 
 | Command | Contract |
 |---|---|
