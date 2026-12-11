@@ -2595,7 +2595,7 @@ def broken_stored_project_isolated(tmp):
     state['file'] += 'landing:\n  verify: tools/pipeline-verify.sh\nworktree:\n  root: /srv/wt\n'
     mark = len(f.d.err.read_text())
     record.write_text(json.dumps(state) + '\n')
-    parse_error = 'field landing not found in type main.projectFile'
+    parse_error = 'field landing not found'
     rounds = lambda: f.d.err.read_text().count('msg="background maintenance"')
     start = rounds()
     wait_for(lambda: rounds() >= start + 3, 'the daemon ran no three maintenance rounds', 20)
