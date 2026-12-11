@@ -38,7 +38,7 @@ func workspaceBridgeArgs(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("workspace bridge", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	upPid := fs.Int("up-pid", 0, "the pid of the up that started this bridge")
-	bwrap := fs.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, else bwrap)")
+	bwrap := fs.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)")
 	if err := fs.Parse(args); err != nil {
 		return usageError{err}
 	}

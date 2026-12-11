@@ -2,3 +2,7 @@
 	path = third_party/fuse-overlayfs
 	url = git@github.com:dmikushin/fuse-overlayfs.git
 	branch = fix-root-whiteout
+[submodule "third_party/bubblewrap"]
+	path = third_party/bubblewrap
+	url = git@github.com:dmikushin/bubblewrap.git
+	branch = main

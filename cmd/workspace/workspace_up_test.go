@@ -572,6 +572,38 @@ func TestWorkspaceHelp(t *testing.T) {
 	}
 }
 
+// TestWorkspaceReleaseBwrap: a release's bwrap is what an unset flag and an
+// unset BWRAP_BIN resolve to, when the binary ships beside this one.
+func TestWorkspaceReleaseBwrap(t *testing.T) {
+	dir := t.TempDir()
+	if _, ok := workspaceReleaseBwrap(dir); ok {
+		t.Fatal("a directory without bin/bwrap resolved to one")
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "bin", "bwrap")
+	if err := os.WriteFile(bin, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := workspaceReleaseBwrap(dir); ok {
+		t.Fatal("a bin/bwrap that is not executable resolved to one")
+	}
+	if err := os.Chmod(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := workspaceReleaseBwrap(dir); !ok || got != bin {
+		t.Fatalf("release bwrap %q, %v; want %q", got, ok, bin)
+	}
+	plain := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(plain, "bin", "bwrap"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := workspaceReleaseBwrap(plain); ok {
+		t.Fatal("a directory named bin/bwrap resolved to one")
+	}
+}
+
 // TestWorkspaceUpArgs: -f and --name are required, nothing else is accepted.
 func TestWorkspaceUpArgs(t *testing.T) {
 	for _, args := range [][]string{{}, {"-f", "x.yml"}, {"--name", "c1"}, {"-f", "x.yml", "--name", "c1", "extra"}} {

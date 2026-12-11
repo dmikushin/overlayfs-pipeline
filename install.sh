@@ -2,7 +2,7 @@
 # install.sh [--activate] PREFIX -- install the committed state of this
 # repository as an immutable release PREFIX/releases/<commit12>/
 # {build-snapshotter,workspace,SHA256SUMS,
-# bin/fuse-overlayfs,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
+# bin/fuse-overlayfs,bin/bwrap,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
 # (the folders' FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
 # and resurrects lower files), built with cargo --locked by the invoking
@@ -16,6 +16,11 @@
 # the install fails: no other fuse-overlayfs is shipped. Its sum is in
 # bin/SHA256SUMS (the top-level manifest's names have no "/": a running
 # daemon of an older release checks it before a handover and refuses one).
+# bin/bwrap is the bubblewrap fork third_party/bubblewrap at the commit HEAD
+# records for it, built the same way (cmake and ninja, by the invoking user,
+# in a private directory of this install, from a clean submodule checkout of
+# that commit); bin/BWRAP_COMMIT names that commit. A release's `workspace up`
+# runs this bwrap unless --bwrap or $BWRAP_BIN names another one.
 # bin/FORK_COMMIT names the fork commit. The first install of a fork commit
 # also installs that binary as PREFIX/fuse-overlayfs-<fork12>, the clients'
 # FUSE path from any release: it outlives activations and rollbacks (also to
@@ -92,7 +97,40 @@ build_fork() {
     ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
         { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
 }
-cleanup() { [[ -z ${forkbuild:-} ]] || rm -rf -- "$forkbuild"; [[ -z ${stage:-} ]] || "${sudo[@]}" rm -rf "$stage"; }
+# The bubblewrap fork: the commit HEAD records, the same checks as the
+# fuse-overlayfs fork, and a build from that commit only.
+bwrap_record() {
+    bwrap=third_party/bubblewrap
+    bwrap_commit=$(git -C "$src" ls-tree HEAD "$bwrap" | awk '$2 == "commit" {print $3}')
+    [[ -n $bwrap_commit ]] || { say "HEAD $commit records no commit for $bwrap"; exit 1; }
+}
+bwrap_checks() {
+    git -C "$src/$bwrap" cat-file -e "$bwrap_commit^{commit}" 2>/dev/null ||
+        { say "$src/$bwrap lacks commit $bwrap_commit (HEAD's record); run git submodule update --init $bwrap"; exit 1; }
+    [[ $(git -C "$src/$bwrap" rev-parse HEAD) == "$bwrap_commit" ]] ||
+        { say "$src/$bwrap is not at the recorded commit $bwrap_commit (HEAD of the checkout: $(git -C "$src/$bwrap" rev-parse HEAD)); run git submodule update $bwrap"; exit 1; }
+    [[ -z $(git -C "$src/$bwrap" status --porcelain) ]] ||
+        { say "$src/$bwrap has local changes (git -C $src/$bwrap status); the fork is built only from a clean checkout of the recorded commit"; exit 1; }
+}
+# Build bwrap as the invoking user in a fresh private directory
+# ($bwrapbuild); the binary is $bwrapbuild/src/build/bwrap.
+build_bwrap() {
+    cmake=$(command -v cmake) ||
+        { say "no cmake for user $(id -un): $bwrap cannot be built; install cmake"; exit 1; }
+    ninja=$(command -v ninja) ||
+        { say "no ninja for user $(id -un): $bwrap cannot be built; install ninja"; exit 1; }
+    scratchroot=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}
+    mkdir -p "$scratchroot"
+    bwrapbuild=$(mktemp -d "$scratchroot/install-bwrap.XXXXXXXX")
+    chmod 0700 "$bwrapbuild"
+    mkdir "$bwrapbuild/src"
+    git -C "$src/$bwrap" archive "$bwrap_commit" | tar -x -C "$bwrapbuild/src"
+    ( cd "$bwrapbuild/src" && PATH=$(dirname -- "$cmake"):$(dirname -- "$ninja"):$PATH \
+        "$cmake" -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBWRAP_TESTS=OFF && \
+        "$ninja" -C build bwrap ) ||
+        { say "the build of $bwrap $bwrap_commit failed (above)"; exit 1; }
+}
+cleanup() { [[ -z ${forkbuild:-} ]] || rm -rf -- "$forkbuild"; [[ -z ${bwrapbuild:-} ]] || rm -rf -- "$bwrapbuild"; [[ -z ${stage:-} ]] || "${sudo[@]}" rm -rf "$stage"; }
 trap cleanup EXIT
 
 activate="" rollback="" target="" config="" unit=overlayfs-pipeline
@@ -227,6 +265,7 @@ commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
 files=(build-snapshotter workspace)
 fork_record
+bwrap_record
 stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||
     say "working tree has uncommitted changes; installing HEAD $commit without them"
@@ -248,6 +287,8 @@ else
         build_fork
         forkbin=$forkbuild/target/release/fuse-overlayfs
     fi
+    bwrap_checks
+    build_bwrap
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
@@ -274,9 +315,11 @@ else
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$source" "$stage/release/$file"
     done
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
+    "${sudo[@]}" install -m 0555 "${owner[@]}" "$bwrapbuild/src/build/bwrap" "$stage/release/bin/bwrap"
     "${sudo[@]}" sh -c 'cd "$1" && shift && sha256sum -- "$@" > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release" "${files[@]}"
     printf '%s\n' "$fork_commit" | "${sudo[@]}" sh -c 'cat > "$1" && chmod 0444 "$1"' fork-commit "$stage/release/bin/FORK_COMMIT"
-    "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs FORK_COMMIT > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
+    printf '%s\n' "$bwrap_commit" | "${sudo[@]}" sh -c 'cat > "$1" && chmod 0444 "$1"' bwrap-commit "$stage/release/bin/BWRAP_COMMIT"
+    "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs bwrap FORK_COMMIT BWRAP_COMMIT > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"
     # Each installed file is read-only (0444) so a later handover finds no
     # unreadable one in the release left as PREFIX/previous (the caller's

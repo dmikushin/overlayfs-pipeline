@@ -55,7 +55,7 @@ func workspaceRuntimeDir() (string, error) {
 }
 
 // workspaceBwrapBin resolves the bwrap executable: the flag, then $BWRAP_BIN,
-// then PATH.
+// then the bwrap a release ships beside its binaries (bin/bwrap), then PATH.
 func workspaceBwrapBin(flagValue string) string {
 	if flagValue != "" {
 		return flagValue
@@ -63,7 +63,23 @@ func workspaceBwrapBin(flagValue string) string {
 	if v := os.Getenv("BWRAP_BIN"); v != "" {
 		return v
 	}
+	if self, err := os.Executable(); err == nil {
+		if bin, ok := workspaceReleaseBwrap(filepath.Dir(self)); ok {
+			return bin
+		}
+	}
 	return "bwrap"
+}
+
+// workspaceReleaseBwrap is the bwrap a release ships beside its binaries
+// (<dir>/bin/bwrap), when it is there, executable and not a directory.
+func workspaceReleaseBwrap(dir string) (string, bool) {
+	bin := filepath.Join(dir, "bin", "bwrap")
+	info, err := os.Stat(bin)
+	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+		return "", false
+	}
+	return bin, true
 }
 
 // ------------------------------------------------------------------ container file
@@ -276,7 +292,7 @@ func workspaceUpArgs(ctx context.Context, args []string) error {
 	fs.SetOutput(os.Stderr)
 	file := fs.String("f", "", "the container file")
 	name := fs.String("name", "", "the container's name")
-	bwrap := fs.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, else bwrap)")
+	bwrap := fs.String("bwrap", "", "the bwrap executable (default $BWRAP_BIN, then bin/bwrap of the release, else bwrap)")
 	if err := fs.Parse(args); err != nil {
 		return usageError{err}
 	}
