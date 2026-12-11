@@ -271,6 +271,63 @@ def scenario(e):
         check("volume_rm_removes_unreferenced", r.returncode == 0 and "volb" not in listed and "vola" in listed,
               "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-400:], listed))
 
+    # Ruling R2, the paths a client-only run cannot reach: the operator's own
+    # purge, the daemon's refusal of a base another caller still has a folder
+    # on, and a record without an owner. `svc` is the service user, whose
+    # commands run with -config, so it is the operator and has no peer.
+    svc_bin = os.path.join(e.bin, "workspaced")
+
+    def svc(*args, **kw):
+        return e.as_svc(svc_bin, *args, **kw)
+
+    # A base the agent owns, with a folder of the service user on it: the
+    # agent's purge passes its own folder check (it sees none of that uid's)
+    # and the daemon refuses it, naming the other caller's folder.
+    created = e.ws("volume", "create", "volc", os.path.join(e.home, "src-a"), check_rc=False)
+    made = svc("folder", "-config", e.config, "-op", "create", "-project", "volc", "-json", check_rc=False)
+    fid = ""
+    try:
+        fid = json.loads(made.stdout).get("id", "")
+    except ValueError:
+        pass
+    refused = e.ws("volume", "rm", "volc", check_rc=False) if created.returncode == 0 and fid else None
+    listed = e.ws("volume", "ls").stdout
+    check("purge_refused_for_another_callers_folder",
+          refused is not None and refused.returncode != 0 and fid in refused.stderr and "volc" in listed,
+          "create=%r folder_rc=%r folder_out=%r folder_err=%r rc=%r err=%r ls=%r" % (
+              created.returncode, made.returncode, made.stdout[-300:], made.stderr[-500:],
+              refused is not None and refused.returncode,
+              refused is not None and refused.stderr[-500:], listed))
+
+    # The operator purges that base, owner and all, once the folder is gone.
+    released = svc("folder", "-config", e.config, "-op", "release", "-id", fid, check_rc=False) if fid else None
+    purged = svc("down", "-config", e.config, "-project", "volc", "-purge", check_rc=False) if released is not None else None
+    listed = e.ws("volume", "ls").stdout
+    check("operator_purges_owned_base",
+          purged is not None and purged.returncode == 0 and "volc" not in listed,
+          "release=%r purge_rc=%r out=%r err=%r ls=%r" % (released is not None and released.returncode,
+                                                          purged is not None and purged.returncode,
+                                                          purged is not None and purged.stdout[-300:],
+                                                          purged is not None and purged.stderr[-300:], listed))
+
+    # A record from before the owner field: with no owner written, a client's
+    # purge is refused as operator-only, and the operator can still remove it.
+    created = e.ws("volume", "create", "vold", os.path.join(e.home, "src-a"), check_rc=False)
+    record = os.path.join(e.svc, "projects", "vold.json")
+    stripped = e.as_svc("python3", "-c",
+                        "import json, sys\np = sys.argv[1]\nd = json.load(open(p))\nd.pop('owner', None)\n"
+                        "open(p, 'w').write(json.dumps(d) + chr(10))", record, check_rc=False)
+    refused = e.ws("volume", "rm", "vold", check_rc=False) if stripped.returncode == 0 else None
+    listed = e.ws("volume", "ls").stdout
+    ok = refused is not None and refused.returncode != 0 and "no recorded owner" in refused.stderr and "vold" in listed
+    purged = svc("down", "-config", e.config, "-project", "vold", "-purge", check_rc=False) if ok else None
+    listed = e.ws("volume", "ls").stdout
+    check("purge_refused_without_owner",
+          ok and purged is not None and purged.returncode == 0 and "vold" not in listed,
+          "create=%r strip=%r rc=%r err=%r operator=%r ls=%r" % (
+              created.returncode, stripped.returncode, refused is not None and refused.returncode,
+              refused is not None and refused.stderr[-500:], purged is not None and purged.returncode, listed))
+
 
 def shared_cache_demo(e, a):
     """examples/hello-two-volumes/run.sh against this disposable service, as the operator (the
