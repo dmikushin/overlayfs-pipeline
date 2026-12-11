@@ -13,6 +13,8 @@ import (
 
 func (gitFolder) Kind() string { return "git" }
 
+func (gitFolder) AgentGit() bool { return true }
+
 func (gitFolder) Prepare(cfg *Config, r *folderRecord, fov string) error {
 	return gitPrepare(cfg, r, fov)
 }

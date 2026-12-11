@@ -262,7 +262,7 @@ func loadFolder(cfg *Config, id string) (*folderRecord, error) {
 	// release writes one: it is refused, naming its file, rather than read as
 	// a folder without state (ruling R6: no migration; the store starts empty
 	// with this format).
-	if r.Git == nil {
+	if r.Git == nil && (r.Kind == "" || r.Kind == "git") {
 		return nil, fmt.Errorf("folder %s: its record %s predates this release's format (no \"git\" object) and is not migrated; release the folder and create it again", id, folderRecordPath(cfg, id))
 	}
 	return &r, nil
@@ -669,7 +669,11 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	maxUpper, trashMax := p.folderCaps(cfg)
 	// Every folder this release creates is a git folder: its kind and the
 	// kind's part of the record are written here, before anything of it is.
-	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id), Kind: gitFolder{}.Kind(),
+	kind, err := folderKindForBase(p.state.Kind)
+	if err != nil {
+		return err
+	}
+	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id), Kind: kind.Kind(),
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Path,
 		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339), Git: &folderGit{}}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Path))
@@ -1804,8 +1808,15 @@ func folderMountOptionsWith(r *folderRecord, classifier string) string {
 // (shadowHeadRef). The classifier never reads the root `.git` the client
 // writes. Before the first shadow the ref is absent: every entry is precious.
 func folderClassifierOptions(r *folderRecord) string {
-	if r.Git.Repo == "" {
-		return ",git_refs=HEAD"
+	if r.Git == nil || r.Git.Repo == "" {
+		// No repository: the classifier must not read the tree as git's, or an
+		// entry below a `.git` the client planted in its upper looks tracked and
+		// is evicted from the trash (ruling R4; the fork's matrix, pinned by
+		// TestTrashClassifierClasses: without a git_dir every entry is in-git, a
+		// nonexistent git_dir makes it precious). The path is inside the store,
+		// which the service owns alone, so the client cannot create a repository
+		// there to flip the classification back.
+		return ",git_dir=" + filepath.Join(r.Store, "no-git") + ",git_refs=HEAD"
 	}
 	return ",git_dir=" + r.shadowRepo() + ",git_refs=" + shadowHeadRef + r.ID
 }

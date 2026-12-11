@@ -331,7 +331,14 @@ func agentTranslate(cfg *Config, r *folderRecord, request string, argv []string,
 	if !slices.Contains(agentChannelOps, op) {
 		return nil, nil, agentRefusal(id, "%q is not allowed (allowed: %s); the control socket is not reachable from a folder", clipClient(op), strings.Join(agentChannelOps, " "))
 	}
-	if r.Git.Repo == "" {
+	k, err := folderKindOf(r)
+	if err != nil {
+		return nil, nil, agentRefusal(id, "%v", err)
+	}
+	if !k.AgentGit() && slices.Contains([]string{"explain", "sync"}, op) {
+		return nil, nil, agentRefusal(id, "%q needs a repository, and this folder is a %s folder: its base is not one (status, ls and undelete do not)", clipClient(op), k.Kind())
+	}
+	if k.AgentGit() && (r.Git == nil || r.Git.Repo == "") {
 		return nil, nil, agentRefusal(id, "the folder has no repository of its own")
 	}
 	if len(tips) > maxAgentTips {

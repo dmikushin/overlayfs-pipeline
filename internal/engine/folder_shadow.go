@@ -146,6 +146,12 @@ func folderStamp(r *folderRecord) int64 {
 		})
 	}
 	walk(r.upper())
+	if r.Git == nil || r.Git.Repo == "" {
+		// A folder without a repository (the overlay kind): its work is its
+		// upper and nothing else; the git paths below belong to a repository it
+		// does not have.
+		return newest
+	}
 	for _, name := range []string{"HEAD", "index", "packed-refs"} {
 		note(filepath.Join(r.Git.Repo, name))
 	}

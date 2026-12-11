@@ -293,7 +293,12 @@ func TestFolderKindOf(t *testing.T) {
 			t.Fatalf("kind %q: %v %v", kind, k, err)
 		}
 	}
-	if _, err := folderKindOf(&folderRecord{ID: "f", Kind: "overlay"}); err == nil || !strings.Contains(err.Error(), `"overlay"`) {
+	// O2: the overlay kind exists; a kind this release does not know is still
+	// refused by name.
+	if k, err := folderKindOf(&folderRecord{ID: "f", Kind: "overlay"}); err != nil || k.Kind() != "overlay" {
+		t.Fatalf("kind overlay: %v %v", k, err)
+	}
+	if _, err := folderKindOf(&folderRecord{ID: "f", Kind: "nonsense"}); err == nil || !strings.Contains(err.Error(), `"nonsense"`) {
 		t.Fatalf("an unknown kind: %v", err)
 	}
 	k, p, err := baseKindOf(&Config{Projects: t.TempDir()}, "absent")
@@ -302,16 +307,16 @@ func TestFolderKindOf(t *testing.T) {
 	}
 }
 
-// TestFolderMountOptionsNoRepository pins what the mount options of a folder
-// whose record names no repository say TODAY: no git_dir=, git_refs=HEAD, so
-// the fork's classifier falls back to the root .git of the merged view (the
-// red-team finding CL; ruling R4 moves the fix to the overlay kind). The
-// test keeps that state visible rather than pretending the fix is in.
+// TestFolderMountOptionsNoRepository: a folder whose record names no
+// repository (the overlay kind, OVERLAY-DESIGN O2) asks the fork's classifier
+// for a nonexistent, service-owned git_dir -- the red-team finding CL, ruling
+// R4. Without one the classifier reads the whole upper as git's and a `.git`
+// the client plants there makes its entries look tracked and evictable.
 func TestFolderMountOptionsNoRepository(t *testing.T) {
-	r := &folderRecord{ID: "f", Git: &folderGit{}}
-	opts := folderMountOptionsWith(r, gitFolder{}.ClassifierOptions(r))
-	if !strings.HasSuffix(opts, ",git_refs=HEAD") || strings.Contains(opts, ",git_dir=") {
-		t.Fatalf("options %q: want no git_dir= and git_refs=HEAD until the overlay kind fixes the classifier", opts)
+	r := &folderRecord{ID: "f", Store: filepath.Join(t.TempDir(), "store"), Git: &folderGit{}}
+	opts := folderMountOptionsWith(r, overlayFolder{}.ClassifierOptions(r))
+	if !strings.HasSuffix(opts, ",git_refs=HEAD") || !strings.Contains(opts, ",git_dir="+filepath.Join(r.Store, "no-git")) {
+		t.Fatalf("options %q: want git_dir=%s and git_refs=HEAD", opts, filepath.Join(r.Store, "no-git"))
 	}
 }
 
@@ -323,7 +328,7 @@ func TestFolderCreateWritesTheKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`Kind: gitFolder\{\}\.Kind\(\)[^}]*Git: &folderGit\{\}`).MatchString(string(src)) {
+	if !regexp.MustCompile(`Kind: kind\.Kind\(\)[^}]*Git: &folderGit\{\}`).MatchString(string(src)) {
 		t.Fatal("folderCreate's record does not set both the kind and the git part")
 	}
 	b, err := json.Marshal(&folderRecord{ID: "f", Kind: gitFolder{}.Kind(), Git: &folderGit{}})

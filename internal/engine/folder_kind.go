@@ -28,6 +28,10 @@ type folderKind interface {
 	// Clean reports whether the folder's state holds no work that the runtime
 	// could not be rebuilt from, and says why when it does.
 	Clean(ctx context.Context, cfg *Config, r *folderRecord) (bool, string, error)
+	// AgentGit reports whether the agent's requests have a repository of this
+	// folder's to run git on (explain, sync): the git kind does, the overlay
+	// kind does not.
+	AgentGit() bool
 }
 
 // gitFolder is the only implementation (git_folder.go).
@@ -39,6 +43,20 @@ func folderKindOf(r *folderRecord) (folderKind, error) {
 	switch r.Kind {
 	case "", "git":
 		return gitFolder{}, nil
+	case "overlay":
+		return overlayFolder{}, nil
 	}
-	return nil, fmt.Errorf("folder %s: its record names kind %q, and this release knows only \"git\"", r.ID, clipClient(r.Kind))
+	return nil, fmt.Errorf("folder %s: its record names kind %q, and this release knows only \"git\" and \"overlay\"", r.ID, clipClient(r.Kind))
+}
+
+// folderKindForBase is the kind a new folder of a base of KIND gets. A base's
+// kind is the project record's (base_kind.go); the folder's is the kind's own
+// name, so a base kind without a folder kind is refused here rather than
+// recorded and found later.
+func folderKindForBase(kind string) (folderKind, error) {
+	k, err := folderKindOf(&folderRecord{Kind: kind})
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
 }
