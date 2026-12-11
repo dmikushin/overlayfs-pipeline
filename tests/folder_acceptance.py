@@ -32,6 +32,10 @@ import time
 # host never share units or /run/<svc>* (each teardown stops every <svc>-folder* unit).
 SVC = os.environ.get("FOLDER_SVC", "overlayfs-pipeline-exp")
 AGENT = SVC + "-agent"
+# FOLDER_UNIT_TAG names this run's daemon unit (<svc>-acc-daemon-<tag>.service,...): two harnesses on one pair of
+# users (the kill-point drivers of integration_test.py in parallel lanes) then claim distinct units, not one name
+# that systemd refuses to a second run ("was already loaded or has a fragment file").
+UNIT_TAG = os.environ.get("FOLDER_UNIT_TAG", "")
 RUN = "/run/" + SVC
 
 results = []
@@ -71,7 +75,7 @@ class Env:
         self.config = os.path.join(self.svc, "config.json")
         self.bp = os.path.join(self.X, "bp")
         self.path = os.path.join(self.bp, "proj")  # the project file's path
-        self.daemon_unit = SVC + "-acc-daemon.service"
+        self.daemon_unit = SVC + "-acc-daemon" + ("-" + UNIT_TAG if UNIT_TAG else "") + ".service"
         self.xdg = "/run/user/%d" % self.svc_uid
 
     def root(self, *cmd, **kw):

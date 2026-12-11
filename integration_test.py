@@ -2769,8 +2769,11 @@ def folder_kill_driver(tmp, family, points, script, only, prefix, root):
         # Absolute: the release tree holds workspaced and workspace, not bs, so a target of
         # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
         (tree / 'bs').symlink_to(binary)
+    # This run's unit names, distinct from a parallel lane's over the same users ($FOLDER_UNIT_TAG, folder_acceptance).
+    env = dict(os.environ, FOLDER_UNIT_TAG=f'{os.getpid()}-{time.monotonic_ns()}')
     r = subprocess.run([sys.executable, str(HERE / 'tests' / script), '--tree', str(tree), '--fuse', fuse,
-                        '--bwrap', bwrap, '--only', only, '--root', os.environ.get('FOLDER_ROOT', root)], capture_output=True, text=True)
+                        '--bwrap', bwrap, '--only', only, '--root', os.environ.get('FOLDER_ROOT', root)],
+                       capture_output=True, text=True, env=env)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
     missing = [p for p in points if prefix + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
