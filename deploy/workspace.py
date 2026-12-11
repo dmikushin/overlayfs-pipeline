@@ -142,7 +142,7 @@ BWRAP_MODULE_NAMES = ("bwrap", "_bwrap")
 
 
 
-def import_bwrap(path, debug=False):
+def import_bwrap(path):
     """The bubblewrap Python module from PATH, under either of its names: `bwrap` (the package of
     the current build, bwrap/__init__.py + bwrap/_bwrap.so, or an older flat bwrap.so) or `_bwrap`
     (the bare extension of the current build, _bwrap.so, as installed flat beside libbwrap.so.0)."""
@@ -155,14 +155,12 @@ def import_bwrap(path, debug=False):
             if e.name != name:
                 raise
             continue
-        if debug:
-            print("workspace: imported the bubblewrap module as %s from %s" % (name, getattr(mod, "__file__", "?")), file=sys.stderr)
         return mod
     raise SystemExit("workspace: no bubblewrap Python module named %s in %s (--bwrap-python / BWRAP_PYTHON)"
                      % (" or ".join(BWRAP_MODULE_NAMES), path))
 
 
-def run_sandbox(bwrap, command, opts, gate=None, *, config=None):
+def run_sandbox(bwrap, config):
     """Spawn the sandbox and wait for it; the caller gives the lease up. A stop signal terminates
     the sandbox's supervisor (the PID namespace takes everything inside with it) and waits for it,
     so the sandbox is gone when the launcher exits; the exit status is then 128 + the signal."""
@@ -177,9 +175,7 @@ def run_sandbox(bwrap, command, opts, gate=None, *, config=None):
     old = {s: signal.signal(s, stop) for s in STOP_SIGNALS}
     old[signal.SIGINT] = signal.signal(signal.SIGINT, lambda *_: None)
     try:
-        sb = bwrap.spawn_config(config) if config is not None else bwrap.spawn(command, opts)
-        if gate is not None:
-            gate.open()
+        sb = bwrap.spawn_config(config)
         if stopped:
             sb.terminate()
         # The wait runs in a thread so the main thread stays in Python code that a signal handler
@@ -334,11 +330,8 @@ def user_env():
     return env
 
 
-def systemctl(*args, check=False):
-    p = subprocess.run(["systemctl", "--user"] + list(args), capture_output=True, text=True, env=user_env())
-    if check and p.returncode != 0:
-        die("systemctl --user %s failed (exit %d): %s" % (" ".join(args), p.returncode, p.stderr.strip()))
-    return p
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, env=user_env())
 
 
 def unit_show(unit):
@@ -696,7 +689,7 @@ def cmd_bridge(o):
                     f.write("%d\n" % os.getpid())
                 return sb
 
-        status = run_sandbox(Ready(), None, None, config=spec)
+        status = run_sandbox(Ready(), spec)
         print("workspace bridge %s: sandbox exited with status %d" % (o.name, status), file=sys.stderr)
         return status
     finally:
