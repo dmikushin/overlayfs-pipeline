@@ -20,11 +20,13 @@ at the recorded commit (install.sh needs it), like a developer checkout. A
 scenario whose output carries a setup-failure signature (SETUP_SIGNATURES: a
 missing commit, binary, toolchain...) proves nothing about the mutated
 mechanism: the mutant is reported ERROR, never HOLDS, and the run stops (no
-further mutant starts) and exits 2. A scenario name the tree's integration_test.py
-no longer defines runs nothing there (it exits 0 with total=0) and is ERROR by the
-same rule, so a name a rewrite dropped cannot pass for a witness. The no-op mutant
-NOOP_CONTROL (a change that alters nothing) always runs too: it must be NOT SHOWN;
-if it HOLDS, the scenarios fail for a reason of the runner's, and the run exits 2.
+further mutant starts) and exits 2. A witness the tree no longer has runs nothing and
+exits 0, and is ERROR by the same rule, so a dropped name cannot pass for a witness:
+a scenario name integration_test.py does not define (its summary says total=0) and a
+go:TestName cmd/workspace does not define (go test says no tests to run). The no-op
+mutant NOOP_CONTROL (a change that alters nothing) always runs too: it must be
+NOT SHOWN; if it HOLDS, the scenarios fail for a reason of the runner's, and the run
+exits 2.
 
 Nothing runs at import (a tool that loads this module starts no mutant, no
 build and no mount); --list names every mutant without running one.
@@ -263,6 +265,9 @@ SCENARIO_SETUP_SIGNATURES = (
 # manifest, not a witness (74cd3ca removed the handover_activation scenario and left it named here). Only
 # integration_test.py prints this line; no go: test does (grep 'total=' cmd/workspace/*_test.go is empty).
 NO_SCENARIO = 'total=0 passed=0 failed=0'
+# The same silent pass for a go: witness: `bs.test -test.run ^Name$` with no such test prints this line and exits
+# 0. Only the Go test binary of the package prints it.
+NO_TEST = 'testing: warning: no tests to run'
 
 # The self-check: a mutant that changes nothing, over scenarios that use install.sh and a Go test.
 NOOP_CONTROL = 'noop_control'
@@ -393,6 +398,10 @@ def run(name, work, src, binary_dir):
                 STOP.set()
                 return name, 'ERROR', (f'setup: {scenario} names no scenario of this tree\'s integration_test.py '
                                        f'(the harness reported {NO_SCENARIO!r}); it cannot judge {name} (log {log})')
+            if NO_TEST in text:
+                STOP.set()
+                return name, 'ERROR', (f'setup: {scenario} names no test of the mutated tree (the test binary '
+                                       f'reported {NO_TEST!r}); it cannot judge {name} (log {log})')
             if r.returncode:
                 hit = next((sig for sig in SETUP_SIGNATURES + (() if scenario.startswith('go:') else SCENARIO_SETUP_SIGNATURES) if re.search(sig, text)), None)
                 if hit:
