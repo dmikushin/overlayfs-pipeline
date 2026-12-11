@@ -62,9 +62,10 @@ MUTANTS = {
     'no_max_clients': ('daemon.go', 'func (a *admission) connect(uid uint32) (func(), string) {\n', 'func (a *admission) connect(uid uint32) (func(), string) {\n\treturn func() {}, ""\n',
                        ['review_r6_request_limits']),
     'descriptor_cap_per_message': ('daemon.go', '\t\tif len(files) > maxDescriptors {', '\t\tif false {', ['review_s3_descriptor_fragments']),
-    # The reply's write deadline: onlyNames (sweep roots) quotes client text unclipped, so a 60 KB request earns a
-    # ~360 KB refusal, beyond the 212992-byte send buffer; a client that never reads held its handler and slot
-    # until it closed (slice replydeadline measured it on a live daemon). The deadline line is the one in handle's reply.
+    # The reply's write deadline: a reply beyond the 212992-byte send buffer to a client that never reads held its
+    # handler and slot until it closed (slice replydeadline measured it on a live daemon, through a sweep root
+    # onlyNames then quoted unclipped). TestUnreadOversizedReply now sends a 400 KB start-gate refusal. The deadline
+    # line is the one in handle's reply.
     'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n\t\t_, _ = conn.Write(append(data, \'\\n\'))\n\t}\n\t// An idle',
                                 '\t\t_, _ = conn.Write(append(data, \'\\n\'))\n\t}\n\t// An idle', ['go:TestUnreadOversizedReply']),
     'no_ctrunc_check': ('daemon.go', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 {', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 && false {',

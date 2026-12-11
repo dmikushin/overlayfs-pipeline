@@ -84,7 +84,7 @@ func onlyNames(kind string, min, max int) func([]string) error {
 		}
 		for _, arg := range args {
 			if !snapshotName.MatchString(arg) {
-				return fmt.Errorf("%s %q must match %s", kind, arg, snapshotName)
+				return fmt.Errorf("%s %q must match %s", kind, clipClient(arg), snapshotName)
 			}
 		}
 		return nil
@@ -1097,7 +1097,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 	request := newID()[:12]
 	log := logger.With("peer_uid", cred.Uid, "peer_pid", cred.Pid, "peer_cmdline", cmdline, "request", request, "daemon_pid", os.Getpid())
 	// Written within a deadline, so a client that never reads its reply
-	// (which may quote the client's own oversized request) cannot hold this
+	// (a reply may exceed the socket send buffer) cannot hold this
 	// handler and its slot.
 	var req controlRequest
 	reply := func(r controlReply) {
