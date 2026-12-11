@@ -1904,6 +1904,9 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 }
 
 func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string) error {
+	if mode == "rechain" || mode == "materialize" {
+		return runRechainGo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
+	}
 	return runRechainScriptTo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
 }
 
