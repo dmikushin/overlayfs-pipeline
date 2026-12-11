@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -320,16 +319,21 @@ func TestFolderMountOptionsNoRepository(t *testing.T) {
 	}
 }
 
-// TestFolderCreateWritesTheKind: every folder this release creates is a git
-// folder, and its record carries the kind and the git part from the start (a
-// record without them is refused when read, folder.go:loadFolder).
+// TestFolderCreateWritesTheKind: a folder's record carries its base kind's kind
+// from the start, and a git folder also carries the git part (a git record
+// without it is refused when read, folder.go:loadFolder; an overlay folder has
+// no git part by definition, OVERLAY-DESIGN O2). Read from the source, as this
+// test did before: the two facts are the literal the create writes.
 func TestFolderCreateWritesTheKind(t *testing.T) {
 	src, err := os.ReadFile("folder.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`Kind: kind\.Kind\(\)[^}]*Git: &folderGit\{\}`).MatchString(string(src)) {
-		t.Fatal("folderCreate's record does not set both the kind and the git part")
+	if !strings.Contains(string(src), "Kind: kind.Kind()") {
+		t.Fatal("folderCreate's record does not take its kind from the base's kind")
+	}
+	if !strings.Contains(string(src), "r.Git = &folderGit{}") {
+		t.Fatal("folderCreate does not give a git folder its git part")
 	}
 	b, err := json.Marshal(&folderRecord{ID: "f", Kind: gitFolder{}.Kind(), Git: &folderGit{}})
 	if err != nil {
