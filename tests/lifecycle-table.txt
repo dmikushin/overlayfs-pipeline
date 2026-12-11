@@ -60,6 +60,9 @@
 # serviceRequest's reply and stderr files are O_TMPFILE in TMPDIR (no name, no row: uppers/.reply-* and .stderr-* are no
 # longer created), and the aside root of unregistered git registrations gets its rows unregistered/* (owner and reclaim
 # unregisterWorktree; b6adopt pictures that root as `unregistered`).
+# Slice adoptrollback (~/scratch/overlayfs-pipeline/adoptrollback/REPORT.md, unsigned), from review signed-lists7 (NOT
+# signed: a settle that rolled back after a kill at worktree-adopt-unregistered left the aside entry): settleWorktreeAdopt's
+# rollback branch now runs unregisterWorktree before it removes the journal, so the row unregistered/* holds on both branches.
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
@@ -247,7 +250,7 @@ run-folders/*/agent.sock	folder_agent.go:listenAgent (the agent channel)	while t
 uppers/*.adopting.json	folder_adopt_worktree.go:adoptWorktreeLocked (writeJSONAtomic)	one adopt	removed last by folder_adopt_worktree.go:finishWorktreeAdopt or settleWorktreeAdopt (rerun by the next adopt-worktree or --settle)
 uppers/.adopt-*	folder_adopt_worktree.go:adoptWorktreeLocked (workDir: state.tar, upper.tar)	one adopt	folder_adopt_worktree.go:finishWorktreeAdopt and settleWorktreeAdopt (os.RemoveAll)
 uppers/.adopt-*/**	folder_adopt_worktree.go:writeAdoptGitState, writeUpperTar	with its directory	with it
-unregistered/*	folder_adopt_worktree.go:unregisterWorktree (os.Rename of the old worktree's git registration <common>/worktrees/<id> to <common>/overlayfs-pipeline-unregistered/<id>-<ns>; root unregistered = that directory of the agent repository)	one adopt	folder_adopt_worktree.go:unregisterWorktree removes the whole directory right after the rename; a kill in between leaves <uppers>/<name>.adopting.json, so the next adopt-worktree or --settle reruns finishWorktreeAdopt -> unregisterWorktree, which removes it even when the registration is gone already (kill point worktree-adopt-unregistered)
+unregistered/*	folder_adopt_worktree.go:unregisterWorktree (os.Rename of the old worktree's git registration <common>/worktrees/<id> to <common>/overlayfs-pipeline-unregistered/<id>-<ns>; root unregistered = that directory of the agent repository)	one adopt	folder_adopt_worktree.go:unregisterWorktree removes the whole directory right after the rename; a kill in between leaves <uppers>/<name>.adopting.json, so the next adopt-worktree or --settle reruns settleWorktreeAdopt, which reaches unregisterWorktree on both of its branches (finished: finishWorktreeAdopt -> unregisterWorktree; rolled back: unregisterWorktree before the journal is removed, the journal kept if that fails) and removes the whole directory even when the registration is gone already (kill point worktree-adopt-unregistered)
 unregistered/*/**	folder_adopt_worktree.go:unregisterWorktree (the registration's files, moved whole)	with its directory	with it
 uppers/.adopted	folder_adopt_worktree.go:finishWorktreeAdopt (adoptedRoot)	until its owner deletes it	never (directory)
 uppers/.adopted/*.json	folder_adopt_worktree.go:finishWorktreeAdopt (writeJSONAtomic: the marker naming the folder, the parked path and the worktree)	until its owner deletes it	not reclaimed by the engine: it names where the old worktree's work was parked (bounded: one per adopted name)

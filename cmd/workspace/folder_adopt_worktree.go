@@ -457,7 +457,7 @@ func folderAdoptStateOf(ctx context.Context, w *adoptWorktree, id string) (*adop
 
 func adoptWorktreeLocked(ctx context.Context, w *adoptWorktree, id string, branches []string) (map[string]any, error) {
 	if st := fuseMountState(w.path); st != "mounted" {
-		return nil, refusal{fmt.Errorf("folder adopt-worktree: %s is not mounted (%s): `worktree recover %s` first, so its state can be read", w.path, st, w.name)}
+		return nil, refusal{fmt.Errorf("folder adopt-worktree: %s is not mounted (%s), and its git state is read through that mount; nothing was adopted. This release has no command that mounts an old-mode worktree again (the worktree mode was removed): the files it changed are kept in its upper %s; copy them into a checkout of the repository with `rsync -a --no-devices %s/ DEST/` (the skipped devices are overlay whiteouts, i.e. deletions), then commit or create a folder from there", w.path, st, w.upper(), w.upper())}
 	}
 	admin, err := worktreeAdminDir(w)
 	if err != nil {
@@ -601,6 +601,14 @@ func settleWorktreeAdopt(ctx context.Context, w *adoptWorktree, j *adoptJournal)
 	}
 	if err := os.RemoveAll(w.workDir()); err != nil {
 		return "", err
+	}
+	// A kill at worktree-adopt-unregistered left this adopt's git registration
+	// in the aside root, and the folder it was meant for is gone (released)
+	// or another's: the journal is the only record that sends a run here, so
+	// the aside root is emptied before the journal goes (slice adoptrollback).
+	// If that fails the journal stays and the next --settle retries it.
+	if err := unregisterWorktree(w, ""); err != nil {
+		return "", fmt.Errorf("rollback of the adopt of %s: %w; the journal %s stays, run `folder adopt-worktree --settle %s` again", w.name, err, w.journal(), w.path)
 	}
 	if err := os.Remove(w.journal()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
