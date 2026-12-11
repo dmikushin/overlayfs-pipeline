@@ -49,9 +49,9 @@ const (
 
 // clientCommands are the commands a client may ask the daemon to run; each
 // request is a typed operation checked field by field against its schema
-// before anything runs. Operator-only (sudo -u the service user, with
-// -config): serve, init, run, pin, restore, remove, archive, pause,
-// resume, root NAME SNAPSHOT and sweep -apply/-everything.
+// (requestSchemas below) before anything runs. Operator-only (sudo -u the
+// service user, with -config): serve, init, run, pin, restore, remove,
+// archive, pause, resume, root NAME SNAPSHOT and sweep -apply/-everything.
 var clientCommands = []string{"up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "folder"}
 
 var (
@@ -63,12 +63,9 @@ var (
 type requestSchema struct {
 	bools  []string                  // flags without a value
 	values map[string]*regexp.Regexp // flags with a value, and the value's pattern
-	// check: rules across the parsed flag values (VALS) beyond their patterns.
-	check func(vals map[string]string, seen map[string]bool) error
-	needs []string // flags that must be present
+	needs  []string                  // flags that must be present
 	// positional checks the arguments after the flags; nil allows none.
 	positional func([]string) error
-	command    bool  // "--" and a command follow the flags (exec)
 	extra      []int // allowed numbers of descriptors after stdin, stdout and stderr (none: 0)
 	// requires: a flag present needs these flags too.
 	requires map[string][]string
@@ -126,7 +123,7 @@ var requestSchemas = map[string]requestSchema{
 		"id": folderID, "base": oidPattern, "objects-fd": fdPattern, "upper-fd": regexp.MustCompile(`^4$`),
 		"pid": regexp.MustCompile(`^[1-9][0-9]{0,9}$`), "label": regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)}, needs: []string{"op"}, extra: []int{0, 1, 2},
 		requires: map[string][]string{"upper-fd": {"objects-fd"}},
-		fdFlags: []string{"objects-fd", "upper-fd"}, positional: folderPaths},
+		fdFlags:  []string{"objects-fd", "upper-fd"}, positional: folderPaths},
 }
 
 // checkRequest validates a client request against its schema.
@@ -141,27 +138,23 @@ func checkRequest(argv []string, extra int) error {
 	if allowed := append([]int{}, schema.extra...); !slices.Contains(allowed, extra) && !(len(allowed) == 0 && extra == 0) {
 		return fmt.Errorf("%s through the control socket takes %v descriptors after stdio, got %d (not allowed)", argv[0], allowed, extra)
 	}
-	seen, vals := map[string]bool{}, map[string]string{}
+	seen := map[string]bool{}
 	args := argv[1:]
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		arg := args[0]
 		args = args[1:]
-		if arg == "--" {
-			if !schema.command || len(args) == 0 {
-				return fmt.Errorf("%s: \"--\" is not allowed here through the control socket", argv[0])
-			}
-			args = nil
-			seen["--"] = true
-			break
-		}
 		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		if name == "" {
+			// "--": every request is checked against its command, none takes
+			// a command of its own.
+			return fmt.Errorf("%s: \"--\" is not allowed here through the control socket", argv[0])
+		}
 		switch pattern, isValue := schema.values[name]; {
 		case slices.Contains(schema.bools, name):
 		case isValue:
 			if len(args) == 0 || !pattern.MatchString(args[0]) {
 				return fmt.Errorf("%s: -%s needs a value matching %s (not allowed otherwise)", argv[0], name, pattern)
 			}
-			vals[name] = args[0]
 			args = args[1:]
 		default:
 			return fmt.Errorf("%s: flag %q is not allowed through the control socket", argv[0], clipClient(arg))
@@ -183,11 +176,6 @@ func checkRequest(argv []string, extra int) error {
 			}
 		}
 	}
-	if schema.check != nil {
-		if err := schema.check(vals, seen); err != nil {
-			return fmt.Errorf("%s: %w", argv[0], err)
-		}
-	}
 	if schema.fdFlags != nil {
 		n := 0
 		for _, name := range schema.fdFlags {
@@ -198,12 +186,6 @@ func checkRequest(argv []string, extra int) error {
 		if n != extra {
 			return fmt.Errorf("%s: %d descriptors sent for %d descriptor flags (not allowed)", argv[0], extra, n)
 		}
-	}
-	if schema.command {
-		if !seen["--"] {
-			return fmt.Errorf("%s requires -- COMMAND (not allowed without it)", argv[0])
-		}
-		return nil
 	}
 	if schema.positional == nil {
 		if len(args) != 0 {
