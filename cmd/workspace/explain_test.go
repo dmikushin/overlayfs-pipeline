@@ -139,22 +139,50 @@ func TestPruneTranscripts(t *testing.T) {
 	}
 }
 
-// dedentArgv replaces in the notes of explain (the cause, a snapshot's log)
-// the free text of an exec request written by an earlier release: its
-// positionals, its command's included (negative control x4_raw_text_redaction
-// ran on explain_redaction_and_history, which went with 74cd3ca; an audit log
-// of an earlier release still holds exec records explain reads). Identifier
-// fields are never rewritten, and a current request's argv is never the
-// subject (none of its arguments is free text).
+// hideSecrets hides an exec request logged by an earlier release in the
+// free-text fields (msg, error, cause, ...) of its records: logs and explain
+// of it show no secret (negative control x4_raw_text_redaction ran on
+// explain_redaction_and_history, which went with 74cd3ca; an audit log of an
+// earlier release still holds exec records explain reads). Identifier fields
+// are never rewritten.
 func TestExplainDedentsOldExecText(t *testing.T) {
-	recs := records(t,
-		`{"msg":"client request started","op":"daemon","argv":["exec","-project","p","--","sh","-c","echo s3cret"]}`,
-		`{"msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","op":"run","project":"echo s3cret","cause":"echo s3cret","snapshot":"p.1.git-x"}`)
-	hide := dedentArgv(requestArgv(recs, nil))
-	if !strings.Contains(hide.Replace(`last line: echo s3cret`), "<arg>") {
-		t.Fatal("the notes are not dedented")
+	const id = "0123456789ab"
+	const secret = "echo s3cret"
+	// An earlier release recorded the full command line inline (no argv file)
+	// and quoted its command in free text.
+	dir := t.TempDir()
+	cfg := &Config{LogFile: filepath.Join(dir, "audit.jsonl"), LogKeep: 1}
+	lines := []string{
+		fmt.Sprintf(`{"time":"t1","request":%q,"msg":"client request started","op":"daemon","argv":["exec","-project","p","--","sh","-c",%q]}`, id, secret),
+		fmt.Sprintf(`{"time":"t2","request":%q,"op":"run","level":"ERROR","msg":"failed: %s","error":"exit 1 after %s","cause":"%s","project":"q","snapshot":"p.1.git-x"}`, id, secret, secret, secret),
+		fmt.Sprintf(`{"time":"t3","request":%q,"msg":"client request finished","op":"daemon","exit":1}`, id),
 	}
-	if got := hide.Replace("p.1.git-x"); got != "p.1.git-x" {
-		t.Fatalf("identifier rewritten: %q", got)
+	var entries []string
+	for _, line := range lines {
+		var r auditRecord
+		if err := json.Unmarshal([]byte(line), &r.fields); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(r.fields)
+		entries = append(entries, string(data))
+	}
+	if err := os.WriteFile(cfg.LogFile, []byte(strings.Join(entries, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// logs shows the records' free text masked and their identifiers intact.
+	logged, err := captureClient(t, func() error { return logsOfRequest(cfg, id, false) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logged, secret) || !strings.Contains(logged, `"error":"exit 1 after \u003carg\u003e"`) || !strings.Contains(logged, `"project":"q"`) || !strings.Contains(logged, `"snapshot":"p.1.git-x"`) {
+		t.Fatalf("logs:\n%s", logged)
+	}
+	// explain shows the cause masked.
+	explained, err := captureClient(t, func() error { return explain(cfg, []string{id}, false) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(explained, secret) || !strings.Contains(explained, "cause       failed: <arg>") {
+		t.Fatalf("explain:\n%s", explained)
 	}
 }

@@ -173,7 +173,7 @@ MUTANTS = {
     'e5b_gone_phase_dropped': ('explain.go', '		if s.phase != "" {\n			s.outcome += " during " + s.phase\n		}\n', '', ['go:TestSummarizeClientGone']),
     # Third review of slice explain (owner's ruling A): no argv in the readable log, targets checked, decoded redaction.
     'x2_argv_inline': ('argv.go', '			return slog.Attr{Key: a.Key, Value: redactedArgv(list, ref, a.Key == "argv")}', '			return a', ['go:TestRedactingHandler']),
-    'x4_raw_text_redaction': ('explain.go', '		redactFreeText(r.fields, hide)\n', '		_, _ = r, hide\n', ['go:TestHideSecretsFreeText']),
+    'x4_raw_text_redaction': ('explain.go', '		redactFreeText(r.fields, hide)\n', '		_, _ = r, hide\n', ['go:TestExplainDedentsOldExecText']),
     'x5_utf8_cut_by_bytes': ('argv.go', '	for n > 0 && !utf8.RuneStart(s[n]) {', '	for n > 0 && false && !utf8.RuneStart(s[n]) {', ['go:TestCommandRedaction']),
     'x3b_handler_all_fields': ('argv.go', 'h.hide != nil && freeText[a.Key] && ', 'h.hide != nil && ', ['go:TestRedactingHandler']),
     # R4/I5: journal-points is the export of the kill hooks in the source; R1 counts effective calls.

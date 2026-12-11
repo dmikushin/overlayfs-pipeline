@@ -236,6 +236,44 @@ func shownCommand(words []string, obj map[string]any, full bool) string {
 	return fmt.Sprintf("%s (%v arguments; -full-argv shows them)", out, obj["args"])
 }
 
+// freeText names the record fields that carry free text (messages, errors,
+// a cause): the only fields the read-time redaction of a record touches. The
+// engine's own fields (component, op, project, snapshot, ...) are identifiers
+// and never rewritten, so an argument equal to one of their words cannot
+// mangle them.
+var freeText = map[string]bool{"msg": true, "error": true, "line": true, "verify_last_line": true, "after": true, "reason": true, "cause": true}
+
+// redactFreeText replaces the secrets of an old exec command line in the
+// free-text fields of a request's decoded record (decoded: an argument with
+// a quote is stored escaped and would never match in the raw line).
+func redactFreeText(fields map[string]any, hide *strings.Replacer) {
+	for k, v := range fields {
+		if freeText[k] {
+			fields[k] = redactValue(v, hide)
+		}
+	}
+}
+
+// redactValue replaces every secret in a decoded JSON value: in its strings,
+// or in the free-text fields when it is an object.
+func redactValue(v any, hide *strings.Replacer) any {
+	switch v := v.(type) {
+	case string:
+		return hide.Replace(v)
+	case []any:
+		for i := range v {
+			v[i] = redactValue(v[i], hide)
+		}
+	case map[string]any:
+		for k := range v {
+			if freeText[k] {
+				v[k] = redactValue(v[k], hide)
+			}
+		}
+	}
+	return v
+}
+
 // engineLogLine reports a line of the engine's own text log (slog text
 // format): its other fields are identifiers, not free text.
 func engineLogLine(line string) bool {
