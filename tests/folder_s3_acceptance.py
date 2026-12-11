@@ -595,7 +595,7 @@ def main():
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
-    a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
+    a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc-%d" % os.getpid())  # per run, never shared
     a.add_argument("--only", choices=("main", "kill", "submodule", "removekill", "joblock", "jobterm", "lockname"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")

@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from folder_mutants import tree, verdict  # noqa: E402
 
-WORK = os.environ.get("FOLDER_S3_MUTANTS_WORK", "/dev/shm/slice-folder-s3/mutants")
+WORK = os.environ.get("FOLDER_S3_MUTANTS_WORK", "/dev/shm/slice-folder-s3/mutants-%d" % os.getpid())  # per run
 MAIN = ["folder_s3_acceptance.py", "--only", "main"]
 KILL = ["folder_s3_acceptance.py", "--only", "kill"]
 SUBMODULE = ["folder_s3_acceptance.py", "--only", "submodule"]

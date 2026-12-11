@@ -376,7 +376,7 @@ def main():
     a.add_argument("--fuse")
     a.add_argument("--bwrap")
     a.add_argument("--bwrap-package")
-    a.add_argument("--root", default="/dev/shm/slice-folder-s6/acc")
+    a.add_argument("--root", default="/dev/shm/slice-folder-s6/acc-%d" % os.getpid())  # per run, never shared
     a.add_argument("--only", choices=("unit", "main"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")

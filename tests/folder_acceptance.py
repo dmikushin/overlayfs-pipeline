@@ -1490,7 +1490,10 @@ def main():
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
-    a.add_argument("--root", default="/dev/shm/folder-all/acc")
+    # Per run: two harnesses on one host (or a run after a killed one) must not share a
+    # root -- a shared one means a stale daemon, a leftover unit and a teardown that cannot
+    # remove another uid's files (measured: the SIGN run of b6_lifecycle_table).
+    a.add_argument("--root", default="/dev/shm/folder-all/acc-%d" % os.getpid())
     a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life", "purgerace"))
     # b6life: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
     a.add_argument("--picture-out", default="")

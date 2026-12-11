@@ -170,14 +170,6 @@ projects/*.new	volume_source.go:createVolumeSourceRepository	one up	removed (Rem
 projects/*.new/**	git (volume_source.go:createVolumeSourceRepository)	one up	with projects/*.new
 projects/*.modules	modules.go:receiveModules	project lifetime	dir removed by down -purge; nothing prunes the mirrors now (the pin collection went: nothing read the pins)
 projects/*.modules/**	modules.go:receiveModules (mirrors, git)	project lifetime	down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
-uppers/.fuse-selftest-*	the legacy worktree client's fuse self-test marker (wt and worktree.py of an earlier release write it beside the uppers)	until its owner deletes it	not the engine's: no current code writes or reads it (one empty file per fuse binary)
-uppers/<registered>/upper	the legacy worktree client	with its upper dir	with its upper dir
-uppers/<registered>/upper/**	the agent, through the legacy mount	with its upper dir	with its upper dir (R3)
-uppers/<registered>/work	the legacy worktree client	with its upper dir	with its upper dir
-uppers/<registered>/work/**	fuse-overlayfs	with its upper dir	with its upper dir
-uppers/<registered>/meta.json	the legacy worktree client	with its upper dir	with its upper dir
-uppers/<registered>/fuse.log	the legacy worktree client (run_fuse)	with its upper dir	with its upper dir
-uppers/<journaled>/**	as uppers/<registered>/**	with its upper dir	with its upper dir (same reclaim)
 state/folders/*.json	folder.go:saveFolder (folderCreate, folderAdopt, every record change)	create or adopt to release or reap	folder_shadow.go:removeFolder (release, reaper); folder.go:undoCreate (a failed create); after a kill: folder.go:folderRecover -> recoverCreate / folder_shadow.go:recoverRemove (recoveryPass, daemon start)
 state/folders/*.rechain	folder.go:saveJournal (folderRechain)	one rechain	folder.go:finishRechain or rollBackRechain; after a kill folder.go:folderRecover (recoverOne)
 state/folders/*.remove	folder_shadow.go:removeFolder (writeAtomic before its first step)	one release or reap	removeFolder at its end; after a kill folder.go:folderRecover -> folder_shadow.go:recoverRemove
@@ -251,7 +243,6 @@ shadow/*/shadows/*.git.objects-lock	folder_agent.go:lockShadowObjects (inode ver
 run-folders/*	folder.go:folderDirs (the folder's parent <id> and the git mount's parent <id>.repo, 0700 with an ACL for the owner) below Config.foldersDir (the unit's /run/<name>-folders)	create to release or reap	folder.go:folderRemove (os.Remove of Parent and RepoParent); the directory goes with /run at reboot
 run-folders/*/*	folder.go:folderDirs (the mount point r.Mount, the basename of the project file's path; under <id>.repo the git mount point <id>.git)	create to release or reap	folder.go:folderRemove (os.Remove of Mount and RepoMount)
 run-folders/*/agent.sock	folder_agent.go:listenAgent (the agent channel)	while the daemon listens for the folder	listenAgent removes a stale one; folder.go:folderRemove
-uppers/.adopted/*/**	the parked upper's contents	with its directory	with uppers/.adopted/*
 mount:run-folders/*/*	folder.go:folderMount (fork fuse-overlayfs, the folder's unit <svc>-folder@<id>.service)	while the folder is mounted	the unit's stop; folder.go:folderRemove (fusermount3 -u -z r.Mount)
 mount:run-folders/*.repo/*.git	folder.go:folderGitMount (fork fuse-overlayfs over the folder's repository)	while the folder is mounted	the unit's stop; folder.go:folderRemove (fusermount3 -u -z r.RepoMount)
 mount:backend/folders/*/scratch/*	folder_rechain_go.go (view, mnt), folder_restore_go.go (view, mnt)	one script run	folder.go:folderUnitCommand settle and folderRemove (fusermount3 -u -z)

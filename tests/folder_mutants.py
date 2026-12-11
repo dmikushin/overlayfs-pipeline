@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WORK = os.environ.get("FOLDER_MUTANTS_WORK", "/dev/shm/slice-folder/mutants")
+WORK = os.environ.get("FOLDER_MUTANTS_WORK", "/dev/shm/slice-folder/mutants-%d" % os.getpid())  # per run
 
 # name: (file, old, new, acceptance args, check that must fail)
 MUTANTS = {

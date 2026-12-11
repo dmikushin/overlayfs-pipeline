@@ -269,7 +269,7 @@ def main():
     a.add_argument("--tree", required=True)
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
-    a.add_argument("--root", default="/dev/shm/ws-acc")
+    a.add_argument("--root", default="/dev/shm/ws-acc-%d" % os.getpid())  # per run, never shared
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="67108864")
     a.add_argument("--checkpoint-depth", default="24")

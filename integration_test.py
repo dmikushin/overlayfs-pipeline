@@ -2343,7 +2343,7 @@ def b6_lifecycle_table(tmp):
         # Absolute: the release tree holds workspaced and workspace, not bs, so a target of
         # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
         (tree / 'bs').symlink_to(binary)
-    root = os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6')
+    root = os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6-%d' % os.getpid())
     lives = (('folder life', 'folder_acceptance.py', ['--only', 'b6life', '--idle-reap-hours', '0.005', '--root', root]),)
     for what, script, args in lives:
         out = life_tmp / (args[1] + '.json')
@@ -2729,7 +2729,7 @@ def folder_rechain_kill_points(tmp):
         # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
         (tree / 'bs').symlink_to(binary)
     r = subprocess.run([sys.executable, str(HERE / 'tests/folder_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
-                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it')], capture_output=True, text=True)
+                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-%d' % os.getpid())], capture_output=True, text=True)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
     missing = [p for p in points if 'kill_' + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
@@ -2752,7 +2752,7 @@ def folder_create_kill_points(tmp):
         # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
         (tree / 'bs').symlink_to(binary)
     r = subprocess.run([sys.executable, str(HERE / 'tests/folder_s3_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
-                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-create')], capture_output=True, text=True)
+                        '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-create-%d' % os.getpid())], capture_output=True, text=True)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
     missing = [p for p in points if 'kill_create_' + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
@@ -2784,7 +2784,7 @@ def folder_remove_kill_points(tmp):
     after the next daemon start, with no record, journal, store, repository, shadow repository, view, unit or socket,
     and a create of the same name works. Runs tests/folder_s3_acceptance.py --only removekill."""
     points = folder_kill_driver(tmp, 'folder-remove', kill_points('folder-remove'), 'folder_s3_acceptance.py', 'removekill', 'kill_remove_',
-                                '/dev/shm/slice-folder/acc-it-remove')
+                                '/dev/shm/slice-folder/acc-it-remove-%d' % os.getpid())
     print(f'PASS: folder release killed at {len(points)} points, each finished by the next daemon start', flush=True)
 
 
@@ -2795,7 +2795,7 @@ def folder_restore_kill_points(tmp):
     folder-restore ends, after the next daemon start, restored (mounted, the agent's committed and uncommitted work
     as the shadow holds it, no journal, one view). Runs tests/folder_acceptance.py --only restorekill."""
     points = folder_kill_driver(tmp, 'folder-restore', kill_points('folder-restore'), 'folder_acceptance.py', 'restorekill', 'kill_restore_',
-                                '/dev/shm/slice-folder/acc-it-restore')
+                                '/dev/shm/slice-folder/acc-it-restore-%d' % os.getpid())
     print(f'PASS: folder restore killed at {len(points)} points, each finished by the next daemon start', flush=True)
 
 
