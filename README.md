@@ -95,9 +95,9 @@ service checks the tree out into, not a sandbox target.
 ## Workspace containers over named git bases
 
 A document defines one container. Workspace reads `gits` and `caches` from it and nothing else: every
-remaining field is the native bubblewrap configuration, and the service passes the document to `bwrap`
-unchanged. The container's file is **not** something `bwrap --check` validates — a document carrying
-`gits`/`caches` is refused by `bwrap --check` as an unknown key, and the service itself passes it through.
+remaining field is the native bubblewrap configuration. `up` removes `gits` and `caches`, validates the rest
+with the release's `bwrap --check` before anything is reserved, and runs it with `bwrap` unchanged
+(`bwrap --check` on the whole file refuses `gits`/`caches` as unknown keys; that is why they are removed first).
 
 ```yaml
 from: host
