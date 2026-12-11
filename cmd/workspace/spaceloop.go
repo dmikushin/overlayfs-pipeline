@@ -51,7 +51,6 @@ const (
 	lowBytesCap         = 16 << 30
 	lowInodesCap        = 1_000_000
 	psiMemoryShort      = 20.0 // PSI memory some avg10, percent
-	reservationHistory  = 5    // measured jobs kept per (kind, project)
 )
 
 // thresholds of one resource of one filesystem; E is Critical.
@@ -211,10 +210,9 @@ type spaceLedger struct {
 	// delegation: "ok", or why the daemon's own leaf is not capped (status).
 	delegation string
 
-	live    map[uint64]*spaceJob
-	queue   []*spaceJob
-	history map[string][]uint64
-	nextID  uint64
+	live   map[uint64]*spaceJob
+	queue  []*spaceJob
+	nextID uint64
 
 	trigger       chan struct{}
 	running       bool
@@ -229,8 +227,7 @@ type spaceLedger struct {
 var theLedger *spaceLedger
 
 func newSpaceLedger() *spaceLedger {
-	l := &spaceLedger{live: map[uint64]*spaceJob{}, history: map[string][]uint64{},
-		trigger: make(chan struct{}, 1)}
+	l := &spaceLedger{live: map[uint64]*spaceJob{}, trigger: make(chan struct{}, 1)}
 	l.cond = sync.NewCond(&l.mu)
 	return l
 }
@@ -272,27 +269,19 @@ func flagPairs(argv []string) map[string]string {
 	return out
 }
 
-// reservation: the largest measured write volume of the project's last jobs
-// of this kind; never measured: the warm tree's size, but at least the
-// configured default (a job's memory.max is Q x its reservation, and its
-// processes need memory besides what it writes). Never 0.
+// reservation: a folder's cap (B3: it books the cap from create to release);
+// no cap, the warm tree's size, but at least the configured default never 0:
+// a job's memory.max is Q x its reservation, and its processes need memory
+// besides what it writes.
 func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
-	l.mu.Lock()
-	past := slices.Clone(l.history[kind+"/"+project])
-	l.mu.Unlock()
 	if kind == "folder" && l.folderCap != nil {
 		return max(l.folderCap(project), 1), "folder cap"
 	}
+	// The default is a floor, never undercut, and the warm tree's size is the
+	// cap beside it (B3).
 	floor := l.defaultReserve
-	// The default is a floor, never undercut by a measurement: shmem + anon
-	// is polled (every 200 ms), so a short job's peak can be missed, and a
-	// job of the same kind may do more next time (measured: an exec measured
-	// at 15 MiB reserved 30 MiB, and the next exec of the project, a tar
-	// export, was OOM-killed at memory.max = 59 MiB).
 	r, basis := max(floor, 1), "default"
-	if len(past) != 0 && slices.Max(past) > floor {
-		r, basis = slices.Max(past), "measured"
-	} else if w := l.warm(kind, project); w > floor {
+	if w := l.warm(kind, project); w > floor {
 		r, basis = w, "warm tree"
 	}
 	if l.ceiling != nil {
@@ -513,19 +502,9 @@ func (l *spaceLedger) dequeue(j *spaceJob) {
 	l.queue = slices.DeleteFunc(l.queue, func(o *spaceJob) bool { return o == j })
 }
 
-func (l *spaceLedger) remember(kind, project string, measured uint64) {
-	key := kind + "/" + project
-	h := append(l.history[key], measured)
-	if len(h) > reservationHistory {
-		h = h[len(h)-reservationHistory:]
-	}
-	l.history[key] = h
-}
-
-// worktreeCreated ends a folder create request (named for the worktree it
-// once served): a created folder stays booked for its lifetime; a failed
-// create releases its reservation.
-func (l *spaceLedger) worktreeCreated(j *spaceJob, ok bool) {
+// folderCreated ends a folder create request: a created folder stays booked
+// for its lifetime; a failed create releases its reservation.
+func (l *spaceLedger) folderCreated(j *spaceJob, ok bool) {
 	l.mu.Lock()
 	if ok {
 		j.created = true

@@ -106,16 +106,15 @@ func TestSpaceReservationRefuses(t *testing.T) {
 	if !strings.Contains(strings.Join(order, ","), "folders") {
 		t.Fatalf("refused before reclaim ran every step: %v", order)
 	}
-	l.defaultReserve = 15 * mib                       // a floor below what was measured
-	l.history["job/p"] = []uint64{10 * mib, 20 * mib} // measured peaks of past jobs
-	l.worktreeCreated(j1, false)
-	l.worktreeCreated(j2, false)
+	l.folderCreated(j1, false)
+	l.folderCreated(j2, false)
+	l.defaultReserve = 15 * mib // a floor below the warm tree
 	j, err := l.admit(ctx, "job", "p", "")
 	if err != nil {
 		t.Fatalf("after release the job is refused: %v", err)
 	}
-	if j.reserve != 20*mib || j.basis != "measured" {
-		t.Fatalf("reservation %d (%s), want the largest measured peak 20 MiB", j.reserve, j.basis)
+	if j.reserve != 90*mib || j.basis != "warm tree" {
+		t.Fatalf("reservation %d (%s), want the warm tree's 90 MiB over the 15 MiB floor", j.reserve, j.basis)
 	}
 }
 
@@ -181,7 +180,7 @@ func TestSpaceFuseMountLimit(t *testing.T) {
 	if len(order) != 0 {
 		t.Fatalf("reclaim ran for a mount limit: %v", order)
 	}
-	l.worktreeCreated(j, false)
+	l.folderCreated(j, false)
 	if _, err := l.admit(ctx, "job", "p", ""); err != nil {
 		t.Fatalf("a job is not limited by FUSE mounts: %v", err)
 	}
@@ -273,11 +272,11 @@ func TestSpaceFolderLifetime(t *testing.T) {
 	l.defaultReserve = 64 * mib
 	ctx := context.Background()
 	a, _ := l.admit(ctx, "folder", "p", "a")
-	l.worktreeCreated(a, true)
+	l.folderCreated(a, true)
 	b, _ := l.admit(ctx, "folder", "p", "b")
-	l.worktreeCreated(b, true)
+	l.folderCreated(b, true)
 	c, _ := l.admit(ctx, "folder", "p", "c")
-	l.worktreeCreated(c, false)
+	l.folderCreated(c, false)
 	l.observe(f.sample())
 	if booked, n := l.sums(1, nil); n != 2 || booked != 2*64*mib {
 		t.Fatalf("booked %d over %d jobs, want a and b at 64 MiB each", booked, n)
@@ -299,17 +298,19 @@ func TestSpaceSumSaturates(t *testing.T) {
 	}
 }
 
-// A measurement below the default never lowers the reservation under it.
+// A warm tree below the default never lowers the reservation under it.
 func TestSpaceDefaultIsFloor(t *testing.T) {
 	f := &fakeFS{free: 900 * mib, freeInodes: 90000}
 	var order []string
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.defaultReserve = 64 * mib
-	j, _ := l.admit(context.Background(), "job", "p", "")
-	l.history["job/p"] = []uint64{15 * mib}
-	l.worktreeCreated(j, false)
+	l.warm = func(string, string) uint64 { return 15 * mib }
 	if r, basis := l.reservation("job", "p"); r != 64*mib || basis != "default" {
-		t.Fatalf("after measuring 15 MiB the reservation is %d (%s), want the 64 MiB floor", r, basis)
+		t.Fatalf("a warm tree of 15 MiB gave the reservation %d (%s), want the 64 MiB floor", r, basis)
+	}
+	l.warm = func(string, string) uint64 { return 100 * mib }
+	if r, basis := l.reservation("job", "p"); r != 100*mib || basis != "warm tree" {
+		t.Fatalf("a warm tree of 100 MiB gave the reservation %d (%s), want 100 MiB from the warm tree", r, basis)
 	}
 }
 
@@ -345,13 +346,11 @@ func TestSpaceReservationCeiling(t *testing.T) {
 	var order []string
 	l := fakeLedger(f, 0, &order, map[string]int64{})
 	l.defaultReserve = 64 * mib
-	l.history["job/p"] = []uint64{500 * mib}
 	l.ceiling = func(kind, project string) (uint64, string) { return 100 * mib, "25% of MemTotal" }
-	if r, basis := l.reservation("job", "p"); r != 100*mib || basis != "measured, capped at 25% of MemTotal" {
+	l.warm = func(string, string) uint64 { return 300 * mib }
+	if r, basis := l.reservation("job", "p"); r != 100*mib || basis != "warm tree, capped at 25% of MemTotal" {
 		t.Fatalf("reservation %d (%s), want the 100 MiB ceiling", r, basis)
 	}
-	l.warm = func(string, string) uint64 { return 300 * mib }
-	delete(l.history, "job/p")
 	if r, _ := l.reservation("job", "p"); r != 100*mib {
 		t.Fatalf("warm-tree reservation %d, want the 100 MiB ceiling", r)
 	}

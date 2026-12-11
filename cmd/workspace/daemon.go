@@ -1267,7 +1267,7 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	// (or is dropped) when the request ends.
 	jobEnded := func(ok bool) {
 		if job != nil {
-			theLedger.worktreeCreated(job, ok)
+			theLedger.folderCreated(job, ok)
 		}
 		job = nil
 	}

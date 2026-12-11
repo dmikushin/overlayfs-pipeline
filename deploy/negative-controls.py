@@ -151,10 +151,12 @@ MUTANTS = {
     'sl_fuse_limit_off': ('spaceloop.go', "\t\tif s.FuseMounts+creating > s.FuseMountMax {", "\t\tif false {",
                           ['go:TestSpaceFuseMountLimit']),
     'sl_default_zero': ('spaceloop.go', "\tr, basis := max(floor, 1), \"default\"", "\tr, basis := uint64(0), \"default\"", ['go:TestSpaceDefaultReservation']),
-    'sl_worktree_released_at_create': ('spaceloop.go', "\tif ok {\n\t\tj.created = true\n", "\tif ok {\n\t\tdelete(l.live, j.id)\n",
+    'sl_folder_released_at_create': ('spaceloop.go', "\tif ok {\n\t\tj.created = true\n", "\tif ok {\n\t\tdelete(l.live, j.id)\n",
                                        ['go:TestSpaceFolderLifetime']),
     'sl_memory_not_admitted': ('spaceloop.go', "\t\tbooked, n := l.sums(0, j)\n\t\tif s.MemHeadroom < satAdd(booked, tb.Critical+tb.Low+1) {", "\t\tbooked, n := l.sums(0, j)\n\t\tif false {",
                                ['go:TestSpaceMemoryAdmission']),
+    # F27: the reservation's measured peaks (remember and l.history) went with their last producer in 458befe;
+    # the warm tree is what a job is measured from, and it stays over the default floor.
     # Review of 366ad7e4d7fc (gpt-5.6-sol): sums saturate. (SP-2's worktree upper and cache trim went with the
     # worktree ledger in c47dcbc.)
     # (SP-1, the job cgroups' shmem + anon accounting, and SP-3, no delegation -> 78, went with the land/exec job
@@ -162,7 +164,6 @@ MUTANTS = {
     'sl_oom_protected_jobs': ('supervisor.go', "\tif os.Getenv(supervisorInitEnv) == \"\" {\n\t\tkillableByOOM()\n\t}\n", "", ['spaceloop_job_oom_killable']),
     'sl_sum_wraps': ('spaceloop.go', "\t\t\ttotal = satAdd(total, j.booked())\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {",
                      "\t\t\ttotal += j.booked()\n\t\t\tn++\n\t\t}\n\t}\n\tfor _, j := range l.queue {", ['go:TestSpaceSumSaturates']),
-    'sl_measure_below_default': ('spaceloop.go', "\tif len(past) != 0 && slices.Max(past) > floor {", "\tif len(past) != 0 && slices.Max(past) > 0 {", ['go:TestSpaceDefaultIsFloor']),
     # status breakdown: the cache volumes are measured; without it they vanish into outside_engine.
     'breakdown_omits_consumer': ('breakdown.go', '\tw.measure(cfg.View, "store.temporary", "", temp, nil)\n', '\t_ = temp\n', ['go:TestSpaceBreakdownSums']),
     'lb_unit_no_per_uid': ('daemon.go', "\tif a.generalByUID[uid] >= a.perUID {", "\tif false {", ['go:TestAdmissionCaps']),
