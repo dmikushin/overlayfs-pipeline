@@ -3,7 +3,7 @@
 
 usage: folder_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only s1|s2|...|safepath] [--keep]
 
-DIR holds a built `bs` (build-snapshotter) and the repository's scripts; BINARY is the fork's
+DIR holds a built `bs` (the service program, workspaced) and the repository's scripts; BINARY is the fork's
 fuse-overlayfs; --bwrap names the directory with bwrap.so (or _bwrap.so) and libbwrap.so.0 (the bubblewrap
 Python module). Needs sudo for the disposable users overlayfs-pipeline-exp (the service; lingering,
 so it has a systemd user manager) and overlayfs-pipeline-exp-agent (the agent, a member of the
@@ -1445,7 +1445,7 @@ def safepath(a):
     here = os.environ.get("FOLDER_SRC") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     shapes = tempfile.mkstemp(prefix="rechain-shapes-")[1]
     env = dict(os.environ, GO111MODULE="on", C5_RECHAIN_SHAPES_OUT=shapes)
-    p = subprocess.run(["go", "test", "-count=1", "-run", "^TestRechainSafepathShapes", "-v", "./cmd/workspace"],
+    p = subprocess.run(["go", "test", "-count=1", "-run", "^TestRechainSafepathShapes", "-v", "./internal/engine"],
                        cwd=here, env=env, capture_output=True, text=True)
     vals = {}
     try:
@@ -1475,7 +1475,7 @@ def safepath(a):
               v("opaque_rc"), v("opaque_dropped"), v("opaque_shows_d")))
     for check_name, tests in (("safepath_undelete_refused", "TestUndelete"), ("safepath_repo_sanitize_refused", "TestSanitize"),
                               ("safepath_submodule_links_refused", "TestLinkSubmodules")):
-        p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "./cmd/workspace"], cwd=here, capture_output=True, text=True,
+        p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "./internal/engine"], cwd=here, capture_output=True, text=True,
                            env=dict(os.environ, GO111MODULE="on"))
         fails = [l.strip() for l in p.stdout.splitlines() if l.startswith("--- FAIL") or "_test.go:" in l]
         check(check_name, p.returncode == 0 and "--- PASS" in p.stdout, "rc=%d %s" % (p.returncode, " | ".join(fails)[:400] or p.stderr[-300:]))

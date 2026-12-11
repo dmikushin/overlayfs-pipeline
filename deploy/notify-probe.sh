@@ -14,7 +14,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 work=${NOTIFY_PROBE_WORK:-/dev/shm/notify-probe}
 mkdir -p "$work"
 chmod 0755 "$work"
-(cd "$here" && GO111MODULE=on go test -c -o "$work/probe" ./cmd/workspace)
+(cd "$here" && GO111MODULE=on go test -c -o "$work/probe" ./internal/engine)
 chmod 0755 "$work/probe"
 unit=overlayfs-pipeline-rehearsal-probe
 extra=()

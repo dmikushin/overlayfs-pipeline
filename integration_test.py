@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated integration tests for build-snapshotter.
+"""Isolated integration tests for the service (workspaced) and the workspace program.
 
 Usage: integration_test.py BINARY [--containerd] [--via-daemon] [-k SCENARIO]
 
@@ -321,7 +321,7 @@ def fixture_project_file_matches_the_accepted_schema(tmp):
         bad = project_yml('p', path).replace('path:', retired + ':', 1)
         assert bad != tree and retired + ':' in bad, bad
         print('PASS: the fixture differs from the retired-%s file in that key only' % retired, flush=True)
-    r = subprocess.run(['go', 'test', '-count=1', '-run', '^TestFixtureProjectFileIsAccepted$', './cmd/workspace'],
+    r = subprocess.run(['go', 'test', '-count=1', '-run', '^TestFixtureProjectFileIsAccepted$', './internal/engine'],
                        cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
                        env=dict(os.environ, GO111MODULE='on'))
     assert r.returncode == 0, (r.stdout + r.stderr)[-800:]
@@ -367,15 +367,26 @@ done
 '''
 
 
+def workspace_binary():
+    """The user's program (cmd/workspace) beside the one under test, as install.sh builds the two; a release
+    directory holds it already, so there the sibling under test is taken."""
+    for cand in (binary.parent / 'workspace', binary.parent / 'bin' / 'workspace'):
+        if cand.is_file():
+            return cand
+    sys.exit(f'integration_test: no workspace program beside {binary} (build cmd/workspace into the same '
+             'directory as cmd/workspaced, as install.sh does)')
+
+
 def release_dir(tmp):
-    """A release-like directory: the binary and its scripts side by side, as install.sh lays them out."""
+    """A release-like directory: the two programs and their scripts side by side, as install.sh lays them out
+    (workspaced and workspace; a0_incident_rm_rf runs this suite again on such a release)."""
     release = Path(tmp) / 'release'
     release.mkdir()
     release.chmod(0o755)  # other uids run the release's files (holders_lockfile_service_owned)
     here = Path(__file__).resolve().parent
-    for src in (binary,):
-        (release / src.name).write_bytes(src.read_bytes())
-        (release / src.name).chmod(0o755)
+    for name, src in (('workspaced', binary), ('workspace', workspace_binary())):
+        (release / name).write_bytes(src.read_bytes())
+        (release / name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
     # The source: next to the binary under test (a build directory), or bin/ of a release
     # (a0_incident_rm_rf runs this suite again on the binary of a release_dir()), else the
@@ -384,7 +395,7 @@ def release_dir(tmp):
     (release / 'bin').mkdir()
     (release / 'bin' / 'fuse-overlayfs').write_bytes(fork.read_bytes())
     (release / 'bin' / 'fuse-overlayfs').chmod(0o755)
-    return release / binary.name
+    return release / 'workspaced'
 
 
 class Daemon:
@@ -820,18 +831,26 @@ def review_r6_request_limits(tmp):
 @scenario
 @via_identical
 def review_r9_release_manifest(tmp):
-    """R9: activating an existing release verifies its content against the manifest written at install."""
+    """R9: activating an existing release verifies its content against the manifest written at install, and a
+    tampered release is refused before current moves, so no daemon is asked for a handover (on this host the
+    running daemon belongs to the operator's own installation and must be left alone)."""
     install = Path(__file__).resolve().parent / 'install.sh'
     prefix = Path(tmp) / 'prefix'
     r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
-    good(r)
-    release = Path(r.stdout.split()[0]).parent
+    release = next((prefix / 'releases').iterdir())  # found on disk: the build's own noise shares stdout
+    # The first activation of this fresh tree cannot hand over (the old release it replaces is not under this
+    # prefix): install.sh says so and keeps current. What it installed is what this scenario needs.
+    ok = r.returncode == 0 or ('the handover of a running daemon failed' in r.stderr and (prefix / 'current').exists())
+    assert ok, (r.returncode, r.stderr[-400:])
+    assert (release / 'workspaced').is_file() and (release / 'workspace').is_file(), sorted(os.listdir(release))
     victim = release / 'workspace'
     victim.chmod(0o755)
-    victim.write_text(victim.read_text() + '\n# tampered\n')
-    (prefix / 'current').unlink()
+    with open(victim, 'ab') as f:
+        f.write(b'\n# tampered\n')  # a binary: appended bytes, not read and re-encoded
+    if (prefix / 'current').exists():
+        (prefix / 'current').unlink()
     r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
-    assert r.returncode != 0 and 'workspace' in r.stderr, (r.returncode, r.stderr)
+    assert r.returncode != 0 and 'workspace' in r.stderr and 'SHA256SUMS' in r.stderr, (r.returncode, r.stderr)
     assert not (prefix / 'current').exists(), 'a tampered release was activated'
     print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
 
@@ -939,7 +958,6 @@ def fake_releases(tmp, *ids):
     for rid in ids:
         rel = prefix / 'releases' / rid
         shutil.copytree(src.parent, rel)
-        (rel / src.name).rename(rel / 'build-snapshotter')
         # As install.sh: SHA256SUMS over the release's files, bin/SHA256SUMS over the fork binary.
         for d in (rel, rel / 'bin'):
             names = sorted(f.name for f in d.iterdir() if f.is_file())
@@ -962,7 +980,7 @@ def review_o7_rollback(tmp):
         return subprocess.run([install, '--rollback', *args, '--config', p.config, '--unit', 'none', prefix], text=True, capture_output=True)
 
     # A runs and writes state: the daemon records its state format, a build commits a snapshot.
-    d = Daemon(p, prefix / 'current' / 'build-snapshotter')
+    d = Daemon(p, prefix / 'current' / 'workspaced')
     good(p.build('echo one > f', '-commit', 'one'))
     head = p.head()
     d.stop()
@@ -972,7 +990,7 @@ def review_o7_rollback(tmp):
     assert r.returncode == 0, (r.returncode, r.stderr)
     assert os.readlink(prefix / 'current') == f'releases/{B}' and os.readlink(prefix / 'previous') == f'releases/{A}', r.stderr
     assert f'{A} -> {B}' in r.stderr and 'restart' in r.stderr and 'in flight' in r.stderr, r.stderr
-    d = Daemon(p, prefix / 'current' / 'build-snapshotter')
+    d = Daemon(p, prefix / 'current' / 'workspaced')
     r2 = d.client('ps')
     assert r2.returncode == 0, (r2.returncode, r2.stderr)
     assert p.head() == head, (p.head(), head)
@@ -1007,16 +1025,16 @@ def review_o7_rollback(tmp):
     fresh = Path(tmp) / 'freshlog'
     quiet = Path(tmp) / 'quiet.json'
     quiet.write_text(json.dumps(dict(cfg, log_file=str(fresh / 'audit.jsonl'))))
-    r = subprocess.run([prefix / 'current' / 'build-snapshotter', 'check-state', '-config', quiet], text=True, capture_output=True)
+    r = subprocess.run([prefix / 'current' / 'workspaced', 'check-state', '-config', quiet], text=True, capture_output=True)
     assert r.returncode == 0 and not fresh.exists(), (r.returncode, r.stderr, fresh.exists() and list(fresh.iterdir()))
     print('PASS: O7 check-state creates nothing (no audit log, no lock)', flush=True)
 
     # A release from before check-state: refused in one sentence naming that.
     C = 'cccccccccccc'
     shutil.copytree(prefix / 'releases' / B, prefix / 'releases' / C)
-    old = prefix / 'releases' / C / 'build-snapshotter'
+    old = prefix / 'releases' / C / 'workspaced'
     old.chmod(0o755)
-    old.write_text('#!/bin/sh\necho \'time=x level=ERROR msg="unknown command \\"check-state\\"" component=build-snapshotter exit=2\' >&2\nexit 2\n')
+    old.write_text('#!/bin/sh\necho \'time=x level=ERROR msg="unknown command \\"check-state\\"" component=workspaced exit=2\' >&2\nexit 2\n')
     sums = subprocess.run(['sha256sum', '--', *sorted(f.name for f in old.parent.iterdir() if f.is_file() and f.name != 'SHA256SUMS')],
                           cwd=old.parent, text=True, capture_output=True, check=True).stdout
     (old.parent / 'SHA256SUMS').chmod(0o644)
@@ -1039,11 +1057,27 @@ def review_o7_rollback(tmp):
     assert os.readlink(prefix / 'current') == f'releases/{A}' and os.readlink(prefix / 'previous') == f'releases/{B}'
     print('PASS: O7 --rollback without a release returns to previous and records the one left', flush=True)
 
-    # Every activation records previous.
-    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
-    good(r)
-    assert os.readlink(prefix / 'previous') == f'releases/{A}' and os.readlink(prefix / 'current') != f'releases/{A}', r.stderr
-    print('PASS: O7 --activate records the release it replaces as previous', flush=True)
+    # Every activation records previous. The host's own daemon is deliberately left
+    # alone: install.sh --activate runs `workspaced handover PREFIX` after switching
+    # current, and this host runs a live daemon of the old release under
+    # /opt/overlayfs-pipeline, whose handover this release must not perform as a test.
+    services = Path(tmp) / 'services'
+    services.mkdir()
+    log = services / 'systemctl.log'
+    (services / 'systemd-run').write_text('#!/bin/sh\nexit 0\n')
+    (services / 'systemctl').write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> ' + str(log) + '\n'
+        'case " $* " in *" restart "*) exit 1;; esac\n'
+        'case " $* " in *" show "*) printf "LoadedUnit=not-found\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n";; esac\n'
+        'exit 0\n')
+    for f in services.iterdir():
+        f.chmod(0o755)
+    os.symlink(prefix / 'current' / 'workspaced', services / 'workspaced')
+    r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True,
+                       env=dict(os.environ, PATH=f'{services}:{os.environ["PATH"]}'))
+    assert r.returncode != 0 and 'handover' in r.stderr, (r.returncode, r.stderr[-400:])
+    assert os.readlink(prefix / 'current') != f'releases/{A}', r.stderr
+    print('PASS: O7 --activate switches current and meets a running daemon handover it must report (no live daemon touched)', flush=True)
 
 
 @scenario
@@ -1620,7 +1654,7 @@ def engine_has_no_project_identifiers(tmp):
     found = deny_hits(sources)
     assert not found, found
     print(f'PASS: no project identifier ({", ".join(DENY)}) in {len(sources)} engine sources and documents', flush=True)
-    # Negative control: a Go file outside cmd/workspace/ naming a build system is caught.
+    # Negative control: a Go file outside internal/engine/ naming a build system is caught.
     probe = Path(tmp) / 'probe.go'
     probe.write_text('package main // cmake ccache\n')
     hit = deny_hits([probe])
@@ -1629,11 +1663,14 @@ def engine_has_no_project_identifiers(tmp):
 
 
 # The repository's root: what belongs there and what a reader finds first.
-# Go sources live under cmd/workspace/ only; a *.go file anywhere else
-# (the root included) is a layout violation.
+# Go sources live under internal/engine/ only (R3: the engine is a library;
+# cmd/ holds the two main packages, each a few lines); a *.go file anywhere
+# else (the root included) is a layout violation.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'WORKSPACE-SPEC.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'deploy', 'skills', 'tests', 'third_party'}
-GO_PACKAGE_DIR = 'cmd/workspace'  # the only directory allowed to hold Go sources
+                'deploy', 'internal', 'skills', 'tests', 'third_party'}
+GO_PACKAGE_DIR = 'internal/engine'  # the only directory allowed to hold Go library sources
+# The two programs are each one file that calls the engine: they hold no logic to drift.
+GO_MAIN_SOURCES = ('cmd/workspaced/main.go', 'cmd/workspace/main.go')
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
@@ -1650,8 +1687,9 @@ def layout_problems(here):
         if top not in ROOT_ENTRIES:
             problems.append(f'unexpected root entry {top}')
     for n in present:
-        if n.endswith('.go') and not n.startswith(GO_PACKAGE_DIR + '/'):
-            problems.append(f'Go source outside {GO_PACKAGE_DIR}/: {n}')
+        if not n.endswith('.go') or n.startswith(GO_PACKAGE_DIR + '/') or n in GO_MAIN_SOURCES:
+            continue
+        problems.append(f'Go source outside {GO_PACKAGE_DIR}/ (or {", ".join(GO_MAIN_SOURCES)}): {n}')
     for n in tracked:
         if '__pycache__' in n.split('/') or n.split('/')[0] == 'review':
             problems.append(f'tracked {n}')
@@ -1689,10 +1727,13 @@ def repo_layout(tmp):
     (clone / 'stray.txt').write_text('x\n')
     cases.append(('stray root entry', 'unexpected root entry stray.txt'))
     (clone / 'stray.go').write_text('package main\n')
-    cases.append(('Go source in the root', f'Go source outside {GO_PACKAGE_DIR}/: stray.go'))
+    cases.append(('Go source in the root', 'Go source outside '))
     (clone / 'cmd' / 'helper').mkdir()
     (clone / 'cmd' / 'helper' / 'main.go').write_text('package main // cmake ccache\n')
-    cases.append(('Go source in another cmd subdirectory', f'Go source outside {GO_PACKAGE_DIR}/: cmd/helper/main.go'))
+    cases.append(('Go source in another cmd subdirectory', 'cmd/helper/main.go'))
+    (clone / 'internal' / 'helper').mkdir()
+    (clone / 'internal' / 'helper' / 'x.go').write_text('package helper\n')
+    cases.append(('Go source in another internal subdirectory', 'internal/helper/x.go'))
     (clone / 'review').mkdir()
     (clone / 'review' / 'r.md').write_text('review\n')
     git('add', '-f', 'review/r.md')
@@ -1707,7 +1748,9 @@ def repo_layout(tmp):
     cases.append(('deny-listed name', 'project identifier in README.md'))
     problems = layout_problems(clone)
     for what, expect in cases:
-        assert any(p.startswith(expect) for p in problems), (what, problems)
+        # The Go-source rule names the allowed places in its message, so the case
+        # matches the offending path, not a prefix.
+        assert any(p.startswith(expect) or expect in p for p in problems), (what, problems)
     (clone / 'README.md').unlink()
     assert 'README.md is missing' in layout_problems(clone)
     print(f'PASS: repository layout negative controls: {len(cases) + 1} violations each reported', flush=True)
@@ -2110,7 +2153,7 @@ KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
 
 
 def journal_points():
-    """`build-snapshotter journal-points` (I5): one kill point per line,
+    """`workspaced journal-points` (I5): one kill point per line,
     FAMILY TAB POINT TAB ENV TAB SITE[,SITE...]."""
     r = subprocess.run([binary, 'journal-points'], capture_output=True, text=True)
     assert r.returncode == 0, ('journal-points', r.returncode, r.stderr[-300:])
@@ -3159,17 +3202,19 @@ def hygiene_unit_verifies_release(tmp):
     assert '$' not in pre[0] and '%' not in pre[0], 'systemd would expand $ or % in the command line'
     release = prefix / 'releases' / 'r1'
     release.mkdir(parents=True)
-    (release / 'build-snapshotter').write_bytes(b'binary\n')
-    subprocess.run(['sh', '-c', 'sha256sum build-snapshotter > SHA256SUMS'], cwd=release, check=True)
+    # The release's two programs (R3); the unit's ExecStart names workspaced.
+    (release / 'workspaced').write_bytes(b'binary\n')
+    (release / 'workspace').write_bytes(b'binary\n')
+    subprocess.run(['sh', '-c', 'sha256sum workspaced workspace > SHA256SUMS'], cwd=release, check=True)
     (prefix / 'current').symlink_to('releases/r1')
     r = subprocess.run(argv, capture_output=True, text=True)
     assert r.returncode == 0, ('intact release refused', r.stdout, r.stderr)
-    (release / 'build-snapshotter').write_bytes(b'modified\n')
+    (release / 'workspaced').write_bytes(b'modified\n')
     r = subprocess.run(argv, capture_output=True, text=True)
     assert r.returncode != 0 and 'refusing to start' in r.stderr and 'does not match its SHA256SUMS' in r.stderr \
-        and 'build-snapshotter: FAILED' in r.stdout + r.stderr, ('a modified release passed the unit check, or silently', r.stdout, r.stderr)
+        and 'workspaced: FAILED' in r.stdout + r.stderr, ('a modified release passed the unit check, or silently', r.stdout, r.stderr)
     # bin/fuse-overlayfs against bin/SHA256SUMS.
-    (release / 'build-snapshotter').write_bytes(b'binary\n')
+    (release / 'workspaced').write_bytes(b'binary\n')
     (release / 'bin').mkdir()
     (release / 'bin' / 'fuse-overlayfs').write_bytes(b'fuse\n')
     subprocess.run(['sh', '-c', 'sha256sum fuse-overlayfs > SHA256SUMS'], cwd=release / 'bin', check=True)

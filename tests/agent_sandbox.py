@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TEST FIXTURE ONLY (not installed): run an agent's command in the sandbox of one working folder
 (design/one-folder.md section 4, amendments A3, D2, D3, S1-S4, S6, C7; slice S3). The public
-interface is the workspace command (cmd/workspace); the folder test suites keep this launcher to exercise the folder
+interface is the workspace command (internal/engine, program workspace); the folder test suites keep this launcher to exercise the folder
 agent channel, repository protections and leases it binds.
 
 usage: agent_sandbox.py --project P [--name N] [--base REV] [--release] [options] [-- CMD...]
@@ -21,7 +21,7 @@ the folder. A launcher that is killed outright leaves a lease whose holder pid i
 service treats as free. A second launcher for a leased folder is refused by the service, naming the
 holder.
 
-FOLDER.json is what `build-snapshotter folder create --json` (or `folder ls --json`, one entry)
+FOLDER.json is what `workspaced folder create --json` (or `folder ls --json`, one entry)
 prints. The sandbox is built with bwrap.Options and bwrap.spawn (never docker_image() or
 interactive(), which cannot unshare the network from Python):
 
@@ -405,8 +405,8 @@ def main(argv=None):
     a.add_argument("--name", help="the folder's id: launched again if it exists, created otherwise")
     a.add_argument("--base", help="base revision when the folder is created (a revision of the repository in the current directory)")
     a.add_argument("--release", action="store_true", help="`folder release` the folder after the sandbox ends")
-    a.add_argument("--client", default=shutil.which("build-snapshotter") or "build-snapshotter",
-                   help="the build-snapshotter client: runs the folder API and is bound read-only at /opt/agent/bs")
+    a.add_argument("--client", default=shutil.which("workspace") or "workspace",
+                   help="the workspace client: runs the folder API and is bound read-only at /opt/agent/bs")
     a.add_argument("--network", action="store_true", help="outbound network through pasta (default: loopback only)")
     a.add_argument("--tmp-size", type=int, default=1 << 30, help="bytes of the sandbox's /tmp (default 1 GiB)")
     a.add_argument("--env", action="append", default=[], help="K=V for the command (after clearenv)")

@@ -26,7 +26,7 @@ mechanism: the mutant is reported ERROR, never HOLDS, and the run stops (no
 further mutant starts) and exits 2. A witness the tree no longer has runs nothing and
 exits 0, and is ERROR by the same rule, so a dropped name cannot pass for a witness:
 a scenario name integration_test.py does not define (its summary says total=0) and a
-go:TestName cmd/workspace does not define (go test says no tests to run). The no-op
+go:TestName internal/engine does not define (go test says no tests to run). The no-op
 mutant NOOP_CONTROL (a change that alters nothing) always runs too: it must be
 NOT SHOWN; if it HOLDS, the scenarios fail for a reason of the runner's, and the run
 exits 2.
@@ -54,14 +54,15 @@ from pathlib import Path
 
 # The Go daemon's sources live under this directory; mutant entries name the
 # file relative to it.
-GO_DIR = 'cmd/workspace'
+GO_DIR = 'internal/engine'  # R3: the engine is a library; cmd/ holds only the two main packages
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tests'))
 import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or CHECKOUT/.scratch)
 
 MUTANTS = {
     # R4 and project namespaces.
     'no_path_chmod': ('volume_source.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
-    'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {\n\t\tself, err := os.Executable()', '\tif false {\n\t\tself, err := os.Executable()', ['review_s5_supervisor_killed']),
+    # R3: the inner supervisor is started through engineBin (the engine's own binary); the mutant floors that branch.
+    'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {\n\t\tself, err := engineBin()', '\tif false {\n\t\tself, err := engineBin()', ['review_s5_supervisor_killed']),
     'request_no_pid_namespace': ('supervisor.go', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,',
                                  ['review_r5_supervisor', 'review_s5_supervisor_killed']),
     'request_no_pdeathsig': ('supervisor.go', '\t\tPdeathsig:   syscall.SIGKILL,\n', '', ['review_s5_supervisor_killed']),
@@ -107,7 +108,7 @@ MUTANTS = {
     'rel1_legacy_worktree_claim_ignored': ('volume_source.go', '\t\t\tif strings.HasPrefix(entry, legacyWorktreeClaimPrefix) {', '\t\t\tif false {', ['release1_worktree_claims']),
     # Release review round 2.
     'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
-    'engine_names_a_project': ('main.go', 'package main', 'package main\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),
+    'engine_names_a_project': ('main.go', 'package engine', 'package engine\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),
     # gpt on a5c8978: P1 the mark of a refused build, P2 a write racing the flush.
     'p2_queue_after_close': ('ops.go', "	if w.closed {\n		return\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
     # R7 restart policy (owner's ruling 2026-12-08).
@@ -266,7 +267,7 @@ SCENARIO_SETUP_SIGNATURES = (
 # The harness's summary when -k named no scenario of the tree: it runs nothing and exits 0, which the block
 # below would read as the scenario passing. A name a rewrite dropped from integration_test.py is a broken
 # manifest, not a witness (74cd3ca removed the handover_activation scenario and left it named here). Only
-# integration_test.py prints this line; no go: test does (grep 'total=' cmd/workspace/*_test.go is empty).
+# integration_test.py prints this line; no go: test does (grep 'total=' internal/engine/*_test.go is empty).
 NO_SCENARIO = 'total=0 passed=0 failed=0'
 # The same silent pass for a go: witness: `bs.test -test.run ^Name$` with no such test prints this line and exits
 # 0. Only the Go test binary of the package prints it.
@@ -386,11 +387,15 @@ def run(name, work, src, binary_dir):
     log = work / f'{name}.log'
     log.write_text('')
     goenv = dict(os.environ, GO111MODULE='on')
-    err = build_step(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/workspace'], tree, goenv, log, 'go build')
+    # The two programs of the tree (R3): workspaced runs the daemon and the scenarios'
+    # service-side commands, workspace the user's. install.sh names them the same way.
+    err = build_step(['go', 'build', '-tags', 'testhooks', '-o', tree / 'bs', './cmd/workspaced'], tree, goenv, log, 'go build')
+    if err is None:
+        err = build_step(['go', 'build', '-tags', 'testhooks', '-o', tree / 'workspace', './cmd/workspace'], tree, goenv, log, 'go build')
     if err is None and any(s.startswith('go:') for s in scenarios):
         # The test binary, compiled once: `go test` would fold a compile or
         # vet failure into the same non-zero exit as a failing test.
-        err = build_step(['go', 'test', '-c', '-vet=off', '-o', tree / 'bs.test', './cmd/workspace'], tree, goenv, log, 'go test -c')
+        err = build_step(['go', 'test', '-c', '-vet=off', '-o', tree / 'bs.test', './' + GO_DIR], tree, goenv, log, 'go test -c')
     if err is None and file.startswith(fork + '/'):
         target = work / 'cargo-target' / name
         err = build_step(['cargo', 'build', '--release', '--locked', '--offline'], tree / fork,

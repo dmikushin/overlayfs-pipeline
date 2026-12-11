@@ -69,10 +69,10 @@ MUTANTS = {
     "submodule_link_follows_symlink": ("folder_repo.go", "\t\tif err := writeFileNoFollow(r.upper(), filepath.Join(rel, \".git\"), \".git.tmp\", []byte(\"gitdir: \"+gd+\"\\n\"), 0o600, time.Time{}, 0o755); err != nil {",
                                        "\t\t_ = os.MkdirAll(filepath.Join(r.upper(), rel), 0755)\n\t\tif err := writeAtomic(filepath.Join(r.upper(), rel, \".git\"), []byte(\"gitdir: \"+gd+\"\\n\")); err != nil {",
                                        ["--only", "safepath"], "safepath_submodule_links_refused"),
-    # Ruling F4 (cmd/workspace/folder_gitstate_go.go, folderReap): the reaper's proof counts the git state a tree cannot hold.
+    # Ruling F4 (internal/engine/folder_gitstate_go.go, folderReap): the reaper's proof counts the git state a tree cannot hold.
     "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
-    # The F4 git state is read by folderGitState (cmd/workspace/folder_gitstate_go.go, since 281b233); each
+    # The F4 git state is read by folderGitState (internal/engine/folder_gitstate_go.go, since 281b233); each
     # mutant removes the same behaviour its folder_gitstate.py predecessor removed.
     "gitstate_no_stash": ("folder_gitstate_go.go", "\tif n := len(top.stash()); n > 0 {\n", "\tif n := len(top.stash()); false && n > 0 {\n",
                           ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
@@ -220,8 +220,9 @@ def tree(dest, edits):
     archive = subprocess.run(["git", "-C", HERE, "archive", "HEAD"], check=True, capture_output=True).stdout
     subprocess.run(["tar", "-x", "-C", dest], input=archive, check=True)
     for f, old, new in edits:
-        # Go sources live under cmd/workspace (slice-layout); mutants name them by file name.
-        path = os.path.join(dest, "cmd", "workspace", f) if f.endswith(".go") else os.path.join(dest, f)
+        # Go sources live under internal/engine (R3: the engine is a library);
+        # mutants name them by file name.
+        path = os.path.join(dest, "internal", "engine", f) if f.endswith(".go") else os.path.join(dest, f)
         if not os.path.isfile(path):
             raise ValueError("file not found: %s" % os.path.relpath(path, dest))
         text = open(path).read()

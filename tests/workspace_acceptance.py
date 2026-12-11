@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance of the workspace command (cmd/workspace): named base volumes and workspace containers.
+"""Acceptance of the workspace command (internal/engine, the workspace program): named base volumes and workspace containers.
 
 usage: FOLDER_SVC=overlayfs-pipeline-exp-ws workspace_acceptance.py --tree DIR --fuse BINARY --bwrap DIR --bwrap-bin BIN
                                                                     [--redis-server BIN --storage-helper BIN --demo-home DIR]
@@ -67,12 +67,12 @@ for v in a b; do
 done
 '''
         self.as_agent("env", "H=" + self.home, "sh", "-c", script)
-        # The engine binary under the name `workspace`: that name is what makes
-        # it dispatch to the workspace commands (main.go).
+        # The user's program (cmd/workspace, R3): the workspace commands, with no
+        # argv[0] dispatch left to decide what a binary does.
         if not self.a.bwrap_bin:
             raise SystemExit("workspace_acceptance: --bwrap-bin is required: the workspace commands run the bwrap "
                              "binary with `--check`, not the Python module")
-        self.root("install", "-m", "0755", os.path.join(self.a.tree, "build-snapshotter"),
+        self.root("install", "-m", "0755", os.path.join(self.a.tree, "workspace"),
                   os.path.join(self.bin, "workspace"))
         self.agent_xdg = "/run/user/%d" % self.agent_uid
 
