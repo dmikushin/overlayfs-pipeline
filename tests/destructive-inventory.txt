@@ -107,6 +107,7 @@ folder_overlay.go:overlayGitfileMask	overwrite,rmtree	idempotent:folder_overlay.
 folder_rechain_go.go:indexTrees	overwrite	idempotent:folder_rechain_go.go:plan (the index trees are rebuilt from the plan on every attempt; a kill leaves them for the next run, which recomputes them)
 folder_rechain_go.go:plan	overwrite,rename,rmtree	idempotent:folder_rechain_go.go:plan (every attempt removes <store>/rechain-plan.tmp before writing it and renames it into place atomically; a kill before the rename leaves a .tmp the next attempt removes, after it the plan is the record the recovery reads; kill point folder-planned)
 folder_rechain_go.go:runRechainGo	rmtree	journal
+folder_gitstate_go.go:folderGitState	rmtree	idempotent:folder_gitstate_go.go:folderGitState (every shadow job unmounts and removes scratch-gitstate before recreating it; folder.go:folderRemove removes it with the store)
 folder_repo.go:applyLayerDir	overwrite,rmtree	idempotent:folder_repo.go:buildFolderRepo (writes only into <repo>.tmp, removed before every build and by undoCreate; folder_create_kill_points at folder-create-repo)
 folder_repo.go:buildFolderRepo	overwrite,rename,rmtree	journal
 folder_repo.go:copyObjects	overwrite	idempotent:folder_repo.go:buildFolderRepo (into <repo>.tmp, as applyLayerDir) and folder_agent.go:sweepDeliveryLeftovers (keepPlanObjects into the shadow: existing objects skipped, writeAtomic temporaries swept under the objects lock; TestSweepDeliveryLeftovers)

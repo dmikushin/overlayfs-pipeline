@@ -366,7 +366,7 @@ def release_dir(tmp):
     release.mkdir()
     release.chmod(0o755)  # other uids run the release's files (holders_lockfile_service_owned)
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_gitstate.py', here / 'folder_adopt.py'):
+    for src in (binary, here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_adopt.py'):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
@@ -1656,7 +1656,7 @@ def deny_hits(paths):
 def engine_has_no_project_identifiers(tmp):
     """The engine is universal: no engine source (Go, the folder_*.py helpers, install.sh, deploy/*.sh, deploy/*.service) and no tracked document names a project, a build system (cmake, ninja, ccache), a platform artefact (.obj) or a project's tool. A guard for a deny-list; it does not replace the review."""
     here = Path(__file__).resolve().parent
-    sources = sorted(list(here.rglob('*.go')) + [here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_gitstate.py', here / 'folder_adopt.py', here / 'install.sh'] +
+    sources = sorted(list(here.rglob('*.go')) + [here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'folder_adopt.py', here / 'install.sh'] +
                      list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')) +
                      tracked_documents(here))
     found = deny_hits(sources)
@@ -1674,7 +1674,7 @@ def engine_has_no_project_identifiers(tmp):
 # Go sources live under cmd/workspace/ only; a *.go file anywhere else
 # (the root included) is a layout violation.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'WORKSPACE-SPEC.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'folder_rechain.py', 'folder_safepath.py', 'folder_gitstate.py', 'folder_adopt.py', 'deploy', 'skills', 'tests', 'third_party'}
+                'folder_rechain.py', 'folder_safepath.py', 'folder_adopt.py', 'deploy', 'skills', 'tests', 'third_party'}
 GO_PACKAGE_DIR = 'cmd/workspace'  # the only directory allowed to hold Go sources
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')

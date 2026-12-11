@@ -64,7 +64,7 @@ type folderShadow struct {
 	Clean       bool     `json:"clean"`
 	IgnoredWork []string `json:"ignored_work,omitempty"`
 	// GitWork: the git state that is work beyond the working tree
-	// (folder_gitstate.py: stash, hidden edits, an operation in progress,
+	// (folderGitState: stash, hidden edits, an operation in progress,
 	// notes, commits off the published line, submodules); GitState: its
 	// commit in the shadow repository (refs/overlayfs-pipeline/gitstate/<id>).
 	GitWork  []string `json:"git_work,omitempty"`
@@ -948,7 +948,7 @@ func gcShadowRepo(repo string) error {
 }
 
 // folderShadowJob is the shadow job (folder-job, the folder's lock held by
-// the caller): folder_rechain.py --mode shadow and folder_gitstate.py on the
+// the caller): folder_rechain.py --mode shadow and folderGitState on the
 // folder's git view, the classifier's HEAD ref, then the cap: the shadow
 // repository is collected when it grows, and a shadow that leaves it above
 // the cap is refused (its refs set back, its objects collected) and reported
@@ -973,30 +973,9 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	if why, _ := report["waiting"].(string); why != "" {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"waiting": why})
 	}
-	self, err := os.Executable()
+	gs, err := folderGitState(r, fov)
 	if err != nil {
-		return err
-	}
-	args := []string{filepath.Join(filepath.Dir(self), "folder_gitstate.py"), "--git-dir", r.gitView(), "--upper", r.upper(),
-		"--lowers", strings.Join(r.Lowers, ":"), "--fov", fov, "--store", store, "--published", r.Pending.Base,
-		"--shadow-repo", repo, "--folder", r.ID, "--hooks-dir", r.EmptyHooks, "--scratch", r.scratch() + "-gitstate",
-		"--build-dirs", strings.Join(r.BuildDirs, ":")}
-	if r.SentObjects != "" {
-		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
-	}
-	cmd := sessionCommand("/usr/bin/python3", args...)
-	var gsOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &gsOut, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("folder %s: folder_gitstate.py: %w", r.ID, err)
-	}
-	var gs struct {
-		Work    []string `json:"work"`
-		Commit  string   `json:"commit"`
-		Waiting string   `json:"waiting"`
-	}
-	if err := json.Unmarshal(gsOut.Bytes(), &gs); err != nil {
-		return fmt.Errorf("folder %s: folder_gitstate.py printed no report: %w: %q", r.ID, err, gsOut.String())
+		return fmt.Errorf("folder %s: git state: %w", r.ID, err)
 	}
 	if gs.Waiting != "" {
 		// The working tree's shadow was written before the git state found

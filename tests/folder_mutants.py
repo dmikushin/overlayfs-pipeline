@@ -113,27 +113,27 @@ MUTANTS = {
     "submodule_link_follows_symlink": ("folder_repo.go", "\t\tif err := writeFileNoFollow(r.upper(), filepath.Join(rel, \".git\"), \".git.tmp\", []byte(\"gitdir: \"+gd+\"\\n\"), 0o600, time.Time{}, 0o755); err != nil {",
                                        "\t\t_ = os.MkdirAll(filepath.Join(r.upper(), rel), 0755)\n\t\tif err := writeAtomic(filepath.Join(r.upper(), rel, \".git\"), []byte(\"gitdir: \"+gd+\"\\n\")); err != nil {",
                                        ["--only", "safepath"], "safepath_submodule_links_refused"),
-    # Ruling F4 (folder_gitstate.py, folderReap): the reaper's proof counts the git state a tree cannot hold.
+    # Ruling F4 (cmd/workspace/folder_gitstate_go.go, folderReap): the reaper's proof counts the git state a tree cannot hold.
     "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
-    "gitstate_no_stash": ("folder_gitstate.py", '    if top.stash():\n        work.append(', '    if False:\n        work.append(',
+    "gitstate_no_stash": ("cmd/workspace/folder_gitstate_go.go", '    if top.stash():\n        work.append(', '    if False:\n        work.append(',
                           ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
-    "gitstate_no_hidden_edits": ("folder_gitstate.py", '        if len(e) > 2 and (e[0].islower() or e[0] == "S"):',
+    "gitstate_no_hidden_edits": ("cmd/workspace/folder_gitstate_go.go", '        if len(e) > 2 and (e[0].islower() or e[0] == "S"):',
                                  '        if False:', ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_skipwt"),
-    "gitstate_no_submodules": ("folder_gitstate.py", '            if not (l.startswith("160000 ") and "\\t" in l):\n                continue\n            gitlink',
+    "gitstate_no_submodules": ("cmd/workspace/folder_gitstate_go.go", '            if not (l.startswith("160000 ") and "\\t" in l):\n                continue\n            gitlink',
                                '            if True:\n                continue\n            gitlink', ["--only", "reap", "--idle-reap-hours", "0.005"],
                                "s5_reap_keeps_subedit"),
-    "gitstate_no_own_commits": ("folder_gitstate.py", "    if mine:\n", "    if False:\n",
+    "gitstate_no_own_commits": ("cmd/workspace/folder_gitstate_go.go", "    if mine:\n", "    if False:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_commit"),
-    "shadow_without_stash": ("folder_gitstate.py", '    for oid in top.stash():\n        parents.append(oid)\n',
+    "shadow_without_stash": ("cmd/workspace/folder_gitstate_go.go", '    for oid in top.stash():\n        parents.append(oid)\n',
                              '    for oid in []:\n        parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
                              "s5_shadow_holds_stash"),
     # Ruling F9: a landed commit (the train re-commits it under a new id) is not the folder's own work.
-    "landed_not_recognised": ("folder_gitstate.py", "            if landed(r, oid, published, published_tree, published_ids):\n                continue\n",
+    "landed_not_recognised": ("cmd/workspace/folder_gitstate_go.go", "            if landed(r, oid, published, published_tree, published_ids):\n                continue\n",
                               "", ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_landed_work"),
     # Amendment N2: patch-id --stable ignores whitespace, so a commit differing from a published one only in
     # indentation counts as landed and its folder is reaped.
-    "landed_ignores_whitespace": ("folder_gitstate.py", 'r.git("patch-id", "--verbatim"', 'r.git("patch-id", "--stable"',
+    "landed_ignores_whitespace": ("cmd/workspace/folder_gitstate_go.go", 'r.git("patch-id", "--verbatim"', 'r.git("patch-id", "--stable"',
                                   ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_whitespace"),
     # Amendment N1: without the launcher's post-commit sync a commit stays undelivered (kept as waiting,
     # not as unlanded work).

@@ -1256,7 +1256,7 @@ func sweepDeliveryLeftovers(repo string) error {
 	// Only the engine's own temporaries: writeAtomic's ".<base>-<digits>"
 	// (copyObjects into the shadow, always under this lock). Git writes into
 	// the same directories without this lock (the shadow's pack-objects in
-	// folder_rechain.py, folder_gitstate.py's commit-tree, hash-object), its
+	// folder_rechain.py, folderGitState's commit-tree, hash-object), its
 	// temporaries named tmp_obj_*, tmp_pack_*, tmp_idx_*, tmp_rev_* (strace,
 	// slices/folder-final-landing): the name, not the lock, keeps a live git
 	// write from being swept, so the pattern is exactly writeAtomic's
