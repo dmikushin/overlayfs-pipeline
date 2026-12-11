@@ -112,6 +112,62 @@ MUTANTS = {
                              "\t\tif err := error(nil); err != nil {", ["--only", "s5"], "s5_release_collects_shadow"),
 }
 
+# The rechain, the shadow and the restores are Go now (C5 deleted folder_rechain.py and folder_safepath.py):
+# the same mechanisms, anchored where the port put them. Each entry was run against the acceptance on a
+# disposable pair and HELD (2026-12-11), with the group's own baseline green on the unmutated tree (keep 18/18,
+# reap 16/16, s2 31/31, safepath 7/7).
+# The F1 refusal is checkPuts' (the plan gate), not the write step: disarming the gate makes the shapes fail
+# with "not a directory" out of the write path, so the write path's no-follow opens (overlayPut's
+# openDirNoFollow/upperDirs, removeTreeAt) still keep the write inside the folder but produce no named refusal.
+# They are the second layer and redundant as a witness, which is why the three shapes share the gate's anchor.
+# no_touch was left out until the s2 step learned to read the touched list
+# (s2_rechain%d_touched_rewritten_sources); with that check it holds.
+GO_RECHAIN = [
+    ("head_tree_is_base", "folder_rechain_go.go", "\t\tmt, hc, e := x.merge(obj, x.r.Pending.OldBase, h, x.base)",
+     "\t\tmt, hc, e := x.merge(obj, h, h, x.base)", ["--only", "s2"], "s2_shape_content"),
+    ("index_is_t", "folder_rechain_go.go", '\tif _, err := x.git("", "", "read-tree", p.IndexTree); err != nil {',
+     '\tif _, err := x.git("", "", "read-tree", p.TTree); err != nil {', ["--only", "s2"], "s2_shape_status_kept"),
+    ("keep_lower_identical", "folder_rechain_go.go", "\t\t\t\tif same {", "\t\t\t\tif false && same {",
+     ["--only", "s2"], "s2_rechain1_drops_redundant_header"),
+    ("keep_ignored", "folder_rechain_go.go",
+     "\t\tfor _, q := range buildOutputs(ignored, x.r.BuildDirs, x.r.IgnoredWork) {",
+     "\t\tfor _, q := range []string{} {", ["--only", "s2"], "s2_rechain1_invalidates_old_outputs"),
+    ("delete_all_ignored", "folder_rechain_go.go",
+     "\t\tfor _, q := range buildOutputs(ignored, x.r.BuildDirs, x.r.IgnoredWork) {",
+     "\t\tfor _, q := range ignored {", ["--only", "keep"], "keep_rechain1"),
+    ("delete_outside_build_dirs", "folder_rechain_go.go", "\t\tif !underBuildDir(q, dirs) {",
+     "\t\tif underBuildDir(q, dirs) {", ["--only", "keep"], "keep_rechain1"),
+    ("rechain_deletes_ignored_work", "folder_rechain_go.go", "\t\tif !keep {", "\t\tif !keep || true {",
+     ["--only", "keep"], "keep_rechain1_ignored_work_under_build_dir_kept"),
+    ("shadow_without_untracked", "folder_rechain_go.go",
+     '\tif _, err = s.out(s.view, idx, "add", "-A"); err != nil {',
+     '\tif _, err = s.out(s.view, idx, "add", "-u"); err != nil {', ["--only", "s5"], "s5_shadow_taken"),
+    ("shadow_drops_ignored_work", "folder_rechain_go.go", "\tif len(stored) > 0 {",
+     "\tif len(stored) > 0 && false {", ["--only", "s5"], "s5_restore_keeps_ignored_work"),
+    # The F1 refusal is checkPuts' (the plan gate), not the write step: measured by disarming each layer in
+    # turn, the write path alone never refuses (its no-follow parent opens either error out or let the write
+    # reach the target), so these three shapes share the refusal layer and differ only in the shape they drive.
+    ("rechain_refuses_after_plan", "folder_overlay.go", "\t\t\tif overlayKind(st) == unix.S_IFLNK {\n\t\t\t\tif (i == len(parts)-1 && !e.WasLink) || (i < len(parts)-1 && !replaced[strings.Join(parts[:i+1], \"/\")]) {", "\t\t\tif false && overlayKind(st) == unix.S_IFLNK {\n\t\t\t\tif (i == len(parts)-1 && !e.WasLink) || (i < len(parts)-1 && !replaced[strings.Join(parts[:i+1], \"/\")]) {", ["--only", "safepath"],
+     "safepath_rechain_escape_refused_before_plan"),
+    ("rechain_write_follows_symlink", "folder_overlay.go", "\t\t\tif overlayKind(st) == unix.S_IFLNK {\n\t\t\t\tif (i == len(parts)-1 && !e.WasLink) || (i < len(parts)-1 && !replaced[strings.Join(parts[:i+1], \"/\")]) {", "\t\t\tif false && overlayKind(st) == unix.S_IFLNK {\n\t\t\t\tif (i == len(parts)-1 && !e.WasLink) || (i < len(parts)-1 && !replaced[strings.Join(parts[:i+1], \"/\")]) {", ["--only", "safepath"],
+     "safepath_rechain_escape_refused"),
+    ("rechain_rmtree_follows_symlink", "folder_overlay.go", "\t\t\tif overlayKind(st) == unix.S_IFLNK {\n\t\t\t\tif (i == len(parts)-1 && !e.WasLink) || (i < len(parts)-1 && !replaced[strings.Join(parts[:i+1], \"/\")]) {", "\t\t\tif false && overlayKind(st) == unix.S_IFLNK {\n\t\t\t\tif (i == len(parts)-1 && !e.WasLink) || (i < len(parts)-1 && !replaced[strings.Join(parts[:i+1], \"/\")]) {", ["--only", "safepath"],
+     "safepath_rechain_rmtree_refused"),
+    ("no_touch", "folder_rechain_go.go", "\t\tif !skip[q] {", "\t\tif false {", ["--only", "s2"],
+     "s2_rechain1_touched_rewritten_sources"),
+    ("cleanup_not_reported", "folder.go",
+     '\tr.Cleaned = &folderCleaned{Base: j.Base, Files: len(jsonStrings(report["deleted_build_outputs"])), Bytes: uint64(bytes)}',
+     '\t_ = &folderCleaned{Base: j.Base, Files: len(jsonStrings(report["deleted_build_outputs"])), Bytes: uint64(bytes)}',
+     ["--only", "keep"], "keep_cleanup_reported"),
+    ("build_outputs_count_as_work", "folder_rechain_go.go", "\t\tworth := !underBuildDir(q, build)",
+     "\t\tworth := !underBuildDir(q, build) || true", ["--only", "reap", "--idle-reap-hours", "0.005"],
+     "s5_reap_build_outputs_only"),
+    ("drop_ignores_opaque", "folder_overlay.go", "\t\t\tif overlayOpaqueFD(fd) {",
+     "\t\t\tif false && overlayOpaqueFD(fd) {", ["--only", "safepath"], "safepath_rechain_opaque_kept"),
+]
+for name, f, old, new, args, target in GO_RECHAIN:
+    MUTANTS[name] = (f, old, new, args, target)
+
 NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',
          '\n\t}, ",") + folderClassifierOptions(r)')
 

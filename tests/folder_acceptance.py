@@ -587,6 +587,14 @@ def s2(e):
         lines = e.as_agent("sed", "-n", "1p;3p", os.path.join(fa["mount"], "src/f.c")).stdout.split("\n")
         check("s2_rechain%d_f_has_both_lines" % step, lines[:2] == ["#define AGENT 1", "#define UP 1"], repr(lines[:2]))
         targets, _ = plan(e, fa)
+        # Step 6 deletes the ignored build outputs and the files identical to the new lower, then touches
+        # every upper file it left, so their outputs are rebuilt against the rechain (nothing else does:
+        # measured, with the touch removed every other check of this step still passes). src/f.c is the one
+        # the rechain rewrote that survives; include/lib.h was dropped as equal to the lower above.
+        touched = info["rechain"].get("touched", [])
+        check("s2_rechain%d_touched_rewritten_sources" % step,
+              sorted(touched) == ["src/f.c"] and not [q for q in touched if q.startswith("obj/")],
+              "touched=%r" % (touched,))
         if step == 1:
             dropped = info["rechain"].get("dropped_same_as_new_lower", [])
             check("s2_rechain1_drops_redundant_header", "include/lib.h" in dropped, repr(dropped))
