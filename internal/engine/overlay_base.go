@@ -375,7 +375,10 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := receiveOverlayTar(cfg, tarFD, declared, hash, tmp); err != nil {
+	err = receiveOverlayTar(cfg, tarFD, declared, hash, tmp)
+	// The request's tar descriptor is this process's once it is read to its end.
+	unix.Close(tarFD)
+	if err != nil {
 		tmp.Close()
 		return err
 	}

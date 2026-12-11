@@ -130,8 +130,16 @@ func (c *Config) isolation() *isolation {
 		// The source checkout needs no network: objects come from the
 		// canonical repository and the submodule mirrors only.
 		iso.Network = false
-		iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")},
+		iso.Exposes = append(iso.Exposes,
 			cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true, Single: true})
+		// A git seed names a canonical repository and its submodule mirrors; an
+		// overlay seed names neither (it unpacks a tar), and an empty name is
+		// no expose at all rather than a bind of "".
+		for _, dir := range []string{os.Getenv("OVERLAY_LAND_REPO"), os.Getenv("OVERLAY_LAND_MODULES")} {
+			if dir != "" {
+				iso.Exposes = append(iso.Exposes, cover{Dir: dir})
+			}
+		}
 		// An overlay seed unpacks the version's tar from the base's own
 		// directory, which the build reads and does not write.
 		if tar := os.Getenv("OVERLAY_LAND_TAR"); tar != "" {

@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
-// overlayTestConfig is a Config with the directories the kind uses and a
+// overlayBaseTestConfig is a Config with the directories the kind uses and a
 // request timeout readIdle can honour.
-func overlayTestConfig(t *testing.T) *Config {
+func overlayBaseTestConfig(t *testing.T) *Config {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
@@ -36,7 +38,7 @@ func overlayTestConfig(t *testing.T) *Config {
 // red team's: a cut transfer reads as a clean EOF, and only the declared length
 // tells it from a complete tar.
 func TestOverlayTarReceive(t *testing.T) {
-	cfg := overlayTestConfig(t)
+	cfg := overlayBaseTestConfig(t)
 	body := []byte("a tar of a quiescent directory\n")
 	sum := sha256.Sum256(body)
 	good := hex.EncodeToString(sum[:])
@@ -83,7 +85,7 @@ func TestOverlayTarReceive(t *testing.T) {
 // TestOverlayVersionKeyAndGeneration: versions are <name>.<epoch>.dir-<N>, the
 // current one is the generation, and a base without versions has none.
 func TestOverlayVersionKeyAndGeneration(t *testing.T) {
-	cfg := overlayTestConfig(t)
+	cfg := overlayBaseTestConfig(t)
 	p := &project{name: "ov", cfg: cfg, file: &projectFile{Project: "ov"}}
 	p.state = projectState{Epoch: 1, Kind: overlayKindName}
 	if err := p.saveState(); err != nil {
@@ -119,7 +121,7 @@ func TestOverlayVersionKeyAndGeneration(t *testing.T) {
 // version is collectable. A folder of another project or of the git kind does
 // not count.
 func TestOverlayRoots(t *testing.T) {
-	cfg := overlayTestConfig(t)
+	cfg := overlayBaseTestConfig(t)
 	p := &project{name: "ov", cfg: cfg, file: &projectFile{Project: "ov"}}
 	p.state = projectState{Epoch: 1, Kind: overlayKindName}
 	if err := p.saveState(); err != nil {
@@ -246,7 +248,7 @@ func TestNextOverlayVersion(t *testing.T) {
 // TestOverlayPurgePaths: an overlay base's purge takes its versions and tars,
 // never a canonical repository or mirrors; a git base's takes those.
 func TestOverlayPurgePaths(t *testing.T) {
-	cfg := overlayTestConfig(t)
+	cfg := overlayBaseTestConfig(t)
 	p := &project{name: "ov", cfg: cfg, repo: filepath.Join(cfg.Projects, "ov.git")}
 	ov := overlayBase{}.PurgePaths(cfg, p)
 	joined := strings.Join(ov, "\n")
@@ -262,5 +264,57 @@ func TestOverlayPurgePaths(t *testing.T) {
 	}
 	if strings.Contains(git, overlayBaseDir(cfg, "ov")) {
 		t.Fatalf("git purge paths %q name the overlay tars", git)
+	}
+}
+
+// TestOverlayUpClosesTheTarDescriptor: the request's tar descriptor is the
+// engine's once it has read it to its end, whether the tar is taken or refused.
+func TestOverlayUpClosesTheTarDescriptor(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	spec := "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"
+	fileR, fileW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tarR, tarW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("not a tar\n")
+	go func() { _, _ = fileW.Write([]byte(spec)); fileW.Close() }()
+	go func() { _, _ = tarW.Write(body); tarW.Close() }()
+	tarFD := int(tarR.Fd())
+	err = overlayUp(context.Background(), cfg, int(fileR.Fd()), tarFD, int64(len(body)), strings.Repeat("0", 64))
+	if err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("a wrong hash: %v, want the sha256 refusal", err)
+	}
+	var st unix.Stat_t
+	if ferr := unix.Fstat(tarFD, &st); ferr == nil {
+		t.Fatalf("the tar descriptor %d is still open after the refusal", tarFD)
+	}
+	_ = tarR.Close()
+}
+
+// TestIsolationExposesForAnOverlaySeed: an overlay seed names no repository and
+// no modules, so nothing empty is bound, and the tar's directory is exposed
+// read-only beside the writable path.
+func TestIsolationExposesForAnOverlaySeed(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	tar := filepath.Join(cfg.Projects, "ov.overlay", "1.tar")
+	t.Setenv("OVERLAY_LAND_PROJECT", "ov")
+	t.Setenv("OVERLAY_LAND_PATH", filepath.Join(cfg.ProjectPaths[0], "ov"))
+	t.Setenv("OVERLAY_LAND_REPO", "")
+	t.Setenv("OVERLAY_LAND_MODULES", "")
+	t.Setenv("OVERLAY_LAND_TAR", tar)
+	iso := cfg.isolation()
+	seen := map[string]bool{}
+	for _, c := range iso.Exposes {
+		if c.Dir == "" {
+			t.Fatalf("an empty cover is bound: %+v", iso.Exposes)
+		}
+		seen[c.Dir] = true
+	}
+	if !seen[filepath.Dir(tar)] {
+		t.Fatalf("exposes %v, want the tar's directory %s", iso.Exposes, filepath.Dir(tar))
 	}
 }
