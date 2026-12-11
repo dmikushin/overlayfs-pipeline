@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -50,10 +51,144 @@ func workspaceVolumeMain(ctx context.Context, args []string) error {
 			rest = append(rest, args[i])
 		}
 	}
-	if len(rest) == 0 || rest[0] != "create" {
-		return workspaceUsageError("volume takes create NAME DIRECTORY")
+	switch {
+	case len(rest) == 1 && rest[0] == "ls":
+		return workspaceVolumeLs(ctx)
+	case len(rest) == 2 && rest[0] == "rm":
+		return workspaceVolumeRm(ctx, rest[1])
+	case len(rest) >= 1 && rest[0] == "create":
+		return workspaceVolumeCreate(ctx, volumeRoot, rest[1:])
 	}
-	return workspaceVolumeCreate(ctx, volumeRoot, rest[1:])
+	return workspaceUsageError("volume takes create NAME DIRECTORY, ls, or rm NAME")
+}
+
+// workspaceVolumeNames is the name of every base the service holds: the
+// daemon's `project` command without -project prints them, one per line.
+func workspaceVolumeNames(ctx context.Context) ([]string, error) {
+	out, code, err := workspaceCall(ctx, []string{"project"})
+	if err != nil {
+		return nil, fmt.Errorf("workspace: listing the volumes: %w", err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("workspace: listing the volumes: `project` failed (exit %d): %s", code, strings.TrimSpace(out))
+	}
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			names = append(names, line)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// workspaceVolumeLs prints every base and how many folders are attached to it:
+// the caller's own folders, counted by the project each names. A folder of
+// another caller is not visible here (folder ls lists the caller's), so the
+// count is the caller's attachments, not the service's.
+func workspaceVolumeLs(ctx context.Context) error {
+	names, err := workspaceVolumeNames(ctx)
+	if err != nil {
+		return err
+	}
+	folders, err := workspaceFolders(ctx)
+	if err != nil {
+		return err
+	}
+	counts := map[string]int{}
+	for _, f := range folders {
+		counts[f.Project]++
+	}
+	fmt.Fprintf(os.Stdout, "NAME\tATTACHMENTS\n")
+	for _, name := range names {
+		fmt.Fprintf(os.Stdout, "%s\t%d\n", name, counts[name])
+	}
+	return nil
+}
+
+// workspaceVolumeRm removes the base NAME: `down -project NAME -purge` on the
+// daemon, which releases its snapshots and deletes its canonical repository.
+// A folder record of any generation of the base keeps it: those folders hold
+// the containers' writable layers, so they are named, with the containers of
+// this caller that attach them, before anything is removed. Folders of other
+// callers are not visible here; the daemon refuses those itself (projectFolders).
+func workspaceVolumeRm(ctx context.Context, name string) error {
+	if !projectName.MatchString(name) {
+		return workspaceUsageError("volume rm: name %q must match %s", name, projectNameRule)
+	}
+	names, err := workspaceVolumeNames(ctx)
+	if err != nil {
+		return err
+	}
+	known := false
+	for _, n := range names {
+		if n == name {
+			known = true
+		}
+	}
+	if !known {
+		return fmt.Errorf("workspace: volume %s does not exist", name)
+	}
+	folders, err := workspaceFolders(ctx)
+	if err != nil {
+		return err
+	}
+	var refs []string
+	for id, f := range folders {
+		if f.Project != name {
+			continue
+		}
+		if containers := workspaceContainersWithFolder(id); len(containers) > 0 {
+			refs = append(refs, fmt.Sprintf("folder %s (container %s)", id, strings.Join(containers, ", ")))
+		} else {
+			refs = append(refs, "folder "+id)
+		}
+	}
+	sort.Strings(refs)
+	if len(refs) > 0 {
+		return fmt.Errorf("workspace: volume %s is still referenced: %s; remove those containers first (workspace rm NAME [--discard])",
+			name, strings.Join(refs, "; "))
+	}
+	out, code, err := workspaceCall(ctx, []string{"down", "-project", name, "-purge"})
+	if err != nil {
+		return fmt.Errorf("workspace: removing volume %s: %w", name, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("workspace: removing volume %s: `down -project %s -purge` failed (exit %d): %s",
+			name, name, code, strings.TrimSpace(out))
+	}
+	fmt.Fprintf(os.Stdout, "volume %s removed: %s\n", name, strings.TrimSpace(out))
+	return nil
+}
+
+// workspaceContainersWithFolder is the caller's containers whose record
+// attaches FOLDER, by name.
+func workspaceContainersWithFolder(folder string) []string {
+	dir, err := workspaceStateDir()
+	if err != nil {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		rec, err := loadWorkspaceRecord(strings.TrimSuffix(e.Name(), ".json"))
+		if err != nil || rec == nil {
+			continue
+		}
+		for _, a := range rec.Attachments {
+			if a.Folder == folder {
+				names = append(names, rec.Name)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // workspaceVolumeCreate writes a one-project file in the runtime directory and

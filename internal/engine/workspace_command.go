@@ -16,6 +16,8 @@ import (
 
 const workspaceUsage = `usage: workspace up -f FILE --name NAME [--bwrap BIN]
        workspace volume create NAME DIRECTORY [--volume-root DIR]
+       workspace volume ls
+       workspace volume rm NAME
        workspace cache create NAME SOCKET
        workspace cache rm NAME
        workspace ps

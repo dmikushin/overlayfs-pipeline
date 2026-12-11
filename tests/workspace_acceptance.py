@@ -132,6 +132,17 @@ def scenario(e):
     heads = {v: e.as_agent("git", "-C", os.path.join(e.home, "src-" + v), "rev-parse", "HEAD").stdout.strip() for v in "ab"}
     check("volume_published_is_source_head", canon == heads, "%s %s" % (canon, heads))
 
+    # A base may be deleted only by the uid that created it (ruling R2): the
+    # pair's service user is another uid on the same socket, and the daemon
+    # refuses its purge naming the agent's uid. vola has no folders yet, so the
+    # client-side folder check passes and the refusal is the daemon's.
+    r = e.as_svc("env", "BUILD_SNAPSHOTTER_CONTROL=" + fa.RUN + "/control.sock",
+                 os.path.join(e.bin, "workspace"), "volume", "rm", "vola", check_rc=False)
+    listed = e.ws("volume", "ls").stdout
+    check("volume_rm_refused_for_another_uid",
+          r.returncode != 0 and ("created by uid %d" % e.agent_uid) in r.stderr and "vola" in listed,
+          "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-500:], listed))
+
     for name in ("c1", "c2"):
         r = e.ws("up", "-f", e.write_container(name, name, FIRST), "--name", name, check_rc=False)
         check("up_%s" % name, r.returncode == 0 and e.unit(name) == "active", (r.stdout + r.stderr)[-600:])
@@ -215,6 +226,17 @@ def scenario(e):
     check("all_down_no_leases_uppers_kept", all(fid in f and not f[fid].get("lease") for fid, _ in m.values())
           and e.unit("c2") in ("inactive", "unknown"), "")
 
+    # volume ls (WORKSPACE-SPEC §4): every base, with the caller's folders counted by the base
+    # each names (checked against folder ls, not against a number: the scenario leaves folders of
+    # the failed starts behind too).
+    listed = e.folders()
+    want = {"vola": sum(1 for f in listed.values() if f.get("project") == "vola"),
+            "volb": sum(1 for f in listed.values() if f.get("project") == "volb")}
+    r = e.ws("volume", "ls", check_rc=False)
+    rows = dict(l.split("\t") for l in r.stdout.splitlines()[1:] if l)
+    check("volume_ls_lists_bases", r.returncode == 0 and rows == {k: str(v) for k, v in want.items()},
+          "rc=%d out=%r want=%s err=%r" % (r.returncode, r.stdout[-400:], want, r.stderr[-300:]))
+
     # rm (WORKSPACE-SPEC §4): the folders hold c1's writes, so without --discard it refuses; with
     # it the record, the folders and their leases go and the volumes (vola, volb) stay.
     c1_folders = {m[("c1", v)][0] for v in ("vola", "volb")}
@@ -230,6 +252,24 @@ def scenario(e):
     check("rm_discard_removes_container", r.returncode == 0 and rec.returncode != 0
           and not (c1_folders & left) and c2_folders <= left and "c2" in e.ws("ps").stdout,
           "rc=%d err=%r left=%s" % (r.returncode, r.stderr[-400:], c1_folders & left))
+
+    # volume rm (WORKSPACE-SPEC §4): c2's folders still reference both bases, so volb is refused
+    # and named with its container; once c2 is discarded, the base goes and volume ls says so.
+    r = e.ws("volume", "rm", "volb", check_rc=False)
+    listed = e.ws("volume", "ls").stdout
+    check("volume_rm_refuses_referenced", r.returncode != 0 and "container c2" in r.stderr
+          and "volb\t2" in listed, "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-400:], listed))
+    # c4's record names the folders the dying-sandbox start left, so it goes too.
+    for name in ("c2", "c4"):
+        r = e.ws("rm", "--discard", name, check_rc=False)
+        if r.returncode != 0:
+            check("volume_rm_removes_unreferenced", False, "rm --discard %s: %r" % (name, r.stderr[-300:]))
+            break
+    else:
+        r = e.ws("volume", "rm", "volb", check_rc=False)
+        listed = e.ws("volume", "ls").stdout
+        check("volume_rm_removes_unreferenced", r.returncode == 0 and "volb" not in listed and "vola" in listed,
+              "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-400:], listed))
 
 
 def shared_cache_demo(e, a):

@@ -221,7 +221,9 @@ func (d *daemonStub) serve(conn *net.UnixConn) {
 	if err != nil || len(rights) < 3 {
 		return
 	}
-	reply := ""
+	// The reply of the most specific match wins, so "project" (the listing)
+	// does not answer a "down -project" request that contains it.
+	reply, best := "", -1
 	for words, r := range d.replies {
 		ok := true
 		for _, w := range strings.Fields(words) {
@@ -230,8 +232,8 @@ func (d *daemonStub) serve(conn *net.UnixConn) {
 				break
 			}
 		}
-		if ok {
-			reply = r
+		if ok && len(strings.Fields(words)) > best {
+			reply, best = r, len(strings.Fields(words))
 		}
 	}
 	if reply != "" {

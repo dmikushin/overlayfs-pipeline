@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -226,6 +227,12 @@ type projectState struct {
 	File  string `json:"file"`
 	Epoch int    `json:"epoch"`
 	Down  bool   `json:"down"`
+	// Owner is the uid that created the base (ruling R2): `up --source` run
+	// through the control socket records the peer uid here, and a client's
+	// `down -purge` is refused unless it comes from that uid. A record without
+	// it (an operator's own up, or one from before this field) stays
+	// operator-only for purging; nothing is migrated.
+	Owner int `json:"owner,omitempty"`
 }
 
 // reservedPrefixes are the managed and checkpoint prefixes of snapshot
@@ -486,7 +493,21 @@ func (p *project) saveState() error {
 }
 
 // projectCommand prints the project's record (`project -project P`).
+// projectCommand prints one project's state; with no NAME it prints the name of
+// every stored project, one per line, which is what `workspace volume ls`
+// counts attachments against.
 func projectCommand(cfg *Config, name string) error {
+	if name == "" {
+		names, err := projectNames(cfg)
+		if err != nil {
+			return err
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			fmt.Fprintln(clientStdout, n)
+		}
+		return nil
+	}
 	p, err := loadProject(cfg, name)
 	if err != nil {
 		return err

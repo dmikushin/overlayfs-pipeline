@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -296,6 +297,21 @@ func cutUTF8(s string, n int) string {
 
 // peerUIDEnv carries the requesting peer's uid into a request process.
 const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
+
+// peerUID is the uid of the client a request process serves (the socket's peer
+// credential, passed down by the daemon), and false when the process is the
+// operator running a command itself: no peer then.
+func peerUID() (int, bool) {
+	v := os.Getenv(peerUIDEnv)
+	if v == "" {
+		return 0, false
+	}
+	uid, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, false
+	}
+	return uid, true
+}
 
 // flagValue returns the value of -name (or --name, or -name=value) in args,
 // "" when absent. args are read as flags up to "--" or the first non-flag

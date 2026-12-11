@@ -89,13 +89,19 @@ func onlyNames(kind string, min, max int) func([]string) error {
 }
 
 var requestSchemas = map[string]requestSchema{
-	"project": {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
+	// project: one project's state with -project, else the name of every one.
+	"project": {values: map[string]*regexp.Regexp{"project": projectName}},
 	// up: the project file on descriptor 3; a new project's first commit as
 	// a pack on descriptor 4 with its id.
 	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "modules-fd": regexp.MustCompile(`^5$`), "tip": oidPattern},
 		needs: []string{"file-fd"}, extra: []int{1, 2, 3}},
-	// down: any client (reversible by up); --purge is the operator's.
-	"down":   {values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
+	// down: any client (reversible by up). --purge is the one destructive
+	// form a client may ask for, because `workspace volume rm` is a user
+	// command (WORKSPACE-SPEC §4) and it is how a base goes: the daemon
+	// refuses the purge while any folder record of any generation of the
+	// project exists (projectFolders, in the purge path), which is what keeps
+	// another caller's container from losing its layers.
+	"down":   {bools: []string{"purge"}, values: map[string]*regexp.Regexp{"project": projectName}, needs: []string{"project"}},
 	"ps":     {},
 	"config": {values: map[string]*regexp.Regexp{"project": projectName}},
 	"logs": {bools: []string{"full-argv"}, values: map[string]*regexp.Regexp{"project": projectName},

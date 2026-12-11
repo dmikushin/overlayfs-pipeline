@@ -114,6 +114,14 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		}
 	}
 	old, oldErr := loadProject(cfg, spec.Project)
+	// Ruling R2: a base belongs to the uid that created it. A request from the
+	// control socket carries that uid from the kernel's peer credential
+	// (peerUIDEnv); an operator's own up records none, and a later up by
+	// anyone keeps the owner the record already has.
+	owner := 0
+	if oldErr == nil {
+		owner = old.state.Owner
+	}
 	// advanced: --source moved the published line of an existing project
 	// forward; its new tip gets a source checkout of its own.
 	advanced := false
@@ -121,11 +129,14 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if objects == nil {
 			return usageError{fmt.Errorf("up: project %s is new; give its first published commit with --source REPO", spec.Project)}
 		}
+		if uid, client := peerUID(); client {
+			owner = uid
+		}
 		if err := createVolumeSourceRepository(p.repo, objects, tip); err != nil {
 			return err
 		}
 		killPoint("up-canonical")
-		logger.Info("project created", "project", p.name, "tip", tip)
+		logger.Info("project created", "project", p.name, "tip", tip, "owner", owner)
 	} else if objects != nil {
 		if advanced, err = fastForwardVolumeSource(cfg, p, objects, tip); err != nil {
 			return err
@@ -260,7 +271,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			continue
 		}
 		unchanged := oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch && !seeded
-		p.state = projectState{File: string(data), Epoch: epoch, Down: false}
+		p.state = projectState{File: string(data), Epoch: epoch, Down: false, Owner: owner}
 		err = p.saveState()
 		if err == nil {
 			killPoint("up-state-saved")
@@ -444,6 +455,16 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	if err != nil {
 		return err
 	}
+	// Ruling R2: through the control socket a base may be purged only by the
+	// uid that created it; the operator (a command run here with -config, no
+	// peer) may purge any. A record with no owner - an operator's up, or one
+	// from before the field existed - is operator-only, nothing is migrated.
+	if purge {
+		uid, client := peerUID()
+		if err := purgeRefusal(p, uid, client); err != nil {
+			return err
+		}
+	}
 	state, err := stateLock(cfg, name, unix.LOCK_EX)
 	if err != nil {
 		return err
@@ -500,6 +521,24 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 	}
 	fmt.Fprintf(clientStdout, "project %s is down: nothing deleted; up brings it back\n", name)
 	logger.Info("project down", "project", name, "purge", false)
+	return nil
+}
+
+// purgeRefusal is what a client's purge gets when the base is not its own
+// (ruling R2): a base may be deleted only by the uid that created it, and one
+// with no recorded owner by the operator alone. UID and CLIENT are the socket's
+// peer credential and whether there is one at all: the operator's own command
+// has none and is never refused here.
+func purgeRefusal(p *project, uid int, client bool) error {
+	if !client {
+		return nil
+	}
+	switch {
+	case p.state.Owner == 0:
+		return usageError{fmt.Errorf("project %s has no recorded owner, so only the operator can purge it (down -project %s -purge as the service user, or -config here)", p.name, p.name)}
+	case p.state.Owner != uid:
+		return usageError{fmt.Errorf("project %s was created by uid %d, so only that uid (or the operator) can purge it; your uid %d may not", p.name, p.state.Owner, uid)}
+	}
 	return nil
 }
 

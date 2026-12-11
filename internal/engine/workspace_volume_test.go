@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -66,7 +67,8 @@ func TestWorkspaceVolumeCreateRefusals(t *testing.T) {
 // check runs after the flags, so a bad DIRECTORY is the refusal seen.
 func TestWorkspaceVolumeMain(t *testing.T) {
 	var use usageError
-	for _, args := range [][]string{{"volume"}, {"volume", "create"}, {"volume", "rm", "v"},
+	for _, args := range [][]string{{"volume"}, {"volume", "create"}, {"volume", "ls", "extra"},
+		{"volume", "rm"}, {"volume", "rm", "a", "b"},
 		{"volume", "create", "v", "/x", "extra"}, {"volume", "create", "v", "--volume-root"}} {
 		err := workspaceVolumeMain(context.Background(), args)
 		if !errors.As(err, &use) {
@@ -83,6 +85,99 @@ func TestWorkspaceVolumeMain(t *testing.T) {
 		err := workspaceVolumeMain(context.Background(), form)
 		if !errors.As(err, &use) || !strings.Contains(err.Error(), "is not a directory") {
 			t.Errorf("%v: %v, want the DIRECTORY refusal", form, err)
+		}
+	}
+}
+
+// TestWorkspaceVolumeLs: every base the daemon lists, with how many of the
+// caller's folders are attached to it (by the project each folder names).
+func TestWorkspaceVolumeLs(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	stub.want([]string{"project"}, "volb\nvola\nvolc")
+	fa := workspaceFolderID(os.Getuid(), "c1", "vola")
+	fb := workspaceFolderID(os.Getuid(), "c2", "vola")
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"project":"vola"},{"id":%q,"project":"vola"}]}`, fa, fb))
+
+	out, err := captureStdout(func() error { return workspaceVolumeLs(context.Background()) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "NAME\tATTACHMENTS\nvola\t2\nvolb\t0\nvolc\t0\n"
+	if out != want {
+		t.Fatalf("volume ls printed\n%q\nwant\n%q", out, want)
+	}
+}
+
+// TestWorkspaceVolumeRmRefusesReferenced: a folder record of the base keeps it,
+// and the refusal names the folder and the container that attaches it; nothing
+// is sent to the daemon to remove anything.
+func TestWorkspaceVolumeRmRefusesReferenced(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	stub.want([]string{"project"}, "vola\nvolb")
+	fid := workspaceFolderID(os.Getuid(), "c1", "vola")
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"project":"vola"}]}`, fid))
+	stub.want([]string{"down", "-purge"}, "must not run")
+	if err := saveWorkspaceRecord(&workspaceRecord{Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
+		Attachments: []workspaceAttachment{{Volume: "vola", Target: "/a", Folder: fid}}}); err != nil {
+		t.Fatal(err)
+	}
+	err := workspaceVolumeRm(context.Background(), "vola")
+	if err == nil || !strings.Contains(err.Error(), "folder "+fid) || !strings.Contains(err.Error(), "container c1") ||
+		!strings.Contains(err.Error(), "workspace rm") {
+		t.Fatalf("volume rm of a referenced base: %v, want a refusal naming the folder, the container and rm", err)
+	}
+	for _, call := range stub.calls() {
+		if strings.Contains(call, "down") {
+			t.Fatalf("volume rm sent a removal for a referenced base: %v", stub.calls())
+		}
+	}
+}
+
+// TestWorkspaceVolumeRmRemoves: with no folder record left the base goes, by
+// the daemon's own `down -project NAME -purge`.
+func TestWorkspaceVolumeRmRemoves(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	stub.want([]string{"project"}, "vola\nvolb")
+	stub.want([]string{"-op", "ls"}, `{"folders":[]}`)
+	stub.want([]string{"down", "-purge"}, "project vola is purged: 2 snapshots released, canonical repository deleted")
+
+	out, err := captureStdout(func() error { return workspaceVolumeRm(context.Background(), "vola") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "volume vola removed") || !strings.Contains(out, "2 snapshots released") {
+		t.Fatalf("volume rm printed %q", out)
+	}
+	sent := strings.Join(stub.calls(), "\n")
+	if !strings.Contains(sent, "down -project vola -purge") {
+		t.Fatalf("volume rm did not send the purge; the daemon was asked:\n%s", sent)
+	}
+}
+
+// TestWorkspaceVolumeRmAbsent: a name the daemon does not list is refused
+// before anything is asked about folders or removal.
+func TestWorkspaceVolumeRmAbsent(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	stub.want([]string{"project"}, "volb")
+	err := workspaceVolumeRm(context.Background(), "vola")
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("volume rm of an absent base: %v", err)
+	}
+	for _, call := range stub.calls() {
+		if strings.Contains(call, "-op") || strings.Contains(call, "down") {
+			t.Fatalf("volume rm of an absent base asked more than the list: %v", stub.calls())
 		}
 	}
 }
