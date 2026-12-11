@@ -114,6 +114,7 @@ gc.go:pruneFlatLocks	unlink	idempotent:gc.go:sweep
 gc.go:pruneLeases	unlink	journal
 gc.go:safeRemove	gc,unlink	journal
 gc.go:sweep	gc	journal
+hooks_test_build.go:jobGate	overwrite	idempotent:hooks_test_build.go:jobGate (test-hooks build only: JOB_STUBBORN.pid is scaffolding under <state>/test-hooks, rewritten on every attempt and removed by the jobterm fixture; scrubEnv keeps test hooks out of release builds and no user data is touched)
 identity.go:journalFormat	rename	idempotent:identity.go:journalFormat (the rename is the log rotation to format_migrations.log.1; a kill after it leaves .1 holding the old lines and the next append recreates the log; the next rotation replaces .1 again; rerun at every migration step, daemon start)
 identity.go:migrateStateTo	overwrite	idempotent:identity.go:migrateStateTo (journalFormat started/done; rerun at daemon start) + journal.go:sweepAtomicTemps
 identity.go:writeDaemonRecord	overwrite	idempotent:journal.go:sweepAtomicTemps
