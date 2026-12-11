@@ -2,8 +2,8 @@ package main
 
 // The Go halves of the engine's folder primitives against outcomes recorded
 // from the Python oracle before it was deleted: the safepath primitives (the
-// port of folder_safepath.py) replayed on the mirrored fixtures, and the shadow
-// job (the port of folder_rechain.py --mode shadow) against the report and the
+// the port of the deleted folder_safepath.py) replayed on the mirrored fixtures, and the shadow
+// job (the port of the deleted folder_rechain.py's shadow mode) against the report and the
 // shadow state it wrote. The goldens live in testdata/; a change in either
 // implementation that moves a result, a mode, a digest or a field fails here.
 
@@ -452,9 +452,7 @@ func publishedTip(t *testing.T, r *folderRecord) string {
 	return p
 }
 
-// shadowPythonRun runs folder_rechain.py --mode shadow (the oracle) on R's
-// fixture and returns its report.
-func shadowRefState(t *testing.T, repo, id string) (string, []string, map[string]any) {
+// shadowRefState(t *testing.T, repo, id string) (string, []string, map[string]any) {
 	t.Helper()
 	ref := shadowRefPrefix + id
 	commit := gitRun(t, repo, "rev-parse", "--verify", ref+"^{commit}")

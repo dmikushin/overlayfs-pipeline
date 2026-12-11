@@ -52,7 +52,7 @@
 # folder_adopt_worktree.go:unregisterWorktree (the rename aside and the removal of the whole aside root, moved out of
 # finishWorktreeAdopt; journal: kill point worktree-adopt-unregistered). 109 rows.
 # Slice c2shadow (this branch, unsigned) added the two rows of folder_rechain_go.go:runShadowGo and
-# folder_rechain_go.go:takeShadow: the shadow job is Go now (folder_rechain.py --mode shadow ported), so its
+# folder_rechain_go.go:takeShadow: the shadow job is Go (the deleted Python shadow mode's port), so its
 # scratch-shadow directory and the index copy in it are the engine's own site; restore stays in the Python script.
 # 119 rows, one per derived function, KINDS equal to the derivation (runShadowGo rmtree, takeShadow overwrite; the
 # derivation scans .go files only, so the Python script keeps no row).

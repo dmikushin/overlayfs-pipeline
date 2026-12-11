@@ -193,7 +193,7 @@ state/locks/folder-job-*	a previous release's folder-job command, or the current
 backend/folders	folder.go:folderCreate, folder_adopt.go:folderAdopt (MkdirAll dirname of the store)	pipeline lifetime	never (directory); with backend at a store loss
 backend/folders/*	folder.go:folderCreate, folder_adopt.go:folderAdopt (cfg.folderStore); folder_shadow.go:folderRestoreLost after a store loss	create to release or reap	folder.go:folderRemove (folder job op remove, from folder_shadow.go:removeFolder); folderCreate's rollback (RemoveAll r.Store); after a kill folder_shadow.go:recoverRemove / folder.go:recoverCreate
 backend/folders/*/upper	folder.go:folderPrepare (with work and trash)	with its store	removed with the store (same reclaim)
-backend/folders/*/upper/**	the agent through the folder mount (fork fuse-overlayfs), folder_repo.go:buildFolderRepo (the .git gitdir files), folder_rechain.py (rechain, restore)	with its store	removed with the store; bounded by max_upper_bytes (fork option)
+backend/folders/*/upper/**	the agent through the folder mount (fork fuse-overlayfs), folder_repo.go:buildFolderRepo (the .git gitdir files), folder_rechain_go.go (rechain, materialize), folder_restore_go.go (restore)	with its store	removed with the store; bounded by max_upper_bytes (fork option)
 backend/folders/*/work	folder.go:folderPrepare; folder.go:folderMount empties it before each mount	with its store	removed with the store
 backend/folders/*/work/**	fork fuse-overlayfs (workdir)	one mount	folder.go:emptyDir at the next folderMount; removed with the store
 backend/folders/*/trash	folder.go:folderPrepare	with its store	removed with the store
@@ -210,8 +210,8 @@ backend/folders/*/scratch-gitstate	folder_gitstate_go.go:folderGitState (<store>
 backend/folders/*/scratch-gitstate/**	folder_gitstate_go.go:folderGitState, folder_overlay.go:overlayGitfileMask (gitmask)	with scratch-gitstate	with scratch-gitstate (same reclaim)
 backend/folders/*/rechain-plan	folder_rechain_go.go:plan (rechain) and folder_restore_go.go:planRestore (restore) rename <store>/rechain-plan.tmp here	a rechain or a restore	folder.go:finishRechain, rollBackRechain, materialize (RemoveAll planDir); folderUnitCommand settle; with the store
 backend/folders/*/rechain-plan/**	folder_rechain_go.go / folder_restore_go.go (plan.json, objects)	with rechain-plan	with rechain-plan (same reclaim)
-backend/folders/*/rechain-plan.tmp	folder_rechain.py	one plan write	folder.go:folderUnitCommand settle; with the store
-backend/folders/*/rechain-plan.tmp/**	folder_rechain.py	with rechain-plan.tmp	with it
+backend/folders/*/rechain-plan.tmp	folder_rechain_go.go:plan, folder_restore_go.go:planRestore	one plan write	folder.go:folderUnitCommand settle; with the store
+backend/folders/*/rechain-plan.tmp/**	folder_rechain_go.go / folder_restore_go.go	with rechain-plan.tmp	with it
 backend/folders/*/adopt	folder_adopt.go:folderAdopt (state.tar, upper.tar, objects.pack, module.pack)	one adopt	folder_adopt.go:folderAdopt (RemoveAll adoptDir at its end); with the store
 backend/folders/*/adopt/**	folder_adopt.go:folderAdopt	with adopt	with adopt
 backend/folders/*/sent.git	folder.go:folderCreate (create from a base the canonical lacks), folder_adopt.go:folderAdopt (initBorrowing)	with its store	removed with the store
@@ -232,7 +232,7 @@ projects/*/gitviews/*.request-*.git	folder_agent.go:agentTranslate (one request'
 projects/*/gitviews/*.request-*.git/**	folder_gitview.go:buildFolderGitViewAt	with its view	with it
 projects/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll)	project lifetime	with projects/* (volume_source.go:down -purge)
 projects/*/shadows/*.git	folder_gitview.go:ensureShadowRepo (built at <id>.git.tmp-<pid>, renamed)	create to release or reap	folder_shadow.go:removeFolder; collected and capped by the shadow job (folder_shadow.go gcShadowRepo, shadowCap)
-projects/*/shadows/*.git/**	folder_rechain.py --mode shadow, folder_gitstate_go.go:folderGitState, folder_agent.go:deliverClientPack (packs, overlayfs-pipeline-folder-head, overlayfs-pipeline-delivered), folder.go:keepPlanObjects	with the shadow repository	with it; incoming-* and half-written packs: folder_agent.go:sweepDeliveryLeftovers
+projects/*/shadows/*.git/**	folder_rechain_go.go:runShadowGo, folder_gitstate_go.go:folderGitState, folder_agent.go:deliverClientPack (packs, overlayfs-pipeline-folder-head, overlayfs-pipeline-delivered), folder.go:keepPlanObjects	with the shadow repository	with it; incoming-* and half-written packs: folder_agent.go:sweepDeliveryLeftovers
 projects/*/shadows/*.git.tmp-*	folder_gitview.go:ensureShadowRepo	one creation	renamed into place or removed by the defer; after a kill the next ensureShadowRepo removes one whose pid is dead
 projects/*/shadows/*.git.tmp-*/**	git init (ensureShadowRepo)	with its .tmp	with it
 projects/*/shadows/*.git.objects-lock	folder_agent.go:lockShadowObjects (inode verified after the flock)	create to release or reap	folder_shadow.go:removeShadowRepo (removeFolder: release, reap, recoverRemove) unlinks it holding it, after the repository; with projects/* at down -purge
@@ -253,7 +253,7 @@ shadow/*/gitviews/*.request-*.git	folder_agent.go:agentTranslate (one request's 
 shadow/*/gitviews/*.request-*.git/**	folder_gitview.go:buildFolderGitViewAt [non-tmpfs layout, from the code only]	with its view	with it
 shadow/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge)
 shadow/*/shadows/*.git	folder_gitview.go:ensureShadowRepo (built at <id>.git.tmp-<pid>, renamed) [non-tmpfs layout, from the code only]	create to release or reap	folder_shadow.go:removeFolder; collected and capped by the shadow job (folder_shadow.go gcShadowRepo, shadowCap)
-shadow/*/shadows/*.git/**	folder_rechain.py --mode shadow, folder_gitstate_go.go:folderGitState, folder_agent.go:deliverClientPack (packs, overlayfs-pipeline-folder-head, overlayfs-pipeline-delivered), folder.go:keepPlanObjects [non-tmpfs layout, from the code only]	with the shadow repository	with it; incoming-* and half-written packs: folder_agent.go:sweepDeliveryLeftovers
+shadow/*/shadows/*.git/**	folder_rechain_go.go:runShadowGo, folder_gitstate_go.go:folderGitState, folder_agent.go:deliverClientPack (packs, overlayfs-pipeline-folder-head, overlayfs-pipeline-delivered), folder.go:keepPlanObjects [non-tmpfs layout, from the code only]	with the shadow repository	with it; incoming-* and half-written packs: folder_agent.go:sweepDeliveryLeftovers
 shadow/*/shadows/*.git.tmp-*	folder_gitview.go:ensureShadowRepo [non-tmpfs layout, from the code only]	one creation	renamed into place or removed by the defer; after a kill the next ensureShadowRepo removes one whose pid is dead
 shadow/*/shadows/*.git.tmp-*/**	git init (ensureShadowRepo) [non-tmpfs layout, from the code only]	with its .tmp	with it
 shadow/*/shadows/*.git.objects-lock	folder_agent.go:lockShadowObjects (inode verified after the flock) [non-tmpfs layout, from the code only]	create to release or reap	folder_shadow.go:removeShadowRepo (removeFolder: release, reap, recoverRemove) unlinks it holding it, after the repository; with projects/* at down -purge
@@ -271,6 +271,6 @@ uppers/.adopted/*	folder_adopt_worktree.go:finishWorktreeAdopt (the old worktree
 uppers/.adopted/*/**	the parked upper's contents	with its directory	with uppers/.adopted/*
 mount:run-folders/*/*	folder.go:folderMount (fork fuse-overlayfs, the folder's unit <svc>-folder@<id>.service)	while the folder is mounted	the unit's stop; folder.go:folderRemove (fusermount3 -u -z r.Mount)
 mount:run-folders/*.repo/*.git	folder.go:folderGitMount (fork fuse-overlayfs over the folder's repository)	while the folder is mounted	the unit's stop; folder.go:folderRemove (fusermount3 -u -z r.RepoMount)
-mount:backend/folders/*/scratch/*	folder_rechain.py (view, mnt)	one script run	folder.go:folderUnitCommand settle and folderRemove (fusermount3 -u -z)
-mount:backend/folders/*/scratch-shadow/view	folder_rechain.py --mode shadow	one shadow run	folder.go:folderRemove (fusermount3 -u -z)
+mount:backend/folders/*/scratch/*	folder_rechain_go.go (view, mnt), folder_restore_go.go (view, mnt)	one script run	folder.go:folderUnitCommand settle and folderRemove (fusermount3 -u -z)
+mount:backend/folders/*/scratch-shadow/view	folder_rechain_go.go:runShadowGo	one shadow run	folder.go:folderRemove (fusermount3 -u -z)
 mount:backend/folders/*/scratch-gitstate/view	folder_gitstate_go.go:folderGitState (fov over gitmask, the upper and the lowers)	one shadow job	folder_gitstate_go.go:folderGitState deferred unmountQuietly (fusermount3 -u -z) and the next call's start (fusermount3 -u -z); folder.go:folderRemove (fusermount3 -u -z, slice b6-leaks)

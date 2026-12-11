@@ -87,7 +87,6 @@ Put `OUT` outside the checkout. The folder acceptance tests use their own dispos
 | Path | Contents |
 |---|---|
 | `cmd/workspace/` | daemon and snapshot lifecycle |
-| `folder_*.py` | the service's folder helpers still shipped in a release: `folder_rechain.py`, `folder_safepath.py` |
 | `cmd/workspace/workspace*.go` | the `workspace` command: volumes, containers, caches |
 | `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
 | `examples/` | runnable project examples |

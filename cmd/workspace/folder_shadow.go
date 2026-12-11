@@ -5,7 +5,7 @@ package main
 //   - Shadow: the folder's state (HEAD, index, working tree with untracked
 //     files and exact permission bits, branches and tags) as git objects in
 //     the folder's PRIVATE shadow repository <private>/<project>/shadows/<id>.git
-//     under refs/overlayfs-pipeline/shadow/<id> (the deleted folder_rechain.py --mode
+//     under refs/overlayfs-pipeline/shadow/<id> (folder_rechain_go.go:runShadowGo,
 //     shadow). Not in the folder's own repository: that one is the upper of the
 //     agent's git mount, and the fork's protect= guards only names directly
 //     below its root, so the agent could delete a ref or an object file there.
@@ -423,7 +423,7 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 
 // folderRestoreJob is the restore job (folder-job, the host's namespaces):
 // the store's directories, the repository (rebuilt when it went too), then
-// the deleted folder_rechain.py --mode restore.
+// folder_restore_go.go:runRestoreGo.
 func folderRestoreJob(cfg *Config, r *folderRecord, fov string) error {
 	for _, dir := range []string{r.upper(), r.work(), r.trash()} {
 		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {

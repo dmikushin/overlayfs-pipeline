@@ -503,8 +503,7 @@ func (x *rechainRunner) apply(p *rechainPlan) (map[string]any, error) {
 }
 
 // rechainList: a list of the rechain report is [] when empty, never null. The contract is the
-// Python report's, which the Go rechain replaced (folder_rechain.py:552, :613 initialised all
-// six as []): every consumer reads the report's lists, and a null where a list is promised made
+// Python report's, which this job replaced (its report initialised all six as []): every consumer reads the report's lists, and a null where a list is promised made
 // folder_acceptance's keep_no_build_dirs_loses_nothing compare a project's
 // deleted_build_outputs with [] and fail on a no-build_dirs project.
 func rechainList(s []string) []string {
@@ -581,7 +580,7 @@ func runRechainGo(r *folderRecord, fov, mode, store string, old, next []string, 
 
 // --------------------------------------------------------------- shadow
 //
-// folder_rechain.py's take_shadow: the folder's state as git objects in its
+// The shadow job, the port of the deleted folder_rechain.py's take_shadow: the folder's state as git objects in its
 // private shadow repository, under refs/overlayfs-pipeline/shadow/<id>. A
 // commit whose tree is the working tree W (tracked and untracked files, plus
 // the ignored files that count as work, A5), whose parents are HEAD, a commit
@@ -681,7 +680,7 @@ func (s *shadowTake) out(work, index string, args ...string) (string, error) {
 // viewRef: the object id the ref NAME (HEAD, refs/...) of the git view names,
 // read from its files (loose, then packed-refs), "" when it does not resolve.
 // No git runs: git skips a ref whose object is missing, which would hide a ref
-// the folder has to wait for (folder_rechain.py view_ref).
+// the folder has to wait for.
 func viewRef(gitDir, name string) string {
 	for range 5 {
 		b, err := os.ReadFile(filepath.Join(gitDir, name))
@@ -711,7 +710,7 @@ func viewRef(gitDir, name string) string {
 }
 
 // viewRefs: {refname: oid} of the view's refs below PREFIXES, loose files and
-// packed-refs (folder_rechain.py view_refs).
+// packed-refs.
 func viewRefs(gitDir string, prefixes ...string) map[string]string {
 	refs := map[string]string{}
 	if packed, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
@@ -746,7 +745,7 @@ func viewRefs(gitDir string, prefixes ...string) map[string]string {
 	return refs
 }
 
-// recoverIndexBlobs (folder_rechain.py recover_index_blobs, ruling F8): the
+// recoverIndexBlobs (ruling F8): the
 // index's blobs the service does not have, recovered from the folder's tree
 // where the file the view shows still hashes to the index's blob; written into
 // the job's object directory. Returns the paths still missing.
@@ -843,7 +842,7 @@ func (s *shadowTake) recoverIndexBlobs() ([]string, error) {
 
 // shadowIgnored: the upper's files git ignores in VIEW, decided per repository
 // (a path inside a submodule follows the submodule's own rules;
-// folder_rechain.py ignored_upper).
+// the ignored files are decided per repository).
 func (s *shadowTake) shadowIgnored(gitlinks []string) ([]string, error) {
 	files, err := upperFiles(s.r.upper())
 	if err != nil {
@@ -909,7 +908,7 @@ func (s *shadowTake) shadowIgnored(gitlinks []string) ([]string, error) {
 	return slices.Compact(ignored), nil
 }
 
-// globCase: fnmatch.fnmatchcase (folder_rechain.py's ignored-work match): '*'
+// globCase: the ignored-work match the report was measured with ('*'
 // matches any run of characters including '/', '?' one character, [set] and
 // [!set] a class. filepath.Match would differ on '*': it stops at '/'.
 func globCase(pattern, name string) bool {
@@ -987,7 +986,7 @@ func matchClass(cls string, c byte) (hit, ok bool) {
 
 // shadowRecordOf: the commit, record and working-tree id of the folder's
 // shadow ref, or ("", nil, "", reason) when it is missing or unreadable
-// (folder_rechain.py shadow_record; readShadowRecord in folder_shadow.go reads
+// (readShadowRecord in folder_shadow.go reads
 // the same record without its working tree).
 func shadowRecordOf(r *folderRecord) (string, map[string]any, string, string) {
 	repo := r.shadowRepo()
@@ -1034,7 +1033,7 @@ func sameJSON(a, b any) bool {
 	return err1 == nil && err2 == nil && bytes.Equal(x, y)
 }
 
-// takeShadow is the shadow job (folder_rechain.py take_shadow). It returns the
+// takeShadow is the shadow job. It returns the
 // report; a folder whose objects the service lacks waits for its next request
 // (ruling F8) and the report says so.
 func (s *shadowTake) takeShadow() (shadowReport, error) {
@@ -1305,7 +1304,7 @@ func runShadowGo(r *folderRecord, fov, store, base, published string, out io.Wri
 		return err
 	}
 	if rep.Waiting != "" {
-		// As folder_rechain.py: a waiting job reports the reason and nothing
+		// A waiting job reports the reason and nothing
 		// else (nothing of the folder's state was read).
 		return json.NewEncoder(out).Encode(map[string]any{"mode": "shadow", "waiting": rep.Waiting,
 			"seconds": time.Since(t0).Seconds()})

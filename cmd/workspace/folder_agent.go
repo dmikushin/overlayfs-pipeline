@@ -802,7 +802,7 @@ func clientDelivery(gitDir string, args []string) (*os.File, []string, error) {
 // what the head reaches from the commits' walk but not from the index's
 // objects, so --indexed-objects re-sent every indexed blob (measured: a second
 // sync in a row delivered 357 bytes); the engine reads the index's blobs only
-// (folder_rechain.py recover_index_blobs), never the index's cached trees.
+// (the shadow job's recoverIndexBlobs), never the index's cached trees.
 func stagedBlobs() []string {
 	var oids []string
 	// Quiet: an unborn HEAD is the case below, not an error.
@@ -1256,7 +1256,7 @@ func sweepDeliveryLeftovers(repo string) error {
 	// Only the engine's own temporaries: writeAtomic's ".<base>-<digits>"
 	// (copyObjects into the shadow, always under this lock). Git writes into
 	// the same directories without this lock (the shadow's pack-objects in
-	// folder_rechain.py, folderGitState's commit-tree, hash-object), its
+	// the shadow job, folderGitState's commit-tree, hash-object), its
 	// temporaries named tmp_obj_*, tmp_pack_*, tmp_idx_*, tmp_rev_* (strace,
 	// slices/folder-final-landing): the name, not the lock, keeps a live git
 	// write from being swept, so the pattern is exactly writeAtomic's

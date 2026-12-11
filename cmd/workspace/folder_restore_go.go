@@ -4,7 +4,7 @@ package main
 // A4, D1): a folder whose store or lowers are gone is rebuilt on the published
 // tip from the state its shadow job recorded (folderGitState's commit) --
 // HEAD, index and working tree -- because the agent's repository went with the
-// store. The Python the mode replaced is folder_rechain.py; the behaviour it
+// store. The Python the mode replaced has been deleted; the behaviour it
 // must keep, measured by folder_restore_diff_test.go, is
 // swarm/C3-restore.md.
 //
@@ -70,7 +70,7 @@ type shadowSnapshot struct {
 
 // restoreRefusal is a folder's state the restore cannot use: its reason is the
 // job's stderr line and the job ends with exit 3 (the Python's read_shadow
-// contract, folder_rechain.py:261).
+// contract, readRestoreShadow).
 type restoreRefusal struct{ reason string }
 
 func (e *restoreRefusal) Error() string { return e.reason }

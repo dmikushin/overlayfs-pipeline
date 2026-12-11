@@ -25,6 +25,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
 # The disposable users; FOLDER_SVC names another pair (<svc>, <svc>-agent), so two harnesses on one
@@ -1422,15 +1423,46 @@ def purgerace(e):
 
 def safepath(a):
     """Ruling F1/F2 (design/one-folder.md, after the independent review of folder-all2): the service-side
-    file operations refuse a symlink the client placed. The shapes ran folder_rechain.py while it existed
-    (tests/folder_safepath_fixture.sh, the review's probes); with the rechain in Go their end-to-end form is
-    the rechain modes of this harness, and what runs here is the Go tests of the same refusals: undelete, the
-    repository clean-up, the submodule links and the overlay primitives (TestUndelete, TestSanitize,
-    TestLinkSubmodules, TestOverlayPrimitivesMatchRecorded). Needs no disposable users."""
+    file operations refuse a symlink the client placed, and an opaque directory of the upper keeps the
+    lower-identical drop (ruling F2). The three shapes the review's probes ran through the rechain (an
+    ignored symlink the new base writes through, the same where the write removes a directory, an opaque
+    d/) now run through the Go job: TestRechainSafepathShapes drives runRechainGo on seeded fixtures and
+    writes what it measured to $C5_RECHAIN_SHAPES_OUT, the key=value lines tests/folder_safepath_fixture.sh
+    printed while it existed. Undelete, the repository clean-up, the submodule links and the overlay
+    primitives run as their Go tests. Needs no disposable users."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    shapes = tempfile.mkstemp(prefix="rechain-shapes-")[1]
+    env = dict(os.environ, GO111MODULE="on", C5_RECHAIN_SHAPES_OUT=shapes)
+    p = subprocess.run(["go", "test", "-count=1", "-run", "^TestRechainSafepathShapes", "-v", "./cmd/workspace"],
+                       cwd=here, env=env, capture_output=True, text=True)
+    vals = {}
+    try:
+        with open(shapes) as f:
+            for line in f:
+                k, _, v = line.rstrip("\n").partition("=")
+                vals[k] = v
+    except FileNotFoundError:
+        pass
+    try:
+        os.unlink(shapes)
+    except FileNotFoundError:
+        pass
+    fails = [l.strip() for l in p.stdout.splitlines() if l.startswith("--- FAIL") or "_test.go:" in l]
+    def v(key):
+        return vals.get(key, "")
+    check("safepath_rechain_escape_refused", v("escape_rc") == "2" and "refused" in v("escape_stderr") and "/upper/gen:" in v("escape_stderr")
+          and v("escape_outside").strip() == "f:./victim.txt ENGINE", "rc=%s outside=%r stderr=%r %s" % (
+              v("escape_rc"), v("escape_outside"), v("escape_stderr")[-300:], " | ".join(fails)[:200]))
+    # Refused before the plan exists: the job rolls back and the folder stays usable.
+    check("safepath_rechain_escape_refused_before_plan", v("escape_plan_exists") == "no", "plan_exists=%s" % v("escape_plan_exists"))
+    check("safepath_rechain_rmtree_refused", v("rmtree_rc") == "2" and "refused" in v("rmtree_stderr") and "/upper/gen:" in v("rmtree_stderr")
+          and v("rmtree_outside").strip() == "d:./precious f:./precious/state.json ENGINE", "rc=%s outside=%r stderr=%r" % (
+              v("rmtree_rc"), v("rmtree_outside"), v("rmtree_stderr")[-300:]))
+    check("safepath_rechain_opaque_kept", v("opaque_rc") == "0" and "d/keep.c" not in v("opaque_dropped").split()
+          and v("opaque_shows_d").split() == ["keep.c", "new.c"], "rc=%s dropped=%r shows_d=%r" % (
+              v("opaque_rc"), v("opaque_dropped"), v("opaque_shows_d")))
     for check_name, tests in (("safepath_undelete_refused", "TestUndelete"), ("safepath_repo_sanitize_refused", "TestSanitize"),
-                              ("safepath_submodule_links_refused", "TestLinkSubmodules"),
-                              ("safepath_overlay_primitives", "TestOverlayPrimitivesMatchRecorded")):
+                              ("safepath_submodule_links_refused", "TestLinkSubmodules")):
         p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "./cmd/workspace"], cwd=here, capture_output=True, text=True,
                            env=dict(os.environ, GO111MODULE="on"))
         fails = [l.strip() for l in p.stdout.splitlines() if l.startswith("--- FAIL") or "_test.go:" in l]

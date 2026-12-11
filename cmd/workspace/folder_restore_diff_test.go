@@ -1,7 +1,7 @@
 package main
 
 // The restore harness: the Go port (runRestoreGo, folder_restore_go.go) against
-// the outcomes the Python script folder_rechain.py gave on eight seeded fixtures
+// the outcomes the deleted Python script gave on eight seeded fixtures
 // before it was deleted (C3's record, swarm/C3-restore.md): exit code, stderr's
 // last line with the harness's paths made relative, the JSON report without its
 // object ids and duration, the upper's tree and whether a plan was written. Those
@@ -568,7 +568,7 @@ func upperSnapshot(upper string) ([]string, error) {
 }
 
 // restoreFixtures: the seeded folders, each with the outcome measured against
-// folder_rechain.py (deleted once the port matched; the wants are the record).
+// the deleted Python script (the wants are the record).
 func restoreFixtures() map[string]restoreFixture {
 	b := map[string][2]string{"a.txt": {"100644", "A\n"}, "bin/r.sh": {"100755", "echo\n"}, "sub/s.txt": {"100644", "S\n"}, "node": {"120000", "a.txt"}}
 	// The agent's working tree: a.txt edited, s.txt edited, u.txt untracked.

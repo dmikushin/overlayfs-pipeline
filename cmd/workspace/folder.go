@@ -142,7 +142,7 @@ type folderWaiting struct {
 }
 
 // folderCleaned: the ignored build outputs one rechain deleted from the
-// upper (folder_rechain.py's deleted_build_outputs and its byte count).
+// upper (folder_rechain_go.go's deleted_build_outputs and its byte count).
 type folderCleaned struct {
 	Base  string `json:"base"`
 	Files int    `json:"files"`
