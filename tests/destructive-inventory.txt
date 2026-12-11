@@ -54,6 +54,7 @@
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 # signed-by: Dario agent (independent reviewer signed-lists8, subagent of adc6b3d7) 2026-12-11 389c4b6
+# signed-by: Dario agent (independent reviewer signed-lists11, subagent of adc6b3d7) 2026-12-11 2b86103
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
