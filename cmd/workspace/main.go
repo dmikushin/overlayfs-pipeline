@@ -143,6 +143,13 @@ func exitCode(err error) int {
 }
 
 func dispatch(ctx context.Context, args []string) (err error) {
+	// Installed as `workspace` (W1 workspace-spec, S2): its own command
+	// surface, resolved before the subcommand table (which has a `ps` of the
+	// service's).
+	if filepath.Base(os.Args[0]) == "workspace" {
+		setupLogging(nil, "workspace")
+		return workspaceCommand(ctx, args)
+	}
 	if len(args) > 0 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version") {
 		printVersion()
 		return nil
