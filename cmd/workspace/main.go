@@ -142,17 +142,24 @@ func exitCode(err error) int {
 	return exitFailure
 }
 
+// versionAsked: ARGS ask for the release identity, a question no command of
+// either name answers differently.
+func versionAsked(args []string) bool {
+	return len(args) > 0 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version")
+}
+
 func dispatch(ctx context.Context, args []string) (err error) {
 	// Installed as `workspace` (W1 workspace-spec, S2): its own command
 	// surface, resolved before the subcommand table (which has a `ps` of the
-	// service's).
+	// service's). -version is answered first: it is one build, so both names
+	// report the same identity (the harness refuses a binary that does not).
+	if versionAsked(args) {
+		printVersion()
+		return nil
+	}
 	if filepath.Base(os.Args[0]) == "workspace" {
 		setupLogging(nil, "workspace")
 		return workspaceCommand(ctx, args)
-	}
-	if len(args) > 0 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version") {
-		printVersion()
-		return nil
 	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "help" || args[0] == "--help" {
 		fmt.Fprint(os.Stderr, usage)
