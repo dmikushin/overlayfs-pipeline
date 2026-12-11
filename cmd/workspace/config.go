@@ -56,13 +56,12 @@ type Config struct {
 	// user quota, when one is enforced) before a build is admitted.
 	MinFreeBytes uint64 `json:"min_free_bytes"`
 	// DefaultReservationBytes is the reservation floor of a ledger job kind
-	// other than worktree and folder (B3); 0: 1 GiB. The daemon admits only
-	// worktrees (default_worktree_reservation_bytes) and folders (their
-	// cap), so no admitted request uses it now.
+	// other than folder (B3); 0: 1 GiB. admissionKind admits only folders, so
+	// no request uses it now.
 	DefaultReservationBytes uint64 `json:"default_reservation_bytes,omitempty"`
-	// DefaultWorktreeReservationBytes is the same for a worktree never
-	// measured for its project; 0: 256 MiB. A worktree is booked for its
-	// whole life, so this is per registered worktree.
+	// DefaultWorktreeReservationBytes is the floor of a folder's
+	// max_upper_bytes when its project declares none (folderCaps: Q times
+	// this); 0: 256 MiB.
 	DefaultWorktreeReservationBytes uint64 `json:"default_worktree_reservation_bytes,omitempty"`
 	// MaxBackendBytes caps the sum of snapshot usage; 0 disables the cap.
 	MaxBackendBytes uint64 `json:"max_backend_bytes"`
@@ -108,11 +107,9 @@ type Config struct {
 	// its path.
 	ProjectPaths []string `json:"project_paths,omitempty"`
 	// WorktreeLayers is where the retired worktree mode kept, per project,
-	// its source-layer chains and the registry of worktrees using them.
-	// Nothing writes it now; it stays one of the pipeline's directories (no
-	// project path may lie in it: legacy worktrees awaiting `folder
-	// adopt-worktree` mount their lowers from it) and a store-loss record
-	// names the worktrees its registries list.
+	// its source-layer chains. Nothing writes it now; it stays one of the
+	// pipeline's directories (no project path may lie in it: legacy worktrees
+	// awaiting `folder adopt-worktree` mount their lowers from it).
 	WorktreeLayers string `json:"worktree_layers,omitempty"`
 	// ShadowRoot holds, per project, the service-private repository
 	// <project>.shadow.git of worktree engine state (agents' unpublished
@@ -313,6 +310,8 @@ func (c *Config) defaultReservation() uint64 {
 	return c.DefaultReservationBytes
 }
 
+// defaultWorktreeReservation is the floor of a folder's max_upper_bytes
+// (folderCaps multiplies it by Q), 0: 256 MiB.
 func (c *Config) defaultWorktreeReservation() uint64 {
 	if c.DefaultWorktreeReservationBytes == 0 {
 		return 256 << 20
@@ -428,9 +427,6 @@ func (c *Config) validate() error {
 	}
 	if c.ReapIntervalSeconds < 1 {
 		problems = append(problems, "reap_interval_seconds must be at least 1")
-	}
-	if c.WorktreeReapIntervalSeconds < 0 {
-		problems = append(problems, "worktree_reap_interval_seconds must not be negative (0: 60)")
 	}
 	if c.RequestTimeoutSeconds < 1 {
 		problems = append(problems, "request_timeout_seconds must be at least 1")
