@@ -21,8 +21,8 @@ package main
 // the mount in <service>-folder@<id>.service (Type=forking: started once the
 // fork has mounted and daemonized), outside the service's cgroup, so a
 // restart of the service does not kill folders (A3); preparation, rechain and
-// removal in <service>-folder-job@<id>.service, run to completion with its
-// output piped back (`folder-job`).
+// removal in <service>-folder-job@<id>.<attempt>.service, run to completion
+// with its output piped back (`folder-job`).
 
 import (
 	"bytes"
@@ -191,8 +191,15 @@ func (c *Config) folderUnit(id string) string {
 func (c *Config) folderGitUnit(id string) string {
 	return c.serviceName() + "-folder-git@" + id + ".service"
 }
+// folderJobUnit names one job attempt of folder ID. The attempt is part of
+// the name: `systemd-run --wait --collect` returns when the unit is inactive,
+// but the user manager unloads it later, so a fixed name made the folder's
+// next job fail with "Unit ... was already loaded" whenever it started before
+// that unload (folder_remove_kill_points: 5 of 8 concurrent copies). The
+// separator is '.', which a folder id never contains; --collect unloads every
+// attempt, so the names do not accumulate.
 func (c *Config) folderJobUnit(id string) string {
-	return c.serviceName() + "-folder-job@" + id + ".service"
+	return c.serviceName() + "-folder-job@" + id + "." + newID()[:6] + ".service"
 }
 
 // fuseBinary: the configured fork binary, else fuse-overlayfs next to this
@@ -828,8 +835,9 @@ func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map
 	if err != nil {
 		return err
 	}
+	unit := cfg.folderJobUnit(r.ID)
 	args := []string{"--wait", "--pipe", "--quiet", "--collect",
-		"--unit=" + cfg.folderJobUnit(r.ID), "-p", "Description=overlayfs-pipeline folder " + r.ID + " " + pending.Op}
+		"--unit=" + unit, "-p", "Description=overlayfs-pipeline folder " + r.ID + " " + pending.Op}
 	// Test builds only: the kill hooks reach the job (journal-points,
 	// family folder-rechain); a release names none.
 	for _, name := range []string{"KILL_AT", "KILL_ONCE"} {
@@ -841,7 +849,7 @@ func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("folder %s: the %s job (unit %s) failed: %w: %s", r.ID, pending.Op, cfg.folderJobUnit(r.ID), err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("folder %s: the %s job (unit %s) failed: %w: %s", r.ID, pending.Op, unit, err, strings.TrimSpace(stderr.String()))
 	}
 	if report != nil {
 		if err := json.Unmarshal(stdout.Bytes(), report); err != nil {
