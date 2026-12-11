@@ -89,17 +89,6 @@ folder.go:saveCreateJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (wr
 folder.go:saveFolder	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/folders/<id>.json)
 folder.go:saveJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of the folder rechain journal)
 folder.go:undoCreate	gc,unlink	idempotent:folder.go:recoverCreate (recoverFolders reruns it for every create journal; each step tolerates absence; folder_create_kill_points, folder_acceptance --only kill)
-folder_adopt.go:folderAdopt	rmtree,unlink	journal
-folder_adopt.go:folderAdoptJob	rmtree,unlink	journal
-folder_adopt.go:adoptApply	rmtree	journal
-folder_adopt.go:adoptViewTree	unlink	idempotent:folder_adopt.go:adoptApply (removes only the temporary index under <store>/scratch, which adoptApply removes and recreates at every run; a killed adopt is undone by undoCreate / recoverCreate)
-folder_adopt_worktree.go:adoptWorktreeLocked	rmtree	journal
-folder_adopt_worktree.go:finishWorktreeAdopt	rename,rmtree,unlink	journal
-folder_adopt_worktree.go:settleWorktreeAdopt	rmtree,unlink	idempotent:folder_adopt_worktree.go:settleWorktreeAdopt (rerun by the next `folder adopt-worktree` or --settle while <uppers>/NAME.adopting.json exists; kill family worktree-adopt)
-folder_adopt_worktree.go:sweepAdoptTemps	unlink	idempotent:folder_adopt_worktree.go:sweepAdoptTemps (removes only writeAtomic temporaries of the adopt's journal and marker, under the name's lock; rerun at every `folder adopt-worktree` of NAME)
-folder_adopt_worktree.go:unregisterWorktree	rename,rmtree	journal
-folder_adopt_worktree.go:writeAdoptGitState	overwrite	idempotent:folder_adopt_worktree.go:adoptWorktreeLocked (writes only into the adopt's work directory, emptied before each run and removed by settle)
-folder_adopt_worktree.go:writeJSONAtomic	overwrite	idempotent:folder_adopt_worktree.go:sweepAdoptTemps (writeAtomic of <uppers>/NAME.adopting.json and .adopted/NAME.json; a killed temporary is removed by the next `folder adopt-worktree` of NAME under its lock)
 folder_agent.go:agentClient	overwrite	idempotent:folder_agent.go:clientDelivery (a truncated head file resolves to the commit it was cut from or is dropped by heldCommits; every request rewrites it; TestTruncatedClientHeadIsDropped)
 folder_agent.go:agentTranslate	rmtree	idempotent:folder_agent.go:sweepRequestViews (request views carry their pid; a dead pid's view is swept by the next request and removeFolder; TestSweepRequestViewsAfterKilledRequest, fails with the sweep disabled)
 folder_agent.go:deliverClientPack	overwrite,rename,rmtree	idempotent:folder_agent.go:sweepDeliveryLeftovers (next delivery, under the objects lock: incoming-*, idx-less delivery packs, writeAtomic temporaries; TestSweepDeliveryLeftovers, fails with the sweep disabled)

@@ -9,7 +9,7 @@ package engine
 //	B2  one ledger under one mutex holds every admitted (live) and queued
 //	    job's reservation; it lives in memory only and starts empty with the
 //	    daemon (no job outlives the daemon that admitted it);
-//	B3  a folder create or adopt (with its shadow's cap) states a
+//	B3  a folder create (with its shadow's cap) states a
 //	    reservation and is admitted only while
 //	    free - SUM(Q x reservation) - E > LOW on the filesystem it writes,
 //	    and free inodes - E_inodes > LOW_inodes, and a FUSE mount is free;
@@ -230,8 +230,8 @@ func newSpaceLedger() *spaceLedger {
 func admissionKind(argv []string) string {
 	switch argv[0] {
 	case "folder":
-		// A folder books its upper cap from its create (or adopt) to its release.
-		if flags := flagPairs(argv); flags["op"] == "create" || flags["op"] == "adopt" {
+		// A folder books its upper cap from its create to its release.
+		if flags := flagPairs(argv); flags["op"] == "create" {
 			return "folder"
 		}
 	}

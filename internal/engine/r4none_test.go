@@ -1,10 +1,8 @@
 package engine
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -155,102 +153,6 @@ func TestFinishArchivesAfterKill(t *testing.T) {
 			if _, err := os.Stat(p); err != nil {
 				t.Fatalf("live archive's %s removed: %v", p, err)
 			}
-		}
-	}
-}
-
-// R4 (slice adoptfix): serviceRequest's reply and stderr files are O_TMPFILE,
-// so a client killed while it waits for the daemon leaves no name anywhere
-// (before, CreateTemp put .reply-*/.stderr-* in <uppers> for adopt-state and
-// nothing reclaimed them). A fake daemon inspects TMPDIR while it holds the
-// request, as a kill would find it, and answers through the passed descriptors.
-func TestServiceRequestLeavesNoName(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
-	sock := filepath.Join(t.TempDir(), "control.sock")
-	t.Setenv(controlEnv, sock)
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	seen := make(chan string, 1)
-	go func() {
-		c, err := l.AcceptUnix()
-		if err != nil {
-			seen <- err.Error()
-			return
-		}
-		defer c.Close()
-		buf, oob := make([]byte, 65536), make([]byte, 4096)
-		_, oobn, _, _, err := c.ReadMsgUnix(buf, oob)
-		if err != nil {
-			seen <- err.Error()
-			return
-		}
-		msgs, _ := unix.ParseSocketControlMessage(oob[:oobn])
-		fds, _ := unix.ParseUnixRights(&msgs[0])
-		names, _ := os.ReadDir(dir)
-		seen <- fmt.Sprint(len(names))
-		unix.Write(fds[1], []byte("{\"state\":\"pending\"}\n"))
-		unix.Write(fds[2], []byte("err-text"))
-		for _, fd := range fds {
-			unix.Close(fd)
-		}
-		c.Write([]byte("{\"exit\":3}\n"))
-	}()
-	code, out, errb, err := serviceRequest(context.Background(), []string{"folder", "-op", "adopt-state", "-id", "x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := <-seen; n != "0" {
-		t.Fatalf("TMPDIR held %s names while the request waited", n)
-	}
-	if code != 3 || string(out) != "{\"state\":\"pending\"}\n" || string(errb) != "err-text" {
-		t.Fatalf("reply code=%d out=%q err=%q", code, out, errb)
-	}
-	if names, _ := os.ReadDir(dir); len(names) != 0 {
-		t.Fatalf("TMPDIR holds %v after the request", names)
-	}
-}
-
-// R4/B6 (slice adoptfix): a kill between unregisterWorktree's rename into
-// <common>/overlayfs-pipeline-unregistered and its delete left the
-// registration there; the rerun (journal still present, registration already
-// gone: admin "") removes it. Without the sweep the seeded leftover stays.
-func TestUnregisterWorktreeSweepsKilledAside(t *testing.T) {
-	repo := t.TempDir()
-	for _, a := range [][]string{{"init", "-q"}, {"-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "b"}} {
-		if _, err := adoptGit(repo, nil, nil, a...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	wt := filepath.Join(t.TempDir(), "w-a")
-	if _, err := adoptGit(repo, nil, nil, "worktree", "add", "-q", "--detach", wt); err != nil {
-		t.Fatal(err)
-	}
-	common := filepath.Join(repo, ".git")
-	aside := filepath.Join(common, "overlayfs-pipeline-unregistered")
-	left := filepath.Join(aside, "w-old-1700000000000000000")
-	if err := os.MkdirAll(left, 0755); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(left, "gitdir"), []byte("x"), 0644)
-	w := &adoptWorktree{repo: repo}
-	if err := unregisterWorktree(w, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(aside); !os.IsNotExist(err) {
-		t.Fatalf("the rerun left %s (%v)", aside, err)
-	}
-	// The normal path: the registration is renamed away and nothing stays.
-	admin := filepath.Join(common, "worktrees", "w-a")
-	if err := unregisterWorktree(w, admin); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{admin, aside} {
-		if _, err := os.Lstat(p); !os.IsNotExist(err) {
-			t.Fatalf("%s is left (%v)", p, err)
 		}
 	}
 }

@@ -71,7 +71,7 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT (who, when, phase, outcome, cause, snapshot)
   project   print the project's canonical repository and published ref: project -project P
   folder    agent folders: folder create --project P [--name N] [--base REV] | release ID | ls | status ID |
-            rechain ID [--base REV] | lease ID | unlease ID | adopt | adopt-state  [--json]
+            rechain ID [--base REV] | lease ID | unlease ID  [--json]
   agent     inside a folder's sandbox: one request to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT): agent OP ...
 
 Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,

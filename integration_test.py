@@ -2148,7 +2148,6 @@ KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',
                 'verify-folder': 's4_verify_kill_points',
-                'folder-adopt': 'folder_adopt_kill_points', 'worktree-adopt': 'folder_adopt_kill_points',
                 'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points'}
 
 
@@ -2277,7 +2276,7 @@ def r4_journal_points_exported(tmp):
 def r4_destructive_inventory(tmp):
     """R4: every destructive call site derived from the source (unlink, rmtree, rename aside, gc, unregister, overwrite of config or metadata) is in the reviewer-signed tests/destructive-inventory.txt, and every function the inventory lists is covered by an exported kill point or is declared idempotent with its recovery pass."""
     derived = source_destructive_sites()
-    assert 'folder_adopt_worktree.go:finishWorktreeAdopt' in derived and 'storeloss.go:recoverStore' in derived, sorted(derived)[:20]
+    assert 'storeloss.go:recoverStore' in derived, sorted(derived)[:20]
     print(f'R4: {len(derived)} destructive functions derived from the source:', flush=True)
     for site in sorted(derived):
         print(f'  {site}\t{",".join(sorted(derived[site]))}', flush=True)
@@ -2327,9 +2326,9 @@ def b6_match(path, pattern):
 @scenario
 @via_identical
 def b6_lifecycle_table(tmp):
-    """B6: every path and mount the engine creates over a folder's whole life and over a legacy worktree's adopt
-    matches the reviewer-signed tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim). The signature is
-    checked last, so an unsigned table still shows which paths its rows cover."""
+    """B6: every path and mount the engine creates over a folder's whole life matches the reviewer-signed
+    tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim). The signature is checked last, so an unsigned
+    table still shows which paths its rows cover."""
     signer, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
     # tests/folder_acceptance.py --only b6life runs a folder's life against a service of the disposable users of
     # $FOLDER_SVC (sudo; $FOLDER_FUSE and $FOLDER_BWRAP as folder_create_kill_points): create, commit, rechain,
@@ -2342,12 +2341,8 @@ def b6_lifecycle_table(tmp):
     tree = release_dir(life_tmp).parent
     if not (tree / 'bs').exists():
         (tree / 'bs').symlink_to(binary.name)
-    # Then an adopt's whole life (slice b6-leaks): tests/folder_adopt_acceptance.py --only b6adopt, with the
-    # agent's worktree uppers pictured too: a legacy worktree (tests/legacy_wt.py) adopted, the folder released; the
-    # parked upper stays (the owner's to delete).
     root = os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6')
-    lives = (('folder life', 'folder_acceptance.py', ['--only', 'b6life', '--idle-reap-hours', '0.005', '--root', root]),
-             ('adopt life', 'folder_adopt_acceptance.py', ['--only', 'b6adopt', '--root', root + '-adopt']))
+    lives = (('folder life', 'folder_acceptance.py', ['--only', 'b6life', '--idle-reap-hours', '0.005', '--root', root]),)
     for what, script, args in lives:
         out = life_tmp / (args[1] + '.json')
         r = subprocess.run([sys.executable, str(HERE / 'tests' / script), '--tree', str(tree), '--fuse', fuse, '--bwrap', bwrap,
@@ -2756,19 +2751,6 @@ def folder_create_kill_points(tmp):
     missing = [p for p in points if 'kill_create_' + p not in passed]
     assert r.returncode == 0 and not missing, (r.returncode, missing, r.stdout[-2000:], r.stderr[-1000:])
     print(f'PASS: folder create killed at {len(points)} points, each undone by the create or the next daemon start', flush=True)
-
-
-@scenario
-@via_identical
-def folder_adopt_kill_points(tmp):
-    """R4 for `folder adopt` (F6): an adopt SIGKILLed at each exported point of families folder-adopt (the service)
-    and worktree-adopt (the client, `folder adopt-worktree`) ends, after the next daemon start and the client's settle
-    pass, either with the old worktree mounted and unchanged and no folder, or with the folder adopted (same git state)
-    and the old worktree retired. Runs tests/folder_adopt_acceptance.py --only kill ($FOLDER_FUSE, $FOLDER_BWRAP and
-    the disposable users of $FOLDER_SVC as folder_create_kill_points)."""
-    points = kill_points('folder-adopt') + kill_points('worktree-adopt')
-    folder_kill_driver(tmp, 'folder-adopt', points, 'folder_adopt_acceptance.py', 'kill', 'kill_adopt_', '/dev/shm/slice-folder/acc-it-adopt')
-    print(f'PASS: folder adopt killed at {len(points)} points, each ending rolled back or adopted', flush=True)
 
 
 def folder_kill_driver(tmp, family, points, script, only, prefix, root):

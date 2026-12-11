@@ -82,20 +82,6 @@ func journalPoints() []journalPoint {
 	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-journaled", "folder-create-view")
 	add("folder-create", envKill, []string{"folder_repo.go:buildFolderRepo"}, "folder-create-repo")
 	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-prepared", "folder-create-mounted")
-	// A folder adopt (folder_adopt.go): the create's journal
-	// <state>/folders/<id>.create, so a kill is undone by the adopt or by
-	// folderRecover (recoveryPass); the client's side is family worktree-adopt.
-	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-journaled", "folder-adopt-received", "folder-adopt-view")
-	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdoptJob"}, "folder-adopt-extracted")
-	add("folder-adopt", envKill, []string{"folder_adopt.go:adoptApply"}, "folder-adopt-written", "folder-adopt-applied")
-	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-prepared", "folder-adopt-mounted")
-	// Its client half (folder_adopt_worktree.go, `folder adopt-worktree`):
-	// journal <uppers>/NAME.adopting.json; the next run (or --settle) rolls
-	// back before the service adopted, finishes after.
-	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:adoptWorktreeLocked"}, "worktree-adopt-journaled", "worktree-adopt-state-written", "worktree-adopt-upper-written", "worktree-adopt-sent")
-	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-detached")
-	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:unregisterWorktree"}, "worktree-adopt-unregistered")
-	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-parked")
 	// A folder's removal (release, reap; folder_shadow.go removeFolder):
 	// journal <state>/folders/<id>.remove, the record as removed;
 	// folderRecover (recoveryPass) runs the removal again from it.

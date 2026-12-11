@@ -51,7 +51,7 @@ import (
 
 var (
 	folderID  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
-	folderOps = regexp.MustCompile(`^(create|release|ls|rechain|status|undelete|adopt|adopt-state|lease|unlease)$`)
+	folderOps = regexp.MustCompile(`^(create|release|ls|rechain|status|undelete|lease|unlease)$`)
 	// folderServiceOps: the service's own (the daemon's passes, an operator), never a client's.
 	folderServiceOps = regexp.MustCompile(`^(recover|shadow|tick)$`)
 )
@@ -115,9 +115,6 @@ type folderRecord struct {
 	// exceed its cap; it was refused and the folder is not reapable until a
 	// shadow fits (ruling F5).
 	ShadowRefused *folderShadowRefused `json:"shadow_refused,omitempty"`
-	// Adopted: the old-mode worktree this folder was adopted from
-	// (folder_adopt.go); set at the adopt's commit point.
-	Adopted *folderAdopted `json:"adopted,omitempty"`
 	// Waiting: the last shadow needs objects the service does not have
 	// (ruling F8: they are never read from the client's object store); the
 	// folder waits for its next request, whose pack delivers them.
@@ -279,14 +276,8 @@ func (c *Config) folderCtlUnit(id string) string {
 // folderClientArgv turns `folder create|release|ls|rechain ...` into the
 // request the daemon checks (requestSchemas["folder"]).
 func folderClient(ctx context.Context, args []string) error {
-	if len(args) > 0 && (args[0] == "adopt" || args[0] == "adopt-state") {
-		return folderAdoptClient(ctx, args[0], args[1:])
-	}
-	if len(args) > 0 && args[0] == "adopt-worktree" {
-		return adoptWorktreeCommand(ctx, args[1:])
-	}
 	if len(args) == 0 || !folderOps.MatchString(args[0]) {
-		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder adopt-worktree [--project P] [--folder ID] [--branch REF]... [--settle] WORKTREE-PATH | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]")}
+		return usageError{errors.New("usage: folder create --project P [--name N] [--base REV] [--json] | folder release ID | folder ls [--json] | folder status ID | folder rechain ID [--base REV] [--json] | folder lease ID [--pid PID] [--label L] [--json] | folder unlease ID [--pid PID]")}
 	}
 	op := args[0]
 	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
@@ -386,8 +377,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	id := flags.String("id", "", "folder id")
 	base := flags.String("base", "", "full commit id")
 	asJSON := flags.Bool("json", false, "print one JSON object")
-	objectsFD := flags.Int("objects-fd", -1, "descriptor carrying a pack with the base's objects (create), the git state's tar (adopt)")
-	upperFD := flags.Int("upper-fd", -1, "descriptor carrying the old worktree's upper as a tar (adopt)")
+	objectsFD := flags.Int("objects-fd", -1, "descriptor carrying a pack with the base's objects (create)")
 	holder := flags.Int("pid", 0, "holder process (lease, unlease)")
 	label := flags.String("label", "", "holder label (lease)")
 	if err := flags.Parse(args); err != nil {
@@ -397,7 +387,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	if !(folderOps.MatchString(*op) || folderServiceOps.MatchString(*op) && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 && *op != "undelete" {
 		return usageError{errors.New("folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]")}
 	}
-	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "undelete" || *op == "adopt" || *op == "adopt-state") && *id == "" {
+	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "undelete") && *id == "" {
 		return usageError{fmt.Errorf("folder -op %s needs -id", *op)}
 	}
 	cfg, err := loadConfig(*configPath)
@@ -428,10 +418,6 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return folderLeaseCommand(cfg, uid, *id, *holder, *label, *asJSON)
 	case "unlease":
 		return folderUnleaseCommand(cfg, uid, *id, *holder)
-	case "adopt":
-		return folderAdopt(ctx, cfg, uid, *project, *id, *objectsFD, *upperFD, *asJSON)
-	case "adopt-state":
-		return folderAdoptState(cfg, uid, *id)
 	case "rechain":
 		return folderRechain(ctx, cfg, uid, *id, *base, *asJSON)
 	case "recover":
@@ -1437,7 +1423,6 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"restored": r.Restored,
 		"lost":     r.Lost,
 		"space":    folderSpace(r),
-		"adopted":  r.Adopted,
 		// Ruling F8: jobs waiting for the folder's next request.
 		"waiting":         r.Waiting,
 		"waiting_rechain": r.WaitingRechain,
@@ -1560,8 +1545,6 @@ func folderUnitCommand(command string, args []string) error {
 	switch r.Pending.Op {
 	case "prepare":
 		return folderPrepare(cfg, r, fov)
-	case "adopt":
-		return folderAdoptJob(cfg, r, fov)
 	case "rechain":
 		p, err := loadProject(cfg, r.Project)
 		if err != nil {
