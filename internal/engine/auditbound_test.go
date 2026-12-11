@@ -87,5 +87,5 @@ func TestAuditAppendHealthyOrder(t *testing.T) {
 // newAuditLoggerForTest builds an audit logger over SINK (the production one
 // is built in setupLogging).
 func newAuditLoggerForTest(sink *auditBounded, cfg *Config) *slog.Logger {
-	return slog.New(slog.NewJSONHandler(sink, nil)).With("component", componentName, "op", "test")
+	return slog.New(slog.NewJSONHandler(sink, nil)).With("component", programName(), "op", "test")
 }

@@ -29,11 +29,6 @@ const (
 	exitUsage    = 2
 	exitTempfail = 75 // EX_TEMPFAIL: paused, low space or lock timeout; retry later
 	exitConfig   = 78 // EX_CONFIG: the service's configuration does not allow it; retrying does not help
-	// componentName is the `component=` field of every log record this engine writes. It names
-	// the daemon's program since R3 split the engine into workspaced and workspace; nothing
-	// outside this package parses it (the audit log, explain and the argv scrub read it through
-	// this constant, and no test, harness or script greps the literal).
-	componentName = "workspaced"
 )
 
 // usageError marks invalid invocations (exit 2).
@@ -62,7 +57,14 @@ type refusal struct{ error }
 
 func (e refusal) Unwrap() error { return e.error }
 
-var logger = slog.New(slog.NewTextHandler(os.Stderr, nil)).With("component", componentName)
+// newLogger is this process's text log on stderr, with the `component=` field of the program
+// that runs: component=workspaced for the daemon and its service commands, component=workspace
+// for the user's program, so a reader of one line knows which program wrote it.
+func newLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, nil)).With("component", programName())
+}
+
+var logger = newLogger()
 
 func newID() string {
 	var nonce [16]byte
@@ -132,10 +134,10 @@ func setupLogging(cfg *Config, op string) io.Closer {
 		argv := &argvSink{sink: sink}
 		audit := &redactingHandler{inner: jsonl, sink: argv}
 		handler = &redactingHandler{inner: slog.NewMultiHandler(stderr, jsonl), sink: argv}
-		auditLogger = slog.New(audit).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
+		auditLogger = slog.New(audit).With("component", programName(), "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 		closer = sink
 	}
-	logger = slog.New(handler).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
+	logger = slog.New(handler).With("component", programName(), "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 	if cfg != nil {
 		// The client-facing writers bound their pending line by the config's
 		// line_max_bytes (0: the default, 1 MiB).

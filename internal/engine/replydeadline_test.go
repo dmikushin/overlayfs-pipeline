@@ -157,7 +157,7 @@ func clientBytes(op, msg string) (reply, stderr int) {
 	data, _ := json.Marshal(controlReply{Exit: exitUsage, Error: msg, Request: "0123456789ab"})
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "%s: request %s (explain: %s explain %s)\n", programName(), "0123456789ab", programName(), "0123456789ab")
-	slog.New(slog.NewTextHandler(&buf, nil)).With("component", componentName, "op", op, "request", "0123456789ab", "invocation", "0123456789ab", "pid", 4194304).Error(msg, "exit", exitUsage)
+	slog.New(slog.NewTextHandler(&buf, nil)).With("component", programName(), "op", op, "request", "0123456789ab", "invocation", "0123456789ab", "pid", 4194304).Error(msg, "exit", exitUsage)
 	return len(data), buf.Len()
 }
 

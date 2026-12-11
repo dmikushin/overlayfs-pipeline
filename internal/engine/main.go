@@ -117,6 +117,8 @@ var program string
 
 func Main(prog string) {
 	program = prog
+	// The package's default logger names the program, and the program is only known now.
+	logger = newLogger()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// A write to a stdout or stderr whose reader is gone returns EPIPE

@@ -92,7 +92,7 @@ func TestRedactingHandler(t *testing.T) {
 	// handler: only argv/args are (redactedArgv).
 	var plain strings.Builder
 	hid := &redactingHandler{inner: slog.NewJSONHandler(&plain, nil), sink: &argvSink{}}
-	slog.New(hid).With("component", componentName, "snapshot", "p.1.git-x").Info("build failed", "error", "snapshotter said no")
+	slog.New(hid).With("component", programName(), "snapshot", "p.1.git-x").Info("build failed", "error", "snapshotter said no")
 	if !strings.Contains(plain.String(), `"component":"workspaced"`) || !strings.Contains(plain.String(), `"error":"snapshotter said no"`) {
 		t.Fatal(plain.String())
 	}

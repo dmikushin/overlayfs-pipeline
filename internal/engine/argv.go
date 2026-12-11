@@ -267,9 +267,15 @@ func redactValue(v any, hide *strings.Replacer) any {
 }
 
 // engineLogLine reports a line of the engine's own text log (slog text
-// format): its other fields are identifiers, not free text.
+// format): its other fields are identifiers, not free text. Either program's
+// component counts: a transcript written by `workspace up` is read by
+// `workspaced explain` and the other way round.
 func engineLogLine(line string) bool {
-	return strings.HasPrefix(line, "time=") && strings.Contains(line, " component="+componentName+" ")
+	if !strings.HasPrefix(line, "time=") {
+		return false
+	}
+	return strings.Contains(line, " component="+programNameForSelf(ProgramWorkspace)+" ") ||
+		strings.Contains(line, " component="+programNameForSelf(ProgramWorkspaced)+" ")
 }
 
 // clientClip bounds a client string quoted in an engine message.

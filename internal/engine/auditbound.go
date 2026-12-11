@@ -290,7 +290,7 @@ func (a *auditBounded) appendOnce(records, argvs []string) string {
 		}
 	}
 	// Reported on stderr directly, never through this sink (no recursion).
-	slog.New(slog.NewTextHandler(os.Stderr, nil)).Warn("audit record dropped", "component", componentName,
+	slog.New(slog.NewTextHandler(os.Stderr, nil)).Warn("audit record dropped", "component", programName(),
 		"op", a.cfg.path, "records", len(records), "argvs", len(argvs), "error", err.Error(), "bound", bound.String())
 	return "dropped"
 }
@@ -305,7 +305,7 @@ func (a *auditBounded) appendBatch(records, argvs []string) error {
 // is non-zero (the format auditFile.Write used).
 func dropNote(lost int) string {
 	return fmt.Sprintf(`{"time":%q,"level":"WARN","msg":"audit records dropped","component":%q,"audit_dropped_before":%d,"pid":%d}`+"\n",
-		time.Now().Format(time.RFC3339Nano), componentName, lost, os.Getpid())
+		time.Now().Format(time.RFC3339Nano), programName(), lost, os.Getpid())
 }
 
 // Close stops the queue and waits for the appending goroutine (each of its
