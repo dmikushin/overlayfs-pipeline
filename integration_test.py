@@ -377,6 +377,15 @@ def workspace_binary():
              'directory as cmd/workspaced, as install.sh does)')
 
 
+def service_binary():
+    """The workspaced beside the binary under test, the program the daemon's and the service's commands
+    belong to (R3 split, 1a20cef): the client commands answer "run workspace X" from a workspaced without
+    a config, so every service-side invocation here runs this program. Falls back to BINARY when no
+    workspaced sits beside it (a lone testhooks build)."""
+    sibling = Path(binary).parent / 'workspaced'
+    return sibling if sibling.exists() else Path(binary)
+
+
 def release_dir(tmp):
     """A release-like directory: the two programs and their scripts side by side, as install.sh lays them out
     (workspaced and workspace; a0_incident_rm_rf runs this suite again on such a release)."""
@@ -3616,9 +3625,23 @@ def auditbound_dstate_selftest(tmp):
                     break
         return found
 
+    # The service's program: its commands (init, serve, daemon) are workspaced's (R3 split, 1a20cef),
+    # and the client commands below answer "run workspace X" from a workspaced without a config. The
+    # placeholders %(binary)s/%(program)s in this scenario's templates are filled with these two.
+    engine = service_binary()
+    # The client side of a request answers on the binary under test: workspaced names the other binary for
+    # the commands that are now `workspace`'s without a config (R3 split, 1a20cef), so a request through
+    # the control socket is issued by the user's program, as a human would run it.
+    user = workspace_binary()
+
+    def client_argv(name, *args):
+        # ps, down and logs are still the container words of `workspace` (R3 milestone, unsplitClientCommands
+        # in main.go): the service's forms of them are the binary under test's, through the socket.
+        return [user, name, *args] if name not in ('ps', 'down', 'logs') else [binary, name, *args]
+
     def start_server(*args, err, env=None):
         with open(err, 'wb') as e:
-            proc = subprocess.Popen([str(a) for a in (binary, *args)], stderr=e, env=env or base_env)
+            proc = subprocess.Popen([str(a) for a in (engine, *args)], stderr=e, env=env or base_env)
         servers.append(proc)
         return proc
 
@@ -3687,7 +3710,7 @@ def auditbound_dstate_selftest(tmp):
         # --- direct, with a serve for the plugin socket
         device(work / f'{dev}.img', dev, mnt)
         c = work / 'c.json'
-        good(subprocess.run([binary, 'init', '-config', c, '-root', work / 'root', '-socket', work / 'sock' / 's.sock',
+        good(subprocess.run([engine, 'init', '-config', c, '-root', work / 'root', '-socket', work / 'sock' / 's.sock',
                              '-state', mnt / 'state', '-view', work / 'view', '-request-timeout', str(bound),
                              '-readonly-plugin-timeout', '1', '-projects', mnt / 'projects', '-user-quota', 'off',
                              '-control', work / 'ctl.sock', '-read-only-clients', '1', '-max-clients-per-uid', '64'],
@@ -3697,7 +3720,7 @@ def auditbound_dstate_selftest(tmp):
         (mnt / 'projects' / 'q.json').write_text('{}')  # a record the gate's load reads
         start_server('serve', '-config', c, err=work / 'serve.log')
         assert wait_for_socket(work / 'sock' / 's.sock', 5), 'serve did not bind'
-        r = subprocess.run([binary, 'status', '-config', c], capture_output=True, text=True, env=base_env)
+        r = subprocess.run([engine, 'status', '-config', c], capture_output=True, text=True, env=base_env)
         check('warm', r.returncode == 0, f'status before the suspend exit={r.returncode}')
         subprocess.run(['sync'], check=True)
         uncache(mnt / 'state')
@@ -3705,20 +3728,20 @@ def auditbound_dstate_selftest(tmp):
         sudo('dmsetup', 'suspend', dev)
         # H3: without the write hook, status takes no write access anywhere: every helper it kills sleeps
         # killably and is gone 1 s later (an open for writing would sleep in mnt_want_write and stay).
-        rc, ms = bounded(work / 'ro.out', work / 'ro.err', resume(dev), binary, 'status', '-config', c)
+        rc, ms = bounded(work / 'ro.out', work / 'ro.err', resume(dev), engine, 'status', '-config', c)
         time.sleep(1)
         left = helpers_in_d()
         check('readonly', rc == 0 and left == 0 and 'head=unknown' in (work / 'ro.out').read_text(),
               f'status exited {rc} after {ms} ms; helpers left in D: {left}')
         with_probe = dict(base_env, BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE='state')
-        rc, ms = bounded(work / 'direct.out', work / 'direct.err', resume(dev), binary, 'status', '-config', c, env=with_probe)
+        rc, ms = bounded(work / 'direct.out', work / 'direct.err', resume(dev), engine, 'status', '-config', c, env=with_probe)
         check('direct-exit', ms < limit_ms and rc == 0, f'status exited {rc} after {ms} ms with the device suspended (limit {limit_ms})')
         field = head_field(work / 'direct.out')
         check('direct-field', re.search(r'^head=unknown \(.*filesystem unresponsive: fs-read state', field) is not None, field[:150])
         time.sleep(1)
         hung = helpers_in_d()
         check('direct-real-hang', hung >= 1, f'fs-read helpers still in D state 1 s after their SIGKILL: {hung}')
-        rc, ms = bounded(work / 'direct2.out', work / 'direct2.err', resume(dev), binary, 'status', '-config', c, env=with_probe)
+        rc, ms = bounded(work / 'direct2.out', work / 'direct2.err', resume(dev), engine, 'status', '-config', c, env=with_probe)
         field = head_field(work / 'direct2.out')
         check('direct-one-in-flight', 'earlier command has not returned' in field and ms < limit_ms,
               f'second status exited {rc} after {ms} ms: {field[:140]}')
@@ -3739,10 +3762,10 @@ def auditbound_dstate_selftest(tmp):
         # answers 75 "starting since ..."; wait for an answer, not only for the sockets.
         for _ in range(100):
             if (work / 'ctl.sock').exists() and (work / 'sock' / 's.sock').exists() and \
-                    subprocess.run([binary, 'status'], capture_output=True, env=through).returncode == 0:
+                    subprocess.run([user, 'status'], capture_output=True, env=through).returncode == 0:
                 break
             time.sleep(0.1)
-        r = subprocess.run([binary, 'status'], capture_output=True, text=True, env=through)
+        r = subprocess.run([user, 'status'], capture_output=True, text=True, env=through)
         check('daemon-warm', r.returncode == 0, f'status through the daemon before the suspend (rc={r.returncode})')
         subprocess.run(['sync'], check=True)
         uncache(mnt / 'state')
@@ -3750,7 +3773,7 @@ def auditbound_dstate_selftest(tmp):
         (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
         sudo('dmsetup', 'suspend', dev)
         for n in (1, 2, 3):
-            rc, ms = bounded(work / f'daemon{n}.out', work / f'daemon{n}.err', resume(dev), binary, 'status', env=through)
+            rc, ms = bounded(work / f'daemon{n}.out', work / f'daemon{n}.err', resume(dev), user, 'status', env=through)
             check(f'daemon-exit-{n}', ms < limit_ms,
                   f'status {n} through the daemon exited {rc} after {ms} ms (one read-only slot; limit {limit_ms})')
         field = head_field(work / 'daemon3.out')
@@ -3762,18 +3785,18 @@ def auditbound_dstate_selftest(tmp):
         for argv in (('head',), ('list',), ('ps',), ('logs',), ('config',), ('explain', '0123456789ab')):
             name = argv[0]
             limit = limit_ms + 1000 if name in ('list', 'ps') else limit_ms
-            rc, ms = bounded(work / f'cmd-{name}.out', work / f'cmd-{name}.err', resume(dev), binary, *argv, env=through)
+            rc, ms = bounded(work / f'cmd-{name}.out', work / f'cmd-{name}.err', resume(dev), *client_argv(*argv), env=through)
             err = (work / f'cmd-{name}.err').read_text()
             unresponsive = f'filesystem unresponsive: {name} ('
             check(f'cmd-{name}', ms < limit and rc == 75 and unresponsive in err,
                   f'{" ".join(argv)} through the daemon exited {rc} after {ms} ms (limit {limit}): '
                   + next((l for l in err.splitlines() if unresponsive in l), '')[-110:])
-        rc, ms = bounded(work / 'cmd-head2.out', work / 'cmd-head2.err', resume(dev), binary, 'head', env=through)
+        rc, ms = bounded(work / 'cmd-head2.out', work / 'cmd-head2.err', resume(dev), user, 'head', env=through)
         err = (work / 'cmd-head2.err').read_text()
         check('cmd-head-one-in-flight', ms < 1000 and rc == 75 and 'earlier command has not returned' in err,
               f'second head exited {rc} after {ms} ms')
         # The runtime gate (H6): a folder create of project q, whose record the gate cannot read.
-        rc, ms = bounded(work / 'gate.out', work / 'gate.err', resume(dev), binary, 'folder', 'create', '--project', 'q', env=through)
+        rc, ms = bounded(work / 'gate.out', work / 'gate.err', resume(dev), user, 'folder', 'create', '--project', 'q', env=through)
         err = (work / 'gate.err').read_text()
         check('gate', ms < limit_ms and rc == 75 and 'runtime gate of project q' in err,
               f'folder create --project q exited {rc} after {ms} ms: '
@@ -3792,7 +3815,7 @@ def auditbound_dstate_selftest(tmp):
         lmnt.mkdir()
         device(work / f'{ldev}.img', ldev, lmnt)
         ac = a / 'c.json'
-        good(subprocess.run([binary, 'init', '-config', ac, '-root', a / 'root', '-socket', a / 'sock' / 's.sock',
+        good(subprocess.run([engine, 'init', '-config', ac, '-root', a / 'root', '-socket', a / 'sock' / 's.sock',
                              '-state', a / 'state', '-view', a / 'view', '-request-timeout', str(bound),
                              '-user-quota', 'off', '-control', a / 'ctl.sock', '-log-file', lmnt / 'log' / 'audit.jsonl'],
                             capture_output=True, text=True, env=base_env))
@@ -3804,7 +3827,7 @@ def auditbound_dstate_selftest(tmp):
             if (a / 'ctl.sock').exists() and 'daemon listening' in (a / 'daemon.log').read_text():
                 break
             time.sleep(0.1)
-        r = subprocess.run([binary, 'status'], capture_output=True, text=True, env=through_audit)
+        r = subprocess.run([user, 'status'], capture_output=True, text=True, env=through_audit)
         check('audit-warm', r.returncode == 0, f'status through the audit daemon before the suspend exit={r.returncode}')
         check('audit-counter-zero', 'audit_records_dropped=0' in r.stdout,
               'status shows audit_records_dropped=0 before the suspend: ' + next((l for l in r.stdout.splitlines() if l.startswith('audit_records_dropped')), ''))
@@ -3812,7 +3835,7 @@ def auditbound_dstate_selftest(tmp):
         uncache(lmnt)
         uncache(a)
         sudo('dmsetup', 'suspend', ldev)
-        rc, ms = bounded(a / 'req.out', a / 'req.err', resume(ldev), binary, 'head', env=through_audit)
+        rc, ms = bounded(a / 'req.out', a / 'req.err', resume(ldev), user, 'head', env=through_audit)
         check('audit-request', ms < limit_ms and rc == 0 and (a / 'req.out').read_text().startswith('seed'),
               f'head through the daemon with the log frozen exited {rc} after {ms} ms (limit {limit_ms}): '
               + (a / 'req.err').read_text()[:120])
@@ -3820,7 +3843,7 @@ def auditbound_dstate_selftest(tmp):
         # counted); poll until the counter is non-zero (every run bounded).
         drops = None
         for _ in range(30):
-            rc, ms = bounded(a / 'st.out', a / 'st.err', resume(ldev), binary, 'status', env=through_audit)
+            rc, ms = bounded(a / 'st.out', a / 'st.err', resume(ldev), user, 'status', env=through_audit)
             drops = next((l.split('=', 1)[1] for l in (a / 'st.out').read_text().splitlines()
                           if l.startswith('audit_records_dropped=')), None)
             if drops is not None and drops.isdigit() and int(drops) >= 1:
@@ -3833,13 +3856,13 @@ def auditbound_dstate_selftest(tmp):
         servers[-1].wait()
 
         # --- format_version a FIFO (no device)
-        good(subprocess.run([binary, 'init', '-config', fmt / 'c.json', '-root', fmt / 'root', '-socket', fmt / 'sock' / 's.sock',
+        good(subprocess.run([engine, 'init', '-config', fmt / 'c.json', '-root', fmt / 'root', '-socket', fmt / 'sock' / 's.sock',
                              '-state', fmt / 'state', '-view', fmt / 'view', '-request-timeout', str(bound),
                              '-user-quota', 'off'], capture_output=True, text=True, env=base_env))
         (fmt / 'state' / 'format_version').unlink(missing_ok=True)
         os.mkfifo(fmt / 'state' / 'format_version')
         rc, ms = bounded(fmt / 'out', fmt / 'err', lambda: open(fmt / 'state' / 'format_version', 'w').close(),
-                         binary, 'status', '-config', fmt / 'c.json')
+                         engine, 'status', '-config', fmt / 'c.json')
         check('format-exit', ms < limit_ms and rc == 75,
               f'status exited {rc} after {ms} ms with format_version a FIFO: '
               + next((l for l in (fmt / 'out').read_text().splitlines() if 'state_format_error=' in l), '')[:120])
