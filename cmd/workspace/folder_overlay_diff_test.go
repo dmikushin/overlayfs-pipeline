@@ -70,7 +70,8 @@ func runPythonOverlay(t *testing.T, q diffRequest) diffReply {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("python3", "-c", pyOverlay)
-	cmd.Dir = "/home/marcusmae/forge/overlayfs-pipeline"
+	// The oracle is this tree's folder_safepath.py, found from cwd.
+	cmd.Dir = repoRoot(t)
 	cmd.Stdin = bytes.NewReader(append(b, '\n'))
 	out, err := cmd.Output()
 	if err != nil {
@@ -223,7 +224,25 @@ func translate(q diffRequest, aRoot, bRoot string) diffRequest {
 	return r
 }
 
+// repoRoot is the checked-out tree the test runs in: python3 imports
+// folder_safepath.py from it.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "folder_safepath.py")); err != nil {
+		t.Skipf("python oracle: %v", err)
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python oracle: python3 not found")
+	}
+	return root
+}
+
 func TestOverlayPythonDifferential(t *testing.T) {
+	repoRoot(t)
 	seeds := []int{17, 41, 99}
 	umasks := []int{0077, 0022}
 	calls := 0

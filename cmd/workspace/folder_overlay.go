@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -530,5 +529,3 @@ func overlayGitfileMask(upper, gitDir, scratch string, buildDirs []string) (stri
 func noSymFollow(mountpoint string) []string {
 	return []string{"/usr/bin/unshare", "--map-root-user", "--mount", "--", "/bin/sh", "-c", "mount --bind -o ro,nosymfollow \"$0\" \"$0\" && exec \"$@\"", mountpoint}
 }
-
-var _ = io.EOF
