@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -135,10 +136,15 @@ func loadWorkspaceRecord(name string) (*workspaceRecord, error) {
 // of indent and a final newline (json.dump(indent=1)), synced and renamed into
 // place (writeAtomic, ops.go).
 func saveWorkspaceRecord(r *workspaceRecord) error {
-	path, err := workspaceRecordPath(r.Name)
+	dir, err := workspaceStateDir()
 	if err != nil {
 		return err
 	}
+	// The record's own directory is not one the service's sweepAtomicTemps
+	// covers, so a killed save's temporary is reclaimed here, before the
+	// next write of any record.
+	workspaceSweepTemps(dir)
+	path := filepath.Join(dir, r.Name+".json")
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", " ")
@@ -147,6 +153,33 @@ func saveWorkspaceRecord(r *workspaceRecord) error {
 		return err
 	}
 	return writeAtomic(path, buf.Bytes())
+}
+
+// workspaceSweepTemps removes in DIR what a kill of saveWorkspaceRecord
+// between os.CreateTemp and its rename leaves: ".<name>.json-<digits>", as
+// writeAtomic (ops.go) names its temporary. Only a temporary older than
+// atomicTempAge goes, though a save is short: W3's bridge process saves no
+// record, but the age keeps the sweep away from any save that runs at the
+// same time (a `workspace up` of another name does not hold this one's lock).
+func workspaceSweepTemps(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if !e.Type().IsRegular() || !strings.HasPrefix(n, ".") || strings.HasSuffix(n, ".lock") || !atomicTempName(n) {
+			continue
+		}
+		// "." + NAME + ".json" + "-" + <digits>: the temporary of a record.
+		if i := strings.LastIndexByte(n, '-'); !strings.HasSuffix(n[:i], ".json") {
+			continue
+		}
+		if info, err := e.Info(); err != nil || time.Since(info.ModTime()) < atomicTempAge {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, n))
+	}
 }
 
 // workspaceLock is the container's record lock (flock on NAME.lock): an up and

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -212,6 +214,52 @@ func TestWorkspacePsOnPythonRecords(t *testing.T) {
 // TestWorkspaceRecordRoundTrip: the native document is read as the Python tool
 // holds it (scalars as the text of the file), and a Go save leaves a record the
 // Python tool reads with the same rows.
+// TestWorkspaceSweepRecordTemps: a save killed between its temporary and its
+// rename leaves ".<name>.json-<digits>" in the record's directory, which the
+// service's sweepAtomicTemps does not cover; the next save of any record
+// removes it, so the leak does not accumulate. A temporary younger than
+// atomicTempAge (a save in flight) and every other name stay.
+func TestWorkspaceSweepRecordTemps(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.setenv()
+	dir, err := workspaceStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plant := func(name string, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-age)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	stale := plant(".c1.json-123456", 2*atomicTempAge)
+	young := plant(".c2.json-654321", atomicTempAge/2)
+	other := plant(".c1.json-x", 2*atomicTempAge)
+	record := plant("c1.json", 2*atomicTempAge)
+	if err := saveWorkspaceRecord(&workspaceRecord{Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
+		Attachments: []workspaceAttachment{}, Caches: []workspaceCache{}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{stale} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: still there after the save (%v)", gone, err)
+		}
+	}
+	for _, kept := range []string{young, other, record} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("%s: removed (%v)", kept, err)
+		}
+	}
+	if rec, err := loadWorkspaceRecord("c1"); err != nil || rec == nil || rec.Name != "c1" {
+		t.Fatalf("record after the save: %v %v", rec, err)
+	}
+}
+
 func TestWorkspaceRecordRoundTrip(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.writeRecords()
