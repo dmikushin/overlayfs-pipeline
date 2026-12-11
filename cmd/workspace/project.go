@@ -319,8 +319,6 @@ func projectsDir(cfg *Config) (string, error) {
 
 func (p *project) recordPath() string { return filepath.Join(p.cfg.Projects, p.name+".json") }
 func (p *project) modulesDir() string { return filepath.Join(p.cfg.Projects, p.name+".modules") }
-func (p *project) lockPath() string   { return stateLockPath(p.cfg, p.name) }
-
 func stateLockPath(cfg *Config, name string) string {
 	return filepath.Join(cfg.lockDir(), "project-"+name+".lock")
 }

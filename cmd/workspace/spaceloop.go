@@ -736,16 +736,6 @@ func (l *spaceLedger) noteTrash(project, key string, n uint64) error {
 	return nil
 }
 
-func (l *spaceLedger) trashOf(project string) map[string]uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := map[string]uint64{}
-	for k, v := range l.trash[project] {
-		out[k] = v
-	}
-	return out
-}
-
 // view is what status shows of the ledger: the last sample, every live and
 // queued reservation, the thresholds and the reported trash.
 func (l *spaceLedger) view() map[string]any {
