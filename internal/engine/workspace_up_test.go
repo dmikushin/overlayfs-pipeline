@@ -767,3 +767,32 @@ func TestWorkspaceRunDocumentOverlayOnly(t *testing.T) {
 		t.Fatalf("an overlay-only container has the native options and one bind: %v", opts)
 	}
 }
+
+// TestWorkspaceOverlaysKeyNotInTheNativeDocument: the Workspace keys are taken
+// out of the document handed to bwrap --check and the sandbox; `overlays:` must
+// go with `gits:` and `caches:` (it did not in the first cut of O5, and bwrap
+// refused the document as an unknown key at up).
+func TestWorkspaceOverlaysKeyNotInTheNativeDocument(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.yml")
+	body := "gits: [{name: g, target: /g}]\noverlays: [{name: o, target: /o}]\ncaches: [{name: c, target: /c.sock}]\ncommand: [/bin/true]\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	native, atts, caches, err := loadWorkspaceContainer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(native, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"gits", "overlays", "caches"} {
+		if _, still := doc[key]; still {
+			t.Fatalf("the native document still carries %q (bwrap --check refuses it as an unknown key): %s", key, native)
+		}
+	}
+	if len(atts) != 2 || len(caches) != 1 {
+		t.Fatalf("attachments %v, caches %v", atts, caches)
+	}
+}

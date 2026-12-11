@@ -96,16 +96,29 @@ done
         r = self.as_agent("cat", path, check_rc=False)
         return r.stdout.strip() if r.returncode == 0 else None
 
-    def write_container(self, name, who, script):
+    def write_container(self, name, who, script, extra=""):
         path = os.path.join(self.home, name + ".yml")
-        self.as_agent("sh", "-c", 'cat > "$1"', "sh", path, inp=CONTAINER.format(who=who, script=script))
+        self.as_agent("sh", "-c", 'cat > "$1"', "sh", path, inp=CONTAINER.format(who=who, script=script) + extra)
         return path
 
     def teardown(self, quiet=False):
         if hasattr(self, "agent_xdg"):
-            for name in ("c1", "c2", "c3", "c4"):
+            for name in ("c1", "c2", "c3", "c4", "o1"):
                 self.ws("down", name, check_rc=False)
         super().teardown(quiet)
+
+
+def write_document(e, name, who, script, extra=""):
+    """A container document of this scenario's OWN shape: gits and overlays as block sequences and the
+    native options as a block sequence of single-key mappings. (CONTAINER above is the flow form the
+    first scenario uses.)"""
+    text = ("gits:\n  - name: vola\n    target: /a\n" + extra +
+            "options:\n  - ro-bind: [/usr, /usr]\n  - symlink: [usr/bin, /bin]\n  - symlink: [usr/lib, /lib]\n"
+            "  - symlink: [usr/lib, /lib64]\n  - proc: [/proc]\n  - dev: [/dev]\n  - setenv: [WHO, " + who + "]\n"
+            "command: [/usr/bin/sh, -c, '" + script + "']\n")
+    path = os.path.join(e.home, name + ".yml")
+    e.as_agent("sh", "-c", 'cat > "$1"', "sh", path, inp=text)
+    return path
 
 
 def wait_file(e, path, present=True):
@@ -330,6 +343,103 @@ def scenario(e):
               refused is not None and refused.stderr[-500:], purged is not None and purged.returncode, listed))
 
 
+def overlay_document(name, who, script, extra=""):
+    """The o1 document: version and project, gits and overlays as block sequences, the native options as
+    single-key mappings."""
+    return ("gits:\n  - name: vola\n    target: /a\n" + extra +
+            "options:\n  - ro-bind: [/usr, /usr]\n  - symlink: [usr/bin, /bin]\n  - symlink: [usr/lib, /lib]\n"
+            "  - symlink: [usr/lib, /lib64]\n  - proc: [/proc]\n  - dev: [/dev]\n  - setenv: [WHO, " + who + "]\n"
+            "command: [/usr/bin/sh, -c, '" + script + "']\n")
+
+
+def overlay_scenario(e):
+    """O5: overlay bases on the user surface. `overlay create` tars a directory and sends it
+    with up -kind overlay; ls and rm are the git words; a container with `overlays:` and `gits:`
+    binds both, with private writes on both, no repository bind from the overlay, and rm refused
+    while a container references the base."""
+    src = os.path.join(e.home, "overlay-src")
+    r = e.as_agent("sh", "-c", 'set -eu; d="$1"; mkdir -p "$d/sub"; echo O0 > "$d/o.txt"; '
+                              'echo S0 > "$d/sub/s.txt"; ln -s o.txt "$d/link"; mkdir "$d/empty"',
+                   "sh", src, check_rc=False)
+    check("overlay_fixture", r.returncode == 0, r.stderr[-300:])
+    r = e.ws("overlay", "create", "ovl1", src, check_rc=False)
+    check("overlay_create", r.returncode == 0 and "up" in (r.stdout + r.stderr), (r.stdout + r.stderr)[-500:])
+
+    # The same TREES under another name read differently (a git base must not be
+    # listed by overlay ls, and vice versa).
+    r = e.ws("git", "create", "gvol", os.path.join(e.home, "src-a"), check_rc=False)
+    check("git_create_beside_overlay", r.returncode == 0, (r.stdout + r.stderr)[-400:])
+
+    listed = e.ws("overlay", "ls", check_rc=False).stdout
+    rows = dict(l.split("\t") for l in listed.splitlines()[1:] if l)
+    check("overlay_ls_lists_base", "ovl1" in rows and "gvol" not in rows, "out=%r" % listed[-400:])
+
+    # The same directory again: the tar's hash is the current version's, so it is a no-op.
+    r = e.ws("overlay", "create", "ovl1", src, check_rc=False)
+    check("overlay_create_is_noop_on_same_tree", r.returncode == 0 and "up to date" in (r.stdout + r.stderr),
+          (r.stdout + r.stderr)[-400:])
+
+    # A socket in the tree is refused, naming it, before anything is sent. The executor is
+    # checked first and says so: the agent's environment is /usr/bin only, so the program that
+    # makes the socket is chosen explicitly from the agent's PATH, and the check fails as "the
+    # executor is missing" rather than posing as a refusal when it is.
+    bad = os.path.join(e.home, "overlay-bad")
+    py = e.as_agent("sh", "-c", 'command -v python3 || command -v python', check_rc=False)
+    py = py.stdout.strip().splitlines()[0] if py.returncode == 0 and py.stdout.strip() else ""
+    if not py:
+        check("overlay_create_refuses_a_socket", False, "no python3/python in the agent's PATH (/usr/bin): the socket fixture has no executor")
+    else:
+        made = e.as_agent("sh", "-c", 'set -eu; d="$1"; exe="$2"; mkdir -p "$d"; chmod 777 "$d"; '
+                                      '"$exe" -c \'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])\' '
+                                      '"$d/s.sock" && chmod 666 "$d/s.sock"', "sh", bad, py, check_rc=False)
+        if made.returncode != 0:
+            check("overlay_create_refuses_a_socket", False, "the executor %s could not make the socket: %r" % (py, made.stderr[-300:]))
+        else:
+            r = e.ws("overlay", "create", "ovlbad", bad, check_rc=False)
+            # The reason does reach the client here: its log line of the refused call,
+            # "overlay create: s.sock is a S---------; an overlay base takes regular files,
+            # directories and symbolic links". The check pins the exit and that reason; it
+            # says nothing about a client that stays silent (measured once with a stale
+            # binary, which is why the wording is checked rather than assumed).
+            check("overlay_create_refuses_a_socket", r.returncode != 0 and "overlay create" in r.stderr,
+                  "executor=%s %r" % (py, r.stderr[-400:]))
+
+    # A container with the overlay and one git: both bound, writes private.
+    meta = "overlays:\n  - name: ovl1\n    target: /o\n"
+    script = ('echo o-$WHO > /o/who && test "$(cat /o/o.txt)" = O0 && test "$(cat /o/link)" = O0 && '
+              'echo g-$WHO > /a/who && test "$(cat /a/a.txt)" = A0 && exec sleep infinity')
+    doc = write_document(e, "o1", "o1", script, extra=meta)
+    r = e.ws("up", "-f", doc, "--name", "o1", check_rc=False)
+    check("overlay_up", r.returncode == 0 and e.unit("o1") == "active", (r.stdout + r.stderr)[-600:])
+    rec = json.loads(e.as_agent("cat", os.path.join(e.home, ".local/state/overlayfs-pipeline/workspaces/o1.json")).stdout)
+    kinds = sorted((a.get("kind") or "git") for a in rec["attachments"])
+    check("overlay_attachment_kind_recorded", kinds == ["git", "overlay"], str(rec["attachments"])[:400])
+    fid = [a["folder"] for a in rec["attachments"] if (a.get("kind") or "git") == "overlay"][0]
+    view = e.folders().get(fid) or {}
+    mnt = view.get("mount") or ""
+    check("overlay_bound_no_repository", mnt != "" and not view.get("repo"),
+          "folder=%s repo=%r mount=%r" % (fid, view.get("repo"), mnt))
+    ok = wait_file(e, mnt + "/who") if mnt else False
+    check("overlay_private_write", ok and e.cat(mnt + "/who") == "o-o1", e.cat(mnt + "/who") if mnt else None)
+    gid = [a["folder"] for a in rec["attachments"] if (a.get("kind") or "git") == "git"][0]
+    gmnt = (e.folders().get(gid) or {}).get("mount") or ""
+    check("git_beside_overlay_bound", gmnt != "" and wait_file(e, gmnt + "/who") and e.cat(gmnt + "/who") == "g-o1",
+          e.cat(gmnt + "/who") if gmnt else None)
+
+    # rm refuses while the container references the base, naming it.
+    r = e.ws("overlay", "rm", "ovl1", check_rc=False)
+    check("overlay_rm_refused_while_referenced", r.returncode != 0 and "container o1" in r.stderr, r.stderr[-400:])
+    e.ws("down", "o1", check_rc=False)
+    r = e.ws("rm", "--discard", "o1", check_rc=False)
+    if r.returncode != 0:
+        check("overlay_rm_after_container_removed", False, "rm --discard o1: %r" % r.stderr[-300:])
+        return
+    r = e.ws("overlay", "rm", "ovl1", check_rc=False)
+    listed = e.ws("overlay", "ls", check_rc=False).stdout
+    check("overlay_rm_removes_unreferenced", r.returncode == 0 and "ovl1" not in listed,
+          "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-300:], listed[-300:]))
+
+
 def shared_cache_demo(e, a):
     """examples/hello-two-gits/run.sh against this disposable service, as the operator (the
     calling user): a disposable Redis-compatible server as the named cache, Alice and Bob reusing
@@ -383,6 +493,7 @@ def main():
     try:
         try:
             scenario(e)
+            overlay_scenario(e)
             shared_cache_demo(e, a)
         except (SystemExit, Exception) as x:
             check("harness_completed", False, str(x)[-800:])

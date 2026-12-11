@@ -516,7 +516,10 @@ func projectCommand(cfg *Config, name string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(clientStdout, "repo=%s\nref=%s\nepoch=%d\ndown=%t\n", p.repo, publishedRef, p.state.Epoch, p.state.Down)
+	// kind= names the base's kind (overlay or git; empty in a record from
+	// before kinds existed, and then a git base): `workspace overlay ls` and
+	// `git ls` tell their bases apart by it.
+	fmt.Fprintf(clientStdout, "repo=%s\nref=%s\nepoch=%d\ndown=%t\nkind=%s\n", p.repo, publishedRef, p.state.Epoch, p.state.Down, p.state.Kind)
 	return nil
 }
 

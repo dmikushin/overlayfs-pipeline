@@ -18,6 +18,9 @@ const workspaceUsage = `usage: workspace up -f FILE --name NAME [--bwrap BIN]
        workspace git create NAME DIRECTORY [--git-root DIR]
        workspace git ls
        workspace git rm NAME
+       workspace overlay create NAME DIRECTORY [--git-root DIR]
+       workspace overlay ls
+       workspace overlay rm NAME
        workspace cache create NAME SOCKET
        workspace cache rm NAME
        workspace ps
@@ -80,6 +83,8 @@ func workspaceCommand(ctx context.Context, args []string) error {
 		return agentClient(ctx, args[1:])
 	case "git":
 		return workspaceGitMain(ctx, args)
+	case "overlay":
+		return workspaceOverlayMain(ctx, args)
 	case "up":
 		// The container's up names the container; without a name the project's up goes to the daemon (with
 		// --source it imports a source generation, which is the daemon's work, not this process's).
