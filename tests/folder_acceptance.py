@@ -1652,6 +1652,12 @@ def main():
     # idle and twelve checks fail looking exactly like an engine regression
     # (measured: a lane ran it without the flag and read 4/16 with kept={} and
     # reaped=[]). Refuse rather than guess, naming the value it is measured with.
+    # b6life writes the union of its pictures where integration_test.py's
+    # b6_lifecycle_table reads them; without the path the run only fails at its
+    # end (open("")), after the whole life has been lived.
+    if a.only == "b6life" and not a.picture_out:
+        parser.error("--only b6life needs --picture-out FILE (the union of its pictures, which "
+                     "integration_test.py:b6_lifecycle_table reads); without it the run fails only at its end")
     for mode in ("reap", "b6life"):
         if a.only == mode and not a.idle_reap_hours:
             parser.error("--only %s needs --idle-reap-hours (run it with 0.005, an 18 s idle period); without it "
