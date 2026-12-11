@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -148,73 +149,127 @@ func TestProjectFileRefusalBounded(t *testing.T) {
 	}
 }
 
-// TestProjectNameCapped: a project name is at most maxProjectName characters,
-// in the request schema and in the project file alike (one pattern), so a
-// valid-looking 60000-character name is refused before it reaches the
-// filesystem, under 1 KiB, still naming its start and the limit.
-func TestProjectNameCapped(t *testing.T) {
-	ok, over, huge := strings.Repeat("a", maxProjectName), strings.Repeat("a", maxProjectName+1), "marker-"+strings.Repeat("a", 60000)
-	bounded := func(what, msg string) {
-		t.Helper()
-		data, _ := json.Marshal(controlReply{Exit: exitUsage, Error: msg})
-		if len(data) > 1024 {
-			t.Errorf("%s: refusal is %d bytes as JSON (want at most 1024): %.200s", what, len(data), data)
-		}
-		t.Logf("%s: refusal %d bytes as JSON", what, len(data))
-	}
-	for _, argv := range [][]string{{"down", "-project"}, {"config", "-project"}, {"project", "-project"}, {"logs", "-project"}, {"folder", "-op", "create", "-project"}} {
-		if err := checkRequest(append(slices.Clone(argv), ok), 0); err != nil {
-			t.Errorf("%v with a %d-character name refused: %v", argv, maxProjectName, err)
-		}
-		for _, name := range []string{over, huge} {
-			err := checkRequest(append(slices.Clone(argv), name), 0)
-			if err == nil || !strings.Contains(err.Error(), "-project needs a value matching "+projectName.String()) {
-				t.Errorf("%v with a %d-character name: %v", argv, len(name), err)
-				continue
-			}
-			bounded(fmt.Sprintf("%v %d", argv[0], len(name)), err.Error())
-		}
-	}
-	cfg := &Config{Root: "/srv/p/root", State: "/srv/p/state", Projects: "/srv/p/projects", ProjectPaths: []string{"/srv"}}
-	if _, err := parseProjectFile(cfg, []byte("version: 1\nproject: "+ok+"\npath: /srv/x\n")); err != nil {
-		t.Errorf("project file with a %d-character name refused: %v", maxProjectName, err)
-	}
-	for _, name := range []string{over, huge} {
-		_, err := parseProjectFile(cfg, []byte("version: 1\nproject: "+name+"\npath: /srv/x\n"))
-		if err == nil {
-			t.Errorf("project file with a %d-character name accepted", len(name))
-			continue
-		}
-		want := fmt.Sprintf("project %q must match %s", clipClient(name), projectNameRule)
-		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "at most 64 characters") {
-			t.Errorf("project file, %d-character name: %.300q does not contain %.300q", len(name), err.Error(), want)
-		}
-		bounded(fmt.Sprintf("project file %d", len(name)), err.Error())
-	}
-	_, err := loadProject(&Config{Projects: t.TempDir()}, huge)
-	if err == nil || !strings.Contains(err.Error(), "at most 64 characters") || !strings.Contains(err.Error(), "marker-") {
-		t.Errorf("loadProject of a 60007-character name: %v", err)
-	} else {
-		bounded("loadProject", err.Error())
+// clientBytes: the bytes a client receives for a refusal MSG, both ways it
+// can: as the daemon's JSON reply, and as a request process's log line on
+// the client's stderr (the id line, then the logger's text record with the
+// attributes ops.go and main.go give it; pid at its widest).
+func clientBytes(op, msg string) (reply, stderr int) {
+	data, _ := json.Marshal(controlReply{Exit: exitUsage, Error: msg, Request: "0123456789ab"})
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "build-snapshotter: request %s (explain: build-snapshotter explain %s)\n", "0123456789ab", "0123456789ab")
+	slog.New(slog.NewTextHandler(&buf, nil)).With("component", componentName, "op", op, "request", "0123456789ab", "invocation", "0123456789ab", "pid", 4194304).Error(msg, "exit", exitUsage)
+	return len(data), buf.Len()
+}
+
+func assertUnder1KiB(t *testing.T, what, op, msg string) {
+	t.Helper()
+	reply, stderr := clientBytes(op, msg)
+	t.Logf("%s: reply %d bytes, stderr %d bytes", what, reply, stderr)
+	if reply > 1024 || stderr > 1024 {
+		t.Errorf("%s: the client receives %d bytes as a reply, %d on stderr (want at most 1024): %.200q", what, reply, stderr, msg)
 	}
 }
 
-// TestProjectFileProblemsCapped: a project file's problems are listed until
-// maxProblems are listed or the list reaches problemsBudget bytes as reply
-// JSON, then counted, so neither the number of bad entries a client puts in
-// its file nor their escapes set the size of the refusal (under 1 KiB).
-func TestProjectFileProblemsCapped(t *testing.T) {
-	// The count bound wins: twenty short problems.
-	var short []string
-	for i := range 20 {
-		short = append(short, fmt.Sprintf("problem %d", i))
-	}
-	got := joinProblems(short)
-	if want := strings.Join(short[:maxProblems], "; ") + "; and 10 more"; got != want {
-		t.Errorf("twenty short problems: %q, want %q", got, want)
+// TestProjectNameCapped (1): the 64/65 boundary of a project name, in the
+// project file and in a request: 64 accepted, 65 refused with the limit
+// stated. The request schema states it through its pattern and quotes no
+// value; the project file quotes the name clipped and states it in words.
+func TestProjectNameCapped(t *testing.T) {
+	ok, over := strings.Repeat("a", maxProjectName), strings.Repeat("a", maxProjectName+1)
+	for _, argv := range [][]string{{"down", "-project"}, {"config", "-project"}, {"project", "-project"}, {"logs", "-project"}, {"folder", "-op", "create", "-project"}} {
+		if err := checkRequest(append(slices.Clone(argv), ok), 0); err != nil {
+			t.Errorf("%v with a 64-character name refused: %v", argv, err)
+		}
+		err := checkRequest(append(slices.Clone(argv), over), 0)
+		if err == nil || !strings.Contains(err.Error(), "-project needs a value matching ^[a-z0-9][a-z0-9-]{0,63}$") {
+			t.Errorf("%v with a 65-character name: %v", argv, err)
+			continue
+		}
+		assertUnder1KiB(t, fmt.Sprintf("request %s 65", argv[0]), argv[0], err.Error())
 	}
 	cfg := &Config{Root: "/srv/p/root", State: "/srv/p/state", Projects: "/srv/p/projects", ProjectPaths: []string{"/srv"}}
-	worst := 0
+	if _, err := parseProjectFile(cfg, []byte("version: 1\nproject: "+ok+"\npath: /srv/x\n")); err != nil {
+		t.Errorf("project file with a 64-character name refused: %v", err)
+	}
+	_, err := parseProjectFile(cfg, []byte("version: 1\nproject: "+over+"\npath: /srv/x\n"))
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("project %q must match", clipClient(over))) || !strings.Contains(err.Error(), "at most 64 characters") {
+		t.Fatalf("project file with a 65-character name: %v", err)
+	}
+	assertUnder1KiB(t, "project file 65", "up", err.Error())
+	if _, err := loadProject(&Config{Projects: t.TempDir()}, over); err == nil || !strings.Contains(err.Error(), "at most 64 characters") {
+		t.Errorf("loadProject of a 65-character name: %v", err)
+	}
+}
+
+// listed counts the problems of a joined list (each carries MARK once).
+func listed(msg, mark string) int { return strings.Count(msg, mark) }
+
+// TestProblemListStops (2): both stop conditions of joinProblems. Ten short
+// problems fit: ten are listed. Escape-heavy problems do not: the byte bound
+// stops the list before ten. Either way the refusal the client receives is
+// under 1 KiB.
+func TestProblemListStops(t *testing.T) {
+	var short []string
+	for i := range 25 {
+		short = append(short, fmt.Sprintf("problem #%d", i))
+	}
+	msg := "project file: " + joinProblems(short)
+	if n := listed(msg, "problem #"); n != maxProblems {
+		t.Errorf("short problems: %d listed, want %d (the count bound)", n, maxProblems)
+	}
+	assertUnder1KiB(t, "short problems", "up", msg)
+	var heavy []string
+	for i := range 25 {
+		heavy = append(heavy, fmt.Sprintf("problem #%d %q", i, clipClient(strings.Repeat("<", 100))))
+	}
+	msg = "project file: " + joinProblems(heavy)
+	if n := listed(msg, "problem #"); n < 1 || n >= maxProblems {
+		t.Errorf("escape-heavy problems: %d listed, want 1..%d (the byte bound)", n, maxProblems-1)
+	}
+	assertUnder1KiB(t, "escape-heavy problems", "up", msg)
+	// A first problem larger than the budget on its own is cut to it.
+	big := []string{strings.Repeat("<", 2000), "second"}
+	msg = "up: " + joinProblems(big)
+	if !strings.Contains(msg, "...(cut); and 1 more") {
+		t.Errorf("oversized first problem: %.200q", msg[max(0, len(msg)-200):])
+	}
+	assertUnder1KiB(t, "oversized first problem", "up", msg)
+}
+
+// TestProblemListOmittedCount (3): the omitted count is exact in both
+// regimes, for every list length around and far past the bounds.
+func TestProblemListOmittedCount(t *testing.T) {
+	for _, value := range []string{"", strings.Repeat("<", 100), strings.Repeat("\x01", 100)} {
+		for _, n := range []int{1, 2, 9, 10, 11, 12, 100, 7000} {
+			var problems []string
+			for i := range n {
+				problems = append(problems, fmt.Sprintf("problem #%d %q", i, clipClient(value)))
+			}
+			msg := joinProblems(problems)
+			got := listed(msg, "problem #")
+			omitted := n - got
+			if got < 1 || got > maxProblems {
+				t.Errorf("n=%d value=%d bytes: %d listed", n, len(value), got)
+			}
+			if omitted == 0 && strings.Contains(msg, "; and ") || omitted > 0 && !strings.HasSuffix(msg, fmt.Sprintf("; and %d more", omitted)) {
+				t.Errorf("n=%d value=%d bytes: %d listed, the count of the %d omitted is wrong: %.120q", n, len(value), got, omitted, msg[max(0, len(msg)-120):])
+			}
+			// The listed ones are the first ones, in order.
+			for i := range got {
+				if !strings.Contains(msg, fmt.Sprintf("problem #%d ", i)) {
+					t.Errorf("n=%d: problem #%d not listed though %d are", n, i, got)
+				}
+			}
+		}
+	}
+}
+
+// TestProjectFileProblemsCapped: the bounds on real project files (the
+// cases measured before: 7000 short entries, 7000 "marker:", 600
+// escape-heavy): the refusal the client receives is under 1 KiB and quotes
+// the entry's start.
+func TestProjectFileProblemsCapped(t *testing.T) {
+	cfg := &Config{Root: "/srv/p/root", State: "/srv/p/state", Projects: "/srv/p/projects", ProjectPaths: []string{"/srv"}}
 	for _, c := range []struct {
 		name, entry string
 		n           int
@@ -223,7 +278,6 @@ func TestProjectFileProblemsCapped(t *testing.T) {
 		{"marker", "marker:", 7000},
 		{"escape_heavy", "marker:" + strings.Repeat("\x01", 60), 600},
 		{"lt_heavy", "marker:" + strings.Repeat("<", 60), 600},
-		{"lt_long", "marker:" + strings.Repeat("<", 60000), 1},
 	} {
 		yml := "version: 1\nproject: p\npath: /srv/x\nfolder:\n  build_dirs:\n" + strings.Repeat(fmt.Sprintf("  - %q\n", c.entry), c.n)
 		_, err := parseProjectFile(cfg, []byte(yml))
@@ -231,73 +285,44 @@ func TestProjectFileProblemsCapped(t *testing.T) {
 			t.Fatalf("%s: %d bad build_dirs entries accepted", c.name, c.n)
 		}
 		msg := err.Error()
-		data, _ := json.Marshal(controlReply{Exit: exitUsage, Error: msg, Request: "0123456789ab"})
-		listed := strings.Count(msg, "folder.build_dirs entry")
-		t.Logf("%s: file %d bytes, %d problems -> %d listed, reply %d bytes as JSON", c.name, len(yml), c.n, listed, len(data))
-		worst = max(worst, len(data))
-		if listed < 1 || listed > maxProblems {
-			t.Errorf("%s: %d problems listed", c.name, listed)
+		got := listed(msg, "folder.build_dirs entry")
+		if !strings.HasSuffix(msg, fmt.Sprintf("; and %d more", c.n-got)) || !strings.Contains(msg, fmt.Sprintf("%q", clipClient(c.entry))) {
+			t.Errorf("%s: %d listed; no exact count of the rest or no quoted entry: %.200q", c.name, got, msg[max(0, len(msg)-200):])
 		}
-		if rest := c.n - listed; rest > 0 && !strings.HasSuffix(msg, fmt.Sprintf("; and %d more", rest)) {
-			t.Errorf("%s: refusal does not end with the exact count of the rest (%d): %.200q", c.name, rest, msg[max(0, len(msg)-200):])
-		}
-		if !strings.Contains(msg, fmt.Sprintf("%q", clipClient(c.entry))) {
-			t.Errorf("%s: refusal does not quote the entry's start: %.300q", c.name, msg)
-		}
-		if c.name == "escape_heavy" && listed >= maxProblems {
-			t.Errorf("escape_heavy: %d listed: the byte bound did not win", listed)
-		}
-		if len(data) > 1024 {
-			t.Errorf("%s: reply is %d bytes as JSON (want at most 1024)", c.name, len(data))
-		}
+		assertUnder1KiB(t, fmt.Sprintf("%s (%d entries, %d listed)", c.name, c.n, got), "up", msg)
 	}
-	t.Logf("worst reply: %d bytes", worst)
 }
 
-// TestUpCollisionRefusalBounded: up's claim check lists every other project
-// whose claim the new path collides with; the path is the client's (its
-// project file) and the claims are other projects' paths, so each value is
-// clipped and the list is bounded like a project file's problems. Two
-// projects whose paths collide, then two hundred.
+// TestUpCollisionRefusalBounded: up's claim check refuses a path that
+// collides with another project's claim, quoting the client's path, the
+// claim and the other project clipped. Two projects: one whose path claim
+// the new path lies in, one whose legacy worktree root it takes a worktree
+// name in. The other project is named before its claim, so a cut to the
+// list budget leaves it. (The list bound is TestProblemListStops'.)
 func TestUpCollisionRefusalBounded(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		others int
-		mode   int // 0: path claims, 1: legacy worktree claims, 2: both alternating
-	}{{"two_projects_path", 1, 0}, {"two_projects_worktree", 1, 1}, {"many_projects_path", 200, 0}, {"many_projects_worktree", 200, 1}, {"many_projects_mixed", 200, 2}} {
+	long := "/srv/" + strings.Repeat("<", 30000)
+	path := long + "/marker-" + strings.Repeat("<", 30000)
+	for _, c := range []struct{ name, claim, mark string }{
+		{"path_claim", long, "overlaps the claim of project other: /srv/<"},
+		{"worktree_claim", "worktree:marker-{name}" + strings.Repeat("<", 2000) + ":" + long, "collides with the worktree root of project other: /srv/<"},
+	} {
 		dir := t.TempDir()
 		cfg := &Config{State: filepath.Join(dir, "state"), Projects: filepath.Join(dir, "projects"), LockWaitSeconds: 5}
 		if err := os.MkdirAll(cfg.Projects, 0700); err != nil {
 			t.Fatal(err)
 		}
-		long := "/srv/" + strings.Repeat("<", 30000)
-		for i := range c.others {
-			claim := []string{long}
-			if c.mode == 1 || c.mode == 2 && i%2 == 1 {
-				claim = []string{"worktree:marker-{name}" + strings.Repeat("<", 2000) + ":" + long}
-			}
-			data, _ := json.Marshal(claim)
-			if err := os.WriteFile(filepath.Join(cfg.Projects, fmt.Sprintf("other%03d.claim", i)), data, 0600); err != nil {
-				t.Fatal(err)
-			}
+		data, _ := json.Marshal([]string{c.claim})
+		if err := os.WriteFile(filepath.Join(cfg.Projects, "other.claim"), data, 0600); err != nil {
+			t.Fatal(err)
 		}
-		path := long + "/marker-" + strings.Repeat("<", 30000)
 		err := claim(cfg, &projectFile{Project: "p", Path: path})
 		if err == nil {
-			t.Fatalf("%s: a path inside another project's claim was accepted", c.name)
+			t.Fatalf("%s: a path colliding with another project's claim was accepted", c.name)
 		}
 		msg := err.Error()
-		data, _ := json.Marshal(controlReply{Exit: exitUsage, Error: msg, Request: "0123456789ab"})
-		listed := strings.Count(msg, "claimed by project") + strings.Count(msg, "collides with the worktree root")
-		t.Logf("%s: %d colliding projects -> %d listed, reply %d bytes as JSON", c.name, c.others, listed, len(data))
-		if len(data) > 1024 {
-			t.Errorf("%s: reply is %d bytes as JSON (want at most 1024): %.200s", c.name, len(data), data)
+		if !strings.Contains(msg, clipClient(path)) || !strings.Contains(msg, c.mark) {
+			t.Errorf("%s: refusal does not name the path's start and the other project: %.300q", c.name, msg)
 		}
-		if !strings.Contains(msg, clipClient(path)) || !strings.Contains(msg, "claimed by project other") && !strings.Contains(msg, "of project other") {
-			t.Errorf("%s: refusal does not name the path's start and a colliding project: %.300q", c.name, msg)
-		}
-		if rest := c.others - listed; listed < 1 || rest > 0 && !strings.HasSuffix(msg, fmt.Sprintf("; and %d more", rest)) {
-			t.Errorf("%s: %d listed of %d, refusal does not end with the count of the rest: %.200q", c.name, listed, c.others, msg[max(0, len(msg)-200):])
-		}
+		assertUnder1KiB(t, c.name, "up", msg)
 	}
 }

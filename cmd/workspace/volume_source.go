@@ -838,10 +838,10 @@ func claim(cfg *Config, spec *projectFile) error {
 			for _, their := range theirs {
 				if pattern, root, ok := parseWorktreeClaim(their); ok {
 					if worktreeConflicts(dir, pattern, root) {
-						problems = append(problems, fmt.Sprintf("%s collides with the worktree root %s of project %s (pattern %s)", clipClient(dir), clipClient(root), clipClient(other), clipClient(pattern)))
+						problems = append(problems, fmt.Sprintf("%s collides with the worktree root of project %s: %s (pattern %s)", clipClient(dir), clipClient(other), clipClient(root), clipClient(pattern)))
 					}
 				} else if overlaps(dir, their) {
-					problems = append(problems, fmt.Sprintf("%s overlaps %s, claimed by project %s", clipClient(dir), clipClient(their), clipClient(other)))
+					problems = append(problems, fmt.Sprintf("%s overlaps the claim of project %s: %s", clipClient(dir), clipClient(other), clipClient(their)))
 				}
 			}
 		}

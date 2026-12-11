@@ -140,14 +140,20 @@ func (p *project) folderBuildPaths() []string {
 
 // maxProblems and problemsBudget bound the list of problems a refusal
 // carries: problems are listed until maxProblems are listed or the next one
-// would take the list past problemsBudget bytes as the JSON of a reply (each
-// '<' of a quoted value is six bytes there), whichever comes first; the
-// first is always listed, then how many more there are. The problems come
-// from the client's file, so their number and size must not set the size of
-// the refusal: with the prefix and the reply's own fields it stays under 1 KiB.
+// would take the list past problemsBudget bytes as JSON (each '<' of a quoted
+// value is six bytes there), whichever comes first; the first is always
+// listed (cut to the budget if it alone exceeds it), then how many more
+// there are. The problems come from the client's file, so their number and
+// size must not set the size of what the client receives. A project-file or
+// up refusal reaches the client as the request process's log line on its
+// stderr (the reply carries only the exit code); that line quotes the
+// message no larger than JSON does, around an envelope of at most 260 bytes
+// (request id line, time, level, component, op, request, invocation, pid,
+// exit), so 260 + "project file: " + 730 + "; and NNNNN more" stays under
+// 1 KiB, and so does a JSON reply carrying the message.
 const (
 	maxProblems    = 10
-	problemsBudget = 900
+	problemsBudget = 730
 )
 
 func joinProblems(problems []string) string {
