@@ -116,6 +116,13 @@ func inheritedFiles() (*inherited, error) {
 // on a connected one without one ("use of WriteTo with pre-connected
 // connection", net/unixsock_posix.go), which made every BARRIER fail
 // (activation rehearsal N1).
+//
+// systemd 261 did not need it in the measurements (30/30 runs kept the
+// successor as main on a user unit, reviews/independent-small:98-104; 20/20
+// on a system unit, f1b1621). What it guards is a MAINPID= that is not yet
+// processed when the old main process exits: a KillMode=mixed teardown, a
+// loaded manager, another systemd. Ruling R3 keeps it until a probe loses the
+// unit without it; TestNotifyProbe documents the measured shapes.
 func sdNotify(state string) error {
 	path := os.Getenv("NOTIFY_SOCKET")
 	if path == "" {
