@@ -24,7 +24,7 @@ package main
 //
 // The folder's lowers are the snapshots up to the nearest first-parent
 // ancestor G of the old worktree's base B that has one; the old upper is
-// adopted as the folder's upper, and folder_adopt.py writes into it every
+// adopted as the folder's upper, and adoptApply writes into it every
 // tracked path where the view (G's snapshots under the old upper) differs from
 // the client's working-tree commit W, sets HEAD, branch, index and stash, and
 // applies the rechain's step 6 (D1): build outputs under the build directories
@@ -36,6 +36,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/user"
 	"path"
 	"path/filepath"
@@ -531,7 +533,7 @@ func newAdoptRecord(cfg *Config, p *project, uid int, name, id string) (*folderR
 
 // folderAdoptJob (folder-job, op adopt) runs in the folder's job unit: the
 // old upper is extracted as the folder's upper, the folder's repository is
-// built, the submodule commits imported, and folder_adopt.py does the rest.
+// built, the submodule commits imported, and adoptApply does the rest.
 //
 // Engine-side git runs on the folder's repository directly here, not on the
 // git view (F3): the repository was made by this job from the engine's
@@ -592,30 +594,450 @@ func folderAdoptJob(cfg *Config, r *folderRecord, fov string) error {
 			return fmt.Errorf("folder adopt: submodule %s: %w", m.Path, err)
 		}
 	}
-	p, err := loadProject(cfg, r.Project)
+	rep, err := adoptApply(r, fov, s, n)
 	if err != nil {
-		return err
+		// The job's failure contract (formerly folder_adopt.py): one line on
+		// stderr, exit 2; folderAdopt then undoes the adopt.
+		fmt.Fprintf(os.Stderr, "folder_adopt: %v\n", err)
+		return exitStatus(2)
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	args := []string{filepath.Join(filepath.Dir(self), "folder_adopt.py"),
-		"--upper", r.upper(), "--work", r.work(), "--lowers", strings.Join(r.Lowers, ":"),
-		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks, "--store", filepath.Join(p.repo, "objects"),
-		"--extra-objects", filepath.Join(r.SentObjects, "objects"), "--state", stateTar, "--scratch", r.scratch(),
-		"--fov", fov, "--build-dirs", strings.Join(r.BuildDirs, ":"), "--ignored-work", strings.Join(r.IgnoredWork, ":"),
-		"--extracted", fmt.Sprint(n)}
-	if point := testHook("KILL_AT"); slices.Contains(adoptScriptKillPoints, point) && killOnceClaim(point) {
-		args = append(args, "--kill-at", point)
-	}
-	cmd := sessionCommand("/usr/bin/python3", args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	return json.NewEncoder(os.Stdout).Encode(rep)
 }
 
-// adoptScriptKillPoints: folder_adopt.py's kill points (kill_point).
-var adoptScriptKillPoints = []string{"folder-adopt-written", "folder-adopt-applied"}
+// adoptJobGit runs engine-side git on the folder's repository (see
+// folderAdoptJob: not yet mounted, built by this job). WORK != "" runs it
+// with that work tree under noSymFollow; INDEX != "" with that index; ENV
+// replaces the environment (a submodule's repository).
+func adoptJobGit(r *folderRecord, work, index string, env []string, stdin []byte, args ...string) ([]byte, error) {
+	return adoptJobGitIn(r, work, work, index, env, stdin, args...)
+}
+
+// adoptJobGitIn: adoptJobGit whose noSymFollow mount is MNT (the view) while the
+// work tree is WORK (the view or a submodule's directory in it).
+func adoptJobGitIn(r *folderRecord, mnt, work, index string, env []string, stdin []byte, args ...string) ([]byte, error) {
+	cmd := serviceGit(r, r.Repo, args...)
+	if env != nil {
+		cmd.Env = env
+	}
+	if work != "" {
+		p := noSymFollow(mnt)
+		cmd.Path, cmd.Args = p[0], append(append(append([]string{}, p...), "git"), cmd.Args[1:]...)
+		cmd.Env = append(cmd.Env, "GIT_WORK_TREE="+work)
+	}
+	if index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+	}
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("git %s failed: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out, nil
+}
+
+// adoptMountView mounts a read-only view of the upper over the lowers with
+// the `.git` mask (overlayGitfileMask, rulings F3 and F10).
+func adoptMountView(r *folderRecord, fov, view string) error {
+	if err := os.MkdirAll(view, 0700); err != nil {
+		return err
+	}
+	mask, err := overlayGitfileMask(r.upper(), r.Repo, r.scratch(), r.BuildDirs)
+	if err != nil {
+		return fmt.Errorf("%v; engine git follows no gitdir the client placed (ruling F3)", err)
+	}
+	return (&rechainRunner{r: r, fov: fov}).mount(view, strings.Join(append(append([]string{mask}, r.upper()), r.Lowers...)[boolInt(mask == ""):], ":"), false)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func adoptUnmount(view string) error {
+	if out, err := sessionCommand("fusermount3", "-u", view).CombinedOutput(); err != nil {
+		return fmt.Errorf("fusermount3 -u %s: %w: %s", view, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// adoptViewTree: the tree a read-only view shows (I plus `add -A`, ignored
+// files left out) through a temporary index.
+func adoptViewTree(r *folderRecord, fov, view, iTree string) (string, error) {
+	if err := adoptMountView(r, fov, view); err != nil {
+		return "", err
+	}
+	idx := filepath.Join(r.scratch(), "index")
+	tree, err := func() (string, error) {
+		if err := os.Remove(idx); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if _, err := adoptJobGit(r, view, idx, nil, nil, "read-tree", iTree); err != nil {
+			return "", err
+		}
+		if _, err := adoptJobGit(r, view, idx, nil, nil, "add", "-A"); err != nil {
+			return "", err
+		}
+		out, err := adoptJobGit(r, view, idx, nil, nil, "write-tree")
+		return gitLine(out), err
+	}()
+	return tree, errors.Join(err, adoptUnmount(view))
+}
+
+// adoptIgnored: the upper's files git ignores in VIEW, decided per
+// repository (a path inside a submodule follows the submodule's own rules).
+func adoptIgnored(r *folderRecord, view string, gitlinks []string) ([]string, error) {
+	files, err := upperFiles(r.upper())
+	if err != nil {
+		return nil, err
+	}
+	groups := map[string][]string{}
+	for _, q := range files {
+		owner := ""
+		for _, gl := range gitlinks {
+			if strings.HasPrefix(q, gl+"/") && len(gl) > len(owner) {
+				owner = gl
+			}
+		}
+		groups[owner] = append(groups[owner], q)
+	}
+	var ignored []string
+	for owner, paths := range groups {
+		mod := filepath.Join(r.Repo, "modules", owner)
+		var env []string
+		work := view
+		rels := paths
+		if owner != "" {
+			if st, e := os.Stat(mod); e != nil || !st.IsDir() {
+				continue
+			}
+			env = folderGitEnv(mod)
+			work = filepath.Join(view, owner)
+			rels = nil
+			for _, q := range paths {
+				rels = append(rels, q[len(owner)+1:])
+			}
+		}
+		out, err := adoptJobGitIn(r, view, work, "", env, []byte(strings.Join(rels, "\x00")+"\x00"), "check-ignore", "--stdin", "-z")
+		var exit *exec.ExitError
+		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
+			return nil, fmt.Errorf("check-ignore in %q: %w", owner, err)
+		}
+		for _, q := range strings.Split(string(out), "\x00") {
+			if q == "" {
+				continue
+			}
+			if owner != "" {
+				q = owner + "/" + q
+			}
+			ignored = append(ignored, q)
+		}
+	}
+	slices.Sort(ignored)
+	return slices.Compact(ignored), nil
+}
+
+// adoptApply: the service side of `folder adopt` after the old upper is
+// extracted (design/one-folder.md A6, C5, D1), formerly folder_adopt.py:
+// 1. the refs, 2. the index, 3. the view against W written into the upper,
+// 4. the rechain's step 6 (D1) on the unmounted upper, 5. the check.
+func adoptApply(r *folderRecord, fov string, s *adoptState, extracted int) (map[string]any, error) {
+	t0 := time.Now()
+	view := filepath.Join(r.scratch(), "view")
+	unmountQuietly(view)
+	if err := os.RemoveAll(r.scratch()); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(r.scratch(), 0700); err != nil {
+		return nil, err
+	}
+	g := func(args ...string) ([]byte, error) { return adoptJobGit(r, "", "", nil, nil, args...) }
+	gs := func(args ...string) (string, error) { out, err := g(args...); return gitLine(out), err }
+
+	// 1. refs
+	refs := make([]string, 0, len(s.Branches))
+	for ref := range s.Branches {
+		refs = append(refs, ref)
+	}
+	slices.Sort(refs)
+	for _, ref := range refs {
+		if _, err := g("update-ref", "-m", "folder adopt", ref, s.Branches[ref]); err != nil {
+			return nil, err
+		}
+	}
+	if s.Branch != "" {
+		if _, err := g("update-ref", "-m", "folder adopt", s.Branch, s.Head); err != nil {
+			return nil, err
+		}
+		if _, err := g("symbolic-ref", "HEAD", s.Branch); err != nil {
+			return nil, err
+		}
+	} else if _, err := g("update-ref", "--no-deref", "-m", "folder adopt", "HEAD", s.Head); err != nil {
+		return nil, err
+	}
+	for _, e := range s.Stash {
+		msg := e.Message
+		if msg == "" {
+			msg = "folder adopt: stash"
+		}
+		if _, err := g("update-ref", "--create-reflog", "-m", msg, "refs/stash", e.Oid); err != nil {
+			return nil, err
+		}
+	}
+	subs := []string{}
+	for _, m := range s.Submodules {
+		menv := folderGitEnv(filepath.Join(r.Repo, "modules", m.Path))
+		if _, err := adoptJobGit(r, "", "", menv, nil, "update-ref", "--no-deref", "-m", "folder adopt", "HEAD", m.Head); err != nil {
+			return nil, err
+		}
+		if _, err := adoptJobGit(r, "", "", menv, nil, "read-tree", "HEAD"); err != nil {
+			return nil, err
+		}
+		subs = append(subs, m.Path)
+	}
+	// 2. the index
+	if _, err := g("read-tree", s.IndexTree); err != nil {
+		return nil, err
+	}
+
+	// 3. the view against W
+	shown, err := adoptViewTree(r, fov, view, s.IndexTree)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := g("diff-tree", "-r", "-z", "--no-renames", shown, s.WorkTree)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := parseDiff(raw)
+	if err != nil {
+		return nil, err
+	}
+	var gl []string
+	puts := make([]overlayPutEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.OldMode == "160000" || e.Mode == "160000" {
+			gl = append(gl, e.Path)
+		}
+		puts = append(puts, overlayPutEntry{Rel: e.Path, WasLink: e.OldMode == "120000" || e.Mode == "120000"})
+	}
+	if len(gl) > 0 {
+		return nil, fmt.Errorf("the submodule checkouts %v differ between the folder's lowers and the worktree's base %s beyond what the worktree's upper holds; the folder cannot show them (its submodule checkouts come from the lowers); nothing is adopted", gl, s.Base)
+	}
+	refusedF1 := func(err error) error {
+		var ref *refusedPathError
+		if errors.As(err, &ref) {
+			return fmt.Errorf("%v; a service-side write never follows a link the client placed (ruling F1)", err)
+		}
+		return err
+	}
+	if err := checkPuts(r.upper(), puts); err != nil {
+		return nil, refusedF1(err)
+	}
+	written, deleted := []string{}, []string{}
+	for i, e := range entries {
+		wasLink := puts[i].WasLink
+		if e.Status == "D" {
+			if err := overlayPut(r.upper(), r.Lowers, e.Path, "absent", nil, 0, wasLink); err != nil {
+				return nil, refusedF1(err)
+			}
+			deleted = append(deleted, e.Path)
+			continue
+		}
+		data, err := g("cat-file", "blob", e.Blob)
+		if err != nil {
+			return nil, err
+		}
+		kind, mode := "file", uint32(0o644)
+		if e.Mode == "120000" {
+			kind = "symlink"
+		} else if e.Mode == "100755" {
+			mode = 0o755
+		}
+		if err := overlayPut(r.upper(), r.Lowers, e.Path, kind, data, mode, wasLink); err != nil {
+			return nil, refusedF1(err)
+		}
+		written = append(written, e.Path)
+	}
+	killPoint("folder-adopt-written")
+
+	// 4. step 6 of the rechain (D1), on the unmounted upper; the ignore rules are the view's.
+	tree, err := g("ls-tree", "-r", "-z", s.WorkTree)
+	if err != nil {
+		return nil, err
+	}
+	var gitlinks []string
+	for _, l := range strings.Split(string(tree), "\x00") {
+		if _, p, ok := strings.Cut(l, "\t"); ok && strings.HasPrefix(l, "160000 ") {
+			gitlinks = append(gitlinks, p)
+		}
+	}
+	if err := adoptMountView(r, fov, view); err != nil {
+		return nil, err
+	}
+	ignored, err := adoptIgnored(r, view, gitlinks)
+	if err = errors.Join(err, adoptUnmount(view)); err != nil {
+		return nil, err
+	}
+	deletedBuild, dropped, opened := []string{}, []string{}, []string{}
+	var deletedBytes int64
+	for _, q := range buildOutputs(ignored, r.BuildDirs, r.IgnoredWork) {
+		if st, err := lstatNoFollow(r.upper(), q); err == nil {
+			deletedBytes += st.Size
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err := adoptRemove(r.upper(), q); err != nil {
+			return nil, err
+		}
+		deletedBuild = append(deletedBuild, q)
+	}
+	// A build directory the agent created in the old worktree is opaque in its
+	// upper (the old lowers had none); emptied of its outputs, it would still
+	// hide the warm outputs of the folder's lowers and turn the one rebuild
+	// into a full one. An empty directory under the build directories goes.
+	var dirs []string
+	if err := filepath.WalkDir(r.upper(), func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && p != r.upper() {
+			rel, _ := filepath.Rel(r.upper(), p)
+			dirs = append(dirs, rel)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- { // children before parents (os.walk topdown=False)
+		rel := dirs[i]
+		if !underBuildDir(rel, r.BuildDirs) {
+			continue
+		}
+		fd, err := openDirNoFollow(r.upper(), rel, 0)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), rel)
+		names, err := f.Readdirnames(-1)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(names) == 0 || len(names) == 1 && names[0] == overlayOpaqueSentinel {
+			if err := adoptRemove(r.upper(), rel); err != nil {
+				return nil, err
+			}
+			opened = append(opened, rel)
+		}
+	}
+	files, err := upperFiles(r.upper())
+	if err != nil {
+		return nil, err
+	}
+	for _, q := range files {
+		low, err := lowerShown(r.upper(), r.Lowers, q)
+		if err != nil {
+			return nil, err
+		}
+		if low == "" {
+			continue
+		}
+		same, err := sameAsLower(r.upper(), q, low)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			if err := removeNoFollow(r.upper(), q); err != nil {
+				return nil, err
+			}
+			dropped = append(dropped, q)
+		}
+	}
+	skip := map[string]bool{}
+	for _, q := range ignored {
+		skip[q] = true
+	}
+	if files, err = upperFiles(r.upper()); err != nil {
+		return nil, err
+	}
+	now := unix.NsecToTimespec(time.Now().UnixNano())
+	touched := 0
+	for _, q := range files {
+		if skip[q] {
+			continue
+		}
+		fd, name, err := openParentNoFollow(r.upper(), q, 0)
+		if err != nil {
+			return nil, err
+		}
+		err = unix.UtimesNanoAt(fd, name, []unix.Timespec{now, now}, unix.AT_SYMLINK_NOFOLLOW)
+		unix.Close(fd)
+		if err != nil {
+			return nil, err
+		}
+		touched++
+	}
+	killPoint("folder-adopt-applied")
+
+	// 5. the check
+	final, err := adoptViewTree(r, fov, view, s.IndexTree)
+	if err != nil {
+		return nil, err
+	}
+	index, err := gs("write-tree")
+	if err != nil {
+		return nil, err
+	}
+	head, err := gs("rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return nil, err
+	}
+	if final != s.WorkTree || index != s.IndexTree || head != s.Head {
+		return nil, fmt.Errorf("check failed: the folder shows working tree %s (the worktree's: %s), index %s (%s), HEAD %s (%s); nothing is adopted",
+			final, s.WorkTree, index, s.IndexTree, head, s.Head)
+	}
+	_ = os.RemoveAll(r.scratch())
+	kept := []string{}
+	isBuild := map[string]bool{}
+	for _, q := range deletedBuild {
+		isBuild[q] = true
+	}
+	for _, q := range ignored {
+		if !isBuild[q] {
+			kept = append(kept, q)
+		}
+	}
+	return map[string]any{"mode": "adopt", "worktree": s.Worktree, "head": head, "branch": s.Branch,
+		"index_tree": index, "work_tree": final, "written": written, "deleted": deleted,
+		"deleted_build_outputs": deletedBuild, "deleted_build_bytes": deletedBytes,
+		"dropped_same_as_lower": dropped, "touched": touched, "build_dirs_opened": opened, "ignored_kept": kept,
+		"stash": len(s.Stash), "submodules": subs, "extracted": extracted,
+		"seconds": float64(time.Since(t0).Milliseconds()) / 1000}, nil
+}
+
+// adoptRemove removes ROOT/REL, a directory with everything below it or any
+// other entry, never following a link (removeTreeAt on the parent's
+// descriptor); absent = nothing to do.
+func adoptRemove(root, rel string) error {
+	fd, name, err := openParentNoFollow(root, rel, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return removeTreeAt(fd, name)
+}
 
 // lookupGID: the primary group of UID (as folderCreate takes it).
 func lookupGID(uid int) (int, error) {

@@ -55,7 +55,7 @@ class AdoptEnv(fa.Env):
     def setup(self):
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "folder_rechain.py", "folder_safepath.py", "folder_adopt.py"]
+        files = ["bs", "folder_rechain.py", "folder_safepath.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))

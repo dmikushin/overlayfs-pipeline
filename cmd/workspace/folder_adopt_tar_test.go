@@ -12,7 +12,7 @@ import (
 
 // Probe: extractUpperTar (folder_adopt.go:669) skips only a REGULAR `.git`. A tar holding `sub/.git` as a
 // directory with a config, or as a symlink to an outside directory, is extracted into the upper, where
-// folder_adopt.py view_tree runs `git add -A` over lowerdir=upper:lowers without folder_safepath.gitfile_mask.
+// adoptViewTree runs `git add -A` over lowerdir=upper:lowers without folder_safepath.gitfile_mask.
 func TestExtractUpperTarDropsEveryGit(t *testing.T) {
 	d := t.TempDir()
 	tp := filepath.Join(d, "upper.tar")

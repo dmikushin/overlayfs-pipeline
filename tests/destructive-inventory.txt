@@ -85,6 +85,8 @@ folder.go:saveJournal	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAto
 folder.go:undoCreate	gc,unlink	idempotent:folder.go:recoverCreate (recoverFolders reruns it for every create journal; each step tolerates absence; folder_create_kill_points, folder_acceptance --only kill)
 folder_adopt.go:folderAdopt	rmtree,unlink	journal
 folder_adopt.go:folderAdoptJob	rmtree,unlink	journal
+folder_adopt.go:adoptApply	rmtree	journal
+folder_adopt.go:adoptViewTree	unlink	idempotent:folder_adopt.go:adoptApply (removes only the temporary index under <store>/scratch, which adoptApply removes and recreates at every run; a killed adopt is undone by undoCreate / recoverCreate)
 folder_adopt_worktree.go:adoptWorktreeLocked	rmtree	journal
 folder_adopt_worktree.go:finishWorktreeAdopt	rename,rmtree,unlink	journal
 folder_adopt_worktree.go:settleWorktreeAdopt	rmtree,unlink	idempotent:folder_adopt_worktree.go:settleWorktreeAdopt (rerun by the next `folder adopt-worktree` or --settle while <uppers>/NAME.adopting.json exists; kill family worktree-adopt)

@@ -90,7 +90,7 @@ func journalPoints() []journalPoint {
 	// folderRecover (recoveryPass); the client's side is family worktree-adopt.
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-journaled", "folder-adopt-received", "folder-adopt-view")
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdoptJob"}, "folder-adopt-extracted")
-	add("folder-adopt", envKill, []string{"folder_adopt.py:main"}, "folder-adopt-written", "folder-adopt-applied")
+	add("folder-adopt", envKill, []string{"folder_adopt.go:adoptApply"}, "folder-adopt-written", "folder-adopt-applied")
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-prepared", "folder-adopt-mounted")
 	// Its client half (folder_adopt_worktree.go, `folder adopt-worktree`):
 	// journal <uppers>/NAME.adopting.json; the next run (or --settle) rolls
