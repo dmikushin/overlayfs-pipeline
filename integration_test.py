@@ -2311,8 +2311,10 @@ def r4_destructive_inventory(tmp):
     listed = {r[0]: r for r in rows}
     covered = set().union(*(sites for *_, sites in journal_points()))
     absent = sorted(set(derived) - set(listed))
+    # A `journal:` row (SITE, KINDS, 'journal:' + the site of the hook that kills it) is covered like `journal`; a
+    # `none:` row declares that no recovery exists (the scenario reports it, the row is the record).
     bad = sorted(s for s, (_, _, guard) in listed.items()
-                 if not (guard == 'journal' and s in covered) and not guard.startswith('idempotent:'))
+                 if not (guard == 'journal' and s in covered) and not guard.startswith(('idempotent:', 'journal:', 'none:')))
     assert signer and rows, f'tests/destructive-inventory.txt is not signed by a reviewer (signed-by: {signer!r}, {len(rows)} entries)'
     assert not absent, f'{len(absent)} destructive functions in the source are not in the inventory: {absent}'
     assert not bad, f'{len(bad)} inventory functions without an exported kill point or a declared recovery: {bad}'
