@@ -1438,7 +1438,11 @@ def safepath(a):
     writes what it measured to $C5_RECHAIN_SHAPES_OUT, the key=value lines tests/folder_safepath_fixture.sh
     printed while it existed. Undelete, the repository clean-up, the submodule links and the overlay
     primitives run as their Go tests. Needs no disposable users."""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # The Go tests run in the source tree under test: FOLDER_SRC when a mutant
+    # runner names one (the tree whose bs --tree holds), else this harness's own
+    # root. Building them from here would make every mutant of the Go source
+    # invisible to these checks.
+    here = os.environ.get("FOLDER_SRC") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     shapes = tempfile.mkstemp(prefix="rechain-shapes-")[1]
     env = dict(os.environ, GO111MODULE="on", C5_RECHAIN_SHAPES_OUT=shapes)
     p = subprocess.run(["go", "test", "-count=1", "-run", "^TestRechainSafepathShapes", "-v", "./cmd/workspace"],
