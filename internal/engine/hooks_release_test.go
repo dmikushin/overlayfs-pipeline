@@ -13,8 +13,8 @@ import (
 // The release build (what install.sh builds: no tags) carries no test hook:
 // none of the hook variable names is in the binary, and -version says so.
 func TestReleaseBinaryHasNoTestHooks(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "build-snapshotter")
-	build := exec.Command("go", "build", "-trimpath", "-o", bin, "build-snapshotter/cmd/workspace")
+	bin := filepath.Join(t.TempDir(), "workspaced")
+	build := exec.Command("go", "build", "-trimpath", "-o", bin, "build-snapshotter/cmd/workspaced")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("release build failed: %v\n%s", err, out)
 	}

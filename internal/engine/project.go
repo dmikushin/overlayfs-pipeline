@@ -546,7 +546,7 @@ git fetch -q --no-tags --no-recurse-submodules "$repo" "$tip"
 git checkout -q --detach "$tip"
 modules . ""
 dirty=$(git status --porcelain --ignore-submodules=none)
-test -z "$dirty" || { printf "build-snapshotter: the checkout of %s is not clean:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
+test -z "$dirty" || { printf "workspaced: the checkout of %s is not clean:\n%s\n" "$tip" "$dirty" >&2; exit 1; }
 `
 
 // prepareSourceSnapshotCommand materializes TIP's source as the committed snapshot

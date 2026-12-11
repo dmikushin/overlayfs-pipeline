@@ -7,7 +7,7 @@ package engine
 // daemon connection) until the I/O returns, measured 8-26 s past the bound
 // by the independent review of slice-hygiene3. So no thread of such a command
 // touches a possibly hung path: every risky read runs in a helper process
-// (`build-snapshotter fs-read GROUP`), whose stdout this process reads with a
+// (`workspaced fs-read GROUP`), whose stdout this process reads with a
 // deadline. On timeout the helper's process group is killed (it dies when
 // its I/O returns) and the group is reported unavailable; this process does
 // not wait for it and exits normally.
@@ -71,7 +71,7 @@ var fsReadGroups = map[string]func(cfg *Config, path string) (any, error){
 	"records":   func(cfg *Config, _ string) (any, error) { return readStatusRecords(cfg) },
 }
 
-// fsReadMain is the helper (`build-snapshotter fs-read`): one request on
+// fsReadMain is the helper (`workspaced fs-read`): one request on
 // stdin, one reply on stdout, exit 0 (the reply carries the read's error).
 func fsReadMain() int {
 	var req fsReadRequest
@@ -152,7 +152,7 @@ func fsRead(cfg *Config, path, group string, bound time.Duration, out any) error
 		return fmt.Errorf("%s: the helper gave no reply (%v; exit %d): %s", op, err, code, bytes.TrimSpace(stderr))
 	}
 	if reply.Value != nil && out != nil {
-		if err := json.Unmarshal(reply.Value, out); err != nil {
+		if err := decodeHelperValue(reply.Value, out); err != nil {
 			return fmt.Errorf("%s: decode the helper's value: %w", op, err)
 		}
 	}
@@ -167,6 +167,16 @@ func fsRead(cfg *Config, path, group string, bound time.Duration, out any) error
 		return err
 	}
 	return nil
+}
+
+// decodeHelperValue decodes a helper's value into OUT with UseNumber. The helper answers in JSON,
+// and a plain decode turns every number of an untyped map (statusStateFacts.Daemon) into a
+// float64, which the plain-text status printer (%v) then renders as 1.702805e+06 for a pid
+// (measured 2026-12-11); json.Number keeps an integer an integer, and it still marshals as one.
+func decodeHelperValue(data []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(out)
 }
 
 // runHelper starts this program with ARGV in a session of its own, STDIN on
@@ -308,7 +318,7 @@ func runHelper(op, name string, argv []string, stdin []byte, bound time.Duration
 
 // readOnlyHelped are the read-only commands that must answer on a hung
 // filesystem besides status (which reads by groups): each runs whole in a
-// helper (`build-snapshotter COMMAND ...` with fsReadHelperEnv set), one in
+// helper (`workspaced COMMAND ...` with fsReadHelperEnv set), one in
 // flight per command and state.
 var readOnlyHelped = map[string]bool{"list": true, "ps": true, "head": true, "logs": true, "explain": true, "config": true}
 

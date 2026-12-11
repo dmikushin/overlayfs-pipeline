@@ -119,7 +119,7 @@ func (t *transcript) close() {
 		return
 	}
 	if t.dropped > 0 {
-		fmt.Fprintf(t.file, "build-snapshotter: transcript ends here: %d later bytes not kept (log_max_bytes=%d)\n", t.dropped, t.cfg.LogMaxBytes)
+		fmt.Fprintf(t.file, "%s: transcript ends here: %d later bytes not kept (log_max_bytes=%d)\n", programName(), t.dropped, t.cfg.LogMaxBytes)
 	}
 	t.file.Close()
 	t.file = nil
@@ -503,7 +503,7 @@ func explain(cfg *Config, args []string, full bool) error {
 		line("cause", s.cause)
 		line("snapshot", s.snapshot)
 		line("processes", strings.Join(s.invocations, " "))
-		line("log", fmt.Sprintf("build-snapshotter logs %s (%d audit records)", s.id, s.records))
+		line("log", fmt.Sprintf("%s logs %s (%d audit records)", programName(), s.id, s.records))
 		return nil
 	}
 	if len(carried) == 0 {

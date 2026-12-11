@@ -36,7 +36,7 @@ import (
 // request line {"argv": [...]} together with their stdin, stdout and stderr
 // (and, for up and folder, descriptors carrying objects) by
 // SCM_RIGHTS, and receive one reply line {"exit": N}. The daemon executes
-// `build-snapshotter ARGV[0] -config CONFIG ARGV[1:]...` as itself on those
+// `workspaced ARGV[0] -config CONFIG ARGV[1:]...` as itself on those
 // descriptors, so every existing command runs unchanged but always as one uid
 // that clients cannot impersonate: clients cannot write the store, the state,
 // the warm tree or the canonical repositories, by kernel permissions.
@@ -401,7 +401,7 @@ func daemon(ctx context.Context, cfg *Config, control string) (err error) {
 	// cause until a start attempt (store recovery, plugin server, first
 	// runtime check) succeeds; it is retried every reap interval, and a
 	// plugin server that stops later re-arms the refusal.
-	startGate.arm(fmt.Sprintf("build-snapshotter daemon: starting since %s; retry when it is done", time.Now().UTC().Format(time.RFC3339)))
+	startGate.arm(fmt.Sprintf("%s daemon: starting since %s; retry when it is done", programName(), time.Now().UTC().Format(time.RFC3339)))
 	logger.Info("control socket open; refusing requests until the start completes", "control", control, "pid", os.Getpid())
 	go runStart(background, pluginCtx, cfg, self, control, plugins, ready)
 	var handedOver atomic.Bool
@@ -781,8 +781,8 @@ func runStart(ctx, pluginCtx context.Context, cfg *Config, self, control string,
 		if ctx.Err() != nil {
 			return
 		}
-		startGate.arm(fmt.Sprintf("build-snapshotter daemon: not serving since %s: %v; every request is refused until a start attempt succeeds (retried every %s)",
-			since, res.err, period))
+		startGate.arm(fmt.Sprintf("%s daemon: not serving since %s: %v; every request is refused until a start attempt succeeds (retried every %s)",
+			programName(), since, res.err, period))
 		logger.Error("daemon listening (refusing: start failed; retried every reap interval)", "control", control, "error", res.err)
 		select {
 		case <-ctx.Done():
@@ -1557,7 +1557,7 @@ func callRequestReply(ctx context.Context, request controlRequest, stdin, stdout
 		return controlReply{}, fmt.Errorf("client: parse reply %q: %w", line, err)
 	}
 	if reply.Error != "" {
-		fmt.Fprintf(os.Stderr, "build-snapshotter: daemon refused %s (request %s): %s\n", argv[0], reply.Request, reply.Error)
+		fmt.Fprintf(os.Stderr, "%s: daemon refused %s (request %s): %s\n", programName(), argv[0], reply.Request, reply.Error)
 	}
 	return reply, nil
 }

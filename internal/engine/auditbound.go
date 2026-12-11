@@ -5,7 +5,7 @@ package engine
 // there for the whole outage (measured for the fs-read helpers in
 // slice-hygiene3), and the audit log used to be written by the logging
 // goroutine's own thread, synchronously. So the append is done by a bounded
-// helper process (`build-snapshotter audit-append ...`, the same bound as the
+// helper process (`workspaced audit-append ...`, the same bound as the
 // fs-read groups: request_timeout_seconds), exactly like the read-only
 // commands' reads (fsread.go): past the bound the helper's session is
 // SIGKILLed, the record is dropped, and the preallocated drop counter of the
@@ -46,7 +46,7 @@ type auditAppendReply struct {
 	Error string `json:"error,omitempty"`
 }
 
-// auditAppendMain is the helper (`build-snapshotter audit-append`): one
+// auditAppendMain is the helper (`workspaced audit-append`): one
 // request on stdin, one reply on stdout. It appends the records to the
 // rotating audit log under the file's lock (whole records only, as
 // auditFile.Write did) and the argv lines to the service-only argv file.

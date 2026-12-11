@@ -31,9 +31,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const usage = `usage: build-snapshotter <command> [-config FILE] [flags]
+const usageTemplate = `usage: %s <command> [-config FILE] [flags]
 
-  build-snapshotter -version   print the release commit, build date, state format and whether test hooks are built in
+  %s -version   print the release commit, build date, state format and whether test hooks are built in
 
 Every command reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
 
@@ -170,6 +170,13 @@ func engineBin() (string, error) {
 	return sibling, nil
 }
 
+// programName is the name of the program this process runs as (workspaced or workspace): the
+// name its messages carry, and the one a reader types for the same command.
+func programName() string { return programNameForSelf(program) }
+
+// usageText is the usage of the program this process runs as; usageTemplate names it twice.
+func usageText() string { return fmt.Sprintf(usageTemplate, programName(), programName()) }
+
 // programNameForSelf maps a program to the name its binary is installed as.
 func programNameForSelf(p string) string {
 	if p == ProgramWorkspace {
@@ -223,7 +230,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return workspaceCommand(ctx, args)
 	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "help" || args[0] == "--help" {
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(os.Stderr, usageText())
 		if len(args) == 0 {
 			return usageError{errors.New("no command given")}
 		}
@@ -338,7 +345,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "pause":
 		flags.StringVar(&reason, "reason", "", "why builds are paused (required)")
 	default:
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(os.Stderr, usageText())
 		return usageError{fmt.Errorf("unknown command %q", command)}
 	}
 	if err := flags.Parse(args); err != nil {

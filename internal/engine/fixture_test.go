@@ -9,7 +9,7 @@ import (
 )
 
 // fixtureProjectFile is ProjectFixture.yml() of the harness: the file that
-// `build-snapshotter up -f` carries to the daemon on descriptor 3
+// `workspace up -f` carries to the daemon on descriptor 3
 // (integration_test.py, project_yml(): version, project, path; the limits
 // block is empty there). It is also the "landing:" file the harness writes to
 // prove retired sections are refused, with "landing:" where "path" is: the

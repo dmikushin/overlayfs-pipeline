@@ -54,7 +54,7 @@ func printVersion() {
 	if testHooksBuilt {
 		hooks = "on"
 	}
-	fmt.Fprintf(clientStdout, "build-snapshotter commit=%s built=%s state_format=%d testhooks=%s\n", commit, date, stateFormatVersion, hooks)
+	fmt.Fprintf(clientStdout, "%s commit=%s built=%s state_format=%d testhooks=%s\n", programName(), commit, date, stateFormatVersion, hooks)
 }
 
 // stateFormatVersion is the format of the state directory this release

@@ -189,11 +189,11 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 	// E first: preallocated, never reclaimable.
 	const eHint = "engine reserve E (preallocated for journals and audit at a full filesystem); not reclaimable"
 	w.measure(reserve, "engine.reserve", "", eHint, nil)
-	w.measure(cfg.Root, "store.snapshots", "", "snapshots no root or lease holds: `build-snapshotter sweep -apply` (also run in the background every maintenance_min_interval_seconds)", nil)
+	w.measure(cfg.Root, "store.snapshots", "", "snapshots no root or lease holds: `"+programName()+" sweep -apply` (also run in the background every maintenance_min_interval_seconds)", nil)
 	temp := "temporary: build views of finished requests are removed every reap_interval_seconds; a held one belongs to a running request"
 	w.measure(cfg.View, "store.temporary", "", temp, nil)
 	if cfg.Projects != "" {
-		w.measure(cfg.Projects, "store.repositories", "", "canonical repositories and project records: `build-snapshotter down -project P -purge` (operator) for a project no longer needed", nil)
+		w.measure(cfg.Projects, "store.repositories", "", "canonical repositories and project records: `"+programName()+" down -project P -purge` (operator) for a project no longer needed", nil)
 	}
 	w.measure(cfg.State, "engine.state", "", "leases, locks, journals and records; not reclaimable while the engine runs",
 		map[string]bool{reserve: true})

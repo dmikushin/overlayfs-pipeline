@@ -101,7 +101,7 @@ func setupLogging(cfg *Config, op string) io.Closer {
 		// request that prints nothing else leaves no transcript file.
 		os.Setenv(requestTopEnv, "1")
 		if os.Getenv(requestQuietEnv) == "" {
-			fmt.Fprintf(clientStderr, "build-snapshotter: request %s (explain: build-snapshotter explain %s)\n", requestID, requestID)
+			fmt.Fprintf(clientStderr, "%s: request %s (explain: %s explain %s)\n", programName(), requestID, programName(), requestID)
 		}
 		if cfg != nil && cfg.LogFile != "" {
 			requestTranscript = newTranscript(cfg, requestID)
@@ -561,7 +561,7 @@ func (w *asyncWriter) flush() {
 		// was dropped, the re-write below repeats it after the count.
 		if n := w.dropped.Load(); n > 0 {
 			auditLogger.Warn("client output dropped", "stream", w.name, "segments", n)
-			fmt.Fprintf(w.out, "build-snapshotter: %d output segments of %s were not written to stderr because it was not read in time; the lines that explain the outcome follow again\n", n, w.name)
+			fmt.Fprintf(w.out, "%s: %d output segments of %s were not written to stderr because it was not read in time; the lines that explain the outcome follow again\n", programName(), n, w.name)
 			w.mu.Lock()
 			for _, line := range w.decisive {
 				_, _ = w.out.Write(line)
