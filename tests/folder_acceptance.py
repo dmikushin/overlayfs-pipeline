@@ -1512,8 +1512,11 @@ def overlay(e):
     file is a file - which is why a version is seeded as a snapshot of its own and not as a layer over
     the one before it. A sweep keeps the versions the base's Roots name (the current one, plus any a
     folder was created on) and collects the rest; a store loss restores the referenced versions from
-    their tars. The folder half (a folder on version N keeping that version, its content and its
-    recovery) waits on the create path for an overlay base, which still resolves a git published line.
+    their tars. The folder half: a folder on version 1 pins it, keeps its bytes across the import of
+    version 2 and across a store loss, and the sweep protects the pinned version until the folder is
+    released, when the versions it held become collectable. What is promised is the BASE's recovery:
+    an overlay folder's own upper has no durability until #116 (OVERLAY-DESIGN rule 4), so a folder
+    marked lost is not one whose writes are restored.
     """
     src = e.home + "/ov-src"
     e.as_agent("sh", "-c", 'mkdir -p "$1/d" && printf "a0\n" > "$1/a.txt" && printf "b0\n" > "$1/b.txt" '
@@ -1593,6 +1596,29 @@ def overlay(e):
           "d ./d" in want1 and want1.strip() and want1 == got1,
           "host=%r version=%r" % (want1[-600:], got1[-900:]))
 
+    def view_manifest(path):
+        """The tree a folder shows, read as its owner (the FUSE view is the agent's mount; root is
+        not admitted to it). The lines are the same ones the host and a snapshot's tar give."""
+        return e.as_agent("sh", "-c", manifest_script, "sh", path, check_rc=False).stdout
+
+    # A folder on version 1 pins it: its record names the version and its view is that version's
+    # tree. Overlay folders have no durability until #116 (OVERLAY-DESIGN rule 4) - what is checked
+    # below is the BASE's recovery and the version's protection, never an unsaved upper.
+    created = e.bs("folder", "create", "--project", "ov", "--json", check_rc=False)
+    try:
+        pin = json.loads(created.stdout)
+    except ValueError:
+        pin = {}
+    fid = pin.get("id", "")
+    check("overlay_folder_created_on_version_1",
+          created.returncode == 0 and fid != "" and pin.get("generation") == "ov.1.dir-1" and pin.get("mount"),
+          "rc=%d seen=%r out=%r err=%r" % (created.returncode,
+                                           {k: pin.get(k) for k in ("id", "generation", "mount", "state", "kind")},
+                                           created.stdout[:300], created.stderr[-700:]))
+    check("overlay_folder_view_is_version_1",
+          pin.get("mount") and view_manifest(pin["mount"]) == want1,
+          "want=%r got=%r" % (want1[-600:], view_manifest(pin.get("mount", "/nonexistent"))[-800:]))
+
     # The same tree again: up to date, no second version.
     r = send("v1-again")
     check("overlay_same_tar_is_noop",
@@ -1615,20 +1641,31 @@ def overlay(e):
           "f ./d\n" in got2 and "d ./d\n" not in got2 and "./a.txt" not in got2 and want2 == got2,
           "want=%r got=%r" % (want2[-600:], got2[-900:]))
 
-    # Roots are the current version and the versions a folder was created on; with no folder on v1
-    # it is unreferenced, so the sweep offers it and only it.
+    # Version 1 keeps its bytes across version 2's import, because the folder pins it: the import
+    # does not touch the snapshot, and the folder's record still names it.
+    folders_now = e.bs("folder", "ls", "--json", check_rc=False)
+    try:
+        f1 = next((f for f in (json.loads(folders_now.stdout).get("folders") or []) if f.get("id") == fid), {})
+    except (ValueError, KeyError):
+        f1 = {}
+    check("overlay_folder_keeps_version_1_across_v2_import",
+          f1.get("generation") == "ov.1.dir-1" and f1.get("mount") and view_manifest(f1["mount"]) == want1,
+          "folder=%r want=%r got=%r" % ({k: f1.get(k) for k in ("id", "generation", "mount", "state")},
+                                         want1[-500:], view_manifest(f1.get("mount", "/nonexistent"))[-700:]))
+
+    # The sweep protects the pinned version and the current one: nothing is eligible.
     plan = e.as_svc(e.service_bs, "sweep", "-config", e.config, check_rc=False)
-    check("overlay_sweep_offers_only_the_unreferenced_version",
-          plan.returncode == 0 and "eligible=1" in plan.stdout and "kept=2" in plan.stdout,
+    check("overlay_sweep_protects_the_pinned_version",
+          plan.returncode == 0 and "eligible=0" in plan.stdout and "kept=4" in plan.stdout,
           "rc=%d out=%r err=%r" % (plan.returncode, plan.stdout[-400:], plan.stderr[-600:]))
     sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
-    left = snapshots()
-    check("overlay_sweep_collects_the_unreferenced_version",
-          sw.returncode == 0 and "ov.1.dir-1" not in left and "ov.1.dir-2" in left,
-          "rc=%d left=%s err=%r" % (sw.returncode, sorted(left), sw.stderr[-400:]))
+    kept = snapshots()
+    check("overlay_sweep_keeps_pinned_and_current",
+          sw.returncode == 0 and {"ov.1.dir-1", "ov.1.dir-2"} <= kept,
+          "rc=%d kept=%s err=%r" % (sw.returncode, sorted(kept), sw.stderr[-400:]))
 
-    # Store loss: the store gone the way a tmpfs reboot leaves it, the daemon back, and the version
-    # the base references back from its own tar - with its content, the input's manifest.
+    # Store loss: the store gone the way a tmpfs reboot leaves it, the daemon back, and both
+    # referenced versions back from their own tars - the current one and the one the folder pins.
     e.stop_daemon()
     e.root("rm", "-rf", os.path.join(e.svc, "backend"))
     e.start_daemon()
@@ -1636,17 +1673,25 @@ def overlay(e):
     for _ in range(300):
         e.as_svc(e.service_bs, "generation", "-config", e.config, "-project", "ov", check_rc=False)
         back = snapshots()
-        if "ov.1.dir-2" in back:
+        if {"ov.1.dir-1", "ov.1.dir-2"} <= back:
             break
         time.sleep(0.2)
-    check("overlay_store_loss_restores_the_referenced_version", "ov.1.dir-2" in back,
+    check("overlay_store_loss_restores_pinned_and_current", {"ov.1.dir-1", "ov.1.dir-2"} <= back,
           "after=%s" % sorted(back))
-    check("overlay_restored_version_matches_its_input",
-          want2 == version_manifest("ov.1.dir-2"),
-          "want=%r\ngot=%r" % (want2[-500:], version_manifest("ov.1.dir-2")[-900:]))
+    check("overlay_pinned_version_content_after_loss",
+          version_manifest("ov.1.dir-1") == want1,
+          "want=%r got=%r" % (want1[-600:], version_manifest("ov.1.dir-1")[-900:]))
+    folders_now = e.bs("folder", "ls", "--json", check_rc=False)
+    try:
+        f1 = next((f for f in (json.loads(folders_now.stdout).get("folders") or []) if f.get("id") == fid), {})
+    except (ValueError, KeyError):
+        f1 = {}
+    check("overlay_folder_record_keeps_its_pin",
+          f1.get("generation") == "ov.1.dir-1",
+          "folder=%r" % ({k: f1.get(k) for k in ("id", "generation", "state")},))
 
-    # The restored version is usable: a new tar seeds version 3 over version 2 - and version 3 holds
-    # its own input, not version 2 plus a change.
+    # The restored versions are usable: a new tar seeds version 3 - and version 3 holds its own
+    # input, not version 2 plus a change.
     e.as_agent("sh", "-c", 'printf "a3\\n" > "$1/a.txt" && rm "$1/d"', "sh", src)
     want3 = host_manifest(src)
     r = send("v3")
@@ -1654,6 +1699,31 @@ def overlay(e):
           r.returncode == 0 and "is up (version 3" in r.stdout and versions()[-1:] == ["ov.1.dir-3"]
           and want3 == version_manifest("ov.1.dir-3"),
           "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-700:]))
+
+    # Released, the pin is gone: the versions it protected become collectable while the current one
+    # stays. That is the reclaim the pin was holding back.
+    released = e.bs("folder", "release", fid, check_rc=False)
+    gone = []
+    for _ in range(50):
+        folders_now = e.bs("folder", "ls", "--json", check_rc=False)
+        try:
+            gone = [f.get("id") for f in (json.loads(folders_now.stdout).get("folders") or [])]
+        except (ValueError, KeyError):
+            gone = []
+        if fid not in gone:
+            break
+        time.sleep(0.1)
+    plan = e.as_svc(e.service_bs, "sweep", "-config", e.config, check_rc=False)
+    check("overlay_sweep_offers_the_released_versions",
+          released.returncode == 0 and fid not in gone and plan.returncode == 0
+          and "eligible=2" in plan.stdout and "kept=2" in plan.stdout,
+          "release rc=%d out=%r err=%r folders=%s plan=%r" % (released.returncode, released.stdout[-300:],
+                                                            released.stderr[-600:], gone, plan.stdout[-300:]))
+    sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
+    left = snapshots()
+    check("overlay_sweep_reclaims_the_released_pin",
+          sw.returncode == 0 and "ov.1.dir-1" not in left and "ov.1.dir-3" in left,
+          "rc=%d left=%s err=%r" % (sw.returncode, sorted(left), sw.stderr[-400:]))
 
     # A retry reuses a snapshot only when it is proven to be the same input: a seed killed after its
     # commit (overlay-seeded), then a different tar for the same version number, must leave the

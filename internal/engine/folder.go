@@ -1128,7 +1128,10 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	// S5: the upper goes only after the shadow holds the folder's final
 	// state (taken on the stopped upper); a lost folder has nothing to take.
 	shadow := ""
-	if r.Lost == nil && r.Git.Repo != "" && folderLostReason(r) == "" {
+	// A folder with no git part (an overlay base's) has no repository to shadow: the record's
+	// Git is nil, not empty (the same read as the agent channel's sync and the folder pass; the
+	// kind sweep of 7ea5363 left this one out and the release panicked for it).
+	if r.Lost == nil && r.Git != nil && r.Git.Repo != "" && folderLostReason(r) == "" {
 		if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
 			if merr := startFolderMount(cfg, r); merr != nil {
 				err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)

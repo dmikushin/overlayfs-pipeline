@@ -438,16 +438,20 @@ func TestOverlayUpFailsClosedOnAnUnreadableRecord(t *testing.T) {
 	}
 	sum := sha256.Sum256(tarBody)
 	spec := "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"
-	fileR, fileW, _ := os.Pipe()
-	tarR, tarW, _ := os.Pipe()
-	go func() { _, _ = fileW.Write([]byte(spec)); fileW.Close() }()
-	go func() { _, _ = tarW.Write(tarBody); tarW.Close() }()
-	err = overlayUp(context.Background(), cfg, int(fileR.Fd()), int(tarR.Fd()), int64(len(tarBody)), hex.EncodeToString(sum[:]))
-	fileR.Close()
-	// overlayUp closed the tar's descriptor; closing the file object here keeps
-	// its finalizer from closing a reused number later (a TempDir cleanup caught
-	// that: unlinkat EBADF).
-	_ = tarR.Close()
+	// Raw descriptors: overlayUp takes the tar's descriptor over (it closes it), so an os.File
+	// around the read end would close the same number twice and a later open could land on it
+	// (a TempDir cleanup saw unlinkat EBADF).
+	var filePipe, tarPipe [2]int
+	if err := unix.Pipe(filePipe[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Pipe(tarPipe[:]); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = unix.Write(filePipe[1], []byte(spec)); unix.Close(filePipe[1]) }()
+	go func() { _, _ = unix.Write(tarPipe[1], tarBody); unix.Close(tarPipe[1]) }()
+	err = overlayUp(context.Background(), cfg, filePipe[0], tarPipe[0], int64(len(tarBody)), hex.EncodeToString(sum[:]))
+	unix.Close(filePipe[0]) // the tar's descriptor is overlayUp's once it reads it
 	if err == nil || !strings.Contains(err.Error(), "read its record") {
 		t.Fatalf("up over an unreadable record: %v, want a refusal naming the record", err)
 	}
