@@ -68,7 +68,6 @@ volume_source.go:down	unlink	journal
 volume_source.go:releaseProjectSnapshots	gc	journal
 volume_source.go:testMark	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
 volume_source.go:testPause	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
-volume_source.go:testStep	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
 volume_source.go:up	unlink	journal
 daemon.go:daemon	overwrite,unlink	journal
 explain.go:pruneTranscripts	unlink	idempotent:explain.go:pruneTranscripts (a bounding pass; rerun at the next request)
