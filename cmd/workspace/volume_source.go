@@ -329,26 +329,6 @@ func preparePath(path string) error {
 	return unix.Fchmod(fd, 0700)
 }
 
-// testStep, under BUILD_SNAPSHOTTER_TEST_STEP=NAME:DIR (tests only), stops
-// at the n-th pass of this process through NAME: it creates
-// DIR/NAME.reached-n and waits for DIR/NAME.go-n.
-func testStep(name string) {
-	at, dir, ok := strings.Cut(testHook("STEP"), ":")
-	if !ok || at != name {
-		return
-	}
-	stepCount++
-	_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s.reached-%d", name, stepCount)), nil, 0600)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("%s.go-%d", name, stepCount))); err == nil {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-var stepCount int
-
 // testPause, under BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR (tests only),
 // creates DIR/NAME.reached and waits for DIR/NAME.release, so a test can
 // interleave another operation at exactly this point.
@@ -786,10 +766,6 @@ func worktreeConflicts(dir, pattern, root string) bool {
 
 func claimPath(cfg *Config, name string) string { return filepath.Join(cfg.Projects, name+".claim") }
 
-func overlaps(a, b string) bool {
-	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
-}
-
 // claim records the directories a project file claims, refusing any that
 // equals, contains or lies inside another project's build path or cache. It
 // runs under the global projects lock, so two ups cannot both claim one
@@ -840,7 +816,7 @@ func claim(cfg *Config, spec *projectFile) error {
 					if worktreeConflicts(dir, pattern, root) {
 						problems = append(problems, fmt.Sprintf("%s collides with the worktree root of project %s: %s (pattern %s)", clipClient(dir), clipClient(other), clipClient(root), clipClient(pattern)))
 					}
-				} else if overlaps(dir, their) {
+				} else if overlapsDir(dir, their) {
 					problems = append(problems, fmt.Sprintf("%s overlaps the claim of project %s: %s", clipClient(dir), clipClient(other), clipClient(their)))
 				}
 			}
