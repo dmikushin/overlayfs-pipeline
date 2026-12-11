@@ -1557,10 +1557,18 @@ def release1_worktree_claims(tmp):
         assert r.returncode == 2 and 'holds' in r.stderr and 'retired worktree mode' in r.stderr \
             and 'a.claim' in r.stderr and entry in r.stderr, (path, r.returncode, r.stderr[-600:])
     print('PASS: an up refuses a claim file holding a retired worktree-mode entry, naming the file and the entry, for a new path and for a path the file already names', flush=True)
+    # Once the entry is removed the same up passes the refusal: the plain
+    # path it names is the claim itself, so up now refuses it as an overlap,
+    # which is the claim check working without the retired entry.
     claim.write_text(json.dumps([str(agents / 'other')]))
     file.write_text(project_yml('p', agents / 'other'))
+    r = f.d.client('up', '-f', str(file))
+    assert r.returncode == 2 and 'overlaps the claim of project a' in r.stderr and 'retired worktree mode' not in r.stderr, \
+        (r.returncode, r.stderr[-600:])
+    print('PASS: once the entry is removed the same up passes the retired-entry refusal and is refused as an overlapping claim', flush=True)
+    claim.unlink()
     good(f.d.client('up', '-f', str(file)))
-    print('PASS: once the entry is removed the same up proceeds', flush=True)
+    print('PASS: with the claim file gone the same up proceeds', flush=True)
     wyml = f.tmp / 'w.yml'
     wyml.write_text(f'version: 1\nproject: w\npath: {agents.parent / "w"}\nworktree:\n  root: {agents}\n  name: w-{{name}}-src\n')
     r = f.d.client('up', '-f', str(wyml), '--source', str(f.source('w')))
