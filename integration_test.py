@@ -1843,6 +1843,25 @@ def review_r4_store_kill_points(tmp):
     restart_daemon(f)
     print('PASS: daemon killed after removing its stale socket: the next start listens', flush=True)
 
+    # daemon-pins' one point (b123e73 left receiveModules' update-ref of a submodule's mirror; the collection beside
+    # it went): the up that stores a submodule's commit is killed there, and the up after the restart stores it.
+    r4_daemon_killing(f, 'modules-ref-created')
+    sub = f.source('pins')
+    inner = f.tmp / 'sub-pins'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', str(inner)], env=f.genv, check=True)
+    (inner / 's.c').write_text('s\n')
+    f.git(inner, 'add', '-A')
+    f.git(inner, 'commit', '-qm', 'inner')
+    subprocess.run(['git', '-C', str(sub), '-c', 'protocol.file.allow=always', 'submodule', 'add', str(inner), 'sub'],
+                   env=f.genv, check=True)
+    f.git(sub, 'commit', '-qm', 'pins')
+    pins_file, _ = f.yml('pins')
+    r = f.d.client('up', '-f', str(pins_file), '--source', str(sub))
+    assert r.returncode != 0, (r.returncode, r.stderr[-300:])
+    r4_restart(f)
+    good(f.d.client('up', '-f', str(pins_file), '--source', str(sub)))
+    print("PASS: an up killed after a submodule mirror's ref was created is finished by the next up", flush=True)
+
     for name in ('x1', 'x2', 'x3'):
         good(f.p.build('true', '-commit', name))
     r4_cli(f, 'sweep-removed', 'sweep', '-apply')
@@ -2148,7 +2167,10 @@ KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',
                 'verify-folder': 's4_verify_kill_points',
-                'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points'}
+                'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points',
+                # The one point left of daemon-pins after b123e73 deleted collectPins: receiveModules'
+                # update-ref of a submodule's mirror (R4 store points, as the family was when it was written).
+                'daemon-pins': 'review_r4_store_kill_points'}
 
 
 def journal_points():
@@ -2265,8 +2287,13 @@ def r4_journal_points_exported(tmp):
     families = {fam for fam, *_ in exported}
     assert families == set(KILL_DRIVERS), (families, set(KILL_DRIVERS))
     by_name = {fn.__name__: fn for fn in scenarios}
+    # A family is killed through kill_points('<family>') (the kill-point drivers) or, for a point of its own that
+    # is not a whole driver (daemon-pins: modules-ref-created, killed by the up in review_r4_store_kill_points),
+    # by a kill at that point's name.
     for family, driver in KILL_DRIVERS.items():
-        assert f"kill_points('{family}')" in inspect.getsource(by_name[driver]), f'{driver} does not kill at the exported {family} points'
+        src = inspect.getsource(by_name[driver])
+        assert f"kill_points('{family}')" in src or any(f"'{p}'" in src for p in kill_points(family)), \
+            f'{driver} does not kill at the exported {family} points'
     print(f'PASS: I5: journal-points exports {len(exported)} kill points in {len(families)} families, exactly the hooks in the source; '
           f'each family is killed at every point by its scenario', flush=True)
 

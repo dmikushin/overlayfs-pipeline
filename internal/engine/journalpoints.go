@@ -73,8 +73,10 @@ func journalPoints() []journalPoint {
 	// ended by folderRecover in recoveryPass: rolled back before the job's
 	// plan exists, rolled forward from it.
 	add("folder-rechain", envKill, []string{"folder.go:folderRechain"}, "folder-journaled", "folder-view", "folder-stopped")
-	add("folder-rechain", envKill, []string{"folder_rechain_go.go:runRechainGo"}, "folder-planned")
-	add("folder-rechain", envKill, []string{"folder_rechain_go.go:apply"}, "folder-applying", "folder-written", "folder-applied")
+	add("folder-rechain", envKill, []string{"folder_rechain_go.go:runRechainGo", "folder_restore_go.go:runRestoreGoWith"}, "folder-planned")
+	// The same points fire in a restore's apply (a restore applies the
+	// rechain's steps): both sites hold the hook.
+	add("folder-rechain", envKill, []string{"folder_rechain_go.go:apply", "folder_restore_go.go:applyRestore"}, "folder-applying", "folder-written", "folder-applied")
 	add("folder-rechain", envKill, []string{"folder.go:finishRechain"}, "folder-recorded", "folder-old-view-removed")
 	// A folder's create (folder.go, folder_repo.go): journal
 	// <state>/folders/<id>.create, the record as planned, written before
