@@ -1,7 +1,6 @@
 package main
 
-// Folders over time and after a loss (design/one-folder.md sections 5 and 6,
-// A4, A5, C4, D1; slice S5).
+// Folders over time and after a loss (A4, A5, C4, D1; slice S5).
 //
 //   - Shadow: the folder's state (HEAD, index, working tree with untracked
 //     files and exact permission bits, branches and tags) as git objects in
