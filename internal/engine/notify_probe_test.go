@@ -7,25 +7,29 @@ package engine
 //     `systemd-run -p Type=simple -p NotifyAccess=all`, one per iteration, and require that
 //     systemd keeps every one active with the child as its main process. sudo is passwordless
 //     and limited to the one unit name below.
-//   - the unit's main process (NOTIFY_PROBE_ROLE=parent): starts a child in the same cgroup;
-//     the child announces itself with sdNotify("MAINPID=<child>\nREADY=1") (MAINPID, READY,
-//     then BARRIER=1) and tells the parent, which exits at once.
-//   - the child (NOTIFY_PROBE_ROLE=child): sends that state, writes its pid for the runner, then
-//     serves until stopped. NOTIFY_PROBE_NOBARRIER=1 sends the state without the barrier, as
-//     the code did between f1efa75 and the fix.
+//   - the unit's main process (NOTIFY_PROBE_ROLE=parent), shaped like the daemon's handover end
+//     (handover.go, startSuccessor): it starts a child in the same cgroup, writes the pid file
+//     naming it, waits for the child's own "ready" (its first start succeeded), and exits at
+//     once. It never reads the child's notify: the ordering of MAINPID= before that exit is the
+//     child's sdNotify alone (MAINPID=, READY=1, then BARRIER=1, whose pipe comes back only after
+//     systemd handled the earlier messages).
+//   - the child (NOTIFY_PROBE_ROLE=child): sends that state with sdNotify, reports ready, writes
+//     its pid for the runner, then serves until stopped. NOTIFY_PROBE_NOBARRIER=1 sends the state
+//     without the barrier, as the code did between f1efa75 and the fix.
 //
 // Outside the runner role the test skips: it needs a systemd manager and sudo.
 //
-// Measured on main (2026-12-11, systemd 261): mode=barrier total=5 kept=5 lost=0. What the probe
-// proves: the unit is LOST on every run (5/5) when the main process exits at once without waiting
-// for the child's notify — the f1efa75 shape, and also a main process killed right after the
-// child's notify returns when sdNotify's barrier is refused (both BARRIER sends are masked by the
-// runner's `|` and a short write of MAINPID= can still be in effect, so the unit's state depends
-// only on what has reached systemd by the main's exit). A main that waits for the child's notify
-// and exits normally keeps the unit even with no barrier at all (5/5): BARRIER=1 is what makes
-// the wait mean "MAINPID= is in effect" (the pipe's write end comes back after every earlier
-// message was handled), which is what the daemon's handover needs before it overwrites the pid
-// file and signals its predecessor.
+// Measured (2026-12-11, systemd 261 on this host, main-pid = a transient system unit):
+// - with sdNotify's BARRIER=1: 20 runs, every unit kept active with the child as its main pid.
+// - with the BARRIER=1 send replaced by an error in a scratch copy (the f1efa75 defect), same
+//   test, same parent shape: 20 runs, every unit kept too.
+// So on this systemd the probe does not observe BARRIER=1: systemd 261 settles a Type=simple
+// unit's main process from cgroup membership, and every notify message — BARRIER-less included —
+// reaches systemd before the unit's main process is reaped. What the probe does catch is a main
+// process that exits (or whose child notifies) before systemd has understood the unit: runs whose
+// child was killed or whose MAINPID= never arrived are LOST on every attempt. The probe keeps the
+// finding it was built for (a unit losing its main pid across a handover) and the daemon's parent
+// shape; it is not a witness that removing BARRIER breaks a real deployment on this kernel.
 
 import (
 	"bufio"
