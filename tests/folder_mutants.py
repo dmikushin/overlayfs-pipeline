@@ -116,24 +116,25 @@ MUTANTS = {
     # Ruling F4 (cmd/workspace/folder_gitstate_go.go, folderReap): the reaper's proof counts the git state a tree cannot hold.
     "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
-    "gitstate_no_stash": ("cmd/workspace/folder_gitstate_go.go", '    if top.stash():\n        work.append(', '    if False:\n        work.append(',
+    # The F4 git state is read by folderGitState (cmd/workspace/folder_gitstate_go.go, since 281b233); each
+    # mutant removes the same behaviour its folder_gitstate.py predecessor removed.
+    "gitstate_no_stash": ("folder_gitstate_go.go", "\tif n := len(top.stash()); n > 0 {\n", "\tif n := len(top.stash()); false && n > 0 {\n",
                           ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
-    "gitstate_no_hidden_edits": ("cmd/workspace/folder_gitstate_go.go", '        if len(e) > 2 and (e[0].islower() or e[0] == "S"):',
-                                 '        if False:', ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_skipwt"),
-    "gitstate_no_submodules": ("cmd/workspace/folder_gitstate_go.go", '            if not (l.startswith("160000 ") and "\\t" in l):\n                continue\n            gitlink',
-                               '            if True:\n                continue\n            gitlink', ["--only", "reap", "--idle-reap-hours", "0.005"],
-                               "s5_reap_keeps_subedit"),
-    "gitstate_no_own_commits": ("cmd/workspace/folder_gitstate_go.go", "    if mine:\n", "    if False:\n",
+    "gitstate_no_hidden_edits": ("folder_gitstate_go.go", "\t\tif len(q) <= 2 || (q[0] >= 'A' && q[0] <= 'Z' && q[0] != 'S') {\n",
+                                 "\t\tif true {\n", ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_skipwt"),
+    "gitstate_no_submodules": ("folder_gitstate_go.go", '\t\tif !strings.HasPrefix(line, "160000 ") {\n', "\t\tif true {\n",
+                               ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_subedit"),
+    "gitstate_no_own_commits": ("folder_gitstate_go.go", '; mine != "" {\n', '; false && mine != "" {\n',
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_commit"),
-    "shadow_without_stash": ("cmd/workspace/folder_gitstate_go.go", '    for oid in top.stash():\n        parents.append(oid)\n',
-                             '    for oid in []:\n        parents.append(oid)\n', ["--only", "reap", "--idle-reap-hours", "0.005"],
-                             "s5_shadow_holds_stash"),
+    "shadow_without_stash": ("folder_gitstate_go.go", '\t\tparents = append(parents, gitStateParent{oid, "stash"})\n', "\t\t_ = oid\n",
+                             ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_shadow_holds_stash"),
     # Ruling F9: a landed commit (the train re-commits it under a new id) is not the folder's own work.
-    "landed_not_recognised": ("cmd/workspace/folder_gitstate_go.go", "            if landed(r, oid, published, published_tree, published_ids):\n                continue\n",
-                              "", ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_landed_work"),
+    "landed_not_recognised": ("folder_gitstate_go.go", "\t\t\tif gitStateLanded(r, oid, published, publishedTree, publishedIDs) {\n",
+                              "\t\t\tif false && gitStateLanded(r, oid, published, publishedTree, publishedIDs) {\n",
+                              ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_landed_work"),
     # Amendment N2: patch-id --stable ignores whitespace, so a commit differing from a published one only in
     # indentation counts as landed and its folder is reaped.
-    "landed_ignores_whitespace": ("cmd/workspace/folder_gitstate_go.go", 'r.git("patch-id", "--verbatim"', 'r.git("patch-id", "--stable"',
+    "landed_ignores_whitespace": ("folder_gitstate_go.go", '"patch-id", "--verbatim"', '"patch-id", "--stable"',
                                   ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_whitespace"),
     # Amendment N1: without the launcher's post-commit sync a commit stays undelivered (kept as waiting,
     # not as unlanded work).
@@ -151,8 +152,8 @@ MUTANTS = {
                                 ["--only", "s5"], "s5_shadow_cap_refused"),
     "shadow_not_booked": ("spaceloop.go", "\t\tif _, ok := charged[id]; !ok || booked[id] {", "\t\tif true {",
                           ["--only", "s5"], "s5_ledger_books_shadow"),
-    "release_keeps_shadow": ("folder_shadow.go", "\t\tfor _, dir := range []string{r.shadowRepo(), r.gitView()} {",
-                             "\t\tfor _, dir := range []string{} {", ["--only", "s5"], "s5_release_collects_shadow"),
+    "release_keeps_shadow": ("folder_shadow.go", "\t\tif err := removeShadowRepo(r.shadowRepo()); err != nil {",
+                             "\t\tif err := error(nil); err != nil {", ["--only", "s5"], "s5_release_collects_shadow"),
 }
 
 NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)',
@@ -167,9 +168,11 @@ def tree(dest, edits):
     for f, old, new in edits:
         # Go sources live under cmd/workspace (slice-layout); mutants name them by file name.
         path = os.path.join(dest, "cmd", "workspace", f) if f.endswith(".go") else os.path.join(dest, f)
+        if not os.path.isfile(path):
+            raise ValueError("file not found: %s" % os.path.relpath(path, dest))
         text = open(path).read()
         if text.count(old) != 1:
-            raise SystemExit("folder_mutants: %r occurs %d times in %s" % (old, text.count(old), f))
+            raise ValueError("%r occurs %d times in %s (must be exactly once)" % (old, text.count(old), f))
         open(path, "w").write(text.replace(old, new))
 
 
@@ -182,7 +185,12 @@ def main():
         if args[-1] == "s2":
             edits.insert(0, NOCAP)
         src = os.path.join(WORK, name)
-        tree(src, edits)
+        try:
+            tree(src, edits)
+        except ValueError as e:
+            # An anchor that matches nothing (or twice) leaves the mechanism in place: the mutant proves nothing.
+            print("ERROR mutant=%s check=%s: not applied: %s" % (name, target, e), flush=True)
+            continue
         env = dict(os.environ, FOLDER_SRC=src, FOLDER_TREE=os.path.join(WORK, name + "-bin"))
         if args[-1] == "kill":
             env["FOLDER_TAGS"] = "testhooks"  # the kill hooks exist only in a test build
