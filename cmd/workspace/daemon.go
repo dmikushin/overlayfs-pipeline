@@ -816,7 +816,7 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	// S5: folders' shadows, lost-store restore, reaper and ledger charges.
 	defer startFolderPass(ctx, cfg, self)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
-	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
+	theLedger = startSpaceLoop(ctx, cfg, self)
 	// Journals of destructive actions killed midway (R4) and writeAtomic
 	// temporaries: finished or swept at start and every reap interval.
 	recoveryPass(ctx, cfg)

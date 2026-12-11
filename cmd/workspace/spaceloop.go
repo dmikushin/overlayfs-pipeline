@@ -1044,9 +1044,9 @@ var theCgroups *jobCgroups
 
 // startSpaceLoop builds the daemon's ledger (with the folders booked for
 // their lifetime) and starts its sampler.
-func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobCgroups) *spaceLedger {
+func startSpaceLoop(ctx context.Context, cfg *Config, self string) *spaceLedger {
 	l := newSpaceLedger()
-	serviceCgroup = cgroups.service
+	serviceCgroup = theCgroups.service
 	l.measure = func() spaceSample { return sampleSpace(ctx, cfg) }
 	l.devOf = func(kind, project string) uint64 {
 		path := cfg.Root
@@ -1059,8 +1059,8 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	}
 	l.defaultReserve = cfg.defaultReservation()
 	l.delegation = "ok"
-	if cgroups.err != nil {
-		l.delegation = fmt.Sprintf("%s: %v", delegationMissing, cgroups.err)
+	if theCgroups.err != nil {
+		l.delegation = fmt.Sprintf("%s: %v", delegationMissing, theCgroups.err)
 	}
 	l.steps = spaceSteps(cfg, self, l)
 	l.consumers = largestConsumers
