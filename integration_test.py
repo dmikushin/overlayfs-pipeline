@@ -2347,8 +2347,11 @@ def b6_lifecycle_table(tmp):
     lives = (('folder life', 'folder_acceptance.py', ['--only', 'b6life', '--idle-reap-hours', '0.005', '--root', root]),)
     for what, script, args in lives:
         out = life_tmp / (args[1] + '.json')
+        # This run's daemon unit names, as in folder_kill_driver ($FOLDER_UNIT_TAG): a parallel lane over the same
+        # users then claims its own unit instead of colliding on <svc>-acc-daemon.service.
         r = subprocess.run([sys.executable, str(HERE / 'tests' / script), '--tree', str(tree), '--fuse', fuse, '--bwrap', bwrap,
-                            '--picture-out', str(out)] + args, capture_output=True, text=True)
+                            '--picture-out', str(out)] + args, capture_output=True, text=True,
+                           env=dict(os.environ, FOLDER_UNIT_TAG=f'life-{os.getpid()}-{time.monotonic_ns()}'))
         assert r.returncode == 0 and out.exists(), (what, r.returncode, r.stdout[-2000:], r.stderr[-1000:])
         life = json.loads(out.read_text())
         seen = sorted(life['seen']) + sorted(life['mounts'])
