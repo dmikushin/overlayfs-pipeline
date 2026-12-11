@@ -1521,7 +1521,16 @@ def main():
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write
     # EBADF (logs/repro_recreate_ebadf.log); S1's cap check then fails by construction.
     a.add_argument("--cap", default="8388608")
-    a = a.parse_args()
+    parser = a
+    a = parser.parse_args()
+    # --only reap measures the reaper over an idle period: without the project's
+    # folder.idle_reap_hours the fixture keeps the default 24 h, no folder is ever
+    # idle and twelve checks fail looking exactly like an engine regression
+    # (measured: a lane ran it without the flag and read 4/16 with kept={} and
+    # reaped=[]). Refuse rather than guess, naming the value it is measured with.
+    if a.only == "reap" and not a.idle_reap_hours:
+        parser.error("--only reap needs --idle-reap-hours (run it with 0.005, an 18 s idle period); without it the "
+                "project keeps the default 24 h, no folder becomes idle and its checks fail for want of the flag")
     if a.only == "safepath":
         safepath(a)
         passed = sum(1 for _, ok in results if ok)
