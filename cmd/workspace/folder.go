@@ -395,7 +395,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	if !(folderOps.MatchString(*op) || folderServiceOps.MatchString(*op) && os.Getenv(peerUIDEnv) == "") || flags.NArg() != 0 && *op != "undelete" {
 		return usageError{errors.New("folder -op create|release|ls|rechain|status|undelete|recover|shadow|tick [-project P] [-id ID] [-base OID] [-objects-fd 3] [-json] [PATH... (undelete)]")}
 	}
-	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "adopt" || *op == "adopt-state") && *id == "" {
+	if (*op == "status" || *op == "lease" || *op == "unlease" || *op == "undelete" || *op == "adopt" || *op == "adopt-state") && *id == "" {
 		return usageError{fmt.Errorf("folder -op %s needs -id", *op)}
 	}
 	cfg, err := loadConfig(*configPath)
@@ -441,7 +441,9 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	case "undelete":
 		return folderUndeleteCommand(ctx, cfg, uid, *id, flags.Args())
 	}
-	return folderList(cfg, uid, *asJSON)
+	// -id is the agent channel's (folder_agent.go: `folder -op ls -id <id>`):
+	// one folder's agent lists that folder, never its owner's others.
+	return folderList(cfg, uid, *id, *asJSON)
 }
 
 // operator: the service itself (a direct call with -config) may act on any
@@ -1476,7 +1478,7 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	return nil
 }
 
-func folderList(cfg *Config, uid int, asJSON bool) error {
+func folderList(cfg *Config, uid int, only string, asJSON bool) error {
 	files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
 	if err != nil {
 		return err
@@ -1488,7 +1490,7 @@ func folderList(cfg *Config, uid int, asJSON bool) error {
 		if err != nil {
 			return err
 		}
-		if folderAllowed(r, uid) != nil {
+		if folderAllowed(r, uid) != nil || only != "" && r.ID != only {
 			continue
 		}
 		if asJSON {

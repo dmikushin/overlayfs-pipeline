@@ -1,15 +1,88 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 )
+
+// TestFolderListOnlyId: `folder -op ls -id A` lists A alone even when the
+// caller owns A and B. The agent channel sends it (folder_agent.go: `folder
+// -op ls -id <id>`): without the filter one folder's agent would see every
+// folder of its owner.
+func TestFolderListOnlyId(t *testing.T) {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		t.Skip("systemctl: folderStatus asks the folder's unit state")
+	}
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	err := initPipeline([]string{"-config", configPath,
+		"-root", filepath.Join(dir, "root"), "-socket", filepath.Join(dir, "s", "control.sock"),
+		"-state", filepath.Join(dir, "state"), "-view", filepath.Join(dir, "view")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stateless folder read runs whole in the read-only helper
+	// (runCommandHelper), which inherits os.Environ: the request's variables
+	// are set before it starts.
+	t.Setenv(configEnv, configPath)
+	owner := 4242
+	for _, id := range []string{"a", "b"} {
+		r := &folderRecord{ID: id, Project: "p", OwnerUID: owner, Mount: filepath.Join(dir, id)}
+		if err := saveFolder(cfg, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv(peerUIDEnv, strconv.Itoa(owner))
+	saved := clientStdout
+	clientStdout = &lockedBuffer{}
+	defer func() { clientStdout = saved }()
+	// runCommandHelper relays its helper's output into clientStdout, exactly
+	// what the daemon's request prints.
+	for _, op := range [][]string{{"-id", "a"}, {}} {
+		clientStdout.mu.Lock()
+		clientStdout.buf.Reset()
+		clientStdout.mu.Unlock()
+		err := runCommandHelper(cfg, "folder", append([]string{"-config", configPath, "-op", "ls", "-json"}, op...))
+		if err != nil {
+			t.Fatalf("folder -op ls %v: %v", op, err)
+		}
+		clientStdout.mu.Lock()
+		out := clientStdout.buf.String()
+		clientStdout.mu.Unlock()
+		var view struct {
+			Folders []struct {
+				ID string `json:"id"`
+			} `json:"folders"`
+		}
+		if err := json.Unmarshal([]byte(out), &view); err != nil {
+			t.Fatalf("folder -op ls %v output: %v: %q", op, err, out)
+		}
+		var got []string
+		for _, f := range view.Folders {
+			got = append(got, f.ID)
+		}
+		want := []string{"a", "b"}
+		if len(op) > 0 {
+			want = []string{"a"}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("folder -op ls %v listed %v, want %v", op, got, want)
+		}
+	}
+}
 
 // TestFolderRequests: the control socket's schema of folder requests.
 func TestFolderJobLockNamespace(t *testing.T) {
