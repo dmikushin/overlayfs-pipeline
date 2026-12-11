@@ -23,7 +23,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -373,7 +372,6 @@ def s1(e):
     check("s1_second_writer_refused", p.returncode != 0 and "held by another process" in p.stderr, "rc=%d %s" % (p.returncode, p.stderr.strip()[-200:]))
     # Another agent's folder is unreachable: the parent carries an ACL for the owner only.
     acl = e.root("getfacl", "-cn", f["bind"]["source"]).stdout
-    other = e.as_svc("ls", f["mount"], check_rc=False)
     check("s1_parent_owner_only", "user:%d:--x" % e.agent_uid in acl and "group::---" in acl and "other::---" in acl, acl.replace("\n", " "))
     # The cap is booked in the daemon's ledger (status -json, space.jobs) while the folder lives.
     def booking():
@@ -468,12 +466,10 @@ def reference(e, tag, commit):
     ref = os.path.join(e.home, "ref-" + tag)
     e.as_agent("sh", "-c", "set -eu; rm -rf %s; mkdir -p %s; cd %s; git archive %s | tar -x -C %s; "
                "git -C sub archive $(git ls-tree %s sub | awk '{print $3}') | tar -x -C %s/sub" % (ref, ref, e.src, commit, ref, commit, ref))
-    fake = {"bind": {"source": e.home, "target": e.home}, "path_in_container": e.path}
     r = e.as_agent("env", "BWRAP_PYTHON=" + os.path.join(e.bin, "py"), "LD_LIBRARY_PATH=" + os.path.join(e.bin, "py"),
                    "python3", os.path.join(e.bin, "folder_sbx.py"), "--bind", ref, e.path, "--chdir", e.path, "--", "ninja", check_rc=False)
     if r.returncode != 0:
         raise SystemExit("folder_acceptance: reference build failed: " + r.stdout + r.stderr)
-    del fake
     return ref
 
 
