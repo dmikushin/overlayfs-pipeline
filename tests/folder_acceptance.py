@@ -1504,6 +1504,79 @@ def safepath(a):
         check(check_name, p.returncode == 0 and "--- PASS" in p.stdout, "rc=%d %s" % (p.returncode, " | ".join(fails)[:400] or p.stderr[-300:]))
 
 
+def overlay(e):
+    """An overlay base from any directory (OVERLAY-DESIGN O3), through the control socket.
+
+    The client streams a tar of the directory and declares its byte count and sha256; the base's
+    versions are <name>.<epoch>.dir-<N>; the same tar is a no-op; a changed one is N+1 layered over
+    N; and a sweep leaves the versions alone. The folder half (a folder pinned to its version, its
+    referenced version kept and the unreferenced one collected) waits on the create path for an
+    overlay base, which still resolves a git published line.
+    """
+    src = e.home + "/ov-src"
+    e.as_agent("sh", "-c", 'mkdir -p "$1" && printf "a0\n" > "$1/a.txt" && printf "b0\n" > "$1/b.txt"',
+               "sh", src)
+
+    # The tar and its project file are read by the service, so they are made in a directory it can
+    # read (the agent's home is not), and up runs as the service user with -config: the descriptor
+    # form of the request, which the user program's `up` (cmd/workspace) does not carry yet.
+    work = os.path.join(e.X, "ov-work")
+    e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, work)
+
+    def send(tag):
+        """Tar the tree and send it: the project file on 3, the tar on 4, both declared. The
+        descriptors are opened by the service user's own shell (sudo closes inherited ones), so the
+        numbers the flags carry are 3 and 4."""
+        tar, spec = os.path.join(work, tag + ".tar"), os.path.join(work, tag + ".yml")
+        e.root("tar", "-c", "-f", tar, "-C", src, ".")
+        e.root("chown", "%s:%s" % (SVC, SVC), tar)
+        size = e.as_svc("stat", "-c", "%s", tar).stdout.strip()
+        sha = e.as_svc("sha256sum", tar).stdout.split()[0]
+        e.as_svc("sh", "-c", 'printf "version: 1\nproject: ov\npath: " > "$1"; printf "%s\n" "$2" >> "$1"',
+                 "sh", spec, e.bp + "/ov")
+        return e.as_svc("sh", "-c", 'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 -kind '
+                         'overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
+                         "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
+
+    def versions():
+        r = e.as_svc("cat", e.svc + "/projects/ov.overlay/versions.json", check_rc=False)
+        try:
+            return [v["key"] for v in json.loads(r.stdout)["versions"]]
+        except (ValueError, KeyError):
+            return []
+
+    def snapshots():
+        return {line.split()[0] for line in e.bs("list").stdout.splitlines() if line.strip()}
+
+    r = send("v1")
+    check("overlay_create_version_1",
+          r.returncode == 0 and "is up (version 1" in r.stdout and versions() == ["ov.1.dir-1"],
+          "rc=%d out=%r err=%r versions=%s" % (r.returncode, r.stdout[-400:], r.stderr[-800:], versions()))
+    check("overlay_create_committed", "ov.1.dir-1" in snapshots(), sorted(snapshots()))
+
+    # The same tree again: up to date, no second version.
+    r = send("v1-again")
+    check("overlay_same_tar_is_noop",
+          r.returncode == 0 and "up to date" in r.stdout and versions() == ["ov.1.dir-1"],
+          "rc=%d out=%r versions=%s" % (r.returncode, r.stdout[-300:], versions()))
+
+    # A changed tree: version 2 over 1.
+    e.as_agent("sh", "-c", 'printf "a1\n" > "$1/a.txt"', "sh", src)
+    r = send("v2")
+    check("overlay_update_version_2",
+          r.returncode == 0 and "is up (version 2" in r.stdout and versions() == ["ov.1.dir-1", "ov.1.dir-2"]
+          and {"ov.1.dir-1", "ov.1.dir-2"} <= snapshots(),
+          "rc=%d out=%r versions=%s snaps=%s" % (r.returncode, r.stdout[-300:], versions(), sorted(snapshots())))
+    # A sweep leaves both versions in the store: the current one and the one the base's record
+    # lists, which a folder may still be sitting on (the folder half of this scenario comes with
+    # O2's create path on an overlay base).
+    sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
+    kept = snapshots()
+    check("overlay_sweep_keeps_versions",
+          sw.returncode == 0 and {"ov.1.dir-1", "ov.1.dir-2"} <= kept,
+          "rc=%d kept=%s err=%r" % (sw.returncode, sorted(kept), sw.stderr[-400:]))
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--tree", required=True)
@@ -1513,7 +1586,7 @@ def main():
     # root -- a shared one means a stale daemon, a leftover unit and a teardown that cannot
     # remove another uid's files (measured: the SIGN run of b6_lifecycle_table).
     a.add_argument("--root", default="/dev/shm/folder-all/acc-%d" % os.getpid())
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life", "purgerace"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life", "purgerace", "overlay"))
     # b6life: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
     a.add_argument("--picture-out", default="")
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
@@ -1566,6 +1639,8 @@ def main():
             purgerace(e)
         if a.only == "b6life":
             b6life(e)
+        if a.only == "overlay":
+            overlay(e)
     finally:
         if not a.keep:
             e.teardown()
