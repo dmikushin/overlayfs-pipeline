@@ -40,6 +40,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -103,6 +104,89 @@ var (
 )
 
 func (r *folderRecord) adoptDir() string { return filepath.Join(r.Store, "adopt") }
+
+// ---------------------------------------------------------------- client
+
+// folderAdoptClient: `folder adopt --project P --name ID --state FILE --upper
+// FILE [--json]` (run by `folder adopt-worktree`, which prepares both files) and
+// `folder adopt-state ID`.
+func folderAdoptClient(ctx context.Context, op string, args []string) error {
+	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
+	project := flags.String("project", "", "project name")
+	name := flags.String("name", "", "folder id")
+	state := flags.String("state", "", "the git state tar (folder adopt-worktree writes it)")
+	upper := flags.String("upper", "", "the old upper as a tar (folder adopt-worktree writes it)")
+	asJSON := flags.Bool("json", false, "print one JSON object")
+	if err := flags.Parse(args); err != nil {
+		return usageError{err}
+	}
+	if op == "adopt-state" {
+		if flags.NArg() != 1 {
+			return usageError{errors.New("folder adopt-state ID")}
+		}
+		return relay(ctx, []string{"folder", "-op", "adopt-state", "-id", flags.Arg(0)})
+	}
+	if *project == "" || *name == "" || *state == "" || *upper == "" || flags.NArg() != 0 {
+		return usageError{errors.New("folder adopt --project P --name ID --state FILE --upper FILE [--json] (the client runs it: `folder adopt-worktree PATH`)")}
+	}
+	sf, err := os.Open(*state)
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	uf, err := os.Open(*upper)
+	if err != nil {
+		return err
+	}
+	defer uf.Close()
+	argv := []string{"folder", "-op", "adopt", "-project", *project, "-id", *name, "-objects-fd", "3", "-upper-fd", "4"}
+	if *asJSON {
+		argv = append(argv, "-json")
+	}
+	return relay(ctx, argv, sf, uf)
+}
+
+// ---------------------------------------------------------------- service
+
+// folderAdoptState prints the adopt's state of folder ID for its owner:
+// pending (an adopt or create holds the folder's lock, or its create journal
+// waits for recovery), adopted (with the record's `adopted`), other (a folder
+// not made by an adopt), absent. The client decides from it whether to keep
+// its old worktree (absent) or retire it (adopted); pending decides nothing.
+func folderAdoptState(cfg *Config, uid int, id string) error {
+	out := map[string]any{"id": id}
+	// The lock is waited for within the client's bound (cfg.lockTimeout, as
+	// every client request on a folder waits): the folder pass (folderTick:
+	// a shadow, a restore) holds it for seconds right after a restart, and a
+	// zero timeout answered pending then, so the client's settle left an
+	// adopt that had in fact finished (measured: folder-main's adopt kill
+	// points adopt-sent, adopt-unregistered and adopt-parked, audit "folder
+	// shadow taken" while adopt-state answered pending).
+	lock, err := lockFolderWithin(cfg, id, cfg.lockTimeout())
+	if err != nil {
+		out["state"] = "pending"
+		out["why"] = "the folder's lock stayed held for lock_timeout_seconds: an adopt or create is running"
+		return json.NewEncoder(os.Stdout).Encode(out)
+	}
+	defer lock.Close()
+	switch r, err := loadFolder(cfg, id); {
+	case fileExists(folderCreatePath(cfg, id)):
+		out["state"] = "pending"
+		out["why"] = "a create journal waits for the recovery pass (it undoes the interrupted adopt)"
+	case err != nil && errors.As(err, new(usageError)):
+		out["state"] = "absent"
+	case err != nil:
+		return err
+	case folderAllowed(r, uid) != nil:
+		return folderAllowed(r, uid)
+	case r.Adopted == nil:
+		out["state"] = "other"
+	default:
+		out["state"] = "adopted"
+		out["adopted"] = r.Adopted
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
+}
 
 // spoolFile reads the client's descriptor FD into the new file PATH with
 // spool (modules.go), which bounds the stream as every client stream is

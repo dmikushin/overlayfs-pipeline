@@ -280,6 +280,9 @@ func (c *Config) folderCtlUnit(id string) string {
 // folderClientArgv turns `folder create|release|ls|rechain ...` into the
 // request the daemon checks (requestSchemas["folder"]).
 func folderClient(ctx context.Context, args []string) error {
+	if len(args) > 0 && (args[0] == "adopt" || args[0] == "adopt-state") {
+		return folderAdoptClient(ctx, args[0], args[1:])
+	}
 	if len(args) > 0 && args[0] == "adopt-worktree" {
 		return adoptWorktreeCommand(ctx, args[1:])
 	}
@@ -428,6 +431,8 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 		return folderUnleaseCommand(cfg, uid, *id, *holder)
 	case "adopt":
 		return folderAdopt(ctx, cfg, uid, *project, *id, *objectsFD, *upperFD, *asJSON)
+	case "adopt-state":
+		return folderAdoptState(cfg, uid, *id)
 	case "rechain":
 		return folderRechain(ctx, cfg, uid, *id, *base, *asJSON)
 	case "recover":
