@@ -56,7 +56,12 @@ canonical=$home/projects/p.git warm=$store/warm-p
 # name would resolve through directories the caller can write.
 S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
 as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
+# Two programs (install.sh builds ./cmd/workspaced and ./cmd/workspace): the
+# client calls below go to the user program `workspace`, which relays them to
+# the daemon's control socket; the allow-list probe speaks to that socket
+# directly, so the daemon's own program is named for the release check.
 bs=$prefix/current/workspace
+bsd=$prefix/current/workspaced
 
 say() { printf 'selftest: %s\n' "$*" >&2; }
 total=0 passed=0 failed=()
@@ -175,6 +180,9 @@ permission_checks() {
 permission_checks
 
 # --- allow-list ----------------------------------------------------------------
+# The daemon's program exists beside the user's in the same release (the unit
+# runs it); a release that lost it would pass every client check below.
+if [[ -x $bsd ]]; then record release_programs 0 "$bsd and $bs present"; else record release_programs 1 "$bsd missing"; fi
 refusals=""
 for argv in "serve" "init -config /x" "remove -apply git-x"; do
     # shellcheck disable=SC2086
