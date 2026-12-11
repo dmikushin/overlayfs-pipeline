@@ -174,7 +174,7 @@ PY
     ps -eww -o comm=,args= | awk -v m="$mounted" -v u="upperdir=$upper" -v l="lowerdir=$lowers" '
       $1 ~ /^fuse-overlayfs/ && index($0,u ",") && index($0,l ",") && $NF == m { found=1 }
       END { exit !found }' || {
-      printf '%s: no FUSE process matched mount %s, %s, %s\n' "$name" "$mounted" "$u" "$l" >&2; return 1;
+      printf '%s: no FUSE process matched mount %s, %s, %s\n' "$name" "$mounted" "$upper" "$lowers" >&2; return 1;
     }
     printf '%s\n%s\n' "$lowers" "$upper" > "$root/$1-$volume.layers"
   }
