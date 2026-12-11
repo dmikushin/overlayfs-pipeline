@@ -60,10 +60,16 @@ func workspaceStopUnit(ctx context.Context, unit string) (map[string]string, err
 }
 
 // workspaceSystemctl runs `systemctl --user ARGS` for the caller and returns
-// its combined output and exit status. The caller's own environment is passed
-// unchanged (as the Python tool's user_env does); a missing XDG_RUNTIME_DIR or
-// bus address is filled in from the uid's runtime directory.
+// its combined output and exit status.
 func workspaceSystemctl(ctx context.Context, args ...string) (string, int, error) {
+	return workspaceUserTool(ctx, "systemctl", append([]string{"--user"}, args...)...)
+}
+
+// workspaceUserTool runs NAME ARGS in the caller's own environment (as the
+// Python tool's user_env did), filling a missing XDG_RUNTIME_DIR or bus address
+// in from the uid's runtime directory, and returns its combined output and exit
+// status.
+func workspaceUserTool(ctx context.Context, name string, args ...string) (string, int, error) {
 	run := fmt.Sprintf("/run/user/%d", os.Getuid())
 	env := scrubEnv(os.Environ())
 	setDefault := func(k, v string) {
@@ -80,7 +86,7 @@ func workspaceSystemctl(ctx context.Context, args ...string) (string, int, error
 	}
 	setDefault("XDG_RUNTIME_DIR", run)
 	setDefault("DBUS_SESSION_BUS_ADDRESS", "unix:path="+run+"/bus")
-	cmd := sessionCommand("systemctl", append([]string{"--user"}, args...)...)
+	cmd := sessionCommand(name, args...)
 	cmd.Env = env
 	cmd.Dir = "/"
 	out, err := cmd.CombinedOutput()

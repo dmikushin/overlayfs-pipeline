@@ -73,10 +73,10 @@ func (f *upFixture) installUnit(t *testing.T, state string) *[]string {
 	t.Helper()
 	var argv []string
 	old := workspaceRunUnit
-	workspaceRunUnit = func(ctx context.Context, unit string, env, args []string) (string, int, error) {
+	workspaceRunUnit = func(ctx context.Context, unit, logPath string, env, args []string) (string, int, error) {
 		// The real argv carries the unit as --unit=NAME and the environment
 		// as -E pairs; only their content is compared here.
-		argv = append([]string{}, append(append(append([]string{}, env...), "--unit="+unit), args...)...)
+		argv = append([]string{}, append(append(append([]string{"--log=" + logPath}, env...), "--unit="+unit), args...)...)
 		if err := os.WriteFile(filepath.Join(f.home, "bin", "systemctl.units"),
 			[]byte(unit+" "+state+"\n"), 0644); err != nil {
 			return "", 0, err

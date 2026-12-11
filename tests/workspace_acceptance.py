@@ -51,8 +51,9 @@ options:
 command: [/usr/bin/sh, -c, '{script}']
 """
 
-FIRST = ('test "$(cat /a/a.txt)" = A0 && test "$(cat /b/b.txt)" = B0 && echo $WHO > /a/who && '
-         'echo $WHO > /b/who && mkdir -p /a/mine-$WHO && echo x > /a/mine-$WHO/f && exec sleep infinity')
+FIRST = ('echo container-$WHO-started && test "$(cat /a/a.txt)" = A0 && test "$(cat /b/b.txt)" = B0 && '
+         'echo $WHO > /a/who && echo $WHO > /b/who && mkdir -p /a/mine-$WHO && echo x > /a/mine-$WHO/f && '
+         'exec sleep infinity')
 AGAIN = ('test "$(cat /a/who)" = $WHO && test "$(cat /b/who)" = $WHO && test -f /a/mine-$WHO/f && '
          'echo again > /a/again && exec sleep infinity')
 
@@ -165,6 +166,12 @@ def scenario(e):
     r = e.ws("up", "-f", e.write_container("c1", "c1", AGAIN), "--name", "c1", check_rc=False)
     check("second_up_refused_while_up", r.returncode != 0 and "already up" in r.stderr and e.unit("c1") == "active", r.stderr[-300:])
 
+    # logs (WORKSPACE-SPEC §4): the sandbox's own output from its unit's journal, then the exit
+    # result systemd recorded (the manager's own properties, not a file this tool writes).
+    r = e.ws("logs", "c2", check_rc=False)
+    check("logs_shows_output_and_result", r.returncode == 0 and "container-c2-started" in r.stdout
+          and "result=" in r.stdout, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-400:], r.stderr[-300:]))
+
     # Failed starts unwind: a missing volume after a good one, and a native configuration the
     # bubblewrap parser refuses (nothing reserved at all).
     before = set(e.folders())
@@ -207,6 +214,22 @@ def scenario(e):
     f = e.folders()
     check("all_down_no_leases_uppers_kept", all(fid in f and not f[fid].get("lease") for fid, _ in m.values())
           and e.unit("c2") in ("inactive", "unknown"), "")
+
+    # rm (WORKSPACE-SPEC §4): the folders hold c1's writes, so without --discard it refuses; with
+    # it the record, the folders and their leases go and the volumes (vola, volb) stay.
+    c1_folders = {m[("c1", v)][0] for v in ("vola", "volb")}
+    rec_path = os.path.join(e.home, ".local/state/overlayfs-pipeline/workspaces/c1.json")
+    r = e.ws("rm", "c1", check_rc=False)
+    rec = e.as_agent("test", "-e", rec_path, check_rc=False)
+    check("rm_refuses_retained_changes", r.returncode != 0 and "--discard" in r.stderr and rec.returncode == 0
+          and c1_folders <= set(e.folders()), "rc=%d err=%r" % (r.returncode, r.stderr[-400:]))
+    r = e.ws("rm", "--discard", "c1", check_rc=False)
+    rec = e.as_agent("test", "-e", rec_path, check_rc=False)
+    left = set(e.folders())
+    c2_folders = {m[("c2", v)][0] for v in ("vola", "volb")}
+    check("rm_discard_removes_container", r.returncode == 0 and rec.returncode != 0
+          and not (c1_folders & left) and c2_folders <= left and "c2" in e.ws("ps").stdout,
+          "rc=%d err=%r left=%s" % (r.returncode, r.stderr[-400:], c1_folders & left))
 
 
 def shared_cache_demo(e, a):

@@ -430,7 +430,15 @@ func workspaceReserve(ctx context.Context, o workspaceUpOptions, unit, bwrapBin 
 		return err
 	}
 	argv := []string{self, "run-container", "--up-pid", strconv.Itoa(os.Getpid()), "--bwrap", bwrapBin, o.name}
-	out, code, err := workspaceRunUnit(ctx, unit, workspaceUnitEnv(bwrapBin), argv)
+	// The unit writes its own stdout and stderr (the sandbox's) to the
+	// caller's log file; `workspace logs` reads it with the exit result systemd
+	// records. journald cannot serve that on hosts whose SplitMode keeps user
+	// units' output in the system journal, which their owner may not read.
+	logPath, err := workspaceLogPath(o.name)
+	if err != nil {
+		return err
+	}
+	out, code, err := workspaceRunUnit(ctx, unit, logPath, workspaceUnitEnv(bwrapBin), argv)
 	if err != nil {
 		return fmt.Errorf("workspace: systemd-run --user %s: %w", unit, err)
 	}
@@ -527,9 +535,10 @@ func workspaceUnitEnv(bwrapBin string) []string {
 
 // workspaceRunUnit starts the unit as the caller's user manager does
 // (systemd-run --user, Type=exec, KillMode=mixed, TimeoutStopSec=30).
-var workspaceRunUnit = func(ctx context.Context, unit string, env, argv []string) (string, int, error) {
+var workspaceRunUnit = func(ctx context.Context, unit, logPath string, env, argv []string) (string, int, error) {
 	args := []string{"--user", "--quiet", "--collect", "--unit=" + unit,
-		"-p", "Type=exec", "-p", "KillMode=mixed", "-p", "TimeoutStopSec=30"}
+		"-p", "Type=exec", "-p", "KillMode=mixed", "-p", "TimeoutStopSec=30",
+		"-p", "StandardOutput=append:" + logPath, "-p", "StandardError=append:" + logPath}
 	for _, kv := range env {
 		args = append(args, "-E", kv)
 	}

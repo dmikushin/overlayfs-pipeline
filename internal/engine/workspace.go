@@ -445,6 +445,19 @@ type workspaceFolderView struct {
 	Project string                `json:"project"`
 	Mount   string                `json:"mount"`
 	Lease   *workspaceFolderLease `json:"lease"`
+	// Shadow is the folder's last shadow (folderShadow, folder_shadow.go): the
+	// service's own record of whether the upper holds work. `rm` refuses to
+	// delete a folder this does not prove clean.
+	Shadow *workspaceFolderShadow `json:"shadow"`
+}
+
+// workspaceFolderShadow is what `rm` reads of the shadow: whether the index
+// and working tree equal HEAD (untracked files included), and the git and
+// ignored files that count as work beyond them.
+type workspaceFolderShadow struct {
+	Clean       bool     `json:"clean"`
+	GitWork     []string `json:"git_work,omitempty"`
+	IgnoredWork []string `json:"ignored_work,omitempty"`
 }
 
 // workspaceService runs `folder ARGS` through the daemon (call, daemon.go) and

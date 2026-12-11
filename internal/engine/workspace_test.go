@@ -81,8 +81,13 @@ func newWorkspaceFixture(t *testing.T) *workspaceFixture {
 	if err := os.WriteFile(script, []byte(fixtureSystemctl), 0700); err != nil {
 		t.Fatal(err)
 	}
+	// The control socket points nowhere by default: a test that forgets to start
+	// its stub must fail to connect, never reach a daemon of the machine it runs
+	// on (the stub's start overrides this variable).
 	return &workspaceFixture{t: t, home: home, logFile: logFile,
-		env: []string{"XDG_STATE_HOME=" + filepath.Join(home, "state"), "XDG_RUNTIME_DIR=" + filepath.Join(home, "run"), "PATH=" + bin + ":" + os.Getenv("PATH")}}
+		env: []string{"XDG_STATE_HOME=" + filepath.Join(home, "state"), "XDG_RUNTIME_DIR=" + filepath.Join(home, "run"),
+			"BUILD_SNAPSHOTTER_CONTROL=" + filepath.Join(home, "no-daemon.sock"),
+			"PATH=" + bin + ":" + os.Getenv("PATH")}}
 }
 
 func (f *workspaceFixture) setenv() {
