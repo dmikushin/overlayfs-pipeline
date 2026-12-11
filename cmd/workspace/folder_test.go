@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,32 @@ import (
 )
 
 // TestFolderRequests: the control socket's schema of folder requests.
+func TestFolderJobLockNamespace(t *testing.T) {
+	cfg := &Config{State: t.TempDir()}
+	ids := []string{"x", "job-x", "job-job-x", "a" + strings.Repeat("z", 46), "a-x", "x-a"}
+	for _, id := range ids {
+		job := folderJobLockPath(cfg, id)
+		if strings.HasPrefix(filepath.Base(job), "folder-") {
+			t.Fatalf("job lock %q of %q has folder prefix", job, id)
+		}
+		for _, other := range ids {
+			if job == folderLockPath(cfg, other) {
+				t.Fatalf("job lock of %q collides with folder lock of %q: %s", id, other, job)
+			}
+		}
+		jobLock, err := lockFolderJobWithin(cfg, id, 0)
+		if err != nil {
+			t.Fatalf("job lock %q: %v", id, err)
+		}
+		defer jobLock.Close()
+		folderLock, err := lockFolderWithin(cfg, id, 0)
+		if err != nil {
+			t.Fatalf("folder lock %q: %v", id, err)
+		}
+		defer folderLock.Close()
+	}
+}
+
 func TestFolderRequests(t *testing.T) {
 	oid := "0123456789abcdef0123456789abcdef01234567"
 	for _, req := range [][]string{

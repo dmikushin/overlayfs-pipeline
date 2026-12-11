@@ -2,7 +2,7 @@
 """Acceptance of slice S3 of design/one-folder.md: the folder's own repository and its agent channel,
 everything run from inside the sandbox tests/agent_sandbox.py builds.
 
-usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|submodule|removekill|joblock] [--keep]
+usage: folder_s3_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|submodule|removekill|joblock|lockname] [--keep]
 
 Environment, fixture and helpers: tests/folder_acceptance.py (Env). `--only kill` needs a testhooks
 build (journal-points family folder-create).
@@ -470,6 +470,19 @@ def joblock_tests(e, mode="joblock"):
     e.root("sh", "-c", 'rm -f "$1/JOB_TRACE" "$1/JOB_GATE"', "x", hooks)
 
 
+def lockname_tests(e):
+    """Task #112: legacy residue survives a completed job of another folder."""
+    legacy = os.path.join(e.svc, "state", "locks", "folder-job-orphan")
+    e.as_svc("sh", "-c", ': > "$1"', "x", legacy)
+    inode = e.as_svc("stat", "-c", "%i", legacy).stdout.strip()
+    create(e, "--name", "orphan")
+    r = e.as_agent(os.path.join(e.bin, "bs"), "folder", "release", "orphan", check_rc=False)
+    exists = e.as_svc("test", "-e", legacy, check_rc=False).returncode == 0
+    after = e.as_svc("stat", "-c", "%i", legacy, check_rc=False).stdout.strip() if exists else ""
+    check("lockname_orphan_legacy_inode", r.returncode == 0 and exists and after == inode,
+          "release_rc=%d path=%s before=%s after=%s" % (r.returncode, legacy, inode, after))
+
+
 def jobterm_cases(e, h):
     """A folder job ends on SIGTERM within its bound (task #111), leaving its journal for the next round:
     (t1) its unit stopped (systemctl --user stop), (t2) the daemon stopped while a request waits for the job,
@@ -586,7 +599,7 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
-    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill", "joblock", "jobterm"))
+    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill", "joblock", "jobterm", "lockname"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")
     # fa.Env.setup (S4) passes it to `bs init`; same default as folder_acceptance.py.
@@ -604,6 +617,8 @@ def main():
                 remove_kill_tests(e)
             if a.only == "joblock":
                 joblock_tests(e)
+            if a.only == "lockname":
+                lockname_tests(e)
             if a.only == "jobterm":
                 joblock_tests(e, "jobterm")
             if a.only in (None, "submodule"):

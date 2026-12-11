@@ -496,21 +496,16 @@ func folderLockPath(cfg *Config, id string) string {
 	return filepath.Join(cfg.lockDir(), "folder-"+id)
 }
 
-// folderJobLockPath: the folder's job lock, state/locks/folder-job-<id>. The
-// job's own process (folder-job, in its unit) holds it for its whole life, so
-// it outlives the daemon that started the job and goes with the job's process
-// however that ends (exit, SIGKILL, the unit stopped). The folder lock
-// (folder-<id>) is the daemon's and dies with it; without this one the next
-// daemon's recovery started a job of the folder beside a job still running in
-// its unit (task #110). Unit names give no exclusion: every attempt has its own
-// (folderJobUnit).
+// folderJobLockPath is deliberately outside the folder- namespace: folder IDs
+// may begin with job-, but no folder lock (folder-<id>) can be job-<id>.
 func folderJobLockPath(cfg *Config, id string) string {
-	return filepath.Join(cfg.lockDir(), "folder-job-"+id)
+	return filepath.Join(cfg.lockDir(), "job-"+id)
 }
 
-// lockFolderJobWithin takes the folder's job lock (timeout 0: one try;
-// lockVerified: forgetFolder unlinks the file). A busy lock is a refusal
-// naming the holders' pids.
+// lockFolderJobWithin takes only the current job-<id> lock (timeout 0: one
+// try). It deliberately neither reads nor takes folder-job-<id>: that name is
+// indistinguishable from the folder lock of folder job-<id>. Activation needs
+// no prior-release job running; legacy files are residue this release leaves.
 func lockFolderJobWithin(cfg *Config, id string, timeout time.Duration) (*os.File, error) {
 	if err := os.MkdirAll(cfg.lockDir(), 0700); err != nil {
 		return nil, err
@@ -536,6 +531,8 @@ func lockFolderWithin(cfg *Config, id string, timeout time.Duration) (*os.File, 
 // caller holds (see lockFolderWithin). Called at the end of removeFolder
 // (release, reap, recoverRemove) and of undoCreate.
 func forgetFolder(cfg *Config, id string) error {
+	// No previous-release folder-job-<id> name appears here. It can be a
+	// residue, or the ordinary folder lock of folder job-<id>.
 	for _, p := range []string{agentRequestsPath(cfg, id), folderJobLockPath(cfg, id), folderLockPath(cfg, id)} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("folder %s: remove %s: %w", id, p, err)
