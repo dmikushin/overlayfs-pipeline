@@ -264,3 +264,9 @@ mount:backend/folders/*/scratch-gitstate/view	folder_gitstate_go.go:folderGitSta
 # harness's `bs` symlink in the release tree dangles ("env: .../bin/bs: No such file or directory") and
 # the life's own b6life_reaped / b6life_nothing_left_of_released_folders fail before any picture is
 # compared, so the picture half of this table is unverified.
+# Signed by the B6 review (2026-12-11, main 2d90cc7 + this branch): integration_test.py -k b6_lifecycle_table
+# passes, 735 paths and 8 mounts of a folder's whole life with none outside the table, after the four rows it
+# lacked were added (backend/folders, backend/folders/*, state/folders, state/locks/folder-*) and the release
+# tree's bs was made to resolve. Rows outside the life the scenario drives (the adopt rows it no longer has,
+# and the legacy-uppers rows an older client writes) were checked symbol by symbol, not by a picture.
+# signed-by: Dario agent (independent reviewer B6, subagent of a94bc19d64b2d82c2) 2026-12-11 5a1be63
