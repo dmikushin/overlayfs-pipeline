@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -298,5 +299,54 @@ func TestFolderKindOf(t *testing.T) {
 	k, p, err := baseKindOf(&Config{Projects: t.TempDir()}, "absent")
 	if err == nil || k != nil || p != nil {
 		t.Fatalf("baseKindOf of an absent base: %v %v %v", k, p, err)
+	}
+}
+
+// TestFolderMountOptionsNoRepository pins what the mount options of a folder
+// whose record names no repository say TODAY: no git_dir=, git_refs=HEAD, so
+// the fork's classifier falls back to the root .git of the merged view (the
+// red-team finding CL; ruling R4 moves the fix to the overlay kind). The
+// test keeps that state visible rather than pretending the fix is in.
+func TestFolderMountOptionsNoRepository(t *testing.T) {
+	base := t.TempDir()
+	// A whole folder record: the mount makes its store, work, trash, mount
+	// point and its parent's directory (folderDirs) before anything else.
+	store := filepath.Join(base, "folders", "f")
+	if err := os.MkdirAll(filepath.Join(base, "run"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(base, "run", "f")
+	r := &folderRecord{ID: "f", Store: store, Parent: parent, Mount: filepath.Join(parent, "p"), Git: &folderGit{}}
+	if testHook("") == "" && testHookPrefix != "" {
+		t.Skip("release build: no test hooks")
+	}
+	for _, dir := range []string{r.upper(), r.work(), r.trash()} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := folderMountOptionsWith(r, gitFolder{}.ClassifierOptions(r))
+	if !strings.HasSuffix(opts, ",git_refs=HEAD") || strings.Contains(opts, ",git_dir=") {
+		t.Fatalf("options %q: want no git_dir= and git_refs=HEAD until the overlay kind fixes the classifier", opts)
+	}
+}
+
+// TestFolderCreateWritesTheKind: every folder this release creates is a git
+// folder, and its record carries the kind and the git part from the start (a
+// record without them is refused when read, folder.go:loadFolder).
+func TestFolderCreateWritesTheKind(t *testing.T) {
+	src, err := os.ReadFile("folder.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`Kind: gitFolder\{\}\.Kind\(\)[^}]*Git: &folderGit\{\}`).MatchString(string(src)) {
+		t.Fatal("folderCreate's record does not set both the kind and the git part")
+	}
+	b, err := json.Marshal(&folderRecord{ID: "f", Kind: gitFolder{}.Kind(), Git: &folderGit{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"kind":"git"`) || !strings.Contains(string(b), `"git":{`) {
+		t.Fatalf("record %s names no kind or git part", b)
 	}
 }

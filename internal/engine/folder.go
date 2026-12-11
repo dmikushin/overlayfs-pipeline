@@ -667,9 +667,11 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		gid, _ = strconv.Atoi(u.Gid)
 	}
 	maxUpper, trashMax := p.folderCaps(cfg)
+	// Every folder this release creates is a git folder: its kind and the
+	// kind's part of the record are written here, before anything of it is.
 	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id), Kind: gitFolder{}.Kind(),
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Path,
-		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
+		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339), Git: &folderGit{}}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Path))
 	if r.BuildDirs, r.IgnoredWork, err = p.folderWorkRules(); err != nil {
 		return err
@@ -1868,7 +1870,13 @@ func folderMount(r *folderRecord, fov string) error {
 	// The fork's trash classifier options come from the kind: for a git
 	// folder, git runs on its shadow repository (whose alternates name the
 	// canonical objects) with a clean environment of its own (no global or
-	// system config, hooks, fsmonitor or lazy fetch).
+	// system config, hooks, fsmonitor or lazy fetch). FOLDER_MOUNT_OPTIONS=
+	// (test builds only) prints them and exits, so a test can see what every
+	// kind puts on the fork's command line without a mount.
+	if testHook("FOLDER_MOUNT_OPTIONS") != "" {
+		fmt.Fprintln(os.Stdout, folderMountOptionsWith(r, k.ClassifierOptions(r)))
+		return nil
+	}
 	return unix.Exec(fov, []string{fov, "-o", folderMountOptionsWith(r, k.ClassifierOptions(r)), r.Mount}, scrubEnv(os.Environ()))
 }
 
