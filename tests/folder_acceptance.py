@@ -1424,8 +1424,11 @@ def purgerace(e):
     e.stop_daemon()
     e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_PAUSE=folder-create-journaled:" + pdir,))
     reached = os.path.join(pdir, "folder-create-journaled.reached")
+    # The client program: `folder` is workspace's command, and the service program refuses it
+    # without a config ("folder is the workspace program's command ..."); every other client
+    # call of this harness goes through e.bs (client_bs) for the same reason.
     cmd = ["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + e.home,
-           "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, e.service_bs,
+           "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, e.client_bs,
            "folder", "create", "--project", "p", "--json", "--name", "race"]
     create = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/")
     while e.root("test", "-e", reached, check_rc=False).returncode != 0:
@@ -1528,9 +1531,11 @@ def main():
     # idle and twelve checks fail looking exactly like an engine regression
     # (measured: a lane ran it without the flag and read 4/16 with kept={} and
     # reaped=[]). Refuse rather than guess, naming the value it is measured with.
-    if a.only == "reap" and not a.idle_reap_hours:
-        parser.error("--only reap needs --idle-reap-hours (run it with 0.005, an 18 s idle period); without it the "
-                "project keeps the default 24 h, no folder becomes idle and its checks fail for want of the flag")
+    for mode in ("reap", "b6life"):
+        if a.only == mode and not a.idle_reap_hours:
+            parser.error("--only %s needs --idle-reap-hours (run it with 0.005, an 18 s idle period); without it "
+                         "the project keeps the default 24 h, no folder becomes idle and its reaper checks fail "
+                         "for want of the flag" % mode)
     if a.only == "safepath":
         safepath(a)
         passed = sum(1 for _, ok in results if ok)
