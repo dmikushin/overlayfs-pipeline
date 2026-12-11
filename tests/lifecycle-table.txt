@@ -52,6 +52,14 @@
 # that `folder adopt-worktree` still meets: their owner is the legacy client or folder_adopt_worktree.go, and the
 # parked uppers/.adopted/* are no longer expired (worktree.py:Client.expire_adopted is gone). Rows layers and shadow
 # stay (config.go:initPipeline -worktree-layers; folder_repo.go).
+# Review signed-lists6 (~/scratch/overlayfs-pipeline/reviews/signed-lists6/REPORT.md, NOT signed) corrected the owner of
+# projects/*/gitviews/*.git/** and shadow/*/gitviews/*.git/**: syncBackFolderGitView is in folder_gitview.go (4a32bea),
+# not folder.go. Not signed because uppers/.reply-* and uppers/.stderr-* (folder_adopt_worktree.go:serviceRequest,
+# CreateTemp in <uppers> for adopt-state) have no row and no reclaim rule after a SIGKILL.
+# Slice adoptfix (~/scratch/overlayfs-pipeline/adoptfix/REPORT.md, unsigned) closed the two leaks of signed-lists6:
+# serviceRequest's reply and stderr files are O_TMPFILE in TMPDIR (no name, no row: uppers/.reply-* and .stderr-* are no
+# longer created), and the aside root of unregistered git registrations gets its rows unregistered/* (owner and reclaim
+# unregisterWorktree; b6adopt pictures that root as `unregistered`).
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
@@ -203,7 +211,7 @@ projects/*/folders/*.git-work	folder_repo.go:buildFolderRepo; folder.go:folderGi
 projects/*/folders/*.git-work/**	fork fuse-overlayfs of the git mount (workdir)	one mount	folder.go:emptyDir at the next folderGitMount; folderRemove
 projects/*/gitviews	folder_gitview.go:buildFolderGitViewAt (MkdirAll)	project lifetime	with projects/* (volume_source.go:down -purge)
 projects/*/gitviews/*.git	folder_gitview.go:buildFolderGitViewAt (folderGitView)	create to release or reap	replaced (RemoveAll) at the next buildFolderGitViewAt; folder_shadow.go:removeFolder
-projects/*/gitviews/*.git/**	folder_gitview.go:copyRepoState (state files, alternates), folder.go:syncBackFolderGitView	with the view	with it
+projects/*/gitviews/*.git/**	folder_gitview.go:copyRepoState (state files, alternates), folder_gitview.go:syncBackFolderGitView	with the view	with it
 projects/*/gitviews/*.request-*.git	folder_agent.go:agentTranslate (one request's view, named by pid)	one agent request	agentTranslate's defer; folder_agent.go:sweepRequestViews (dead pid; all at removeFolder)
 projects/*/gitviews/*.request-*.git/**	folder_gitview.go:buildFolderGitViewAt	with its view	with it
 projects/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll)	project lifetime	with projects/* (volume_source.go:down -purge)
@@ -224,7 +232,7 @@ shadow/*/folders/*.git-work	folder_repo.go:buildFolderRepo; folder.go:folderGitM
 shadow/*/folders/*.git-work/**	fork fuse-overlayfs of the git mount (workdir) [non-tmpfs layout, from the code only]	one mount	folder.go:emptyDir at the next folderGitMount; folderRemove
 shadow/*/gitviews	folder_gitview.go:buildFolderGitViewAt (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge)
 shadow/*/gitviews/*.git	folder_gitview.go:buildFolderGitViewAt (folderGitView) [non-tmpfs layout, from the code only]	create to release or reap	replaced (RemoveAll) at the next buildFolderGitViewAt; folder_shadow.go:removeFolder
-shadow/*/gitviews/*.git/**	folder_gitview.go:copyRepoState (state files, alternates), folder.go:syncBackFolderGitView [non-tmpfs layout, from the code only]	with the view	with it
+shadow/*/gitviews/*.git/**	folder_gitview.go:copyRepoState (state files, alternates), folder_gitview.go:syncBackFolderGitView [non-tmpfs layout, from the code only]	with the view	with it
 shadow/*/gitviews/*.request-*.git	folder_agent.go:agentTranslate (one request's view, named by pid) [non-tmpfs layout, from the code only]	one agent request	agentTranslate's defer; folder_agent.go:sweepRequestViews (dead pid; all at removeFolder)
 shadow/*/gitviews/*.request-*.git/**	folder_gitview.go:buildFolderGitViewAt [non-tmpfs layout, from the code only]	with its view	with it
 shadow/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge)
@@ -239,6 +247,8 @@ run-folders/*/agent.sock	folder_agent.go:listenAgent (the agent channel)	while t
 uppers/*.adopting.json	folder_adopt_worktree.go:adoptWorktreeLocked (writeJSONAtomic)	one adopt	removed last by folder_adopt_worktree.go:finishWorktreeAdopt or settleWorktreeAdopt (rerun by the next adopt-worktree or --settle)
 uppers/.adopt-*	folder_adopt_worktree.go:adoptWorktreeLocked (workDir: state.tar, upper.tar)	one adopt	folder_adopt_worktree.go:finishWorktreeAdopt and settleWorktreeAdopt (os.RemoveAll)
 uppers/.adopt-*/**	folder_adopt_worktree.go:writeAdoptGitState, writeUpperTar	with its directory	with it
+unregistered/*	folder_adopt_worktree.go:unregisterWorktree (os.Rename of the old worktree's git registration <common>/worktrees/<id> to <common>/overlayfs-pipeline-unregistered/<id>-<ns>; root unregistered = that directory of the agent repository)	one adopt	folder_adopt_worktree.go:unregisterWorktree removes the whole directory right after the rename; a kill in between leaves <uppers>/<name>.adopting.json, so the next adopt-worktree or --settle reruns finishWorktreeAdopt -> unregisterWorktree, which removes it even when the registration is gone already (kill point worktree-adopt-unregistered)
+unregistered/*/**	folder_adopt_worktree.go:unregisterWorktree (the registration's files, moved whole)	with its directory	with it
 uppers/.adopted	folder_adopt_worktree.go:finishWorktreeAdopt (adoptedRoot)	until its owner deletes it	never (directory)
 uppers/.adopted/*.json	folder_adopt_worktree.go:finishWorktreeAdopt (writeJSONAtomic: the marker naming the folder, the parked path and the worktree)	until its owner deletes it	not reclaimed by the engine: it names where the old worktree's work was parked (bounded: one per adopted name)
 uppers/.adopted/*	folder_adopt_worktree.go:finishWorktreeAdopt (the old worktree's upper renamed to <name> or <name>-<ts>, not deleted)	until its owner deletes it	not reclaimed by the engine since worktree mode's expire_adopted was deleted: it is the old worktree's work (bounded: one per adopted name)

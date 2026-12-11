@@ -143,3 +143,24 @@ func TestPruneTranscripts(t *testing.T) {
 		t.Fatalf("count bound: %d files left, want %d", len(left), maxTranscripts-1)
 	}
 }
+
+// hideSecrets redacts the request's secret arguments in the free-text fields
+// of every record of the request (negative control x4_raw_text_redaction: its
+// scenario explain_redaction_and_history went with 74cd3ca; an audit log of
+// an earlier release still holds exec records explain reads). Identifier
+// fields are never rewritten.
+func TestHideSecretsFreeText(t *testing.T) {
+	recs := records(t,
+		`{"msg":"client request started","op":"daemon","argv":["exec","-project","p","--","sh","-c","echo s3cret"]}`,
+		`{"msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","op":"run","project":"echo s3cret"}`)
+	hideSecrets(recs, nil)
+	r := recs[1]
+	for _, k := range []string{"msg", "error"} {
+		if s, _ := r.fields[k].(string); strings.Contains(s, "s3cret") {
+			t.Fatalf("%s kept the secret: %q", k, s)
+		}
+	}
+	if r.fields["project"] != "echo s3cret" {
+		t.Fatalf("identifier field rewritten: %v", r.fields["project"])
+	}
+}

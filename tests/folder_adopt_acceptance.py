@@ -320,7 +320,9 @@ def b6adopt(e):
     path with the first step that saw it) to --picture-out."""
     seen, mounts = {}, {}
     roots = {n: os.path.join(e.svc, n) for n in ("backend", "state", "view", "run", "projects")}
-    roots.update({"run-control": fa.RUN, "run-folders": fa.RUN + "-folders", "uppers": e.uppers()})
+    roots.update({"run-control": fa.RUN, "run-folders": fa.RUN + "-folders", "uppers": e.uppers(),
+                  # The aside root of the agent repository's unregistered git registrations (unregisterWorktree).
+                  "unregistered": os.path.join(e.src, ".git", "overlayfs-pipeline-unregistered")})
 
     def snap(step):
         p = json.loads(e.root("python3", "-c", fa.PICTURE_WALKER, json.dumps(roots), e.X).stdout)
@@ -367,11 +369,11 @@ def journal_points(e, family):
             if l.startswith(family + "\t")]
 
 
-FORWARD = {"worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-parked"}
+FORWARD = {"worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked"}
 # The client's points, in their order (folder_adopt_worktree.go): back before the service has the folder,
 # forward from worktree-adopt-sent on (the old mount is detached only after the service adopted).
 CLIENT_POINTS = ["worktree-adopt-journaled", "worktree-adopt-state-written", "worktree-adopt-upper-written",
-                 "worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-parked"]
+                 "worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked"]
 
 
 def kills(e):
@@ -414,9 +416,13 @@ def kills(e):
             mounted = e.as_agent("mountpoint", "-q", e.wt_path(name), check_rc=False).returncode == 0
             ok = state == "absent" and after == before and mounted
             detail = "state=%s same=%s mounted=%s" % (state, after == before, mounted)
-        check("kill_adopt_%s" % point, killed and ok and not pending,
-              "killed=%s rc=%d %s journal_left=%s want=%s settle=%r settle_err=%r adopt_err=%r" % (
-                  killed, r.returncode, detail, pending, "forward" if point in FORWARD else "back",
+        # A kill between unregisterWorktree's rename and its delete leaves the registration under the aside root;
+        # the settle removes the whole root (slice adoptfix: no sweep of it was left after worktree.py went).
+        aside = os.path.join(e.src, ".git", "overlayfs-pipeline-unregistered")
+        aside_left = e.as_agent("test", "-e", aside, check_rc=False).returncode == 0
+        check("kill_adopt_%s" % point, killed and ok and not pending and not aside_left,
+              "killed=%s rc=%d %s journal_left=%s aside_left=%s want=%s settle=%r settle_err=%r adopt_err=%r" % (
+                  killed, r.returncode, detail, pending, aside_left, "forward" if point in FORWARD else "back",
                   s.stdout[-300:], s.stderr[-400:], r.stderr[-400:]))
 
 

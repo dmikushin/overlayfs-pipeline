@@ -3122,6 +3122,37 @@ def spaceloop_job_oom_killable(tmp):
 
 
 @scenario
+def daemon_oom_protected_parent(tmp):
+    """Incident 2026-12-09: a daemon started from an OOM-protected session (oom_score_adj -1000 inherited) raises its own
+    score to 0 (daemon.go killableByOOM), so its memory.max can kill it. memory_runaway_capped checks the daemon's score
+    from the harness's session, which is not protected outside the gate (measured 200 in signed-lists6), so it cannot
+    tell. Here the daemon runs in a disposable overlayfs-pipeline-selftest-* system unit with OOMScoreAdjust=-1000, as
+    this uid, like spaceloop_job_oom_killable. Needs sudo."""
+    if subprocess.run(['sudo', '-n', 'true']).returncode:
+        raise AssertionError('needs passwordless sudo for an OOM-protected unit')
+    f = project_fixture(tmp)
+    f.d.stop()
+    unit = f'overlayfs-pipeline-selftest-doom-{os.getpid()}-{time.monotonic_ns()}'
+    err = Path(tmp) / 'oom-daemon.err'
+    err.write_text('')
+    env = [f'--setenv={k}={v}' for k, v in f.p.env.items()]
+    r = subprocess.run(['sudo', '-n', 'systemd-run', f'--unit={unit}', '-q', '-p', 'OOMScoreAdjust=-1000', '-p', f'User={os.getuid()}',
+                        '-p', 'MemoryMax=1G', '-p', 'MemorySwapMax=0', '-p', f'StandardError=append:{err}', *env,
+                        str(f.bs), 'daemon', '-config', str(f.p.config)], text=True, capture_output=True)
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr[-800:])
+    try:
+        wait_for(lambda: 'daemon listening' in err.read_text(), f'the daemon of {unit} did not listen: {err.read_text()[-800:]}', 10)
+        pid = subprocess.run(['systemctl', 'show', '-P', 'MainPID', unit], text=True, capture_output=True).stdout.strip()
+        assert pid and pid != '0', (unit, pid)
+        adj = int(open(f'/proc/{pid}/oom_score_adj').read())
+        assert adj >= 0, f'daemon of {unit} (OOMScoreAdjust=-1000) kept oom_score_adj {adj}: its memory.max could not kill it'
+    finally:
+        subprocess.run(['sudo', '-n', 'systemctl', 'stop', unit], capture_output=True)
+        subprocess.run(['sudo', '-n', 'systemctl', 'reset-failed', unit], capture_output=True)
+    print(f'PASS: a daemon started with OOMScoreAdjust=-1000 runs with oom_score_adj {adj}', flush=True)
+
+
+@scenario
 @memory_max('512M')
 def memory_runaway_capped(tmp):
     """Incident 2026-12-09: a daemon that allocates in a loop dies at the harness's MemoryMax; the harness names the

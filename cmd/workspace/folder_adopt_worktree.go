@@ -377,18 +377,21 @@ func readAdoptMarker(w *adoptWorktree) (*adoptMarker, error) {
 // serviceRequest runs one request of this client through the daemon
 // (the same request `workspace folder ...` makes) and returns its exit
 // status, its standard output and its standard error.
-func serviceRequest(ctx context.Context, dir string, argv []string, extra ...*os.File) (int, []byte, []byte, error) {
-	out, err := os.CreateTemp(dir, ".reply-")
+// The reply and stderr files are O_TMPFILE in TMPDIR: they never have a name,
+// so a kill at any point leaves nothing (R4, slice adoptfix: CreateTemp in
+// <uppers> left .reply-*/.stderr-* beside the parked uppers when the client
+// was killed waiting for adopt-state, and nothing reclaimed them; the same
+// fix as 87d450c's spool and emptyClientPack).
+func serviceRequest(ctx context.Context, argv []string, extra ...*os.File) (int, []byte, []byte, error) {
+	out, err := unnamedReplyFile("reply")
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer os.Remove(out.Name())
 	defer out.Close()
-	errf, err := os.CreateTemp(dir, ".stderr-")
+	errf, err := unnamedReplyFile("stderr")
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	defer os.Remove(errf.Name())
 	defer errf.Close()
 	devnull, err := os.Open(os.DevNull)
 	if err != nil {
@@ -396,9 +399,27 @@ func serviceRequest(ctx context.Context, dir string, argv []string, extra ...*os
 	}
 	defer devnull.Close()
 	code, err := call(ctx, argv, devnull, out, errf, extra...)
-	stdout, _ := os.ReadFile(out.Name())
-	stderr, _ := os.ReadFile(errf.Name())
+	// The daemon wrote through a duplicate of the descriptor, which shares
+	// the file offset: read from the start.
+	stdout, _ := readAllFrom0(out)
+	stderr, _ := readAllFrom0(errf)
 	return code, stdout, stderr, err
+}
+
+func unnamedReplyFile(what string) (*os.File, error) {
+	dir := os.TempDir()
+	fd, err := unix.Open(dir, unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("folder adopt-worktree: an unnamed %s file in %s (TMPDIR, O_TMPFILE): %w", what, dir, err)
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(dir, "adopt-"+what+" (unnamed)")), nil
+}
+
+func readAllFrom0(f *os.File) ([]byte, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
 }
 
 func firstJSONLine(out []byte, v any) error {
@@ -418,7 +439,7 @@ type adoptStateReply struct {
 
 // folderAdoptStateOf: the service's `folder adopt-state ID`.
 func folderAdoptStateOf(ctx context.Context, w *adoptWorktree, id string) (*adoptStateReply, error) {
-	code, out, errb, err := serviceRequest(ctx, w.uppers, []string{"folder", "-op", "adopt-state", "-id", id})
+	code, out, errb, err := serviceRequest(ctx, []string{"folder", "-op", "adopt-state", "-id", id})
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +534,7 @@ func adoptWorktreeLocked(ctx context.Context, w *adoptWorktree, id string, branc
 			return err
 		}
 		defer uf.Close()
-		code, out, errb, err := serviceRequest(ctx, work, []string{"folder", "-op", "adopt", "-project", w.project, "-id", id,
+		code, out, errb, err := serviceRequest(ctx, []string{"folder", "-op", "adopt", "-project", w.project, "-id", id,
 			"-objects-fd", "3", "-upper-fd", "4", "-json"}, sf, uf)
 		killPoint("worktree-adopt-sent")
 		if err != nil {
@@ -587,6 +608,45 @@ func settleWorktreeAdopt(ctx context.Context, w *adoptWorktree, j *adoptJournal)
 	return "rolled back", nil
 }
 
+// unregisterWorktree ends the git registration ADMIN (if any) of the old
+// worktree: one rename takes it away whole out of worktrees/ (the retired
+// worktree client unregister, R4: git never sees half a registration), then
+// the directory is deleted. The aside root <common>/overlayfs-pipeline-unregistered
+// holds nothing but registrations already taken out of git, so everything in
+// it is emptied, not only this adopt's entry: a kill between the rename and
+// the delete (of this or an earlier adopt in the same repository) leaves the
+// adopt journal, the next adopt-worktree or --settle reaches this function
+// again and removes what the kill left (slice adoptfix; the only sweep was
+// the deleted worktree.py's sweep_unregistered). It runs even when the
+// registration is gone already, which is exactly the rerun after such a kill.
+func unregisterWorktree(w *adoptWorktree, admin string) error {
+	if fi, err := os.Stat(w.repo); err != nil || !fi.IsDir() {
+		return nil // no repository any more: nothing registered, nothing aside
+	}
+	common, err := adoptGit(w.repo, nil, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		if admin == "" {
+			return nil
+		}
+		return err
+	}
+	aside := filepath.Join(common, "overlayfs-pipeline-unregistered")
+	if admin != "" {
+		if err := os.MkdirAll(aside, 0755); err != nil {
+			return err
+		}
+		dst := filepath.Join(aside, fmt.Sprintf("%s-%d", filepath.Base(admin), time.Now().UnixNano()))
+		if err := os.Rename(admin, dst); err != nil {
+			return err
+		}
+		killPoint("worktree-adopt-unregistered")
+	}
+	if err := os.RemoveAll(aside); err != nil {
+		return fmt.Errorf("remove the unregistered git registrations in %s: %w", aside, err)
+	}
+	return nil
+}
+
 // finishWorktreeAdopt retires the old worktree of an adopted folder, each
 // step idempotent, the journal last (the retired worktree client adopt_finish): the mount is
 // detached, the git registration ends (the commits only it records are kept
@@ -616,21 +676,9 @@ func finishWorktreeAdopt(ctx context.Context, w *adoptWorktree, id string, sent 
 		if err := keepWorktreeCommits(w, admin); err != nil {
 			return err
 		}
-		common, err := adoptGit(w.repo, nil, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
-		if err != nil {
-			return err
-		}
-		// One rename takes the registration away whole (the retired worktree client
-		// unregister, R4); the directory is then deleted outside worktrees/.
-		aside := filepath.Join(common, "overlayfs-pipeline-unregistered")
-		if err := os.MkdirAll(aside, 0755); err != nil {
-			return err
-		}
-		dst := filepath.Join(aside, fmt.Sprintf("%s-%d", filepath.Base(admin), time.Now().UnixNano()))
-		if err := os.Rename(admin, dst); err != nil {
-			return err
-		}
-		os.RemoveAll(dst)
+	}
+	if err := unregisterWorktree(w, admin); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(w.adoptedRoot(), 0700); err != nil {
 		return err

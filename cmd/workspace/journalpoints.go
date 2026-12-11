@@ -94,7 +94,9 @@ func journalPoints() []journalPoint {
 	// journal <uppers>/NAME.adopting.json; the next run (or --settle) rolls
 	// back before the service adopted, finishes after.
 	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:adoptWorktreeLocked"}, "worktree-adopt-journaled", "worktree-adopt-state-written", "worktree-adopt-upper-written", "worktree-adopt-sent")
-	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-detached", "worktree-adopt-parked")
+	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-detached")
+	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:unregisterWorktree"}, "worktree-adopt-unregistered")
+	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-parked")
 	// A folder's removal (release, reap; folder_shadow.go removeFolder):
 	// journal <state>/folders/<id>.remove, the record as removed;
 	// folderRecover (recoveryPass) runs the removal again from it.

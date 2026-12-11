@@ -46,6 +46,11 @@
 # recordDiscarded} (the file is gone), reaper.go:watchRegistrations and storeloss.go:writeWorktreesLost (deleted with
 # the registration watch and the lost-worktree list). 109 rows, one per derived function, KINDS equal to the
 # derivation (~/scratch/overlayfs-pipeline/wtdel/check_inventory.py: stale=0 missing=0 kinds=0).
+# Slice adoptfix (~/scratch/overlayfs-pipeline/adoptfix/REPORT.md, unsigned) removed the row of
+# folder_adopt_worktree.go:serviceRequest: its reply and stderr files are O_TMPFILE in TMPDIR, so it unlinks nothing
+# and a kill leaves no name (signed-lists6 found .reply-*/.stderr-* left in <uppers>); added
+# folder_adopt_worktree.go:unregisterWorktree (the rename aside and the removal of the whole aside root, moved out of
+# finishWorktreeAdopt; journal: kill point worktree-adopt-unregistered). 109 rows.
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 #
@@ -79,9 +84,9 @@ folder_adopt.go:folderAdopt	rmtree,unlink	journal
 folder_adopt.go:folderAdoptJob	rmtree,unlink	journal
 folder_adopt_worktree.go:adoptWorktreeLocked	rmtree	journal
 folder_adopt_worktree.go:finishWorktreeAdopt	rename,rmtree,unlink	journal
-folder_adopt_worktree.go:serviceRequest	unlink	idempotent:none-persistent (its reply files are made and removed in the adopt's work directory <uppers>/.adopt-NAME, which settleWorktreeAdopt and finishWorktreeAdopt remove whole)
 folder_adopt_worktree.go:settleWorktreeAdopt	rmtree,unlink	idempotent:folder_adopt_worktree.go:settleWorktreeAdopt (rerun by the next `folder adopt-worktree` or --settle while <uppers>/NAME.adopting.json exists; kill family worktree-adopt)
 folder_adopt_worktree.go:sweepAdoptTemps	unlink	idempotent:folder_adopt_worktree.go:sweepAdoptTemps (removes only writeAtomic temporaries of the adopt's journal and marker, under the name's lock; rerun at every `folder adopt-worktree` of NAME)
+folder_adopt_worktree.go:unregisterWorktree	rename,rmtree	journal
 folder_adopt_worktree.go:writeAdoptGitState	overwrite	idempotent:folder_adopt_worktree.go:adoptWorktreeLocked (writes only into the adopt's work directory, emptied before each run and removed by settle)
 folder_adopt_worktree.go:writeJSONAtomic	overwrite	idempotent:folder_adopt_worktree.go:sweepAdoptTemps (writeAtomic of <uppers>/NAME.adopting.json and .adopted/NAME.json; a killed temporary is removed by the next `folder adopt-worktree` of NAME under its lock)
 folder_agent.go:agentClient	overwrite	idempotent:folder_agent.go:clientDelivery (a truncated head file resolves to the commit it was cut from or is dropped by heldCommits; every request rewrites it; TestTruncatedClientHeadIsDropped)

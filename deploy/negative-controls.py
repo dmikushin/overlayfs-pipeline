@@ -62,8 +62,9 @@ MUTANTS = {
     'no_max_clients': ('daemon.go', 'func (a *admission) connect(uid uint32) (func(), string) {\n', 'func (a *admission) connect(uid uint32) (func(), string) {\n\treturn func() {}, ""\n',
                        ['review_r6_request_limits']),
     'descriptor_cap_per_message': ('daemon.go', '\t\tif len(files) > maxDescriptors {', '\t\tif false {', ['review_s3_descriptor_fragments']),
-    'reply_no_write_deadline': ('daemon.go', '\t\t_ = conn.SetWriteDeadline(time.Now().Add(time.Duration(cfg.RequestTimeoutSeconds) * time.Second))\n', '',
-                                ['review_t3_unread_error_reply']),
+    # reply_no_write_deadline deleted (slice adoptfix): every reply quotes client text clipped (clipClient), so none
+    # outgrows the socket send buffer and no scenario can show the write deadline since 74cd3ca removed the only
+    # unclipped refusal (review_t3_unread_large_reply); signed-lists6 measured NOT SHOWN.
     'no_ctrunc_check': ('daemon.go', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 {', '\t\tif err == nil && flags&unix.MSG_CTRUNC != 0 && false {',
                         ['review_t4_truncated_descriptors']),
     'ctrunc_fds_not_taken': ('daemon.go', 'return req, files, fmt.Errorf("request carries more than %d descriptors in one message', 'return req, nil, fmt.Errorf("request carries more than %d descriptors in one message',
@@ -97,7 +98,7 @@ MUTANTS = {
     'p2_queue_after_close': ('ops.go', "	if w.closed {\n		return\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
     # R7 restart policy (owner's ruling 2026-12-08).
     'rp_no_recovery': ('daemon.go', "	if err := recoverStore(cfg); err != nil {", "	if err := error(nil); err != nil {", ['review_r7_recovery_kill_points']),
-    'rpx_up_waits': ('project.go', "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, 0, \"project \"+name)", "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, cfg.publicationWait(), \"project \"+name)", ['review_r7_up_exclusive']),
+    'rpx_up_waits': ('project.go', "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, 0, \"project \"+name)", "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, cfg.lockWait(), \"project \"+name)", ['review_r7_up_exclusive']),
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     # Hygiene slice: no test hooks in a release, a verified release at start, loud selftest prerequisites.
@@ -126,7 +127,8 @@ MUTANTS = {
     'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
     # O7 rollback: the target release must accept the state on disk.
     'o7_rollback_unchecked': ('install.sh', '    if ! check=$("${as_service[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1); then', '    if ! check=unchecked; then', ['review_o7_rollback']),
-    'h_down_releases_snapshots': ('compose.go', '\tif purge {\n\t\t// Journaled: a kill while releasing is finished by the recovery pass.', '\tif true {\n\t\t// Journaled: a kill while releasing is finished by the recovery pass.', ['review_h1_down_drains']),
+    # compose.go's down moved to volume_source.go (f03293a); review_h1_down_drains went with the train (slice adoptfix).
+    'h_down_releases_snapshots': ('volume_source.go', '\tif purge {\n\t\t// The purge removes the folder-private', '\tif true {\n\t\t// The purge removes the folder-private', ['review_r4_project_kill_points', 'review_r4_existing_up_kill_points']),
     # Self-balancing (B1-B4, B8; slice spaceloop).
     'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
     'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
@@ -159,7 +161,7 @@ MUTANTS = {
     'e5b_gone_phase_dropped': ('explain.go', '		if s.phase != "" {\n			s.outcome += " during " + s.phase\n		}\n', '', ['go:TestSummarizeClientGone']),
     # Third review of slice explain (owner's ruling A): no argv in the readable log, targets checked, decoded redaction.
     'x2_argv_inline': ('argv.go', '			return slog.Attr{Key: a.Key, Value: redactedArgv(list, ref, a.Key == "argv")}', '			return a', ['go:TestRedactingHandler']),
-    'x4_raw_text_redaction': ('explain.go', '		redactFreeText(r.fields, hide)\n', '		_, _ = r, hide\n', ['go:TestRequestSecrets']),
+    'x4_raw_text_redaction': ('explain.go', '		redactFreeText(r.fields, hide)\n', '		_, _ = r, hide\n', ['go:TestHideSecretsFreeText']),
     'x5_utf8_cut_by_bytes': ('argv.go', '	for n > 0 && !utf8.RuneStart(s[n]) {', '	for n > 0 && false && !utf8.RuneStart(s[n]) {', ['go:TestCommandRedaction']),
     'x3b_handler_all_fields': ('argv.go', 'h.hide != nil && freeText[a.Key] && ', 'h.hide != nil && ', ['go:TestRedactingHandler']),
     # R4/I5: journal-points is the export of the kill hooks in the source; R1 counts effective calls.
@@ -198,9 +200,10 @@ MUTANTS = {
     # Memory ceiling (incident 2026-12-09): the harness caps every daemon; memory thresholds come from memory;
     # a reservation has an absolute ceiling.
     'harness_no_memory_max': ('integration_test.py', "    (cg / 'memory.max').write_text('max' if MEMORY_MAX == 'max' else str(memory_bytes(MEMORY_MAX)))\n", '', ['memory_runaway_capped']),
-    # Shows only when the run inherits oom_score_adj < 0 (an OOM-protected session, the gate's).
+    # daemon_oom_protected_parent starts the daemon in an OOMScoreAdjust=-1000 unit (sudo): memory_runaway_capped
+    # inherits the harness's score and showed nothing outside an OOM-protected session (signed-lists6).
     'daemon_oom_protected': ('daemon.go', '\tkillableByOOM()\n\ttheCgroups = setupJobCgroups()', '\ttheCgroups = setupJobCgroups()',
-                             ['memory_runaway_capped']),
+                             ['daemon_oom_protected_parent']),
     'memory_thresholds_from_store': ('spaceloop.go', 'func (s spaceSample) memory() thresholds { return thresholdsFor(s.MemSize, lowBytesCap) }',
                                      'func (s spaceSample) memory() thresholds { return s.FS[0].bytes() }', ['go:TestSpaceMemoryThresholdsFromMemory']),
     'reservation_uncapped': ('spaceloop.go', '\t\tif c, why := l.ceiling(kind, project); c != 0 && r > c {', '\t\tif c, why := l.ceiling(kind, project); false && c != 0 && r > c {',
@@ -223,6 +226,14 @@ MUTANTS = {
     # counted, and the real-hang selftest's audit section fails it.
     'ab_audit_written_by_daemon': ('auditbound.go', '\treturn auditAppendViaHelper(a.cfg, records, argvs, a.cfg.fsTimeout())',
         '\tfile, err := openRotatingPath(a.cfg, a.cfg.LogFile, auditLogMode)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer file.Close()\n\tfor _, r := range records {\n\t\tif _, err := file.Write([]byte(r)); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\treturn nil', ['auditbound_dstate_selftest']),
+    # `folder adopt-worktree` (folder_adopt_worktree.go; slice adoptfix, review signed-lists6): no name the client
+    # creates may outlive a SIGKILL. The reply files are named again (CreateTemp in TMPDIR, as before beside <uppers>).
+    'adopt_reply_named': ('folder_adopt_worktree.go', '\tfd, err := unix.Open(dir, unix.O_TMPFILE|unix.O_RDWR|unix.O_CLOEXEC, 0600)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf("folder adopt-worktree: an unnamed',
+                          '\tnamed, err := os.CreateTemp(dir, "."+what+"-")\n\tfd := -1\n\tif err == nil {\n\t\tfd, err = unix.Dup(int(named.Fd()))\n\t}\n\tif err != nil {\n\t\treturn nil, fmt.Errorf("folder adopt-worktree: an unnamed',
+                          ['go:TestServiceRequestLeavesNoName']),
+    # The aside root of unregistered git registrations is not emptied: a kill between rename and delete leaks it.
+    'adopt_aside_not_swept': ('folder_adopt_worktree.go', '\tif err := os.RemoveAll(aside); err != nil {', '\tif err := error(nil); err != nil {',
+                              ['go:TestUnregisterWorktreeSweepsKilledAside', 'folder_adopt_kill_points']),
 }
 
 
