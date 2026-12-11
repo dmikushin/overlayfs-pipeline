@@ -65,6 +65,10 @@
 # rollback branch now runs unregisterWorktree before it removes the journal, so the row unregistered/* holds on both branches.
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
+# Review signed-lists8 (~/scratch/overlayfs-pipeline/reviews/signed-lists8/REPORT.md) measured the rollback branch of
+# unregistered/* against the real service (kill at worktree-adopt-unregistered, folder release, --settle -> rolled back,
+# aside empty; with the call removed the entry stays); no repository test reaches that branch (weak row, see the report).
+# signed-by: Dario agent (independent reviewer signed-lists8, subagent of adc6b3d7) 2026-12-11 389c4b6
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
 backend/.store-id	storeloss.go:writeStoreID	pipeline lifetime, replaced on store loss	writeAtomic overwrite (one file)
 backend/.*-[0-9]*	ops.go:writeAtomic (temporary of backend/.store-id)	one write	removed by writeAtomic's defer; after a kill by journal.go:sweepAtomicTemps (recoveryPass; cfg.Root is in its list) once older than atomicTempAge
