@@ -105,7 +105,7 @@ MUTANTS = {
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # Release review round 1.
     'rel1_layers_not_pipeline_dir': ('project.go', 'cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', 'cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)}', ['release1_landing_in_layers']),
-    'rel1_legacy_worktree_claim_ignored': ('volume_source.go', '\t\t\t\t\tif worktreeConflicts(dir, pattern, root) {', '\t\t\t\t\tif false {', ['release1_worktree_claims']),
+    'rel1_legacy_worktree_claim_ignored': ('volume_source.go', '\t\t\tif strings.HasPrefix(entry, legacyWorktreeClaimPrefix) {', '\t\t\tif false {', ['release1_worktree_claims']),
     # Release review round 2.
     'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
     'engine_names_a_project': ('main.go', 'package main', 'package main\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),

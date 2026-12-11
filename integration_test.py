@@ -1539,24 +1539,28 @@ WT_FUSE = os.environ.get('WT_TEST_FUSE', scratch_paths.fork_binary())
 @scenario
 @via_identical
 def release1_worktree_claims(tmp):
-    """M1: a claim the retired worktree mode recorded (projects/<p>.claim entry "worktree:<pattern>:<root>") still
-    protects the legacy worktrees under its root until they are adopted: another project's path may not be the root,
-    contain it, or take a worktree name or the uppers directory in it; a path beside it is accepted. A project file
+    """M1: a claim file that still holds an entry the retired worktree mode wrote ("worktree:<pattern>:<root>") is
+    refused at load, naming the file and the entry, so an operator rewrites it at activation: neither a new project's
+    up nor an existing project's up acts on the entry, and an up once the entry is removed proceeds. A project file
     with a worktree: section is refused as an unknown key."""
     f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
     agents = f.tmp / 'pp' / 'agents'
     agents.mkdir(parents=True)
     projects = Path(json.loads(Path(f.p.config).read_text())['projects'])
-    (projects / 'a.claim').write_text(json.dumps([f'worktree:w-{{name}}-src:{agents}']))
-    file, path = f.yml('p')
-    for bad in (agents, agents / 'w-foo-src', agents / '.overlayfs-pipeline-wt-1000', agents.parent):
-        file.write_text(project_yml('p', bad))
+    claim = projects / 'a.claim'
+    entry = f'worktree:w-{{name}}-src:{agents}'
+    claim.write_text(json.dumps([str(agents / 'other'), entry]))
+    file, _ = f.yml('p')
+    for path in (agents / 'other', agents.parent / 'p2'):
+        file.write_text(project_yml('p', path))
         r = f.d.client('up', '-f', str(file))
-        assert r.returncode == 2 and 'collides with the worktree root' in r.stderr, (bad, r.returncode, r.stderr[-300:])
-    print('PASS: a path equal to or containing a recorded legacy worktree root, or a worktree name or the uppers directory inside it, is refused', flush=True)
+        assert r.returncode == 2 and 'holds' in r.stderr and 'retired worktree mode' in r.stderr \
+            and 'a.claim' in r.stderr and entry in r.stderr, (path, r.returncode, r.stderr[-600:])
+    print('PASS: an up refuses a claim file holding a retired worktree-mode entry, naming the file and the entry, for a new path and for a path the file already names', flush=True)
+    claim.write_text(json.dumps([str(agents / 'other')]))
     file.write_text(project_yml('p', agents / 'other'))
     good(f.d.client('up', '-f', str(file)))
-    print('PASS: a path in the legacy root that is no worktree name and no uppers directory is accepted', flush=True)
+    print('PASS: once the entry is removed the same up proceeds', flush=True)
     wyml = f.tmp / 'w.yml'
     wyml.write_text(f'version: 1\nproject: w\npath: {agents.parent / "w"}\nworktree:\n  root: {agents}\n  name: w-{{name}}-src\n')
     r = f.d.client('up', '-f', str(wyml), '--source', str(f.source('w')))

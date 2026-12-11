@@ -105,18 +105,10 @@ func (c *Config) isolation() *isolation {
 			name := strings.TrimSuffix(filepath.Base(file), ".claim")
 			var entries, dirs []string
 			if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &entries) == nil {
-				// A worktree claim is a root and a name pattern, not a
-				// directory to cover: no build mounts that root, and an
-				// operator's run keeps it (the worktrees are client mounts).
-				for _, entry := range entries {
-					if _, root, ok := parseWorktreeClaim(entry); ok {
-						if name != current {
-							iso.Forbidden = append(iso.Forbidden, root)
-						}
-					} else {
-						dirs = append(dirs, entry)
-					}
-				}
+				// A retired worktree-mode entry is no directory: claim() refuses
+				// the file at the next up; a build before that ignores the entry
+				// rather than mounting it.
+				dirs = slices.DeleteFunc(entries, func(e string) bool { return strings.HasPrefix(e, legacyWorktreeClaimPrefix) })
 				if name != current {
 					iso.Forbidden = append(iso.Forbidden, dirs...)
 				}

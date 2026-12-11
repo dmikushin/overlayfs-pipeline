@@ -729,40 +729,11 @@ func claims(spec *projectFile) []string {
 	return []string{filepath.Clean(spec.Path)}
 }
 
-// parseWorktreeClaim reads a claim entry "worktree:<pattern>:<root>" that
-// the retired worktree mode recorded for a project. No project claims one
-// now, but a claim file written then still holds it: the legacy worktrees
-// under that root are user work until `folder adopt-worktree` takes them,
-// so no other project's path may land on them.
-func parseWorktreeClaim(entry string) (pattern, root string, ok bool) {
-	rest, found := strings.CutPrefix(entry, "worktree:")
-	if !found {
-		return "", "", false
-	}
-	i := strings.Index(rest, ":/")
-	if i < 0 {
-		return "", "", false
-	}
-	return rest[:i], rest[i+1:], true
-}
-
-// worktreeConflicts says how a directory DIR claimed by one project collides
-// with another project's worktree root ROOT and pattern: equal to the root,
-// around it, or inside it at a name the worktrees own (a mountpoint of the
-// pattern, or the clients' uppers directory .overlayfs-pipeline-wt-<uid>).
-func worktreeConflicts(dir, pattern, root string) bool {
-	if dir == root || strings.HasPrefix(root, dir+"/") {
-		return true
-	}
-	rest, inside := strings.CutPrefix(dir, root+"/")
-	if !inside {
-		return false
-	}
-	first, _, _ := strings.Cut(rest, "/")
-	pre, post, _ := strings.Cut(pattern, "{name}")
-	return strings.HasPrefix(first, ".overlayfs-pipeline-wt-") ||
-		(len(first) >= len(pre)+len(post) && strings.HasPrefix(first, pre) && strings.HasSuffix(first, post))
-}
+// legacyWorktreeClaimPrefix marks a claim entry the retired worktree mode
+// wrote ("worktree:<pattern>:<root>"). Nothing writes one any more; a claim
+// file that holds one is refused at load, so an operator rewrites it before
+// the project runs again instead of the entry being read to nobody's effect.
+const legacyWorktreeClaimPrefix = "worktree:"
 
 func claimPath(cfg *Config, name string) string { return filepath.Join(cfg.Projects, name+".claim") }
 
@@ -790,6 +761,11 @@ func claim(cfg *Config, spec *projectFile) error {
 		if err := json.Unmarshal(data, &dirs); err != nil {
 			return fmt.Errorf("up: read the claim %s: %w", file, err)
 		}
+		for _, entry := range dirs {
+			if strings.HasPrefix(entry, legacyWorktreeClaimPrefix) {
+				return usageError{fmt.Errorf("up: the claim %s holds %q, an entry of the retired worktree mode; no command writes it any more: remove that entry from the file (it names no directory a project may claim), then run up again", filepath.Base(file), clipClient(entry))}
+			}
+		}
 		claimed[strings.TrimSuffix(filepath.Base(file), ".claim")] = dirs
 	}
 	// Projects recorded before claims existed claim what their file names.
@@ -812,11 +788,7 @@ func claim(cfg *Config, spec *projectFile) error {
 		}
 		for _, dir := range mine {
 			for _, their := range theirs {
-				if pattern, root, ok := parseWorktreeClaim(their); ok {
-					if worktreeConflicts(dir, pattern, root) {
-						problems = append(problems, fmt.Sprintf("%s collides with the worktree root of project %s: %s (pattern %s)", clipClient(dir), clipClient(other), clipClient(root), clipClient(pattern)))
-					}
-				} else if overlapsDir(dir, their) {
+				if overlapsDir(dir, their) {
 					problems = append(problems, fmt.Sprintf("%s overlaps the claim of project %s: %s", clipClient(dir), clipClient(other), clipClient(their)))
 				}
 			}

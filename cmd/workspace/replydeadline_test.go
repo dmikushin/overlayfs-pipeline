@@ -295,16 +295,14 @@ func TestProjectFileProblemsCapped(t *testing.T) {
 
 // TestUpCollisionRefusalBounded: up's claim check refuses a path that
 // collides with another project's claim, quoting the client's path, the
-// claim and the other project clipped. Two projects: one whose path claim
-// the new path lies in, one whose legacy worktree root it takes a worktree
-// name in. The other project is named before its claim, so a cut to the
-// list budget leaves it. (The list bound is TestProblemListStops'.)
+// claim and the other project clipped. The other project is named before
+// its claim, so a cut to the list budget leaves it. (The list bound is
+// TestProblemListStops'.)
 func TestUpCollisionRefusalBounded(t *testing.T) {
 	long := "/srv/" + strings.Repeat("<", 30000)
 	path := long + "/marker-" + strings.Repeat("<", 30000)
 	for _, c := range []struct{ name, claim, mark string }{
 		{"path_claim", long, "overlaps the claim of project other: /srv/<"},
-		{"worktree_claim", "worktree:marker-{name}" + strings.Repeat("<", 2000) + ":" + long, "collides with the worktree root of project other: /srv/<"},
 	} {
 		dir := t.TempDir()
 		cfg := &Config{State: filepath.Join(dir, "state"), Projects: filepath.Join(dir, "projects"), LockWaitSeconds: 5}
