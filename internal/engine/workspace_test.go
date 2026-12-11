@@ -15,6 +15,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// testdataPath is a path below the tests' own directory, tests/engine/testdata:
+// the recorded fixtures and goldens live outside the production tree (owner
+// decision, R3), and this helper keeps the location in one place. Relative to
+// the package directory, where `go test` runs.
+func testdataPath(elem ...string) string {
+	return filepath.Join(append([]string{"..", "..", "tests", "engine", "testdata"}, elem...)...)
+}
+
 // The container records and the cache registry of the `workspace` command,
 // and `ps`. What the Python client wrote and printed before it was removed is
 // recorded under testdata (records, `ps` rows, the folder id, the registry
@@ -98,7 +106,7 @@ func (f *workspaceFixture) calls() string {
 // registry document, recorded before it was removed.
 func golden(t *testing.T, name string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", name))
+	data, err := os.ReadFile(testdataPath(name))
 	if err != nil {
 		t.Fatal(err)
 	}

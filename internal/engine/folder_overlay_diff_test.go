@@ -517,7 +517,7 @@ func shadowFixtureRecord(t *testing.T, root string) (*folderRecord, string) {
 // readGolden: a JSON golden below testdata into V.
 func readGolden(t *testing.T, name string, v any) {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", name))
+	data, err := os.ReadFile(testdataPath(name))
 	if err != nil {
 		t.Fatalf("golden %s: %v", name, err)
 	}
@@ -572,7 +572,7 @@ func overlayOps(upper string, lowers []string, gitdir, scratch string) []diffReq
 // (testdata/overlay/<seed>-umask-<mask>.json: per op the error class, the result
 // and the fixture's digest afterwards).
 func TestOverlayPrimitivesMatchRecorded(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join("testdata", "overlay", "*.json"))
+	files, err := filepath.Glob(testdataPath("overlay", "*.json"))
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no overlay goldens: %v", err)
 	}

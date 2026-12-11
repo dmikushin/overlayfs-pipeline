@@ -39,7 +39,7 @@ type divergenceRecord struct {
 
 func readDivergence(t *testing.T, name string) divergenceRecord {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", "divergence", name))
+	data, err := os.ReadFile(testdataPath("divergence", name))
 	if err != nil {
 		t.Fatalf("the recorded Python answer %s: %v", name, err)
 	}
