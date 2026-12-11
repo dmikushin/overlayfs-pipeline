@@ -253,7 +253,8 @@ def kill_tests(e):
         # itself at once (the journal goes with it); every other point kills the create itself and
         # leaves the journal to the recovery pass.
         check("kill_create_%s" % point, killed and (left or point == "folder-create-repo") and r.returncode != 0 and stayed == [] and views == [] and units == [],
-              "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s" % (killed, left, r.returncode, stayed, views, units))
+              "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s err=%r" % (killed, left, r.returncode, stayed, views, units,
+                                                                                    r.stderr.strip()[-300:]))
     # After all of it a create works.
     e.stop_daemon()
     e.start_daemon()
@@ -296,7 +297,8 @@ def remove_kill_tests(e):
         units = [u for u in (fa.SVC + "-folder@%s.service" % fid, fa.SVC + "-folder-git@%s.service" % fid)
                  if e.as_svc("systemctl", "--user", "is-active", u, check_rc=False).stdout.strip() == "active"]
         check("kill_remove_%s" % point, killed and left and r.returncode != 0 and stayed == [] and views == [] and units == [],
-              "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s" % (killed, left, r.returncode, stayed, views, units))
+              "killed=%s journal_left=%s rc=%d stayed=%s views=%s units=%s err=%r" % (killed, left, r.returncode, stayed, views, units,
+                                                                                    r.stderr.strip()[-300:]))
     e.stop_daemon()
     e.start_daemon()
     f = create(e, "--name", "kr0")

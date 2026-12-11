@@ -48,7 +48,20 @@ only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
 # --via-daemon: every Pipeline runs `daemon` instead of `serve`, and its CLI
 # calls of the client commands go through the control socket.
 via_daemon = '--via-daemon' in sys.argv[2:]
+# What --via-daemon changed in the running scenario: CLI calls routed through
+# the control socket, and Pipeline servers started as `daemon` instead of
+# `serve`. A scenario of the via pass that did neither ran exactly as in the
+# direct pass (flake-analysis: 289 of 351 via logs routed nothing), so the pass
+# fails it unless it is marked @via_identical, which the pass skips and counts.
 routed = []
+daemon_starts = []
+# The daemon's line once its start succeeded. Matched with the closing quote and
+# the space: its refusing lines start with the same words
+# (`msg="daemon listening (refusing: start failed ...)"`, daemon.go runStart and
+# refuseAll), and a plain substring let a scenario go on against a daemon that
+# refuses every request with 75 (folder-all5: "starting since").
+LISTENING = 'msg="daemon listening" '
+REFUSING = 'msg="daemon listening (refusing'
 CLIENT_COMMANDS = {'status', 'list', 'head', 'sweep'}
 
 
@@ -222,16 +235,17 @@ class Pipeline:
         return self.root / 'run-control' / 'control.sock'
 
     def start(self, **env):
-        served = self.serve_err.read_text().count('msg=serving') if self.serve_err.exists() else 0
+        served = self.serve_err.read_text().count(LISTENING if via_daemon else 'msg=serving') if self.serve_err.exists() else 0
         server = [binary, 'serve', '-config', self.config]
         if via_daemon:
             self.control.parent.mkdir(exist_ok=True)
             server = delegated_scope([binary, 'daemon', '-config', self.config])
+            daemon_starts.append(self.config)
         with open(self.serve_err, 'a') as err:
             self.plugin = subprocess.Popen(server, stderr=err, env=dict(os.environ, **env))
         servers.append(self.plugin)
         deadline = time.monotonic() + 3
-        while self.serve_err.read_text().count('daemon listening' if via_daemon else 'msg=serving') == served:
+        while self.serve_err.read_text().count(LISTENING if via_daemon else 'msg=serving') == served:
             assert self.plugin.poll() is None, f'serve exited: {self.plugin.returncode} {self.serve_err.read_text()}'
             assert time.monotonic() < deadline, 'serve did not bind'
             time.sleep(0.01)
@@ -298,6 +312,14 @@ def scenario(fn):
     return fn
 
 
+def via_identical(fn):
+    """--via-daemon changes nothing in FN: it starts no Pipeline server and makes no client call through
+    Pipeline.cli (it talks to a Daemon of its own in both modes, or to no service at all). The via pass
+    skips it and reports it as skipped instead of running a copy of the direct pass."""
+    fn.via_identical = True
+    return fn
+
+
 def memory_max(limit):
     """A scenario whose daemons need more than the default MemoryMax raises it
     here, explicitly: the daemon's admission books every job's reservation
@@ -361,20 +383,26 @@ def release_dir(tmp):
 class Daemon:
     """`daemon` of a disposable pipeline on a disposable control socket, and clients for it."""
 
-    def __init__(self, p, bs, env=None, delegated=True):
+    def __init__(self, p, bs, env=None, delegated=True, refusing=False):
+        """Returns once the daemon logs that its start succeeded (LISTENING). REFUSING=True: a scenario that
+        starts a daemon meant to refuse (a failing start, a newer state format) returns once either line is logged."""
         self.p, self.bs = p, bs
         self.control = p.root / 'run-control' / 'control.sock'
         self.control.parent.mkdir(exist_ok=True)
         self.err = p.root / 'daemon.err'
-        listened = self.err.read_text().count('daemon listening') if self.err.exists() else 0
+        before = self.err.read_text() if self.err.exists() else ''
+        listened, refusals = before.count(LISTENING), before.count(REFUSING)
         with open(self.err, 'a') as err:
             self.proc = subprocess.Popen((delegated_scope([bs, 'daemon', '-config', p.config]) if delegated else [bs, 'daemon', '-config', p.config]), stderr=err,
                                          env=dict(os.environ, **(env or {})))
         servers.append(self.proc)
         deadline = time.monotonic() + 5
-        while self.err.read_text().count('daemon listening') == listened:
-            assert self.proc.poll() is None, f'daemon exited: {self.proc.returncode} {self.err.read_text()}'
-            assert time.monotonic() < deadline, 'daemon did not listen'
+        while (text := self.err.read_text()).count(LISTENING) == listened:
+            if refusing and text.count(REFUSING) > refusals:
+                break
+            assert self.proc.poll() is None, f'daemon exited: {self.proc.returncode} {text}'
+            assert time.monotonic() < deadline, ('daemon did not listen' + (
+                f'; it refuses every request: {[l for l in text.splitlines() if REFUSING in l][-1][-600:]}' if text.count(REFUSING) > refusals else ''))
             time.sleep(0.01)
         self.env = {k: v for k, v in p.env.items() if k != 'BUILD_SNAPSHOTTER_CONFIG'}
         self.env['BUILD_SNAPSHOTTER_CONTROL'] = str(self.control)
@@ -657,6 +685,7 @@ def review_r3_client_cannot_write(tmp):
 
 
 @scenario
+@via_identical
 def review_r5_supervisor(tmp):
     """R5: the request supervisor leaves no descendant behind, on SIGTERM and after a normal exit."""
     import signal
@@ -694,6 +723,7 @@ def idle_peers(control, count):
 
 
 @scenario
+@via_identical
 def review_r6_daemon_lifetime(tmp):
     """R6: idle peers do not keep a stopped daemon alive, and running out of descriptors does not stop it."""
     import resource
@@ -731,7 +761,7 @@ def review_r6_daemon_lifetime(tmp):
         daemon = subprocess.Popen(delegated_scope([f.bs, 'daemon', '-config', f.p.config]), stderr=out,
                                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64)))
     servers.append(daemon)
-    wait_for(lambda: 'daemon listening' in err.read_text(), 'daemon did not listen')
+    wait_for(lambda: LISTENING in err.read_text(), 'daemon did not listen')
     import socket
     peers = []
     try:
@@ -751,6 +781,7 @@ def review_r6_daemon_lifetime(tmp):
 
 
 @scenario
+@via_identical
 def review_r6_request_limits(tmp):
     """R6: request-line deadline, connection cap and descriptor count."""
     import socket
@@ -761,14 +792,33 @@ def review_r6_request_limits(tmp):
     data = idle.recv(4096)
     assert time.monotonic() - started < 6 and (data == b'' or b'"exit":2' in data), data
     idle.close()
-    peers = idle_peers(f.d.control, 4)
-    try:
-        time.sleep(0.2)
-        r = f.d.client('status')
-        assert r.returncode == 75 and 'busy' in r.stderr, (r.returncode, r.stderr)
-    finally:
-        for peer in peers:
-            peer.close()
+
+    def dropped(peer):
+        """The daemon answered or closed PEER: past request_timeout_seconds, or refused at accept."""
+        try:
+            return peer.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) is not None
+        except BlockingIOError:
+            return False
+    # The cap holds only while the 4 peers are unread connections, i.e. for
+    # request_timeout_seconds (3) after their accept. A status client that
+    # starts later finds them dropped and is served (fullgate2 under load:
+    # rc 0 in a 25 s run; reproduced by a 3.5 s stall before the status).
+    # So the check counts only when no peer was dropped before the status
+    # was answered; otherwise the attempt measured nothing and is repeated.
+    for attempt in range(5):
+        peers = idle_peers(f.d.control, 4)
+        try:
+            r = f.d.client('status')
+            lost = sum(dropped(peer) for peer in peers)
+        finally:
+            for peer in peers:
+                peer.close()
+        if not lost:
+            break
+        print(f'R6 attempt {attempt + 1}: {lost} of the 4 peers were dropped before the status was answered '
+              f'(status rc {r.returncode}); the cap was not in force, repeating', flush=True)
+    assert not lost, 'in 5 attempts the status never arrived while the 4 peers were held (request_timeout_seconds=3)'
+    assert r.returncode == 75 and 'busy' in r.stderr, (r.returncode, r.stderr)
     wait_for(lambda: f.d.client('status').returncode == 0, 'daemon does not serve after the peers left')
     with open(os.devnull, 'r+b') as null:
         sock = f.d.raw_fds(['status'], [null.fileno()] * 6)
@@ -779,6 +829,7 @@ def review_r6_request_limits(tmp):
 
 
 @scenario
+@via_identical
 def review_r9_release_manifest(tmp):
     """R9: activating an existing release verifies its content against the manifest written at install."""
     install = Path(__file__).resolve().parent / 'install.sh'
@@ -798,6 +849,7 @@ def review_r9_release_manifest(tmp):
 
 
 @scenario
+@via_identical
 def install_ships_fork_fuse(tmp):
     """Rehearsal B5: install.sh builds the fork at the submodule commit HEAD records with the invoking user's cargo
     (root never runs cargo; there is no /usr/bin/cargo) and copies it, as root, into a root-owned prefix's
@@ -1007,6 +1059,7 @@ def review_o7_rollback(tmp):
 
 
 @scenario
+@via_identical
 def review_s3_descriptor_fragments(tmp):
     """S3: descriptors sent in many fragments of one request are capped per request, not per message."""
     import socket
@@ -1038,6 +1091,7 @@ def review_s3_descriptor_fragments(tmp):
 
 
 @scenario
+@via_identical
 def review_s4_unread_reply(tmp):
     """S4: a client that never reads its reply does not keep a handler or its slot."""
     import socket
@@ -1053,6 +1107,7 @@ def review_s4_unread_reply(tmp):
 
 
 @scenario
+@via_identical
 def review_s5_supervisor_killed(tmp):
     """S5: when the request supervisor itself is killed, nothing of its request remains, forking descendants included."""
     import signal
@@ -1086,6 +1141,7 @@ def review_s5_supervisor_killed(tmp):
 
 
 @scenario
+@via_identical
 def review_t3_unread_error_reply(tmp):
     """T3: an oversized invalid request from a client that never reads does not pin a handler."""
     import socket
@@ -1100,6 +1156,7 @@ def review_t3_unread_error_reply(tmp):
 
 
 @scenario
+@via_identical
 def harness_defaults_follow_checkout(tmp):
     """The harness's host paths (fork binary, upstream build, BS_DISK_TMP) default under the checkout, or under
     $OVERLAYFS_PIPELINE_SCRATCH: a checkout in another directory names no path of this host."""
@@ -1130,6 +1187,7 @@ def harness_defaults_follow_checkout(tmp):
 
 
 @scenario
+@via_identical
 def plugin_readiness_exchange(tmp):
     """A start attempt counts the plugin server as serving only once it answers a Stat that needs its store open, within
     request_timeout_seconds. A server that accepts and never answers (test hook PLUGIN_SILENT): the daemon stays up,
@@ -1138,7 +1196,7 @@ def plugin_readiness_exchange(tmp):
     good(f.d.client('status'))
     f.d.stop()
     started = time.monotonic()
-    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT': '1'})
+    restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_PLUGIN_SILENT': '1'}, refusing=True)
     wait_for(lambda: 'did not answer a Stat within request_timeout_seconds=2' in f.d.client('status').stderr,
              'the daemon did not name a plugin server that never answers', 10)
     elapsed = time.monotonic() - started
@@ -1155,6 +1213,7 @@ def plugin_readiness_exchange(tmp):
 
 
 @scenario
+@via_identical
 def plugin_slow_store_open(tmp):
     """A store that opens slower than request_timeout_seconds (test hook STORE_OPEN_DELAY_SECONDS): the attempt's
     readiness wait times out, its plugin server is stopped and waited for before the attempt counts as failed, so
@@ -1167,7 +1226,7 @@ def plugin_slow_store_open(tmp):
     hooks.mkdir(exist_ok=True)
     (hooks / 'STORE_OPEN_DELAY_SECONDS').write_text('4\n')
     start = f.p.root.joinpath('daemon.err').read_text().count('\n') if (f.p.root / 'daemon.err').exists() else 0
-    restart_daemon(f)
+    restart_daemon(f, refusing=True)
     wait_for(lambda: 'did not answer a Stat within request_timeout_seconds=2' in f.d.client('status').stderr,
              'a slow store open was not refused with its cause', 15)
     wait_for(lambda: f.d.err.read_text().count('plugin server stopped before it opened the metadata store') >= 1,
@@ -1185,6 +1244,7 @@ def plugin_slow_store_open(tmp):
 
 
 @scenario
+@via_identical
 def review_t4_truncated_descriptors(tmp):
     """T4: a request whose descriptors exceed the control buffer in one message is refused, not truncated and accepted."""
     f = project_fixture(tmp)
@@ -1199,6 +1259,7 @@ def review_t4_truncated_descriptors(tmp):
 
 
 @scenario
+@via_identical
 def review_u1_truncated_fds_closed(tmp):
     """U1: descriptors of a refused truncated request are closed, not kept by the daemon."""
     import socket
@@ -1265,6 +1326,7 @@ def review_w1c_seed_kept_until_active(tmp):
 
 
 @scenario
+@via_identical
 def review_w3_symlinked_path(tmp):
     """W3: a build path that is, or runs through, a symlink is refused; nothing is created or chmodded through it."""
     f = project_fixture(tmp, maintenance_every=1000)
@@ -1291,6 +1353,7 @@ def review_w3_symlinked_path(tmp):
 
 
 @scenario
+@via_identical
 def review_w4_reserved_names(tmp):
     """W4: project names that collide with snapshot prefixes (flat-, build-, ckpt-, arch-, rest-) are refused before anything runs."""
     f = project_fixture(tmp, maintenance_every=1000)
@@ -1305,6 +1368,7 @@ def review_w4_reserved_names(tmp):
 
 
 @scenario
+@via_identical
 def review_y1_up_behind_maintenance(tmp):
     """Y1: up waits behind a long maintenance hold after its seed instead of failing; a no-op up needs no maintenance lock."""
     import fcntl
@@ -1344,6 +1408,7 @@ def review_y1_up_behind_maintenance(tmp):
 
 
 @scenario
+@via_identical
 def review_z2_sweep_hung_git(tmp):
     """Z2: a git subprocess that hangs while a sweep derives project generations ends with the sweep's bound."""
     f = project_fixture(tmp, maintenance_every=1000, sweep_timeout=2)
@@ -1401,6 +1466,7 @@ def submodule_source(f, name):
 
 
 @scenario
+@via_identical
 def review_p4_daemon_signals(tmp):
     """P4: a daemon detached from any terminal survives SIGHUP and says why it stops on SIGTERM; every exit is logged."""
     import signal
@@ -1410,7 +1476,7 @@ def review_p4_daemon_signals(tmp):
     with open(out, 'w') as o, open(os.devnull) as null:
         d = subprocess.Popen(delegated_scope([binary, 'daemon', '-config', p.config]), stdin=null, stdout=o, stderr=o, start_new_session=True)
     servers.append(d)
-    wait_for(lambda: 'daemon listening' in out.read_text(), 'daemon did not listen', 10)
+    wait_for(lambda: LISTENING in out.read_text(), 'daemon did not listen', 10)
     d.send_signal(signal.SIGHUP)
     time.sleep(1)
     assert d.poll() is None, ('SIGHUP stopped the daemon', d.returncode, out.read_text()[-300:])
@@ -1423,6 +1489,7 @@ def review_p4_daemon_signals(tmp):
 
 
 @scenario
+@via_identical
 def review_s4_slow_modules_stream(tmp):
     """S4 (round 14): a client that stalls its submodule stream holds no project lock; it is cut off after the idle deadline."""
     f = project_fixture(tmp, maintenance_every=1000, request_timeout=6)
@@ -1451,6 +1518,7 @@ def review_s4_slow_modules_stream(tmp):
 
 
 @scenario
+@via_identical
 def review_x20_client_flags(tmp):
     """Round 20: the daemon leaves the client's descriptors as it found them: O_NONBLOCK of the project file, objects and modules
     pipes of an up request is the same before and after."""
@@ -1483,6 +1551,7 @@ WT_FUSE = os.environ.get('WT_TEST_FUSE', scratch_paths.fork_binary())
 
 # ------------------------------------------------- release review round 1
 @scenario
+@via_identical
 def release1_worktree_claims(tmp):
     """M1: a claim the retired worktree mode recorded (projects/<p>.claim entry "worktree:<pattern>:<root>") still
     protects the legacy worktrees under its root until they are adopted: another project's path may not be the root,
@@ -1511,6 +1580,7 @@ def release1_worktree_claims(tmp):
 
 
 @scenario
+@via_identical
 def release1_landing_in_layers(tmp):
     """M2: no build path or cache may lie inside worktree_layers."""
     f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
@@ -1582,6 +1652,7 @@ def deny_hits(paths):
 
 
 @scenario
+@via_identical
 def engine_has_no_project_identifiers(tmp):
     """The engine is universal: no engine source (Go, the folder_*.py helpers, install.sh, deploy/*.sh, deploy/*.service) and no tracked document names a project, a build system (cmake, ninja, ccache), a platform artefact (.obj) or a project's tool. A guard for a deny-list; it does not replace the review."""
     here = Path(__file__).resolve().parent
@@ -1637,6 +1708,7 @@ def layout_problems(here):
 
 
 @scenario
+@via_identical
 def repo_layout(tmp):
     """The repository root holds only the expected entries, README.md has every required section, no __pycache__ or review/ is tracked, and no document names a project from DENY; each rule is shown to fail on a disposable clone."""
     here = Path(__file__).resolve().parent
@@ -1884,6 +1956,7 @@ def review_r4_pins_kill_points(tmp):
     f.d.stop()
 
 @scenario
+@via_identical
 def review_r4_log_kill_points(tmp):
     """R4: an audit-log rotation killed after its shifts ends in one terminal state: every rotated log kept exactly once."""
     # The exported daemon-rejection family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
@@ -1997,6 +2070,7 @@ def review_r7_restore_state_persists(tmp):
     f.d.stop()
 
 @scenario
+@via_identical
 def review_r7_boot_reset(tmp):
     """R7: per-boot state (lease files, mount points, the admission counter) is reset when the boot id changes, also when the store kept its id (a store on disk across a reboot), and kept within one boot; killed at boot-reset and boot-id the next start completes the reset."""
     f = project_fixture(tmp, maintenance_every=1000)
@@ -2229,6 +2303,7 @@ def signed_list(path, fields):
 
 
 @scenario
+@via_identical
 def r4_journal_points_exported(tmp):
     """I5/R4: `journal-points` exports exactly the kill hooks found in the engine's source (point, env and the function it is in), and every exported family has a scenario that kills at each of its exported points."""
     import inspect
@@ -2250,6 +2325,7 @@ def r4_journal_points_exported(tmp):
 
 
 @scenario
+@via_identical
 def r4_destructive_inventory(tmp):
     """R4: every destructive call site derived from the source (unlink, rmtree, rename aside, gc, unregister, overwrite of config or metadata) is in the reviewer-signed tests/destructive-inventory.txt, and every function the inventory lists is covered by an exported kill point or is declared idempotent with its recovery pass."""
     derived = source_destructive_sites()
@@ -2301,6 +2377,7 @@ def b6_match(path, pattern):
 
 
 @scenario
+@via_identical
 def b6_lifecycle_table(tmp):
     """B6: every path and mount the engine creates over a folder's whole life and over a legacy worktree's adopt
     matches the reviewer-signed tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim). The signature is
@@ -2357,8 +2434,8 @@ def lose_store(f, extra=()):
     f.p.view.mkdir()
 
 
-def restart_daemon(f, env=None):
-    f.d = Daemon(f.p, f.bs, env)
+def restart_daemon(f, env=None, refusing=False):
+    f.d = Daemon(f.p, f.bs, env, refusing=refusing)
     f.d.env.update({k: v for k, v in f.genv.items() if k.startswith('GIT_')})
 
 
@@ -2415,6 +2492,7 @@ class HungPlugin:
 
 
 @scenario
+@via_identical
 def review_readonly_plugin_hang(tmp):
     """Finding 8 follow-up: with a plugin that accepts and never answers, status, list and ps (through the daemon) end within readonly_plugin_timeout_seconds (here 3) naming the operation and the bound; logs and config answer at once."""
     f = project_fixture(tmp, maintenance_every=1000, max_clients=8, readonly_plugin_timeout=3)
@@ -2444,6 +2522,7 @@ def review_readonly_plugin_hang(tmp):
 
 
 @scenario
+@via_identical
 def review_r7_recovery_kill_points(tmp):
     """R7: the daemon killed at every step of the store recovery (record, reset, quota, id) finds the loss again at its next start and finishes: a project with restart: unless-stopped is restored."""
     f = project_fixture(tmp, maintenance_every=1000)
@@ -2461,6 +2540,7 @@ def review_r7_recovery_kill_points(tmp):
 
 
 @scenario
+@via_identical
 def review_r4_daemon_kill_points(tmp):
     """R4: the daemon's own kill points (journal-points) cover the store id write and down -purge; a SIGKILL at each ends, after a restart of the daemon alone (no manual command), in one terminal state: the store id recorded with no store loss taken; the project fully purged and up-able again; writeAtomic temporaries swept."""
     # The exported daemon-purge family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
@@ -2537,6 +2617,7 @@ def r4_cli(f, point, *args):
 
 
 @scenario
+@via_identical
 def review_r4_maintenance_round(tmp):
     """R4: with the daemon running (no restart), a killed down -purge is finished by its maintenance round; a round that
     finds the up lock held by an up leaves the purge to that up; an up during the round's purge ends with 75 naming it."""
@@ -2593,6 +2674,7 @@ def review_r4_maintenance_round(tmp):
 
 
 @scenario
+@via_identical
 def broken_stored_project_isolated(tmp):
     """A stored project file that no longer parses (the retired landing: and worktree: sections) breaks only its own
     project: the daemon's maintenance rounds keep succeeding and name it at most once per round, config and folder
@@ -2660,6 +2742,7 @@ def broken_stored_project_isolated(tmp):
 
 
 @scenario
+@via_identical
 def r4_archive_kill_points(tmp):
     """R4 (slice r4-none): `archive` killed at each exported point (after tar wrote <output>.partial-<id>, before the link) ends, after a daemon restart alone, with no partial and no journal left, no output, and a rerun of the archive that succeeds."""
     assert set(kill_points('daemon-archive')) == {'archive-partial'}, kill_points('daemon-archive')
@@ -2684,6 +2767,7 @@ def r4_archive_kill_points(tmp):
 
 
 @scenario
+@via_identical
 def folder_rechain_kill_points(tmp):
     """R4 for agent folders: a rechain SIGKILLed at each exported point of family folder-rechain ends, after the next
     daemon start, rolled back (before the job's plan) or rolled forward (from it), with the agent's commit, staged and
@@ -2706,6 +2790,7 @@ def folder_rechain_kill_points(tmp):
 
 
 @scenario
+@via_identical
 def folder_create_kill_points(tmp):
     """R4 for a folder's create (slice S3): a create SIGKILLed at each exported point of family folder-create leaves,
     after the next daemon start, no record, store, repository (or its .tmp), view, unit or socket, and a create works
@@ -2726,6 +2811,7 @@ def folder_create_kill_points(tmp):
 
 
 @scenario
+@via_identical
 def folder_adopt_kill_points(tmp):
     """R4 for `folder adopt` (F6): an adopt SIGKILLed at each exported point of families folder-adopt (the service)
     and worktree-adopt (the client, `folder adopt-worktree`) ends, after the next daemon start and the client's settle
@@ -2754,6 +2840,7 @@ def folder_kill_driver(tmp, family, points, script, only, prefix, root):
 
 
 @scenario
+@via_identical
 def folder_remove_kill_points(tmp):
     """R4 for a folder's removal (release): a release SIGKILLed at each exported point of family folder-remove ends,
     after the next daemon start, with no record, journal, store, repository, shadow repository, view, unit or socket,
@@ -2764,6 +2851,7 @@ def folder_remove_kill_points(tmp):
 
 
 @scenario
+@via_identical
 def folder_restore_kill_points(tmp):
     """R4 for a folder's restore after a store loss (S5): a restore SIGKILLed at each exported point of family
     folder-restore ends, after the next daemon start, restored (mounted, the agent's committed and uncommitted work
@@ -2774,6 +2862,7 @@ def folder_restore_kill_points(tmp):
 
 
 @scenario
+@via_identical
 def review_r4_stale_git_locks(tmp):
     """R4: a git lock left by a git killed outright (older than an hour) blocks update-ref until the daemon's round removes
     it, audited by path; a fresh lock (a live git) is left alone."""
@@ -2813,6 +2902,7 @@ def killed_daemon(f, step, env=None):
 
 
 @scenario
+@via_identical
 def review_r7_loss_journal(tmp):
     """R7 loss record: every store loss appends its own record (time, projects) to state/store-losses.jsonl and never rewrites an earlier one: two losses leave two records with their own times; a daemon killed at record, reset, quota or id writes no second record for the same loss; an adopted store (no id on either side) whose projects lack their generation gets a record too, killed at adopt-marked and adopt-recorded."""
     f = project_fixture(tmp, maintenance_every=1000)
@@ -2875,6 +2965,7 @@ def review_r7_loss_journal(tmp):
 
 
 @scenario
+@via_identical
 def review_r7_up_exclusive(tmp):
     """Red team (2): a second up of a project being brought up ends with 75 at once naming the holder's pid and start, before its upload is copied; ps shows "bringing up, pid, since"; down during the up ends with 75; a lease nobody holds whose snapshot no longer exists is dropped by the next maintenance round and audited."""
     release(tmp, 'up-seeded')  # the fixture's own up passes
@@ -2933,6 +3024,7 @@ def _probe_mount(d):
 
 
 @scenario
+@via_identical
 def harness_probe_mount(tmp):
     """A fixture with a FUSE mount; HARNESS_PROBE=kill ends the test process with SIGKILL while mounted, =leak returns with it mounted (used by harness_fixture_guard); unset: unmounts it."""
     d = Path(tmp) / 'probe'
@@ -2949,6 +3041,7 @@ def harness_probe_mount(tmp):
 
 
 @scenario
+@via_identical
 def harness_fixture_guard(tmp):
     """B6: a fixture whose test process is killed outright is unmounted and removed by its guard; a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; a fixture with a dead owner is swept by the next run."""
     me = [sys.executable, Path(__file__).resolve(), binary]
@@ -2988,6 +3081,7 @@ def harness_fixture_guard(tmp):
 
 
 @scenario
+@via_identical
 def hygiene_identity(tmp):
     """`-version` names commit and build date; status reports release, daemon pid, uptime and state
     format version; a state with a future format version is refused, not misread."""
@@ -3017,7 +3111,7 @@ def hygiene_identity(tmp):
     def tree(root):
         return {str(q.relative_to(root)): (q.stat().st_mtime_ns, q.stat().st_size) for q in root.rglob('*')}
     before = tree(p.state)
-    d = Daemon(p, binary)  # it must come up and listen, not exit
+    d = Daemon(p, binary, refusing=True)  # it must come up and listen (refusing), not exit
     for args in (['status'], ['ps']):
         r = d.client(*args)
         assert r.returncode == 75 and 'state format 2 is not supported by this release' in r.stderr, (args, r.returncode, r.stderr[-400:])
@@ -3059,6 +3153,7 @@ def hygiene_identity(tmp):
 
 
 @scenario
+@via_identical
 def hygiene_unit_verifies_release(tmp):
     """The unit's ExecStartPre checks the release against SHA256SUMS: it passes on an intact
     release and fails on a modified one."""
@@ -3169,6 +3264,7 @@ def spaceloop_reclaim_idle(tmp):
 
 
 @scenario
+@via_identical
 def spaceloop_job_oom_killable(tmp):
     """B3 (a): a request's processes are killable by the OOM killer even when the daemon is OOM-protected: the request
     supervisor raises an inherited negative oom_score_adj to 0 (inherited -1000 made the kernel skip a job at its
@@ -3189,6 +3285,7 @@ def spaceloop_job_oom_killable(tmp):
 
 
 @scenario
+@via_identical
 def daemon_oom_protected_parent(tmp):
     """Incident 2026-12-09: a daemon started from an OOM-protected session (oom_score_adj -1000 inherited) raises its own
     score to 0 (daemon.go killableByOOM), so its memory.max can kill it. memory_runaway_capped checks the daemon's score
@@ -3208,7 +3305,7 @@ def daemon_oom_protected_parent(tmp):
                         str(f.bs), 'daemon', '-config', str(f.p.config)], text=True, capture_output=True)
     assert r.returncode == 0, (r.returncode, r.stdout, r.stderr[-800:])
     try:
-        wait_for(lambda: 'daemon listening' in err.read_text(), f'the daemon of {unit} did not listen: {err.read_text()[-800:]}', 10)
+        wait_for(lambda: LISTENING in err.read_text(), f'the daemon of {unit} did not listen: {err.read_text()[-800:]}', 10)
         pid = subprocess.run(['systemctl', 'show', '-P', 'MainPID', unit], text=True, capture_output=True).stdout.strip()
         assert pid and pid != '0', (unit, pid)
         adj = int(open(f'/proc/{pid}/oom_score_adj').read())
@@ -3220,6 +3317,7 @@ def daemon_oom_protected_parent(tmp):
 
 
 @scenario
+@via_identical
 @memory_max('512M')
 def memory_runaway_capped(tmp):
     """Incident 2026-12-09: a daemon that allocates in a loop dies at the harness's MemoryMax; the harness names the
@@ -3263,6 +3361,7 @@ def memory_runaway_capped(tmp):
 
 
 @scenario
+@via_identical
 def review_b9_mirror_fsync(tmp):
     """Durability: the submodule mirrors up creates have core.fsync=reference,loose-object,pack when created (not only after a
     maintenance period: reap_interval stays at its default)."""
@@ -3295,6 +3394,7 @@ def wait_refusal(f, count, what):
 
 
 @scenario
+@via_identical
 def messages_request_line(tmp):
     """I2: a request line closed before it was complete and one longer than the limit are refused differently, with the bytes received."""
     import socket
@@ -3325,6 +3425,7 @@ def messages_request_line(tmp):
 
 
 @scenario
+@via_identical
 def auditbound_dstate_selftest(tmp):
     """slice-auditbound: tests/selftest-fsread-dstate.sh runs whole and passes on this tree, its audit
     section included (a request with the log filesystem frozen answers within one bound and status
@@ -3357,6 +3458,12 @@ if swept_dirs:
 failed = []
 leaked_total = 0
 selected = [fn for fn in scenarios if not only or fn.__name__ == only]
+skipped = []
+if via_daemon:
+    skipped = [fn.__name__ for fn in selected if getattr(fn, 'via_identical', False)]
+    for name in skipped:
+        print(f'SKIP: {name}: --via-daemon changes nothing in it (@via_identical); its direct run covers it', flush=True)
+    selected = [fn for fn in selected if not getattr(fn, 'via_identical', False)]
 for fn in selected:
     tmp = tempfile.mkdtemp(prefix='bs-', dir=TEST_ROOT)
     with open(os.path.join(tmp, '.owner'), 'w') as fh:
@@ -3373,7 +3480,12 @@ for fn in selected:
         if HARNESS_TREE is not None:
             limit_cgroup(HARNESS_TREE / 'harness')
         try:
+            via_before = (len(routed), len(daemon_starts))
             fn(tmp)
+            if via_daemon and (len(routed), len(daemon_starts)) == via_before:
+                raise AssertionError(f'--via-daemon: {fn.__name__} routed no client call and started no Pipeline server '
+                                     'as `daemon`, so this pass ran it exactly as the direct pass; route its client '
+                                     'calls through Pipeline.cli or mark it @via_identical')
         except Exception:
             traceback.print_exc()
             failed.append(fn.__name__)
@@ -3404,10 +3516,12 @@ for fn in selected:
             guard.wait()
         print(f'-- {fn.__name__}: {"FAIL" if fn.__name__ in failed else "ok"} {time.monotonic() - started:.1f}s', flush=True)
 if via_daemon:
-    print(f'via-daemon: {len(routed)} CLI calls went through the control socket', flush=True)
+    print(f'via-daemon: {len(routed)} CLI calls went through the control socket, {len(daemon_starts)} Pipeline '
+          f'servers ran as daemon, skipped={len(skipped)}', flush=True)
 print(f'leaked_mounts={leaked_total}', flush=True)
 if leaked_total:
     failed.append('leaked_mounts')
 print(f'total={len(selected)} passed={len(selected) - len(failed)} failed={len(failed)}'
+      + (f' skipped={len(skipped)}' if skipped else '')
       + ''.join(f' fail{i + 1}={name}' for i, name in enumerate(failed)))
 sys.exit(1 if failed else 0)

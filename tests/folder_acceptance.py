@@ -153,15 +153,27 @@ class Env:
                   # every folder create, "headroom - booked - E = -48336896 <= LOW").
                   "-p", "MemoryMax=32G", "-p", "MemorySwapMax=0", "-E", "GOMEMLIMIT=6GiB",
                   "-p", "ExecStartPre=+/usr/bin/install -d -m 0711 -o %s -g %s /run/%s-folders" % (SVC, SVC, SVC), *extra, os.path.join(self.bin, "bs"), "daemon", "-config", self.config)
-        self.wait_socket()
+        self.wait_ready(armed=any(kv.startswith("BUILD_SNAPSHOTTER_TEST_KILL_AT=") for kv in env))
 
-    def wait_socket(self):
-        for _ in range(200):
-            if self.root("test", "-S", RUN + "/control.sock", check_rc=False).returncode == 0:
+    def wait_ready(self, armed=False, seconds=90):
+        """Until the daemon's first start attempt succeeded: its ready step writes RUN/control.sock.pid
+        (daemon.go, the handover's pid file; RuntimeDirectory= removes it at every stop). The control
+        socket exists from the first moment and refuses every request with 75 "starting since" until
+        then, so its existence is no readiness (folder-all5: `--only kill` aborted on that 75). ARMED:
+        a kill point may end this daemon before it is ready; then its exit is the readiness. The bound
+        is above the daemon's own start deadline (30 s, daemon.go startDeadline)."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if self.root("test", "-e", RUN + "/control.sock.pid", check_rc=False).returncode == 0:
                 return
+            if self.root("systemctl", "is-active", "--quiet", self.daemon_unit, check_rc=False).returncode != 0:
+                if armed:
+                    return
+                break
             time.sleep(0.05)
-        raise SystemExit("folder_acceptance: the daemon made no control socket; journal: " +
-                         self.root("journalctl", "-u", self.daemon_unit, "-n", "30", "--no-pager", check_rc=False).stdout)
+        raise SystemExit("folder_acceptance: the daemon of %s did not become ready (no %s/control.sock.pid) within %d s; journal: %s" % (
+            self.daemon_unit, RUN, seconds,
+            self.root("journalctl", "-u", self.daemon_unit, "-n", "30", "--no-pager", check_rc=False).stdout))
 
     def stop_daemon(self):
         self.root("systemctl", "stop", self.daemon_unit, check_rc=False)
@@ -387,7 +399,7 @@ def s1(e):
     # A restart of the service does not kill the folder (its daemon is in its own unit).
     pid = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     e.root("systemctl", "restart", e.daemon_unit)
-    e.wait_socket()
+    e.wait_ready()
     time.sleep(0.5)
     pid2 = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@" + fid + ".service").stdout.strip()
     r = e.sandbox(f, "cat newfile", check_rc=False)
