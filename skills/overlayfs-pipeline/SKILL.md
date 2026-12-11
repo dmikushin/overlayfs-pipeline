@@ -160,6 +160,15 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `folder` | absent: folders take the defaults of the `folder:` section below | Bounds the project's agent folders (`max_upper_bytes`, `trash_max_bytes`, `build_dirs`, `ignored_work`, ...; see "Agent folders"). |
 | `restart` | absent: `unless-stopped` | `unless-stopped`: after a store loss the daemon restores a project that is up; `no`: it does not. |
 
+```yaml
+version: 1
+project: example                    # [a-z0-9][a-z0-9-]{0,63}
+path: /dev/shm/example/workspace     # absolute, below a configured project_paths prefix
+restart: unless-stopped             # optional: unless-stopped (default) | no
+folder:                             # optional; agent folders (folder.go)
+  lease_idle_seconds: 300           # optional: a folder lease not renewed that long is free (default 300; 0: only when its holder exits)
+```
+
 ## `git` — a checkout, imported by the service
 
 `workspace git create [--git-root DIR] NAME DIRECTORY` imports the HEAD of DIRECTORY: the client packs the
