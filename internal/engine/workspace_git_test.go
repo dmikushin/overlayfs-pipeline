@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -187,6 +188,88 @@ func TestWorkspaceGitRmAbsent(t *testing.T) {
 // as path -- and hands it to the client's `up --source DIR` on descriptor 3
 // (clientUp, project.go, run in DIRECTORY). The file is read here as it goes
 // over the control socket, and it is gone once the command returns.
+// TestWorkspaceGitCreateLeavesTheCwd: git create runs in the caller's
+// process as a library call, so it must not change the working directory
+// (ruling R5) - and it must still work when the cwd it found is gone. The
+// test moves into a directory it then removes and answers the request on a
+// stub control socket, so it sees that the command ran past the point the
+// old os.Chdir(src) reached.
+func TestWorkspaceGitCreateLeavesTheCwd(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "gits")
+	src := filepath.Join(dir, "repo")
+	for _, d := range []string{root, src} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", src}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	git("commit", "-q", "--allow-empty", "-m", "k")
+	control := filepath.Join(dir, "control.sock")
+	l, err := net.Listen("unix", control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 64<<10)
+		oob := make([]byte, 4096)
+		if _, oobn, _, _, err := conn.(*net.UnixConn).ReadMsgUnix(buf, oob); err == nil {
+			if msgs, err := unix.ParseSocketControlMessage(oob[:oobn]); err == nil {
+				for _, m := range msgs {
+					if fds, err := unix.ParseUnixRights(&m); err == nil {
+						for _, fd := range fds {
+							unix.Close(fd)
+						}
+					}
+				}
+			}
+		}
+		_, _ = conn.Write([]byte(`{"exit":0,"request":"t"}` + "\n"))
+	}()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("BUILD_SNAPSHOTTER_CONTROL", control)
+	// The cwd of this process (and of every later step of the caller): make
+	// it a directory that is removed before the command runs.
+	gone := filepath.Join(dir, "gone")
+	if err := os.MkdirAll(gone, 0700); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Readlink("/proc/self/cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Chdir(gone); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Chdir(before)
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Getwd(); err == nil {
+		t.Fatal("the removed cwd still resolves; the test cannot show what it is for")
+	}
+	if err := workspaceGitCreate(context.Background(), root, []string{"v", src}); err != nil {
+		t.Fatalf("git create from a removed cwd: %v", err)
+	}
+}
+
 func TestWorkspaceGitCreateSendsTheFile(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")

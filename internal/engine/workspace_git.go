@@ -221,17 +221,12 @@ func workspaceGitCreate(ctx context.Context, gitRoot string, args []string) erro
 		return fmt.Errorf("git create: write %s: %w", file, err)
 	}
 	defer os.Remove(file)
-	// clientUp takes HEAD of the --source repository (project.go:clientUp), so
-	// the working directory only has to be DIRECTORY, as for the script.
-	wd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	if err := os.Chdir(src); err != nil {
-		return fmt.Errorf("git create: %s: %w", src, err)
-	}
-	defer os.Chdir(wd)
-	return clientUp(ctx, []string{"-f", file, "--source", src})
+	// clientUp takes HEAD of the --source repository (project.go:clientUp).
+	// It is handed DIRECTORY with --dir; the process's working directory is
+	// not changed (ruling R5): this is a library call inside `workspace`, and
+	// a cwd it changed is one every later path of the caller would resolve
+	// in the wrong tree.
+	return clientUp(ctx, []string{"-f", file, "--source", src, "--dir", src})
 }
 
 func workspaceUsageError(format string, a ...any) error {

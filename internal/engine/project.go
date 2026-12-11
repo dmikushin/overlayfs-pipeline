@@ -790,10 +790,21 @@ func clientUp(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("up", flag.ContinueOnError)
 	file := flags.String("f", "overlayfs-pipeline.yml", "project file")
 	source := flags.String("source", "", "repository whose HEAD becomes the source of a new project, or fast-forwards an existing one")
+	// dir: the directory the project file's relative paths and the source's
+	// git commands read from. Empty is the process's working directory, which
+	// is what the `up` command of the binary gives; an in-process caller such
+	// as `workspace volume create` names it instead of changing the cwd.
+	dir := flags.String("dir", "", "directory for the project file's relative paths (default: the working directory)")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
 	}
-	data, err := os.Open(*file)
+	rel := func(p string) string {
+		if *dir == "" || filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(*dir, p)
+	}
+	data, err := os.Open(rel(*file))
 	if err != nil {
 		return fmt.Errorf("client: read project file: %w", err)
 	}
@@ -801,11 +812,11 @@ func clientUp(ctx context.Context, args []string) error {
 	if *source == "" {
 		return relay(ctx, []string{"up", "-file-fd", "3"}, data)
 	}
-	tip, err := gitOutput(*source, "rev-parse", "--verify", "HEAD^{commit}")
+	tip, err := gitOutput(rel(*source), "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return err
 	}
-	objects, modules, err := prepareStreams(*source, *source, []string{tip}, tip, "")
+	objects, modules, err := prepareStreams(rel(*source), rel(*source), []string{tip}, tip, "")
 	if err != nil {
 		return err
 	}
