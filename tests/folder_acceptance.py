@@ -335,7 +335,14 @@ def store_of(e, fid):
 
 
 def record(e, fid):
-    return json.loads(e.root("cat", os.path.join(e.svc, "state", "folders", fid + ".json")).stdout)
+    """The folder's record, its git kind's part flattened up (O1 moved base,
+    head, repo, waiting_rechain ... under "git"): the keys a reader used are
+    read from the nested object, the generic ones from the top."""
+    rec = json.loads(e.root("cat", os.path.join(e.svc, "state", "folders", fid + ".json")).stdout)
+    out = dict(rec)
+    if isinstance(rec.get("git"), dict):
+        out.update(rec["git"])
+    return out
 
 
 def unit_active(e, fid):

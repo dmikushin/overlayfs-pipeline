@@ -1874,7 +1874,7 @@ func folderMount(r *folderRecord, fov string) error {
 	// (test builds only) prints them and exits, so a test can see what every
 	// kind puts on the fork's command line without a mount.
 	if testHook("FOLDER_MOUNT_OPTIONS") != "" {
-		fmt.Fprintln(os.Stdout, folderMountOptionsWith(r, k.ClassifierOptions(r)))
+		fmt.Fprintln(os.Stderr, folderMountOptionsWith(r, k.ClassifierOptions(r)))
 		return nil
 	}
 	return unix.Exec(fov, []string{fov, "-o", folderMountOptionsWith(r, k.ClassifierOptions(r)), r.Mount}, scrubEnv(os.Environ()))
