@@ -72,6 +72,16 @@ func jobGate(cfg *Config, op string) {
 	if path == "" || gated != op {
 		return
 	}
+	// test-hooks/JOB_STUBBORN = OP: the gated job first starts a child in a
+	// session of its own that ignores SIGTERM and SIGINT, a child that does
+	// not end on them (cancelFolderJobOnSignal must SIGKILL it); its pid goes
+	// to test-hooks/JOB_STUBBORN.pid.
+	if testHookFile(cfg, "JOB_STUBBORN") == op {
+		child := sessionCommand("/bin/sh", "-c", `trap "" TERM INT; exec sleep 600`)
+		if child.Start() == nil {
+			_ = os.WriteFile(filepath.Join(filepath.Dir(cfg.path), "test-hooks", "JOB_STUBBORN.pid"), []byte(fmt.Sprintln(child.Process.Pid)), 0644)
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return

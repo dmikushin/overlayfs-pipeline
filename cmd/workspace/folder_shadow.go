@@ -179,7 +179,7 @@ func upperBytes(r *folderRecord) uint64 {
 
 // takeFolderShadow runs the shadow job (the folder's lock held) and records
 // the result; it returns the job's report.
-func takeFolderShadow(cfg *Config, r *folderRecord) (map[string]any, error) {
+func takeFolderShadow(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any, error) {
 	if r.Repo == "" {
 		return nil, fmt.Errorf("folder %s was created before S3 and has no repository of its own; no shadow", r.ID)
 	}
@@ -192,7 +192,7 @@ func takeFolderShadow(cfg *Config, r *folderRecord) (map[string]any, error) {
 		return nil, err
 	}
 	var report map[string]any
-	err = folderJob(cfg, r, &folderPending{Op: "shadow", Base: published}, &report)
+	err = folderJob(ctx, cfg, r, &folderPending{Op: "shadow", Base: published}, &report)
 	r.Pending = nil
 	if err != nil {
 		_ = saveFolder(cfg, r)
@@ -258,7 +258,7 @@ func folderShadowCommand(ctx context.Context, cfg *Config, id string, asJSON boo
 	if why := folderLostReason(r); why != "" {
 		return fmt.Errorf("folder %s: %s; the folder pass restores it from its shadow", id, why)
 	}
-	report, err := takeFolderShadow(cfg, r)
+	report, err := takeFolderShadow(ctx, cfg, r)
 	if err != nil {
 		return err
 	}
@@ -384,7 +384,7 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 		return nil, err
 	}
 	var report map[string]any
-	if err := folderJob(cfg, r, &folderPending{Op: "restore", Base: tip, OldBase: shadowBase}, &report); err != nil {
+	if err := folderJob(ctx, cfg, r, &folderPending{Op: "restore", Base: tip, OldBase: shadowBase}, &report); err != nil {
 		return nil, err
 	}
 	when := shadowTaken
@@ -527,7 +527,7 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	stamp := folderStamp(r)
 	waiting := r.Waiting != nil && stamp <= r.Waiting.Stamp
 	if (r.Shadow == nil || stamp > r.Shadow.Stamp) && !waiting {
-		if _, err := takeFolderShadow(cfg, r); err != nil {
+		if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
 			return nil, err
 		}
 		if r.Waiting != nil {
@@ -575,7 +575,7 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 	if err := stopFolderMount(cfg, r); err != nil {
 		return "", err
 	}
-	if _, err := takeFolderShadow(cfg, r); err != nil {
+	if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
 		// A refused shadow (over the cap) keeps the folder too.
 		if merr := startFolderMount(cfg, r); merr != nil {
 			err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
@@ -640,7 +640,7 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 		return err
 	}
 	killPoint("folder-remove-journaled")
-	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
+	if err := folderJob(ctx, cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
 		return err
 	}
 	killPoint("folder-remove-store-removed")
@@ -791,6 +791,7 @@ func runFolderPass(ctx context.Context, cfg *Config, self string) {
 	if files, _ := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json")); len(files) > 0 {
 		cmd := sessionCommandContext(ctx, self, "folder", "-config", cfg.path, "-op", "tick")
 		cmd.Env = scrubEnv(os.Environ())
+		roundCancel(cmd)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			logger.Warn("folder pass failed; retried next period", "error", err, "output", tail(strings.TrimSpace(string(out)), 2000))
 		}

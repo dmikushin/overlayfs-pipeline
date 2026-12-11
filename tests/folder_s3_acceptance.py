@@ -306,7 +306,7 @@ def remove_kill_tests(e):
     check("kill_remove_then_create", r.returncode == 0 and "OK" in r.stdout, r.stdout[-200:] + r.stderr[-300:])
 
 
-def joblock_tests(e):
+def joblock_tests(e, mode="joblock"):
     """A folder's jobs never overlap (task #110): a job unit outlives a SIGKILLed daemon, and the next daemon's
     recovery job of the same folder must not run beside it. Every job of a testhooks build appends its start and
     end (pid, CLOCK_MONOTONIC ns, folder, op) to the file test-hooks/JOB_TRACE names and, after its start, waits
@@ -400,6 +400,9 @@ def joblock_tests(e):
     def daemon_log(since):
         return e.root("journalctl", "-u", e.daemon_unit, "--since", since, "-o", "cat", "--no-pager", check_rc=False).stdout
 
+    if mode == "jobterm":
+        return jobterm_cases(e, locals())
+
     # -- the daemon SIGKILLed while the folder's remove job runs; the next daemon's recovery round
     fid = "jl0"
     create(e, "--name", fid)
@@ -467,6 +470,82 @@ def joblock_tests(e):
     e.root("sh", "-c", 'rm -f "$1/JOB_TRACE" "$1/JOB_GATE"', "x", hooks)
 
 
+def jobterm_cases(e, h):
+    """A folder job ends on SIGTERM within its bound (task #111), leaving its journal for the next round:
+    (t1) its unit stopped (systemctl --user stop), (t2) the daemon stopped while a request waits for the job,
+    (t3) its unit stopped while the job has a child that ignores SIGTERM. Each: the stop's duration, the job dead
+    and its lock free right after, the .remove journal left, the client's answer, then the next round finishes the
+    removal. H: joblock_tests' helpers."""
+    import subprocess
+    hooks = os.path.join(e.svc, "test-hooks")
+    bound = 5.0 + 3.0  # folderJobCancelBound + the stop's own overhead
+    def job_units(fid):
+        units = e.as_svc("systemctl", "--user", "list-units", "--plain", "--no-legend", "--all", "%s-folder-job@%s.*" % (SVC, fid)).stdout.split()
+        return [u for u in units if u.endswith(".service")]
+    def journal_state(fid):
+        return {k: e.root("test", "-e", os.path.join(e.svc, "state", "folders", fid + k), check_rc=False).returncode == 0
+                for k in (".remove", ".json")}
+    for case, fid in (("t1_unit_stopped", "jt1"), ("t2_daemon_stopped", "jt2"), ("t3_stubborn_child", "jt3")):
+        e.root("sh", "-c", 'rm -f "$1/JOB_TRACE" "$1/JOB_GATE" "$1/JOB_STUBBORN" "$1/JOB_STUBBORN.pid"', "x", hooks)
+        create(e, "--name", fid)
+        g = h["hold_gate"]()
+        h["hooks_on"]()
+        if case == "t3_stubborn_child":
+            e.as_svc("sh", "-c", 'echo remove > "$1/JOB_STUBBORN"', "x", hooks)
+        rel = h["release_bg"](fid)
+        pid = h["wait_start"](fid, 1)
+        stubborn = None
+        if case == "t3_stubborn_child":
+            for _ in range(100):
+                r = e.root("cat", os.path.join(hooks, "JOB_STUBBORN.pid"), check_rc=False)
+                if r.returncode == 0 and r.stdout.strip():
+                    stubborn = int(r.stdout)
+                    break
+                time.sleep(0.05)
+        since = e.root("date", "+%Y-%m-%d %H:%M:%S").stdout.strip()
+        t0 = time.monotonic()
+        if case == "t2_daemon_stopped":
+            what = "systemctl stop %s" % e.daemon_unit
+            e.stop_daemon()
+        else:
+            unit = job_units(fid)
+            what = "systemctl --user stop %s" % unit
+            e.as_svc("systemctl", "--user", "stop", *unit)
+        dt = time.monotonic() - t0
+        job_alive = h["alive"](pid)
+        stub_alive = stubborn is not None and h["alive"](stubborn)
+        free, why = h["lock_free"](fid)
+        js = journal_state(fid)
+        units_left = job_units(fid)
+        out, err = rel.communicate()
+        h["open_gate"](g)
+        print("jobterm %s: %s took %.2f s; job pid=%d alive=%s stubborn=%s alive=%s lock_free=%s journal=%s units_left=%s release_rc=%d release_err=%r"
+              % (case, what, dt, pid, job_alive, stubborn, stub_alive, free, js, units_left, rel.returncode, err.strip()[-400:]), flush=True)
+        check("jobterm_%s_bounded" % case, dt < bound and not job_alive and free and not stub_alive and units_left == [],
+              "stop %.2f s (bound %.1f) job_alive=%s stubborn_alive=%s lock_free=%s (%s) units_left=%s" % (dt, bound, job_alive, stub_alive, free, why, units_left))
+        check("jobterm_%s_pending" % case, js[".remove"] and rel.returncode != 0, "journal=%s release_rc=%d" % (js, rel.returncode))
+        # The ignored-SIGTERM child is an injection for cancellation only;
+        # remove the injection before recovery.
+        if case == "t3_stubborn_child":
+            e.root("rm", "-f", os.path.join(hooks, "JOB_STUBBORN"))
+        if case == "t2_daemon_stopped":
+            e.start_daemon()
+            journal = os.path.join(e.svc, "state", "folders", fid + ".remove")
+            for _ in range(600):
+                if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+                    break
+                time.sleep(0.1)
+            deferred = [l for l in h["daemon_log"](since).splitlines() if "job deferred" in l]
+            left = [k for k, v in journal_state(fid).items() if v]
+        else:
+            left = h["next_round_removes"](fid)
+            deferred = []
+        free2, why2 = h["lock_free"](fid)
+        check("jobterm_%s_recovered" % case, left == [] and free2 and deferred == [],
+              "left=%s lock_free=%s (%s) deferred=%s" % (left, free2, why2, deferred[:1]))
+    e.root("sh", "-c", 'rm -f "$1/JOB_TRACE" "$1/JOB_GATE" "$1/JOB_STUBBORN" "$1/JOB_STUBBORN.pid"', "x", hooks)
+
+
 def submodule_tests(e):
     """A published commit that moves the submodule (`up --source`), then a folder on the new tip: the folder's
     repository gets modules/sub from the whole chain (the new layer holds only sub's index and config, no HEAD), so
@@ -507,7 +586,7 @@ def main():
     a.add_argument("--fuse", required=True)
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-s3/acc")
-    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill", "joblock"))
+    a.add_argument("--only", choices=("main", "kill", "submodule", "removekill", "joblock", "jobterm"))
     a.add_argument("--keep", action="store_true")
     a.add_argument("--cap", default="8388608")
     # fa.Env.setup (S4) passes it to `bs init`; same default as folder_acceptance.py.
@@ -525,6 +604,8 @@ def main():
                 remove_kill_tests(e)
             if a.only == "joblock":
                 joblock_tests(e)
+            if a.only == "jobterm":
+                joblock_tests(e, "jobterm")
             if a.only in (None, "submodule"):
                 submodule_tests(e)
         except SystemExit as x:

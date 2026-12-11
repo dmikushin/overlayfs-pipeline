@@ -75,15 +75,15 @@ type folderAdopted struct {
 
 // adoptState is state.json, as the client wrote it.
 type adoptState struct {
-	Version    int    `json:"version"`
-	Worktree   string `json:"worktree"`
-	Base       string `json:"base"`
-	Head       string `json:"head"`
-	Branch     string `json:"branch"`
-	IndexTree  string `json:"index_tree"`
-	WorkTree   string `json:"work_tree"`
-	IndexCommt string `json:"index_commit"`
-	WorkCommit string `json:"work_commit"`
+	Version    int               `json:"version"`
+	Worktree   string            `json:"worktree"`
+	Base       string            `json:"base"`
+	Head       string            `json:"head"`
+	Branch     string            `json:"branch"`
+	IndexTree  string            `json:"index_tree"`
+	WorkTree   string            `json:"work_tree"`
+	IndexCommt string            `json:"index_commit"`
+	WorkCommit string            `json:"work_commit"`
 	Branches   map[string]string `json:"branches"`
 	Stash      []struct {
 		Oid     string `json:"oid"`
@@ -242,7 +242,9 @@ func readAdoptState(tarPath string) (*adoptState, error) {
 }
 
 func (s *adoptState) check() error {
-	bad := func(format string, a ...any) error { return usageError{fmt.Errorf("folder adopt: state.json: "+format, a...)} }
+	bad := func(format string, a ...any) error {
+		return usageError{fmt.Errorf("folder adopt: state.json: "+format, a...)}
+	}
 	if s.Version != 1 {
 		return bad("version %d, expected 1", s.Version)
 	}
@@ -460,7 +462,7 @@ func folderAdopt(ctx context.Context, cfg *Config, uid int, name, id string, sta
 	killPoint("folder-adopt-view")
 	r.Head = s.Head
 	var report map[string]any
-	if err := folderJob(cfg, r, &folderPending{Op: "adopt", Base: s.Base}, &report); err != nil {
+	if err := folderJob(ctx, cfg, r, &folderPending{Op: "adopt", Base: s.Base}, &report); err != nil {
 		return err
 	}
 	deleted := jsonStrings(report["deleted_build_outputs"])

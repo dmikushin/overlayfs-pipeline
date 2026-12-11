@@ -34,12 +34,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
@@ -191,6 +193,7 @@ func (c *Config) folderUnit(id string) string {
 func (c *Config) folderGitUnit(id string) string {
 	return c.serviceName() + "-folder-git@" + id + ".service"
 }
+
 // folderJobUnit names one job attempt of folder ID. The attempt is part of
 // the name: `systemd-run --wait --collect` returns when the unit is inactive,
 // but the user manager unloads it later, so a fixed name made the folder's
@@ -444,7 +447,7 @@ func folderCommand(ctx context.Context, args []string) (err error) {
 	case "status":
 		return folderStatus(cfg, uid, *id)
 	case "undelete":
-		return folderUndeleteCommand(cfg, uid, *id, flags.Args())
+		return folderUndeleteCommand(ctx, cfg, uid, *id, flags.Args())
 	}
 	return folderList(cfg, uid, *id, *asJSON)
 }
@@ -735,7 +738,7 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		return err
 	}
 	var report map[string]any
-	if err := folderJob(cfg, r, r.Pending, &report); err != nil {
+	if err := folderJob(ctx, cfg, r, r.Pending, &report); err != nil {
 		return err
 	}
 	if r.GenCommit != base {
@@ -779,7 +782,7 @@ func undoCreate(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *f
 	if err := stopFolderMount(cfg, r); err != nil {
 		return err
 	}
-	if err := folderJob(cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
+	if err := folderJob(ctx, cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
 		return err
 	}
 	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
@@ -861,7 +864,12 @@ func jsonStrings(v any) []string {
 // as it waits for the folder lock (cfg.folderJobWait), then answers the
 // refusal. The record's pending operation is not rewritten under the running
 // job.
-func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map[string]any) error {
+func folderJob(ctx context.Context, cfg *Config, r *folderRecord, pending *folderPending, report *map[string]any) error {
+	if ctx.Err() != nil {
+		// Stopped before the job started (a rollback or recovery step after
+		// a cancelled job): no new job; the journal stays for the next round.
+		return refusal{fmt.Errorf("folder %s: the %s job not started: cancelled: %w; the operation stays pending for the next round", r.ID, pending.Op, context.Cause(ctx))}
+	}
 	probe, err := lockFolderJobWithin(cfg, r.ID, cfg.folderJobWait)
 	if err != nil {
 		return fmt.Errorf("folder %s: %s job deferred (pending, the next round retries): a previous job of the folder still runs: %w", r.ID, pending.Op, err)
@@ -888,7 +896,44 @@ func folderJob(cfg *Config, r *folderRecord, pending *folderPending, report *map
 	cmd := userManager("systemd-run", append(args, self, "folder-job", "-config", cfg.path, "-id", r.ID)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("folder %s: the %s job (unit %s) did not start: %w", r.ID, pending.Op, unit, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	waited := false
+	select {
+	case err = <-done:
+		waited = true
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		// This process was stopped (the daemon stopping, the client gone).
+		// The job's unit is the user manager's and would outlive it, holding
+		// the folder's job lock, so it is stopped here: the job cancels
+		// within folderJobCancelBound (cancelFolderJobOnSignal), the stop
+		// returns when the unit is inactive. systemd-run may have ended
+		// first: in the daemon's cgroup it gets the same SIGTERM, and a
+		// systemd-run --wait ended by SIGTERM leaves its unit running
+		// (measured on systemd 261).
+		out, serr := hostCtl(cfg.folderCtlUnit(r.ID), "/usr/bin/systemctl", "--user", "stop", unit).CombinedOutput()
+		if !waited {
+			<-done
+		}
+		stopped := "stopped"
+		if serr != nil && !strings.Contains(string(out), "not loaded") {
+			stopped = fmt.Sprintf("not stopped: %v: %s", serr, strings.TrimSpace(string(out)))
+		}
+		return refusal{fmt.Errorf("folder %s: the %s job (unit %s) cancelled: %w; its unit %s; the operation stays pending and the next round replays it", r.ID, pending.Op, unit, context.Cause(ctx), stopped)}
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (exit.ExitCode() == 128+int(syscall.SIGTERM) || exit.ExitCode() == 128+int(syscall.SIGINT)) {
+			// The job's own exit on SIGTERM/SIGINT (its unit stopped,
+			// cancelFolderJobOnSignal): a cancellation, not a failure of
+			// the folder.
+			return refusal{fmt.Errorf("folder %s: the %s job (unit %s) cancelled by a signal (exit %d): %s; the operation stays pending and the next round replays it", r.ID, pending.Op, unit, exit.ExitCode(), strings.TrimSpace(stderr.String()))}
+		}
 		return fmt.Errorf("folder %s: the %s job (unit %s) failed: %w: %s", r.ID, pending.Op, unit, err, strings.TrimSpace(stderr.String()))
 	}
 	if report != nil {
@@ -976,7 +1021,7 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	// state (taken on the stopped upper); a lost folder has nothing to take.
 	shadow := ""
 	if r.Lost == nil && r.Repo != "" && folderLostReason(r) == "" {
-		if _, err := takeFolderShadow(cfg, r); err != nil {
+		if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
 			if merr := startFolderMount(cfg, r); merr != nil {
 				err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
 			}
@@ -1071,7 +1116,7 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		return rollBackRechain(ctx, cfg, sn, r, j, err)
 	}
 	killPoint("folder-stopped")
-	report, err := runRechainJob(cfg, r, j)
+	report, err := runRechainJob(ctx, cfg, r, j)
 	if why, _ := report["waiting"].(string); err == nil && why != "" {
 		// Ruling F8: the rechain needs objects the service does not have.
 		// Nothing changed in the upper (the job stopped before its plan):
@@ -1156,9 +1201,9 @@ func loadJournal(cfg *Config, id string) (*folderJournal, error) {
 	return &j, nil
 }
 
-func runRechainJob(cfg *Config, r *folderRecord, j *folderJournal) (map[string]any, error) {
+func runRechainJob(ctx context.Context, cfg *Config, r *folderRecord, j *folderJournal) (map[string]any, error) {
 	var report map[string]any
-	err := folderJob(cfg, r, &folderPending{Op: "rechain", Base: j.Base, OldBase: j.OldBase, NewLowers: j.Lowers}, &report)
+	err := folderJob(ctx, cfg, r, &folderPending{Op: "rechain", Base: j.Base, OldBase: j.OldBase, NewLowers: j.Lowers}, &report)
 	return report, err
 }
 
@@ -1196,7 +1241,7 @@ func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r
 // rollBackRechain undoes a rechain whose plan does not exist: the upper is
 // untouched, so the folder comes back on its old chain.
 func rollBackRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, j *folderJournal, cause error) error {
-	if err := folderJob(cfg, r, &folderPending{Op: "settle"}, nil); err != nil {
+	if err := folderJob(ctx, cfg, r, &folderPending{Op: "settle"}, nil); err != nil {
 		return fmt.Errorf("%w; rolling back: %v", cause, err)
 	}
 	if err := sn.Remove(ctx, j.View); err != nil && !errdefs.IsNotFound(err) {
@@ -1320,7 +1365,7 @@ func recoverOne(ctx context.Context, cfg *Config, id string) error {
 		if err := stopFolderMount(cfg, r); err != nil {
 			return err
 		}
-		report, err := runRechainJob(cfg, r, j)
+		report, err := runRechainJob(ctx, cfg, r, j)
 		if err != nil {
 			return err
 		}
@@ -1333,6 +1378,17 @@ func recoverOne(ctx context.Context, cfg *Config, id string) error {
 	}
 	logger.Info("folder rechain recovered: rolled back", "folder", id, "base", j.Base)
 	return nil
+}
+
+// roundCancel: a round (`folder -op recover|tick`) cancelled with the
+// daemon gets SIGTERM, not exec.CommandContext's SIGKILL, so it stops the job
+// unit it waits for (folderJob) instead of leaving it running past the
+// daemon with the folder's job lock held (task #111: the next daemon's rounds
+// deferred those folders). SIGKILL only after the job's own bound and the
+// stop's.
+func roundCancel(cmd *exec.Cmd) {
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = folderJobCancelBound + 10*time.Second
 }
 
 func fileExists(path string) bool {
@@ -1354,7 +1410,9 @@ func recoverFolders(ctx context.Context, cfg *Config) {
 	if err != nil {
 		return
 	}
-	out, err := sessionCommandContext(ctx, self, "folder", "-config", cfg.path, "-op", "recover").CombinedOutput()
+	cmd := sessionCommandContext(ctx, self, "folder", "-config", cfg.path, "-op", "recover")
+	roundCancel(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		logger.Warn("folder recovery failed; retried next pass", "error", err, "output", strings.TrimSpace(string(out)))
 	}
@@ -1482,6 +1540,7 @@ func folderUnitCommand(command string, args []string) error {
 		return err
 	}
 	if command == "folder-job" {
+		cancelFolderJobOnSignal(cfg, *id)
 		// Before the record is read: a job that waited out another reads
 		// the record that job left. Held until this process ends.
 		lock, err := lockFolderJobWithin(cfg, *id, 0)
@@ -1546,6 +1605,144 @@ func folderUnitCommand(command string, args []string) error {
 		return folderRemove(r)
 	}
 	return fmt.Errorf("folder-job: unknown operation %q", r.Pending.Op)
+}
+
+// The bound of a cancelled folder job (cancelFolderJobOnSignal): its
+// children get folderJobGrace to end on SIGTERM, then SIGKILL and
+// folderJobKillWait to be gone; the job exits after at most their sum.
+const (
+	folderJobGrace       = 3 * time.Second
+	folderJobKillWait    = 2 * time.Second
+	folderJobCancelBound = folderJobGrace + folderJobKillWait
+)
+
+// cancelFolderJobOnSignal makes SIGTERM (its unit stopped: the daemon's
+// request or round cancelled it, an operator's systemctl stop) and SIGINT
+// (an operator's Ctrl-C on a foreground folder-job) end the folder job of
+// folder ID within folderJobCancelBound. main's signal.NotifyContext catches
+// both signals, and the job's path never read that context, so before this a
+// stop of the unit waited out its TimeoutStopSec (90 s) for the SIGKILL
+// (task #111).
+//
+// The job is not wound down: its main goroutine is left where the signal
+// found it and the process exits, so the journal and the record are left
+// exactly as a SIGKILL at that moment leaves them, and the next round's replay
+// (folderRecover, the tick) finishes or undoes the operation as after a kill.
+// Before the exit the job's children (the fork's mount daemons, git, the
+// rechain and adopt scripts) are ended: SIGTERM, folderJobGrace, SIGKILL,
+// folderJobKillWait. The job's process exits with 128+signal, which folderJob
+// reports as a cancellation; the exit releases the job lock (a flock of this
+// process only, O_CLOEXEC). A child still there after the SIGKILL (in
+// uninterruptible sleep, e.g. on a hung FUSE mount) is named on stderr and
+// left; it dies when its I/O returns, as after a SIGKILL of the whole unit,
+// and its unit stays deactivating until then.
+func cancelFolderJobOnSignal(cfg *Config, id string) {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		sig := (<-signals).(syscall.Signal)
+		left := endFolderJobChildren(cfg, id)
+		if len(left) > 0 {
+			fmt.Fprintf(os.Stderr, "folder-job %s: cancelled by %s; children still alive after SIGKILL (left to the kernel): %v\n", id, unix.SignalName(sig), left)
+		} else {
+			fmt.Fprintf(os.Stderr, "folder-job %s: cancelled by %s\n", id, unix.SignalName(sig))
+		}
+		os.Exit(128 + int(sig))
+	}()
+}
+
+// endFolderJobChildren ends every other process of the job: SIGTERM, up to
+// folderJobGrace for them to go, SIGKILL, up to folderJobKillWait. Each poll
+// lists the processes again, so a child the job's main goroutine starts
+// meanwhile is signalled too. Returns the pids still alive at the end.
+func endFolderJobChildren(cfg *Config, id string) []int {
+	sig := syscall.SIGTERM
+	deadline := time.Now().Add(folderJobGrace)
+	for {
+		pids := folderJobChildren(cfg, id)
+		if len(pids) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if sig == syscall.SIGKILL {
+				return pids
+			}
+			sig, deadline = syscall.SIGKILL, time.Now().Add(folderJobKillWait)
+		}
+		for _, pid := range pids {
+			_ = syscall.Kill(pid, sig)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// folderJobChildren lists the job's other processes: in its own unit (the
+// cgroup <service>-folder-job@<id>.<attempt>.service) every process of that
+// cgroup, which includes the fork's daemons that detached from the job;
+// elsewhere (a folder-job run by hand) this process's descendants by parent
+// pid, so a foreground run never signals its terminal's session.
+func folderJobChildren(cfg *Config, id string) []int {
+	self := os.Getpid()
+	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		path := strings.TrimSpace(strings.TrimPrefix(string(data), "0::"))
+		unit := filepath.Base(path)
+		if strings.HasPrefix(unit, cfg.serviceName()+"-folder-job@"+id+".") && strings.HasSuffix(unit, ".service") {
+			procs, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", path, "cgroup.procs"))
+			if err == nil {
+				var pids []int
+				for _, f := range strings.Fields(string(procs)) {
+					if pid, err := strconv.Atoi(f); err == nil && pid != self {
+						pids = append(pids, pid)
+					}
+				}
+				return pids
+			}
+		}
+	}
+	parent := map[int]int{}
+	entries, _ := os.ReadDir("/proc")
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		stat, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// pid (comm) state ppid ...: comm may hold spaces and parentheses.
+		i := bytes.LastIndexByte(stat, ')')
+		if i < 0 {
+			continue
+		}
+		f := strings.Fields(string(stat[i+1:]))
+		if len(f) < 2 || f[0] == "Z" {
+			continue
+		}
+		if ppid, err := strconv.Atoi(f[1]); err == nil {
+			parent[pid] = ppid
+		}
+	}
+	var pids []int
+	for pid := range parent {
+		for p := parent[pid]; p > 1; p = parent[p] {
+			if p == self {
+				pids = append(pids, pid)
+				break
+			}
+		}
+	}
+	return pids
+}
+
+// zombie: PID has exited and waits to be reaped (it holds nothing).
+func zombie(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true // gone
+	}
+	i := bytes.LastIndexByte(stat, ')')
+	return i >= 0 && len(stat) > i+2 && stat[i+2] == 'Z'
 }
 
 // emptyDir removes everything below DIR. The fork at 0b11d53a8dab leaves

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 )
@@ -122,5 +123,30 @@ func TestMergeLayerDir(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(d, "out2")); !os.IsNotExist(err) {
 		t.Errorf("modules under a replaced .git kept: %v", err)
+	}
+}
+
+// TestFolderJobEndsStubbornChild: outside a job unit (a folder-job run by
+// hand) the cancelled job's children are its descendants by parent pid; a
+// child in a session of its own that ignores SIGTERM is SIGKILLed after
+// folderJobGrace, and nothing is left within folderJobCancelBound.
+func TestFolderJobEndsStubbornChild(t *testing.T) {
+	cfg := &Config{Control: "/run/test-svc/control.sock"}
+	child := sessionCommand("/bin/sh", "-c", `trap "" TERM INT; exec sleep 600`)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = child.Wait(); close(done) }()
+	time.Sleep(100 * time.Millisecond) // the trap is set before the signal
+	if !slices.Contains(folderJobChildren(cfg, "w1"), child.Process.Pid) {
+		t.Fatalf("child %d not among the job's children %v", child.Process.Pid, folderJobChildren(cfg, "w1"))
+	}
+	start := time.Now()
+	left := endFolderJobChildren(cfg, "w1")
+	took := time.Since(start)
+	<-done
+	if left != nil || took < folderJobGrace || took > folderJobCancelBound {
+		t.Fatalf("left=%v took=%v: want none left, SIGKILL after the grace %v, within %v", left, took, folderJobGrace, folderJobCancelBound)
 	}
 }

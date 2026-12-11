@@ -533,7 +533,7 @@ func stampAfter(a, b string) bool {
 // kept version of each PATH (every path in the trash when none is given)
 // that the folder does not show now. The tree's mount is stopped, the job
 // writes into the upper, and the mount is started again.
-func folderUndeleteCommand(cfg *Config, uid int, id string, paths []string) error {
+func folderUndeleteCommand(ctx context.Context, cfg *Config, uid int, id string, paths []string) error {
 	if err := folderPaths(paths); err != nil {
 		return usageError{fmt.Errorf("folder undelete: %w", err)}
 	}
@@ -555,7 +555,7 @@ func folderUndeleteCommand(cfg *Config, uid int, id string, paths []string) erro
 		return fmt.Errorf("folder %s: stop unit %s: %w: %s", r.ID, unit, err, strings.TrimSpace(string(out)))
 	}
 	var report map[string]any
-	jobErr := folderJob(cfg, r, &folderPending{Op: "undelete", Paths: paths}, &report)
+	jobErr := folderJob(ctx, cfg, r, &folderPending{Op: "undelete", Paths: paths}, &report)
 	r.Pending = nil
 	if err := saveFolder(cfg, r); err != nil {
 		return err
