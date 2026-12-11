@@ -705,6 +705,11 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 			open <- opened{err: fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)}
 			return
 		}
+		if d, _ := strconv.Atoi(testHookFile(cfg, "STORE_OPEN_DELAY_SECONDS")); d > 0 {
+			// Test hook: a slow store open (a large store after an unclean reset).
+			logger.Info("test hook: store open delayed", "seconds", d)
+			time.Sleep(time.Duration(d) * time.Second)
+		}
 		sn := backend{upstream, cfg.Root}
 		// Reclaim directories orphaned before this server started.
 		if err := sn.Cleanup(context.WithoutCancel(ctx)); err != nil {

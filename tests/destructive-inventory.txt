@@ -66,7 +66,6 @@ volume_source.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
 volume_source.go:createVolumeSourceRepository	rename,rmtree	journal
 volume_source.go:down	unlink	journal
 volume_source.go:releaseProjectSnapshots	gc	journal
-volume_source.go:testMark	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
 volume_source.go:testPause	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
 volume_source.go:up	unlink	journal
 daemon.go:daemon	overwrite,unlink	journal
