@@ -1,0 +1,539 @@
+package main
+
+// S3 of the Workspace port (W1 workspace-spec): `up` reads the container file,
+// validates the native document with `bwrap --check`, and only then reserves the
+// record, the folders and the unit; the bridge binds the folders at their
+// targets and runs the sandbox. The bwrap of the tests is a script, the daemon
+// is the S1 fixture's stub, and the unit is the fixture's systemctl: nothing
+// here needs a user manager, a service or a real sandbox.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// ------------------------------------------------------------------ fixtures
+
+// upFixture is one test's container file, a bwrap script, and the paths the
+// script leaves its evidence in.
+type upFixture struct {
+	*workspaceFixture
+	dir     string
+	bwrap   string
+	checked string // what the bwrap script's --check runs were given
+	runs    string // what the bwrap script's runs were given
+}
+
+func newUpFixture(t *testing.T) *upFixture {
+	t.Helper()
+	f := &upFixture{workspaceFixture: newWorkspaceFixture(t)}
+	f.dir = t.TempDir()
+	f.bwrap = filepath.Join(f.dir, "bwrap")
+	f.checked = filepath.Join(f.dir, "checked.log")
+	f.runs = filepath.Join(f.dir, "runs.log")
+	return f
+}
+
+// installBwrap writes the bwrap script: it records `--check FILE` (with the
+// document's text) and every run, and exits with CHECK_EXIT or RUN_EXIT.
+func (f *upFixture) installBwrap(checkExit, runExit int) {
+	f.t.Helper()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1" in
+--check)
+  echo "--check $2" >> %q
+  cat "$2" >> %q
+  echo >> %q
+  exit %d
+  ;;
+*)
+  echo "run $1" >> %q
+  exit %d
+  ;;
+esac
+`, f.checked, f.checked, f.checked, checkExit, f.runs, runExit)
+	if err := os.WriteFile(f.bwrap, []byte(script), 0700); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// installUnit replaces systemd-run for one test: it records its argv and
+// leaves the unit in STATE (the fixture's systemctl reports it; 4242 is its
+// main pid for anything but inactive).
+func (f *upFixture) installUnit(t *testing.T, state string) *[]string {
+	t.Helper()
+	var argv []string
+	old := workspaceRunUnit
+	workspaceRunUnit = func(ctx context.Context, unit string, env, args []string) (string, int, error) {
+		// The real argv carries the unit as --unit=NAME and the environment
+		// as -E pairs; only their content is compared here.
+		argv = append([]string{}, append(append(append([]string{}, env...), "--unit="+unit), args...)...)
+		if err := os.WriteFile(filepath.Join(f.home, "bin", "systemctl.units"),
+			[]byte(unit+" "+state+"\n"), 0644); err != nil {
+			return "", 0, err
+		}
+		return "", 0, nil
+	}
+	t.Cleanup(func() { workspaceRunUnit = old })
+	return &argv
+}
+
+// writeContainer writes FILE and returns its path.
+func (f *upFixture) writeContainer(t *testing.T, text string) string {
+	t.Helper()
+	path := filepath.Join(f.dir, "c1.yml")
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const upContainer = `options:
+  - ro-bind: [/usr, /usr]
+  - chdir: [/work]
+volumes:
+  - name: p
+    target: /work
+command: [/bin/true]
+`
+
+// fakeBridge plays the unit's bridge for the handshake: a blocking open of the
+// fifo (it appears once up has made it), a blocking read of the go-ahead, then
+// READY. The read end stays open until the go-ahead has been read, so up's
+// non-blocking open of the write end finds a reader.
+func (f *upFixture) fakeBridge(t *testing.T, name string) {
+	t.Helper()
+	run, err := workspaceRuntimeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(run, name+".go")
+	ready := filepath.Join(run, name+".ready")
+	go func() {
+		for i := 0; i < 4000; i++ {
+			fd, err := unix.Open(fifo, unix.O_RDONLY, 0)
+			if err != nil {
+				time.Sleep(2 * time.Millisecond)
+				continue
+			}
+			defer unix.Close(fd)
+			buf := make([]byte, 16)
+			n, _ := unix.Read(fd, buf)
+			if n > 0 && strings.HasPrefix(string(buf[:n]), "go\n") {
+				os.WriteFile(ready, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600)
+			}
+			return
+		}
+	}()
+}
+
+// ------------------------------------------------------------------ stub daemon
+
+// daemonStub answers the folder requests up and the bridge send, in the
+// daemon's framing, and records each request's argv.
+type daemonStub struct {
+	t       *testing.T
+	replies map[string]string // a reply per request line, matched by "-op X"
+	log     []string
+}
+
+func (d *daemonStub) start(t *testing.T) {
+	t.Helper()
+	d.t, d.replies = t, map[string]string{}
+	dir := t.TempDir()
+	control := filepath.Join(dir, "control.sock")
+	l, err := net.Listen("unix", control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			d.serve(conn.(*net.UnixConn))
+			conn.Close()
+		}
+	}()
+	t.Setenv(controlEnv, control)
+}
+
+// want sets the reply for the requests whose argv contains ALL of the given
+// words.
+func (d *daemonStub) want(words []string, reply string) {
+	d.replies[strings.Join(words, " ")] = reply
+}
+
+func (d *daemonStub) serve(conn *net.UnixConn) {
+	data := make([]byte, 64<<10)
+	oob := make([]byte, unix.CmsgSpace(4*4))
+	n, oobn, _, _, err := conn.ReadMsgUnix(data, oob)
+	if err != nil {
+		return
+	}
+	var req struct{ Argv []string }
+	if err := json.Unmarshal(data[:n], &req); err != nil {
+		return
+	}
+	line := strings.Join(req.Argv, " ")
+	d.log = append(d.log, line)
+	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+	if err != nil || len(msgs) != 1 {
+		return
+	}
+	rights, err := unix.ParseUnixRights(&msgs[0])
+	if err != nil || len(rights) < 3 {
+		return
+	}
+	reply := ""
+	for words, r := range d.replies {
+		ok := true
+		for _, w := range strings.Fields(words) {
+			if !strings.Contains(line, w) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			reply = r
+		}
+	}
+	if reply != "" {
+		unix.Write(rights[1], []byte(reply+"\n"))
+	}
+	for _, fd := range rights {
+		unix.Close(fd)
+	}
+	fmt.Fprintf(conn, "{\"exit\":0}\n")
+}
+
+func (d *daemonStub) calls() []string { return d.log }
+
+// ------------------------------------------------------------------ tests
+
+func TestWorkspaceContainerParsing(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	native, attachments, caches, err := loadWorkspaceContainer(write("ok.yml", upContainer+`caches:
+  - name: redis
+    target: /run/redis.sock
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attachments) != 1 || attachments[0].Volume != "p" || attachments[0].Target != "/work" {
+		t.Fatalf("attachments %+v", attachments)
+	}
+	if len(caches) != 1 || caches[0].Cache != "redis" || caches[0].Target != "/run/redis.sock" {
+		t.Fatalf("caches %+v", caches)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(native, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := doc["volumes"]; has {
+		t.Fatal("the native document still carries volumes")
+	}
+	if _, has := doc["caches"]; has {
+		t.Fatal("the native document still carries caches")
+	}
+	opts := doc["options"].([]any)
+	if len(opts) != 2 || opts[0].(map[string]any)["ro-bind"] == nil || opts[1].(map[string]any)["chdir"] == nil {
+		t.Fatalf("options lost their order or their text: %v", opts)
+	}
+	if cmd := doc["command"].([]any); len(cmd) != 1 || cmd[0] != "/bin/true" {
+		t.Fatalf("command %v", cmd)
+	}
+
+	for _, c := range []struct{ name, text, want string }{
+		{"notmap.yml", "- a\n- b\n", "container YAML must be a mapping"},
+		{"anchor.yml", "options: &a [proc: [/proc]]\ncommand: [/bin/true]\n", "aliases, anchors and explicit tags"},
+		{"tag.yml", "command: [!!str /bin/true]\n", "aliases, anchors and explicit tags"},
+		{"dup.yml", "command: [/bin/true]\ncommand: [/bin/false]\n", "invalid or duplicate mapping key"},
+		{"badname.yml", "volumes: [{name: P, target: /a}]\ncommand: [/bin/true]\n", "invalid or repeated volume name"},
+		{"rep.yml", "volumes: [{name: p, target: /a}, {name: p, target: /b}]\ncommand: [/bin/true]\n", "invalid or repeated volume name"},
+		{"rel.yml", "volumes: [{name: p, target: a}]\ncommand: [/bin/true]\n", "canonical absolute path"},
+		{"root.yml", "volumes: [{name: p, target: /}]\ncommand: [/bin/true]\n", "canonical absolute path"},
+		{"dot.yml", "volumes: [{name: p, target: /a/./b}]\ncommand: [/bin/true]\n", "canonical absolute path"},
+		{"keys.yml", "volumes: [{name: p, target: /a, extra: x}]\ncommand: [/bin/true]\n", "exactly name and target"},
+		{"overlap.yml", "volumes: [{name: p, target: /a}]\ncaches: [{name: redis, target: /a/b}]\ncommand: [/bin/true]\n", "overlapping mount target"},
+		{"notlist.yml", "volumes: x\ncommand: [/bin/true]\n", "volumes must be a list"},
+	} {
+		_, _, _, err := loadWorkspaceContainer(write(c.name, c.text))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
+// TestWorkspaceUpChecksBeforeReserving: a native document bwrap refuses is
+// refused before the record exists, before any folder is asked for and before
+// the unit starts.
+func TestWorkspaceUpChecksBeforeReserving(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	f.installBwrap(1, 0)
+	var unitArgv []string
+	f.installUnit(t, "active")
+	stub := &daemonStub{}
+	stub.start(t)
+
+	file := f.writeContainer(t, upContainer)
+	err := workspaceUp(context.Background(), workspaceUpOptions{file: file, name: "c1", bwrap: f.bwrap})
+	if err == nil || !strings.Contains(err.Error(), "native configuration is refused") {
+		t.Fatalf("up: %v, want the native refusal", err)
+	}
+	if rec, _ := loadWorkspaceRecord("c1"); rec != nil {
+		t.Fatalf("a record was written for a refused document: %+v", rec)
+	}
+	if len(stub.calls()) != 0 {
+		t.Fatalf("the daemon was asked %v before the native check passed", stub.calls())
+	}
+	if len(unitArgv) != 0 {
+		t.Fatalf("a unit was started for a refused document: %v", unitArgv)
+	}
+	// The check saw the document with the Workspace keys taken out.
+	checked, err := os.ReadFile(f.checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(checked), "volumes") || strings.Contains(string(checked), "/work\n") {
+		t.Fatalf("bwrap --check was given the Workspace keys:\n%s", checked)
+	}
+	if !strings.Contains(string(checked), "chdir") {
+		t.Fatalf("bwrap --check was not given the native document:\n%s", checked)
+	}
+}
+
+// TestWorkspaceUpReservesAndStarts: the record, the folder and the lease are
+// made, the unit is started with the bridge, and up returns once the bridge
+// reports READY.
+func TestWorkspaceUpReservesAndStarts(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	f.installBwrap(0, 0)
+	unitArgv := f.installUnit(t, "active")
+	// The manager knows the unit as inactive before up starts it.
+	if err := os.WriteFile(filepath.Join(f.home, "bin", "systemctl.units"),
+		[]byte("overlayfs-workspace-c1.service inactive\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stub := &daemonStub{}
+	stub.start(t)
+	stub.want([]string{"-op", "ls"}, `{"folders":[]}`)
+	stub.want([]string{"-op", "create"}, `{"id":"x"}`)
+	stub.want([]string{"-op", "lease"}, `{"lease":{"idle_seconds":0}}`)
+	f.fakeBridge(t, "c1")
+
+	file := f.writeContainer(t, upContainer)
+	out, err := captureStdout(func() error {
+		return workspaceUp(context.Background(), workspaceUpOptions{file: file, name: "c1", bwrap: f.bwrap})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "container c1 is up (unit overlayfs-workspace-c1.service)") {
+		t.Fatalf("up printed %q", out)
+	}
+	rec, err := loadWorkspaceRecord("c1")
+	if err != nil || rec == nil {
+		t.Fatalf("record: %v %v", rec, err)
+	}
+	want := workspaceFolderID(os.Getuid(), "c1", "p")
+	if len(rec.Attachments) != 1 || rec.Attachments[0].Folder != want || rec.Attachments[0].Target != "/work" {
+		t.Fatalf("record attachments %+v, want folder %s", rec.Attachments, want)
+	}
+	var calls []string
+	for _, c := range stub.calls() {
+		calls = append(calls, c)
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{
+		"-op create -project p -id " + want,
+		"-op lease -id " + want + " -pid 4242 -label workspace:c1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("the daemon was not asked %q; it was asked:\n%s", want, joined)
+		}
+	}
+	if len(*unitArgv) == 0 || !strings.Contains(strings.Join(*unitArgv, " "), "--unit=overlayfs-workspace-c1.service") {
+		t.Fatalf("systemd-run was given %v", *unitArgv)
+	}
+	if !strings.Contains(strings.Join(*unitArgv, " "), "bridge --up-pid ") ||
+		!strings.Contains(strings.Join(*unitArgv, " "), "--bwrap "+f.bwrap) {
+		t.Fatalf("systemd-run was not given the bridge: %v", *unitArgv)
+	}
+}
+
+// TestWorkspaceUpUnwinds: a unit that dies right after its start leaves no
+// record, no lease and no folder this attempt created.
+func TestWorkspaceUpUnwinds(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	f.installBwrap(0, 0)
+	f.installUnit(t, "failed") // what systemd-run leaves behind when the bridge exits at once
+	if err := os.WriteFile(filepath.Join(f.home, "bin", "systemctl.units"),
+		[]byte("overlayfs-workspace-c1.service inactive\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stub := &daemonStub{}
+	stub.start(t)
+	stub.want([]string{"-op", "ls"}, `{"folders":[]}`)
+	stub.want([]string{"-op", "create"}, `{"id":"x"}`)
+	stub.want([]string{"-op", "lease"}, `{"lease":{"idle_seconds":0}}`)
+
+	file := f.writeContainer(t, upContainer)
+	err := workspaceUp(context.Background(), workspaceUpOptions{file: file, name: "c1", bwrap: f.bwrap})
+	if err == nil || !strings.Contains(err.Error(), "failed to start") {
+		t.Fatalf("up: %v, want a start failure", err)
+	}
+	if rec, _ := loadWorkspaceRecord("c1"); rec != nil {
+		t.Fatalf("a failed start left a record: %+v", rec)
+	}
+	joined := strings.Join(stub.calls(), "\n")
+	if !strings.Contains(joined, "-op release -id "+workspaceFolderID(os.Getuid(), "c1", "p")) {
+		t.Fatalf("the folder this attempt created was not released:\n%s", joined)
+	}
+	// The lease was taken on the unit's main process before the start was
+	// reported and is dropped by the unwind.
+	if !strings.Contains(joined, "-op unlease -id "+workspaceFolderID(os.Getuid(), "c1", "p")+" -pid "+fmt.Sprint(os.Getpid())) {
+		t.Fatalf("the lease this attempt took was not dropped:\n%s", joined)
+	}
+}
+
+// TestWorkspaceRunDocument: the native document plus the Workspace mounts: each
+// folder bound at its target, the worktree's repository and objects, the cache
+// socket read-only.
+func TestWorkspaceRunDocument(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	fa := workspaceFolderID(os.Getuid(), "c1", "a")
+	fb := workspaceFolderID(os.Getuid(), "c1", "b")
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[
+	  {"id":%q,"mount":"/mnt/a","lease":{"pid":%d,"live":true}},
+	  {"id":%q,"mount":"/mnt/b","lease":{"pid":%d,"live":true},
+	   "repo":"/srv/store/c1","repo_mount":"/srv/store","git_store":{"source":"/srv/canon","target":"/git-store"}}]}`,
+		fa, os.Getpid(), fb, os.Getpid()))
+
+	rec := &workspaceRecord{
+		Name:   "c1",
+		UID:    os.Getuid(),
+		Unit:   workspaceUnit("c1"),
+		Native: json.RawMessage(`{"options":[{"proc":["/proc"]},{"chdir":["/b/pick"]}],"command":["/bin/true"]}`),
+		Attachments: []workspaceAttachment{
+			{Volume: "a", Target: "/a", Folder: fa},
+			{Volume: "b", Target: "/b", Folder: fb},
+		},
+		Caches: []workspaceCache{},
+	}
+	doc, err := workspaceRunDocument(context.Background(), rec, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(doc, &out); err != nil {
+		t.Fatal(err)
+	}
+	opts := out["options"].([]any)
+	last := func() map[string]any { return opts[len(opts)-1].(map[string]any) }
+	// The worktree that owns the chdir (/b/pick) is volume b: its repository
+	// and objects come last, after the two folder binds.
+	if len(opts) != 6 {
+		t.Fatalf("options %v", opts)
+	}
+	if got := opts[0].(map[string]any); got["proc"] == nil {
+		t.Fatalf("the native options are not first: %v", opts)
+	}
+	if got := opts[2].(map[string]any)["bind"].([]any); got[0] != "/mnt/a" || got[1] != "/a" {
+		t.Fatalf("folder a bind %v", got)
+	}
+	if got := opts[3].(map[string]any)["bind"].([]any); got[0] != "/mnt/b" || got[1] != "/b" {
+		t.Fatalf("folder b bind %v", got)
+	}
+	if got := opts[4].(map[string]any)["bind"].([]any); got[0] != "/srv/store" || got[1] != "/srv/store/c1" {
+		t.Fatalf("repository bind %v", got)
+	}
+	if got := last()["ro-bind"]; got == nil {
+		t.Fatalf("no objects ro-bind: %v", opts)
+	} else if args := got.([]any); args[0] != "/srv/canon/objects" || args[1] != "/git-store/objects" {
+		t.Fatalf("objects ro-bind %v", args)
+	}
+}
+
+// TestWorkspaceRunDocumentNeedsTheLease: a folder not leased by this bridge is
+// refused before anything runs.
+func TestWorkspaceRunDocumentNeedsTheLease(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	fid := workspaceFolderID(os.Getuid(), "c1", "a")
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"mount":"/mnt/a","lease":{"pid":1,"live":false}}]}`, fid))
+	rec := &workspaceRecord{Name: "c1", UID: os.Getuid(), Native: json.RawMessage(`{"command":["/bin/true"]}`),
+		Attachments: []workspaceAttachment{{Volume: "a", Target: "/a", Folder: fid}}}
+	if _, err := workspaceRunDocument(context.Background(), rec, "c1"); err == nil || !strings.Contains(err.Error(), "is not leased by this bridge") {
+		t.Fatalf("run document without the lease: %v", err)
+	}
+}
+
+// TestWorkspaceRunSandbox: bwrap runs with the run document and the ready file
+// names this process; the exit status is the sandbox's.
+func TestWorkspaceRunSandbox(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	dir, err := workspaceRuntimeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(dir, "c1.ready")
+	for _, c := range []struct{ exit, want int }{{0, 0}, {3, 3}} {
+		f.installBwrap(0, c.exit)
+		os.Remove(ready)
+		err := workspaceRunSandbox(context.Background(), f.bwrap, filepath.Join(dir, "c1.yml"), ready)
+		code, ok := err.(exitStatus)
+		if !ok || int(code) != c.want {
+			t.Fatalf("exit %d: %v (want exitStatus %d)", c.exit, err, c.want)
+		}
+		pid, rerr := os.ReadFile(ready)
+		if rerr != nil || strings.TrimSpace(string(pid)) != fmt.Sprint(os.Getpid()) {
+			t.Fatalf("ready file %q: %v", pid, rerr)
+		}
+		if runs, _ := os.ReadFile(f.runs); !strings.Contains(string(runs), "run "+filepath.Join(dir, "c1.yml")) {
+			t.Fatalf("bwrap was not given the run document: %s", runs)
+		}
+	}
+}
+
+// TestWorkspaceUpArgs: -f and --name are required, nothing else is accepted.
+func TestWorkspaceUpArgs(t *testing.T) {
+	for _, args := range [][]string{{}, {"-f", "x.yml"}, {"--name", "c1"}, {"-f", "x.yml", "--name", "c1", "extra"}} {
+		if err := workspaceUpArgs(context.Background(), args); err == nil {
+			t.Fatalf("workspace up %v was accepted", args)
+		}
+	}
+	// Both spellings of every flag parse; the file is read only after that.
+	err := workspaceUpArgs(context.Background(), []string{"-f", "/nonexistent/c.yml", "--name", "c1", "--bwrap", "/nonexistent/bwrap"})
+	if err == nil || !strings.Contains(err.Error(), "cannot read container YAML") {
+		t.Fatalf("flag parsing: %v, want the file to be the first failure", err)
+	}
+}
