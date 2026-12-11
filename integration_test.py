@@ -2340,7 +2340,9 @@ def b6_lifecycle_table(tmp):
     life_tmp.mkdir()
     tree = release_dir(life_tmp).parent
     if not (tree / 'bs').exists():
-        (tree / 'bs').symlink_to(binary.name)
+        # Absolute: the release tree holds workspaced and workspace, not bs, so a target of
+        # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
+        (tree / 'bs').symlink_to(binary)
     root = os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-b6')
     lives = (('folder life', 'folder_acceptance.py', ['--only', 'b6life', '--idle-reap-hours', '0.005', '--root', root]),)
     for what, script, args in lives:
@@ -2723,7 +2725,9 @@ def folder_rechain_kill_points(tmp):
     assert fuse and bwrap, 'folder_rechain_kill_points needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
     tree = release_dir(tmp).parent
     if not (tree / 'bs').exists():
-        (tree / 'bs').symlink_to(binary.name)
+        # Absolute: the release tree holds workspaced and workspace, not bs, so a target of
+        # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
+        (tree / 'bs').symlink_to(binary)
     r = subprocess.run([sys.executable, str(HERE / 'tests/folder_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
                         '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it')], capture_output=True, text=True)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
@@ -2744,7 +2748,9 @@ def folder_create_kill_points(tmp):
     assert fuse and bwrap, 'folder_create_kill_points needs $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
     tree = release_dir(tmp).parent
     if not (tree / 'bs').exists():
-        (tree / 'bs').symlink_to(binary.name)
+        # Absolute: the release tree holds workspaced and workspace, not bs, so a target of
+        # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
+        (tree / 'bs').symlink_to(binary)
     r = subprocess.run([sys.executable, str(HERE / 'tests/folder_s3_acceptance.py'), '--tree', str(tree), '--fuse', fuse,
                         '--bwrap', bwrap, '--only', 'kill', '--root', os.environ.get('FOLDER_ROOT', '/dev/shm/slice-folder/acc-it-create')], capture_output=True, text=True)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}
@@ -2760,7 +2766,9 @@ def folder_kill_driver(tmp, family, points, script, only, prefix, root):
     assert fuse and bwrap, f'{family} kill points need $FOLDER_FUSE (the fork binary) and $FOLDER_BWRAP (bwrap.so, libbwrap.so.0)'
     tree = release_dir(tmp).parent
     if not (tree / 'bs').exists():
-        (tree / 'bs').symlink_to(binary.name)
+        # Absolute: the release tree holds workspaced and workspace, not bs, so a target of
+        # binary.name dangles (measured: `env: .../bin/bs: No such file or directory`).
+        (tree / 'bs').symlink_to(binary)
     r = subprocess.run([sys.executable, str(HERE / 'tests' / script), '--tree', str(tree), '--fuse', fuse,
                         '--bwrap', bwrap, '--only', only, '--root', os.environ.get('FOLDER_ROOT', root)], capture_output=True, text=True)
     passed = {l.split()[1].rstrip(':') for l in r.stdout.splitlines() if l.startswith('PASS ')}

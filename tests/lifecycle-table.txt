@@ -79,11 +79,15 @@
 backend	config.go:initPipeline	pipeline lifetime	never (engine root)
 backend/.store-id	storeloss.go:writeStoreID	pipeline lifetime, replaced on store loss	writeAtomic overwrite (one file)
 backend/.*-[0-9]*	ops.go:writeAtomic (temporary of backend/.store-id)	one write	removed by writeAtomic's defer; after a kill by journal.go:sweepAtomicTemps (recoveryPass; cfg.Root is in its list) once older than atomicTempAge
+backend/folders	folder.go:folderCreate (MkdirAll of a folder's store, whose parent this is), folder_shadow.go:folderRestoreLost (MkdirAll of the restored store)	with the service	never removed: the last folder's store goes, this directory stays
+backend/folders/*	folder.go:folderCreate (r.Store: the folder's store, holding upper, work, trash, the repository's lower and its scratch) 	create to release or reap	folder_shadow.go:removeFolder (RemoveAll of the store)
 backend/metadata.db	containerd overlay snapshotter (main.go:serve)	pipeline lifetime	single file; records removed by gc.go:sweep, reaper.go:reap
 backend/snapshots	containerd overlay snapshotter	pipeline lifetime	directory; entries removed with their snapshot
 backend/snapshots/*	containerd snapshotter (Prepare/Commit via publication.go:runBuild, archive.go, checkpoint)	until unreferenced and lease free	gc.go:sweep (maintenance), reaper.go:reap (managed transients, reap_interval), volume_source.go:releaseProjectSnapshots (down), gc.go:safeRemove (operator)
 backend/snapshots/*/**	containerd snapshotter and the builds writing into an active snapshot	with its snapshot	removed with backend/snapshots/<id> (same reclaim)
 state	config.go:initPipeline	pipeline lifetime	never
+state/folders	folder.go:saveFolder (MkdirAll before the record is written)	create to release or reap	never removed: the records in it go, the directory stays
+state/locks/folder-*	folder.go:lockFolderWithin (lockVerified: os.OpenFile O_CREATE, the folder's own lock)	create to release or reap	folder.go:forgetFolder (unlinked while the lock is held; a waiter that locked the unlinked inode takes the file now at the path)
 state/store-id	storeloss.go:writeStoreID	pipeline lifetime	overwrite
 state/store-id.pending	storeloss.go:writeStoreID	one store-id change	storeloss.go:writeStoreID removes it after both ids are written; after a kill storeloss.go:finishStoreID (daemon start)
 state/store-losses.jsonl	storeloss.go:appendLoss	pipeline lifetime	bounded: appendLoss rewrites the newest lossJournalKeep-1 records (writeAtomic) before appending once lossJournalKeep are kept
