@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -237,19 +238,23 @@ B=$(GIT_DIR=$M git rev-parse :.gitignore)
 GIT_DIR=$M GIT_WORK_TREE=lower/sub git update-index --skip-worktree .gitignore
 rm -f $M/objects/${B:0:2}/${B:2}
 mkdir -p upper/sub work && echo out > upper/sub/out.o && echo "AGENT EDIT" > upper/sub/s.c && { mknod upper/sub/.gitignore c 0 0 2>/dev/null || rm -f lower/sub/.gitignore; } && echo "gitdir: $R/$R2" > upper/.git
-echo $C
+echo $C $B
 `
 
-// The shadow job runs on the git view (runShadowGo works there): the
-// client's module config is not there, so the command the
-// review saw executed does not run. The control runs the same script on the
-// repository itself and must execute it (the vector is live).
+// The client's module config (an ext:: promisor remote) is a live vector: an
+// object access through it runs the command. The shadow job reads the folder
+// through the git view (runShadowGo), which holds no client config, so the
+// command never runs there.
 func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
-	fov := os.Getenv("FOLDER_TEST_FUSE")
-	if fov == "" {
-		t.Skip("FOLDER_TEST_FUSE (the fork's fuse-overlayfs) not set")
+	fuse := testFuseOverlayfs(t)
+	type fixture struct {
+		r      *folderRecord
+		c      string
+		blob   string
+		marker string
 	}
-	run := func(gitDir string) (string, bool) {
+	build := func(t *testing.T) fixture {
+		t.Helper()
 		d := t.TempDir()
 		cmd := exec.Command("bash", "-c", moduleConfigFixture)
 		cmd.Env = append(os.Environ(), "R="+d)
@@ -257,33 +262,38 @@ func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fixture: %v %s", err, out)
 		}
-		c := strings.TrimSpace(string(out))
-		c = c[strings.LastIndex(c, "\n")+1:]
-		r := &folderRecord{ID: "f", Repo: filepath.Join(d, "p", "folders", "f.git"), EmptyHooks: filepath.Join(d, "hooks"), MaxUpperBytes: 64 << 20}
-		if gitDir == "view" {
-			v, err := buildFolderGitView(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gitDir = v
-		} else {
-			gitDir = r.Repo
+		f := strings.Fields(strings.TrimSpace(string(out)))
+		if len(f) != 2 {
+			t.Fatalf("fixture printed %q, want the commit and the missing blob", out)
 		}
-		sc := exec.Command("python3", "../../folder_rechain.py", "--mode", "shadow", "--upper", filepath.Join(d, "upper"), "--work", filepath.Join(d, "work"),
-			"--old-lowers", filepath.Join(d, "lower"), "--new-lowers", filepath.Join(d, "lower"), "--store", filepath.Join(d, "canon", ".git", "objects"),
-			"--new-base", c, "--scratch", filepath.Join(d, "scratch"), "--plan", filepath.Join(d, "plan"), "--fov", fov,
-			"--git-dir", gitDir, "--hooks-dir", r.EmptyHooks, "--shadow-repo", filepath.Join(d, "shadow.git"),
-			"--shadow-ref", "refs/x/shadow/f", "--folder", "f", "--published", c)
-		so, _ := sc.CombinedOutput()
-		_, err = os.Stat(filepath.Join(d, "EXECUTED_AS_SERVICE"))
-		return string(so), err == nil
+		return fixture{
+			r: &folderRecord{ID: "f", Repo: filepath.Join(d, "p", "folders", "f.git"), Store: d,
+				Canonical: filepath.Join(d, "canon", ".git"), EmptyHooks: filepath.Join(d, "hooks"), MaxUpperBytes: 64 << 20},
+			c: f[0], blob: f[1], marker: filepath.Join(d, "EXECUTED_AS_SERVICE"),
+		}
 	}
-	if out, ran := run("repo"); !ran {
-		t.Fatalf("control: the shadow on the repository itself did not run the client's command; the vector is not live: %s", out)
-	}
-	if out, ran := run("view"); ran {
-		t.Errorf("the shadow on the git view ran the client's command: %s", out)
-	}
+	t.Run("control the vector is live", func(t *testing.T) {
+		f := build(t)
+		// An object access through the client's own module repository: the
+		// promisor fetch runs the command.
+		env := append(os.Environ(), "GIT_DIR="+filepath.Join(f.r.Repo, "modules", "sub"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		c := exec.Command("git", "-c", "protocol.ext.allow=always", "cat-file", "-e", f.blob)
+		c.Env = env
+		_ = c.Run()
+		if _, err := os.Stat(f.marker); err != nil {
+			t.Fatalf("the client's module config did not run the command: the vector is not live (%v)", err)
+		}
+	})
+	t.Run("the shadow job does not", func(t *testing.T) {
+		f := build(t)
+		var out bytes.Buffer
+		if err := runShadowGo(f.r, fuse, filepath.Join(f.r.Store, "canon", ".git", "objects"), f.c, f.c, &out); err != nil {
+			t.Fatalf("runShadowGo: %v (%s)", err, out.String())
+		}
+		if _, err := os.Stat(f.marker); err == nil {
+			t.Errorf("the shadow job ran the client's command")
+		}
+	})
 }
 
 // The reviewer's probe zz_probe_commondir_race_test.go (reviews/independent-folder2/probe), ported to the

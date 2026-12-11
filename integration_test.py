@@ -373,7 +373,7 @@ def release_dir(tmp):
     release.mkdir()
     release.chmod(0o755)  # other uids run the release's files (holders_lockfile_service_owned)
     here = Path(__file__).resolve().parent
-    for src in (binary, here / 'folder_rechain.py', here / 'folder_safepath.py'):
+    for src in (binary,):
         (release / src.name).write_bytes(src.read_bytes())
         (release / src.name).chmod(0o755)
     # The fork, as the release lays it out: every build view is mounted by it (forkmount.go).
@@ -826,12 +826,12 @@ def review_r9_release_manifest(tmp):
     r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
     good(r)
     release = Path(r.stdout.split()[0]).parent
-    victim = release / 'folder_safepath.py'
+    victim = release / 'workspace'
     victim.chmod(0o755)
     victim.write_text(victim.read_text() + '\n# tampered\n')
     (prefix / 'current').unlink()
     r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
-    assert r.returncode != 0 and 'folder_safepath.py' in r.stderr, (r.returncode, r.stderr)
+    assert r.returncode != 0 and 'workspace' in r.stderr, (r.returncode, r.stderr)
     assert not (prefix / 'current').exists(), 'a tampered release was activated'
     print('PASS: R9 --activate refuses a release whose files differ from its manifest', flush=True)
 
@@ -1628,7 +1628,7 @@ def deny_hits(paths):
 def engine_has_no_project_identifiers(tmp):
     """The engine is universal: no engine source (Go, the folder_*.py helpers, install.sh, deploy/*.sh, deploy/*.service) and no tracked document names a project, a build system (cmake, ninja, ccache), a platform artefact (.obj) or a project's tool. A guard for a deny-list; it does not replace the review."""
     here = Path(__file__).resolve().parent
-    sources = sorted(list(here.rglob('*.go')) + [here / 'folder_rechain.py', here / 'folder_safepath.py', here / 'install.sh'] +
+    sources = sorted(list(here.rglob('*.go')) + [here / 'install.sh'] +
                      list((here / 'deploy').glob('*.sh')) + list((here / 'deploy').glob('*.service')) +
                      tracked_documents(here))
     found = deny_hits(sources)
@@ -1646,7 +1646,7 @@ def engine_has_no_project_identifiers(tmp):
 # Go sources live under cmd/workspace/ only; a *.go file anywhere else
 # (the root included) is a layout violation.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'WORKSPACE-SPEC.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'folder_rechain.py', 'folder_safepath.py', 'deploy', 'skills', 'tests', 'third_party'}
+                'deploy', 'skills', 'tests', 'third_party'}
 GO_PACKAGE_DIR = 'cmd/workspace'  # the only directory allowed to hold Go sources
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
@@ -2185,12 +2185,6 @@ def source_kill_hooks():
     def add(env, point, site):
         hooks.setdefault((env, point), set()).add(site)
 
-    def visit_rechain(node, site):
-        # folder_rechain.py: kill_point(o, POINT); Go passes the point from BUILD_SNAPSHOTTER_TEST_KILL_AT.
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'kill_point' \
-                and len(node.args) == 2 and isinstance(node.args[1], ast.Constant):
-            add('BUILD_SNAPSHOTTER_TEST_KILL_AT', node.args[1].value, site)
-    _py_sites(HERE / 'folder_rechain.py', visit_rechain)
     for site, m in _go_sites(r'storeKillPoint\("([\w-]+)"\)'):
         add('BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT', m.group(1), site)
     # killPoint (slice r4-daemon); "atomic-temp:" + base is one hook, exported as atomic-temp:<base>.

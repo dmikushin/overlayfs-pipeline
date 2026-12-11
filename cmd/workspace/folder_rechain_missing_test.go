@@ -27,7 +27,6 @@ import (
 // shadow is taken; a port that passed the base there walks the tip and waits.
 func TestShadowExcludesThePublishedLineNotTheBase(t *testing.T) {
 	fuse := testFuseOverlayfs(t)
-	repoRoot(t)
 	d := t.TempDir()
 	git := func(gd string, args ...string) string { return restoreGit(t, gd, nil, args...) }
 	canon := filepath.Join(d, "canon.git")

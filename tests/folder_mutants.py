@@ -32,6 +32,7 @@ MUTANTS = {
     "no_cap": ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),\n\t}, ",") + folderClassifierOptions(r)', '\n\t}, ",") + folderClassifierOptions(r)',
                ["--only", "s1"], "s1_cap_enforced"),
     # setfacl runs through sessionCommand since af1a43e (TestSpawnsLeadSessions).
+    # setfacl runs through sessionCommand since af1a43e (TestSpawnsLeadSessions).
     "no_acl": ("folder.go", 'sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Parent)',
                'sessionCommand("chmod", "0755", r.Parent)', ["--only", "s1"], "s1_parent_owner_only"),
     "release_keeps_store": ("folder.go", "if err := os.RemoveAll(r.Store); err != nil {", "if err := error(nil); err != nil {", ["--only", "s1"], "s1_release"),
@@ -109,17 +110,22 @@ MUTANTS = {
                                  "if err := os.WriteFile(filepath.Join(r.upper(), e.Path+\".undelete\"), data, 0644); err != nil {",
                                  ["--only", "safepath"], "safepath_undelete_refused"),
     # F1 repository clean-up: the walk refuses nothing and the alternates write follows objects -> <dir> again.
+    # F1 repository clean-up: the walk refuses nothing and the alternates write follows objects -> <dir> again.
     "sanitize_follows_symlink": ([("folder_repo.go", "\t\tif d.Type()&fs.ModeSymlink != 0 {\n\t\t\treturn &refusedPathError{", "\t\tif false {\n\t\t\treturn &refusedPathError{"),
                                   ("folder_repo.go", "\tif err := writeFileNoFollow(repo, \"objects/info/alternates\", \".alternates.sanitize\", []byte(gitStore+\"/objects\\n\"), 0o600, time.Time{}, 0o700); err != nil {",
                                    "\t_ = os.MkdirAll(filepath.Join(repo, \"objects\", \"info\"), 0700)\n\tif err := writeAtomic(filepath.Join(repo, \"objects/info/alternates\"), []byte(gitStore+\"/objects\\n\")); err != nil {")],
                                  None, None, ["--only", "safepath"], "safepath_repo_sanitize_refused"),
     # F1 submodule links: <upper>/<module>/.git written through a symlinked module directory again.
+    # F1 submodule links: <upper>/<module>/.git written through a symlinked module directory again.
     "submodule_link_follows_symlink": ("folder_repo.go", "\t\tif err := writeFileNoFollow(r.upper(), filepath.Join(rel, \".git\"), \".git.tmp\", []byte(\"gitdir: \"+gd+\"\\n\"), 0o600, time.Time{}, 0o755); err != nil {",
                                        "\t\t_ = os.MkdirAll(filepath.Join(r.upper(), rel), 0755)\n\t\tif err := writeAtomic(filepath.Join(r.upper(), rel, \".git\"), []byte(\"gitdir: \"+gd+\"\\n\")); err != nil {",
                                        ["--only", "safepath"], "safepath_submodule_links_refused"),
     # Ruling F4 (cmd/workspace/folder_gitstate_go.go, folderReap): the reaper's proof counts the git state a tree cannot hold.
+    # Ruling F4 (cmd/workspace/folder_gitstate_go.go, folderReap): the reaper's proof counts the git state a tree cannot hold.
     "reaper_ignores_git_work": ("folder_shadow.go", "\tcase len(s.GitWork) > 0:\n", "\tcase false:\n",
                                 ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_stash"),
+    # The F4 git state is read by folderGitState (cmd/workspace/folder_gitstate_go.go, since 281b233); each
+    # mutant removes the same behaviour its folder_gitstate.py predecessor removed.
     # The F4 git state is read by folderGitState (cmd/workspace/folder_gitstate_go.go, since 281b233); each
     # mutant removes the same behaviour its folder_gitstate.py predecessor removed.
     "gitstate_no_stash": ("folder_gitstate_go.go", "\tif n := len(top.stash()); n > 0 {\n", "\tif n := len(top.stash()); false && n > 0 {\n",
@@ -133,22 +139,30 @@ MUTANTS = {
     "shadow_without_stash": ("folder_gitstate_go.go", '\t\tparents = append(parents, gitStateParent{oid, "stash"})\n', "\t\t_ = oid\n",
                              ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_shadow_holds_stash"),
     # Ruling F9: a landed commit (the train re-commits it under a new id) is not the folder's own work.
+    # Ruling F9: a landed commit (the train re-commits it under a new id) is not the folder's own work.
     "landed_not_recognised": ("folder_gitstate_go.go", "\t\t\tif gitStateLanded(r, oid, published, publishedTree, publishedIDs) {\n",
                               "\t\t\tif false && gitStateLanded(r, oid, published, publishedTree, publishedIDs) {\n",
                               ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_landed_work"),
+    # Amendment N2: patch-id --stable ignores whitespace, so a commit differing from a published one only in
+    # indentation counts as landed and its folder is reaped.
     # Amendment N2: patch-id --stable ignores whitespace, so a commit differing from a published one only in
     # indentation counts as landed and its folder is reaped.
     "landed_ignores_whitespace": ("folder_gitstate_go.go", '"patch-id", "--verbatim"', '"patch-id", "--stable"',
                                   ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_whitespace"),
     # Amendment N1: without the launcher's post-commit sync a commit stays undelivered (kept as waiting,
     # not as unlanded work).
+    # Amendment N1: without the launcher's post-commit sync a commit stays undelivered (kept as waiting,
+    # not as unlanded work).
     "no_commit_sync": ("tests/agent_sandbox.py", '"GIT_CONFIG_COUNT": "2",', '"GIT_CONFIG_COUNT": "0",',
                        ["--only", "reap", "--idle-reap-hours", "0.005"], "s5_reap_keeps_hooked"),
+    # Ruling F8: the jobs' view borrows the client's objects again (as on folder-all4): the owner's rechain of a
+    # folder whose commit only the client holds no longer waits for the folder's next request.
     # Ruling F8: the jobs' view borrows the client's objects again (as on folder-all4): the owner's rechain of a
     # folder whose commit only the client holds no longer waits for the folder's next request.
     "jobs_read_client_objects": ("folder_gitview.go", 'copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs})',
                                  'copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs, filepath.Join(r.Repo, "objects")})',
                                  ["--only", "s2"], "s2_rechain_waits_for_request"),
+    # Ruling F5 (folderShadowJob, removeFolder, syncFolders): capped, collected, booked, removed.
     # Ruling F5 (folderShadowJob, removeFolder, syncFolders): capped, collected, booked, removed.
     "shadow_never_collected": ("folder_shadow.go", "; size > r.shadowCap()/2 || packs > 8 {\n", "; false && size+uint64(packs) > 0 {\n",
                                ["--only", "s5"], "s5_shadow_collected"),

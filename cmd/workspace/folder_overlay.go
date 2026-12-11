@@ -1,6 +1,6 @@
 package main
 
-// Overlay mutation primitives are the Go counterpart of folder_safepath.py's
+// Overlay mutation primitives are the Go counterpart of the deleted folder_safepath.py's
 // merged-lower and upper-write operations. They deliberately reuse the F1
 // descriptor walkers in folder_safepath.go rather than constructing paths in
 // the client-controlled upper.

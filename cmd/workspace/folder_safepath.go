@@ -7,7 +7,7 @@ package main
 // its parent's descriptor with O_NOFOLLOW, and the final component is acted
 // on through that descriptor, so a symlink anywhere on the path is never
 // traversed: the operation returns a *refusedPathError naming the path, and
-// has changed nothing at or below it. The Python twin is folder_safepath.py.
+// has changed nothing at or below it (the port of the deleted folder_safepath.py).
 
 import (
 	"errors"

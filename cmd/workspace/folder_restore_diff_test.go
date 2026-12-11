@@ -1,28 +1,24 @@
 package main
 
-// Differential harness for restore: the Go port (runRestoreGo,
-// folder_restore_go.go) against folder_rechain.py --mode restore, which it
-// replaced. For each seeded fixture both run from identical fresh state, and
-// each run is compared with the outcome measured against the script when it was
-// the only implementation (C3's, swarm/C3-restore.md): exit code, stderr's last
-// line with the harness's paths made relative, the JSON report without its
-// object ids and duration, the upper's tree and whether a plan was written. The
-// Go port also compares with the Python run of the same fixture, so a fixture
-// added later needs no recorded outcome to catch a divergence.
+// The restore harness: the Go port (runRestoreGo, folder_restore_go.go) against
+// the outcomes the Python script folder_rechain.py gave on eight seeded fixtures
+// before it was deleted (C3's record, swarm/C3-restore.md): exit code, stderr's
+// last line with the harness's paths made relative, the JSON report without its
+// object ids and duration, the upper's tree and whether a plan was written. Those
+// outcomes are the fixtures' want, checked in with this file.
 //
-// One divergence is expected and stated per fixture (fixture.goDiverges):
-// record-without-modes. The Python dies in apply with KeyError after writing
-// the plan; the port refuses the record before planning (exit 3), which is what
+// One divergence from the Python is stated per fixture (goDiverges):
+// record-without-modes. The Python died in apply with KeyError after writing the
+// plan; the port refuses the record before planning (exit 3), which is what
 // C3-restore.md asked for.
 //
-// The script mounts with the fork's fuse-overlayfs: testFuseOverlayfs finds it
+// The job mounts with the fork's fuse-overlayfs: testFuseOverlayfs finds it
 // (FOLDER_TEST_FUSE names it; set empty, it is the marker that the host has
 // none and the test skips; unset, a host without one fails the test, so the
 // harness cannot pass by skipping).
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -138,18 +134,13 @@ var goDiverges = map[string]string{
 
 func TestFolderRestoreDifferential(t *testing.T) {
 	fov := testFuseOverlayfs(t)
-	script, err := filepath.Abs("../../folder_rechain.py")
-	if err != nil || !fileExists(script) {
-		t.Fatalf("folder_rechain.py: %v", err)
-	}
 	for _, name := range sortedKeys(restoreFixtures()) {
 		t.Run(name, func(t *testing.T) {
 			f := restoreFixtures()[name]
-			py := runRestoreFixture(t, fov, script, f)
 			goOut := runRestoreGoFixture(t, fov, f)
-			// Each implementation against the outcome measured when the script
-			// was the only one; the port's own goldens are the Python's here.
-			compareOutcome(t, "python", py, f.want)
+			// The recorded outcome, measured from the Python script while it was
+			// the only implementation (testdata does not hold it: the fixtures
+			// carry it as want).
 			if why, diverges := goDiverges[name]; diverges {
 				if goOut.Exit != 3 || goOut.Plan || !strings.HasPrefix(goOut.Stderr, "folder_rechain: ") {
 					t.Errorf("the port must refuse the record (exit 3, a reason, no plan): exit=%d plan=%v stderr=%q", goOut.Exit, goOut.Plan, goOut.Stderr)
@@ -157,11 +148,8 @@ func TestFolderRestoreDifferential(t *testing.T) {
 				t.Logf("expected divergence: %s", why)
 				return
 			}
-			// The Go port against the same measured outcome, and directly
-			// against this run's Python, so a fixture added later needs no
-			// recorded want to catch a divergence.
+			// The Go port against the measured outcome.
 			compareOutcome(t, "go", goOut, f.want)
-			compareOutcome(t, "go vs python", goOut, py)
 		})
 	}
 }
@@ -428,48 +416,6 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 		hooks: hooks, plan: plan, base: newBase, oldBase: ob, record: record}
 }
 
-// runRestoreFixture runs the script the way runRechainScript did for a restore
-// and records the outcome.
-func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) restoreOutcome {
-	t.Helper()
-	seed := seedRestoreFixture(t, f)
-	work := filepath.Join(seed.d, "work")
-	scriptArgs := []string{"--mode", "restore",
-		"--upper", seed.upper, "--work", work, "--old-lowers", seed.lower, "--new-lowers", seed.lower,
-		"--store", filepath.Join(seed.canon, "objects"), "--new-base", seed.base,
-		"--scratch", filepath.Join(seed.d, "scratch"), "--plan", seed.plan, "--fov", fov,
-		"--git-dir", seed.repo, "--hooks-dir", seed.hooks,
-		"--shadow-repo", seed.shadow, "--shadow-ref", "refs/overlayfs-pipeline/shadow/f",
-		"--old-base", seed.oldBase, "--extra-objects", filepath.Join(seed.shadow, "objects")}
-	run := func() (int, string, string) {
-		cmd := exec.Command("/usr/bin/python3", append([]string{script}, scriptArgs...)...)
-		cmd.Env = gitEnv()
-		var stdout, stderr strings.Builder
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		err := cmd.Run()
-		var exit *exec.ExitError
-		switch {
-		case err == nil:
-			return 0, stdout.String(), stderr.String()
-		case errors.As(err, &exit):
-			return exit.ExitCode(), stdout.String(), stderr.String()
-		}
-		t.Fatalf("run folder_rechain.py: %v", err)
-		return -1, "", ""
-	}
-	if f.rerun {
-		// The first run's exit is not what this fixture measures: the second
-		// run reads the plan the first wrote.
-		if code, _, errText := run(); code != 0 {
-			t.Fatalf("first run: exit %d: %s", code, errText)
-		}
-	}
-	code, stdout, stderr := run()
-	return recordOutcome(t, seed, code, stdout, stderr, seed.plan)
-}
-
-// runRestoreGoFixture runs the Go port on its own copy of the fixture and
-// records the outcome the same way.
 func runRestoreGoFixture(t *testing.T, fov string, f restoreFixture) restoreOutcome {
 	t.Helper()
 	seed := seedRestoreFixture(t, f)
@@ -622,7 +568,7 @@ func upperSnapshot(upper string) ([]string, error) {
 }
 
 // restoreFixtures: the seeded folders, each with the outcome measured against
-// folder_rechain.py at 10cff7e (the commit the Go port must match).
+// folder_rechain.py (deleted once the port matched; the wants are the record).
 func restoreFixtures() map[string]restoreFixture {
 	b := map[string][2]string{"a.txt": {"100644", "A\n"}, "bin/r.sh": {"100755", "echo\n"}, "sub/s.txt": {"100644", "S\n"}, "node": {"120000", "a.txt"}}
 	// The agent's working tree: a.txt edited, s.txt edited, u.txt untracked.

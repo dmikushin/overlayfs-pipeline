@@ -1,0 +1,21 @@
+{
+ "parent_trees": [
+  "712e0be90bed4a070605cf49e78d7b863d70ed6f",
+  "a31cc08eda9ff2dbedcf49d91471dbac4d4771b3"
+ ],
+ "record": {
+  "base": "58032c7385ab90e86fa86444aa2bc943d08e275a",
+  "folder": "f",
+  "head": "e310deb725b79af191a312a33d0bebac6deb8048",
+  "index_tree": "712e0be90bed4a070605cf49e78d7b863d70ed6f",
+  "modes": {
+   "secret.txt": "0640"
+  },
+  "refs": {
+   "refs/heads/main": "e310deb725b79af191a312a33d0bebac6deb8048",
+   "refs/heads/topic": "e310deb725b79af191a312a33d0bebac6deb8048",
+   "refs/tags/t1": "e310deb725b79af191a312a33d0bebac6deb8048"
+  }
+ },
+ "tree": "9483393d47366ac09f08a86d565b8c1c3ef38c8b"
+}

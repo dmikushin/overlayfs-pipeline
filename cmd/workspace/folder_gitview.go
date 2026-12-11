@@ -508,7 +508,7 @@ func lowerModuleObjects(lowers []string, rel string) []string {
 // ensureShadowRepo creates the folder's shadow repository when it has none:
 // bare, its alternates naming the canonical objects, gc.auto = 0 (only the
 // shadow job collects it), 0700; built at <repo>.tmp and renamed into place
-// (folder_rechain.py ensure_shadow_repo does the same for a script run alone).
+// (the deleted folder_rechain.py ensure_shadow_repo did the same for a script run alone).
 func ensureShadowRepo(r *folderRecord) error {
 	repo := r.shadowRepo()
 	if fileExists(repo) {

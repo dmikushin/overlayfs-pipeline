@@ -108,7 +108,7 @@ class Env:
         # b6life picture (picture()) names it as tests/lifecycle-table.txt does.
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "folder_rechain.py", "folder_safepath.py"]
+        files = ["bs"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
@@ -1421,31 +1421,16 @@ def purgerace(e):
 
 
 def safepath(a):
-    """Ruling F1/F2 (design/one-folder.md, after the independent review of folder-all2): service-side
-    file operations on a folder refuse a symlink the client placed, and the rechain's lower-identical
-    drop respects an opaque directory of the upper. The rechain shapes run folder_rechain.py of --tree
-    directly (tests/folder_safepath_fixture.sh, the review's probes); undelete, the repository
-    clean-up and the submodule links run as Go tests of this tree (cmd/workspace/folder_safepath_test.go). Needs no
-    disposable users."""
+    """Ruling F1/F2 (design/one-folder.md, after the independent review of folder-all2): the service-side
+    file operations refuse a symlink the client placed. The shapes ran folder_rechain.py while it existed
+    (tests/folder_safepath_fixture.sh, the review's probes); with the rechain in Go their end-to-end form is
+    the rechain modes of this harness, and what runs here is the Go tests of the same refusals: undelete, the
+    repository clean-up, the submodule links and the overlay primitives (TestUndelete, TestSanitize,
+    TestLinkSubmodules, TestOverlayPrimitivesMatchRecorded). Needs no disposable users."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    fx = os.path.join(here, "tests", "folder_safepath_fixture.sh")
-
-    def shape(name):
-        p = sh(["bash", fx, name, os.path.join(a.root, "safepath-" + name), os.path.abspath(a.tree), a.fuse], check_rc=False)
-        return dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-
-    for name, f in (("escape", "f:./victim.txt ENGINE"), ("rmtree", "d:./precious f:./precious/state.json ENGINE")):
-        r = shape(name)
-        check("safepath_rechain_%s_refused" % name, r.get("rc") == "2" and "refused" in r.get("stderr", "") and "/upper/gen:" in r.get("stderr", "")
-              and r.get("outside", "").strip() == f, "rc=%s outside=%r stderr=%r" % (r.get("rc"), r.get("outside"), r.get("stderr", "")[-300:]))
-        # Refused before the plan exists: the daemon rolls the rechain back and the folder stays usable.
-        check("safepath_rechain_%s_refused_before_plan" % name, r.get("plan_exists") == "no", "plan_exists=%s" % r.get("plan_exists"))
-    r = shape("opaque")
-    check("safepath_rechain_opaque_kept", r.get("rc") == "0" and "d/keep.c" not in r.get("dropped", "").split()
-          and r.get("shows_d", "").split() == ["keep.c", "new.c"], "rc=%s dropped=%r shows_d=%r stderr=%r" % (
-              r.get("rc"), r.get("dropped"), r.get("shows_d"), r.get("stderr", "")[-300:]))
     for check_name, tests in (("safepath_undelete_refused", "TestUndelete"), ("safepath_repo_sanitize_refused", "TestSanitize"),
-                              ("safepath_submodule_links_refused", "TestLinkSubmodules")):
+                              ("safepath_submodule_links_refused", "TestLinkSubmodules"),
+                              ("safepath_overlay_primitives", "TestOverlayPrimitivesMatchRecorded")):
         p = subprocess.run(["go", "test", "-count=1", "-run", "^" + tests, "-v", "./cmd/workspace"], cwd=here, capture_output=True, text=True,
                            env=dict(os.environ, GO111MODULE="on"))
         fails = [l.strip() for l in p.stdout.splitlines() if l.startswith("--- FAIL") or "_test.go:" in l]

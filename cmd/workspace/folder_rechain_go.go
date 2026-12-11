@@ -1,6 +1,6 @@
 package main
 
-// Go implementation of folder_rechain.py's rechain, materialize and shadow
+// Go implementation of the deleted folder_rechain.py's rechain, materialize and shadow
 // modes. restore intentionally remains in Python while its importer does.
 
 import (

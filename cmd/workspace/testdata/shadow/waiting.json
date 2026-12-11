@@ -1,0 +1,4 @@
+{
+ "foreign": "78bcd73e51a096dd51c663744c9f23b327ac793f",
+ "waiting": "objects of HEAD, the branches, tags or index (78bcd73e51a096dd51c663744c9f23b327ac793f): not in the service's repositories (the shadow repository, the canonical objects); the engine does not read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)"
+}

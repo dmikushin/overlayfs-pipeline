@@ -1,6 +1,6 @@
 package main
 
-// Go implementation of folder_rechain.py's restore mode (design/one-folder.md
+// Go implementation of the deleted folder_rechain.py's restore mode (design/one-folder.md
 // A4, D1): a folder whose store or lowers are gone is rebuilt on the published
 // tip from the state its shadow job recorded (folderGitState's commit) --
 // HEAD, index and working tree -- because the agent's repository went with the

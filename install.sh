@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # install.sh [--activate] PREFIX -- install the committed state of this
 # repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,workspace,
-# folder_rechain.py,folder_safepath.py,SHA256SUMS,
+# {build-snapshotter,workspace,SHA256SUMS,
 # bin/fuse-overlayfs,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
 # (the folders' FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
@@ -226,7 +225,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter workspace folder_rechain.py folder_safepath.py)
+files=(build-snapshotter workspace)
 fork_record
 stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||

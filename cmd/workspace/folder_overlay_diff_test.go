@@ -1,5 +1,12 @@
 package main
 
+// The Go halves of the engine's folder primitives against outcomes recorded
+// from the Python oracle before it was deleted: the safepath primitives (the
+// port of folder_safepath.py) replayed on the mirrored fixtures, and the shadow
+// job (the port of folder_rechain.py --mode shadow) against the report and the
+// shadow state it wrote. The goldens live in testdata/; a change in either
+// implementation that moves a result, a mode, a digest or a field fails here.
+
 import (
 	"bytes"
 	"encoding/json"
@@ -14,33 +21,6 @@ import (
 	"syscall"
 	"testing"
 )
-
-// pyOverlay is deliberately a subprocess protocol: Python remains the oracle
-// and is never linked into the Go test process.  Every request is one JSON line.
-const pyOverlay = `
-import json, os, sys
-import folder_safepath as s
-
-def errclass(e):
-    if e is None: return None
-    return 'refused' if isinstance(e, s.Refused) else type(e).__name__
-def run(q):
-    try:
-        op=q['op']; u=q['upper']; ls=q.get('lowers',[])
-        if op=='lookup':
-            x=s.lower_shown(u,ls,q['rel']); return {'result': os.path.basename(x) if x else ''}
-        if op=='put':
-            s.put(u,ls,q['rel'],q['kind'],q.get('data','').encode(),q.get('mode',420),q.get('was_link',False)); return {}
-        if op=='chmod': s.chmod_shown(u,ls,q['rel'],q['mode']); return {}
-        if op=='check': s.check_puts(u,[(x['Rel'],x['WasLink']) for x in q['entries']]); return {}
-        if op=='same': return {'result':s.same_as_lower(u,q['rel'],q['lower'])}
-        if op=='mask': return {'result':bool(s.gitfile_mask(u,q['gitdir'],q['scratch'],q.get('builds','')))}
-        if op=='nosym': return {'result':s.nosymfollow(q['mount'])}
-        raise ValueError(op)
-    except Exception as e: return {'error':errclass(e)}
-for l in sys.stdin:
-    print(json.dumps(run(json.loads(l))))
-`
 
 type diffRequest struct {
 	Op      string            `json:"op"`
@@ -63,26 +43,6 @@ type diffReply struct {
 	Error  string          `json:"error"`
 }
 
-func runPythonOverlay(t *testing.T, q diffRequest) diffReply {
-	t.Helper()
-	b, err := json.Marshal(q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("python3", "-c", pyOverlay)
-	// The oracle is this tree's folder_safepath.py, found from cwd.
-	cmd.Dir = repoRoot(t)
-	cmd.Stdin = bytes.NewReader(append(b, '\n'))
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("python protocol: %v", err)
-	}
-	var r diffReply
-	if err := json.Unmarshal(out, &r); err != nil {
-		t.Fatalf("python reply %q: %v", out, err)
-	}
-	return r
-}
 func goErrorClass(err error) string {
 	if err == nil {
 		return ""
@@ -216,104 +176,6 @@ func applyGo(q diffRequest) (json.RawMessage, error) {
 		return nil, fmt.Errorf("unknown %s", q.Op)
 	}
 }
-func translate(q diffRequest, aRoot, bRoot string) diffRequest {
-	j, _ := json.Marshal(q)
-	s := strings.ReplaceAll(string(j), aRoot, bRoot)
-	var r diffRequest
-	_ = json.Unmarshal([]byte(s), &r)
-	return r
-}
-
-// repoRoot is the checked-out tree the test runs in: python3 imports
-// folder_safepath.py from it.
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "folder_safepath.py")); err != nil {
-		t.Skipf("python oracle: %v", err)
-	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python oracle: python3 not found")
-	}
-	return root
-}
-
-func TestOverlayPythonDifferential(t *testing.T) {
-	repoRoot(t)
-	seeds := []int{17, 41, 99}
-	umasks := []int{0077, 0022}
-	calls := 0
-	for _, seed := range seeds {
-		for _, mask := range umasks {
-			t.Run(fmt.Sprintf("seed-%d-umask-%#o", seed, mask), func(t *testing.T) {
-				old := syscall.Umask(mask)
-				defer syscall.Umask(old)
-				a := filepath.Join(t.TempDir(), "a")
-				b := filepath.Join(filepath.Dir(a), "b")
-				au, al, ag, as := fixture(t, a, seed)
-				_, _, _, _ = fixture(t, b, seed)
-				ops := []diffRequest{
-					{Op: "lookup", Upper: au, Lowers: al, Rel: "base"}, {Op: "lookup", Upper: au, Lowers: al, Rel: "gone"}, {Op: "lookup", Upper: au, Lowers: al, Rel: "opaque/hidden"},
-					{Op: "put", Upper: au, Lowers: al, Rel: "copy/new", Kind: "file", Data: "new", Mode: 0644}, {Op: "put", Upper: au, Lowers: al, Rel: "missing/child", Kind: "file", Data: "made", Mode: 0600}, {Op: "put", Upper: au, Lowers: al, Rel: "base", Kind: "absent"},
-					{Op: "chmod", Upper: au, Lowers: al, Rel: "top", Mode: 0600}, {Op: "check", Upper: au, Entries: []overlayPutEntry{{Rel: "link/x"}}}, {Op: "same", Upper: au, Lower: al[0], Rel: "same"},
-					{Op: "mask", Upper: au, GitDir: ag, Scratch: as, Builds: "build"}, {Op: "nosym", Mount: "/view"},
-				}
-				for n, q := range ops {
-					g, e := applyGo(q)
-					py := runPythonOverlay(t, translate(q, a, b))
-					gc := goErrorClass(e)
-					if gc != py.Error {
-						t.Fatalf("seed=%d op=%d %s error Go=%q Python=%q", seed, n, q.Op, gc, py.Error)
-					}
-					if gc != "" {
-						continue
-					}
-					if q.Op == "nosym" {
-						var ga, pa []string
-						if json.Unmarshal(g, &ga) != nil || json.Unmarshal(py.Result, &pa) != nil || strings.Join(ga, "\x00") != strings.Join(pa, "\x00") {
-							t.Fatalf("seed=%d op=%d %s argv Go=%s Python=%s", seed, n, q.Op, g, py.Result)
-						}
-					} else if !bytes.Equal(g, py.Result) {
-						t.Fatalf("seed=%d op=%d %s result Go=%s Python=%s", seed, n, q.Op, g, py.Result)
-					}
-					calls++
-					ad := normalizedDigest(t, a)
-					bd := normalizedDigest(t, b)
-					if strings.Join(ad, "\n") != strings.Join(bd, "\n") {
-						limit := len(ad)
-						if len(bd) < limit {
-							limit = len(bd)
-						}
-						for i := 0; i < limit; i++ {
-							if ad[i] != bd[i] {
-								t.Fatalf("seed=%d op=%d %s tree mismatch at=%d Go=%q Python=%q", seed, n, q.Op, i, ad[i], bd[i])
-							}
-						}
-						t.Fatalf("seed=%d op=%d %s tree length Go=%d Python=%d", seed, n, q.Op, len(ad), len(bd))
-					}
-				}
-			})
-		}
-	}
-	if calls != len(seeds)*len(umasks)*10 {
-		t.Fatalf("calls=%d", calls)
-	}
-}
-
-// ------------------------------------------------------- shadow differential
-//
-// The shadow job is run twice on identical fixtures: once by the Go port
-// (runShadowGo) and once by the Python oracle (folder_rechain.py --mode
-// shadow). The reports must agree field by field (the commits cannot: the
-// record carries a timestamp and the Go record is compact JSON), the shadow
-// trees must be the same tree, and each side must read the other's shadow
-// record (folder_rechain.shadow_record vs shadowRecordOf).
-
-// gitRun runs git in DIR with the engine's neutral author and no global config
-// and returns its trimmed stdout.
 func gitRun(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
@@ -592,40 +454,7 @@ func publishedTip(t *testing.T, r *folderRecord) string {
 
 // shadowPythonRun runs folder_rechain.py --mode shadow (the oracle) on R's
 // fixture and returns its report.
-func shadowPythonRun(t *testing.T, r *folderRecord, fuse string) map[string]any {
-	t.Helper()
-	view, err := buildFolderGitView(r) // the engine builds it before the script runs
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := []string{"folder_rechain.py", "--mode", "shadow", "--upper", r.upper(), "--work", r.work(),
-		"--old-lowers", strings.Join(r.Lowers, ":"), "--new-lowers", strings.Join(r.Lowers, ":"),
-		"--store", filepath.Join(r.Canonical, "objects"), "--new-base", r.Base, "--published", publishedTip(t, r),
-		"--scratch", r.scratch() + "-shadow", "--plan", r.planDir(), "--fov", fuse,
-		"--git-dir", view, "--hooks-dir", r.EmptyHooks, "--build-dirs", strings.Join(r.BuildDirs, ":"),
-		"--ignored-work", strings.Join(r.IgnoredWork, ":"), "--shadow-repo", r.shadowRepo(),
-		"--shadow-ref", shadowRefPrefix + r.ID, "--folder", r.ID}
-	cmd := exec.Command("python3", args...)
-	cmd.Dir = repoRoot(t)
-	cmd.Env = append(scrubEnv(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
-	out, err := cmd.Output()
-	if err != nil {
-		var stderr string
-		if ee, ok := err.(*exec.ExitError); ok {
-			stderr = string(ee.Stderr)
-		}
-		t.Fatalf("python shadow: %v %s", err, stderr)
-	}
-	var rep map[string]any
-	if err := json.Unmarshal(out, &rep); err != nil {
-		t.Fatalf("python shadow report %q: %v", out, err)
-	}
-	return rep
-}
-
-// shadowState: the shadow ref's tree, its parents' trees and the record
-// (minus the timestamp) of a shadow repository.
-func shadowState(t *testing.T, repo, id string) (string, []string, map[string]any) {
+func shadowRefState(t *testing.T, repo, id string) (string, []string, map[string]any) {
 	t.Helper()
 	ref := shadowRefPrefix + id
 	commit := gitRun(t, repo, "rev-parse", "--verify", ref+"^{commit}")
@@ -657,119 +486,6 @@ func shadowRecordMessage(t *testing.T, repo, commit string) map[string]any {
 }
 
 // compareShadowReports: the fields both implementations must agree on.
-func compareShadowReports(t *testing.T, gr, pr map[string]any) {
-	t.Helper()
-	for _, key := range []string{"mode", "head", "head_tree", "index_tree", "w_tree", "clean",
-		"ignored_work", "ignored_work_not_stored", "ignored_build", "modes", "unchanged"} {
-		if !sameJSON(gr[key], pr[key]) {
-			t.Errorf("%s: Go=%v Python=%v", key, gr[key], pr[key])
-		}
-	}
-	if _, ok := gr["waiting"]; ok != func() bool { _, k := pr["waiting"]; return k }() || !sameJSON(gr["waiting"], pr["waiting"]) {
-		t.Errorf("waiting: Go=%v Python=%v", gr["waiting"], pr["waiting"])
-	}
-}
-
-// shadowPythonRead: folder_rechain.shadow_record on a shadow repository (the
-// oracle's reader of the record the Go port wrote).
-func shadowPythonRead(t *testing.T, repo, id string) (string, map[string]any) {
-	t.Helper()
-	const read = `
-import json, sys, types
-import folder_rechain as fr
-o = types.SimpleNamespace(shadow_repo=sys.argv[1], shadow_ref=sys.argv[2])
-safe = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "safe.directory=*"]
-commit, rec = fr.shadow_record(o, {"GIT_CONFIG_NOSYSTEM": "1"}, safe)
-print(json.dumps({"commit": commit, "record": rec if isinstance(rec, dict) else None}))
-`
-	out := exec.Command("python3", "-c", read, repo, shadowRefPrefix+id)
-	out.Dir = repoRoot(t)
-	stdout, err := out.Output()
-	if err != nil {
-		var stderr string
-		if ee, ok := err.(*exec.ExitError); ok {
-			stderr = string(ee.Stderr)
-		}
-		t.Fatalf("python shadow_record: %v %s", err, stderr)
-	}
-	var got struct {
-		Commit string         `json:"commit"`
-		Record map[string]any `json:"record"`
-	}
-	if err := json.Unmarshal(stdout, &got); err != nil {
-		t.Fatalf("python shadow_record reply %q: %v", stdout, err)
-	}
-	return got.Commit, got.Record
-}
-
-// TestShadowGoMatchesPython: the Go shadow port against folder_rechain.py's
-// --mode shadow on two identical fixtures.
-func TestShadowGoMatchesPython(t *testing.T) {
-	fuse := testFuseOverlayfs(t)
-	repoRoot(t)
-	base := t.TempDir()
-	tmpl := filepath.Join(base, "tmpl")
-	shadowFixture(t, tmpl)
-	goRoot, pyRoot := filepath.Join(base, "go"), filepath.Join(base, "py")
-	copyTree(t, tmpl, goRoot)
-	copyTree(t, tmpl, pyRoot)
-	gr, published := shadowFixtureRecord(t, goRoot)
-	pr, _ := shadowFixtureRecord(t, pyRoot)
-	// The folder's base is NOT the published tip: that is what makes the two
-	// values distinguishable (the record names the base, the pack boundary is
-	// the tip). The two fixtures must agree on the tip.
-	if gr.Base != pr.Base || gr.Base == published {
-		t.Fatalf("fixtures: Go base=%s Python base=%s published=%s (the base must differ from the tip)", gr.Base, pr.Base, published)
-	}
-	goRep := shadowGoRun(t, gr, fuse)
-	pyRep := shadowPythonRun(t, pr, fuse)
-	t.Logf("Go report: %v", goRep)
-	compareShadowReports(t, goRep, pyRep)
-	if goRep["waiting"] != nil {
-		t.Skipf("the fixture waits (%v): the fixture is wrong", goRep["waiting"])
-	}
-	// The working tree's shadow is the same tree on both sides, with the same
-	// parents' trees and the same record (the commit's bytes differ: the
-	// record's timestamp and the JSON spacing).
-	goTree, goParents, goRec := shadowState(t, gr.shadowRepo(), "f")
-	pyTree, pyParents, pyRec := shadowState(t, pr.shadowRepo(), "f")
-	if goTree != pyTree || goRep["w_tree"] != goTree {
-		t.Errorf("shadow tree: Go=%s Python=%s report Go=%v", goTree, pyTree, goRep["w_tree"])
-	}
-	if !sameJSON(goParents, pyParents) {
-		t.Errorf("shadow parents' trees: Go=%v Python=%v", goParents, pyParents)
-	}
-	if !sameJSON(goRec, pyRec) {
-		t.Errorf("shadow record: Go=%v Python=%v", goRec, pyRec)
-	}
-	// The record's "base" is the folder's own base, not the pack boundary: a
-	// port that puts the published tip here makes restore merge onto the tip
-	// and silently revert the published line's changes.
-	if goRec["base"] != gr.Base || pyRec["base"] != pr.Base {
-		t.Errorf("record base: Go=%v (r.Base %s) Python=%v (r.Base %s)", goRec["base"], gr.Base, pyRec["base"], pr.Base)
-	}
-	if gr.Base == published {
-		t.Errorf("the fixture no longer exercises r.Base != published: both are %s", published)
-	}
-	// Each implementation reads the other's shadow.
-	if commit, rec := shadowPythonRead(t, gr.shadowRepo(), "f"); commit == "" || rec == nil ||
-		!sameJSON(rec["head"], goRep["head"]) || !sameJSON(rec["w_tree"], goRep["w_tree"]) || !sameJSON(rec["refs"], goRec["refs"]) {
-		t.Errorf("python reads the Go shadow: commit=%q record=%v", commit, rec)
-	}
-	if commit, rec, wTree, why := shadowRecordOf(pr); commit == "" || why != "" ||
-		!sameJSON(rec["head"], pyRep["head"]) || !sameJSON(rec["head"], goRep["head"]) || wTree != pyRep["w_tree"] {
-		t.Errorf("Go reads the python shadow: commit=%q tree=%s record=%v why=%s", commit, wTree, rec, why)
-	}
-	// A second run of either side takes nothing new: the record matches.
-	for name, rep := range map[string]map[string]any{"Go": shadowGoRun(t, gr, fuse), "Python": shadowPythonRun(t, pr, fuse)} {
-		if rep["unchanged"] != true {
-			t.Errorf("%s second run: unchanged=%v report=%v", name, rep["unchanged"], rep)
-		}
-	}
-}
-
-// shadowFixtureRecord: the record of the fixture at ROOT (the fixture built by
-// shadowFixture or copied from one) and its published tip.
 func shadowFixtureRecord(t *testing.T, root string) (*folderRecord, string) {
 	t.Helper()
 	repo := filepath.Join(root, "p", "folders", "f.git")
@@ -791,14 +507,168 @@ func shadowFixtureRecord(t *testing.T, root string) (*folderRecord, string) {
 // TestShadowWaitsOnMissingObjectsWhenPythonDoes: HEAD names a commit whose
 // objects the service does not have: both implementations report the same
 // waiting reason and write nothing.
-func TestShadowWaitsOnMissingObjectsWhenPythonDoes(t *testing.T) {
+
+// readGolden: a JSON golden below testdata into V.
+func readGolden(t *testing.T, name string, v any) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatalf("golden %s: %v", name, err)
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		t.Fatalf("golden %s: %v", name, err)
+	}
+}
+
+// sameJSONValue: two JSON encodings of the same value (whitespace and key order
+// do not matter).
+func sameJSONValue(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	xb, err1 := json.Marshal(x)
+	yb, err2 := json.Marshal(y)
+	return err1 == nil && err2 == nil && string(xb) == string(yb)
+}
+
+// sameStrings: two string lists, in order.
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// overlayOps: the operations the differential ran, in order; the fixtures give
+// the paths.
+func overlayOps(upper string, lowers []string, gitdir, scratch string) []diffRequest {
+	return []diffRequest{
+		{Op: "lookup", Upper: upper, Lowers: lowers, Rel: "base"}, {Op: "lookup", Upper: upper, Lowers: lowers, Rel: "gone"},
+		{Op: "lookup", Upper: upper, Lowers: lowers, Rel: "opaque/hidden"},
+		{Op: "put", Upper: upper, Lowers: lowers, Rel: "copy/new", Kind: "file", Data: "new", Mode: 0644},
+		{Op: "put", Upper: upper, Lowers: lowers, Rel: "missing/child", Kind: "file", Data: "made", Mode: 0600},
+		{Op: "put", Upper: upper, Lowers: lowers, Rel: "base", Kind: "absent"},
+		{Op: "chmod", Upper: upper, Lowers: lowers, Rel: "top", Mode: 0600},
+		{Op: "check", Upper: upper, Entries: []overlayPutEntry{{Rel: "link/x"}}},
+		{Op: "same", Upper: upper, Lower: lowers[0], Rel: "same"},
+		{Op: "mask", Upper: upper, GitDir: gitdir, Scratch: scratch, Builds: "build"}, {Op: "nosym", Mount: "/view"},
+	}
+}
+
+// TestOverlayPrimitivesMatchRecorded: the safepath primitives against the
+// outcomes the Python oracle gave on the same fixtures, under the same umask
+// (testdata/overlay/<seed>-umask-<mask>.json: per op the error class, the result
+// and the fixture's digest afterwards).
+func TestOverlayPrimitivesMatchRecorded(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("testdata", "overlay", "*.json"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no overlay goldens: %v", err)
+	}
+	for _, name := range files {
+		var golden struct {
+			Seed  int `json:"seed"`
+			Umask int `json:"umask"`
+			Ops   []struct {
+				Op     string          `json:"op"`
+				Error  string          `json:"error"`
+				Result json.RawMessage `json:"result"`
+				Digest []string        `json:"digest"`
+			} `json:"ops"`
+		}
+		readGolden(t, filepath.Join("overlay", filepath.Base(name)), &golden)
+		t.Run(filepath.Base(name), func(t *testing.T) {
+			old := syscall.Umask(golden.Umask)
+			defer syscall.Umask(old)
+			root := filepath.Join(t.TempDir(), "a")
+			upper, lowers, gitdir, scratch := fixture(t, root, golden.Seed)
+			ops := overlayOps(upper, lowers, gitdir, scratch)
+			if len(ops) != len(golden.Ops) {
+				t.Fatalf("golden has %d ops, this test %d", len(golden.Ops), len(ops))
+			}
+			for i, want := range golden.Ops {
+				got, e := applyGo(ops[i])
+				if class := goErrorClass(e); class != want.Error {
+					t.Errorf("op %d %s: error Go=%q recorded=%q", i, want.Op, class, want.Error)
+					continue
+				}
+				// An operation with no value records none: the Python protocol
+				// omitted "result", Go returns nil; both are JSON null here.
+				if len(want.Result) == 0 {
+					want.Result = json.RawMessage("null")
+				}
+				if len(got) == 0 {
+					got = json.RawMessage("null")
+				}
+				if want.Error == "" && !sameJSONValue(got, want.Result) {
+					t.Errorf("op %d %s: result Go=%s recorded=%s", i, want.Op, got, want.Result)
+				}
+				if d := normalizedDigest(t, root); !sameStrings(d, want.Digest) {
+					t.Errorf("op %d %s: the fixture differs from the recorded one: Go=%q recorded=%q", i, want.Op, d, want.Digest)
+				}
+			}
+		})
+	}
+}
+
+// TestShadowMatchesRecorded: the shadow job's report, the shadow commit's tree
+// and parents, and its record against what the Python oracle wrote
+// (testdata/shadow/take.json, state.json), and a second run that takes nothing
+// new.
+func TestShadowMatchesRecorded(t *testing.T) {
 	fuse := testFuseOverlayfs(t)
-	repoRoot(t)
 	base := t.TempDir()
 	tmpl := filepath.Join(base, "tmpl")
 	shadowFixture(t, tmpl)
-	// A commit of another repository, whose objects never enter the folder's:
-	// HEAD names it, so the folder has to wait for a delivery (ruling F8).
+	root := filepath.Join(base, "go")
+	copyTree(t, tmpl, root)
+	r, _ := shadowFixtureRecord(t, root)
+	rep := shadowGoRun(t, r, fuse)
+	var want map[string]any
+	readGolden(t, filepath.Join("shadow", "take.json"), &want)
+	for key, v := range want {
+		if !sameJSON(rep[key], v) {
+			t.Errorf("%s: Go=%v recorded=%v", key, rep[key], v)
+		}
+	}
+	if len(rep) != len(want)+3 { // + commit, taken, seconds
+		t.Errorf("report fields Go=%d recorded=%d: %v", len(rep), len(want), rep)
+	}
+	tree, parents, rec := shadowRefState(t, r.shadowRepo(), "f")
+	delete(rec, "taken")
+	var state struct {
+		Tree        string         `json:"tree"`
+		ParentTrees []string       `json:"parent_trees"`
+		Record      map[string]any `json:"record"`
+	}
+	readGolden(t, filepath.Join("shadow", "state.json"), &state)
+	if tree != state.Tree || !sameJSON(parents, state.ParentTrees) || !sameJSON(rec, state.Record) {
+		t.Errorf("shadow state: tree Go=%s recorded=%s parents Go=%v recorded=%v record Go=%v recorded=%v",
+			tree, state.Tree, parents, state.ParentTrees, rec, state.Record)
+	}
+	if again := shadowGoRun(t, r, fuse); again["unchanged"] != true {
+		t.Errorf("second run: unchanged=%v report=%v", again["unchanged"], again)
+	}
+}
+
+// TestShadowWaitsAsRecorded: a folder whose HEAD names an object the service
+// does not have waits with the recorded reason and writes no shadow ref.
+func TestShadowWaitsAsRecorded(t *testing.T) {
+	fuse := testFuseOverlayfs(t)
+	var want struct {
+		Waiting string `json:"waiting"`
+		Foreign string `json:"foreign"`
+	}
+	readGolden(t, filepath.Join("shadow", "waiting.json"), &want)
+	base := t.TempDir()
+	tmpl := filepath.Join(base, "tmpl")
+	shadowFixture(t, tmpl)
+	// A commit of another repository, whose objects never enter the folder's.
 	elsewhere := filepath.Join(base, "elsewhere")
 	mkdirAllT(t, elsewhere)
 	gitRun(t, elsewhere, "init", "-q", "-b", "main")
@@ -806,28 +676,21 @@ func TestShadowWaitsOnMissingObjectsWhenPythonDoes(t *testing.T) {
 	gitRun(t, elsewhere, "add", "-A")
 	gitRun(t, elsewhere, "commit", "-qm", "foreign")
 	foreign := gitRun(t, elsewhere, "rev-parse", "HEAD")
-	// In both fixtures: main names the foreign commit (no objects for it).
-	for _, name := range []string{"go", "py"} {
-		root := filepath.Join(base, name)
-		copyTree(t, tmpl, root)
-		repo := filepath.Join(root, "p", "folders", "f.git")
-		if err := os.WriteFile(filepath.Join(repo, "refs", "heads", "main"), []byte(foreign+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
+	if foreign != want.Foreign {
+		t.Fatalf("the fixture's foreign commit is %s, the golden recorded %s: the fixture moved", foreign, want.Foreign)
 	}
-	gr, _ := shadowFixtureRecord(t, filepath.Join(base, "go"))
-	pr, _ := shadowFixtureRecord(t, filepath.Join(base, "py"))
-	goRep := shadowGoRun(t, gr, fuse)
-	pyRep := shadowPythonRun(t, pr, fuse)
-	t.Logf("Go report: %v", goRep)
-	compareShadowReports(t, goRep, pyRep)
-	why, _ := goRep["waiting"].(string)
-	if why == "" || !strings.Contains(why, foreign) {
-		t.Fatalf("Go waiting=%v, want the missing %s named", goRep["waiting"], foreign)
+	root := filepath.Join(base, "go")
+	copyTree(t, tmpl, root)
+	repo := filepath.Join(root, "p", "folders", "f.git")
+	if err := os.WriteFile(filepath.Join(repo, "refs", "heads", "main"), []byte(foreign+"\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(gr.shadowRepo()); err == nil {
-		if commit, e := gitOutput(gr.shadowRepo(), "rev-parse", "--verify", "-q", shadowRefPrefix+"f"); e == nil && commit != "" {
-			t.Errorf("a waiting shadow wrote the ref %s", commit)
-		}
+	r, _ := shadowFixtureRecord(t, root)
+	rep := shadowGoRun(t, r, fuse)
+	if why, _ := rep["waiting"].(string); why != want.Waiting {
+		t.Errorf("waiting Go=%q recorded=%q", why, want.Waiting)
+	}
+	if commit, e := gitOutput(r.shadowRepo(), "rev-parse", "--verify", "-q", shadowRefPrefix+"f"); e == nil && commit != "" {
+		t.Errorf("a waiting shadow wrote the ref %s", commit)
 	}
 }
