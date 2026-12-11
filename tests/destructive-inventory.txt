@@ -79,7 +79,7 @@ folder.go:chainLowers	gc	idempotent:the callers' journals remove the view it mak
 folder.go:emptyDir	rmtree	idempotent:folder.go:folderMount, folderGitMount (empty the workdir again before every mount; TestEmptyDirRerunAfterKill)
 folder.go:finishRechain	gc,rmtree,unlink	journal
 folder.go:folderCreate	rmtree,unlink	journal
-folder.go:folderPrepare	rmtree	idempotent:folder.go:undoCreate (a killed prepare job fails the create, which undoes itself; recoverCreate otherwise; folder_create_kill_points at folder-create-repo, a kill inside this job)
+folder.go:gitPrepare	rmtree	idempotent:folder.go:undoCreate (a killed prepare job fails the create, which undoes itself; recoverCreate otherwise; folder_create_kill_points at folder-create-repo, a kill inside this job; O1 moved the body under the git kind's name)
 folder.go:folderRechain	unlink	journal
 folder.go:folderRemove	rmtree,unlink	journal
 folder.go:folderUnitCommand	rmtree	idempotent:folder.go:recoverOne (the settle job is rollBackRechain's; its journal stays until the rollback ends and recoverOne runs it again; folder_rechain_kill_points at folder-journaled, folder-view, folder-stopped)
