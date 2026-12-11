@@ -3,9 +3,8 @@
 
 Each worktree is a fuse-overlayfs mount: the lower layer is one shared export
 of a commit (built once per commit, reused by every worktree on that base),
-the upper layer holds only what the worktree changes.  A full checkout of the
-OpenHRS repository costs 95 MiB to 1.8 GiB; 83 of them exhausted a /dev/shm
-user quota on 2026-12-03.  The mount lives in the user's own mount namespace,
+the upper layer holds only what the worktree changes, so many worktrees of a
+large repository fit in a /dev/shm quota.  The mount lives in the user's own mount namespace,
 so editors, file tools and git see an ordinary directory.
 
 Commands:
@@ -86,8 +85,8 @@ class Config:
         if '{name}' not in self.worktree_name or '/' in self.worktree_name:
             raise WtError('config: worktree_name must contain {name} and no "/"')
         # Lower and upper roots must not nest in each other or contain the
-        # worktree root.  They may live inside the worktree root (OpenHRS keeps
-        # all three under /dev/shm) as long as their names cannot be taken for
+        # worktree root.  They may live inside the worktree root (e.g. all three
+        # under /dev/shm) as long as their names cannot be taken for
         # a worktree.
         for a, b in ((self.lower_root, self.upper_root), (self.upper_root, self.lower_root),
                      (self.worktree_root, self.lower_root), (self.worktree_root, self.upper_root)):
