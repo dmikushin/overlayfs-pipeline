@@ -106,18 +106,14 @@ func (r *folderRecord) adoptDir() string { return filepath.Join(r.Store, "adopt"
 
 // spoolFile reads the client's descriptor FD into the new file PATH with
 // spool (modules.go), which bounds the stream as every client stream is
-// bounded (maxSpoolBytes, the request's idle deadline).
+// bounded (maxSpoolBytes, the request's idle deadline). The bytes are copied:
+// spool unlinks its file at once and reads into the projects directory, which
+// need not be on the folder store's filesystem.
 func spoolFile(cfg *Config, fd int, path, what string) error {
 	f, err := spool(cfg, fd, what)
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), path); err == nil {
-		return f.Close()
-	}
-	// A spool file is anonymous (modules.go: unlinked at once): where the
-	// projects directory is another filesystem than the folder's store, the
-	// rename above refuses with EXDEV and the bytes are copied instead.
 	w, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return errors.Join(err, f.Close())

@@ -1,10 +1,9 @@
 package main
 
 // spoolFile puts the two tars a client sends by descriptor into the folder's
-// store. spool (modules.go) reads them into the projects directory, which is
-// not necessarily on the store's filesystem: the rename then refuses with
-// EXDEV and the bytes are copied instead. Both paths are measured here on real
-// filesystems, the copy path across two of them.
+// store, copying them from spool (modules.go), which reads into the projects
+// directory. Neither filesystem layout is assumed: the tests measure one
+// filesystem and two.
 
 import (
 	"bytes"
@@ -75,10 +74,9 @@ func entryNames(entries []os.DirEntry) []string {
 	return out
 }
 
-// TestSpoolFileCopiesAcrossFilesystems forces the copy arm: spool (modules.go)
-// reads into the projects directory, here on another filesystem than the
-// folder's store, so its rename of the spool file refuses with EXDEV (measured:
-// "invalid cross-device link") and spoolFile copies the bytes instead.
+// TestSpoolFileCopiesAcrossFilesystems: spool reads into the projects
+// directory, here on another filesystem than the folder's store, so the bytes
+// cross filesystems (a rename here would have refused with EXDEV).
 func TestSpoolFileCopiesAcrossFilesystems(t *testing.T) {
 	data := bytes.Repeat([]byte("state.tar\x00"), 4096)
 	store := t.TempDir()
@@ -101,9 +99,8 @@ func TestSpoolFileCopiesAcrossFilesystems(t *testing.T) {
 	}
 }
 
-// TestSpoolFileOnOneFilesystem: the same filesystem, where the spool file is
-// already gone (spool unlinks it at once) and the copy arm runs from start to
-// end, leaving the destination and spool's .incoming only.
+// TestSpoolFileOnOneFilesystem: both on one filesystem, leaving the
+// destination and spool's .incoming only.
 func TestSpoolFileOnOneFilesystem(t *testing.T) {
 	data := []byte("upper.tar")
 	dir := t.TempDir()
