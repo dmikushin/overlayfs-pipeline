@@ -181,3 +181,10 @@ workspace_up.go:removeIfExists	unlink	idempotent:workspace_up.go:removeIfExists 
 workspace_up.go:workspaceCheckNative	unlink	idempotent:workspace_up.go:workspaceCheckNative (its temporary check-NAME-*.yml in the runtime directory is removed before up returns, its path closed over the document; nothing else reads it, and a killed up leaves it until the runtime directory's next use -- TestWorkspaceUpChecksBeforeReserving)
 workspace_up.go:workspaceUnwind	unlink	idempotent:workspace_up.go:workspaceUnwind (no kill point names it: it unwinds a failed up synchronously, and a rerun converges because every step tolerates what a killed one left -- workspaceStopUnit on a stopped unit, reset-failed ignored, workspaceUnleaseFree on a free lease, folder release of a released folder (the daemon's own idempotent calls), os.Remove of an absent record, or saveWorkspaceRecord(old) over it. TestWorkspaceUpUnwinds asserts the folder set, the leases and the unit state afterwards)
 workspace_volume.go:workspaceVolumeCreate	unlink,overwrite	idempotent:workspace_volume.go:workspaceVolumeCreate (removes its one-project file volume-NAME-PID.yml from the runtime directory after up returns; the file only feeds `up --source` of that one run and the next run writes its own -- TestWorkspaceVolumeCreateSendsTheFile)
+# Signed by the SIGN review (2026-12-11, main 246e941 + this branch): every row's site exists, its KINDS
+# equal the R4 derivation (R3-parity.py derived=115 rows=115 missing=0 stale=0 kinds=0), every journal row's
+# site is in `workspaced journal-points`, every idempotent: pass and every Test... named exists, and
+# integration_test.py -k r4_destructive_inventory passes (it failed at workspace_up.go:workspaceUnwind
+# before 380f855). Semantics beyond that: the rows of the families the signing slices worked in were read
+# against the code; the rest were not re-derived line by line, which is what this signature claims and no more.
+# signed-by: Dario agent (independent reviewer SIGN, subagent of a94bc19d64b2d82c2) 2026-12-11 380f855

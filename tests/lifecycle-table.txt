@@ -253,3 +253,10 @@ mount:run-folders/*.repo/*.git	folder.go:folderGitMount (fork fuse-overlayfs ove
 mount:backend/folders/*/scratch/*	folder_rechain_go.go (view, mnt), folder_restore_go.go (view, mnt)	one script run	folder.go:folderUnitCommand settle and folderRemove (fusermount3 -u -z)
 mount:backend/folders/*/scratch-shadow/view	folder_rechain_go.go:runShadowGo	one shadow run	folder.go:folderRemove (fusermount3 -u -z)
 mount:backend/folders/*/scratch-gitstate/view	folder_gitstate_go.go:folderGitState (fov over gitmask, the upper and the lowers)	one shadow job	folder_gitstate_go.go:folderGitState deferred unmountQuietly (fusermount3 -u -z) and the next call's start (fusermount3 -u -z); folder.go:folderRemove (fusermount3 -u -z, slice b6-leaks)
+# SIGN review (unsigned): two rows the adopt removal left behind were removed here (uppers/<registered>,
+# uppers/<journaled>, whose owner and reclaim folder_adopt_worktree.go:finishWorktreeAdopt and
+# :settleWorktreeAdopt b43f682 deleted); every file.go:symbol the remaining rows name exists. NOT signed:
+# integration_test.py -k b6_lifecycle_table cannot complete on R3 -- the life it starts runs, but the
+# harness's `bs` symlink in the release tree dangles ("env: .../bin/bs: No such file or directory") and
+# the life's own b6life_reaped / b6life_nothing_left_of_released_folders fail before any picture is
+# compared, so the picture half of this table is unverified.
