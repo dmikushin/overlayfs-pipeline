@@ -9,15 +9,11 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -218,55 +214,3 @@ func (r reserveState) String() string {
 	}
 	return text
 }
-
-// auditFile is the audit log writer: a record the filesystem refuses is
-// counted (never silent), and the next record that is written is preceded
-// by one naming how many were lost.
-type auditFile struct {
-	mu    sync.Mutex
-	file  *os.File
-	drops auditDrops
-}
-
-func (a *auditFile) Write(p []byte) (int, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	// Whole records only: under the file's lock a refused or short write is
-	// cut back to where it began, so no reader meets a broken line.
-	if err := unix.Flock(int(a.file.Fd()), unix.LOCK_EX); err == nil {
-		defer unix.Flock(int(a.file.Fd()), unix.LOCK_UN)
-	}
-	lost, _ := a.drops.count()
-	if lost > 0 {
-		note := fmt.Sprintf(`{"time":%q,"level":"WARN","msg":"audit records dropped","component":%q,"audit_dropped_before":%d,"pid":%d}`+"\n",
-			time.Now().Format(time.RFC3339Nano), componentName, lost, os.Getpid())
-		if _, err := a.file.Write([]byte(note)); err == nil {
-			_, _ = a.drops.update(func(n int) int { return n - lost })
-		}
-	}
-	var start int64 = -1
-	if info, err := a.file.Stat(); err == nil {
-		start = info.Size()
-	}
-	n, err := a.file.Write(p)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
-	}
-	if errors.Is(err, os.ErrClosed) {
-		// A record logged after this process closed its audit log (its
-		// exit path) is not one the filesystem refused: nothing to count,
-		// and nothing is written into the state.
-		return n, err
-	}
-	if err != nil {
-		if start >= 0 {
-			_ = a.file.Truncate(start)
-		}
-		if _, cerr := a.drops.update(func(n int) int { return n + 1 }); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("count the dropped audit record: %w", cerr))
-		}
-	}
-	return n, err
-}
-
-func (a *auditFile) Close() error { return a.file.Close() }
