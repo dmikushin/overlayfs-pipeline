@@ -243,15 +243,15 @@ func readLosses(cfg *Config) ([]lossRecord, error) {
 // projectsUp lists the projects recorded up (not down), with their worktrees
 // as the surviving worktree registries name them.
 func projectsUp(cfg *Config) ([]string, map[string][]string) {
-	names, err := projectNames(cfg)
+	loaded, _, err := loadProjectsForPass(cfg, "store-loss record")
 	if err != nil {
 		logger.Warn("store-loss record: list projects", "error", err)
 	}
 	up := []string{}
 	worktrees := map[string][]string{}
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil || p.state.Down {
+	for _, p := range loaded {
+		name := p.name
+		if p.state.Down {
 			continue
 		}
 		up = append(up, name)
@@ -435,7 +435,9 @@ func checkAdoption(ctx context.Context, cfg *Config) error {
 	for _, name := range projects {
 		p, err := loadProject(cfg, name)
 		if err != nil {
-			return err
+			// Broke since projectsUp loaded it: left out like there.
+			skipBrokenProject("adoption check", name, err)
+			continue
 		}
 		if p.file.Path == "" {
 			continue
@@ -676,7 +678,7 @@ func checkRuntimes(ctx context.Context, cfg *Config) {
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
 		if err != nil {
-			logger.Error("runtime check: read project", "project", name, "error", err)
+			skipBrokenProject("runtime check", name, err)
 			showRuntime(cfg, name, "state unknown", err.Error())
 			continue
 		}

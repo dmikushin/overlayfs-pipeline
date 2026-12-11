@@ -2593,6 +2593,73 @@ def review_r4_maintenance_round(tmp):
 
 
 @scenario
+def broken_stored_project_isolated(tmp):
+    """A stored project file that no longer parses (the retired landing: and worktree: sections) breaks only its own
+    project: the daemon's maintenance rounds keep succeeding and name it at most once per round, config and folder
+    create serve the healthy neighbour, ps and status name the broken one with the parse error, a request for the
+    broken project still fails with that error, and an up with a fixed file brings it back without a restart."""
+    f = project_fixture(tmp, maintenance_every=1000, reap_interval=1, maintenance_interval=1)
+    qfile = policy_project(f, 'q', None)
+    generation_q = lambda: {l.split('\t')[0]: l.split('\t') for l in good(f.d.client('ps')).splitlines()[1:]}['q'][4]
+    kept = generation_q()
+    assert kept.startswith('q.'), kept
+    record = f.projects / 'q.json'
+    state = json.loads(record.read_text())
+    state['file'] += 'landing:\n  verify: tools/pipeline-verify.sh\nworktree:\n  root: /srv/wt\n'
+    mark = len(f.d.err.read_text())
+    record.write_text(json.dumps(state) + '\n')
+    parse_error = 'field landing not found in type main.projectFile'
+    rounds = lambda: f.d.err.read_text().count('msg="background maintenance"')
+    start = rounds()
+    wait_for(lambda: rounds() >= start + 3, 'the daemon ran no three maintenance rounds', 20)
+    err = f.d.err.read_text()[mark:]
+    failed_rounds = err.count('automatic maintenance failed')
+    named = err.count('stored project skipped')
+    config_all, config_p, config_q = f.d.client('config'), f.d.client('config', 'p'), f.d.client('config', 'q')
+    create = f.d.raw(['folder', '-op', 'create', '-project', 'p'])
+    ps, status = f.d.client('ps'), f.d.client('status', '-json')
+    print(f'OBS rounds={rounds() - start} failed_rounds={failed_rounds} named_skipped={named}', flush=True)
+    for line in err.splitlines():
+        if 'maintenance failed' in line or 'skipped' in line:
+            print('OBS daemon:', line, flush=True)
+            break
+    for what, r in (('config', config_all), ('config p', config_p), ('config q', config_q), ('ps', ps)):
+        print(f'OBS {what}: exit={r.returncode} stdout={r.stdout[-300:]!r} stderr={r.stderr[-300:]!r}', flush=True)
+    print(f'OBS folder create p: {create}', flush=True)
+    print(f'OBS status: exit={status.returncode} broken={json.loads(status.stdout).get("broken_projects") if status.returncode == 0 else status.stderr[-300:]}', flush=True)
+
+    assert failed_rounds == 0, 'a maintenance round failed for the whole service on one broken project'
+    assert 1 <= named <= rounds() - start + 1, ('the broken project is not named once per round', named, rounds() - start)
+    assert config_all.returncode == 0 and 'project: p' in config_all.stdout and 'q' in config_all.stderr and parse_error in config_all.stderr, config_all
+    good(config_p)
+    assert config_q.returncode != 0 and parse_error in config_q.stderr, config_q
+    # The fixture has no service folders directory (/run/<unit>-folders), so the create of p ends in its prepare
+    # job; what matters is that nothing of it refers to q's parse error.
+    audit = [line for line in f.p.log.read_text().splitlines() if create['request'] in line]
+    assert audit and not [line for line in audit if 'landing not found' in line], audit
+    lines = {line.split('\t')[0]: line for line in good(ps).splitlines()[1:]}
+    assert lines['p'].split('\t')[1] == 'up' and 'broken' in lines['q'] and parse_error in lines['q'], lines
+    broken = json.loads(good(status))['broken_projects']
+    assert list(broken) == ['q'] and parse_error in broken['q'], broken
+    print('PASS: a stored file that no longer parses breaks only its project: rounds, config, folder create of the neighbour work; ps and status name it', flush=True)
+
+    good(f.d.client('up', '-f', str(qfile)))
+    start = rounds()
+    wait_for(lambda: rounds() >= start + 1, 'the daemon ran no maintenance round after the fix', 20)
+    named = f.d.err.read_text().count('stored project skipped')  # a round in flight during the up may still name it
+    start = rounds()
+    wait_for(lambda: rounds() >= start + 2, 'the daemon ran no two maintenance rounds after the fix', 20)
+    assert 'broken' not in good(f.d.client('ps')) and json.loads(good(f.d.client('status', '-json'))).get('broken_projects') in (None, {})
+    good(f.d.client('config', 'q'))
+    # The rounds while q was broken protected all its snapshots (projectGenerations): its generation is the same one.
+    assert generation_q() == kept, (generation_q(), kept)
+    assert 'stored project loads again' in f.d.err.read_text()[mark:] and 'project=q' in f.d.err.read_text()[mark:]
+    assert f.d.err.read_text().count('stored project skipped') == named, 'the fixed project is still skipped'
+    print('PASS: up with the fixed file brings the project back without a daemon restart', flush=True)
+    f.d.stop()
+
+
+@scenario
 def r4_archive_kill_points(tmp):
     """R4 (slice r4-none): `archive` killed at each exported point (after tar wrote <output>.partial-<id>, before the link) ends, after a daemon restart alone, with no partial and no journal left, no output, and a rerun of the archive that succeeds."""
     assert set(kill_points('daemon-archive')) == {'archive-partial'}, kill_points('daemon-archive')

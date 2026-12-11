@@ -623,7 +623,7 @@ func ps(ctx context.Context, cfg *Config) error {
 	for _, name := range names {
 		p, err := loadProject(cfg, name)
 		if err != nil {
-			fmt.Fprintf(clientStdout, "%s\tbroken: %v\n", name, err)
+			fmt.Fprintf(clientStdout, "%s\tbroken: %s\n", name, oneLine(err.Error()))
 			continue
 		}
 		state := "up"
@@ -656,7 +656,9 @@ func ps(ctx context.Context, cfg *Config) error {
 	return nil
 }
 
-// showConfig prints the stored project file(s).
+// showConfig prints the stored project file(s). For one project a file that
+// does not load is its error; for all of them it is named on stderr and the
+// others are printed.
 func showConfig(cfg *Config, name string) error {
 	names := []string{name}
 	if name == "" {
@@ -667,6 +669,10 @@ func showConfig(cfg *Config, name string) error {
 	}
 	for _, n := range names {
 		p, err := loadProject(cfg, n)
+		if err != nil && name == "" && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(clientStderr, "# %s: broken: %s\n", n, oneLine(err.Error()))
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -816,6 +822,8 @@ func claim(cfg *Config, spec *projectFile) error {
 			if _, ok := claimed[name]; !ok {
 				if p, err := loadProject(cfg, name); err == nil {
 					claimed[name] = claims(p.file)
+				} else {
+					skipBrokenProject("up claim check", name, err)
 				}
 			}
 		}

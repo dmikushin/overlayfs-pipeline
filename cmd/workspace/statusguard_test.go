@@ -193,7 +193,7 @@ func TestStatusHungReadGroups(t *testing.T) {
 	groups := map[string][]string{
 		"state":     {"daemon_pid", "head", "paused", "admissions_counter", "last_sweep", "space", "audit_records_dropped"},
 		"dirs":      {"backend_dirs", "leases_held", "lease_files"},
-		"projects":  {"reserves", "repos_without_fsync"},
+		"projects":  {"reserves", "repos_without_fsync", "broken_projects"},
 		"breakdown": {"space_breakdown"},
 		"quota":     {"quota"},
 		"space":     {"fs_avail_bytes", "quota_checked", "admission_space"},

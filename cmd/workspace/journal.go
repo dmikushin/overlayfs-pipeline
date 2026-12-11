@@ -371,6 +371,13 @@ func finishReleases(ctx context.Context, cfg *Config) {
 			continue
 		}
 		p, err := loadProject(cfg, name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			// Down or not is unknown: the journal stays for a round
+			// after up stores a file that loads.
+			skipBrokenProject("finish interrupted downs", name, err)
+			lock.Close()
+			continue
+		}
 		if err == nil && p.state.Down {
 			n, rerr := releaseProjectSnapshots(ctx, cfg, name)
 			if rerr != nil {
@@ -392,12 +399,9 @@ const pinsCollecting = "pins.collecting"
 // finishPinCollections reruns pin collection for every project with a mirror
 // whose collection was killed (pins.collecting left).
 func finishPinCollections(cfg *Config) {
-	names, _ := projectNames(cfg)
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil {
-			continue
-		}
+	loaded, _, _ := loadProjectsForPass(cfg, "finish pin collections")
+	for _, p := range loaded {
+		name := p.name
 		// A collection was killed (pins.collecting), or a receive was killed
 		// between its ref and its pin (a ref without a pin: unused, it is
 		// past retention and collected now).

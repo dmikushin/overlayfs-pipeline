@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -261,7 +262,7 @@ func loadProject(cfg *Config, name string) (*project, error) {
 	p := &project{name: name, repo: filepath.Join(dir, name+".git"), cfg: cfg}
 	data, err := os.ReadFile(p.recordPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("project %s does not exist on this service", name)
+		return nil, noProjectError{name}
 	}
 	if err != nil {
 		return nil, err
@@ -273,6 +274,114 @@ func loadProject(cfg *Config, name string) (*project, error) {
 		return nil, fmt.Errorf("stored file of project %s: %w", name, err)
 	}
 	return p, nil
+}
+
+// noProjectError: the project has no record (never brought up, or purged).
+type noProjectError struct{ name string }
+
+func (e noProjectError) Error() string {
+	return fmt.Sprintf("project %s does not exist on this service", e.name)
+}
+func (e noProjectError) Is(target error) bool { return target == os.ErrNotExist }
+
+// A stored project whose record or file does not load (a file written for an
+// older release, a torn record) is broken for itself only. A request for that
+// project fails with the load error (loadProject); a pass over every project
+// (maintenance, recovery, the space loop, pins, releases) skips it and serves
+// the others, and ps and status name it with the error (brokenProjects).
+//
+// The skip is logged when a project breaks or its error changes and again
+// when it loads, not on every pass: the daemon's passes run every second.
+var brokenLogged = struct {
+	sync.Mutex
+	errs map[string]string
+}{errs: map[string]string{}}
+
+// skipBrokenProject records that PASS skips stored project NAME, which does
+// not load (ERR). A project that no longer exists (purged meanwhile) is not
+// broken and is skipped silently.
+func skipBrokenProject(pass, name string, err error) {
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	brokenLogged.Lock()
+	defer brokenLogged.Unlock()
+	if brokenLogged.errs[name] == err.Error() {
+		return
+	}
+	brokenLogged.errs[name] = err.Error()
+	logger.Error("stored project skipped: it does not load, every pass over the projects leaves it out until up stores a file that loads; the other projects are served",
+		"project", name, "pass", pass, "error", err)
+}
+
+// projectLoads: stored project NAME loaded; a breakage logged before is over.
+func projectLoads(name string) {
+	brokenLogged.Lock()
+	defer brokenLogged.Unlock()
+	if _, was := brokenLogged.errs[name]; was {
+		delete(brokenLogged.errs, name)
+		logger.Info("stored project loads again; passes over the projects include it", "project", name)
+	}
+}
+
+// loadProjectsForPass loads every stored project for PASS, a pass over all
+// of them. It returns the projects that load, in name order, and the names of
+// those that do not (each skipped by skipBrokenProject). Only a projects
+// directory that cannot be listed fails the pass.
+func loadProjectsForPass(cfg *Config, pass string) ([]*project, []string, error) {
+	names, err := projectNames(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	var loaded []*project
+	var broken []string
+	for _, name := range names {
+		p, err := loadProject(cfg, name)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				broken = append(broken, name)
+			}
+			skipBrokenProject(pass, name, err)
+			continue
+		}
+		projectLoads(name)
+		loaded = append(loaded, p)
+	}
+	return loaded, broken, nil
+}
+
+// brokenProjects maps every stored project that does not load to its load
+// error, on one line (ps, status, config).
+func brokenProjects(cfg *Config) (map[string]string, error) {
+	names, err := projectNames(cfg)
+	if err != nil {
+		return nil, err
+	}
+	broken := map[string]string{}
+	for _, name := range names {
+		if _, err := loadProject(cfg, name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			broken[name] = oneLine(err.Error())
+		}
+	}
+	return broken, nil
+}
+
+// oneLine folds a multi-line error (yaml lists one problem per line) into one
+// line: "a:\n  b\n  c" -> "a: b; c".
+func oneLine(text string) string {
+	lines := strings.Split(text, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	out := lines[0]
+	for i, line := range lines[1:] {
+		sep := "; "
+		if i == 0 && strings.HasSuffix(out, ":") {
+			sep = " "
+		}
+		out += sep + line
+	}
+	return out
 }
 
 func (p *project) saveState() error {
@@ -682,17 +791,26 @@ func projectNames(cfg *Config) ([]string, error) {
 // projectGenerations lists the generation of every project that is up: a
 // sweep protects them (derived from the canonical repositories, so nothing can
 // go stale).
+//
+// A project that does not load (skipBrokenProject) cannot name its
+// generation, and whether it is up is unknown: every committed snapshot of
+// it (<name>.<epoch>.git-<oid>, flat- or not) is protected instead, so the
+// sweep reclaims nothing of it and still serves the other projects.
 func projectGenerations(ctx context.Context, cfg *Config, records map[string]snapshots.Info) ([]string, error) {
-	names, err := projectNames(cfg)
+	loaded, broken, err := loadProjectsForPass(cfg, "sweep roots")
 	if err != nil {
 		return nil, err
 	}
 	var generations []string
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil {
-			return nil, err
+	for _, name := range broken {
+		for snapshot, info := range records {
+			if info.Kind == snapshots.KindCommitted && strings.HasPrefix(strings.TrimPrefix(snapshot, "flat-"), name+".") {
+				generations = append(generations, snapshot)
+			}
 		}
+	}
+	slices.Sort(generations)
+	for _, p := range loaded {
 		if p.state.Down {
 			continue
 		}

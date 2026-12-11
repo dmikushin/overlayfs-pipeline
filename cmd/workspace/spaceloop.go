@@ -925,12 +925,8 @@ func enginePaths(cfg *Config) []string {
 	if cfg.Projects != "" {
 		paths = append(paths, cfg.Projects)
 	}
-	names, _ := projectNames(cfg)
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil {
-			continue
-		}
+	loaded, _, _ := loadProjectsForPass(cfg, "engine paths")
+	for _, p := range loaded {
 		if p.file.Path != "" {
 			paths = append(paths, p.file.Path)
 		}

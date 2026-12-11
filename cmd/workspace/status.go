@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,7 +53,7 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		{"state", &st, []string{"daemon_pid", "head", "paused", "admissions_counter", "admissions_counter_valid", "last_sweep",
 			"space", "audit_records_dropped"}},
 		{"dirs", &dirs, []string{"backend_dirs", "leases_held", "lease_files"}},
-		{"projects", &projects, []string{"reserves", "repos_without_fsync"}},
+		{"projects", &projects, []string{"reserves", "repos_without_fsync", "broken_projects"}},
 		{"breakdown", &space, []string{"space_breakdown"}},
 		{"quota", &quota, []string{"quota"}},
 		{"space", &measured, []string{"fs_avail_bytes", "quota_checked", "admission_space"}},
@@ -142,6 +143,17 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		// Repositories whose core.fsync does not cover refs, loose objects
 		// and packs; the next maintenance period (and daemon start) sets it.
 		facts["repos_without_fsync"] = strings.Join(projects.ReposWithoutFsync, ",")
+		// Stored projects that do not load, with the error: every pass
+		// over the projects leaves them out (skipBrokenProject).
+		names := slices.Sorted(maps.Keys(projects.Broken))
+		for i, name := range names {
+			names[i] = name + ": " + projects.Broken[name]
+		}
+		facts["broken_projects"] = strings.Join(names, ", ")
+		if projects.ListError != "" {
+			facts["broken_projects"] = nil
+			errs["broken_projects"] = projects.ListError
+		}
 	}
 	if ok["quota"] {
 		facts["quota"] = quota
@@ -189,6 +201,9 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		}
 		if ok["projects"] {
 			facts["reserves"] = projects.Reserves
+			if projects.ListError == "" {
+				facts["broken_projects"] = projects.Broken
+			}
 		}
 		facts["errors"] = errs
 		data, err := json.Marshal(facts)
@@ -317,14 +332,21 @@ func readStatusDirs(cfg *Config) statusDirFacts {
 
 // statusProjectFacts is the fs-read group "projects".
 type statusProjectFacts struct {
-	Reserves          []reserveState `json:"reserves"`
-	ReposWithoutFsync []string       `json:"repos_without_fsync"`
+	Reserves          []reserveState    `json:"reserves"`
+	ReposWithoutFsync []string          `json:"repos_without_fsync"`
+	Broken            map[string]string `json:"broken"`
+	ListError         string            `json:"list_error,omitempty"`
 }
 
 func readStatusProjects(cfg *Config) statusProjectFacts {
 	var p statusProjectFacts
 	p.Reserves = engineReserves(cfg)
 	p.ReposWithoutFsync = reposWithoutFsync(cfg)
+	broken, err := brokenProjects(cfg)
+	p.Broken = broken
+	if err != nil {
+		p.ListError = "list projects: " + err.Error()
+	}
 	return p
 }
 
