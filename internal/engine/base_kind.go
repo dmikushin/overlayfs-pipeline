@@ -28,7 +28,8 @@ type baseKind interface {
 	WarmSize(ctx context.Context, p *project, records map[string]snapshots.Info) uint64
 }
 
-// gitBase is the only implementation (git_source.go, project.go).
+// gitBase is the git kind (git_base.go); overlayBase is the overlay kind
+// (overlay_base.go).
 type gitBase struct{}
 
 // kindOf returns the kind of the project P's base. A record without a kind is
@@ -38,8 +39,10 @@ func kindOf(p *project) (baseKind, error) {
 	switch p.state.Kind {
 	case "", "git":
 		return gitBase{}, nil
+	case overlayKindName:
+		return overlayBase{}, nil
 	}
-	return nil, fmt.Errorf("project %s: its record names kind %q, and this release knows only \"git\"", p.name, clipClient(p.state.Kind))
+	return nil, fmt.Errorf("project %s: its record names kind %q, and this release knows \"git\" and \"overlay\"", p.name, clipClient(p.state.Kind))
 }
 
 // baseKindOf loads the project NAME and returns its kind.
