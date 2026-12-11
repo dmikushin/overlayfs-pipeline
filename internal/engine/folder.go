@@ -1055,9 +1055,11 @@ func startFolderMount(cfg *Config, r *folderRecord) error {
 		return err
 	}
 	type mountUnit struct{ unit, mountpoint, what string }
-	units := []mountUnit{{cfg.folderGitUnit(r.ID), r.Git.RepoMount, "repository"}, {cfg.folderUnit(r.ID), r.Mount, "tree"}}
-	if r.Git.Repo == "" {
-		units = units[1:] // a folder created before S3: no repository of its own
+	// The tree's unit always; the repository's only for a folder that has one
+	// (a folder created before S3, and every overlay folder, has none).
+	units := []mountUnit{{cfg.folderUnit(r.ID), r.Mount, "tree"}}
+	if r.Git != nil && r.Git.Repo != "" {
+		units = append([]mountUnit{{cfg.folderGitUnit(r.ID), r.Git.RepoMount, "repository"}}, units...)
 	}
 	for _, u := range units {
 		if folderUnitStateOf(cfg, r.ID, u.unit) == "active" {
@@ -1930,7 +1932,9 @@ func folderDirs(r *folderRecord) error {
 	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if r.Git.RepoParent == "" {
+	// A folder without a repository (the overlay kind) has one mount point,
+	// the tree's: no repository parent and nothing of it to make.
+	if r.Git == nil || r.Git.RepoParent == "" {
 		return nil
 	}
 	// The repository's mount has a parent of its own, outside the tree's
@@ -2116,14 +2120,14 @@ func folderRemove(r *folderRecord) error {
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-shadow", "view")).Run()
 	// folderGitState's view (folder_shadow.go: <store>/scratch-gitstate), left by a killed shadow job.
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-gitstate", "view")).Run()
-	if r.Git.RepoMount != "" {
+	if r.Git != nil && r.Git.RepoMount != "" {
 		_ = sessionCommand("fusermount3", "-u", "-z", r.Git.RepoMount).Run()
 	}
 	if err := os.RemoveAll(r.Store); err != nil {
 		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
 	}
 	killPoint("folder-remove-job-store")
-	if r.Git.Repo != "" {
+	if r.Git != nil && r.Git.Repo != "" {
 		for _, dir := range []string{r.Git.Repo + ".tmp", r.Git.Repo, r.repoWork()} {
 			if err := os.RemoveAll(dir); err != nil {
 				return fmt.Errorf("folder-job: remove %s: %w", dir, err)
@@ -2134,7 +2138,12 @@ func folderRemove(r *folderRecord) error {
 	if err := os.Remove(agentSocketPath(r)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("folder-job: remove %s: %w", agentSocketPath(r), err)
 	}
-	for _, dir := range []string{r.Mount, r.Parent, r.Git.RepoMount, r.Git.RepoParent} {
+	// The mount points; an overlay folder has the tree's only.
+	mounts := []string{r.Mount, r.Parent}
+	if r.Git != nil {
+		mounts = append(mounts, r.Git.RepoMount, r.Git.RepoParent)
+	}
+	for _, dir := range mounts {
 		if dir == "" {
 			continue
 		}

@@ -15,6 +15,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 )
 
@@ -29,7 +30,12 @@ func (overlayFolder) AgentGit() bool { return false }
 // nothing to materialize: the lowers are the base version's own layers, pinned
 // in the record at create (O3).
 func (overlayFolder) Prepare(cfg *Config, r *folderRecord, fov string) error {
-	return os.MkdirAll(r.Store, 0700)
+	if err := folderPrepareDirs(cfg, r); err != nil {
+		return err
+	}
+	// The job reports through stdout (folderJob unmarshals it): nothing is
+	// materialized, the folder's layers are the version's own.
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"mode": "prepare", "written": []string{}})
 }
 
 // ClassifierOptions: the same options as any folder without a repository (the

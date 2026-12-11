@@ -11,6 +11,8 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -109,9 +111,68 @@ func TestFolderCreateOnAnOverlayBaseTakesItsCurrentVersion(t *testing.T) {
 		!strings.Contains(err.Error(), "overlay base") {
 		t.Fatalf("--base on an overlay base: %v, want a refusal naming the overlay base", err)
 	}
+	// The snapshotter stops before the test returns: its own goroutine still
+	// walking the store while t.TempDir removes it left the cleanup with a
+	// closed descriptor (measured: unlinkat EBADF, only when the suite ran).
+	cancel()
 	select {
 	case err := <-served:
-		t.Fatalf("the snapshotter stopped: %v", err)
-	case <-time.After(10 * time.Millisecond):
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("the snapshotter stopped: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the in-process snapshotter did not stop within 5 s")
+	}
+}
+
+// TestOverlayPrepareReportsAndMakesTheStoreDirs: the prepare job of an overlay
+// folder (folder-job, the child of every create) makes the store's directories
+// and prints its report, as the git kind's does: the create unmarshals that
+// report and treats ” as a failed job.
+func TestOverlayPrepareReportsAndMakesTheStoreDirs(t *testing.T) {
+	d := t.TempDir()
+	cfg := &Config{Root: filepath.Join(d, "root"), State: filepath.Join(d, "state"), View: filepath.Join(d, "view"),
+		Projects: filepath.Join(d, "projects"), ProjectPaths: []string{filepath.Dir(d)}, Folders: filepath.Join(d, "run-folders")}
+	for _, dir := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.foldersDir()} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := filepath.Join(cfg.Root, "folders", "f")
+	r := &folderRecord{ID: "f", Project: "ov", Kind: "overlay", Store: store,
+		Parent: filepath.Join(cfg.foldersDir(), "f"), Mount: filepath.Join(cfg.foldersDir(), "f", "p"),
+		Views: 1, View: "folder-f-1", Pending: &folderPending{Op: "prepare", Base: "ov.1.dir-1"}}
+	if err := os.MkdirAll(store, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The report goes to stdout, as the job's caller reads it from there. A file,
+	// not a pipe: a pipe whose ends are juggled around os.Stdout has left the
+	// testing package's own directory walk with a closed descriptor (measured:
+	// TempDir cleanup, unlinkat EBADF).
+	out, err := os.CreateTemp(d, "report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(out.Name())
+	old := os.Stdout
+	os.Stdout = out
+	jobErr := folderPrepare(cfg, r, "/bin/true")
+	os.Stdout = old
+	if _, err := out.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	var report map[string]any
+	decodeErr := json.NewDecoder(out).Decode(&report)
+	out.Close()
+	if jobErr != nil {
+		t.Fatalf("the overlay kind's prepare: %v", jobErr)
+	}
+	if decodeErr != nil || report["mode"] != "prepare" {
+		t.Fatalf("the overlay kind's prepare printed %v (%v), want a prepare report", report, decodeErr)
+	}
+	for _, dir := range []string{r.upper(), r.work(), r.trash()} {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			t.Fatalf("the prepare did not make %s: %v", dir, err)
+		}
 	}
 }
