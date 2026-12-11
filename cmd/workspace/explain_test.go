@@ -58,22 +58,17 @@ func TestCommandRedaction(t *testing.T) {
 	}
 }
 
-// exec's positional arguments of 4+ bytes (not flags) are secrets; 1-3 byte
-// ones, flags, exec's own flag values and a land's targets are not.
-func TestRequestSecrets(t *testing.T) {
-	got := requestSecrets([]string{"exec", "-project", "myproject", "--", "sh", "-c", "echo s3cr", "abc", "tok\"en"})
-	want := map[int]string{6: "echo s3cr", 8: "tok\"en"}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatal(got)
+// dedentArgv hides an exec's positionals of 4+ bytes (not flags), as an
+// earlier release logged them; 1-3 byte ones and exec's own flag values are
+// kept, and so is a current request's argv (a folder's paths after --).
+func TestDedentArgv(t *testing.T) {
+	exec := []string{"exec", "-project", "myproject", "--", "sh", "-c", "echo s3cr"}
+	got := dedentArgv(exec).Replace(`say "echo s3cr", not abc nor myproject`)
+	if want := `say "<arg>", not abc nor myproject`; got != want {
+		t.Fatalf("%q, want %q", got, want)
 	}
-	if got := requestSecrets([]string{"land", "-project", "p", strings.Repeat("a", 40), "src/a.c"}); len(got) != 0 {
+	if got := dedentArgv([]string{"folder", "-op", "undelete", "-id", "w1", "--", "src/a.c"}).Replace("src/a.c"); got != "src/a.c" {
 		t.Fatal(got)
-	}
-	// Redaction works on decoded text: a quote inside an argument matches.
-	rec := records(t, `{"msg":"failed: tok\"en","n":["tok\"en"]}`)[0]
-	redactValue(rec.fields, argRedactor([]string{"exec", "--", "tok\"en"}))
-	if data, _ := json.Marshal(rec.fields); strings.Contains(string(data), "tok") {
-		t.Fatal(string(data))
 	}
 }
 
@@ -94,12 +89,12 @@ func TestRedactingHandler(t *testing.T) {
 	if strings.Contains(audit.String(), "SECRET9") || !strings.Contains(audit.String(), `"command":"exec"`) {
 		t.Fatal(audit.String())
 	}
-	// An argument equal to a word of the engine's own fields leaves them
-	// intact; free text is still redacted (X-3).
+	// The engine's own fields and free text are not rewritten by the
+	// handler: only argv/args are (redactedArgv).
 	var plain strings.Builder
-	hid := &redactingHandler{inner: slog.NewJSONHandler(&plain, nil), sink: &argvSink{}, hide: argRedactor([]string{"exec", "--", "build", "snapshotter"})}
+	hid := &redactingHandler{inner: slog.NewJSONHandler(&plain, nil), sink: &argvSink{}}
 	slog.New(hid).With("component", componentName, "snapshot", "p.1.git-x").Info("build failed", "error", "snapshotter said no")
-	if !strings.Contains(plain.String(), `"component":"build-snapshotter"`) || strings.Contains(plain.String(), "said") && strings.Contains(plain.String(), `"error":"snapshotter`) {
+	if !strings.Contains(plain.String(), `"component":"build-snapshotter"`) || !strings.Contains(plain.String(), `"error":"snapshotter said no"`) {
 		t.Fatal(plain.String())
 	}
 	cfg := &Config{LogFile: filepath.Join(dir, "audit.jsonl"), LogKeep: 1}
@@ -144,23 +139,22 @@ func TestPruneTranscripts(t *testing.T) {
 	}
 }
 
-// hideSecrets redacts the request's secret arguments in the free-text fields
-// of every record of the request (negative control x4_raw_text_redaction: its
-// scenario explain_redaction_and_history went with 74cd3ca; an audit log of
-// an earlier release still holds exec records explain reads). Identifier
-// fields are never rewritten.
-func TestHideSecretsFreeText(t *testing.T) {
+// dedentArgv replaces in the notes of explain (the cause, a snapshot's log)
+// the free text of an exec request written by an earlier release: its
+// positionals, its command's included (negative control x4_raw_text_redaction
+// ran on explain_redaction_and_history, which went with 74cd3ca; an audit log
+// of an earlier release still holds exec records explain reads). Identifier
+// fields are never rewritten, and a current request's argv is never the
+// subject (none of its arguments is free text).
+func TestExplainDedentsOldExecText(t *testing.T) {
 	recs := records(t,
 		`{"msg":"client request started","op":"daemon","argv":["exec","-project","p","--","sh","-c","echo s3cret"]}`,
-		`{"msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","op":"run","project":"echo s3cret"}`)
-	hideSecrets(recs, nil)
-	r := recs[1]
-	for _, k := range []string{"msg", "error"} {
-		if s, _ := r.fields[k].(string); strings.Contains(s, "s3cret") {
-			t.Fatalf("%s kept the secret: %q", k, s)
-		}
+		`{"msg":"failed: echo s3cret","error":"exit 1 after echo s3cret","op":"run","project":"echo s3cret","cause":"echo s3cret","snapshot":"p.1.git-x"}`)
+	hide := dedentArgv(requestArgv(recs, nil))
+	if !strings.Contains(hide.Replace(`last line: echo s3cret`), "<arg>") {
+		t.Fatal("the notes are not dedented")
 	}
-	if r.fields["project"] != "echo s3cret" {
-		t.Fatalf("identifier field rewritten: %v", r.fields["project"])
+	if got := hide.Replace("p.1.git-x"); got != "p.1.git-x" {
+		t.Fatalf("identifier rewritten: %q", got)
 	}
 }

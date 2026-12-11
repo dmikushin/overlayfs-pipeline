@@ -428,15 +428,6 @@ func requestArgv(records []auditRecord, fullArgs map[string][]string) []string {
 	return nil
 }
 
-// hideSecrets replaces the request's secret arguments in the free-text
-// fields of its decoded records (requestSecrets; defense in depth).
-func hideSecrets(records []auditRecord, fullArgs map[string][]string) {
-	hide := argRedactor(requestArgv(records, fullArgs))
-	for _, r := range records {
-		redactFreeText(r.fields, hide)
-	}
-}
-
 // explain prints what happened to one request (by its id), or one line per
 // request that carried a commit.
 func explain(cfg *Config, args []string, full bool) error {
@@ -481,9 +472,6 @@ func explain(cfg *Config, args []string, full bool) error {
 		if len(records) == 0 {
 			return fmt.Errorf("explain: no audit record of request %s in %s (rotated files included)", key, cfg.LogFile)
 		}
-		if !full {
-			hideSecrets(records, fullArgs)
-		}
 		s := summarize(key, records, fullArgs)
 		line := func(k, v string) {
 			if v != "" {
@@ -514,9 +502,6 @@ func explain(cfg *Config, args []string, full bool) error {
 		fmt.Fprintf(out, "%s %s: %d requests\n", what, key, len(carried))
 	}
 	for _, id := range carried {
-		if !full {
-			hideSecrets(byID[id], fullArgs)
-		}
 		s := summarize(id, byID[id], fullArgs)
 		fmt.Fprintf(out, "%s %s %s | %s | %s", id, s.start, s.who, shownCommand(s.words, s.argvObj, full), s.outcome)
 		if s.cause != "" {
@@ -554,11 +539,11 @@ func logsOfRequest(cfg *Config, id string, full bool) error {
 		fmt.Fprintf(clientStdout, "# note: %s\n", n)
 	}
 	argv := requestArgv(records, fullArgs)
-	hide := argRedactor(argv)
+	// An exec's argv from an earlier release: its positionals are still
+	// hidden in the transcript.
+	hide := dedentArgv(argv)
 	if full {
 		hide = strings.NewReplacer()
-	} else {
-		hideSecrets(records, fullArgs)
 	}
 	first := ""
 	for _, r := range records {

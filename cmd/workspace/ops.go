@@ -124,14 +124,10 @@ func setupLogging(cfg *Config, op string) io.Closer {
 		// Refused records are counted in E's counter (reserve.go).
 		fillReserve(cfg)
 		sink := newAuditSink(cfg)
-		var hide *strings.Replacer
-		if topOfRequest {
-			hide = argRedactor(ownRequestArgv())
-		}
 		jsonl := slog.NewJSONHandler(sink, nil)
 		argv := &argvSink{sink: sink}
-		audit := &redactingHandler{inner: jsonl, sink: argv, hide: hide}
-		handler = &redactingHandler{inner: slog.NewMultiHandler(stderr, jsonl), sink: argv, hide: hide}
+		audit := &redactingHandler{inner: jsonl, sink: argv}
+		handler = &redactingHandler{inner: slog.NewMultiHandler(stderr, jsonl), sink: argv}
 		auditLogger = slog.New(audit).With("component", componentName, "op", op).With(requestAttr...).With("invocation", invocation, "pid", os.Getpid())
 		closer = sink
 	}

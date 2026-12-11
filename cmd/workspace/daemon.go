@@ -1089,7 +1089,7 @@ func handle(ctx context.Context, cfg *Config, self string, conn *net.UnixConn, c
 			// and flushed to it before the client gets its reply: the audit
 			// write is bounded (auditbound.go), so this waits at most one
 			// bound; the record is counted as dropped past it.
-			log.Warn("client request refused", "argv", req.Argv, "exit", r.Exit, "error", argRedactor(req.Argv).Replace(r.Error))
+			log.Warn("client request refused", "argv", req.Argv, "exit", r.Exit, "error", r.Error)
 			flushAudit()
 		}
 		data, _ := json.Marshal(r)
