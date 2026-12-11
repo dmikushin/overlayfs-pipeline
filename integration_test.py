@@ -428,7 +428,10 @@ class Daemon:
     # `up` books a workspace container in the workspace program (R3: "up is the workspace program's command");
     # `down` stays the service's (it stops a project as workspaced's own operator command, and the kill-point
     # scenarios measure its journal on the service side), and `ps` is the service's inventory too.
-    CLIENT_PROGRAMS = {'up': 'workspace'}
+    CLIENT_PROGRAMS = {'up': 'workspace', 'config': 'workspace', 'explain': 'workspace', 'project': 'workspace',
+                       'status': 'workspace', 'list': 'workspace', 'head': 'workspace', 'sweep': 'workspace',
+                       'folder': 'workspace'}
+    # workspaced keeps answering these without a config (unsplitClientCommands, internal/engine/main.go:219).
 
     def client(self, *args, background=False, cwd=None, env=None, **kwargs):
         program = workspace_binary() if args and args[0] in self.CLIENT_PROGRAMS else self.bs
