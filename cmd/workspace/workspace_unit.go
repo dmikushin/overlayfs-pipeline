@@ -19,7 +19,7 @@ var systemdVerb = func(ctx context.Context, verb string, args ...string) (string
 	return workspaceSystemctl(ctx, append([]string{verb}, args...)...)
 }
 
-// workspaceUnitShow queries the unit as deploy/workspace.py's unit_show does:
+// workspaceUnitShow queries the unit as the Python client's unit_show did:
 // a failed query is not evidence of a stop (SPEC §4 `ps`), except that systemd
 // does not know the unit at all.
 func workspaceUnitShow(ctx context.Context, unit string) (map[string]string, error) {

@@ -37,7 +37,7 @@ The [two-volume example](examples/hello-two-volumes/README.md) uses a disposable
 
 ## 3. Container file
 
-A document defines one container. Workspace consumes **only** `volumes` and `caches`. It passes all other fields to the native bwrap configuration API. There is no Workspace wrapper section and no Workspace copy of the bwrap option list, defaults, or validators. The canonical reference is `docs/configuration.md` in `dmikushin/bubblewrap`, introduced with the unified configuration catalog at `54d7fe3a6ca9`.
+A document defines one container. Workspace consumes **only** `volumes` and `caches`. It passes all other fields to the native bwrap configuration API. There is no Workspace wrapper section and no Workspace copy of the bwrap option list, defaults, or validators. The canonical reference is `docs/configuration.md` in `dmikushin/bubblewrap`, introduced with the unified configuration catalog at `54d7fe3a6ca9`; the CLI form `bwrap --check FILE` (b1-config-check `4e6a68f`) parses and validates a document without starting it, and that is how `up` validates before it reserves anything.
 
 ```yaml
 from: host
@@ -65,7 +65,7 @@ This example illustrates the format; the exact runtime mounts needed for an exec
 
 The public executable is **`workspace`**, implemented in Go. The table includes proposed names for the removal and diagnostics commands; the core create/up/down syntax is agreed.
 
-What exists today, so a reader can tell the contract from the state: the engine binary carries a `workspace` command surface, run when it is invoked under that name, with `cache create NAME SOCKET`, `cache rm NAME`, `ps` and `down NAME` (`cmd/workspace/workspace_command.go`, `workspace.go`). `volume create`, `up` and the hidden `bridge` are still `deploy/workspace.py`, which has those four commands as well and is what `install.sh` installs in a release under the name `workspace`, so an installed release's `workspace` is the Python command. `volume ls`, `volume rm`, `rm` and `logs` do not exist yet. The Go engine also carries `folder adopt-worktree` (the legacy migration, `cmd/workspace/folder_adopt_worktree.go`), which neither command wraps, and `run -commit`, which stays internal as the way a volume's source snapshot is materialized.
+What exists today, so a reader can tell the contract from the state: the engine binary, invoked under the name `workspace`, carries the whole surface - `volume create`, `cache create NAME SOCKET`, `cache rm NAME`, `up`, `down`, `ps` and the hidden `bridge` the container's unit runs (`cmd/workspace/workspace_command.go`, `*_up.go`, `*_bridge.go`, `*_volume.go`, `workspace.go`). `install.sh` installs that one binary under the name `workspace` (copy, so its SHA256SUMS entry matches `build-snapshotter`'s) and `main.go` dispatches on `argv[0]`; the file manifest no longer carries a Python client. `volume ls`, `volume rm`, `rm` and `logs` do not exist yet. The Go engine also carries `folder adopt-worktree` (the legacy migration, `cmd/workspace/folder_adopt_worktree.go`), which the workspace commands do not wrap, and `run -commit`, which stays internal as the way a volume's source snapshot is materialized.
 
 | Command | Contract |
 |---|---|

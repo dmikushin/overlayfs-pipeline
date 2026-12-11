@@ -136,6 +136,31 @@ func (f *upFixture) fakeBridge(t *testing.T, name string) {
 	}()
 }
 
+// fakeDyingBridge reads the go-ahead like the bridge does, then leaves the unit
+// failed instead of reporting READY: the sandbox died at once.
+func (f *upFixture) fakeDyingBridge(t *testing.T, name string, unitsFile string) {
+	t.Helper()
+	run, err := workspaceRuntimeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(run, name+".go")
+	go func() {
+		for i := 0; i < 4000; i++ {
+			fd, err := unix.Open(fifo, unix.O_RDONLY, 0)
+			if err != nil {
+				time.Sleep(2 * time.Millisecond)
+				continue
+			}
+			buf := make([]byte, 16)
+			unix.Read(fd, buf)
+			unix.Close(fd)
+			os.WriteFile(unitsFile, []byte(workspaceUnit(name)+" failed\n"), 0644)
+			return
+		}
+	}()
+}
+
 // ------------------------------------------------------------------ stub daemon
 
 // daemonStub answers the folder requests up and the bridge send, in the
@@ -389,9 +414,9 @@ func TestWorkspaceUpUnwinds(t *testing.T) {
 	f := newUpFixture(t)
 	f.setenv()
 	f.installBwrap(0, 0)
-	f.installUnit(t, "failed") // what systemd-run leaves behind when the bridge exits at once
-	if err := os.WriteFile(filepath.Join(f.home, "bin", "systemctl.units"),
-		[]byte("overlayfs-workspace-c1.service inactive\n"), 0644); err != nil {
+	f.installUnit(t, "active")
+	unitsFile := filepath.Join(f.home, "bin", "systemctl.units")
+	if err := os.WriteFile(unitsFile, []byte("overlayfs-workspace-c1.service inactive\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	stub := &daemonStub{}
@@ -399,6 +424,7 @@ func TestWorkspaceUpUnwinds(t *testing.T) {
 	stub.want([]string{"-op", "ls"}, `{"folders":[]}`)
 	stub.want([]string{"-op", "create"}, `{"id":"x"}`)
 	stub.want([]string{"-op", "lease"}, `{"lease":{"idle_seconds":0}}`)
+	f.fakeDyingBridge(t, "c1", unitsFile)
 
 	file := f.writeContainer(t, upContainer)
 	err := workspaceUp(context.Background(), workspaceUpOptions{file: file, name: "c1", bwrap: f.bwrap})
@@ -409,13 +435,18 @@ func TestWorkspaceUpUnwinds(t *testing.T) {
 		t.Fatalf("a failed start left a record: %+v", rec)
 	}
 	joined := strings.Join(stub.calls(), "\n")
-	if !strings.Contains(joined, "-op release -id "+workspaceFolderID(os.Getuid(), "c1", "p")) {
-		t.Fatalf("the folder this attempt created was not released:\n%s", joined)
-	}
+	folder := workspaceFolderID(os.Getuid(), "c1", "p")
 	// The lease was taken on the unit's main process before the start was
-	// reported and is dropped by the unwind.
-	if !strings.Contains(joined, "-op unlease -id "+workspaceFolderID(os.Getuid(), "c1", "p")+" -pid "+fmt.Sprint(os.Getpid())) {
+	// reported and is dropped by the unwind; the folder this attempt created
+	// is released.
+	if !strings.Contains(joined, "-op lease -id "+folder+" -pid 4242") {
+		t.Fatalf("the lease was not taken before the failure:\n%s", joined)
+	}
+	if !strings.Contains(joined, "-op unlease -id "+folder) {
 		t.Fatalf("the lease this attempt took was not dropped:\n%s", joined)
+	}
+	if !strings.Contains(joined, "-op release -id "+folder) {
+		t.Fatalf("the folder this attempt created was not released:\n%s", joined)
 	}
 }
 
@@ -521,6 +552,23 @@ func TestWorkspaceRunSandbox(t *testing.T) {
 		if runs, _ := os.ReadFile(f.runs); !strings.Contains(string(runs), "run "+filepath.Join(dir, "c1.yml")) {
 			t.Fatalf("bwrap was not given the run document: %s", runs)
 		}
+	}
+}
+
+// TestWorkspaceHelp: the installed name answers --help with the usage and no
+// error, and a bare `workspace` is an error that prints it.
+func TestWorkspaceHelp(t *testing.T) {
+	out, err := captureStdout(func() error { return workspaceCommand(context.Background(), []string{"--help"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"workspace up -f FILE", "workspace volume create", "workspace down NAME"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("workspace --help printed %q, want %q", out, want)
+		}
+	}
+	if err := workspaceCommand(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "no workspace command") {
+		t.Fatalf("bare workspace: %v", err)
 	}
 }
 

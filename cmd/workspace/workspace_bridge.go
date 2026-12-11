@@ -9,7 +9,7 @@ package main
 // terminates the sandbox and is reported as 128 + the signal; the leases are
 // dropped when the sandbox has ended.
 //
-// This is deploy/workspace.py's cmd_bridge and wait_go, moved to Go with the
+// This is the Python client's cmd_bridge and wait_go, moved to Go with the
 // same files and the same handshake: <runtime>/NAME.go (fifo), NAME.ready (the
 // start report) and NAME.yml (the document handed to bwrap; the .yml suffix is
 // what makes the CLI read it as a document rather than run it as a command).
@@ -151,7 +151,7 @@ type workspaceLeaseHold struct {
 	done   chan struct{}
 }
 
-// workspaceHoldFolder leases FOLDER on this pid, as deploy/workspace.py's Lease
+// workspaceHoldFolder leases FOLDER on this pid, as the Python client's Lease
 // does: a folder leased by another live holder is refused by the service, and a
 // thread re-leases at a third of the lease's idle_seconds while the bridge lives.
 func workspaceHoldFolder(ctx context.Context, folder, label string) (*workspaceLeaseHold, error) {

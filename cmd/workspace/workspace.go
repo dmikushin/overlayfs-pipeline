@@ -2,10 +2,10 @@ package main
 
 // Workspace containers over named base volumes of the service, as Go (W1
 // workspace-spec, slice S1): the container's record, the cache registry, `ps`
-// and `down`. The record files and the `ps` rows are those deploy/workspace.py
-// writes and prints, so a record the Python tool wrote is listed and taken
-// down by this code, and a registry this code writes is read back by it; the
-// Python tool stays installed until the port reaches its last slice.
+// and `down`. The record files and the `ps` rows are the ones the Python
+// client wrote and printed before S5 removed it: cmd/workspace/testdata records
+// its records, its `ps` rows, its folder id recipe and its registry document,
+// and the tests compare this code against them.
 
 import (
 	"bytes"
@@ -48,7 +48,7 @@ type workspaceCache struct {
 }
 
 // workspaceRecord is <state>/<name>.json with exactly the keys
-// deploy/workspace.py writes: a record that still carries the dropped `file`
+// the Python client wrote: a record that still carries the dropped `file`
 // and `folders` keys is read (the decoder ignores unknown keys), and a missing
 // key reads as its zero (SPEC §5: old records stay readable, never migrated).
 type workspaceRecord struct {
@@ -132,19 +132,18 @@ func loadWorkspaceRecord(name string) (*workspaceRecord, error) {
 	return &r, nil
 }
 
-// saveWorkspaceRecord writes the record as deploy/workspace.py does: one space
+// saveWorkspaceRecord writes the record as the Python client did: one space
 // of indent and a final newline (json.dump(indent=1)), synced and renamed into
 // place (writeAtomic, ops.go).
 func saveWorkspaceRecord(r *workspaceRecord) error {
-	dir, err := workspaceStateDir()
+	path, err := workspaceRecordPath(r.Name)
 	if err != nil {
 		return err
 	}
 	// The record's own directory is not one the service's sweepAtomicTemps
 	// covers, so a killed save's temporary is reclaimed here, before the
 	// next write of any record.
-	workspaceSweepTemps(dir)
-	path := filepath.Join(dir, r.Name+".json")
+	workspaceSweepTemps(filepath.Dir(path))
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", " ")
@@ -205,7 +204,7 @@ func lockWorkspace(name string) (*workspaceLock, error) {
 func (l *workspaceLock) Close() error { return l.file.Close() }
 
 // workspaceFolderID is the folder of container NAME's volume VOLUME: the exact
-// bytes of deploy/workspace.py's folder_id, because the id names a folder the
+// bytes of the Python client's folder_id (testdata/folder-id.golden pins one), because the id names a folder the
 // next up must reattach.
 func workspaceFolderID(uid int, name, volume string) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", uid, name, volume)))
@@ -341,7 +340,7 @@ func workspaceCacheRm(name string) error {
 	return nil
 }
 
-// workspacePs prints the header and one row per record, as deploy/workspace.py
+// workspacePs prints the header and one row per record, as the Python client
 // does: the unit's ActiveState when systemd has the unit loaded, else down;
 // the caches column is "-" when the container names none.
 func workspacePs(ctx context.Context) error {

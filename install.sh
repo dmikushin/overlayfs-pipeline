@@ -268,8 +268,10 @@ else
     fi
     "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$stage/release" "$stage/release/bin"
     for file in "${files[@]}"; do
+        # `workspace` is the one engine binary under its own name: the same
+        # argv[0] is what makes it dispatch to the workspace commands.
         source=$file
-        [[ $file != workspace ]] || source=deploy/workspace.py
+        [[ $file != workspace ]] || source=build-snapshotter
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$source" "$stage/release/$file"
     done
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"

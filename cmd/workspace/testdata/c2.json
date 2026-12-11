@@ -1,0 +1,12 @@
+{
+ "name": "c2",
+ "uid": 1000,
+ "unit": "overlayfs-workspace-c2.service",
+ "native": {
+  "command": [
+   "true"
+  ]
+ },
+ "attachments": [],
+ "caches": []
+}

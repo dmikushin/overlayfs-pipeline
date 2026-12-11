@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,7 +16,7 @@ import (
 )
 
 // S1 of the Workspace port (W1 workspace-spec): the container records and the
-// cache registry deploy/workspace.py writes are the Go code's, and `ps` prints
+// cache registry the Python client wrote are the Go code's, and `ps` prints
 // the Python tool's rows for them. The fixture records are written by the
 // Python tool itself, and the Python tool reads back what the Go code wrote.
 
@@ -33,34 +32,32 @@ type workspaceFixture struct {
 	logFile string
 }
 
-const fixtureSystemctl = "#!/usr/bin/python3\n" + `
+const fixtureSystemctl = `#!/bin/sh
 # The test's systemctl: the units of a scripted user manager, and its log.
-import os, sys
-# verb: the first word after the manager's own --user.
-argv = [a for a in sys.argv[1:] if a != "--user"]
-verb, rest = argv[0], argv[1:]
-units_file = sys.argv[0] + ".units"
-try:
-    with open(units_file) as f:
-        units = {k: v for k, v in (line.split() for line in f)}
-except FileNotFoundError:
-    units = {"overlayfs-workspace-c1.service": "active", "overlayfs-workspace-c2.service": "failed"}
-if verb == "stop":
-    units[rest[-1]] = "inactive"
-with open(units_file, "w") as f:
-    f.writelines("%s %s\n" % kv for kv in units.items())
-with open(sys.argv[0] + ".log", "a") as log:
-    log.write(" ".join(sys.argv[1:]) + "\n")
-if verb in ("reset-failed", "stop"):
-    sys.exit(0)
-# --user is the manager's own argument; the unit is the command line's last word.
-unit = rest[-1]
-state = units.get(unit)
-if state is None:
-    print("LoadState=not-found")
-else:
-    print("ActiveState=%s\nSubState=%s\nMainPID=%s\nResult=success\nExecMainStatus=0\nLoadState=loaded"
-          % (state, "dead" if state == "inactive" else "running", "0" if state == "inactive" else "4242"))
+# verb is the first word after the manager's own --user; the unit is the last.
+verb=; rest=
+for a in "$@"; do
+  [ "$a" = "--user" ] && continue
+  if [ -z "$verb" ]; then verb=$a; else rest=$a; fi
+done
+units_file=$0.units
+if [ ! -f "$units_file" ]; then
+  printf '%s\n' 'overlayfs-workspace-c1.service active' 'overlayfs-workspace-c2.service failed' > "$units_file"
+fi
+printf '%s %s\n' "$verb" "$rest" >> "$0.log"
+if [ "$verb" = stop ]; then
+  printf '%s inactive\n' "$rest" >> "$units_file"
+fi
+if [ "$verb" = stop ] || [ "$verb" = reset-failed ]; then
+  exit 0
+fi
+state=$(awk -v u="$rest" '$1 == u { s = $2 } END { print s }' "$units_file")
+case $state in
+active)   printf 'ActiveState=active\nSubState=running\nMainPID=4242\nResult=success\nExecMainStatus=0\nLoadState=loaded\n' ;;
+failed)   printf 'ActiveState=failed\nSubState=dead\nMainPID=0\nResult=exit-code\nExecMainStatus=1\nLoadState=loaded\n' ;;
+inactive) printf 'ActiveState=inactive\nSubState=dead\nMainPID=0\nResult=success\nExecMainStatus=0\nLoadState=loaded\n' ;;
+*)        printf 'LoadState=not-found\n' ;;
+esac
 `
 
 func newWorkspaceFixture(t *testing.T) *workspaceFixture {
@@ -95,125 +92,52 @@ func (f *workspaceFixture) calls() string {
 	return string(data)
 }
 
-// writeRecords writes the two fixture records with deploy/workspace.py's own
-// load_container and save_record; a container file it does not take (no yaml)
-// or no python3 skips the test.
-func (f *workspaceFixture) writeRecords() (container string) {
+// golden reads one recorded file of testdata: what the Python client wrote or
+// printed for the fixture records, before deploy/workspace.py was removed.
+func golden(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// writeRecords places the recorded records in the state directory: c1 (one
+// volume and one cache, written by deploy/workspace.py), c2 (no attachments)
+// and k1 (an attachment the record names, unknown to the scripted manager).
+func (f *workspaceFixture) writeRecords() {
 	f.t.Helper()
-	container = filepath.Join(f.home, "c1.yml")
-	if err := os.WriteFile(container, []byte(`command: ["/bin/true"]
-env:
-  HOME: "/tmp"
-volumes:
-  - name: p
-    target: /work
-caches:
-  - name: redis
-    target: /run/redis
-`), 0600); err != nil {
+	dir, err := workspaceStateDir()
+	if err != nil {
 		f.t.Fatal(err)
 	}
-	const script = `
-import importlib.util, os, sys
-spec = importlib.util.spec_from_file_location("workspace", sys.argv[1])
-w = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(w)
-doc, attachments, caches = w.load_container(sys.argv[2])
-for a in attachments:
-    a["folder"] = w.folder_id("c1", a["volume"])
-for c in caches:
-    c["socket"] = "/srv/cache.sock"
-w.save_record({"name": "c1", "uid": os.getuid(), "unit": w.unit_of("c1"),
-               "native": doc, "attachments": attachments, "caches": caches})
-w.save_record({"name": "k1", "uid": os.getuid(), "unit": w.unit_of("k1"),
-               "native": {"command": ["true"]}, "attachments": [], "caches": []})
-`
-	cmd := exec.Command("python3", "-c", script, workspacePython(f.t), container)
-	cmd.Env = append(os.Environ(), f.env...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		f.t.Skipf("deploy/workspace.py does not write the fixture records (%v): %s", err, out)
+	for _, name := range []string{"c1", "c2", "k1"} {
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(golden(f.t, name+".json")), 0600); err != nil {
+			f.t.Fatal(err)
+		}
 	}
-	return container
 }
 
-// pythonWorkspace runs deploy/workspace.py ARGS under the fixture.
-func (f *workspaceFixture) pythonWorkspace(args ...string) string {
-	f.t.Helper()
-	cmd := exec.Command("python3", append([]string{workspacePython(f.t)}, args...)...)
-	cmd.Env = append(os.Environ(), f.env...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		f.t.Fatalf("deploy/workspace.py %v: %v: %s", args, err, out)
-	}
-	return string(out)
-}
+// wantPs is the recorded `ps` for those records under the scripted manager:
+// c1 active, c2 failed, k1 unknown to systemd (down).
+func (f *workspaceFixture) wantPs() string { return golden(f.t, "ps.golden") }
 
-// workspacePython is deploy/workspace.py in this tree.
-func workspacePython(t *testing.T) string {
-	t.Helper()
-	p, err := filepath.Abs(filepath.Join("..", "..", "deploy", "workspace.py"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(p); err != nil {
-		t.Skipf("deploy/workspace.py: %v", err)
-	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not found")
-	}
-	return p
-}
-
-// wantPs is the Python tool's `ps` for the fixture records under the scripted
-// manager: c1 active, c2 failed, k1 unknown to systemd (down).
-func (f *workspaceFixture) wantPs() string {
-	folder := workspaceFolderID(os.Getuid(), "c1", "p")
-	if got, err := pythonFolderID(os.Getuid(), "c1", "p"); err == nil && got != folder {
-		f.t.Fatalf("the Go folder id %s is not the Python tool's %s", folder, got)
-	}
-	return "NAME\tSTATE\tVOLUMES\tCACHES\n" +
-		"c1\tactive\tp:/work=" + folder + "\tredis:/run/redis\n" +
-		"c2\tfailed\t\t-\n" +
-		"k1\tdown\tp:/x=w1\t-\n"
-}
-
-func pythonFolderID(uid int, name, volume string) (string, error) {
-	out, err := exec.Command("python3", "-c", `import hashlib, sys
-print("w" + hashlib.sha256(("%d\0%s\0%s" % (int(sys.argv[1]), sys.argv[2], sys.argv[3])).encode()).hexdigest()[:20])`,
-		fmt.Sprint(uid), name, volume).Output()
-	return strings.TrimSpace(string(out)), err
-}
-
-func TestWorkspacePsOnPythonRecords(t *testing.T) {
+// TestWorkspacePsGolden: the rows for the records deploy/workspace.py wrote,
+// as that tool printed them before it was removed (testdata/ps.golden).
+func TestWorkspacePsGolden(t *testing.T) {
 	f := newWorkspaceFixture(t)
-	// The Python tool's ps reads rec["caches"] as a list: a record that names
-	// no cache writes [] (this code writes [] too).
-	f.writeRecords()
 	f.setenv()
-	if err := saveWorkspaceRecord(&workspaceRecord{Name: "c2", UID: os.Getuid(), Unit: workspaceUnit("c2"),
-		Attachments: []workspaceAttachment{}, Caches: []workspaceCache{}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveWorkspaceRecord(&workspaceRecord{Name: "k1", UID: os.Getuid(), Unit: workspaceUnit("k1"),
-		Attachments: []workspaceAttachment{{Volume: "p", Target: "/x", Folder: "w1"}}, Caches: []workspaceCache{}}); err != nil {
-		t.Fatal(err)
-	}
-	want := f.wantPs()
+	f.writeRecords()
 	got, err := workspacePsString(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != want {
-		t.Fatalf("Go ps printed\n%q\nwant\n%q", got, want)
-	}
-	if py := f.pythonWorkspace("ps"); py != want {
-		t.Fatalf("deploy/workspace.py ps printed\n%q\nwant\n%q", py, want)
+	if want := f.wantPs(); got != want {
+		t.Fatalf("ps printed\n%q\nwant\n%q", got, want)
 	}
 }
 
-// TestWorkspaceRecordRoundTrip: the native document is read as the Python tool
-// holds it (scalars as the text of the file), and a Go save leaves a record the
-// Python tool reads with the same rows.
 // TestWorkspaceSweepRecordTemps: a save killed between its temporary and its
 // rename leaves ".<name>.json-<digits>" in the record's directory, which the
 // service's sweepAtomicTemps does not cover; the next save of any record
@@ -255,20 +179,20 @@ func TestWorkspaceSweepRecordTemps(t *testing.T) {
 			t.Fatalf("%s: removed (%v)", kept, err)
 		}
 	}
-	if rec, err := loadWorkspaceRecord("c1"); err != nil || rec == nil || rec.Name != "c1" {
-		t.Fatalf("record after the save: %v %v", rec, err)
-	}
 }
 
-func TestWorkspaceRecordRoundTrip(t *testing.T) {
+// TestWorkspaceRecordGoldenRoundTrip: the recorded native document is read as
+// the Python tool held it (every scalar its text), and after this code writes
+// the record again the rows are still the recorded ones.
+func TestWorkspaceRecordGoldenRoundTrip(t *testing.T) {
 	f := newWorkspaceFixture(t)
-	f.writeRecords()
 	f.setenv()
+	f.writeRecords()
 	rec, err := loadWorkspaceRecord("c1")
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v %v", rec, err)
 	}
-	if rec.UID != os.Getuid() || rec.Unit != "overlayfs-workspace-c1.service" || len(rec.Attachments) != 1 || len(rec.Caches) != 1 {
+	if rec.Unit != "overlayfs-workspace-c1.service" || len(rec.Attachments) != 1 || len(rec.Caches) != 1 {
 		t.Fatalf("record %+v", rec)
 	}
 	var native map[string]any
@@ -276,20 +200,30 @@ func TestWorkspaceRecordRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if home, ok := native["env"].(map[string]any)["HOME"].(string); !ok || home != "/tmp" {
-		t.Fatalf("native env HOME = %v, want the file's text /tmp", native["env"])
+		t.Fatalf("native env HOME = %v, want the recorded text /tmp", native["env"])
 	}
-	if err := saveWorkspaceRecord(rec); err != nil {
+	for _, name := range []string{"c1", "c2", "k1"} {
+		r, err := loadWorkspaceRecord(name)
+		if err != nil || r == nil {
+			t.Fatalf("%s: %v %v", name, r, err)
+		}
+		if err := saveWorkspaceRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := workspacePsString(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := "NAME\tSTATE\tVOLUMES\tCACHES\n" +
-		"c1\tactive\tp:/work=" + rec.Attachments[0].Folder + "\tredis:/run/redis\n" +
-		"k1\tdown\t\t-\n"
-	if py := f.pythonWorkspace("ps"); py != want {
-		t.Fatalf("deploy/workspace.py ps after the Go save:\n%q\nwant\n%q", py, want)
+	if want := f.wantPs(); got != want {
+		t.Fatalf("ps after the Go save printed\n%q\nwant\n%q", got, want)
 	}
 }
 
-func TestWorkspaceCacheRegistryReadByPython(t *testing.T) {
+// TestWorkspaceCacheRecordGolden: the registry file this code writes is the
+// document the Python tool wrote and read back - the same keys, the resolved
+// socket and the device and inode of the socket, placeholdered in the golden.
+func TestWorkspaceCacheRecordGolden(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
 	sock := filepath.Join(f.home, "cache.sock")
@@ -309,22 +243,43 @@ func TestWorkspaceCacheRegistryReadByPython(t *testing.T) {
 	if after := strings.Count(f.calls(), "show"); after != before {
 		t.Fatalf("cache commands asked systemd %d times", after-before)
 	}
-	const script = `
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("workspace", sys.argv[1])
-w = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(w)
-print(w.cache_socket("redis", "test"))
-`
-	cmd := exec.Command("python3", "-c", script, workspacePython(t))
-	cmd.Env = append(os.Environ(), f.env...)
-	out, err := cmd.Output()
+
+	path, err := workspaceCachePath("redis")
 	if err != nil {
-		t.Fatalf("deploy/workspace.py cache_socket: %v", err)
+		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(out)) != sock {
-		t.Fatalf("deploy/workspace.py read %q, the Go code wrote %q", out, sock)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	want := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(golden(t, "cache-record.golden")), &want); err != nil {
+		t.Fatalf("the golden: %v", err)
+	}
+	got := map[string]json.RawMessage{}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("the registry file %q: %v", data, err)
+	}
+	for key := range want {
+		if _, ok := got[key]; !ok {
+			t.Fatalf("the registry file %q has no %q", data, key)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("the registry file %q has %d keys, the recorded document %d", data, len(got), len(want))
+	}
+	var rec workspaceCacheRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(sock, &st); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Name != "redis" || rec.Socket != sock || rec.Inode != [2]uint64{st.Dev, st.Ino} {
+		t.Fatalf("registry %+v, want redis %s [%d %d]", rec, sock, st.Dev, st.Ino)
+	}
+
 	if err := workspaceCacheCreate("redis", sock); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("second create: %v, want already exists", err)
 	}
@@ -370,6 +325,97 @@ func TestWorkspaceCacheRefusesControlSocket(t *testing.T) {
 	}
 }
 
+// TestWorkspaceCacheRegistryCases: the cases the Python registry suite kept
+// besides the ones above - a hard link and a symlink to the control socket, a
+// name that is too long, a socket reached through a symlink (recorded
+// resolved), a recorded socket swapped for a link to the control socket, and
+// the control socket list itself with and without the configured one.
+func TestWorkspaceCacheRegistryCases(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	f.setenv()
+	dir := t.TempDir()
+	control := filepath.Join(dir, "control.sock")
+	l, err := net.Listen("unix", control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	sock := filepath.Join(dir, "cache.sock")
+	l2, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+
+	t.Setenv(controlEnv, control)
+	if got := workspaceControlSockets(); len(got) != 2 || got[0] != control || got[1] != defaultControl {
+		t.Fatalf("control sockets %v", got)
+	}
+	if err := unix.Link(control, filepath.Join(dir, "hard.sock")); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspaceCacheCreate("c1", filepath.Join(dir, "hard.sock")); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("hard link to the control socket: %v", err)
+	}
+	if err := workspaceCacheCreate("c2", filepath.Join(dir, "absent", "x.sock")); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("absent socket: %v", err)
+	}
+	if err := workspaceCacheCreate(strings.Repeat("c", 49), sock); err == nil || !strings.Contains(err.Error(), "must match") {
+		t.Fatalf("long name: %v", err)
+	}
+	// A symlink to an ordinary socket is recorded resolved.
+	link := filepath.Join(dir, "link.sock")
+	if err := os.Symlink(sock, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspaceCacheCreate("linked", link); err != nil {
+		t.Fatal(err)
+	}
+	path, err := workspaceCachePath("linked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec workspaceCacheRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Socket != sock {
+		t.Fatalf("a symlinked socket was recorded as %q, want the resolved %q", rec.Socket, sock)
+	}
+	// The configured control socket is refused under the default as well when
+	// the environment names it; with no environment the list is the default.
+	t.Setenv(controlEnv, "")
+	if got := workspaceControlSockets(); len(got) != 1 || got[0] != defaultControl {
+		t.Fatalf("control sockets without the environment %v", got)
+	}
+
+	// A recorded socket whose path now names a link to the control socket is
+	// refused when the container uses it.
+	t.Setenv(controlEnv, control)
+	swap := filepath.Join(dir, "swap.sock")
+	l3, err := net.Listen("unix", swap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l3.Close()
+	if err := workspaceCacheCreate("swap", swap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(swap); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(control, swap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspaceCacheSocket("swap", "test"); err == nil || !strings.Contains(err.Error(), "control socket") {
+		t.Fatalf("swapped-to-control socket: %v", err)
+	}
+}
+
 func TestWorkspaceCacheSocketReplaced(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
@@ -399,8 +445,8 @@ func TestWorkspaceCacheSocketReplaced(t *testing.T) {
 // is refused before systemd is asked anything.
 func TestWorkspaceDown(t *testing.T) {
 	f := newWorkspaceFixture(t)
-	f.writeRecords()
 	f.setenv()
+	f.writeRecords()
 	folderStub(t)
 	before := strings.Count(f.calls(), "show")
 	if err := workspaceDown(context.Background(), "absent"); err == nil || !strings.Contains(err.Error(), "does not exist") {
@@ -423,8 +469,8 @@ func TestWorkspaceDown(t *testing.T) {
 // TestWorkspaceDownHeld: a record held by another up/down is refused.
 func TestWorkspaceDownHeld(t *testing.T) {
 	f := newWorkspaceFixture(t)
-	f.writeRecords()
 	f.setenv()
+	f.writeRecords()
 	folderStub(t)
 	l, err := lockWorkspace("c1")
 	if err != nil {
@@ -447,36 +493,27 @@ func TestWorkspaceLockExcludes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	// The same flock from another process, as a second up/down would take it.
-	const script = `import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    print("free")
-except BlockingIOError:
-    print("held")
-`
-	dir := filepath.Join(f.home, "state", "overlayfs-pipeline", "workspaces")
-	cmd := exec.Command("python3", "-c", script, filepath.Join(dir, "c1.lock"))
-	out, err := cmd.CombinedOutput()
+	// A second open and flock of the same file, as a second up/down takes it:
+	// flock locks belong to the open file description, so this must be refused
+	// even from one process.
+	dir, err := workspaceStateDir()
 	if err != nil {
-		t.Fatal(err, string(out))
+		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(out)) != "held" {
-		t.Fatalf("the lock is not exclusive: %s", out)
+	fd, err := unix.Open(filepath.Join(dir, "c1.lock"), unix.O_RDWR|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != unix.EWOULDBLOCK {
+		t.Fatalf("the lock is not exclusive: flock returned %v", err)
 	}
 }
 
 func TestWorkspaceFolderID(t *testing.T) {
-	got, err := pythonFolderID(4242, "c1", "p")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id := workspaceFolderID(4242, "c1", "p"); id != got {
-		t.Fatalf("folder id %q, deploy/workspace.py's %q", id, got)
-	}
-	if !workspaceName.MatchString(workspaceFolderID(4242, "c1", "p")) {
-		t.Fatal("the folder id does not match the folder id pattern")
+	want := strings.TrimSpace(golden(t, "folder-id.golden"))
+	if id := workspaceFolderID(4242, "c1", "p"); id != want {
+		t.Fatalf("folder id %q, the recorded deploy/workspace.py id %q", id, want)
 	}
 }
 

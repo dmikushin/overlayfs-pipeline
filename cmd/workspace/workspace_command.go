@@ -21,6 +21,17 @@ const workspaceUsage = `usage: workspace up -f FILE --name NAME [--bwrap BIN]
 `
 
 func workspaceCommand(ctx context.Context, args []string) error {
+	// `workspace` and `workspace --help` print the usage; only the first is an
+	// error, as every other command of this binary treats a bare invocation.
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, workspaceUsage)
+		return usageError{errors.New("no workspace command given")}
+	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprint(os.Stdout, workspaceUsage)
+		return nil
+	}
 	if _, err := workspaceArg(args, 0); err != nil {
 		fmt.Fprint(os.Stderr, workspaceUsage)
 		return usageError{err}

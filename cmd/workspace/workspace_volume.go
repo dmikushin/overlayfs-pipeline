@@ -1,14 +1,13 @@
 package main
 
-// The "volume" commands of deploy/workspace.py, slice S2 of the W1
-// workspace-spec. The `workspace` entry point, the rest of the command
-// surface, the records and the paths belong to W2 (workspace.go,
-// workspace_command.go); this file adds only `volume create`, which the
-// service already implements as an ordinary project: HEAD of the checkout is
-// imported with `up --source`. The script's --client and --bwrap-python
-// options are gone: the binary is installed under the name `workspace`, and
-// it reaches the service through $BUILD_SNAPSHOTTER_CONTROL like every other
-// client command.
+// The "volume" commands, slice S2 of the W1 workspace-spec. The `workspace`
+// entry point, the rest of the command surface, the records and the paths
+// belong to W2 (workspace.go, workspace_command.go); this file adds only
+// `volume create`, which the service already implements as an ordinary
+// project: HEAD of the checkout is imported with `up --source`. The Python
+// client's --client and --bwrap-python options are gone with it: the binary
+// is installed under the name `workspace`, and it reaches the service through
+// $BUILD_SNAPSHOTTER_CONTROL like every other client command.
 
 import (
 	"context"
@@ -59,7 +58,7 @@ func workspaceVolumeMain(ctx context.Context, args []string) error {
 	return workspaceVolumeCreate(ctx, volumeRoot, rest[1:])
 }
 
-// workspaceVolumeCreate is deploy/workspace.py:cmd_volume_create: it writes a
+// workspaceVolumeCreate was deploy/workspace.py:cmd_volume_create: it writes a
 // one-project file in the runtime directory and runs `up -f FILE --source DIR`
 // in DIRECTORY (clientUp, project.go), so HEAD of the checkout is published and
 // checked out at <root>/NAME.
@@ -103,7 +102,7 @@ func workspaceVolumeCreate(ctx context.Context, volumeRoot string, args []string
 	return clientUp(ctx, []string{"-f", file, "--source", src})
 }
 
-// workspaceRuntime is deploy/workspace.py:runtime_dir: the caller's runtime
+// workspaceRuntime was deploy/workspace.py:runtime_dir: the caller's runtime
 // directory, which holds this run's temporary project file.
 func workspaceRuntime() (string, error) {
 	base := os.Getenv("XDG_RUNTIME_DIR")

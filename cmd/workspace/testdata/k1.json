@@ -1,0 +1,18 @@
+{
+ "name": "k1",
+ "uid": 1000,
+ "unit": "overlayfs-workspace-k1.service",
+ "native": {
+  "command": [
+   "true"
+  ]
+ },
+ "attachments": [
+  {
+   "volume": "p",
+   "target": "/x",
+   "folder": "w1"
+  }
+ ],
+ "caches": []
+}

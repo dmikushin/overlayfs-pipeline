@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Acceptance of deploy/workspace.py: named base volumes and workspace containers.
+"""Acceptance of the workspace command (cmd/workspace): named base volumes and workspace containers.
 
-usage: FOLDER_SVC=overlayfs-pipeline-exp-ws workspace_acceptance.py --tree DIR --fuse BINARY --bwrap DIR
-                                                                    [--redis-server BIN --storage-helper BIN --bwrap-bin BIN --demo-home DIR]
+usage: FOLDER_SVC=overlayfs-pipeline-exp-ws workspace_acceptance.py --tree DIR --fuse BINARY --bwrap DIR --bwrap-bin BIN
+                                                                    [--redis-server BIN --storage-helper BIN --demo-home DIR]
                                                                     [--root DIR] [--keep]
 
-DIR holds a built `bs` and the repository's scripts; --bwrap holds _bwrap.so and libbwrap.so.0 of
-bubblewrap 54d7fe3a6ca9 or later (parse_config, spawn_config). Environment, disposable service and
-users: tests/folder_acceptance.py (Env). The agent user must linger (its own systemd user manager
-runs the containers).
+DIR holds a built `bs` and the repository's scripts; the same binary is installed as `workspace`,
+which is what the scenario runs. --bwrap holds _bwrap.so and libbwrap.so.0 for the fixture's
+sandboxes; --bwrap-bin is the bwrap executable the workspace commands validate with `--check` and
+run the containers with (bubblewrap b1-config-check 4e6a68f or later). Environment, disposable
+service and users: tests/folder_acceptance.py (Env). The agent user must linger (its own systemd
+user manager runs the containers).
 
 Scenario: two volumes (vola, volb) from two Git checkouts; containers c1 and c2 attach both. Each
 writes its own files; the writes stay private; `down c1` leaves c2 running and intact; `up c1`
@@ -65,17 +67,20 @@ for v in a b; do
 done
 '''
         self.as_agent("env", "H=" + self.home, "sh", "-c", script)
-        self.root("install", "-m", "0755", os.path.join(os.path.dirname(HERE), "deploy", "workspace.py"),
-                  os.path.join(self.bin, "workspace.py"))
+        # The engine binary under the name `workspace`: that name is what makes
+        # it dispatch to the workspace commands (main.go).
+        if not self.a.bwrap_bin:
+            raise SystemExit("workspace_acceptance: --bwrap-bin is required: the workspace commands run the bwrap "
+                             "binary with `--check`, not the Python module")
+        self.root("install", "-m", "0755", os.path.join(self.a.tree, "build-snapshotter"),
+                  os.path.join(self.bin, "workspace"))
         self.agent_xdg = "/run/user/%d" % self.agent_uid
 
     def ws(self, *args, **kw):
-        py = os.path.join(self.bin, "py")
         return self.as_agent("env", "XDG_RUNTIME_DIR=" + self.agent_xdg,
                              "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % self.agent_xdg,
-                             "BWRAP_PYTHON=" + py, "LD_LIBRARY_PATH=" + py, "WORKSPACE_VOLUME_ROOT=" + self.bp,
-                             "python3", os.path.join(self.bin, "workspace.py"), "--client", os.path.join(self.bin, "bs"),
-                             *args, **kw)
+                             "BWRAP_BIN=" + self.a.bwrap_bin, "WORKSPACE_VOLUME_ROOT=" + self.bp,
+                             os.path.join(self.bin, "workspace"), *args, **kw)
 
     def unit(self, name):
         return self.as_agent("env", "XDG_RUNTIME_DIR=" + self.agent_xdg,
@@ -222,7 +227,7 @@ def shared_cache_demo(e, a):
     e.root("setfacl", "-m", "u:%d:x,d:u:%d:rx" % (uid, uid), e.svc + "/projects")
     env = dict(os.environ, HOME=a.demo_home, BUILD_SNAPSHOTTER_CONTROL=control,
                WORKSPACE_VOLUME_ROOT=e.bp, WORKSPACE_DEMO_STATE=e.svc + "/state",
-               BWRAP_PYTHON=a.bwrap, LD_LIBRARY_PATH=a.bwrap, WORKSPACE_CLIENT=os.path.join(e.bin, "bs"),
+               WORKSPACE_BIN=os.path.join(e.bin, "workspace"),
                BWRAP_BIN=a.bwrap_bin, WORKSPACE_DEMO_REDIS_SERVER=a.redis_server, CCACHE_STORAGE_REDIS=a.storage_helper)
     env.pop("XDG_STATE_HOME", None)
     run_sh = os.path.join(os.path.dirname(HERE), "examples", "hello-two-volumes", "run.sh")
@@ -247,7 +252,7 @@ def main():
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--redis-server", help="redis-server or valkey-server for the shared cache demo")
     a.add_argument("--storage-helper", help="ccache-storage-redis for the shared cache demo")
-    a.add_argument("--bwrap-bin", help="bwrap executable that runs YAML (cache priming)")
+    a.add_argument("--bwrap-bin", required=True, help="the bwrap executable: --check validates a document, and the sandbox runs it")
     a.add_argument("--demo-home", help="HOME of the operator running the demo (its temporary data)")
     a = a.parse_args()
     if AGENT != "overlayfs-pipeline-exp-ws-agent" and not os.environ.get("FOLDER_SVC"):

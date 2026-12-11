@@ -1,0 +1,27 @@
+{
+ "name": "c1",
+ "uid": 1000,
+ "unit": "overlayfs-workspace-c1.service",
+ "native": {
+  "command": [
+   "/bin/true"
+  ],
+  "env": {
+   "HOME": "/tmp"
+  }
+ },
+ "attachments": [
+  {
+   "volume": "p",
+   "target": "/work",
+   "folder": "w12465d396f1c7b3c4740"
+  }
+ ],
+ "caches": [
+  {
+   "cache": "redis",
+   "target": "/run/redis",
+   "socket": "/srv/cache.sock"
+  }
+ ]
+}

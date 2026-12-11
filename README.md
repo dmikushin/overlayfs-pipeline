@@ -1,6 +1,6 @@
 # overlayfs-pipeline
 
-A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. `deploy/workspace.py` attaches such folders to native bubblewrap containers as named volumes and runs the container as the caller.
+A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. The engine binary, run as `workspace`, attaches such folders to native bubblewrap containers as named volumes and runs the container as the caller.
 
 The service does not build, verify or publish commits. Run ordinary build commands in the workspace and let Git run the project's own commit hooks.
 
@@ -28,24 +28,24 @@ folder:
 
 ## Workspace containers over named volumes
 
-`deploy/workspace.py` (bubblewrap 54d7fe3a6ca9 or later: `parse_config`, `spawn_config`):
+`workspace` (the engine binary under that name; bubblewrap with `--check`, b1-config-check 4e6a68f or later):
 
 ```
-workspace.py volume create NAME DIRECTORY   # HEAD of the Git checkout becomes volume NAME
-workspace.py up -f FILE --name NAME         # start container NAME
-workspace.py down NAME                      # stop it; its uppers are kept
-workspace.py ps
-workspace.py cache create NAME SOCKET       # register an operator-approved cache socket
-workspace.py cache rm NAME
+workspace volume create NAME DIRECTORY   # HEAD of the Git checkout becomes volume NAME
+workspace up -f FILE --name NAME         # start container NAME
+workspace down NAME                      # stop it; its uppers are kept
+workspace ps
+workspace cache create NAME SOCKET       # register an operator-approved cache socket
+workspace cache rm NAME
 ```
 
-A volume is a project of the service; `volume create` imports it with `up --source` (no project code runs) at the build path `<volume root>/NAME`, where the root (`--volume-root` or `$WORKSPACE_VOLUME_ROOT`) must lie under the service's `project_paths`. FILE is a native bubblewrap configuration plus `volumes: [{name, target}]` and `caches: [{name, target}]`; both are removed and the rest goes to `bwrap.parse_config` unchanged; the volume binds are appended after the native options. Each attachment is a private, persistent upper (a folder owned by the caller) per caller, container and volume; containers never share a writable layer, and the next `up` of the same name reattaches the same uppers. The container runs with the caller's credentials in the caller's systemd user manager (`overlayfs-workspace-NAME.service`), never as the service user. `up` reserves the container's record and its folders and leases them before the sandbox starts, and undoes a failed start; `down` waits for the unit to exit before it drops the leases. A named cache is a socket of a cache service the operator runs; every container naming it gets that one socket bound at its target and shares the service as one trust domain (the read-only bind does not limit what clients send). `cache create` refuses the storage service's control socket under any path. Acceptance: `tests/workspace_acceptance.py` (its shared-cache part needs `--redis-server`, `--storage-helper`, `--bwrap-bin` and `--demo-home`, and fails without them) and `tests/workspace_cache_registry.py`.
+A volume is a project of the service; `volume create` imports it with `up --source` (no project code runs) at the build path `<volume root>/NAME`, where the root (`--volume-root` or `$WORKSPACE_VOLUME_ROOT`) must lie under the service's `project_paths`. FILE is a native bubblewrap configuration plus `volumes: [{name, target}]` and `caches: [{name, target}]`; both are removed and the rest is validated by `bwrap --check` and later run by the `bwrap` binary unchanged; the volume binds are appended after the native options. Each attachment is a private, persistent upper (a folder owned by the caller) per caller, container and volume; containers never share a writable layer, and the next `up` of the same name reattaches the same uppers. The container runs with the caller's credentials in the caller's systemd user manager (`overlayfs-workspace-NAME.service`), never as the service user. `up` reserves the container's record and its folders and leases them before the sandbox starts, and undoes a failed start; `down` waits for the unit to exit before it drops the leases. A named cache is a socket of a cache service the operator runs; every container naming it gets that one socket bound at its target and shares the service as one trust domain (the read-only bind does not limit what clients send). `cache create` refuses the storage service's control socket under any path. Acceptance: `tests/workspace_acceptance.py` (it needs `--bwrap-bin`, and its shared-cache part needs `--redis-server`, `--storage-helper` and `--demo-home`; it fails without them). The record, registry and `ps` formats are pinned by recorded goldens in `cmd/workspace/testdata` and the `cmd/workspace` Go tests.
 
 ## Architecture
 
 - `build-snapshotter daemon` runs under its own system user. Clients connect through its group-restricted control socket; the store and state belong to the service.
-- The fuse-overlayfs fork mounts a writable folder over shared source layers. `workspace.py up` creates the folder and leases it on the container's unit for as long as the container runs. The service refuses to release a leased folder, and the idle reaper keeps it.
-- `deploy/workspace.py` runs the container with the caller's credentials in the caller's systemd user manager through `bwrap.spawn_config()`; its native options decide mounts, `/tmp` and network, and the folder mounts are bound at their targets. See the [workspace reference](skills/overlayfs-pipeline/SKILL.md#workspace-containers-deployworkspacepy).
+- The fuse-overlayfs fork mounts a writable folder over shared source layers. `workspace up` creates the folder and leases it on the container's unit for as long as the container runs. The service refuses to release a leased folder, and the idle reaper keeps it.
+- `workspace` runs the container with the caller's credentials in the caller's systemd user manager through the `bwrap` binary; its native options decide mounts, `/tmp` and network, and the folder mounts are bound at their targets. See the [workspace reference](skills/overlayfs-pipeline/SKILL.md#workspace-containers-workspace).
 - The folder's restricted agent socket is separate from the control socket. It supports workspace operations such as syncing Git objects to the service for recovery; it is not a Git remote. Workspace containers do not bind it.
 
 ## Install
@@ -88,7 +88,7 @@ Put `OUT` outside the checkout. The folder acceptance tests use their own dispos
 |---|---|
 | `cmd/workspace/` | daemon and snapshot lifecycle |
 | `folder_*.py` | the service's folder helpers still shipped in a release: `folder_rechain.py`, `folder_safepath.py` |
-| `deploy/workspace.py` | workspace containers over named volumes |
+| `cmd/workspace/workspace*.go` | the `workspace` command: volumes, containers, caches |
 | `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
 | `examples/` | runnable project examples |
 | `tests/`, `integration_test.py` | acceptance and integration tests |

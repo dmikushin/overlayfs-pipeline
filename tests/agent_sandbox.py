@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """TEST FIXTURE ONLY (not installed): run an agent's command in the sandbox of one working folder
 (design/one-folder.md section 4, amendments A3, D2, D3, S1-S4, S6, C7; slice S3). The public
-interface is deploy/workspace.py; the folder test suites keep this launcher to exercise the folder
+interface is the workspace command (cmd/workspace); the folder test suites keep this launcher to exercise the folder
 agent channel, repository protections and leases it binds.
 
 usage: agent_sandbox.py --project P [--name N] [--base REV] [--release] [options] [-- CMD...]

@@ -10,8 +10,8 @@ fi
 
 # Run the source-overlay demonstration without a compiler cache.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-client=${WORKSPACE_CLIENT:-build-snapshotter}
-run() { python3 "$here/../../deploy/workspace.py" --client "$client" "$@"; }
+workspace=${WORKSPACE_BIN:-workspace}
+run() { "$workspace" "$@"; }
 mode=source
 . "$here/../multi-user-demo.sh"
 demo_main
