@@ -133,12 +133,12 @@ func (p *project) folderBuildPaths() []string {
 // own directories.
 func pathProblems(cfg *Config, key, dir string) []string {
 	if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return strings.HasPrefix(dir, prefix+"/") }) {
-		return []string{fmt.Sprintf("%s %q is not under an allowed prefix (config project_paths: %s)", key, dir, strings.Join(cfg.ProjectPaths, " "))}
+		return []string{fmt.Sprintf("%s %q is not under an allowed prefix (config project_paths: %s)", key, clipClient(dir), strings.Join(cfg.ProjectPaths, " "))}
 	}
 	var problems []string
 	for _, own := range pipelineDirs(cfg) {
 		if overlapsDir(dir, own) {
-			problems = append(problems, fmt.Sprintf("%s %q overlaps the pipeline's directory %s", key, dir, own))
+			problems = append(problems, fmt.Sprintf("%s %q overlaps the pipeline's directory %s", key, clipClient(dir), own))
 		}
 	}
 	return problems
@@ -172,14 +172,14 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		file.Restart = "unless-stopped"
 	case "no", "unless-stopped":
 	default:
-		problems = append(problems, fmt.Sprintf("restart must be no or unless-stopped, got %q", file.Restart))
+		problems = append(problems, fmt.Sprintf("restart must be no or unless-stopped, got %q", clipClient(file.Restart)))
 	}
 	if !projectName.MatchString(file.Project) {
-		problems = append(problems, fmt.Sprintf("project %q must match %s", file.Project, projectName))
+		problems = append(problems, fmt.Sprintf("project %q must match %s", clipClient(file.Project), projectName))
 	}
 	for _, prefix := range reservedPrefixes {
 		if strings.HasPrefix(file.Project, prefix) {
-			problems = append(problems, fmt.Sprintf("project %q starts with %s, a reserved snapshot prefix", file.Project, prefix))
+			problems = append(problems, fmt.Sprintf("project %q starts with %s, a reserved snapshot prefix", clipClient(file.Project), prefix))
 		}
 	}
 	if f := file.Folder; f != nil {
@@ -195,13 +195,13 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		}
 		for _, d := range f.BuildDirs {
 			if d == "" || d == "." || path.IsAbs(d) || path.Clean(d) != d || d == ".." || strings.HasPrefix(d, "../") || strings.Contains(d, ":") || strings.Contains(d, ",") {
-				problems = append(problems, fmt.Sprintf("folder.build_dirs entry %q must be a clean relative path inside the tree (not the root, no \"..\", \":\" or \",\")", d))
+				problems = append(problems, fmt.Sprintf("folder.build_dirs entry %q must be a clean relative path inside the tree (not the root, no \"..\", \":\" or \",\")", clipClient(d)))
 			}
 		}
 	}
 	if file.Path != "" {
 		if !absolute(file.Path) {
-			problems = append(problems, fmt.Sprintf("path %q must be an absolute canonical path", file.Path))
+			problems = append(problems, fmt.Sprintf("path %q must be an absolute canonical path", clipClient(file.Path)))
 		} else {
 			problems = append(problems, pathProblems(cfg, "path", file.Path)...)
 		}
@@ -221,7 +221,7 @@ func parseSize(text string) (uint64, error) {
 	}
 	value, err := strconv.ParseUint(text, 10, 64)
 	if err != nil || value == 0 {
-		return 0, fmt.Errorf("size %q must be a positive number with an optional K, M, G or T", text)
+		return 0, fmt.Errorf("size %q must be a positive number with an optional K, M, G or T", clipClient(text))
 	}
 	return value * multiplier, nil
 }

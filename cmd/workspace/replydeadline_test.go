@@ -107,3 +107,41 @@ func TestSweepRootRefusalBounded(t *testing.T) {
 	}
 	t.Logf("refusal %d bytes as JSON: %s", len(data), data)
 }
+
+// TestProjectFileRefusalBounded: every value parseProjectFile quotes comes
+// from the client's project file (up sends it on descriptor 3, up to
+// maxRequest bytes), so each is quoted through clipClient: a 60 KB value,
+// escape-heavy or not, earns a refusal under 1 KiB that still shows the
+// value's start and its length.
+func TestProjectFileRefusalBounded(t *testing.T) {
+	cfg := &Config{Root: "/srv/p/root", State: "/srv/p/state", View: "/srv/p/view", Projects: "/srv/p/projects", ProjectPaths: []string{"/srv"}}
+	long := func(start string) string { return start + strings.Repeat("<", 60000) }
+	ctl := "marker-" + strings.Repeat("\x01", 60000)
+	for _, c := range []struct{ name, yml, value, want string }{
+		{"project", "project: %q\npath: /srv/x\n", long("marker-"), "project %q must match"},
+		{"project_ctl", "project: %q\npath: /srv/x\n", ctl, "project %q must match"},
+		{"project_reserved", "project: %q\npath: /srv/x\n", "build-marker-" + strings.Repeat("a", 60000), "project %q starts with build-"},
+		{"restart", "project: p\npath: /srv/x\nrestart: %q\n", long("marker-"), "restart must be no or unless-stopped, got %q"},
+		{"build_dirs", "project: p\npath: /srv/x\nfolder:\n  build_dirs: [%q]\n", long("marker:"), "folder.build_dirs entry %q must be"},
+		{"max_upper_bytes", "project: p\npath: /srv/x\nfolder:\n  max_upper_bytes: %q\n", long("marker-"), "size %q must be"},
+		{"path_relative", "project: p\npath: %q\n", long("marker-"), "path %q must be an absolute canonical path"},
+		{"path_prefix", "project: p\npath: %q\n", long("/elsewhere/marker-"), "path %q is not under an allowed prefix"},
+		{"path_overlap", "project: p\npath: %q\n", long("/srv/p/state/marker-"), "path %q overlaps the pipeline's directory /srv/p/state"},
+	} {
+		yml := "version: 1\n" + fmt.Sprintf(c.yml, c.value)
+		_, err := parseProjectFile(cfg, []byte(yml))
+		if err == nil {
+			t.Errorf("%s: a project file with a 60 KB bad value was accepted", c.name)
+			continue
+		}
+		msg := err.Error()
+		data, _ := json.Marshal(controlReply{Exit: exitUsage, Error: msg})
+		if len(data) > 1024 {
+			t.Errorf("%s: refusal is %d bytes as JSON (want at most 1024): %.200s", c.name, len(data), data)
+		}
+		want := fmt.Sprintf(c.want, clipClient(c.value))
+		if !strings.Contains(msg, want) || !strings.Contains(msg, "marker") || !strings.Contains(msg, "more bytes)") {
+			t.Errorf("%s: refusal %.300q does not quote the value's start and the rest's length (want %.300q)", c.name, msg, want)
+		}
+	}
+}
