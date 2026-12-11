@@ -91,11 +91,25 @@ type workspaceMountEntry struct {
 	Target string
 }
 
+// workspaceMountsNamed is workspaceAttachments for one kind: the `gits` and
+// `overlays` lists have the same rules, and their targets share ONE set with
+// each other and with the caches (the same target twice is refused).
+func (l *containerLoad) mounts(kind, key string, nameRe *regexp.Regexp) ([]workspaceMountEntry, error) {
+	return workspaceMounts(kind, nameRe, l.fields[key], &l.targets, l.filename)
+}
+
+// containerLoad is loadWorkspaceContainer's in-flight document.
+type containerLoad struct {
+	fields   map[string]any
+	targets  []string
+	filename string
+}
+
 // loadWorkspaceContainer reads FILE as a container document: YAML with every
 // scalar kept as its text (never a number or a bool), the top level one
-// mapping, no aliases, anchors or explicit tags, no duplicate keys; `gits`
-// and `caches` are taken out and validated, and the remainder is the native
-// document handed to bwrap unchanged.
+// mapping, no aliases, anchors or explicit tags, no duplicate keys; `gits`,
+// `overlays` and `caches` are taken out and validated, and the remainder is the
+// native document handed to bwrap unchanged.
 func loadWorkspaceContainer(filename string) (native json.RawMessage, attachments []workspaceAttachment, caches []workspaceCache, err error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
@@ -119,23 +133,31 @@ func loadWorkspaceContainer(filename string) (native json.RawMessage, attachment
 		// uses it is refused rather than silently starting with no git base.
 		return nil, nil, nil, fmt.Errorf("workspace: %s: unknown key volumes; use gits", filename)
 	}
-	var targets []string
-	gits, err := workspaceMounts("git", workspaceGitName, fields["gits"], &targets, filename)
+	l := &containerLoad{fields: fields, filename: filename}
+	gits, err := l.mounts("git", "gits", workspaceGitName)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	endpoints, err := workspaceMounts("cache", workspaceName, fields["caches"], &targets, filename)
+	overlays, err := l.mounts("overlay", "overlays", workspaceGitName)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	endpoints, err := workspaceMounts("cache", workspaceName, fields["caches"], &l.targets, filename)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	delete(fields, "gits")
+	delete(fields, "overlays")
 	delete(fields, "caches")
 	native, err = json.Marshal(fields)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("workspace: %s: %w", filename, err)
 	}
 	for _, v := range gits {
-		attachments = append(attachments, workspaceAttachment{Git: v.Name, Target: v.Target})
+		attachments = append(attachments, workspaceAttachment{Kind: attachmentGit, Git: v.Name, Target: v.Target})
+	}
+	for _, v := range overlays {
+		attachments = append(attachments, workspaceAttachment{Kind: attachmentOverlay, Git: v.Name, Target: v.Target})
 	}
 	for _, c := range endpoints {
 		caches = append(caches, workspaceCache{Cache: c.Name, Target: c.Target})
@@ -412,8 +434,8 @@ func workspaceReserve(ctx context.Context, o workspaceUpOptions, unit, bwrapBin 
 	}
 	for _, a := range rec.Attachments {
 		if f := existing[a.Folder]; f != nil {
-			if f.Project != a.Git {
-				return fmt.Errorf("workspace: folder %s belongs to project %s, not to git %s", a.Folder, f.Project, a.Git)
+			if f.Project != a.BaseName() {
+				return fmt.Errorf("workspace: folder %s belongs to project %s, not to %s %s", a.Folder, f.Project, a.kind(), a.BaseName())
 			}
 			continue
 		}

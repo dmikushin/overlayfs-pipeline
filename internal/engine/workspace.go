@@ -31,12 +31,35 @@ var workspaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 
 const workspaceUnitPrefix = "overlayfs-workspace-"
 
-// workspaceAttachment is one git base of the container: the folder (the
-// service's folder, folder.go) of GIT is bound at TARGET.
+// workspaceAttachment is one base of the container: the folder (the service's
+// folder, folder.go) of a git (`gits:`) or an overlay (`overlays:`) is bound at
+// TARGET. Kind says which; empty in a record of a release before overhead
+// attachments existed, and then git - every attachment was one.
 type workspaceAttachment struct {
+	Kind   string `json:"kind,omitempty"`
 	Git    string `json:"git"`
 	Target string `json:"target"`
 	Folder string `json:"folder"`
+}
+
+// workspaceAttachmentKinds: the two kinds a container attaches, and the YAML
+// key each is named by.
+const (
+	attachmentGit     = "git"
+	attachmentOverlay = "overlay"
+)
+
+// BaseName is the name of the base the attachment attaches: the project record's
+// name, which both kinds use (the field is called Git for the records written
+// before the overlay kind existed).
+func (a workspaceAttachment) BaseName() string { return a.Git }
+
+// attachmentKind is the attachment's kind ("git" when the record predates kinds).
+func (a workspaceAttachment) kind() string {
+	if a.Kind == "" {
+		return attachmentGit
+	}
+	return a.Kind
 }
 
 // workspaceCache is one named cache socket, bound at TARGET.
@@ -378,7 +401,7 @@ func workspacePs(ctx context.Context) error {
 		}
 		var gits, caches []string
 		for _, a := range rec.Attachments {
-			gits = append(gits, a.Git+":"+a.Target+"="+a.Folder)
+			gits = append(gits, a.BaseName()+":"+a.Target+"="+a.Folder)
 		}
 		for _, c := range rec.Caches {
 			caches = append(caches, c.Cache+":"+c.Target)

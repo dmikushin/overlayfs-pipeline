@@ -303,6 +303,12 @@ func TestWorkspaceContainerParsing(t *testing.T) {
 		{"keys.yml", "gits: [{name: p, target: /a, extra: x}]\ncommand: [/bin/true]\n", "exactly name and target"},
 		{"overlap.yml", "gits: [{name: p, target: /a}]\ncaches: [{name: redis, target: /a/b}]\ncommand: [/bin/true]\n", "overlapping mount target"},
 		{"notlist.yml", "gits: x\ncommand: [/bin/true]\n", "gits must be a list"},
+		// O5: overlays: follows the same rules as gits:, and targets of the
+		// two kinds and the caches share one set.
+		{"ov-badname.yml", "overlays: [{name: O, target: /a}]\ncommand: [/bin/true]\n", "invalid or repeated overlay name"},
+		{"ov-notmap.yml", "overlays: x\ncommand: [/bin/true]\n", "overlays must be a list"},
+		{"ov-overlap-git.yml", "gits: [{name: p, target: /a}]\noverlays: [{name: o, target: /a/b}]\ncommand: [/bin/true]\n", "overlapping mount target"},
+		{"ov-overlap-cache.yml", "overlays: [{name: o, target: /a}]\ncaches: [{name: redis, target: /a}]\ncommand: [/bin/true]\n", "overlapping mount target"},
 	} {
 		_, _, _, err := loadWorkspaceContainer(write(c.name, c.text))
 		if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -677,5 +683,87 @@ func TestWorkspaceBridgeUsesTheRecordedControlSocket(t *testing.T) {
 	}
 	if got := os.Getenv("BUILD_SNAPSHOTTER_CONTROL"); got != "/run/instance/control.sock" {
 		t.Fatalf("the bridge asks %q, want the record's /run/instance/control.sock", got)
+	}
+}
+
+// TestWorkspaceRunDocumentOverlayAttachment: an overlay attachment is bound at
+// its target and nothing else: its folder has no repository, so no
+// repository and no /git-store bind is made for it (overlays:, O5). A git
+// attachment beside it keeps its own.
+func TestWorkspaceRunDocumentOverlayAttachment(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	fo := workspaceFolderID(os.Getuid(), "c1", "o")
+	fg := workspaceFolderID(os.Getuid(), "c1", "g")
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[
+	  {"id":%q,"mount":"/mnt/o","lease":{"pid":%d,"live":true}},
+	  {"id":%q,"mount":"/mnt/g","lease":{"pid":%d,"live":true},
+	   "repo":"/srv/store/root","repo_mount":"/srv/store","git_store":{"source":"/srv/canon","target":"/git-store"}}]}`,
+		fo, os.Getpid(), fg, os.Getpid()))
+	rec := &workspaceRecord{
+		Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
+		Native: json.RawMessage(`{"options":[{"proc":["/proc"]}],"command":["/bin/true"]}`),
+		Attachments: []workspaceAttachment{
+			{Kind: attachmentOverlay, Git: "o", Target: "/o", Folder: fo},
+			{Kind: attachmentGit, Git: "g", Target: "/g", Folder: fg},
+		},
+		Caches: []workspaceCache{},
+	}
+	doc, err := workspaceRunDocument(context.Background(), rec, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(doc, &out); err != nil {
+		t.Fatal(err)
+	}
+	opts := out["options"].([]any)
+	// native, folder o, folder g, then git g's repository and objects: the
+	// overlay contributed its bind and nothing else.
+	if len(opts) != 5 {
+		t.Fatalf("options %v", opts)
+	}
+	if got := opts[1].(map[string]any)["bind"].([]any); got[0] != "/mnt/o" || got[1] != "/o" {
+		t.Fatalf("overlay bind %v", got)
+	}
+	if got := opts[2].(map[string]any)["bind"].([]any); got[0] != "/mnt/g" || got[1] != "/g" {
+		t.Fatalf("git bind %v", got)
+	}
+	if got := opts[3].(map[string]any)["bind"].([]any); got[0] != "/srv/store" {
+		t.Fatalf("repository bind %v", got)
+	}
+	if got := opts[4].(map[string]any)["ro-bind"]; got == nil {
+		t.Fatalf("objects ro-bind missing: %v", opts)
+	}
+}
+
+// TestWorkspaceRunDocumentOverlayOnly: a container with only an overlay
+// attachment gets no repository bind at all, even when the folder view would
+// carry one.
+func TestWorkspaceRunDocumentOverlayOnly(t *testing.T) {
+	f := newUpFixture(t)
+	f.setenv()
+	stub := &daemonStub{}
+	stub.start(t)
+	fo := workspaceFolderID(os.Getuid(), "c1", "o")
+	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"mount":"/mnt/o","lease":{"pid":%d,"live":true}}]}`, fo, os.Getpid()))
+	rec := &workspaceRecord{
+		Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
+		Native:      json.RawMessage(`{"options":[{"proc":["/proc"]}],"command":["/bin/true"]}`),
+		Attachments: []workspaceAttachment{{Kind: attachmentOverlay, Git: "o", Target: "/o", Folder: fo}},
+		Caches:      []workspaceCache{},
+	}
+	doc, err := workspaceRunDocument(context.Background(), rec, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(doc, &out); err != nil {
+		t.Fatal(err)
+	}
+	if opts := out["options"].([]any); len(opts) != 2 {
+		t.Fatalf("an overlay-only container has the native options and one bind: %v", opts)
 	}
 }

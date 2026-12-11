@@ -279,7 +279,7 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 	for _, a := range rec.Attachments {
 		v := views[a.Folder]
 		if v == nil || v.Mount == "" {
-			return nil, fmt.Errorf("workspace: bridge %s: git %s: folder %s has no mount", name, a.Git, a.Folder)
+			return nil, fmt.Errorf("workspace: bridge %s: %s %s: folder %s has no mount", name, a.kind(), a.BaseName(), a.Folder)
 		}
 		if v.Lease == nil || v.Lease.PID != os.Getpid() || !v.Lease.Live {
 			return nil, fmt.Errorf("workspace: bridge %s: folder %s is not leased by this bridge: %+v", name, a.Folder, v.Lease)
@@ -290,14 +290,16 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 	// The folder's gitfile names its protected repository at an absolute path;
 	// its alternates use the single /git-store mount. With several git bases,
 	// that mount is supplied for the worktree containing the initial directory.
-	if worktree := workspaceWorktree(rec.Attachments, options); worktree != nil {
+	// Only a GIT attachment has one: an overlay folder (overlays:) carries no
+	// repository, so it is bound as its upper's mount alone, with no git bind.
+	if worktree := workspaceWorktree(gitAttachments(rec.Attachments), options); worktree != nil {
 		v := views[worktree.Folder]
 		repo, store := v.Repo, v.GitStore
 		objects := store.Target + "/objects"
 		if repo == "" || store.Source == "" || store.Target == "" || v.RepoMount == "" {
 			return nil, fmt.Errorf("workspace: bridge %s: folder %s names no repository mount", name, worktree.Folder)
 		}
-		for _, a := range rec.Attachments {
+		for _, a := range gitAttachments(rec.Attachments) {
 			for _, dest := range []string{repo, objects} {
 				if dest == a.Target || strings.HasPrefix(dest, a.Target+"/") || strings.HasPrefix(a.Target, dest+"/") {
 					return nil, fmt.Errorf("workspace: bridge %s: git %s overlaps a managed Git mount", name, a.Git)
@@ -350,6 +352,19 @@ func workspaceWorktree(attachments []workspaceAttachment, options []any) *worksp
 		}
 	}
 	return nil
+}
+
+// gitAttachments is the attachments that are git bases: the ones whose folder
+// has a repository and gets the repository and /git-store binds. An overlay
+// folder is bound at its target and nothing else.
+func gitAttachments(attachments []workspaceAttachment) []workspaceAttachment {
+	var out []workspaceAttachment
+	for _, a := range attachments {
+		if a.kind() == attachmentGit {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // workspaceRunSandbox starts bwrap with the run document, reports READY once it
