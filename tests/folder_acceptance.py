@@ -1507,15 +1507,17 @@ def safepath(a):
 def overlay(e):
     """An overlay base from any directory (OVERLAY-DESIGN O3), through the control socket.
 
-    The client streams a tar of the directory and declares its byte count and sha256; the base's
-    versions are <name>.<epoch>.dir-<N>; the same tar is a no-op; a changed one is N+1 layered over
-    N; and a sweep leaves the versions alone. The folder half (a folder pinned to its version, its
-    referenced version kept and the unreferenced one collected) waits on the create path for an
-    overlay base, which still resolves a git published line.
+    What is checked is the content, not the bookkeeping: every version holds exactly the tree its tar
+    carried - a file the next tar drops is gone from the next version, a directory it replaces with a
+    file is a file - which is why a version is seeded as a snapshot of its own and not as a layer over
+    the one before it. A sweep keeps the versions the base's Roots name (the current one, plus any a
+    folder was created on) and collects the rest; a store loss restores the referenced versions from
+    their tars. The folder half (a folder on version N keeping that version, its content and its
+    recovery) waits on the create path for an overlay base, which still resolves a git published line.
     """
     src = e.home + "/ov-src"
-    e.as_agent("sh", "-c", 'mkdir -p "$1" && printf "a0\n" > "$1/a.txt" && printf "b0\n" > "$1/b.txt"',
-               "sh", src)
+    e.as_agent("sh", "-c", 'mkdir -p "$1/d" && printf "a0\n" > "$1/a.txt" && printf "b0\n" > "$1/b.txt" '
+               '&& printf "dx\n" > "$1/d/x.txt"', "sh", src)
 
     # The tar and its project file are read by the service, so they are made in a directory it can
     # read (the agent's home is not), and up runs as the service user with -config: the descriptor
@@ -1523,21 +1525,23 @@ def overlay(e):
     work = os.path.join(e.X, "ov-work")
     e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, work)
 
-    def send(tag, env=(), name="ov"):
+    def send(tag, source=None, env=(), name="ov"):
         """Tar the tree and send it: the project file on 3, the tar on 4, both declared. The
         descriptors are opened by the service user's own shell (sudo closes inherited ones), so the
         numbers the flags carry are 3 and 4. ENV, when given, is the operator's own environment
         (the kill hooks of the test build)."""
+        source = source or src
         tar, spec = os.path.join(work, tag + ".tar"), os.path.join(work, tag + ".yml")
-        e.root("tar", "-c", "-f", tar, "-C", src, ".")
+        e.root("tar", "-c", "-f", tar, "-C", source, ".")
         e.root("chown", "%s:%s" % (SVC, SVC), tar)
         size = e.as_svc("stat", "-c", "%s", tar).stdout.strip()
         sha = e.as_svc("sha256sum", tar).stdout.split()[0]
-        e.as_svc("sh", "-c", 'printf "version: 1\nproject: %s\npath: " "$2" > "$1"; printf "%s\n" "$3" >> "$1"',
+        e.as_svc("sh", "-c", '''printf "version: 1\nproject: %s\npath: " "$2" > "$1"; printf "%s\n" "$3" >> "$1"''',
                  "sh", spec, name, e.bp + "/" + name)
-        return e.as_svc("env", *env, "sh", "-c", 'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 '
-                         '-kind overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
-                         "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
+        return e.as_svc("env", *env, "sh", "-c",
+                        'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 '
+                        '-kind overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
+                        "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
 
     def versions(name="ov"):
         r = e.as_svc("cat", e.svc + "/projects/" + name + ".overlay/versions.json", check_rc=False)
@@ -1549,11 +1553,43 @@ def overlay(e):
     def snapshots():
         return {line.split()[0] for line in e.bs("list").stdout.splitlines() if line.strip()}
 
+    # The manifest of a tree: the type and path of every member, and the sha256 of every file, the
+    # same lines whether they are made on the host or inside a sandbox seeded from a generation.
+    manifest_script = ('cd "$1" && { find . -mindepth 1 -type d -print | LC_ALL=C sort | sed "s|^|d |"; '
+                       'find . -mindepth 1 ! -type d -print | LC_ALL=C sort | sed "s|^|f |"; '
+                       'find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; }')
+
+    def host_manifest(source):
+        return e.as_agent("sh", "-c", manifest_script, "sh", source, check_rc=False).stdout
+
+    def version_manifest(key):
+        """The stored tree of a committed version: `archive` writes the snapshot as a tar and the tar
+        is read on the host. Nothing is mounted and nothing is started, so these are the snapshot's
+        own lines, not a view's."""
+        tar = os.path.join(work, key + ".archive.tar")
+        e.root("rm", "-f", tar)
+        r = e.as_svc(e.service_bs, "archive", "-config", e.config, "-o", tar, key, check_rc=False)
+        if r.returncode != 0:
+            return "archive failed: rc=%d %r %r" % (r.returncode, r.stdout[-300:], r.stderr[-500:])
+        xtmp = os.path.join(work, key + ".x")
+        e.root("rm", "-rf", xtmp)
+        # The manifest is read as the agent: the extraction root must be enterable by it.
+        e.root("install", "-d", "-m", "0755", xtmp)
+        x = e.root("tar", "-x", "-f", tar, "-C", xtmp, check_rc=False)
+        if x.returncode != 0:
+            return "extract failed: rc=%d %r %r" % (x.returncode, x.stdout[-300:], x.stderr[-500:])
+        return host_manifest(xtmp)
+
     r = send("v1")
     check("overlay_create_version_1",
           r.returncode == 0 and "is up (version 1" in r.stdout and versions() == ["ov.1.dir-1"],
           "rc=%d out=%r err=%r versions=%s" % (r.returncode, r.stdout[-400:], r.stderr[-800:], versions()))
     check("overlay_create_committed", "ov.1.dir-1" in snapshots(), sorted(snapshots()))
+    want1 = host_manifest(src)
+    got1 = version_manifest("ov.1.dir-1")
+    check("overlay_version_1_matches_its_input",
+          "d ./d" in want1 and want1.strip() and want1 == got1,
+          "host=%r version=%r" % (want1[-600:], got1[-900:]))
 
     # The same tree again: up to date, no second version.
     r = send("v1-again")
@@ -1561,53 +1597,81 @@ def overlay(e):
           r.returncode == 0 and "up to date" in r.stdout and versions() == ["ov.1.dir-1"],
           "rc=%d out=%r versions=%s" % (r.returncode, r.stdout[-300:], versions()))
 
-    # A changed tree: version 2 over 1.
-    e.as_agent("sh", "-c", 'printf "a1\n" > "$1/a.txt"', "sh", src)
+    # A changed tree: b.txt changes, a.txt is gone, the directory d/ is a regular file d. A version
+    # laid over the one before it keeps a.txt through its lower and still sees d/ as a directory.
+    e.as_agent("sh", "-c", 'printf "b1\\n" > "$1/b.txt" && rm "$1/a.txt" && rm -rf "$1/d" && printf "d-as-file\\n" > "$1/d"',
+               "sh", src)
+    want2 = host_manifest(src)
     r = send("v2")
+    got2 = version_manifest("ov.1.dir-2")
     check("overlay_update_version_2",
           r.returncode == 0 and "is up (version 2" in r.stdout and versions() == ["ov.1.dir-1", "ov.1.dir-2"]
           and {"ov.1.dir-1", "ov.1.dir-2"} <= snapshots(),
-          "rc=%d out=%r versions=%s snaps=%s" % (r.returncode, r.stdout[-300:], versions(), sorted(snapshots())))
-    # Version 2 is a layer over version 1 (the design's "new versions snapshot the previous ones"),
-    # so version 1 is version 2's parent and the sweep protects ancestors: the plan offers nothing.
-    # That is the design, not a leak - a version becomes collectable only when no version above it
-    # and no folder record names it, and both are exercised with a folder in the second half.
+          "rc=%d out=%r err=%r versions=%s snaps=%s" % (r.returncode, r.stdout[-300:], r.stderr[-700:],
+                                                         versions(), sorted(snapshots())))
+    check("overlay_version_2_matches_its_input_including_removal_and_dir_to_file",
+          "f ./d\n" in got2 and "d ./d\n" not in got2 and "./a.txt" not in got2 and want2 == got2,
+          "want=%r got=%r" % (want2[-600:], got2[-900:]))
+
+    # Roots are the current version and the versions a folder was created on; with no folder on v1
+    # it is unreferenced, so the sweep offers it and only it.
     plan = e.as_svc(e.service_bs, "sweep", "-config", e.config, check_rc=False)
-    check("overlay_sweep_plan_offers_nothing_in_a_chain",
-          plan.returncode == 0 and "eligible=0" in plan.stdout and "kept=3" in plan.stdout,
+    check("overlay_sweep_offers_only_the_unreferenced_version",
+          plan.returncode == 0 and "eligible=1" in plan.stdout and "kept=2" in plan.stdout,
           "rc=%d out=%r err=%r" % (plan.returncode, plan.stdout[-400:], plan.stderr[-600:]))
-
-    # A sweep leaves both versions in the store: the current one and the one the base's record
-    # lists, which a folder may still be sitting on (the folder half of this scenario comes with
-    # O2's create path on an overlay base).
     sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
-    kept = snapshots()
-    check("overlay_sweep_keeps_versions",
-          sw.returncode == 0 and {"ov.1.dir-1", "ov.1.dir-2"} <= kept,
-          "rc=%d kept=%s err=%r" % (sw.returncode, sorted(kept), sw.stderr[-400:]))
+    left = snapshots()
+    check("overlay_sweep_collects_the_unreferenced_version",
+          sw.returncode == 0 and "ov.1.dir-1" not in left and "ov.1.dir-2" in left,
+          "rc=%d left=%s err=%r" % (sw.returncode, sorted(left), sw.stderr[-400:]))
 
-    # Store loss: the store gone the way a tmpfs reboot leaves it, the daemon back, and the base's
-    # versions back from their own tars - every one of them, the chain rebuilt in order.
+    # Store loss: the store gone the way a tmpfs reboot leaves it, the daemon back, and the version
+    # the base references back from its own tar - with its content, the input's manifest.
     e.stop_daemon()
     e.root("rm", "-rf", os.path.join(e.svc, "backend"))
     e.start_daemon()
-    # A missing runtime is restored by the first request that needs it: generation is one of the two
-    # gated requests (storeloss.gatedRequest), and asking for it is what starts the restore.
     back = set()
     for _ in range(300):
         e.as_svc(e.service_bs, "generation", "-config", e.config, "-project", "ov", check_rc=False)
         back = snapshots()
-        if {"ov.1.dir-1", "ov.1.dir-2"} <= back:
+        if "ov.1.dir-2" in back:
             break
         time.sleep(0.2)
-    check("overlay_store_loss_reseeds_every_version", {"ov.1.dir-1", "ov.1.dir-2"} <= back,
+    check("overlay_store_loss_restores_the_referenced_version", "ov.1.dir-2" in back,
           "after=%s" % sorted(back))
-    # The re-seeded chain is usable: a new tar seeds version 3 over version 2.
-    e.as_agent("sh", "-c", 'printf "a2\n" > "$1/a.txt"', "sh", src)
+    check("overlay_restored_version_matches_its_input",
+          want2 == version_manifest("ov.1.dir-2"),
+          "want=%r\ngot=%r" % (want2[-500:], version_manifest("ov.1.dir-2")[-900:]))
+
+    # The restored version is usable: a new tar seeds version 3 over version 2 - and version 3 holds
+    # its own input, not version 2 plus a change.
+    e.as_agent("sh", "-c", 'printf "a3\\n" > "$1/a.txt" && rm "$1/d"', "sh", src)
+    want3 = host_manifest(src)
     r = send("v3")
     check("overlay_reseeded_version_is_usable",
-          r.returncode == 0 and "is up (version 3" in r.stdout and versions()[-1:] == ["ov.1.dir-3"],
+          r.returncode == 0 and "is up (version 3" in r.stdout and versions()[-1:] == ["ov.1.dir-3"]
+          and want3 == version_manifest("ov.1.dir-3"),
           "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-700:]))
+
+    # A retry reuses a snapshot only when it is proven to be the same input: a seed killed after its
+    # commit (overlay-seeded), then a different tar for the same version number, must leave the
+    # version holding the new tar - not the killed attempt's tree.
+    src_i = e.home + "/iv-src"
+    e.as_agent("sh", "-c", 'mkdir -p "$1" && printf "A\\n" > "$1/who.txt"', "sh", src_i)
+    once = os.path.join(work, "iv-once")
+    e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, once)
+    r = send("iv-killed", source=src_i, name="iv", env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=overlay-seeded",
+                                                        "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + once))
+    killed = os.path.exists(os.path.join(once, "overlay-seeded.killed"))
+    e.as_agent("sh", "-c", 'printf "B\\n" > "$1/who.txt"', "sh", src_i)
+    want_i = host_manifest(src_i)
+    r2 = send("iv-retry", source=src_i, name="iv")
+    got_i = version_manifest("iv.1.dir-1")
+    check("overlay_retry_reuses_only_the_same_input",
+          r.returncode != 0 and killed and r2.returncode == 0 and versions("iv") == ["iv.1.dir-1"]
+          and want_i == got_i and "f ./who.txt" in got_i,
+          "rc=%d killed=%s rerun_rc=%d versions=%s want=%r got=%r" % (r.returncode, killed, r2.returncode,
+                                                                     versions("iv"), want_i[-300:], got_i[-600:]))
 
     # The four kill points, each reached once by the operator's own process, and a rerun that leaves
     # the base one version richer and whole.

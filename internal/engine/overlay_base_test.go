@@ -391,3 +391,95 @@ func TestOverlayGenerationFollowsTheStore(t *testing.T) {
 		t.Fatalf("generation of a whole store %q: %v", gen, err)
 	}
 }
+
+// TestOverlaySeededFrom: a committed snapshot is reused only when the marker
+// the seed writes proves it was made from this input's sha256 - absent or a
+// different hash means the snapshot is a killed attempt's, not this tar's.
+func TestOverlaySeededFrom(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	sha := strings.Repeat("ab", 32)
+	if err := os.MkdirAll(overlayBaseDir(cfg, "ov"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if overlaySeededFrom(cfg, "ov", 1, sha) {
+		t.Fatal("no marker: reused")
+	}
+	if err := os.WriteFile(overlaySeededPath(cfg, "ov", 1), []byte(strings.Repeat("cd", 32)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if overlaySeededFrom(cfg, "ov", 1, sha) {
+		t.Fatal("a marker of another input: reused")
+	}
+	if err := os.WriteFile(overlaySeededPath(cfg, "ov", 1), []byte(strings.ToUpper(sha)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !overlaySeededFrom(cfg, "ov", 1, sha) {
+		t.Fatal("a marker of this input (same hash, other case): not reused")
+	}
+}
+
+// TestOverlayUpFailsClosedOnAnUnreadableRecord: a record that will not parse is
+// not an absent base. Up refuses before it records anything, and the record it
+// could not read is still there, byte for byte.
+func TestOverlayUpFailsClosedOnAnUnreadableRecord(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	record := filepath.Join(cfg.Projects, "ov.json")
+	if err := os.WriteFile(record, []byte("{not json\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tar := writeTar(t, []*tar.Header{{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 5}})
+	tarBody, err := os.ReadFile(tar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(tarBody)
+	spec := "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"
+	fileR, fileW, _ := os.Pipe()
+	tarR, tarW, _ := os.Pipe()
+	go func() { _, _ = fileW.Write([]byte(spec)); fileW.Close() }()
+	go func() { _, _ = tarW.Write(tarBody); tarW.Close() }()
+	err = overlayUp(context.Background(), cfg, int(fileR.Fd()), int(tarR.Fd()), int64(len(tarBody)), hex.EncodeToString(sum[:]))
+	fileR.Close()
+	// overlayUp closed the tar's descriptor; closing the file object here keeps
+	// its finalizer from closing a reused number later (a TempDir cleanup caught
+	// that: unlinkat EBADF).
+	_ = tarR.Close()
+	if err == nil || !strings.Contains(err.Error(), "read its record") {
+		t.Fatalf("up over an unreadable record: %v, want a refusal naming the record", err)
+	}
+	after, err := os.ReadFile(record)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("the unreadable record was changed: %q -> %q (%v)", before, after, err)
+	}
+	if v, err := loadOverlayVersions(cfg, "ov"); err != nil || len(v.Versions) != 0 {
+		t.Fatalf("a version was recorded over an unreadable record: %+v %v", v, err)
+	}
+}
+
+// TestOverlayPinned: the versions a re-seed and a sweep must keep are the ones
+// an overlay folder of the base was created on; a git folder or a folder of
+// another base names a version too and keeps nothing of this base.
+func TestOverlayPinned(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	for _, r := range []*folderRecord{
+		{ID: "f1", Project: "ov", Kind: overlayKindName, Generation: "ov.1.dir-1", Git: &folderGit{}},
+		{ID: "g1", Project: "ov", Kind: "git", Generation: "ov.1.dir-1", Git: &folderGit{}},
+		{ID: "f2", Project: "other", Kind: overlayKindName, Generation: "ov.1.dir-1", Git: &folderGit{}},
+		{ID: "f3", Project: "ov", Kind: overlayKindName, Generation: "ov.1.dir-3", Git: &folderGit{}},
+	} {
+		if err := saveFolder(cfg, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinned, err := overlayPinned(cfg, "ov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pinned) != 2 || !pinned["ov.1.dir-1"] || !pinned["ov.1.dir-3"] {
+		t.Fatalf("pinned %v, want the two overlay folders' versions", pinned)
+	}
+}

@@ -8,16 +8,19 @@ package engine
 // declares is the only way to tell a cut transfer from a complete one.
 //
 // Identity: each name has versions N = 1, 2, ...; version N's snapshot is
-// <name>.<epoch>.dir-<N>. The version key is opaque to a folder: its record
-// carries it verbatim in Generation and, being pinned, keeps its lowers when a
-// later version comes. The durable source of a version is
+// <name>.<epoch>.dir-<N> and holds exactly the tar the client sent for it - a
+// version is not a layer over the one before it, so a member the new tar drops
+// is gone from the new version. The version key is opaque to a folder: its
+// record carries it verbatim in Generation, and that version's snapshot and tar
+// stay while the folder lives. The durable source of a version is
 // <projects>/<name>.overlay/<N>.tar, the exact bytes the client sent (the
 // design names it .tar.zst; the engine has no compressor, so it stores what it
-// received and says so).
+// received and says so); <N>.seeded carries the sha256 the snapshot was made
+// from, which is how a retry tells its own snapshot from a killed attempt's.
 //
 // Overlay folders have no durability until #116 (rule 4): a store loss marks a
-// folder lost with its reason; the base's versions are re-seeded from their
-// tars.
+// folder lost with its reason; the versions the base references are re-seeded
+// from their tars.
 
 import (
 	"archive/tar"
@@ -88,6 +91,14 @@ func overlayVersionsPath(cfg *Config, name string) string {
 // overlayTarPath is version N's durable source.
 func overlayTarPath(cfg *Config, name string, n int) string {
 	return filepath.Join(overlayBaseDir(cfg, name), fmt.Sprintf("%d.tar", n))
+}
+
+// overlaySeededPath is the proof that version N's snapshot was seeded from tar
+// N with the sha256 it holds: written after the commit, read before a snapshot
+// is reused. A committed snapshot without it cannot be proven to be the input a
+// retry carries, so it is seeded again rather than reused.
+func overlaySeededPath(cfg *Config, name string, n int) string {
+	return filepath.Join(overlayBaseDir(cfg, name), fmt.Sprintf("%d.seeded", n))
 }
 
 // loadOverlayVersions reads the base's versions; a base with none reads as an
@@ -210,18 +221,9 @@ func (overlayBase) Roots(ctx context.Context, p *project, records map[string]sna
 	if err != nil {
 		return nil, err
 	}
-	referenced := map[string]bool{}
-	for _, id := range projectFolders(p.cfg, p.name) {
-		// projectFolders names a create journal "ID (being created)"; the id
-		// is the first field, and its folder is a reference too.
-		r, err := loadFolder(p.cfg, strings.Fields(id)[0])
-		if err != nil || r == nil {
-			continue
-		}
-		if r.Project != p.name || r.Kind != overlayKindName || r.Generation == "" {
-			continue
-		}
-		referenced[r.Generation] = true
+	referenced, err := overlayPinned(p.cfg, p.name)
+	if err != nil {
+		return nil, err
 	}
 	// A version the store no longer has is no root: planSweep refuses a missing
 	// root rather than letting the sweep proceed on an empty one, and after a
@@ -268,6 +270,11 @@ func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[strin
 // (--no-same-owner), which is what the design asks of a base's members.
 const overlayExtract = `
 mkdir -p -- "$2"
+# The path is the project's, and a previous seed wrote through it: empty it
+# before the tar goes in, so the snapshot is the tar and nothing else (a file
+# that replaced a directory in the new version cannot be extracted over the
+# old directory otherwise, and a member the new tar dropped would stay).
+find "$2" -mindepth 1 -delete
 tar --extract --file "$1" --directory "$2" --no-same-owner
 `
 
@@ -313,11 +320,22 @@ func nextOverlayVersion(v *overlayVersions, hash string) (n int, noop bool) {
 	return len(v.Versions) + 1, false
 }
 
-// overlaySeed commits the snapshot KEY from version N's tar through run -commit,
-// layered over PARENT when one is given (an update costs its change, not a copy
-// of the tree). A snapshot already committed is left alone: the seed is
-// idempotent, which a killed create relies on.
-func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int, parent string) error {
+// overlaySeed commits the snapshot KEY from version N's tar through run -commit
+// as a snapshot of its own: a version is the tar the client sent, not a layer
+// over the version before it. A full archive laid on its predecessor would keep
+// every member the new tar dropped (a removed file stays visible through the
+// lower, a directory replaced by a file is still a directory) - the review's
+// case. Each version is therefore extracted into a fresh snapshot and costs its
+// own tree; what a version shares with the one before it is the client's
+// decision, not the store's.
+//
+// A snapshot already committed is reused only when it is proven to be this
+// input: the seed writes <N>.seeded with the tar's sha256 after the commit, and
+// a committed snapshot without a matching marker - a seed killed before its
+// marker, or a retry that brought a different tar for the same number - is
+// removed and seeded again. Without that proof the retry would record a version
+// whose content is the killed attempt's.
+func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int, sha256Hex string) error {
 	self, err := engineBin()
 	if err != nil {
 		return err
@@ -327,19 +345,23 @@ func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int
 		return err
 	}
 	info, statErr := sn.Stat(ctx, key)
-	closeConn()
 	if statErr == nil && info.Kind == snapshots.KindCommitted {
-		return nil
+		if overlaySeededFrom(cfg, p.name, n, sha256Hex) {
+			closeConn()
+			return nil
+		}
+		if rerr := sn.Remove(ctx, key); rerr != nil {
+			closeConn()
+			return fmt.Errorf("seed version %s of project %s: a snapshot of another input is there and was not removed: %w", key, p.name, rerr)
+		}
 	}
+	closeConn()
 	tar := overlayTarPath(cfg, p.name, n)
 	if p.file.Path == "" {
 		return usageError{fmt.Errorf("project %s declares no path", p.name)}
 	}
-	argv := []string{"run", "-config", cfg.path, "-commit", key}
-	if parent != "" {
-		argv = append(argv, "-generation", parent)
-	}
-	argv = append(argv, "--", "bash", "-euc", overlayExtract, "seed", tar, p.file.Path)
+	argv := []string{"run", "-config", cfg.path, "-commit", key, "--",
+		"bash", "-euc", overlayExtract, "seed", tar, p.file.Path}
 	cmd := sessionCommandContext(ctx, self, argv...)
 	// The sandbox sees the tar through OVERLAY_LAND_TAR (isolation.go exposes
 	// its directory read-only) and writes the path, which it already exposes.
@@ -349,7 +371,14 @@ func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("seed version %s of project %s from %s: %w", key, p.name, tar, err)
 	}
-	return nil
+	return writeAtomic(overlaySeededPath(cfg, p.name, n), []byte(strings.ToLower(sha256Hex)+"\n"))
+}
+
+// overlaySeededFrom reports whether version N's snapshot is proven to be
+// SHA256HEX's tar: the marker the seed writes after its commit, read back.
+func overlaySeededFrom(cfg *Config, name string, n int, sha256Hex string) bool {
+	seeded, err := os.ReadFile(overlaySeededPath(cfg, name, n))
+	return err == nil && strings.EqualFold(strings.TrimSpace(string(seeded)), sha256Hex)
 }
 
 // overlayUp is `up` for an overlay base: receive the client's tar (its declared
@@ -412,6 +441,11 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	}
 	defer state.Close()
 	old, oldErr := loadProject(cfg, spec.Project)
+	if oldErr != nil && !errors.Is(oldErr, os.ErrNotExist) {
+		// A record that will not read is not an absent base: bringing one up
+		// over it would overwrite what is there with a fresh identity.
+		return fmt.Errorf("project %s: read its record: %w", spec.Project, oldErr)
+	}
 	if oldErr == nil && old.state.Kind != "" && old.state.Kind != overlayKindName {
 		return usageError{fmt.Errorf("project %s is a %s base; up -kind overlay does not convert a base of another kind", spec.Project, old.state.Kind)}
 	}
@@ -445,30 +479,20 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 		return err
 	}
 	killPoint("overlay-tar")
-	parent := ""
-	if cur := v.current(); cur != nil {
-		parent = cur.Key
-	}
-	// A store loss takes the snapshots and leaves the tars: if the version this
-	// one lays on is gone, the chain is re-seeded first, the way a git up
-	// re-seeds a missing generation. `up` is not gated on a missing runtime
-	// (storeloss.gatedRequest), so without this the base could not be brought
-	// forward until something else asked for a generation.
-	if parent != "" {
-		if sn, closeConn, derr := dial(cfg); derr == nil {
-			info, statErr := sn.Stat(ctx, parent)
-			closeConn()
-			if statErr != nil || info.Kind != snapshots.KindCommitted {
-				if rerr := overlayReseed(ctx, cfg, p); rerr != nil {
-					return rerr
-				}
-			}
-		}
-	}
-	if err := overlaySeed(ctx, cfg, p, key, n, parent); err != nil {
+	// A version is a snapshot of its own, so an update needs no parent: after a
+	// store loss it seeds from its tar alone, and the versions a folder still
+	// references come back through the restore (overlayReseed).
+	if err := overlaySeed(ctx, cfg, p, key, n, strings.ToLower(hash)); err != nil {
+		// This attempt's version goes and the record goes back to what it was:
+		// a failed update leaves the base as it found it.
 		_ = os.Remove(tar)
-		if oldErr != nil {
-			_ = os.Remove(p.recordPath())
+		_ = os.Remove(overlaySeededPath(cfg, p.name, n))
+		if old != nil {
+			if rerr := old.saveState(); rerr != nil {
+				return fmt.Errorf("%w; and the previous record could not be restored: %v", err, rerr)
+			}
+		} else if rerr := os.Remove(p.recordPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("%w; and the record of this attempt could not be removed: %v", err, rerr)
 		}
 		return err
 	}
@@ -483,24 +507,55 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	return nil
 }
 
-// overlayReseed re-seeds every version of the base from its own tar after a
-// store loss. Every registered version is a lower of the next one until a
-// sweep collects it (a sweep never collects a version another lays on), and a
-// folder pins one of them, so all of them are references and all of them come
-// back: in order, each layered over the one before it now that it is there.
-// overlaySeed leaves a snapshot that survived alone, so a partial loss only
-// costs the versions that went.
+// overlayPinned is the versions a folder of the base references: a folder's
+// record names the version it was created on, opaque to its kind, and that
+// version - and its tar - stay while the folder lives.
+func overlayPinned(cfg *Config, name string) (map[string]bool, error) {
+	referenced := map[string]bool{}
+	for _, id := range projectFolders(cfg, name) {
+		// projectFolders names a create journal "ID (being created)"; the id
+		// is the first field, and its folder is a reference too.
+		r, err := loadFolder(cfg, strings.Fields(id)[0])
+		if err != nil || r == nil {
+			continue
+		}
+		if r.Project != name || r.Kind != overlayKindName || r.Generation == "" {
+			continue
+		}
+		referenced[r.Generation] = true
+	}
+	return referenced, nil
+}
+
+// overlayReseed re-seeds the versions the base references from their own tars
+// after a store loss: the current version and every version a folder of the
+// base was created on. Each is seeded as a snapshot of its own (overlaySeed),
+// so what comes back is the tar the client sent, not a layer of it; a version
+// nothing references is not restored - its tar is what a sweep may reclaim, and
+// nothing can be sitting on a snapshot that is gone. The tars are the source:
+// one that is missing is named rather than papered over. overlaySeed leaves a
+// snapshot that survived alone, so a partial loss only costs the versions that
+// went.
 func overlayReseed(ctx context.Context, cfg *Config, p *project) error {
 	v, err := loadOverlayVersions(cfg, p.name)
 	if err != nil {
 		return err
 	}
-	prev := ""
+	pinned, err := overlayPinned(cfg, p.name)
+	if err != nil {
+		return err
+	}
+	cur := v.current()
 	for _, ver := range v.Versions {
-		if err := overlaySeed(ctx, cfg, p, ver.Key, ver.N, prev); err != nil {
+		if !pinned[ver.Key] && (cur == nil || ver.Key != cur.Key) {
+			continue
+		}
+		if _, err := os.Stat(overlayTarPath(cfg, p.name, ver.N)); err != nil {
+			return fmt.Errorf("project %s: re-seed version %d: its tar %s: %w", p.name, ver.N, overlayTarPath(cfg, p.name, ver.N), err)
+		}
+		if err := overlaySeed(ctx, cfg, p, ver.Key, ver.N, ver.SHA256); err != nil {
 			return err
 		}
-		prev = ver.Key
 	}
 	return nil
 }
