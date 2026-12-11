@@ -29,11 +29,16 @@ import traceback
 HARNESS_UMASK = 0o027
 os.umask(HARNESS_UMASK)
 
-binary = Path(sys.argv[1]).resolve(strict=True)
+# `integration_test.py -guard DIR` is the fixture guard's own process (the
+# fixture guard section below, spotted here before argv[1] is read as a binary).
+# `integration_test.py -guard DIR` is the fixture guard's own process (the
+# fixture guard section below, spotted here before argv[1] is read as a binary).
+is_guard = len(sys.argv) == 3 and sys.argv[1] == '-guard'
+binary = None if is_guard else Path(sys.argv[1]).resolve(strict=True)
 # The scenarios drive test hooks: the binary must be the test build
 # (go build -tags testhooks); a release build has none (hooks_release.go).
-_version = subprocess.run([binary, '-version'], capture_output=True, text=True).stdout
-if 'testhooks=on' not in _version:
+_version = '' if is_guard else subprocess.run([binary, '-version'], capture_output=True, text=True).stdout
+if 'testhooks=on' not in _version and not is_guard:
     sys.exit(f'integration_test: {binary} is not a test build (-version: {_version.strip() or "none"}); '
              'build it with `go build -tags testhooks`')
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
@@ -41,6 +46,8 @@ import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or 
 # BS_TEST_ROOT: where the scenarios' private bs-* directories go (default /dev/shm).
 TEST_ROOT = os.environ.get('BS_TEST_ROOT', '/dev/shm')
 only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else None
+if is_guard:
+    only = None
 # --via-daemon: every Pipeline runs `daemon` instead of `serve`, and its CLI
 # calls of the client commands go through the control socket.
 via_daemon = '--via-daemon' in sys.argv[2:]
@@ -87,7 +94,7 @@ servers = []
 # more, BS_TEST_MEMORY_MAX changes the default ('max': none). Without systemd-run, the
 # fallback is GOMEMLIMIT (soft: nothing is killed).
 MEMORY_MAX = os.environ.get('BS_TEST_MEMORY_MAX', '8G')
-if shutil.which('systemd-run') and not os.environ.get('BS_TEST_HARNESS_SCOPE') and __name__ == '__main__' and \
+if shutil.which('systemd-run') and not os.environ.get('BS_TEST_HARNESS_SCOPE') and __name__ == '__main__' and not is_guard and \
         subprocess.run(['systemd-run', '--user', '--scope', '--quiet', '-p', 'Delegate=yes', 'true'],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
     os.environ['BS_TEST_HARNESS_SCOPE'] = '1'
@@ -2936,8 +2943,108 @@ def review_r7_up_exclusive(tmp):
     f.d.stop()
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
-import fixture_guard  # noqa: E402
+# ---------------------------------------------------------------- fixture guard
+# A fixture survives its test process: the guard a scenario starts is left
+# with a pipe whose write end only this process holds, so when this process
+# ends, by SIGKILL too, the pipe reaches EOF and the guard unmounts and
+# removes the fixture; sweep reclaims the fixtures of runs that died before
+# their guard did.
+import glob  # noqa: E402
+import signal  # noqa: E402
+
+
+def fixture_mounts_under(d):
+    d = os.path.realpath(d)
+    with open('/proc/self/mountinfo') as f:
+        points = [line.split()[4] for line in f]
+    return sorted((p for p in points if p == d or p.startswith(d + '/')), key=len, reverse=True)
+
+
+def fixture_cleanup(d):
+    """Unmount everything under D, make it writable, remove it. Returns the number of mounts that had to be unmounted."""
+    found = fixture_mounts_under(d)
+    for p in found:
+        subprocess.run(['fusermount3', '-u', '-z', p], capture_output=True)
+        if p in fixture_mounts_under(d):
+            subprocess.run(['umount', '-l', p], capture_output=True)
+    for dirpath, dirnames, _ in os.walk(d):
+        for n in dirnames:
+            full = os.path.join(dirpath, n)
+            try:
+                st = os.lstat(full)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(full, stat.S_IMODE(st.st_mode) | 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(d, ignore_errors=True)
+    return len(found)
+
+
+def fixture_start_time(pid):
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            return f.read().rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def fixture_owner_alive(d):
+    """Whether fixture D still has a live owner: its .owner file names a process that exists with the same start time; without an owner file (a fixture of an older harness), whether any process refers to D (its command line, working directory or root), or D changed in the last hour."""
+    try:
+        with open(os.path.join(d, '.owner')) as f:
+            owner = json.load(f)
+        return fixture_start_time(owner['pid']) == owner['start']
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError):
+        return True  # unreadable: assume alive
+    try:
+        if time.time() - os.lstat(d).st_mtime < 3600:
+            return True
+    except OSError:
+        return False
+    real = os.path.realpath(d)
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if real.encode() in open(f'/proc/{pid}/cmdline', 'rb').read():
+                return True
+            for link in ('cwd', 'root'):
+                t = os.readlink(f'/proc/{pid}/{link}')
+                if t == real or t.startswith(real + '/'):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def fixture_sweep(pattern):
+    """Remove fixture directories matching PATTERN whose owner is gone. Returns (directories removed, mounts unmounted)."""
+    dirs = mounts = 0
+    for d in glob.glob(pattern):
+        try:
+            young = time.time() - os.lstat(d).st_mtime < 60  # .owner may not be written yet
+        except OSError:
+            continue
+        if young or not os.path.isdir(d) or fixture_owner_alive(d):
+            continue
+        mounts += fixture_cleanup(d)
+        dirs += 1
+    return dirs, mounts
+
+
+def fixture_guard_main(d):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    sys.stdin.buffer.read()  # EOF: the test process ended
+    if os.path.isdir(d):
+        fixture_cleanup(d)
+
+
+# The guard process a scenario starts (`python3 integration_test.py -guard DIR`, its stdin a
+# pipe only that scenario holds): it ends when the pipe reaches EOF, the scenario having ended.
+if is_guard:
+    fixture_guard_main(sys.argv[2])
+    sys.exit(0)
 
 
 def _probe_mount(d):
@@ -2982,11 +3089,11 @@ def harness_fixture_guard(tmp):
     r, d = probe('kill')
     assert r.returncode == -9 and d, (r.returncode, r.stdout[-300:])
     wait_for(lambda: not d.exists(), f'the guard did not remove {d} after SIGKILL', 30)
-    assert not fixture_guard.mounts_under(d)
+    assert not fixture_mounts_under(d)
     print('PASS: after SIGKILL of the test process its guard unmounted and removed the fixture', flush=True)
     r, d = probe('leak')
     assert r.returncode == 1 and 'leaked_mounts=1' in r.stdout and 'fail1=leaked_mounts' in r.stdout, r.stdout[-300:]
-    assert not d.exists() and not fixture_guard.mounts_under(d)
+    assert not d.exists() and not fixture_mounts_under(d)
     print('PASS: a scenario that leaves a mount is counted (leaked_mounts=1) and fails the run; the mount is then removed', flush=True)
     stale = Path(tempfile.mkdtemp(prefix='bs-', dir=TEST_ROOT))
     _probe_mount(stale / 'x')
@@ -3356,7 +3463,7 @@ def auditbound_dstate_selftest(tmp):
 
 # Fixtures are directories this harness creates and must reclaim (engine goal
 # B6): fixtures whose owner is gone (a run killed outright) are swept first.
-swept_dirs, swept_mounts = fixture_guard.sweep(f'{TEST_ROOT}/bs-*')
+swept_dirs, swept_mounts = fixture_sweep(f'{TEST_ROOT}/bs-*')
 if swept_dirs:
     print(f'swept_fixtures={swept_dirs} swept_mounts={swept_mounts}', flush=True)
 failed = []
@@ -3371,10 +3478,10 @@ if via_daemon:
 for fn in selected:
     tmp = tempfile.mkdtemp(prefix='bs-', dir=TEST_ROOT)
     with open(os.path.join(tmp, '.owner'), 'w') as fh:
-        json.dump({'pid': os.getpid(), 'start': fixture_guard.start_time(os.getpid()),
+        json.dump({'pid': os.getpid(), 'start': fixture_start_time(os.getpid()),
                    'suite': os.environ.get('BS_SUITE_ID', '')}, fh)
     # The guard cleans the fixture when this process ends, even by SIGKILL.
-    guard = subprocess.Popen([sys.executable, Path(__file__).resolve().parent / 'tests/fixture_guard.py', tmp],
+    guard = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '-guard', tmp],
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
     if True:
@@ -3411,11 +3518,11 @@ for fn in selected:
                 if fn.__name__ not in failed:
                     failed.append(fn.__name__)
             # What the scenario's own teardown left mounted: a leak (B6).
-            leaked = fixture_guard.mounts_under(tmp)
+            leaked = fixture_mounts_under(tmp)
             if leaked:
                 print(f'LEAK: {fn.__name__} left {len(leaked)} mounts, e.g. {leaked[:3]}', flush=True)
                 leaked_total += len(leaked)
-            fixture_guard.cleanup(tmp)
+            fixture_cleanup(tmp)
             guard.stdin.close()
             guard.wait()
         print(f'-- {fn.__name__}: {"FAIL" if fn.__name__ in failed else "ok"} {time.monotonic() - started:.1f}s', flush=True)

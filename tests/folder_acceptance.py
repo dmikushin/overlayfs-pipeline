@@ -1425,7 +1425,7 @@ def safepath(a):
     file operations on a folder refuse a symlink the client placed, and the rechain's lower-identical
     drop respects an opaque directory of the upper. The rechain shapes run folder_rechain.py of --tree
     directly (tests/folder_safepath_fixture.sh, the review's probes); undelete, the repository
-    clean-up and the submodule links run as Go tests of this tree (folder_safepath_test.go). Needs no
+    clean-up and the submodule links run as Go tests of this tree (cmd/workspace/folder_safepath_test.go). Needs no
     disposable users."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     fx = os.path.join(here, "tests", "folder_safepath_fixture.sh")
