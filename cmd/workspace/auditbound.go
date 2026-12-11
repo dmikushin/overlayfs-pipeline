@@ -219,22 +219,6 @@ func (a *auditBounded) enqueueArgv(line []byte) {
 	a.enqueue(auditItem{line: bytes.Clone(line), argv: true})
 }
 
-// flushArgvForTest drains the queue synchronously (tests only).
-func (a *auditBounded) flushArgvForTest() {
-	if a.argvOut == nil {
-		return
-	}
-	a.mu.Lock()
-	batch := a.queue
-	a.queue = nil
-	a.mu.Unlock()
-	for _, it := range batch {
-		if it.argv {
-			_, _ = a.argvOut.Write(it.line)
-		}
-	}
-}
-
 func (a *auditBounded) enqueue(it auditItem) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
