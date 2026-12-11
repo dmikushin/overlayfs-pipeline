@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance of the workspace command (internal/engine, the workspace program): named base volumes and workspace containers.
+"""Acceptance of the workspace command (internal/engine, the workspace program): named git bases and workspace containers.
 
 usage: FOLDER_SVC=overlayfs-pipeline-exp-ws workspace_acceptance.py --tree DIR --fuse BINARY --bwrap DIR --bwrap-bin BIN
                                                                     [--redis-server BIN --storage-helper BIN --demo-home DIR]
@@ -12,12 +12,12 @@ run the containers with (bubblewrap b1-config-check 4e6a68f or later). Environme
 service and users: tests/folder_acceptance.py (Env). The agent user must linger (its own systemd
 user manager runs the containers).
 
-Scenario: two volumes (vola, volb) from two Git checkouts; containers c1 and c2 attach both. Each
+Scenario: two git bases (vola, volb) from two Git checkouts; containers c1 and c2 attach both. Each
 writes its own files; the writes stay private; `down c1` leaves c2 running and intact; `up c1`
-again sees c1's earlier writes; the volumes' published commits, a fresh attachment and the source
+again sees c1's earlier writes; the git bases' published commits, a fresh attachment and the source
 checkouts are unchanged. Failed starts leave no record, unit, lease or new folder behind.
 
-Then examples/hello-two-volumes/run.sh runs against the same service (shared_cache_demo); it needs
+Then examples/hello-two-gits/run.sh runs against the same service (shared_cache_demo); it needs
 --redis-server, --storage-helper, --bwrap-bin and --demo-home and fails when they are missing.
 
 Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
@@ -35,7 +35,7 @@ import folder_acceptance as fa  # noqa: E402
 from folder_acceptance import AGENT, check, results  # noqa: E402
 
 CONTAINER = """\
-volumes:
+gits:
   - name: vola
     target: /a
   - name: volb
@@ -80,7 +80,7 @@ done
     def ws(self, *args, **kw):
         return self.as_agent("env", "XDG_RUNTIME_DIR=" + self.agent_xdg,
                              "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % self.agent_xdg,
-                             "BWRAP_BIN=" + self.a.bwrap_bin, "WORKSPACE_VOLUME_ROOT=" + self.bp,
+                             "BWRAP_BIN=" + self.a.bwrap_bin, "WORKSPACE_GIT_ROOT=" + os.path.join(self.bp, "gits"),
                              os.path.join(self.bin, "workspace"), *args, **kw)
 
     def unit(self, name):
@@ -116,30 +116,30 @@ def wait_file(e, path, present=True):
     return False
 
 
-def attachment(e, name, volume):
+def attachment(e, name, git):
     rec = json.loads(e.as_agent("cat", os.path.join(e.home, ".local/state/overlayfs-pipeline/workspaces", name + ".json")).stdout)
-    fid = [a["folder"] for a in rec["attachments"] if a["volume"] == volume][0]
+    fid = [a["folder"] for a in rec["attachments"] if a["git"] == git][0]
     return fid, e.folders()[fid]["mount"]
 
 
 def scenario(e):
     canon = {}
     for v in ("a", "b"):
-        r = e.ws("volume", "create", "vol" + v, os.path.join(e.home, "src-" + v), check_rc=False)
-        check("volume_create_vol%s" % v, r.returncode == 0, (r.stdout + r.stderr)[-400:])
+        r = e.ws("git", "create", "vol" + v, os.path.join(e.home, "src-" + v), check_rc=False)
+        check("git_create_vol%s" % v, r.returncode == 0, (r.stdout + r.stderr)[-400:])
         canon[v] = e.as_svc("git", "--git-dir", os.path.join(e.svc, "projects", "vol%s.git" % v),
                             "rev-parse", "refs/heads/published").stdout.strip()
     heads = {v: e.as_agent("git", "-C", os.path.join(e.home, "src-" + v), "rev-parse", "HEAD").stdout.strip() for v in "ab"}
-    check("volume_published_is_source_head", canon == heads, "%s %s" % (canon, heads))
+    check("git_published_is_source_head", canon == heads, "%s %s" % (canon, heads))
 
     # A base may be deleted only by the uid that created it (ruling R2): the
     # pair's service user is another uid on the same socket, and the daemon
     # refuses its purge naming the agent's uid. vola has no folders yet, so the
     # client-side folder check passes and the refusal is the daemon's.
     r = e.as_svc("env", "BUILD_SNAPSHOTTER_CONTROL=" + fa.RUN + "/control.sock",
-                 os.path.join(e.bin, "workspace"), "volume", "rm", "vola", check_rc=False)
-    listed = e.ws("volume", "ls").stdout
-    check("volume_rm_refused_for_another_uid",
+                 os.path.join(e.bin, "workspace"), "git", "rm", "vola", check_rc=False)
+    listed = e.ws("git", "ls").stdout
+    check("git_rm_refused_for_another_uid",
           r.returncode != 0 and ("created by uid %d" % e.agent_uid) in r.stderr and "vola" in listed,
           "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-500:], listed))
 
@@ -183,7 +183,8 @@ def scenario(e):
     check("logs_shows_output_and_result", r.returncode == 0 and "container-c2-started" in r.stdout
           and "result=" in r.stdout, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-400:], r.stderr[-300:]))
 
-    # Failed starts unwind: a missing volume after a good one, and a native configuration the
+    # Failed starts unwind: a missing git base after a good one, and a native configuration the
+    # Failed starts unwind: a missing git base after a good one, and a native configuration the
     # bubblewrap parser refuses (nothing reserved at all).
     before = set(e.folders())
     bad = e.write_container("c3", "c3", FIRST).replace("c3.yml", "c3bad.yml")
@@ -226,19 +227,19 @@ def scenario(e):
     check("all_down_no_leases_uppers_kept", all(fid in f and not f[fid].get("lease") for fid, _ in m.values())
           and e.unit("c2") in ("inactive", "unknown"), "")
 
-    # volume ls (WORKSPACE-SPEC §4): every base, with the caller's folders counted by the base
+    # git ls (WORKSPACE-SPEC §4): every base, with the caller's folders counted by the base
     # each names (checked against folder ls, not against a number: the scenario leaves folders of
     # the failed starts behind too).
     listed = e.folders()
     want = {"vola": sum(1 for f in listed.values() if f.get("project") == "vola"),
             "volb": sum(1 for f in listed.values() if f.get("project") == "volb")}
-    r = e.ws("volume", "ls", check_rc=False)
+    r = e.ws("git", "ls", check_rc=False)
     rows = dict(l.split("\t") for l in r.stdout.splitlines()[1:] if l)
-    check("volume_ls_lists_bases", r.returncode == 0 and rows == {k: str(v) for k, v in want.items()},
+    check("git_ls_lists_bases", r.returncode == 0 and rows == {k: str(v) for k, v in want.items()},
           "rc=%d out=%r want=%s err=%r" % (r.returncode, r.stdout[-400:], want, r.stderr[-300:]))
 
     # rm (WORKSPACE-SPEC §4): the folders hold c1's writes, so without --discard it refuses; with
-    # it the record, the folders and their leases go and the volumes (vola, volb) stay.
+    # it the record, the folders and their leases go and the git bases (vola, volb) stay.
     c1_folders = {m[("c1", v)][0] for v in ("vola", "volb")}
     rec_path = os.path.join(e.home, ".local/state/overlayfs-pipeline/workspaces/c1.json")
     r = e.ws("rm", "c1", check_rc=False)
@@ -253,22 +254,22 @@ def scenario(e):
           and not (c1_folders & left) and c2_folders <= left and "c2" in e.ws("ps").stdout,
           "rc=%d err=%r left=%s" % (r.returncode, r.stderr[-400:], c1_folders & left))
 
-    # volume rm (WORKSPACE-SPEC §4): c2's folders still reference both bases, so volb is refused
-    # and named with its container; once c2 is discarded, the base goes and volume ls says so.
-    r = e.ws("volume", "rm", "volb", check_rc=False)
-    listed = e.ws("volume", "ls").stdout
-    check("volume_rm_refuses_referenced", r.returncode != 0 and "container c2" in r.stderr
+    # git rm (WORKSPACE-SPEC §4): c2's folders still reference both bases, so volb is refused
+    # and named with its container; once c2 is discarded, the base goes and git ls says so.
+    r = e.ws("git", "rm", "volb", check_rc=False)
+    listed = e.ws("git", "ls").stdout
+    check("git_rm_refuses_referenced", r.returncode != 0 and "container c2" in r.stderr
           and "volb\t2" in listed, "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-400:], listed))
     # c4's record names the folders the dying-sandbox start left, so it goes too.
     for name in ("c2", "c4"):
         r = e.ws("rm", "--discard", name, check_rc=False)
         if r.returncode != 0:
-            check("volume_rm_removes_unreferenced", False, "rm --discard %s: %r" % (name, r.stderr[-300:]))
+            check("git_rm_removes_unreferenced", False, "rm --discard %s: %r" % (name, r.stderr[-300:]))
             break
     else:
-        r = e.ws("volume", "rm", "volb", check_rc=False)
-        listed = e.ws("volume", "ls").stdout
-        check("volume_rm_removes_unreferenced", r.returncode == 0 and "volb" not in listed and "vola" in listed,
+        r = e.ws("git", "rm", "volb", check_rc=False)
+        listed = e.ws("git", "ls").stdout
+        check("git_rm_removes_unreferenced", r.returncode == 0 and "volb" not in listed and "vola" in listed,
               "rc=%d err=%r ls=%r" % (r.returncode, r.stderr[-400:], listed))
 
     # Ruling R2, the paths a client-only run cannot reach: the operator's own
@@ -330,7 +331,7 @@ def scenario(e):
 
 
 def shared_cache_demo(e, a):
-    """examples/hello-two-volumes/run.sh against this disposable service, as the operator (the
+    """examples/hello-two-gits/run.sh against this disposable service, as the operator (the
     calling user): a disposable Redis-compatible server as the named cache, Alice and Bob reusing
     results across containers and after `down` of Alice. The server and the ccache storage helper
     are required inputs: without them the check fails instead of passing unrun."""
@@ -346,11 +347,11 @@ def shared_cache_demo(e, a):
     # Mirror the normal service-group read access for this disposable caller only.
     e.root("setfacl", "-m", "u:%d:x,d:u:%d:rx" % (uid, uid), e.svc + "/projects")
     env = dict(os.environ, HOME=a.demo_home, BUILD_SNAPSHOTTER_CONTROL=control,
-               WORKSPACE_VOLUME_ROOT=e.bp, WORKSPACE_DEMO_STATE=e.svc + "/state",
+               WORKSPACE_GIT_ROOT=os.path.join(e.bp, "gits"), WORKSPACE_DEMO_STATE=e.svc + "/state",
                WORKSPACE_BIN=os.path.join(e.bin, "workspace"),
                BWRAP_BIN=a.bwrap_bin, WORKSPACE_DEMO_REDIS_SERVER=a.redis_server, CCACHE_STORAGE_REDIS=a.storage_helper)
     env.pop("XDG_STATE_HOME", None)
-    run_sh = os.path.join(os.path.dirname(HERE), "examples", "hello-two-volumes", "run.sh")
+    run_sh = os.path.join(os.path.dirname(HERE), "examples", "hello-two-gits", "run.sh")
     r = subprocess.run([run_sh], env=env, capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     sys.stderr.write(r.stderr)

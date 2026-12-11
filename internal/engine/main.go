@@ -47,7 +47,7 @@ Every command reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
   head      print the published generation
   list      list snapshots (-usage adds bytes and inodes)
   run       commit a command's result in a mounted snapshot as NAME (up starts it to
-            materialize a volume's source): run -commit NAME [-generation G] [-protect R]... -- cmd...
+            materialize a git base's source): run -commit NAME [-generation G] [-protect R]... -- cmd...
   sweep     reclaim unprotected snapshots: sweep [-apply] [-everything] [ROOT...]
   remove    delete one unprotected committed leaf: remove [-apply] NAME
   archive   write a committed snapshot as tar: archive -o FILE NAME

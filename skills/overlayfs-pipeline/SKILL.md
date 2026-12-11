@@ -1,11 +1,11 @@
 ---
 name: overlayfs-pipeline
-description: Develop and operate OverlayFS workspaces for Git projects, including workspace containers over named volumes, workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
+description: Develop and operate OverlayFS workspaces for Git projects, including workspace containers over named git bases, workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
 ---
 
 # OverlayFS pipeline
 
-`build-snapshotter daemon` supplies copy-on-write workspaces for projects declared by `overlayfs-pipeline.yml`. The engine binary run as `workspace` starts native bubblewrap containers whose named volumes are those projects, each attachment a private folder. Git runs the project's own commit hooks; the service neither verifies nor publishes Git commits.
+`build-snapshotter daemon` supplies copy-on-write workspaces for projects declared by `overlayfs-pipeline.yml`. The `workspace` program starts native bubblewrap containers whose named git bases are those projects, each attachment a private folder. Git runs the project's own commit hooks; the service neither verifies nor publishes Git commits.
 
 `README.md` at the repository root is the overview (architecture, install, quick start, threat model); this document is the operational reference. Before changing lifecycle or publication, read the commit history of the code you change (`git log -S`). Separate independently reproduced defects from hypotheses and record evidence against the exact revision.
 
@@ -51,7 +51,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 | Command | Purpose |
 |---|---|
 | `serve` | Upstream containerd OverlayFS snapshotter over gRPC. One server per socket (lock file); a stale socket left by a killed server is replaced. Reclaims orphaned backend directories at start. Refuses to start when `metadata.db` is missing or empty while `snapshots/` holds directories: an empty store reuses ids from 1, and the first Prepare collides with directory 1 and its failure path deletes it (measured). |
-| `run -commit NAME [-generation G] [-protect R]... -- cmd` | (internal) What `up` and the store-loss restore run to materialize a volume's source checkout as the committed snapshot NAME. Validation (missing parent, existing name: exit 1/2 without counting or sweeping), admission, then the command in a private namespace at `view`; on exit 0 the result is committed as NAME, otherwise discarded. |
+| `run -commit NAME [-generation G] [-protect R]... -- cmd` | (internal) What `up` and the store-loss restore run to materialize a git's source checkout as the committed snapshot NAME. Validation (missing parent, existing name: exit 1/2 without counting or sweeping), admission, then the command in a private namespace at `view`; on exit 0 the result is committed as NAME, otherwise discarded. |
 | `status [-json]` | Head, pause flag, counter, last sweep, record counts, backend directories, held leases, space and quota. |
 | `list [-usage]`, `head` | Inventory; published generation. |
 | `sweep [-apply] [-everything] [ROOT...]` | Plan (default) or reclaim everything not reachable from head, config `protect`, the given roots, or a held lease. Refuses an empty root set unless `-everything`. |
@@ -223,18 +223,18 @@ A sandbox that works in a folder holds it through a lease that the service recor
 ## Workspace containers (`workspace`)
 
 ```
-workspace volume create NAME DIRECTORY
+workspace git create NAME DIRECTORY
 workspace up -f FILE --name NAME
 workspace down NAME
 workspace ps
 ```
 
-- **One command.** The engine binary, invoked under the name `workspace` (`cmd/workspace/workspace_command.go`), serves `volume create`, `cache create NAME SOCKET`, `cache rm NAME`, `up`, `down`, `ps` and the hidden `bridge` the unit runs; `install.sh` installs the same binary under that name, and `main.go` dispatches on it.
-- **Volume.** A project of the service. `volume create` writes `version: 1, project: NAME, path: <root>/NAME` (root: `--volume-root` or `$WORKSPACE_VOLUME_ROOT`, under `project_paths`) and runs `up -f FILE --source DIRECTORY`; the service checks HEAD out into its source snapshot. No project code runs.
-- **Container file.** Native bubblewrap YAML plus `volumes: [{name, target}]` and `caches: [{name, target}]`. It is read with a BaseLoader's rules (scalars stay their text, order kept; anchors, aliases, tags and duplicate keys refused); the two extra keys are removed and the remainder is validated by `bwrap --check FILE` before anything is reserved, then run by the `bwrap` binary (bubblewrap with `--check`, b1-config-check 4e6a68f or later). Targets are canonical absolute paths, not `/`, not overlapping between volumes and caches. A `command` is required.
-- **Attachments.** One folder per caller uid, container and volume: id `w` + the first 20 hex of sha256(uid, container, volume). Owned by the caller (the daemon's owner check); kept by `down`; reattached by the next `up` of the same name. Two containers never share a writable layer. The folder's mount is bound at the target after the native options.
+- **One program.** The `workspace` program (`internal/engine/workspace_command.go`, `cmd/workspace/main.go`) serves `git create`, `cache create NAME SOCKET`, `cache rm NAME`, `up`, `down`, `ps` and the hidden `bridge` the container's unit runs; `install.sh` builds it from `cmd/workspace` beside `cmd/workspaced`, the service program the daemon unit runs.
+- **Git base.** A project of the service. `git create` writes `version: 1, project: NAME, path: <root>/NAME` (root: `--git-root` or `$WORKSPACE_GIT_ROOT`, under `project_paths`) and runs `up -f FILE --source DIRECTORY`; the service checks HEAD out into its source snapshot. No project code runs.
+- **Container file.** Native bubblewrap YAML plus `gits: [{name, target}]` and `caches: [{name, target}]`. It is read with a BaseLoader's rules (scalars stay their text, order kept; anchors, aliases, tags and duplicate keys refused); the two extra keys are removed and the remainder is validated by `bwrap --check FILE` before anything is reserved, then run by the `bwrap` binary (bubblewrap with `--check`, b1-config-check 4e6a68f or later). Targets are canonical absolute paths, not `/`, not overlapping between gits and caches. A `command` is required.
+- **Attachments.** One folder per caller uid, container and git base: id `w` + the first 20 hex of sha256(uid, container, git). Owned by the caller (the daemon's owner check); kept by `down`; reattached by the next `up` of the same name. Two containers never share a writable layer. The folder's mount is bound at the target after the native options.
 - **Lifecycle.** `up` validates the native configuration with `bwrap --check`, takes `NAME.lock`, refuses while the unit runs, writes the record (`$XDG_STATE_HOME/overlayfs-pipeline/workspaces/NAME.json`), creates missing folders, starts `overlayfs-workspace-NAME.service` in the caller's systemd user manager (`systemd-run --user`, Type=exec), leases every folder on the unit's main pid, then releases the bridge (`workspace bridge`), which renews the leases, checks it holds them, binds and spawns, and reports ready. Any failure before that: the unit is stopped and waited for, the leases dropped, the folders this attempt created released, the record restored. The bridge gives up when `up` dies before releasing it. `down` stops the unit, waits until it is inactive, then drops any lease left. A sandbox that exits by itself ends the unit; the bridge unleases.
 - **Credentials.** Everything in the container file runs as the caller; nothing of it runs as the service user.
-- **Not available inside a container:** git on the volume (the folder's `.git` names the service's repository, which is not bound), the agent channel (`/run/agent.sock`, `bs agent sync`), `/git-store`, and the launcher's fixed seccomp filter and forbidden-bind check (the native options decide).
+- **Not available inside a container:** git on the git base (the folder's `.git` names the service's repository, which is not bound), the agent channel (`/run/agent.sock`, `bs agent sync`), `/git-store`, and the launcher's fixed seccomp filter and forbidden-bind check (the native options decide).
 
-Tests: `tests/workspace_acceptance.py`, and the Go tests in `cmd/workspace` with the recorded formats in `cmd/workspace/testdata`. The folder suites keep a test-only launcher, `tests/agent_sandbox.py`, for the agent channel, repository protections and leases (`tests/agent_sandbox_acceptance.py`, `tests/agent_sandbox_mutants.py`).
+Tests: `tests/workspace_acceptance.py`, and the Go tests in `internal/engine` with the recorded formats in `tests/engine/testdata`. The folder suites keep a test-only launcher, `tests/agent_sandbox.py`, for the agent channel, repository protections and leases (`tests/agent_sandbox_acceptance.py`, `tests/agent_sandbox_mutants.py`).

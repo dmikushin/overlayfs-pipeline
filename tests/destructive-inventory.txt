@@ -31,7 +31,7 @@
 # worktree.py:Client.expire_adopted, the reclaim rules of the five b6-folder leaks.
 # Slice train-removal (~/scratch/overlayfs-pipeline/train-removal/REPORT.md, unsigned) removed the rows of
 # journal.go:reconcileTrains and journal.go:sweepRejections (deleted with the landing train), journal.go:finishExistingUp
-# (its only unlink, of the train-*.closed flag, is gone) and narrowed volume_source.go:down to unlink.
+# (its only unlink, of the train-*.closed flag, is gone) and narrowed git_source.go:down to unlink.
 # Slice train2 (~/scratch/overlayfs-pipeline/train2/REPORT.md, unsigned) removed the rows of reservation.go:enqueue,
 # reservation.go:release, reservation.go:scan (run -publish and its reservation queue deleted), modules.go:liveCommits
 # (the landing markers it read are no longer written), jobcgroup.go:create (per-request job cgroups of land/exec deleted),
@@ -67,12 +67,12 @@
 #
 archive.go:beginArchive	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic of state/archives/<id>.json; journal of archive.go:archiveSnapshot, kill point archive-partial)
 archive.go:endArchive	unlink	idempotent:archive.go:finishArchives (recoveryPass reruns it for every journal whose lease is free; r4_archive_kill_points, TestFinishArchivesAfterKill)
-volume_source.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
-volume_source.go:createVolumeSourceRepository	rename,rmtree	journal
-volume_source.go:down	unlink	journal
-volume_source.go:releaseProjectSnapshots	gc	journal
-volume_source.go:testPause	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
-volume_source.go:up	unlink	journal
+git_source.go:claim	overwrite	idempotent:journal.go:sweepAtomicTemps
+git_source.go:createGitSourceRepository	rename,rmtree	journal
+git_source.go:down	unlink	journal
+git_source.go:releaseProjectSnapshots	gc	journal
+git_source.go:testPause	overwrite	idempotent:test-hook-only (testhooks build; marker in the test dir)
+git_source.go:up	unlink	journal
 daemon.go:daemon	overwrite,unlink	journal
 explain.go:pruneTranscripts	unlink	idempotent:explain.go:pruneTranscripts (a bounding pass; rerun at the next request)
 folder.go:chainLowers	gc	idempotent:the callers' journals remove the view it makes (folderCreate -> undoCreate, folderRechain -> rollBackRechain, folderAdopt -> recoverCreate); folderRestoreLost removes a stale view of the next name first (folder_create_kill_points at folder-create-view, folder_restore_kill_points at folder-restore-view)
@@ -180,7 +180,7 @@ workspace_rm.go:workspaceRm	unlink	idempotent:workspace_rm.go:workspaceRm (relea
 workspace_up.go:removeIfExists	unlink	idempotent:workspace_up.go:removeIfExists (it IS the idempotent removal: an absent path is not an error; the fifo and ready report it clears are recreated by the next up, TestWorkspaceUpReservesAndStarts)
 workspace_up.go:workspaceCheckNative	unlink	idempotent:workspace_up.go:workspaceCheckNative (its temporary check-NAME-*.yml in the runtime directory is removed before up returns, its path closed over the document; nothing else reads it, and a killed up leaves it until the runtime directory's next use -- TestWorkspaceUpChecksBeforeReserving)
 workspace_up.go:workspaceUnwind	unlink	idempotent:workspace_up.go:workspaceUnwind (no kill point names it: it unwinds a failed up synchronously, and a rerun converges because every step tolerates what a killed one left -- workspaceStopUnit on a stopped unit, reset-failed ignored, workspaceUnleaseFree on a free lease, folder release of a released folder (the daemon's own idempotent calls), os.Remove of an absent record, or saveWorkspaceRecord(old) over it. TestWorkspaceUpUnwinds asserts the folder set, the leases and the unit state afterwards)
-workspace_volume.go:workspaceVolumeCreate	unlink,overwrite	idempotent:workspace_volume.go:workspaceVolumeCreate (removes its one-project file volume-NAME-PID.yml from the runtime directory after up returns; the file only feeds `up --source` of that one run and the next run writes its own -- TestWorkspaceVolumeCreateSendsTheFile)
+workspace_git.go:workspaceGitCreate	unlink,overwrite	idempotent:workspace_git.go:workspaceGitCreate (removes its one-project file git-NAME-PID.yml from the runtime directory after up returns; the file only feeds `up --source` of that one run and the next run writes its own -- TestWorkspaceGitCreateSendsTheFile)
 # Signed by the SIGN review (2026-12-11, main 246e941 + this branch): every row's site exists, its KINDS
 # equal the R4 derivation (R3-parity.py derived=115 rows=115 missing=0 stale=0 kinds=0), every journal row's
 # site is in `workspaced journal-points`, every idempotent: pass and every Test... named exists, and

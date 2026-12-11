@@ -1,8 +1,8 @@
 package engine
 
-// The `volume` commands of the `workspace` binary. `volume create` is the
+// The `git` commands of the `workspace` binary. `git create` is the
 // service's own project import with a name in front: HEAD of the checkout is
-// imported with `up --source`, so HEAD of DIRECTORY becomes the volume's
+// imported with `up --source`, so HEAD of DIRECTORY becomes the git's
 // published commit. The binary is installed under the name `workspace` and
 // reaches the service through $BUILD_SNAPSHOTTER_CONTROL like every other
 // client command.
@@ -16,61 +16,61 @@ import (
 	"strings"
 )
 
-// workspaceVolumeUsage is the usage of "volume create", one line per form.
-const workspaceVolumeUsage = `usage: workspace volume create [--volume-root DIR] NAME DIRECTORY
+// workspaceGitUsage is the usage of "git create", one line per form.
+const workspaceGitUsage = `usage: workspace git create [--git-root DIR] NAME DIRECTORY
 
-A named base volume is a project of the service: volume create imports HEAD of
+A named base git is a project of the service: git create imports HEAD of
 the Git checkout DIRECTORY with the service's up --source, so the service checks
-the tree out into its source snapshot and no project code runs. The volume's
-build path is <volume root>/NAME, with the root from --volume-root or
-$WORKSPACE_VOLUME_ROOT (a directory under the service's project_paths).
+the tree out into its source snapshot and no project code runs. The git's
+build path is <git root>/NAME, with the root from --git-root or
+$WORKSPACE_GIT_ROOT (a directory under the service's project_paths).
 `
 
-// workspaceVolumeMain handles `workspace volume ...`; workspaceCommand hands it
+// workspaceGitMain handles `workspace git ...`; workspaceCommand hands it
 // the full argument slice, and it too runs only as the caller.
-func workspaceVolumeMain(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] != "volume" {
+func workspaceGitMain(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] != "git" {
 		return usageError{fmt.Errorf("unknown workspace command %q", args[0])}
 	}
 	args = args[1:]
-	volumeRoot := os.Getenv("WORKSPACE_VOLUME_ROOT")
-	// --volume-root stands among NAME and DIRECTORY (`create --volume-root DIR
+	gitRoot := os.Getenv("WORKSPACE_GIT_ROOT")
+	// --git-root stands among NAME and DIRECTORY (`create --git-root DIR
 	// v REPO`, the form of the document and the examples), in its =DIR form too.
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		switch {
-		case args[i] == "--volume-root":
+		case args[i] == "--git-root":
 			if i+1 == len(args) {
-				return workspaceUsageError("--volume-root takes a directory")
+				return workspaceUsageError("--git-root takes a directory")
 			}
 			i++
-			volumeRoot = args[i]
-		case strings.HasPrefix(args[i], "--volume-root="):
-			volumeRoot = strings.TrimPrefix(args[i], "--volume-root=")
+			gitRoot = args[i]
+		case strings.HasPrefix(args[i], "--git-root="):
+			gitRoot = strings.TrimPrefix(args[i], "--git-root=")
 		default:
 			rest = append(rest, args[i])
 		}
 	}
 	switch {
 	case len(rest) == 1 && rest[0] == "ls":
-		return workspaceVolumeLs(ctx)
+		return workspaceGitLs(ctx)
 	case len(rest) == 2 && rest[0] == "rm":
-		return workspaceVolumeRm(ctx, rest[1])
+		return workspaceGitRm(ctx, rest[1])
 	case len(rest) >= 1 && rest[0] == "create":
-		return workspaceVolumeCreate(ctx, volumeRoot, rest[1:])
+		return workspaceGitCreate(ctx, gitRoot, rest[1:])
 	}
-	return workspaceUsageError("volume takes create NAME DIRECTORY, ls, or rm NAME")
+	return workspaceUsageError("git takes create NAME DIRECTORY, ls, or rm NAME")
 }
 
-// workspaceVolumeNames is the name of every base the service holds: the
+// workspaceGitNames is the name of every base the service holds: the
 // daemon's `project` command without -project prints them, one per line.
-func workspaceVolumeNames(ctx context.Context) ([]string, error) {
+func workspaceGitNames(ctx context.Context) ([]string, error) {
 	out, code, err := workspaceCall(ctx, []string{"project"})
 	if err != nil {
-		return nil, fmt.Errorf("workspace: listing the volumes: %w", err)
+		return nil, fmt.Errorf("workspace: listing the gits: %w", err)
 	}
 	if code != 0 {
-		return nil, fmt.Errorf("workspace: listing the volumes: `project` failed (exit %d): %s", code, strings.TrimSpace(out))
+		return nil, fmt.Errorf("workspace: listing the gits: `project` failed (exit %d): %s", code, strings.TrimSpace(out))
 	}
 	var names []string
 	for _, line := range strings.Split(out, "\n") {
@@ -82,12 +82,12 @@ func workspaceVolumeNames(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// workspaceVolumeLs prints every base and how many folders are attached to it:
+// workspaceGitLs prints every base and how many folders are attached to it:
 // the caller's own folders, counted by the project each names. A folder of
 // another caller is not visible here (folder ls lists the caller's), so the
 // count is the caller's attachments, not the service's.
-func workspaceVolumeLs(ctx context.Context) error {
-	names, err := workspaceVolumeNames(ctx)
+func workspaceGitLs(ctx context.Context) error {
+	names, err := workspaceGitNames(ctx)
 	if err != nil {
 		return err
 	}
@@ -106,17 +106,17 @@ func workspaceVolumeLs(ctx context.Context) error {
 	return nil
 }
 
-// workspaceVolumeRm removes the base NAME: `down -project NAME -purge` on the
+// workspaceGitRm removes the base NAME: `down -project NAME -purge` on the
 // daemon, which releases its snapshots and deletes its canonical repository.
 // A folder record of any generation of the base keeps it: those folders hold
 // the containers' writable layers, so they are named, with the containers of
 // this caller that attach them, before anything is removed. Folders of other
 // callers are not visible here; the daemon refuses those itself (projectFolders).
-func workspaceVolumeRm(ctx context.Context, name string) error {
+func workspaceGitRm(ctx context.Context, name string) error {
 	if !projectName.MatchString(name) {
-		return workspaceUsageError("volume rm: name %q must match %s", name, projectNameRule)
+		return workspaceUsageError("git rm: name %q must match %s", name, projectNameRule)
 	}
-	names, err := workspaceVolumeNames(ctx)
+	names, err := workspaceGitNames(ctx)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func workspaceVolumeRm(ctx context.Context, name string) error {
 		}
 	}
 	if !known {
-		return fmt.Errorf("workspace: volume %s does not exist", name)
+		return fmt.Errorf("workspace: git %s does not exist", name)
 	}
 	folders, err := workspaceFolders(ctx)
 	if err != nil {
@@ -146,18 +146,18 @@ func workspaceVolumeRm(ctx context.Context, name string) error {
 	}
 	sort.Strings(refs)
 	if len(refs) > 0 {
-		return fmt.Errorf("workspace: volume %s is still referenced: %s; remove those containers first (workspace rm NAME [--discard])",
+		return fmt.Errorf("workspace: git %s is still referenced: %s; remove those containers first (workspace rm NAME [--discard])",
 			name, strings.Join(refs, "; "))
 	}
 	out, code, err := workspaceCall(ctx, []string{"down", "-project", name, "-purge"})
 	if err != nil {
-		return fmt.Errorf("workspace: removing volume %s: %w", name, err)
+		return fmt.Errorf("workspace: removing git %s: %w", name, err)
 	}
 	if code != 0 {
-		return fmt.Errorf("workspace: removing volume %s: `down -project %s -purge` failed (exit %d): %s",
+		return fmt.Errorf("workspace: removing git %s: `down -project %s -purge` failed (exit %d): %s",
 			name, name, code, strings.TrimSpace(out))
 	}
-	fmt.Fprintf(os.Stdout, "volume %s removed: %s\n", name, strings.TrimSpace(out))
+	fmt.Fprintf(os.Stdout, "git %s removed: %s\n", name, strings.TrimSpace(out))
 	return nil
 }
 
@@ -191,34 +191,34 @@ func workspaceContainersWithFolder(folder string) []string {
 	return names
 }
 
-// workspaceVolumeCreate writes a one-project file in the runtime directory and
+// workspaceGitCreate writes a one-project file in the runtime directory and
 // runs `up -f FILE --source DIR` in DIRECTORY (clientUp, project.go), so HEAD
 // of the checkout is published and checked out at <root>/NAME.
-func workspaceVolumeCreate(ctx context.Context, volumeRoot string, args []string) error {
+func workspaceGitCreate(ctx context.Context, gitRoot string, args []string) error {
 	if len(args) != 2 {
-		return workspaceUsageError("volume create takes NAME DIRECTORY")
+		return workspaceUsageError("git create takes NAME DIRECTORY")
 	}
 	name, dir := args[0], args[1]
 	if !workspaceName.MatchString(name) {
-		return workspaceUsageError("volume name %q must match %s", name, projectNameRule)
+		return workspaceUsageError("git name %q must match %s", name, projectNameRule)
 	}
-	if volumeRoot == "" {
-		return workspaceUsageError("volume create needs the volume root (--volume-root or WORKSPACE_VOLUME_ROOT): a directory " +
-			"under the service's project_paths where the volume's build path is made")
+	if gitRoot == "" {
+		return workspaceUsageError("git create needs the git root (--git-root or WORKSPACE_GIT_ROOT): a directory " +
+			"under the service's project_paths where the git's build path is made")
 	}
-	root := strings.TrimRight(volumeRoot, "/")
+	root := strings.TrimRight(gitRoot, "/")
 	src, err := filepath.Abs(dir)
 	if err != nil {
-		return workspaceUsageError("volume create: %s: %v", dir, err)
+		return workspaceUsageError("git create: %s: %v", dir, err)
 	}
 	if info, err := os.Stat(src); err != nil || !info.IsDir() {
-		return workspaceUsageError("volume create: %s is not a directory", src)
+		return workspaceUsageError("git create: %s is not a directory", src)
 	}
 	runtime, err := workspaceRuntimeDir()
-	file := filepath.Join(runtime, fmt.Sprintf("volume-%s-%d.yml", name, os.Getpid()))
+	file := filepath.Join(runtime, fmt.Sprintf("git-%s-%d.yml", name, os.Getpid()))
 	body := fmt.Sprintf("version: 1\nproject: %s\npath: %s/%s\n", name, root, name)
 	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
-		return fmt.Errorf("volume create: write %s: %w", file, err)
+		return fmt.Errorf("git create: write %s: %w", file, err)
 	}
 	defer os.Remove(file)
 	// clientUp takes HEAD of the --source repository (project.go:clientUp), so
@@ -228,7 +228,7 @@ func workspaceVolumeCreate(ctx context.Context, volumeRoot string, args []string
 		return err
 	}
 	if err := os.Chdir(src); err != nil {
-		return fmt.Errorf("volume create: %s: %w", src, err)
+		return fmt.Errorf("git create: %s: %w", src, err)
 	}
 	defer os.Chdir(wd)
 	return clientUp(ctx, []string{"-f", file, "--source", src})

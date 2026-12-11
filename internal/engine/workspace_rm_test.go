@@ -14,12 +14,12 @@ import (
 	"testing"
 )
 
-// rmRecord writes NAME's record with one attachment on volume p.
+// rmRecord writes NAME's record with one attachment on git base p.
 func rmRecord(t *testing.T, name string) (folder string) {
 	t.Helper()
 	folder = workspaceFolderID(os.Getuid(), name, "p")
 	if err := saveWorkspaceRecord(&workspaceRecord{Name: name, UID: os.Getuid(), Unit: workspaceUnit(name),
-		Attachments: []workspaceAttachment{{Volume: "p", Target: "/work", Folder: folder}},
+		Attachments: []workspaceAttachment{{Git: "p", Target: "/work", Folder: folder}},
 		Caches:      []workspaceCache{}}); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestWorkspaceRmDiscardRemoves(t *testing.T) {
 	if rec, _ := loadWorkspaceRecord("c1"); rec != nil {
 		t.Fatalf("rm --discard left the record: %+v", rec)
 	}
-	if !strings.Contains(out, "container c1 removed") || !strings.Contains(out, "volumes kept: p") {
+	if !strings.Contains(out, "container c1 removed") || !strings.Contains(out, "gits kept: p") {
 		t.Fatalf("rm printed %q", out)
 	}
 }
@@ -174,7 +174,7 @@ func TestWorkspaceRmAbsentAndForeign(t *testing.T) {
 	// Another caller's record: refused, and nothing is released.
 	folder := workspaceFolderID(os.Getuid()+1, "c1", "p")
 	if err := saveWorkspaceRecord(&workspaceRecord{Name: "c1", UID: os.Getuid() + 1, Unit: workspaceUnit("c1"),
-		Attachments: []workspaceAttachment{{Volume: "p", Target: "/work", Folder: folder}}}); err != nil {
+		Attachments: []workspaceAttachment{{Git: "p", Target: "/work", Folder: folder}}}); err != nil {
 		t.Fatal(err)
 	}
 	stub := &daemonStub{}

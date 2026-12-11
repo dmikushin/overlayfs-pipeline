@@ -17,10 +17,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestWorkspaceVolumeCreateRefusals: what `workspace volume create` refuses
-// before it touches the service (deploy/workspace.py:cmd_volume_create), with
+// TestWorkspaceGitCreateRefusals: what `workspace git create` refuses
+// before it touches the service (deploy/workspace.py:cmd_git_create), with
 // the phrases the acceptance matches.
-func TestWorkspaceVolumeCreateRefusals(t *testing.T) {
+func TestWorkspaceGitCreateRefusals(t *testing.T) {
 	dir := t.TempDir()
 	notDir := filepath.Join(dir, "file")
 	if err := os.WriteFile(notDir, []byte("x"), 0600); err != nil {
@@ -32,15 +32,15 @@ func TestWorkspaceVolumeCreateRefusals(t *testing.T) {
 		args   []string
 		phrase string
 	}{
-		{"no-args", dir, nil, "volume create takes NAME DIRECTORY"},
-		{"one-arg", dir, []string{"v"}, "volume create takes NAME DIRECTORY"},
-		{"name", dir, []string{"Bad", dir}, "volume name \"Bad\" must match"},
-		{"root", "", []string{"v", dir}, "needs the volume root"},
+		{"no-args", dir, nil, "git create takes NAME DIRECTORY"},
+		{"one-arg", dir, []string{"v"}, "git create takes NAME DIRECTORY"},
+		{"name", dir, []string{"Bad", dir}, "git name \"Bad\" must match"},
+		{"root", "", []string{"v", dir}, "needs the git root"},
 		{"directory", dir, []string{"v", filepath.Join(dir, "absent")}, "is not a directory"},
 		{"file", dir, []string{"v", notDir}, "is not a directory"},
 	}
 	for _, c := range cases {
-		err := workspaceVolumeCreate(context.Background(), c.root, c.args)
+		err := workspaceGitCreate(context.Background(), c.root, c.args)
 		var use usageError
 		if !errors.As(err, &use) || !strings.Contains(err.Error(), c.phrase) {
 			t.Errorf("%s: %v, want usage refusal naming %q", c.name, err, c.phrase)
@@ -60,38 +60,38 @@ func TestWorkspaceVolumeCreateRefusals(t *testing.T) {
 	}
 }
 
-// TestWorkspaceVolumeMain: the command form and the option, as
-// workspaceCommand hands them over (the full argument slice). --volume-root
+// TestWorkspaceGitMain: the command form and the option, as
+// workspaceCommand hands them over (the full argument slice). --git-root
 // stands among NAME and DIRECTORY: the form the document and the examples
-// write (`volume create --volume-root DIR NAME DIRECTORY`). The directory
+// write (`git create --git-root DIR NAME DIRECTORY`). The directory
 // check runs after the flags, so a bad DIRECTORY is the refusal seen.
-func TestWorkspaceVolumeMain(t *testing.T) {
+func TestWorkspaceGitMain(t *testing.T) {
 	var use usageError
-	for _, args := range [][]string{{"volume"}, {"volume", "create"}, {"volume", "ls", "extra"},
-		{"volume", "rm"}, {"volume", "rm", "a", "b"},
-		{"volume", "create", "v", "/x", "extra"}, {"volume", "create", "v", "--volume-root"}} {
-		err := workspaceVolumeMain(context.Background(), args)
+	for _, args := range [][]string{{"git"}, {"git", "create"}, {"git", "ls", "extra"},
+		{"git", "rm"}, {"git", "rm", "a", "b"},
+		{"git", "create", "v", "/x", "extra"}, {"git", "create", "v", "--git-root"}} {
+		err := workspaceGitMain(context.Background(), args)
 		if !errors.As(err, &use) {
 			t.Errorf("%v: %v, want a usage refusal", args, err)
 		}
 	}
-	t.Setenv("WORKSPACE_VOLUME_ROOT", "")
+	t.Setenv("WORKSPACE_GIT_ROOT", "")
 	absent := filepath.Join(t.TempDir(), "absent")
 	for _, form := range [][]string{
-		{"volume", "create", "--volume-root", t.TempDir(), "v", absent},
-		{"volume", "create", "v", absent, "--volume-root", t.TempDir()},
-		{"volume", "create", "--volume-root=" + t.TempDir(), "v", absent},
+		{"git", "create", "--git-root", t.TempDir(), "v", absent},
+		{"git", "create", "v", absent, "--git-root", t.TempDir()},
+		{"git", "create", "--git-root=" + t.TempDir(), "v", absent},
 	} {
-		err := workspaceVolumeMain(context.Background(), form)
+		err := workspaceGitMain(context.Background(), form)
 		if !errors.As(err, &use) || !strings.Contains(err.Error(), "is not a directory") {
 			t.Errorf("%v: %v, want the DIRECTORY refusal", form, err)
 		}
 	}
 }
 
-// TestWorkspaceVolumeLs: every base the daemon lists, with how many of the
+// TestWorkspaceGitLs: every base the daemon lists, with how many of the
 // caller's folders are attached to it (by the project each folder names).
-func TestWorkspaceVolumeLs(t *testing.T) {
+func TestWorkspaceGitLs(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
 	stub := &daemonStub{}
@@ -101,20 +101,20 @@ func TestWorkspaceVolumeLs(t *testing.T) {
 	fb := workspaceFolderID(os.Getuid(), "c2", "vola")
 	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"project":"vola"},{"id":%q,"project":"vola"}]}`, fa, fb))
 
-	out, err := captureStdout(func() error { return workspaceVolumeLs(context.Background()) })
+	out, err := captureStdout(func() error { return workspaceGitLs(context.Background()) })
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := "NAME\tATTACHMENTS\nvola\t2\nvolb\t0\nvolc\t0\n"
 	if out != want {
-		t.Fatalf("volume ls printed\n%q\nwant\n%q", out, want)
+		t.Fatalf("git ls printed\n%q\nwant\n%q", out, want)
 	}
 }
 
-// TestWorkspaceVolumeRmRefusesReferenced: a folder record of the base keeps it,
+// TestWorkspaceGitRmRefusesReferenced: a folder record of the base keeps it,
 // and the refusal names the folder and the container that attaches it; nothing
 // is sent to the daemon to remove anything.
-func TestWorkspaceVolumeRmRefusesReferenced(t *testing.T) {
+func TestWorkspaceGitRmRefusesReferenced(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
 	stub := &daemonStub{}
@@ -124,24 +124,24 @@ func TestWorkspaceVolumeRmRefusesReferenced(t *testing.T) {
 	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"project":"vola"}]}`, fid))
 	stub.want([]string{"down", "-purge"}, "must not run")
 	if err := saveWorkspaceRecord(&workspaceRecord{Name: "c1", UID: os.Getuid(), Unit: workspaceUnit("c1"),
-		Attachments: []workspaceAttachment{{Volume: "vola", Target: "/a", Folder: fid}}}); err != nil {
+		Attachments: []workspaceAttachment{{Git: "vola", Target: "/a", Folder: fid}}}); err != nil {
 		t.Fatal(err)
 	}
-	err := workspaceVolumeRm(context.Background(), "vola")
+	err := workspaceGitRm(context.Background(), "vola")
 	if err == nil || !strings.Contains(err.Error(), "folder "+fid) || !strings.Contains(err.Error(), "container c1") ||
 		!strings.Contains(err.Error(), "workspace rm") {
-		t.Fatalf("volume rm of a referenced base: %v, want a refusal naming the folder, the container and rm", err)
+		t.Fatalf("git rm of a referenced base: %v, want a refusal naming the folder, the container and rm", err)
 	}
 	for _, call := range stub.calls() {
 		if strings.Contains(call, "down") {
-			t.Fatalf("volume rm sent a removal for a referenced base: %v", stub.calls())
+			t.Fatalf("git rm sent a removal for a referenced base: %v", stub.calls())
 		}
 	}
 }
 
-// TestWorkspaceVolumeRmRemoves: with no folder record left the base goes, by
+// TestWorkspaceGitRmRemoves: with no folder record left the base goes, by
 // the daemon's own `down -project NAME -purge`.
-func TestWorkspaceVolumeRmRemoves(t *testing.T) {
+func TestWorkspaceGitRmRemoves(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
 	stub := &daemonStub{}
@@ -150,49 +150,49 @@ func TestWorkspaceVolumeRmRemoves(t *testing.T) {
 	stub.want([]string{"-op", "ls"}, `{"folders":[]}`)
 	stub.want([]string{"down", "-purge"}, "project vola is purged: 2 snapshots released, canonical repository deleted")
 
-	out, err := captureStdout(func() error { return workspaceVolumeRm(context.Background(), "vola") })
+	out, err := captureStdout(func() error { return workspaceGitRm(context.Background(), "vola") })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "volume vola removed") || !strings.Contains(out, "2 snapshots released") {
-		t.Fatalf("volume rm printed %q", out)
+	if !strings.Contains(out, "git vola removed") || !strings.Contains(out, "2 snapshots released") {
+		t.Fatalf("git rm printed %q", out)
 	}
 	sent := strings.Join(stub.calls(), "\n")
 	if !strings.Contains(sent, "down -project vola -purge") {
-		t.Fatalf("volume rm did not send the purge; the daemon was asked:\n%s", sent)
+		t.Fatalf("git rm did not send the purge; the daemon was asked:\n%s", sent)
 	}
 }
 
-// TestWorkspaceVolumeRmAbsent: a name the daemon does not list is refused
+// TestWorkspaceGitRmAbsent: a name the daemon does not list is refused
 // before anything is asked about folders or removal.
-func TestWorkspaceVolumeRmAbsent(t *testing.T) {
+func TestWorkspaceGitRmAbsent(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()
 	stub := &daemonStub{}
 	stub.start(t)
 	stub.want([]string{"project"}, "volb")
-	err := workspaceVolumeRm(context.Background(), "vola")
+	err := workspaceGitRm(context.Background(), "vola")
 	if err == nil || !strings.Contains(err.Error(), "does not exist") {
-		t.Fatalf("volume rm of an absent base: %v", err)
+		t.Fatalf("git rm of an absent base: %v", err)
 	}
 	for _, call := range stub.calls() {
 		if strings.Contains(call, "-op") || strings.Contains(call, "down") {
-			t.Fatalf("volume rm of an absent base asked more than the list: %v", stub.calls())
+			t.Fatalf("git rm of an absent base asked more than the list: %v", stub.calls())
 		}
 	}
 }
 
-// TestWorkspaceVolumeCreateSendsTheFile: `volume create` writes the project
-// file the service's `up` reads -- version 1, the volume as project, <root>/NAME
+// TestWorkspaceGitCreateSendsTheFile: `git create` writes the project
+// file the service's `up` reads -- version 1, the git as project, <root>/NAME
 // as path -- and hands it to the client's `up --source DIR` on descriptor 3
 // (clientUp, project.go, run in DIRECTORY). The file is read here as it goes
 // over the control socket, and it is gone once the command returns.
-func TestWorkspaceVolumeCreateSendsTheFile(t *testing.T) {
+func TestWorkspaceGitCreateSendsTheFile(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
 	dir := t.TempDir()
-	root := filepath.Join(dir, "volumes")
+	root := filepath.Join(dir, "gits")
 	src := filepath.Join(dir, "repo")
 	for _, d := range []string{root, src} {
 		if err := os.MkdirAll(d, 0700); err != nil {
@@ -270,17 +270,17 @@ func TestWorkspaceVolumeCreateSendsTheFile(t *testing.T) {
 	}()
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	t.Setenv("BUILD_SNAPSHOTTER_CONTROL", control)
-	if err := workspaceVolumeCreate(context.Background(), root, []string{"v", src}); err != nil {
-		t.Fatalf("volume create: %v", err)
+	if err := workspaceGitCreate(context.Background(), root, []string{"v", src}); err != nil {
+		t.Fatalf("git create: %v", err)
 	}
 	var s seen
 	select {
 	case s = <-reply:
 	case <-time.After(5 * time.Second):
-		t.Fatal("volume create sent no request")
+		t.Fatal("git create sent no request")
 	}
 	if len(s.argv) < 3 || s.argv[0] != "up" || s.argv[1] != "-file-fd" || s.argv[2] != "3" {
-		t.Fatalf("volume create sent %v, want `up -file-fd 3 --source DIR`", s.argv)
+		t.Fatalf("git create sent %v, want `up -file-fd 3 --source DIR`", s.argv)
 	}
 	want := "version: 1\nproject: v\npath: " + root + "/v\n"
 	if s.file != want {

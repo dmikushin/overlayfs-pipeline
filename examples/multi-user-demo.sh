@@ -1,6 +1,6 @@
 # Sourced by each run.sh. The operator inspects the service state outside bwrap.
 demo_main() {
-  : "${WORKSPACE_VOLUME_ROOT:?Set the allowed volume root of the service}"
+  : "${WORKSPACE_GIT_ROOT:?Set the allowed git root of the service}"
   # Use a disposable service. sudo is only for reading its private FUSE state.
   : "${WORKSPACE_DEMO_STATE:?Set the test service state directory for read-only overlay inspection}"
   # Set BWRAP_PYTHON for the native module and BWRAP_BIN for YAML cache priming.
@@ -53,26 +53,26 @@ demo_main() {
   git -C "$src" add .
   git -C "$src" -c user.name=Example -c user.email=example@localhost commit -qm Base
   git clone -q --bare "$src" "$exchange/origin.git"
-  source_volume=$prefix-src
+  source_git=$prefix-src
 
   # Generate only fixture paths and role; preserve native operation order.
   config() {
-    python3 - "$here/container.yml" "$root/$1.yml" "$1" "$src" "$exchange" "$socket" "$source_volume" "$cache_name" "${CCACHE_STORAGE_REDIS:-}" <<'PY'
+    python3 - "$here/container.yml" "$root/$1.yml" "$1" "$src" "$exchange" "$socket" "$source_git" "$cache_name" "${CCACHE_STORAGE_REDIS:-}" <<'PY'
 import json, sys, yaml
 from pathlib import Path
-source, output, role, src, exchange, socket, source_volume, cache_name, helper = sys.argv[1:]
+source, output, role, src, exchange, socket, source_git, cache_name, helper = sys.argv[1:]
 spec = yaml.load(Path(source).read_text(), Loader=yaml.BaseLoader)
 spec['options'] += [{'bind': [exchange, '/exchange']}, {'setenv': ['EXAMPLE_ROLE', role]}]
 if helper:
     spec['options'].append({'ro-bind': [helper, '/opt/ccache/ccache-storage-redis']})
 if role == 'prime':
     # Priming runs without Workspace: bind the source and the cache socket natively.
-    del spec['volumes']
+    del spec['gits']
     target = spec.pop('caches')[0]['target']
     spec['options'] += [{'ro-bind': [src, '/work/src']}, {'ro-bind': [socket, target]}]
 else:
-    for volume in spec['volumes']:
-        volume['name'] = source_volume
+    for git in spec['gits']:
+        git['name'] = source_git
     for cache in spec.get('caches', []):
         cache['name'] = cache_name
 Path(output).write_text(json.dumps(spec))
@@ -125,7 +125,7 @@ PY
     stats prime.hello 0
     stats prime.unchanged 0
   fi
-  run volume create "$source_volume" "$src"
+  run git create "$source_git" "$src"
 
   start_role() {
     config "$1"
@@ -158,8 +158,8 @@ PY
   # Inspect real FUSE processes and their backing files from the operator side.
   inspect() {
     name=$prefix-$1
-    volume=$2
-    id=$(run ps | awk -v name="$name" -v volume="$volume" '$1 == name { n=split($3,a,","); for(i=1;i<=n;i++) if(index(a[i],volume ":")==1) { split(a[i],b,"="); print b[2] } }')
+    git=$2
+    id=$(run ps | awk -v name="$name" -v git="$git" '$1 == name { n=split($3,a,","); for(i=1;i<=n;i++) if(index(a[i],git ":")==1) { split(a[i],b,"="); print b[2] } }')
     [ -n "$id" ]
     record=$(sudo -n cat "$WORKSPACE_DEMO_STATE/folders/$id.json")
     mounted=$(printf '%s' "$record" | jq -er .mount)
@@ -176,15 +176,15 @@ PY
       END { exit !found }' || {
       printf '%s: no FUSE process matched mount %s, %s, %s\n' "$name" "$mounted" "$upper" "$lowers" >&2; return 1;
     }
-    printf '%s\n%s\n' "$lowers" "$upper" > "$root/$1-$volume.layers"
+    printf '%s\n%s\n' "$lowers" "$upper" > "$root/$1-$git.layers"
   }
-  for role in alice bob; do inspect "$role" "$source_volume"; done
+  for role in alice bob; do inspect "$role" "$source_git"; done
   {
     IFS= read -r alice_lower; IFS= read -r alice_upper
-  } < "$root/alice-$source_volume.layers"
+  } < "$root/alice-$source_git.layers"
   {
     IFS= read -r bob_lower; IFS= read -r bob_upper
-  } < "$root/bob-$source_volume.layers"
+  } < "$root/bob-$source_git.layers"
   [ "$alice_lower" = "$bob_lower" ] && [ "$alice_upper" != "$bob_upper" ]
   sudo -n cmp "$exchange/alice.source" "$alice_upper/hello.c"
   sudo -n cmp "$exchange/bob.source" "$bob_upper/hello.c"

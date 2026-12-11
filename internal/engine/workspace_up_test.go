@@ -100,7 +100,7 @@ func (f *upFixture) writeContainer(t *testing.T, text string) string {
 const upContainer = `options:
   - ro-bind: [/usr, /usr]
   - chdir: [/work]
-volumes:
+gits:
   - name: p
     target: /work
 command: [/bin/true]
@@ -266,7 +266,7 @@ func TestWorkspaceContainerParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(attachments) != 1 || attachments[0].Volume != "p" || attachments[0].Target != "/work" {
+	if len(attachments) != 1 || attachments[0].Git != "p" || attachments[0].Target != "/work" {
 		t.Fatalf("attachments %+v", attachments)
 	}
 	if len(caches) != 1 || caches[0].Cache != "redis" || caches[0].Target != "/run/redis.sock" {
@@ -276,8 +276,8 @@ func TestWorkspaceContainerParsing(t *testing.T) {
 	if err := json.Unmarshal(native, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if _, has := doc["volumes"]; has {
-		t.Fatal("the native document still carries volumes")
+	if _, has := doc["gits"]; has {
+		t.Fatal("the native document still carries gits")
 	}
 	if _, has := doc["caches"]; has {
 		t.Fatal("the native document still carries caches")
@@ -295,14 +295,14 @@ func TestWorkspaceContainerParsing(t *testing.T) {
 		{"anchor.yml", "options: &a [proc: [/proc]]\ncommand: [/bin/true]\n", "aliases, anchors and explicit tags"},
 		{"tag.yml", "command: [!!str /bin/true]\n", "aliases, anchors and explicit tags"},
 		{"dup.yml", "command: [/bin/true]\ncommand: [/bin/false]\n", "invalid or duplicate mapping key"},
-		{"badname.yml", "volumes: [{name: P, target: /a}]\ncommand: [/bin/true]\n", "invalid or repeated volume name"},
-		{"rep.yml", "volumes: [{name: p, target: /a}, {name: p, target: /b}]\ncommand: [/bin/true]\n", "invalid or repeated volume name"},
-		{"rel.yml", "volumes: [{name: p, target: a}]\ncommand: [/bin/true]\n", "canonical absolute path"},
-		{"root.yml", "volumes: [{name: p, target: /}]\ncommand: [/bin/true]\n", "canonical absolute path"},
-		{"dot.yml", "volumes: [{name: p, target: /a/./b}]\ncommand: [/bin/true]\n", "canonical absolute path"},
-		{"keys.yml", "volumes: [{name: p, target: /a, extra: x}]\ncommand: [/bin/true]\n", "exactly name and target"},
-		{"overlap.yml", "volumes: [{name: p, target: /a}]\ncaches: [{name: redis, target: /a/b}]\ncommand: [/bin/true]\n", "overlapping mount target"},
-		{"notlist.yml", "volumes: x\ncommand: [/bin/true]\n", "volumes must be a list"},
+		{"badname.yml", "gits: [{name: P, target: /a}]\ncommand: [/bin/true]\n", "invalid or repeated git name"},
+		{"rep.yml", "gits: [{name: p, target: /a}, {name: p, target: /b}]\ncommand: [/bin/true]\n", "invalid or repeated git name"},
+		{"rel.yml", "gits: [{name: p, target: a}]\ncommand: [/bin/true]\n", "canonical absolute path"},
+		{"root.yml", "gits: [{name: p, target: /}]\ncommand: [/bin/true]\n", "canonical absolute path"},
+		{"dot.yml", "gits: [{name: p, target: /a/./b}]\ncommand: [/bin/true]\n", "canonical absolute path"},
+		{"keys.yml", "gits: [{name: p, target: /a, extra: x}]\ncommand: [/bin/true]\n", "exactly name and target"},
+		{"overlap.yml", "gits: [{name: p, target: /a}]\ncaches: [{name: redis, target: /a/b}]\ncommand: [/bin/true]\n", "overlapping mount target"},
+		{"notlist.yml", "gits: x\ncommand: [/bin/true]\n", "gits must be a list"},
 	} {
 		_, _, _, err := loadWorkspaceContainer(write(c.name, c.text))
 		if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -314,6 +314,19 @@ func TestWorkspaceContainerParsing(t *testing.T) {
 // TestWorkspaceUpChecksBeforeReserving: a native document bwrap refuses is
 // refused before the record exists, before any folder is asked for and before
 // the unit starts.
+func TestWorkspaceUpRefusesTheOldVolumesKey(t *testing.T) {
+	// Owner ruling: no migration, so a document that still says `volumes:` is refused rather than silently
+	// started with no git base.
+	doc := filepath.Join(t.TempDir(), "old.yml")
+	if err := os.WriteFile(doc, []byte("volumes: [{name: p, target: /a}]\ncommand: [/bin/true]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := loadWorkspaceContainer(doc)
+	if err == nil || !strings.Contains(err.Error(), "unknown key volumes; use gits") {
+		t.Fatalf("want the stale-key refusal, got %v", err)
+	}
+}
+
 func TestWorkspaceUpChecksBeforeReserving(t *testing.T) {
 	f := newUpFixture(t)
 	f.setenv()
@@ -342,7 +355,7 @@ func TestWorkspaceUpChecksBeforeReserving(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(checked), "volumes") || strings.Contains(string(checked), "/work\n") {
+	if strings.Contains(string(checked), "gits") || strings.Contains(string(checked), "/work\n") {
 		t.Fatalf("bwrap --check was given the Workspace keys:\n%s", checked)
 	}
 	if !strings.Contains(string(checked), "chdir") {
@@ -474,8 +487,8 @@ func TestWorkspaceRunDocument(t *testing.T) {
 		Unit:   workspaceUnit("c1"),
 		Native: json.RawMessage(`{"options":[{"proc":["/proc"]},{"chdir":["/b/pick"]}],"command":["/bin/true"]}`),
 		Attachments: []workspaceAttachment{
-			{Volume: "a", Target: "/a", Folder: fa},
-			{Volume: "b", Target: "/b", Folder: fb},
+			{Git: "a", Target: "/a", Folder: fa},
+			{Git: "b", Target: "/b", Folder: fb},
 		},
 		Caches: []workspaceCache{},
 	}
@@ -489,7 +502,7 @@ func TestWorkspaceRunDocument(t *testing.T) {
 	}
 	opts := out["options"].([]any)
 	last := func() map[string]any { return opts[len(opts)-1].(map[string]any) }
-	// The worktree that owns the chdir (/b/pick) is volume b: its repository
+	// The worktree that owns the chdir (/b/pick) is git base b: its repository
 	// and objects come last, after the two folder binds.
 	if len(opts) != 6 {
 		t.Fatalf("options %v", opts)
@@ -523,7 +536,7 @@ func TestWorkspaceRunDocumentNeedsTheLease(t *testing.T) {
 	fid := workspaceFolderID(os.Getuid(), "c1", "a")
 	stub.want([]string{"-op", "ls"}, fmt.Sprintf(`{"folders":[{"id":%q,"mount":"/mnt/a","lease":{"pid":1,"live":false}}]}`, fid))
 	rec := &workspaceRecord{Name: "c1", UID: os.Getuid(), Native: json.RawMessage(`{"command":["/bin/true"]}`),
-		Attachments: []workspaceAttachment{{Volume: "a", Target: "/a", Folder: fid}}}
+		Attachments: []workspaceAttachment{{Git: "a", Target: "/a", Folder: fid}}}
 	if _, err := workspaceRunDocument(context.Background(), rec, "c1"); err == nil || !strings.Contains(err.Error(), "is not leased by this bridge") {
 		t.Fatalf("run document without the lease: %v", err)
 	}
@@ -564,7 +577,7 @@ func TestWorkspaceHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"workspace up -f FILE", "workspace volume create", "workspace down NAME"} {
+	for _, want := range []string{"workspace up -f FILE", "workspace git create", "workspace down NAME"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("workspace --help printed %q, want %q", out, want)
 		}

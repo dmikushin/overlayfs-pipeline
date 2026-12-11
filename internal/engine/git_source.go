@@ -132,13 +132,13 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if uid, client := peerUID(); client {
 			owner = uid
 		}
-		if err := createVolumeSourceRepository(p.repo, objects, tip); err != nil {
+		if err := createGitSourceRepository(p.repo, objects, tip); err != nil {
 			return err
 		}
 		killPoint("up-canonical")
 		logger.Info("project created", "project", p.name, "tip", tip, "owner", owner)
 	} else if objects != nil {
-		if advanced, err = fastForwardVolumeSource(cfg, p, objects, tip); err != nil {
+		if advanced, err = fastForwardGitSource(cfg, p, objects, tip); err != nil {
 			return err
 		}
 	}
@@ -364,13 +364,13 @@ func gitText(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// createVolumeSourceRepository makes the bare canonical repository of a new project with
+// createGitSourceRepository makes the bare canonical repository of a new project with
 // tip, received as a pack, as the first published commit.
-// fastForwardVolumeSource moves the published line of an existing project forward
+// fastForwardGitSource moves the published line of an existing project forward
 // to TIP, whose objects the client sent (up --source on an existing project):
 // a fast-forward only, compare-and-swap under the project's state lock.
 // Reports whether the line moved.
-func fastForwardVolumeSource(cfg *Config, p *project, objects *os.File, tip string) (bool, error) {
+func fastForwardGitSource(cfg *Config, p *project, objects *os.File, tip string) (bool, error) {
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
 		return false, usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}
@@ -406,7 +406,7 @@ func fastForwardVolumeSource(cfg *Config, p *project, objects *os.File, tip stri
 	return true, nil
 }
 
-func createVolumeSourceRepository(repo string, objects *os.File, tip string) error {
+func createGitSourceRepository(repo string, objects *os.File, tip string) error {
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
 		return usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}

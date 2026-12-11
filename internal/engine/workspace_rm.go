@@ -1,7 +1,7 @@
 package engine
 
 // `workspace rm NAME [--discard]` (WORKSPACE-SPEC §4): remove a stopped
-// container - its record and its folders - and never the volumes it was
+// container - its record and its folders - and never the git bases it was
 // attached to. A folder's upper is the user's work in that container, so a
 // folder that its last shadow does not prove clean is refused unless the
 // caller passes --discard: the service's own rule for reaping an idle folder
@@ -39,7 +39,7 @@ func workspaceRmArgs(ctx context.Context, args []string) error {
 }
 
 // workspaceRm removes a stopped container NAME: its record, its attachment
-// records and its folders' leases; the folders go with it, the volumes stay.
+// records and its folders' leases; the folders go with it, the git bases stay.
 func workspaceRm(ctx context.Context, name string, discard bool) error {
 	if !workspaceName.MatchString(name) {
 		return usageError{fmt.Errorf("container name %q must match %s", name, workspaceName)}
@@ -91,9 +91,9 @@ func workspaceRm(ctx context.Context, name string, discard bool) error {
 	}
 	// A unit that failed stays failed and would keep the name occupied.
 	_, _, _ = systemdVerb(ctx, "reset-failed", rec.Unit)
-	var released, volumes []string
+	var released, gits []string
 	for _, a := range rec.Attachments {
-		volumes = append(volumes, a.Volume)
+		gits = append(gits, a.Git)
 		if folders[a.Folder] == nil {
 			continue // the folder is gone already: nothing of it to release
 		}
@@ -109,8 +109,8 @@ func workspaceRm(ctx context.Context, name string, discard bool) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("workspace: container %s: removing %s: %w", name, path, err)
 	}
-	fmt.Fprintf(os.Stdout, "container %s removed (unit %s); volumes kept: %s; folders deleted: %s\n",
-		name, rec.Unit, dashes(volumes), dashes(released))
+	fmt.Fprintf(os.Stdout, "container %s removed (unit %s); gits kept: %s; folders deleted: %s\n",
+		name, rec.Unit, dashes(gits), dashes(released))
 	return nil
 }
 
@@ -140,7 +140,7 @@ func workspaceFolderRetained(f *workspaceFolderView) string {
 }
 
 // workspaceReleaseFolder releases FOLDER: the service removes its mount, its
-// upper and its folder record, keeping the volume it was cut from. `folder
+// upper and its folder record, keeping the git base it was cut from. `folder
 // release` prints one plain line, not JSON, so the exit status is the answer.
 func workspaceReleaseFolder(ctx context.Context, folder string) error {
 	out, code, err := workspaceCall(ctx, []string{"folder", "-op", "release", "-id", folder})

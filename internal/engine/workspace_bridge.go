@@ -274,7 +274,7 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 	for _, a := range rec.Attachments {
 		v := views[a.Folder]
 		if v == nil || v.Mount == "" {
-			return nil, fmt.Errorf("workspace: bridge %s: volume %s: folder %s has no mount", name, a.Volume, a.Folder)
+			return nil, fmt.Errorf("workspace: bridge %s: git %s: folder %s has no mount", name, a.Git, a.Folder)
 		}
 		if v.Lease == nil || v.Lease.PID != os.Getpid() || !v.Lease.Live {
 			return nil, fmt.Errorf("workspace: bridge %s: folder %s is not leased by this bridge: %+v", name, a.Folder, v.Lease)
@@ -283,7 +283,7 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 	}
 
 	// The folder's gitfile names its protected repository at an absolute path;
-	// its alternates use the single /git-store mount. With several volumes,
+	// its alternates use the single /git-store mount. With several git bases,
 	// that mount is supplied for the worktree containing the initial directory.
 	if worktree := workspaceWorktree(rec.Attachments, options); worktree != nil {
 		v := views[worktree.Folder]
@@ -295,7 +295,7 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 		for _, a := range rec.Attachments {
 			for _, dest := range []string{repo, objects} {
 				if dest == a.Target || strings.HasPrefix(dest, a.Target+"/") || strings.HasPrefix(a.Target, dest+"/") {
-					return nil, fmt.Errorf("workspace: bridge %s: volume %s overlaps a managed Git mount", name, a.Volume)
+					return nil, fmt.Errorf("workspace: bridge %s: git %s overlaps a managed Git mount", name, a.Git)
 				}
 			}
 		}
@@ -323,7 +323,7 @@ func workspaceRunDocument(ctx context.Context, rec *workspaceRecord, name string
 }
 
 // workspaceWorktree is the attachment whose target contains the document's last
-// chdir: the only one when there is one volume, else the one the chdir names.
+// chdir: the only one when there is one git base, else the one the chdir names.
 func workspaceWorktree(attachments []workspaceAttachment, options []any) *workspaceAttachment {
 	chdir := ""
 	for _, op := range options {

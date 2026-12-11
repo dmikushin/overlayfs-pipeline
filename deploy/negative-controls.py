@@ -60,7 +60,7 @@ import scratch_paths  # noqa: E402  (host paths: $OVERLAYFS_PIPELINE_SCRATCH or 
 
 MUTANTS = {
     # R4 and project namespaces.
-    'no_path_chmod': ('volume_source.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
+    'no_path_chmod': ('git_source.go', '\treturn unix.Fchmod(fd, 0700)', '\treturn nil', ['review_w3_symlinked_path']),
     # R3: the inner supervisor is started through engineBin (the engine's own binary); the mutant floors that branch.
     'supervisor_not_namespace_init': ('supervisor.go', '\tif os.Getenv(supervisorInitEnv) == "" {\n\t\tself, err := engineBin()', '\tif false {\n\t\tself, err := engineBin()', ['review_s5_supervisor_killed']),
     'request_no_pid_namespace': ('supervisor.go', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,', 'syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,',
@@ -88,24 +88,24 @@ MUTANTS = {
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
-    'streams_read_under_lock': ('volume_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
+    'streams_read_under_lock': ('git_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
                                 '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
                                 ['review_s4_slow_modules_stream']),
     'client_flags_changed': ('modules.go', '\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', '\t_ = unix.SetNonblock(fd, true)\n\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', ['review_x20_client_flags']),
-    'seed_not_leased': ('volume_source.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
+    'seed_not_leased': ('git_source.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
                         'if lease, err = os.Open(os.DevNull); err != nil {', ['review_w1c_seed_kept_until_active']),
-    'path_follows_symlinks': ('volume_source.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
+    'path_follows_symlinks': ('git_source.go', 'Resolve: unix.RESOLVE_NO_SYMLINKS}', 'Resolve: 0}', ['review_w3_symlinked_path']),
     'reserved_prefixes_allowed': ('project.go', '\tfor _, prefix := range reservedPrefixes {', '\tfor _, prefix := range []string{} {', ['review_w4_reserved_names']),
-    'noop_up_takes_locks': ('volume_source.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && !advanced && epoch == old.state.Epoch {', '\tif false {',
+    'noop_up_takes_locks': ('git_source.go', '\tif oldErr == nil && old.state.File == string(data) && !fresh && !advanced && epoch == old.state.Epoch {', '\tif false {',
                             ['review_y1_up_behind_maintenance']),
-    'activation_short_wait': ('volume_source.go', 'unix.LOCK_SH, cfg.lockWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
+    'activation_short_wait': ('git_source.go', 'unix.LOCK_SH, cfg.lockWait(), "maintenance")', 'unix.LOCK_SH, cfg.lockTimeout(), "maintenance")',
                               ['review_y1_up_behind_maintenance']),
     'generation_git_unbounded': ('project.go', 'out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef', 'out, err := sessionCommandContext(context.Background(), "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef',
                                  ['review_z2_sweep_hung_git']),
     # R9: release verification.
     'no_release_verify': ('install.sh', 'if [[ -n $activate ]]; then\n    verify\n', 'if [[ -n $activate ]]; then\n', ['review_r9_release_manifest']),
     # Release review round 1.
-    'rel1_legacy_worktree_claim_ignored': ('volume_source.go', '\t\t\tif strings.HasPrefix(entry, legacyWorktreeClaimPrefix) {', '\t\t\tif false {', ['release1_worktree_claims']),
+    'rel1_legacy_worktree_claim_ignored': ('git_source.go', '\t\t\tif strings.HasPrefix(entry, legacyWorktreeClaimPrefix) {', '\t\t\tif false {', ['release1_worktree_claims']),
     # Release review round 2.
     'xr_resolver_any_target': ('isolation.go', '\t_ = target\n\treturn []string{"/run/systemd/resolve"}', '\tdirs := []string{"/run/systemd/resolve"}\n\tif d := filepath.Dir(target); strings.HasPrefix(d+"/", "/run/systemd/") && d != dirs[0] {\n\t\tdirs = append(dirs, d)\n\t}\n\treturn dirs', ['go:TestResolverDirs']),
     'engine_names_a_project': ('main.go', 'package engine', 'package engine\n\n// tuned for openhrs', ['engine_has_no_project_identifiers']),
@@ -142,8 +142,8 @@ MUTANTS = {
     'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
     # O7 rollback: the target release must accept the state on disk.
     'o7_rollback_unchecked': ('install.sh', '    if ! check=$("${as_service[@]}" "$release/workspaced" check-state -config "$config" 2>&1); then', '    if ! check=unchecked; then', ['review_o7_rollback']),
-    # compose.go's down moved to volume_source.go (f03293a); review_h1_down_drains went with the train (slice adoptfix).
-    'h_down_releases_snapshots': ('volume_source.go', '\tif purge {\n\t\t// The purge removes the folder-private', '\tif true {\n\t\t// The purge removes the folder-private', ['review_r4_project_kill_points', 'review_r4_existing_up_kill_points']),
+    # compose.go's down moved to git_source.go (then git_source.go, f03293a); review_h1_down_drains went with the train (slice adoptfix).
+    'h_down_releases_snapshots': ('git_source.go', '\tif purge {\n\t\t// The purge removes the folder-private', '\tif true {\n\t\t// The purge removes the folder-private', ['review_r4_project_kill_points', 'review_r4_existing_up_kill_points']),
     # Self-balancing (B1-B4, B8; slice spaceloop).
     'sl_no_background_loop': ('spaceloop.go', "\tgo l.loop(ctx)\n", "\t_ = l.loop\n", ['spaceloop_reclaim_idle']),
     'sl_reclaim_order_reversed': ('spaceloop.go', "\tfor _, step := range l.steps {", "\tfor _, step := range slices.Backward(l.steps) {",
@@ -180,7 +180,7 @@ MUTANTS = {
     'unit_grants_setuid': ('deploy/overlayfs-pipeline.service', 'User=@NAME@\n', 'User=@NAME@\nAmbientCapabilities=CAP_SETUID CAP_SETGID\n', ['go:TestUnitsGrantNoCapabilities']),
     # R4 daemon slice: kill points of writeStoreID, down -purge, writeAtomic finished by the automatic passes.
     'r4d_store_id_unfinished': ('storeloss.go', "\tif err := finishStoreID(cfg); err != nil {\n\t\treturn err\n\t}\n", "", ['review_r4_daemon_kill_points']),
-    'r4d_purge_not_journaled': ('volume_source.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil || paths == nil {", ['review_r4_daemon_kill_points']),
+    'r4d_purge_not_journaled': ('git_source.go', "\t\tif err := writePurgeJournal(cfg, name, paths); err != nil {", "\t\tif err := error(nil); err != nil || paths == nil {", ['review_r4_daemon_kill_points']),
     # r4d_purge_not_finished, r4d_git_locks_kept re-pointed by integrate-g10: slice-r4-none added finishArchives and
     # sweepIncoming (2783b6b, fec4450) beside the calls they remove; same mutations on the new text.
     'r4d_purge_not_finished': ('journal.go', "\tfinishPurges(cfg)\n\tfinishArchives(cfg)\n", "\tfinishArchives(cfg)\n", ['review_r4_daemon_kill_points', 'review_r4_maintenance_round']),

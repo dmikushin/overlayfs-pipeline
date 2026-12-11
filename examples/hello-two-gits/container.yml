@@ -1,4 +1,4 @@
-volumes:
+gits:
   - name: hello-src
     target: /work/src
 caches:

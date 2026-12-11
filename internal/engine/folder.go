@@ -94,7 +94,7 @@ type folderRecord struct {
 	Rechains      int    `json:"rechains"`
 	// BuildDirs: the project's build paths inside the tree as of create or
 	// restore (project.folderWorkRules: folder.build_dirs plus the cache
-	// volumes inside the tree): the fork's trash_exclude prefixes (C4), the
+	// git bases inside the tree): the fork's trash_exclude prefixes (C4), the
 	// only places a rechain deletes ignored files (C2 as corrected), and
 	// where ignored files are not work for the shadow and the reaper (A5).
 	// IgnoredWork: folder.ignored_work, globs of ignored files that are work

@@ -96,7 +96,7 @@ var requestSchemas = map[string]requestSchema{
 	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "modules-fd": regexp.MustCompile(`^5$`), "tip": oidPattern},
 		needs: []string{"file-fd"}, extra: []int{1, 2, 3}},
 	// down: any client (reversible by up). --purge is the one destructive
-	// form a client may ask for, because `workspace volume rm` is a user
+	// form a client may ask for, because `workspace git rm` is a user
 	// command (WORKSPACE-SPEC §4) and it is how a base goes: the daemon
 	// refuses the purge while any folder record of any generation of the
 	// project exists (projectFolders, in the purge path), which is what keeps

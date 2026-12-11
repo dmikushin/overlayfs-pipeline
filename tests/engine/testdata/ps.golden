@@ -1,4 +1,4 @@
-NAME	STATE	VOLUMES	CACHES
+NAME	STATE	GITS	CACHES
 c1	active	p:/work=w12465d396f1c7b3c4740	redis:/run/redis
 c2	failed		-
 k1	down	p:/x=w1	-

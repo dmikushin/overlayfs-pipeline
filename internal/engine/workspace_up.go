@@ -40,8 +40,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// workspaceVolumeName: volume names are project names (projectName, project.go).
-var workspaceVolumeName = projectName
+// workspaceGitName: git base names are project names (projectName, project.go).
+var workspaceGitName = projectName
 
 // workspaceRuntimeDir is the per-caller runtime directory: $XDG_RUNTIME_DIR,
 // else /run/user/UID, with the workspace subdirectory (0700).
@@ -85,7 +85,7 @@ func workspaceReleaseBwrap(dir string) (string, bool) {
 // ------------------------------------------------------------------ container file
 
 // workspaceMountEntry is one validated `{name, target}` entry of the container
-// file's `volumes` or `caches` list.
+// file's `gits` or `caches` list.
 type workspaceMountEntry struct {
 	Name   string
 	Target string
@@ -93,7 +93,7 @@ type workspaceMountEntry struct {
 
 // loadWorkspaceContainer reads FILE as a container document: YAML with every
 // scalar kept as its text (never a number or a bool), the top level one
-// mapping, no aliases, anchors or explicit tags, no duplicate keys; `volumes`
+// mapping, no aliases, anchors or explicit tags, no duplicate keys; `gits`
 // and `caches` are taken out and validated, and the remainder is the native
 // document handed to bwrap unchanged.
 func loadWorkspaceContainer(filename string) (native json.RawMessage, attachments []workspaceAttachment, caches []workspaceCache, err error) {
@@ -114,8 +114,13 @@ func loadWorkspaceContainer(filename string) (native json.RawMessage, attachment
 	}
 	fields := doc.(map[string]any)
 
+	if _, stale := fields["volumes"]; stale {
+		// The key before O0; no migration (owner ruling), so a document that still
+		// uses it is refused rather than silently starting with no git base.
+		return nil, nil, nil, fmt.Errorf("workspace: %s: unknown key volumes; use gits", filename)
+	}
 	var targets []string
-	volumes, err := workspaceMounts("volume", workspaceVolumeName, fields["volumes"], &targets, filename)
+	gits, err := workspaceMounts("git", workspaceGitName, fields["gits"], &targets, filename)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -123,14 +128,14 @@ func loadWorkspaceContainer(filename string) (native json.RawMessage, attachment
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	delete(fields, "volumes")
+	delete(fields, "gits")
 	delete(fields, "caches")
 	native, err = json.Marshal(fields)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("workspace: %s: %w", filename, err)
 	}
-	for _, v := range volumes {
-		attachments = append(attachments, workspaceAttachment{Volume: v.Name, Target: v.Target})
+	for _, v := range gits {
+		attachments = append(attachments, workspaceAttachment{Git: v.Name, Target: v.Target})
 	}
 	for _, c := range endpoints {
 		caches = append(caches, workspaceCache{Cache: c.Name, Target: c.Target})
@@ -183,8 +188,8 @@ func workspaceYAMLValue(n *yaml.Node) (any, error) {
 // workspaceMounts validates one `{name, target}` list: each entry holds exactly
 // name and target, its name matches NAME_RE and does not repeat, and its target
 // is a canonical absolute path other than / that overlaps no target taken so
-// far (volumes and caches share one set, so a cache target can never subsume a
-// volume target).
+// far (gits and caches share one set, so a cache target can never subsume a
+// git target).
 func workspaceMounts(kind string, nameRe *regexp.Regexp, value any, targets *[]string, filename string) ([]workspaceMountEntry, error) {
 	if value == nil {
 		return nil, nil
@@ -350,7 +355,7 @@ func workspaceUp(ctx context.Context, o workspaceUpOptions) error {
 	_, _, _ = systemdVerb(ctx, "reset-failed", unit)
 
 	for i := range attachments {
-		attachments[i].Folder = workspaceFolderID(os.Getuid(), o.name, attachments[i].Volume)
+		attachments[i].Folder = workspaceFolderID(os.Getuid(), o.name, attachments[i].Git)
 	}
 	rec := &workspaceRecord{
 		Name:        o.name,
@@ -400,12 +405,12 @@ func workspaceReserve(ctx context.Context, o workspaceUpOptions, unit, bwrapBin 
 	}
 	for _, a := range rec.Attachments {
 		if f := existing[a.Folder]; f != nil {
-			if f.Project != a.Volume {
-				return fmt.Errorf("workspace: folder %s belongs to project %s, not to volume %s", a.Folder, f.Project, a.Volume)
+			if f.Project != a.Git {
+				return fmt.Errorf("workspace: folder %s belongs to project %s, not to git %s", a.Folder, f.Project, a.Git)
 			}
 			continue
 		}
-		if _, err := workspaceService(ctx, "create", "-project", a.Volume, "-id", a.Folder, "-json"); err != nil {
+		if _, err := workspaceService(ctx, "create", "-project", a.Git, "-id", a.Folder, "-json"); err != nil {
 			return err
 		}
 		attempt.created = append(attempt.created, a.Folder)

@@ -1,6 +1,6 @@
 # Two containers over a shared source and a shared compiler cache
 
-[`run.sh`](run.sh) gives Alice and Bob separate bwrap containers over the same source volume and the same named cache: a disposable Redis-compatible server listening only on a Unix socket. ccache runs remote-only through the [`ccache-storage-redis`](https://github.com/ccache/ccache-storage-redis) helper. Each container edits `hello.c` independently and builds in a fresh `/tmp/build`.
+[`run.sh`](run.sh) gives Alice and Bob separate bwrap containers over the same git base and the same named cache: a disposable Redis-compatible server listening only on a Unix socket. ccache runs remote-only through the [`ccache-storage-redis`](https://github.com/ccache/ccache-storage-redis) helper. Each container edits `hello.c` independently and builds in a fresh `/tmp/build`.
 
 Set `WORKSPACE_DEMO_REDIS_SERVER` to a `redis-server` or `valkey-server` binary and `CCACHE_STORAGE_REDIS` to the helper binary (ccache 4.13 or later).
 

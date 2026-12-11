@@ -494,7 +494,7 @@ func (p *project) saveState() error {
 
 // projectCommand prints the project's record (`project -project P`).
 // projectCommand prints one project's state; with no NAME it prints the name of
-// every stored project, one per line, which is what `workspace volume ls`
+// every stored project, one per line, which is what `workspace git ls`
 // counts attachments against.
 func projectCommand(cfg *Config, name string) error {
 	if name == "" {

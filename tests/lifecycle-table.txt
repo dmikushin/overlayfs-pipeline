@@ -83,7 +83,7 @@ backend/folders	folder.go:folderCreate (MkdirAll of a folder's store, whose pare
 backend/folders/*	folder.go:folderCreate (r.Store: the folder's store, holding upper, work, trash, the repository's lower and its scratch) 	create to release or reap	folder_shadow.go:removeFolder (RemoveAll of the store)
 backend/metadata.db	containerd overlay snapshotter (main.go:serve)	pipeline lifetime	single file; records removed by gc.go:sweep, reaper.go:reap
 backend/snapshots	containerd overlay snapshotter	pipeline lifetime	directory; entries removed with their snapshot
-backend/snapshots/*	containerd snapshotter (Prepare/Commit via publication.go:runBuild, archive.go, checkpoint)	until unreferenced and lease free	gc.go:sweep (maintenance), reaper.go:reap (managed transients, reap_interval), volume_source.go:releaseProjectSnapshots (down), gc.go:safeRemove (operator)
+backend/snapshots/*	containerd snapshotter (Prepare/Commit via publication.go:runBuild, archive.go, checkpoint)	until unreferenced and lease free	gc.go:sweep (maintenance), reaper.go:reap (managed transients, reap_interval), git_source.go:releaseProjectSnapshots (down), gc.go:safeRemove (operator)
 backend/snapshots/*/**	containerd snapshotter and the builds writing into an active snapshot	with its snapshot	removed with backend/snapshots/<id> (same reclaim)
 state	config.go:initPipeline	pipeline lifetime	never
 state/folders	folder.go:saveFolder (MkdirAll before the record is written)	create to release or reap	never removed: the records in it go, the directory stays
@@ -108,7 +108,7 @@ state/runtime/*.up.json	project.go:upLock	one holder of the project's up lock	re
 state/purges	journal.go:writePurgeJournal	pipeline lifetime	directory
 state/purges/*.json	journal.go:writePurgeJournal	one down -purge	journal.go:runPurge removes it after the last journaled path; after a kill journal.go:finishPurges (recoveryPass) or the next up of the name
 state/releases	journal.go:beginRelease	pipeline lifetime	directory
-state/releases/*	journal.go:beginRelease	one down	volume_source.go:down after releaseProjectSnapshots; volume_source.go:up; after a kill journal.go:finishReleases (recoveryPass)
+state/releases/*	journal.go:beginRelease	one down	git_source.go:down after releaseProjectSnapshots; git_source.go:up; after a kill journal.go:finishReleases (recoveryPass)
 state/ups	journal.go:beginUpJournal	pipeline lifetime	directory
 state/ups/*.json	journal.go:beginUpJournal	one up of a new project	journal.go:endUpJournal; after a kill journal.go:finishUps (recoveryPass)
 state/leases	config.go:initPipeline	pipeline lifetime	never
@@ -118,7 +118,7 @@ state/mnt/*	publication.go:newTransient	one transient	publication.go:(*transient
 state/locks	config.go:initPipeline	pipeline lifetime	never
 state/locks/maintenance.lock	ops.go:lockMaintenance	pipeline lifetime	fixed name (bounded)
 state/locks/maintenance.gate	ops.go:lockMaintenance	pipeline lifetime	fixed name (bounded)
-state/locks/projects.lock	volume_source.go:claim	pipeline lifetime	fixed name (bounded)
+state/locks/projects.lock	git_source.go:claim	pipeline lifetime	fixed name (bounded)
 state/locks/admission.lock	publication.go:countAdmission	pipeline lifetime	fixed name (bounded)
 state/locks/project-*.lock	project.go:stateLock, upLock, modules.go:modulesLock	project lifetime	fixed names per project (bounded by project count); not removed by down -purge
 state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	gc.go:pruneFlatLocks in every sweep -apply when unheld
@@ -161,13 +161,13 @@ run-control/.*-[0-9]*	daemon.go:daemon (writeAtomic temporary of the handover re
 view	config.go:initPipeline	pipeline lifetime	never; must stay empty
 projects	config.go:initPipeline	pipeline lifetime	never
 projects/.incoming	modules.go:spool	pipeline lifetime	directory; its files are unlinked at creation (anonymous)
-projects/.*-[0-9]*	ops.go:writeAtomic (project.go:saveState, volume_source.go:claim)	one write	journal.go:sweepAtomicTemps
-projects/*.claim	volume_source.go:claim	project lifetime	volume_source.go:up (failed new project), volume_source.go:down -purge
-projects/*.json	project.go:saveState	project lifetime	volume_source.go:down -purge
-projects/*.git	volume_source.go:createVolumeSourceRepository	project lifetime	volume_source.go:down -purge
-projects/*.git/**	git (createVolumeSourceRepository, receiveObjectsFrom)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer; after a kill by journal.go:sweepQuarantines (recoveryPass) once unchanged for gitLockAge
-projects/*.new	volume_source.go:createVolumeSourceRepository	one up	removed (RemoveAll) at the next createVolumeSourceRepository, renamed into place on success
-projects/*.new/**	git (volume_source.go:createVolumeSourceRepository)	one up	with projects/*.new
+projects/.*-[0-9]*	ops.go:writeAtomic (project.go:saveState, git_source.go:claim)	one write	journal.go:sweepAtomicTemps
+projects/*.claim	git_source.go:claim	project lifetime	git_source.go:up (failed new project), git_source.go:down -purge
+projects/*.json	project.go:saveState	project lifetime	git_source.go:down -purge
+projects/*.git	git_source.go:createGitSourceRepository	project lifetime	git_source.go:down -purge
+projects/*.git/**	git (createGitSourceRepository, receiveObjectsFrom)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer; after a kill by journal.go:sweepQuarantines (recoveryPass) once unchanged for gitLockAge
+projects/*.new	git_source.go:createGitSourceRepository	one up	removed (RemoveAll) at the next createGitSourceRepository, renamed into place on success
+projects/*.new/**	git (git_source.go:createGitSourceRepository)	one up	with projects/*.new
 projects/*.modules	modules.go:receiveModules	project lifetime	dir removed by down -purge; nothing prunes the mirrors now (the pin collection went: nothing read the pins)
 projects/*.modules/**	modules.go:receiveModules (mirrors, git)	project lifetime	down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
 state/folders/*.json	folder.go:saveFolder (folderCreate, folderAdopt, every record change)	create or adopt to release or reap	folder_shadow.go:removeFolder (release, reaper); folder.go:undoCreate (a failed create); after a kill: folder.go:folderRecover -> recoverCreate / folder_shadow.go:recoverRemove (recoveryPass, daemon start)
@@ -199,42 +199,42 @@ backend/folders/*/rechain-plan/**	folder_rechain_go.go / folder_restore_go.go (p
 backend/folders/*/rechain-plan.tmp	folder_rechain_go.go:plan, folder_restore_go.go:planRestore	one plan write	folder.go:folderUnitCommand settle; with the store
 backend/folders/*/rechain-plan.tmp/**	folder_rechain_go.go / folder_restore_go.go	with rechain-plan.tmp	with it
 backend/folders/*/sent.git/**	project.go:initBorrowing and the received objects	with its store	removed with the store
-projects/*	folder_repo.go:buildFolderRepo (the folder-private directory <private>/<project>, Config.folderPrivate; on a non-tmpfs backend shadow/<project>, see the shadow/ rows)	project lifetime	volume_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders)
-projects/*/empty-hooks	folder_repo.go:buildFolderRepo	project lifetime	with projects/* (volume_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders))
-projects/*/folders	folder_repo.go:buildFolderRepo	project lifetime	with projects/* (volume_source.go:down -purge)
+projects/*	folder_repo.go:buildFolderRepo (the folder-private directory <private>/<project>, Config.folderPrivate; on a non-tmpfs backend shadow/<project>, see the shadow/ rows)	project lifetime	git_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders)
+projects/*/empty-hooks	folder_repo.go:buildFolderRepo	project lifetime	with projects/* (git_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders))
+projects/*/folders	folder_repo.go:buildFolderRepo	project lifetime	with projects/* (git_source.go:down -purge)
 projects/*/folders/*.git	folder_repo.go:buildFolderRepo (built at <id>.git.tmp, renamed)	create to release or reap	folder.go:folderRemove; after a kill folder_shadow.go:recoverRemove / folder.go:recoverCreate
 projects/*/folders/*.git/**	folder_repo.go:buildFolderRepo, sanitizeFolderRepo; the agent's git through the git mount (fork, upperdir); folder_agent.go:agentClient (overlayfs-pipeline-folder-head)	with the repository	removed with it; bounded by max_upper_bytes of the git mount
 projects/*/folders/*.git.tmp	folder_repo.go:buildFolderRepo	one build	renamed into place; buildFolderRepo removes a stale one; folder.go:folderRemove
 projects/*/folders/*.git.tmp/**	folder_repo.go:buildFolderRepo	with .tmp	with it
 projects/*/folders/*.git-work	folder_repo.go:buildFolderRepo; folder.go:folderGitMount empties it before each mount	with the repository	folder.go:folderRemove
 projects/*/folders/*.git-work/**	fork fuse-overlayfs of the git mount (workdir)	one mount	folder.go:emptyDir at the next folderGitMount; folderRemove
-projects/*/gitviews	folder_gitview.go:buildFolderGitViewAt (MkdirAll)	project lifetime	with projects/* (volume_source.go:down -purge)
+projects/*/gitviews	folder_gitview.go:buildFolderGitViewAt (MkdirAll)	project lifetime	with projects/* (git_source.go:down -purge)
 projects/*/gitviews/*.git	folder_gitview.go:buildFolderGitViewAt (folderGitView)	create to release or reap	replaced (RemoveAll) at the next buildFolderGitViewAt; folder_shadow.go:removeFolder
 projects/*/gitviews/*.git/**	folder_gitview.go:copyRepoState (state files, alternates), folder_gitview.go:syncBackFolderGitView	with the view	with it
 projects/*/gitviews/*.request-*.git	folder_agent.go:agentTranslate (one request's view, named by pid)	one agent request	agentTranslate's defer; folder_agent.go:sweepRequestViews (dead pid; all at removeFolder)
 projects/*/gitviews/*.request-*.git/**	folder_gitview.go:buildFolderGitViewAt	with its view	with it
-projects/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll)	project lifetime	with projects/* (volume_source.go:down -purge)
+projects/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll)	project lifetime	with projects/* (git_source.go:down -purge)
 projects/*/shadows/*.git	folder_gitview.go:ensureShadowRepo (built at <id>.git.tmp-<pid>, renamed)	create to release or reap	folder_shadow.go:removeFolder; collected and capped by the shadow job (folder_shadow.go gcShadowRepo, shadowCap)
 projects/*/shadows/*.git/**	folder_rechain_go.go:runShadowGo, folder_gitstate_go.go:folderGitState, folder_agent.go:deliverClientPack (packs, overlayfs-pipeline-folder-head, overlayfs-pipeline-delivered), folder.go:keepPlanObjects	with the shadow repository	with it; incoming-* and half-written packs: folder_agent.go:sweepDeliveryLeftovers
 projects/*/shadows/*.git.tmp-*	folder_gitview.go:ensureShadowRepo	one creation	renamed into place or removed by the defer; after a kill the next ensureShadowRepo removes one whose pid is dead
 projects/*/shadows/*.git.tmp-*/**	git init (ensureShadowRepo)	with its .tmp	with it
 projects/*/shadows/*.git.objects-lock	folder_agent.go:lockShadowObjects (inode verified after the flock)	create to release or reap	folder_shadow.go:removeShadowRepo (removeFolder: release, reap, recoverRemove) unlinks it holding it, after the repository; with projects/* at down -purge
 shadow	config.go:Config.shadowRepo (non-tmpfs backend: <dirname(root)>/shadow; made by folder_repo.go:buildFolderRepo)	pipeline lifetime	never (directory)
-shadow/*	folder_repo.go:buildFolderRepo (the folder-private directory <private>/<project>, Config.folderPrivate; on a non-tmpfs backend shadow/<project>, see the shadow/ rows) [non-tmpfs layout, from the code only]	project lifetime	volume_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders)
-shadow/*/empty-hooks	folder_repo.go:buildFolderRepo [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders))
-shadow/*/folders	folder_repo.go:buildFolderRepo [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge)
+shadow/*	folder_repo.go:buildFolderRepo (the folder-private directory <private>/<project>, Config.folderPrivate; on a non-tmpfs backend shadow/<project>, see the shadow/ rows) [non-tmpfs layout, from the code only]	project lifetime	git_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders)
+shadow/*/empty-hooks	folder_repo.go:buildFolderRepo [non-tmpfs layout, from the code only]	project lifetime	with projects/* (git_source.go:down -purge (Config.folderPrivate is in its journaled paths; refused while a folder of the project exists, folder.go:projectFolders))
+shadow/*/folders	folder_repo.go:buildFolderRepo [non-tmpfs layout, from the code only]	project lifetime	with projects/* (git_source.go:down -purge)
 shadow/*/folders/*.git	folder_repo.go:buildFolderRepo (built at <id>.git.tmp, renamed) [non-tmpfs layout, from the code only]	create to release or reap	folder.go:folderRemove; after a kill folder_shadow.go:recoverRemove / folder.go:recoverCreate
 shadow/*/folders/*.git/**	folder_repo.go:buildFolderRepo, sanitizeFolderRepo; the agent's git through the git mount (fork, upperdir); folder_agent.go:agentClient (overlayfs-pipeline-folder-head) [non-tmpfs layout, from the code only]	with the repository	removed with it; bounded by max_upper_bytes of the git mount
 shadow/*/folders/*.git.tmp	folder_repo.go:buildFolderRepo [non-tmpfs layout, from the code only]	one build	renamed into place; buildFolderRepo removes a stale one; folder.go:folderRemove
 shadow/*/folders/*.git.tmp/**	folder_repo.go:buildFolderRepo [non-tmpfs layout, from the code only]	with .tmp	with it
 shadow/*/folders/*.git-work	folder_repo.go:buildFolderRepo; folder.go:folderGitMount empties it before each mount [non-tmpfs layout, from the code only]	with the repository	folder.go:folderRemove
 shadow/*/folders/*.git-work/**	fork fuse-overlayfs of the git mount (workdir) [non-tmpfs layout, from the code only]	one mount	folder.go:emptyDir at the next folderGitMount; folderRemove
-shadow/*/gitviews	folder_gitview.go:buildFolderGitViewAt (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge)
+shadow/*/gitviews	folder_gitview.go:buildFolderGitViewAt (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (git_source.go:down -purge)
 shadow/*/gitviews/*.git	folder_gitview.go:buildFolderGitViewAt (folderGitView) [non-tmpfs layout, from the code only]	create to release or reap	replaced (RemoveAll) at the next buildFolderGitViewAt; folder_shadow.go:removeFolder
 shadow/*/gitviews/*.git/**	folder_gitview.go:copyRepoState (state files, alternates), folder_gitview.go:syncBackFolderGitView [non-tmpfs layout, from the code only]	with the view	with it
 shadow/*/gitviews/*.request-*.git	folder_agent.go:agentTranslate (one request's view, named by pid) [non-tmpfs layout, from the code only]	one agent request	agentTranslate's defer; folder_agent.go:sweepRequestViews (dead pid; all at removeFolder)
 shadow/*/gitviews/*.request-*.git/**	folder_gitview.go:buildFolderGitViewAt [non-tmpfs layout, from the code only]	with its view	with it
-shadow/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (volume_source.go:down -purge)
+shadow/*/shadows	folder_gitview.go:ensureShadowRepo (MkdirAll) [non-tmpfs layout, from the code only]	project lifetime	with projects/* (git_source.go:down -purge)
 shadow/*/shadows/*.git	folder_gitview.go:ensureShadowRepo (built at <id>.git.tmp-<pid>, renamed) [non-tmpfs layout, from the code only]	create to release or reap	folder_shadow.go:removeFolder; collected and capped by the shadow job (folder_shadow.go gcShadowRepo, shadowCap)
 shadow/*/shadows/*.git/**	folder_rechain_go.go:runShadowGo, folder_gitstate_go.go:folderGitState, folder_agent.go:deliverClientPack (packs, overlayfs-pipeline-folder-head, overlayfs-pipeline-delivered), folder.go:keepPlanObjects [non-tmpfs layout, from the code only]	with the shadow repository	with it; incoming-* and half-written packs: folder_agent.go:sweepDeliveryLeftovers
 shadow/*/shadows/*.git.tmp-*	folder_gitview.go:ensureShadowRepo [non-tmpfs layout, from the code only]	one creation	renamed into place or removed by the defer; after a kill the next ensureShadowRepo removes one whose pid is dead

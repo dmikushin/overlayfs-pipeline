@@ -35,7 +35,7 @@ Persistent means independent of the container process, not independent of the st
 | Consumer | The compiler launcher, configured by native environment fields. Workspace does not invoke the launcher or the build system. |
 | Failure | A missing name, a path that is no longer the registered socket (another inode) or a control socket fails `up` before the payload starts. The check and the bind are separate steps, so a swap between them by the same uid is not detected. |
 
-The [two-volume example](examples/hello-two-volumes/README.md) uses a disposable server, the launcher's remote-only mode and its Redis storage helper, with a fresh `/tmp/build` in each container, so a reused result can only come from the shared service.
+The [two-git-base example](examples/hello-two-gits/README.md) uses a disposable server, the launcher's remote-only mode and its Redis storage helper, with a fresh `/tmp/build` in each container, so a reused result can only come from the shared service.
 
 ## 3. Container file
 
@@ -75,12 +75,12 @@ Two programs, one release. **`workspace`** runs as the caller; **`workspaced`** 
 | `workspace overlay create NAME DIRECTORY` | absent -- there is no `overlay` base today | Create version 1 of an `overlay` base from the caller's directory: the client streams a tar of it (regular files, directories, symlinks, modes, mtimes; no special files except as the tar allows), the service unpacks it into a fresh base layer and keeps the received tar durably. A duplicate name does not overwrite an existing base. |
 | `workspace overlay update NAME DIRECTORY` | absent | Create version N+1 of an `overlay` base. Containers keep the version they were created on; new attachments get N+1. There is no rebase of an existing attachment. |
 | `workspace overlay ls` / `workspace overlay rm NAME` | absent | List bases of the kind with their version and container count; remove one that no retained container references. |
-| `workspace git create NAME DIRECTORY` | `workspace volume create [--volume-root DIR] NAME DIRECTORY` (renamed in the target) | Create a `git` base from the checkout in the explicit host directory (`.` is valid): the client packs the objects, the service makes the canonical repository and uses the checked-out commit as the published line. No container launch. A duplicate name does not overwrite an existing base. |
+| `workspace git create NAME DIRECTORY [--git-root DIR]` | done (O0) | Create a `git` base from the checkout in the explicit host directory (`.` is valid): the client packs the objects, the service makes the canonical repository and uses the checked-out commit as the published line. No container launch. A duplicate name does not overwrite an existing base. |
 | `workspace git update NAME DIRECTORY` | `workspace up -f FILE --source DIR` on an existing base | Move the published line forward; only a fast-forward is accepted. Existing attachments keep their version. |
 | `workspace git ls` / `workspace git rm NAME` | absent | As for `overlay`. |
 | `workspace cache create NAME SOCKET` | exists | Register an operator-approved Unix socket under NAME, recording its resolved path and inode. Refuse a path that is not a socket, the storage service's control socket under any path, and a duplicate name. |
 | `workspace cache rm NAME` | exists | Forget the name. The service and its socket are untouched. |
-| `workspace up -f FILE --name NAME [--bwrap BIN]` | exists; its file still says `volumes:` | Create or restart the caller's named container. Resolve attachments from `FILE`, never from flags. Reuse existing private layers. Refuse a second running instance of the same name. Report startup failure as failure, not merely successful submission to systemd. |
+| `workspace up -f FILE --name NAME [--bwrap BIN]` | done (O0): the file says `gits:` | Create or restart the caller's named container. Resolve attachments from `FILE`, never from flags. Reuse existing private layers. Refuse a second running instance of the same name. Report startup failure as failure, not merely successful submission to systemd. |
 | `workspace down NAME` | exists | Stop the named container, confirm the process exited, then detach its mounts. Keep private layers. Repeating it for a stopped container succeeds without changing data. If exit cannot be confirmed, do not detach. |
 | `workspace rm NAME [--discard]` | absent | Remove a stopped container and its attachment records, not the bases. Refuse a running container; refuse to delete retained user changes unless the caller explicitly asks for discard. |
 | `workspace ps` | exists | Show the caller's containers: name, state, attachments, and last exit result when known. Distinguish stopped, failed and unknown; a failed systemd query is not evidence that a container stopped. For an `overlay` attachment, state that its layer is not durable today (section 2). |
@@ -150,4 +150,4 @@ The service records owner, container, attachment and operation in lifecycle diag
 - **Import detail for `git` bases:** only the checked-out HEAD is imported; selecting another revision is not specified.
 - **Cache sharing across users:** the cache registry is per caller; sharing one service between uids needs a socket permission and authorization policy.
 - **Operator authorization** for native bwrap operations that touch host resources; this is Workspace policy, not a fork of the bwrap format.
-- **Container records:** they carry their attachment kind (today's record field `json:"volume"` becomes `json:"git"` in the rename); with no migration (section 5), a record of the old shape is refused by name, like any other old record.
+- **Container records:** they carry their attachment kind (done: `json:"git"`, O0); with no migration (section 5), a record of the old shape is refused by name, like any other old record.

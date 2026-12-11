@@ -119,7 +119,7 @@ func golden(t *testing.T, name string) string {
 }
 
 // writeRecords places the recorded records in the state directory: c1 (one
-// volume and one cache), c2 (no attachments)
+// git base and one cache), c2 (no attachments)
 // and k1 (an attachment the record names, unknown to the scripted manager).
 func (f *workspaceFixture) writeRecords() {
 	f.t.Helper()

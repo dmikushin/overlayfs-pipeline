@@ -1,4 +1,4 @@
-volumes:
+gits:
   - name: example-hello
     target: /work
 options:

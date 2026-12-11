@@ -2,7 +2,7 @@ package engine
 
 // workspaceCommand is the command surface of the Go Workspace, run as
 // `workspace CMD` (the installed name, W1 workspace-spec slice S2): the S1
-// commands (`cache create`, `cache rm`, `ps`, `down`), S2's `volume create`,
+// commands (`cache create`, `cache rm`, `ps`, `down`), S2's `git create`,
 // S3's `up` and the hidden `run-container` (the unit's main process), and
 // WORKSPACE-SPEC §4's `rm` and `logs`.
 
@@ -15,9 +15,9 @@ import (
 )
 
 const workspaceUsage = `usage: workspace up -f FILE --name NAME [--bwrap BIN]
-       workspace volume create NAME DIRECTORY [--volume-root DIR]
-       workspace volume ls
-       workspace volume rm NAME
+       workspace git create NAME DIRECTORY [--git-root DIR]
+       workspace git ls
+       workspace git rm NAME
        workspace cache create NAME SOCKET
        workspace cache rm NAME
        workspace ps
@@ -78,8 +78,8 @@ func workspaceCommand(ctx context.Context, args []string) error {
 		// routed exactly as this program's other commands are (the launcher runs it inside the sandbox).
 		setupLogging(nil, args[0])
 		return agentClient(ctx, args[1:])
-	case "volume":
-		return workspaceVolumeMain(ctx, args)
+	case "git":
+		return workspaceGitMain(ctx, args)
 	case "up":
 		// The container's up names the container; without a name the project's up goes to the daemon (with
 		// --source it imports a source generation, which is the daemon's work, not this process's).

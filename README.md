@@ -1,6 +1,6 @@
 # overlayfs-pipeline
 
-A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. The engine binary, run as `workspace`, attaches such folders to native bubblewrap containers as named volumes and runs the container as the caller.
+A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. The engine binary, run as `workspace`, attaches such folders to native bubblewrap containers as named git bases and runs the container as the caller.
 
 The service does not build, verify or publish commits. Run ordinary build commands in the workspace and let Git run the project's own commit hooks.
 
@@ -10,7 +10,7 @@ A shared read-only source tree with a private writable layer for each workspace.
 
 ## Quick start
 
-The [Hello workspace example](examples/hello/README.md) shows two containers editing the same file independently and exchanging commits through a disposable local Git remote. The [two-volume example](examples/hello-two-volumes/README.md) also verifies reuse of a shared compiler cache. See the [target Workspace specification](WORKSPACE-SPEC.md) for the intended interface.
+The [Hello workspace example](examples/hello/README.md) shows two containers editing the same file independently and exchanging commits through a disposable local Git remote. The [two-git example](examples/hello-two-gits/README.md) also verifies reuse of a shared compiler cache. See the [target Workspace specification](WORKSPACE-SPEC.md) for the intended interface.
 
 ## Project file reference
 
@@ -26,12 +26,12 @@ folder:
 
 `path` is the service-side build path of the project's source snapshot, below a prefix in the service's `project_paths`. `build-snapshotter up -f overlayfs-pipeline.yml --source .` imports source from a Git checkout; it does not run project build commands. Unknown keys are errors.
 
-## Workspace containers over named volumes
+## Workspace containers over named git bases
 
 `workspace` (the engine binary under that name; bubblewrap with `--check`, b1-config-check 4e6a68f or later):
 
 ```
-workspace volume create NAME DIRECTORY   # HEAD of the Git checkout becomes volume NAME
+workspace git create NAME DIRECTORY      # HEAD of the Git checkout becomes git base NAME
 workspace up -f FILE --name NAME         # start container NAME
 workspace down NAME                      # stop it; its uppers are kept
 workspace ps
@@ -39,7 +39,7 @@ workspace cache create NAME SOCKET       # register an operator-approved cache s
 workspace cache rm NAME
 ```
 
-A volume is a project of the service; `volume create` imports it with `up --source` (no project code runs) at the build path `<volume root>/NAME`, where the root (`--volume-root` or `$WORKSPACE_VOLUME_ROOT`) must lie under the service's `project_paths`. FILE is a native bubblewrap configuration plus `volumes: [{name, target}]` and `caches: [{name, target}]`; both are removed and the rest is validated by `bwrap --check` and later run by the `bwrap` binary unchanged; the volume binds are appended after the native options. Each attachment is a private, persistent upper (a folder owned by the caller) per caller, container and volume; containers never share a writable layer, and the next `up` of the same name reattaches the same uppers. The container runs with the caller's credentials in the caller's systemd user manager (`overlayfs-workspace-NAME.service`), never as the service user. `up` reserves the container's record and its folders and leases them before the sandbox starts, and undoes a failed start; `down` waits for the unit to exit before it drops the leases. A named cache is a socket of a cache service the operator runs; every container naming it gets that one socket bound at its target and shares the service as one trust domain (the read-only bind does not limit what clients send). `cache create` refuses the storage service's control socket under any path. Acceptance: `tests/workspace_acceptance.py` (it needs `--bwrap-bin`, and its shared-cache part needs `--redis-server`, `--storage-helper` and `--demo-home`; it fails without them). The record, registry and `ps` formats are pinned by recorded goldens in `cmd/workspace/testdata` and the `cmd/workspace` Go tests.
+A git base is a project of the service; `git create` imports it with `up --source` (no project code runs) at the build path `<git root>/NAME`, where the root (`--git-root` or `$WORKSPACE_GIT_ROOT`) must lie under the service's `project_paths`. FILE is a native bubblewrap configuration plus `gits: [{name, target}]` and `caches: [{name, target}]`; both are removed and the rest is validated by `bwrap --check` and later run by the `bwrap` binary unchanged; the git binds are appended after the native options. Each attachment is a private, persistent upper (a folder owned by the caller) per caller, container and git; containers never share a writable layer, and the next `up` of the same name reattaches the same uppers. The container runs with the caller's credentials in the caller's systemd user manager (`overlayfs-workspace-NAME.service`), never as the service user. `up` reserves the container's record and its folders and leases them before the sandbox starts, and undoes a failed start; `down` waits for the unit to exit before it drops the leases. A named cache is a socket of a cache service the operator runs; every container naming it gets that one socket bound at its target and shares the service as one trust domain (the read-only bind does not limit what clients send). `cache create` refuses the storage service's control socket under any path. Acceptance: `tests/workspace_acceptance.py` (it needs `--bwrap-bin`, and its shared-cache part needs `--redis-server`, `--storage-helper` and `--demo-home`; it fails without them). The record, registry and `ps` formats are pinned by recorded goldens in `cmd/workspace/testdata` and the `cmd/workspace` Go tests.
 
 ## Architecture
 
@@ -87,7 +87,7 @@ Put `OUT` outside the checkout. The folder acceptance tests use their own dispos
 | Path | Contents |
 |---|---|
 | `cmd/workspace/` | daemon and snapshot lifecycle |
-| `cmd/workspace/workspace*.go` | the `workspace` command: volumes, containers, caches |
+| `internal/engine/workspace*.go` | the `workspace` command: git bases, containers, caches |
 | `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
 | `examples/` | runnable project examples |
 | `tests/`, `integration_test.py` | acceptance and integration tests |

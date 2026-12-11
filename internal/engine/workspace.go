@@ -1,8 +1,7 @@
 package engine
 
-// Workspace containers over named base volumes of the service, as Go (W1
-// workspace-spec, slice S1): the container's record, the cache registry, `ps`
-// and `down`. The record files and the `ps` rows are the ones the Python
+// Workspace containers over named git bases of the service: the container's
+// record, the cache registry, `ps` and `down`. The record files and the `ps` rows are the ones the Python
 // client wrote and printed before S5 removed it: cmd/workspace/testdata records
 // its records, its `ps` rows, its folder id recipe and its registry document,
 // and the tests compare this code against them.
@@ -32,10 +31,10 @@ var workspaceName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 
 const workspaceUnitPrefix = "overlayfs-workspace-"
 
-// workspaceAttachment is one volume of the container: the folder (the
-// service's folder, folder.go) of VOLUME is bound at TARGET.
+// workspaceAttachment is one git base of the container: the folder (the
+// service's folder, folder.go) of GIT is bound at TARGET.
 type workspaceAttachment struct {
-	Volume string `json:"volume"`
+	Git    string `json:"git"`
 	Target string `json:"target"`
 	Folder string `json:"folder"`
 }
@@ -203,11 +202,11 @@ func lockWorkspace(name string) (*workspaceLock, error) {
 
 func (l *workspaceLock) Close() error { return l.file.Close() }
 
-// workspaceFolderID is the folder of container NAME's volume VOLUME: the exact
-// bytes of the Python client's folder_id (testdata/folder-id.golden pins one), because the id names a folder the
-// next up must reattach.
-func workspaceFolderID(uid int, name, volume string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", uid, name, volume)))
+// workspaceFolderID is the folder of container NAME's git base GIT: the exact
+// bytes of the Python client's folder_id (folder-id.golden pins one), because
+// the id names a folder the next up must reattach.
+func workspaceFolderID(uid int, name, git string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", uid, name, git)))
 	return "w" + hex.EncodeToString(sum[:])[:20]
 }
 
@@ -360,7 +359,7 @@ func workspacePs(ctx context.Context) error {
 	}
 	slices.Sort(names)
 	var out strings.Builder
-	out.WriteString("NAME\tSTATE\tVOLUMES\tCACHES\n")
+	out.WriteString("NAME\tSTATE\tGITS\tCACHES\n")
 	for _, name := range names {
 		rec, err := loadWorkspaceRecord(name)
 		if err != nil {
@@ -374,9 +373,9 @@ func workspacePs(ctx context.Context) error {
 		if st["LoadState"] == "loaded" {
 			state = st["ActiveState"]
 		}
-		var vols, caches []string
+		var gits, caches []string
 		for _, a := range rec.Attachments {
-			vols = append(vols, a.Volume+":"+a.Target+"="+a.Folder)
+			gits = append(gits, a.Git+":"+a.Target+"="+a.Folder)
 		}
 		for _, c := range rec.Caches {
 			caches = append(caches, c.Cache+":"+c.Target)
@@ -384,7 +383,7 @@ func workspacePs(ctx context.Context) error {
 		if len(caches) == 0 {
 			caches = []string{"-"}
 		}
-		out.WriteString(rec.Name + "\t" + state + "\t" + strings.Join(vols, ",") + "\t" + strings.Join(caches, ",") + "\n")
+		out.WriteString(rec.Name + "\t" + state + "\t" + strings.Join(gits, ",") + "\t" + strings.Join(caches, ",") + "\n")
 	}
 	_, err = io.WriteString(os.Stdout, out.String())
 	return err
