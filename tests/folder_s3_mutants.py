@@ -41,12 +41,14 @@ MUTANTS = {
                             ("folder_agent.go", '-op", "undelete", "-id", id}, args...), nil, nil\n	}\n	return nil, nil, agentRefusal(id, "%q is not allowed", op)\n',
                              '-op", "undelete", "-id", id}, args...), nil, nil\n	}\n	return append([]string{op}, args...), nil, nil\n')],
                            MAIN, "s3_refused_down"),
-    "land_any_commit": ([("folder_agent.go", "		if err := inRepo(oid); err != nil {\n			return nil, nil, err\n		}\n		if op == \"measure\"",
-                          "		if op == \"measure\"")],
-                         # Re-pointed: since the pack is made in the sandbox, `agent land <other folder's commit>`
-                         # stops in the client (s3_other_refs_unreachable passes with or without the proxy's
-                         # check); a client shimming an empty pack reaches the proxy.
-                         MAIN, "s3_other_commit_refused_by_proxy"),
+    "land_any_commit": ([("folder_agent.go", "			if err := inRepo(key); err != nil {", "			if err := inRepo(key); false {")],
+                        # The guard the mutant removes: the proxy refuses a commit neither its pack nor the
+                        # canonical objects brought, which is now checked where a commit key is translated
+                        # (`explain`, agentTranslate). It was written for `agent land`, whose op (and its
+                        # inRepo(oid) before the pack import) went with the landing adapter in 74cd3ca; the
+                        # check it must break, s3_other_commit_refused_by_proxy, reaches the proxy through a
+                        # client shimming an empty pack, so the name is kept and the anchor follows the code.
+                        MAIN, "s3_other_commit_refused_by_proxy"),
     "socket_open_to_all": ([("folder_agent.go", "if err := os.Chmod(path, 0600); err != nil {", "if err := os.Chmod(path, 0666); err != nil {")],
                            MAIN, "s3_socket_mode"),
     "release_keeps_repo": ([("folder.go", "for _, dir := range []string{r.Repo + \".tmp\", r.Repo, r.repoWork()} {",
