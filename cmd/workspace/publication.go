@@ -25,7 +25,7 @@ var snapshotName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$`)
 
 func checkName(kind, name string) error {
 	if !snapshotName.MatchString(name) || managedName.MatchString(name) {
-		return usageError{fmt.Errorf("%s %q must match %s and must not use a managed prefix (build-, ckpt-, arch-, rest-)", kind, name, snapshotName)}
+		return usageError{fmt.Errorf("%s %q must match %s and must not use a managed prefix (build-, ckpt-, arch-, rest-)", kind, clipClient(name), snapshotName)}
 	}
 	return nil
 }
