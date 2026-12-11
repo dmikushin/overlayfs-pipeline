@@ -1543,7 +1543,7 @@ def release1_worktree_claims(tmp):
     refused at load, naming the file and the entry, so an operator rewrites it at activation: neither a new project's
     up nor an existing project's up acts on the entry, and an up once the entry is removed proceeds. A project file
     with a worktree: section is refused as an unknown key."""
-    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
+    f = project_fixture(tmp)
     agents = f.tmp / 'pp' / 'agents'
     agents.mkdir(parents=True)
     projects = Path(json.loads(Path(f.p.config).read_text())['projects'])
@@ -1574,20 +1574,6 @@ def release1_worktree_claims(tmp):
     r = f.d.client('up', '-f', str(wyml), '--source', str(f.source('w')))
     assert r.returncode == 2 and 'field worktree not found' in r.stderr, (r.returncode, r.stderr[-300:])
     print('PASS: a project file with a worktree: section is refused as an unknown key', flush=True)
-    f.d.stop()
-
-
-@scenario
-@via_identical
-def release1_landing_in_layers(tmp):
-    """M2: no build path or cache may lie inside worktree_layers."""
-    f = project_fixture(tmp, worktree_layers=Path(tmp) / 'layers')
-    file, path = f.yml('p')
-    for bad in (f.tmp / 'layers' / 'evil', f.tmp / 'layers'):
-        file.write_text(project_yml('p', bad))
-        r = f.d.client('up', '-f', str(file))
-        assert r.returncode == 2 and 'overlaps the pipeline' in r.stderr, (bad, r.returncode, r.stderr[-300:])
-    print('PASS: a build path inside or at worktree_layers is refused', flush=True)
     f.d.stop()
 
 

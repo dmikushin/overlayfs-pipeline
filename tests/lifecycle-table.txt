@@ -50,8 +50,8 @@
 # projects/*.shadow.git and shadow/*.shadow.git, state/discarded, state/worktrees-lost.jsonl and its lock,
 # layers/.mount-scan-*; list: wtdel/lifecycle-dropped.txt) and rewrote the 18 rows (and added uppers/.fuse-selftest-*, wt's marker the adopt life pictures) of a legacy worktree's uppers
 # that `folder adopt-worktree` still meets: their owner is the legacy client or folder_adopt_worktree.go, and the
-# parked uppers/.adopted/* are no longer expired (worktree.py:Client.expire_adopted is gone). Rows layers and shadow
-# stay (config.go:initPipeline -worktree-layers; folder_repo.go).
+# parked uppers/.adopted/* are no longer expired (worktree.py:Client.expire_adopted is gone). The shadow rows
+# stay (folder_repo.go); the layers row went with the worktree layers directory (R1: `worktree_layers` is a refused config key now).
 # Review signed-lists6 (~/scratch/overlayfs-pipeline/reviews/signed-lists6/REPORT.md, NOT signed) corrected the owner of
 # projects/*/gitviews/*.git/** and shadow/*/gitviews/*.git/**: syncBackFolderGitView is in folder_gitview.go (4a32bea),
 # not folder.go. Not signed because uppers/.reply-* and uppers/.stderr-* (folder_adopt_worktree.go:serviceRequest,
@@ -166,7 +166,6 @@ projects/*.new	volume_source.go:createVolumeSourceRepository	one up	removed (Rem
 projects/*.new/**	git (volume_source.go:createVolumeSourceRepository)	one up	with projects/*.new
 projects/*.modules	modules.go:receiveModules	project lifetime	dir removed by down -purge; nothing prunes the mirrors now (the pin collection went: nothing read the pins)
 projects/*.modules/**	modules.go:receiveModules (mirrors, git)	project lifetime	down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
-layers	config.go:initPipeline	pipeline lifetime	never
 uppers	the legacy worktree client of an earlier release (worktree.py, or wt); folder_adopt_worktree.go:findAdoptWorktree requires it 0700 and the caller's	until its owner deletes it	never by the engine: it holds the parked uppers of adopted worktrees (uppers/.adopted)
 uppers/.*.lock	folder_adopt_worktree.go:lockWorktreeName (and the legacy client's name lock)	while the name has an upper, a journal or an adopt in progress	folder_adopt_worktree.go:finishWorktreeAdopt removes it last, once the upper is parked and the journal is gone
 uppers/.fuse-selftest-*	the legacy worktree client's fuse self-test marker (wt and worktree.py of an earlier release write it beside the uppers)	until its owner deletes it	not the engine's: no current code writes or reads it (one empty file per fuse binary)

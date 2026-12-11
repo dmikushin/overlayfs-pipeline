@@ -1,5 +1,5 @@
-# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@, @STORE@, @LAYERS@ and @MEMORY_MAX@ are replaced
-# (the @LAYERS@ line is dropped when no worktree layers are configured).
+# Rendered by deploy/provision.sh: @NAME@, @PREFIX@, @HOME@, @STORE@, @QUOTA_KIB@, @QUOTAFS@ and
+# @MEMORY_MAX@ are replaced.
 [Unit]
 Description=overlayfs-pipeline snapshot, build and landing service (@NAME@)
 After=local-fs.target
@@ -39,9 +39,6 @@ ExecStartPre=@PREFIX@/current/build-snapshotter check-quota-mount @QUOTAFS@
 # reboot, so it is applied again at every start (B9). "-": a failure is
 # logged and the daemon still starts; its quota check then fails closed.
 ExecStartPre=-+/usr/bin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
-# Worktree layers (provision.sh -L): setgid in the clients' group, recreated
-# when on tmpfs; without setgid a client's mount fails with EACCES.
-ExecStartPre=+/usr/bin/install -d -m 2750 -o @NAME@ -g @NAME@ @LAYERS@
 # The release must match the SHA256SUMS install.sh wrote, and bin/ (the
 # fork's FUSE binary) its bin/SHA256SUMS: a release changed
 # after installation is refused here, not started (the daemon execs its

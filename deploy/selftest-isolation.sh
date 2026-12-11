@@ -15,7 +15,6 @@
 #   service_config  the service user cannot replace its config (rename over it)
 #   release         every release file is root's and matches SHA256SUMS
 #   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
-#   worktree_layers provision.sh -L under a root-owned parent: 2750 service:group, in the config, recreated by the unit
 #   quota_config    quota_bytes in the config (added to an older one by provision.sh), re-applied by the unit at start
 #   memory_limits   the unit renders MemoryMax (90 % of MemTotal) and the running daemon's leaf cgroup
 #                   <service>/daemon has memory.max = service_memory_max_bytes (16 GiB) and no memory.high
@@ -77,7 +76,7 @@ cleanup() {
         "${S[@]}" userdel "$name"
     fi
     ! getent group "$name" >/dev/null || "${S[@]}" groupdel "$name"
-    "${S[@]}" rm -rf "$home" "$storeroot" "$prefix" "/run/$name" "/var/lib/$name-layers"
+    "${S[@]}" rm -rf "$home" "$storeroot" "$prefix" "/run/$name"
     rm -rf "$work"
 }
 
@@ -135,8 +134,7 @@ else
     "$src/install.sh" --activate "$prefix" 2>&1 | tee "$work/install-retry.log" >&2 ||
         { say "install.sh failed with and without planted tools ($work/install.log, $work/install-retry.log): no release to test"; exit 1; }
 fi
-layers_dir=/var/lib/$name-layers
-planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot"
+planted "$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -s "$storeroot"
 
 # Fixture project: two sources and nothing else; up checks out its source
 # only (no project code runs in the service).
@@ -164,16 +162,6 @@ if [[ -n $install_ok && -z $root_ran ]]; then
     record install_env 0 "install and provision as root ran no tool from the caller's PATH; the build ignored the caller's module cache"
 else
     record install_env 1 "root ran planted tools: '${root_ran}'; install without the caller's module cache ok=${install_ok:-no}: $(tail -2 "$work/install.log")"
-fi
-
-# --- worktree layers provisioned (-L under a root-owned parent) ----------------
-wl_mode=$("${S[@]}" stat -c '%a %U:%G' "$layers_dir" 2>&1)
-wl_cfg=$("${S[@]}" cat "$home/config.json" | grep -c "\"worktree_layers\": *\"$layers_dir\"")
-wl_unit=$("${S[@]}" grep -c "install -d -m 2750 -o $name -g $name $layers_dir" "/etc/systemd/system/$name.service")
-if [[ $wl_mode == "2750 $name:$name" && $wl_cfg == 1 && $wl_unit == 1 ]]; then
-    record worktree_layers 0 "$layers_dir is 2750 $name:$name, named in the config, recreated by the unit"
-else
-    record worktree_layers 1 "$layers_dir: '$wl_mode', in config: $wl_cfg, unit ExecStartPre: $wl_unit"
 fi
 
 # --- permission checks -------------------------------------------------------
@@ -223,7 +211,7 @@ cq() { "${S[@]}" python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
 qc1=$(cq)
 # A config from before quota_bytes: provision.sh adds it, keeping the rest.
 "${S[@]}" python3 -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c.pop("quota_bytes", None); json.dump(c, open(p, "w"))' "$home_config"
-"$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -L "$layers_dir" -s "$storeroot" -N >"$work/reprovision.log" 2>&1
+"$here/provision.sh" -n "$name" -c "$client" -q 4194304 -w "$store" -s "$storeroot" -N >"$work/reprovision.log" 2>&1
 qc2=$(cq)
 # A reboot of tmpfs drops the quota: the unit's start re-applies it.
 "${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")"

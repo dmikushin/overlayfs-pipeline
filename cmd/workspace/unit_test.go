@@ -123,7 +123,7 @@ func validConfig() Config {
 	return Config{Root: "/p/backend", Socket: "/p/run/s.sock", State: "/p/state", View: "/p/view", LogFile: "/p/log/audit.jsonl",
 		LogMaxBytes: 4096, LogKeep: 1, CheckpointDepth: 2, UserQuota: "off", MaintenanceEvery: 1,
 		LockTimeoutSeconds: 1, LockWaitSeconds: 1, CleanupTimeoutSeconds: 1,
-		MaxClients: 1, RequestTimeoutSeconds: 1, ReapIntervalSeconds: 1, SweepTimeoutSeconds: 1, RestoreTimeoutSeconds: 1, ModulePinRetentionSeconds: 1, Control: "/run/c/control.sock"}
+		MaxClients: 1, RequestTimeoutSeconds: 1, ReapIntervalSeconds: 1, SweepTimeoutSeconds: 1, RestoreTimeoutSeconds: 1, Control: "/run/c/control.sock"}
 }
 
 func TestValidateNesting(t *testing.T) {
@@ -778,26 +778,32 @@ func TestAsyncWriterLineBoundOutputOrder(t *testing.T) {
 	}
 }
 
-// The previous release wrote publication_queue_max, speculation_depth and
-// max_attempts (the live config carries all three): they still load and are
-// ignored; any other unknown key is still refused.
-func TestRetiredConfigKeysLoad(t *testing.T) {
+// R1: the retired config keys are refused by name. A config of a previous
+// release carries all seven; each is named in the refusal, and a config with
+// none of them still loads.
+func TestRetiredConfigKeysRefused(t *testing.T) {
 	cfg := validConfig()
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"publication_queue_max", "speculation_depth", "max_attempts"} {
-		if strings.Contains(string(data), key) {
-			t.Fatalf("a new config still writes %s: %s", key, data)
+	old := strings.TrimSuffix(string(data), "}")
+	old += `,"module_pin_retention_seconds":604800,"worktree_reap_interval_seconds":60,"publication_queue_max":32,`
+	old += `"speculation_depth":8,"max_attempts":32,"worktree_layers":"/var/lib/layers"}`
+	if _, err := parseConfig("old.json", []byte(old)); err == nil {
+		t.Fatal("a config carrying the retired keys loaded; want a refusal naming them")
+	}
+	// encoding/json names the first unknown key it meets; each removed key
+	// alone is refused with its own name.
+	for _, key := range []string{"module_pin_retention_seconds", "worktree_reap_interval_seconds", "publication_queue_max",
+		"speculation_depth", "max_attempts", "worktree_layers"} {
+		one := strings.TrimSuffix(string(data), "}") + `,"` + key + `":1}`
+		_, err := parseConfig("one.json", []byte(one))
+		if err == nil || !strings.Contains(err.Error(), `unknown field "`+key+`"`) {
+			t.Fatalf("a config carrying %s alone: want a refusal naming the key, got %v", key, err)
 		}
 	}
-	old := strings.TrimSuffix(string(data), "}") + `,"publication_queue_max":32,"speculation_depth":8,"max_attempts":32}`
-	if _, err := parseConfig("old.json", []byte(old)); err != nil {
-		t.Fatalf("a config of the previous release is refused: %v", err)
-	}
-	unknown := strings.TrimSuffix(string(data), "}") + `,"no_such_key":1}`
-	if _, err := parseConfig("bad.json", []byte(unknown)); err == nil {
-		t.Fatal("an unknown key was accepted")
+	if _, err := parseConfig("new.json", data); err != nil {
+		t.Fatalf("a config of this release is refused: %v", err)
 	}
 }

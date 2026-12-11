@@ -83,15 +83,6 @@ type Config struct {
 	// the projects, modules and worktree-chain locks. The JSON key is historic
 	// (it named the publication wait); existing config files carry it.
 	LockWaitSeconds int `json:"publication_wait_seconds"`
-	// Accepted and ignored: publication_queue_max (the retired `run -publish`
-	// reservation queue), speculation_depth (the retired landing train) and
-	// max_attempts (the retired landing's rebuild bound). They are kept only
-	// so a config written by the previous release still loads under
-	// loadConfig's DisallowUnknownFields; nothing reads them and `init` no
-	// longer writes them.
-	IgnoredPublicationQueueMax int `json:"publication_queue_max,omitempty"`
-	IgnoredSpeculationDepth    int `json:"speculation_depth,omitempty"`
-	IgnoredMaxAttempts         int `json:"max_attempts,omitempty"`
 	// CleanupTimeoutSeconds bounds RPCs issued while unwinding a failure.
 	CleanupTimeoutSeconds int `json:"cleanup_timeout_seconds"`
 	// Protect lists snapshot names every sweep keeps, with their ancestry.
@@ -106,11 +97,6 @@ type Config struct {
 	// ProjectPaths are the directories under which a project file may put
 	// its path.
 	ProjectPaths []string `json:"project_paths,omitempty"`
-	// WorktreeLayers is where the retired worktree mode kept, per project,
-	// its source-layer chains. Nothing writes it now; it stays one of the
-	// pipeline's directories (no project path may lie in it: legacy worktrees
-	// awaiting `folder adopt-worktree` mount their lowers from it).
-	WorktreeLayers string `json:"worktree_layers,omitempty"`
 	// ShadowRoot holds, per project, the service-private repository
 	// <project>.shadow.git of worktree engine state (agents' unpublished
 	// commits; mode 0700). Empty: beside the store (<dir of root>/shadow)
@@ -141,10 +127,6 @@ type Config struct {
 	// transient snapshots whose lease is free (it also runs at start and after
 	// every request).
 	ReapIntervalSeconds int `json:"reap_interval_seconds"`
-	// WorktreeReapIntervalSeconds is read by nothing since worktree mode was
-	// retired; the key stays accepted because init wrote it into every
-	// existing config and unknown keys are refused.
-	WorktreeReapIntervalSeconds int `json:"worktree_reap_interval_seconds,omitempty"`
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
 	SweepTimeoutSeconds int `json:"sweep_timeout_seconds"`
@@ -158,10 +140,6 @@ type Config struct {
 	// with that error, and the next maintenance round retries it. 0 (a
 	// config written before the key existed) means 1800.
 	RestoreTimeoutSeconds int `json:"restore_timeout_seconds"`
-	// ModulePinRetentionSeconds keeps a submodule commit pinned in a mirror
-	// this long after it was last received, even when the published tip no
-	// longer uses it.
-	ModulePinRetentionSeconds int `json:"module_pin_retention_seconds"`
 	// QuotaBytes is the service's configured user quota (provision.sh -q);
 	// the unit re-applies it at start. With user_quota=required a limit of 0
 	// read while this is set fails closed (a tmpfs quota is lost at reboot).
@@ -341,9 +319,6 @@ func (c *Config) validate() error {
 	if c.ShadowRoot != "" && !absolute(c.ShadowRoot) {
 		problems = append(problems, fmt.Sprintf("shadow_root must be absolute or empty, got %q", c.ShadowRoot))
 	}
-	if c.WorktreeLayers != "" && !absolute(c.WorktreeLayers) {
-		problems = append(problems, fmt.Sprintf("worktree_layers must be absolute or empty, got %q", c.WorktreeLayers))
-	}
 	if c.PreviousLogFile != "" && !absolute(c.PreviousLogFile) {
 		problems = append(problems, fmt.Sprintf("previous_log_file must be absolute or empty, got %q", c.PreviousLogFile))
 	}
@@ -353,12 +328,11 @@ func (c *Config) validate() error {
 	// No configured path may lie inside (or equal) another configured
 	// directory: the backend, the build view and the state are disjoint, and
 	// the socket and audit log live outside all three.
-	dirs := []string{"root", "state", "view", "projects", "worktree_layers"}
+	dirs := []string{"root", "state", "view", "projects"}
 	paths["log_file"] = c.LogFile
 	paths["projects"] = c.Projects
-	paths["worktree_layers"] = c.WorktreeLayers
 	paths["control"] = c.Control
-	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects", "worktree_layers", "control"} {
+	for _, inner := range []string{"root", "state", "view", "socket", "log_file", "projects", "control"} {
 		for _, outer := range dirs {
 			a, b := paths[inner], paths[outer]
 			if inner == outer || a == "" || b == "" {
@@ -413,9 +387,6 @@ func (c *Config) validate() error {
 	if c.MaxClientsPerUID < 0 || c.ReadOnlyClients < 0 {
 		problems = append(problems, "max_clients_per_uid and read_only_clients must not be negative")
 	}
-	if c.ModulePinRetentionSeconds < 1 {
-		problems = append(problems, "module_pin_retention_seconds must be at least 1")
-	}
 	if c.ReadonlyPluginTimeoutSeconds < 0 {
 		problems = append(problems, "readonly_plugin_timeout_seconds must not be negative (0 means 10)")
 	}
@@ -456,7 +427,6 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.State, "state", "", "publication/lease state directory (required)")
 	flags.StringVar(&cfg.View, "view", "", "stable build mount path (required)")
 	flags.StringVar(&cfg.Projects, "projects", "", "directory of canonical project repositories and settings (empty: none)")
-	flags.StringVar(&cfg.WorktreeLayers, "worktree-layers", "", "directory the retired worktree mode kept its layer chains in (legacy installations only)")
 	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
@@ -478,7 +448,6 @@ func initPipeline(args []string) error {
 	flags.IntVar(&cfg.MaxClientsPerUID, "max-clients-per-uid", 0, "of max_clients, connections one peer uid holds at once (0: min(64, max_clients))")
 	flags.IntVar(&cfg.ReadOnlyClients, "read-only-clients", 0, "connections kept beside max_clients for read-only commands (0: 16)")
 	flags.IntVar(&cfg.RequestTimeoutSeconds, "request-timeout", 10, "seconds a client may take to send its request")
-	flags.IntVar(&cfg.ModulePinRetentionSeconds, "module-pin-retention", 7*24*3600, "seconds a submodule commit the published tip does not use stays pinned")
 	flags.IntVar(&cfg.ReadonlyPluginTimeoutSeconds, "readonly-plugin-timeout", 10, "seconds each plugin call of status, list and ps may take before it fails naming the operation")
 	flags.IntVar(&cfg.SweepTimeoutSeconds, "sweep-timeout", 60, "seconds one sweep may hold the maintenance lock before it stops removing (exit 75)")
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
@@ -507,16 +476,6 @@ func initPipeline(args []string) error {
 	if cfg.Projects != "" {
 		if err := os.MkdirAll(cfg.Projects, 0750); err != nil {
 			return fmt.Errorf("init: create projects %s: %w", cfg.Projects, err)
-		}
-	}
-	if cfg.WorktreeLayers != "" {
-		if err := os.MkdirAll(cfg.WorktreeLayers, 0750); err != nil {
-			return fmt.Errorf("init: create worktree layers %s: %w", cfg.WorktreeLayers, err)
-		}
-		// setgid: layers stay in this directory's group (the clients' group),
-		// whatever the service's primary group is.
-		if err := os.Chmod(cfg.WorktreeLayers, 0750|os.ModeSetgid); err != nil {
-			return fmt.Errorf("init: chmod worktree layers %s: %w", cfg.WorktreeLayers, err)
 		}
 	}
 	if err := os.MkdirAll(cfg.View, 0755); err != nil {

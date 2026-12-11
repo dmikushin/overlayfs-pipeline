@@ -39,10 +39,10 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
   [-log-file LOG] [-min-free-bytes N] [-max-backend-bytes N] [-user-quota auto|required|off] \
   [-checkpoint-depth 24] [-maintenance-every 8] [-maintenance-min-interval 60] \
   [-lock-timeout 600] [-publication-wait 3600] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]... \
-  [-projects DIR] [-project-path PREFIX]... [-control SOCKET] [-worktree-layers DIR]
+  [-projects DIR] [-project-path PREFIX]... [-control SOCKET]
 ```
 
-`root`, `state`, `view`, `projects` (canonical repositories and project records for `daemon`) and `worktree_layers` (the retired worktree mode's chains; see the settings reference) must be disjoint, and `socket`, `log_file` and `control` must lie outside all of them. A project's workspace path is checked against all of these (`pipelineDirs`).
+`root`, `state`, `view` and `projects` (canonical repositories and project records for `daemon`) must be disjoint, and `socket`, `log_file` and `control` must lie outside all of them. A project's workspace path is checked against all of these (`pipelineDirs`).
 
 `user_quota=auto` reads the caller's quota with `quotactl_fd(2)` on the backend filesystem when its mount has a quota option (per-mount or super options), `required` always reads it; both fail closed if the read fails or is meaningless. The effective limit is the smaller non-zero of the soft and hard block limits. A reply with no limit and no accounted space is treated as meaningless, not unlimited: bcachefs without quota answers success with an all-zero dqblk (measured). `max_backend_bytes` caps the snapshotter's own usage accounting (0 disables it); it scans active uppers on every admission, measured at about 0.85 s for an active build holding 200,000 files (4 µs per file), so keep it off on hosts whose quota already bounds the backend.
 
@@ -72,7 +72,7 @@ build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -sta
 
 ### Settings reference
 
-Every key below is one this code reads: 45 in the daemon's config, 5 in the project file. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 39 in the daemon's config, 5 in the project file. The keys of retired mechanisms (publication_queue_max, speculation_depth, max_attempts, module_pin_retention_seconds, worktree_reap_interval_seconds, worktree_layers) are no longer accepted: a config carrying one is refused naming the key, so an older config must have them removed before this release starts. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
 
 #### Daemon config keys
 
@@ -101,26 +101,20 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `maintenance_interval_seconds` | 300 | Cadence of the serving process's background sweep (maintenance.go `maintenanceInterval`, also the cap of its retry backoff) and the interval within which a low-space admission needs a sweep. |
 | `lock_timeout_seconds` | 600 | Bounds every wait for the maintenance lock. |
 | `publication_wait_seconds` | 3600 | Historic name of the long lock-wait bound (`LockWaitSeconds`): an `up`'s wait for maintenance after seeding, the projects, modules and worktree-chain locks. |
-| `publication_queue_max` | absent (never written by `init`) | Accepted and ignored: the key of the retired `run -publish` reservation queue, kept only so a config written by the previous release still loads; nothing reads it. |
-| `speculation_depth` | absent (never written by `init`) | Accepted and ignored: the key of the retired landing train, kept only so a config written by the previous release still loads; nothing reads it. |
 | `cleanup_timeout_seconds` | 30 | Bounds the RPCs issued while unwinding a failure. |
 | `protect` | `null` (none) | Snapshot names every sweep keeps, with their ancestry. |
 | `projects` | absent (unless set by `init -projects`) | Directory for service-owned source repositories and project records. Project operations require it. |
 | `control` | `/run/overlayfs-pipeline/control.sock` | The daemon's control socket for clients; `init -control` writes it, `daemon` takes no `-control` flag. |
 | `project_paths` | absent (never written by `init`; empty: no build path is allowed) | The directories under which a project file may put its build path and caches. |
-| `worktree_layers` | absent (never written by `init`; empty: no worktree mode) | Where the retired worktree mode kept its layer chains and registry; nothing writes it now. It stays one of the pipeline's directories so no project path lands on the lowers of legacy worktrees awaiting `folder adopt-worktree`, and a store-loss record still names the worktrees its registry lists. `init -worktree-layers` creates it setgid 2750. |
 | `shadow_root` | absent (never written by `init`; empty: `<dir of root>/shadow` when the store is not tmpfs, otherwise `projects`) | Holds each project's private repository of worktree engine state (`<project>.shadow.git`, 0700). |
 | `max_clients` | 256 | Client requests the daemon runs at once; more are refused with exit 75 "busy". |
 | `max_clients_per_uid` | 0 (means min(64, `max_clients`)) | Of those, how many one peer uid holds at once, so one client cannot fill every slot. |
 | `read_only_clients` | 0 (means 16) | Slots kept beside `max_clients` for the read-only commands (`status`, `ps`, `logs`, `config`, `list`, `head`, `project`), so they answer while every other slot is taken. |
 | `request_timeout_seconds` | 10 | Bounds how long a client may take to send its request line (and its client streams), then 75. |
 | `reap_interval_seconds` | 60 | How often the daemon's reaper removes managed transient snapshots whose lease is free (also at start and after every request). |
-| `worktree_reap_interval_seconds` | absent (no longer written by `init`) | Read by nothing since worktree mode was retired; still accepted because earlier releases' `init` wrote it into every existing config and config keys are strict. |
 | `sweep_timeout_seconds` | 60 | Bounds one sweep: past it the sweep stops removing, releases the maintenance lock and exits 75 with `left=N`. |
 | `readonly_plugin_timeout_seconds` | 10 (0 or absent means 10) | Bounds each plugin call of `status`, `list` and `ps` (`plugin unresponsive: <op> timed out after N s`); raise it for a store whose Walk takes longer. |
 | `restore_timeout_seconds` | 1800 | Bounds one project's restore (its seed) after a store loss; past it the restore is killed and retried by the next maintenance round. |
-| `max_attempts` | absent (never written by `init`) | Accepted and ignored: the key of the retired landing's rebuild bound, kept only so a config written by the previous release still loads; nothing reads it. |
-| `module_pin_retention_seconds` | 604800 (7 days) | Keeps a submodule commit pinned in a mirror this long after it was last received, even when the published tip no longer uses it. |
 | `folders` | absent: `<directory of control>/folders` (`/run/<name>/folders` under the unit) | Where the service mounts agent folders (folder.go). |
 | `fuse_overlayfs` | absent: the release's `bin/fuse-overlayfs` (where install.sh puts the fork) | The fork's binary the service mounts folders and verification folders with. |
 | `quota_bytes` | absent (never written by `init`; 0: none configured) | The service's user quota on the backend's filesystem, written by `provision.sh -q` and re-applied by the unit at start; with `user_quota=required` a limit of 0 read while this is set fails closed. |
@@ -166,7 +160,7 @@ A key not listed above is an error: a workspace container takes its network and 
 
 **Submodules.** `up --source` sends the objects for the source commit and its submodules, including nested ones. The service stores submodule objects in bare mirrors under `projects/<p>.modules/` and materializes the tree from those mirrors, without fetching from URLs in `.gitmodules`.
 
-Client streams (the main pack, submodule packs) are read completely into an anonymous file under `projects/.incoming` before any lock is taken, with an idle deadline of `request_timeout_seconds` (exit 75), at most 16 GiB and 4096 submodule entries. Mirrors change only under `locks/project-<p>.modules.lock` (taken after a project's up lock, if held, and released before the maintenance and state locks; `down -purge` takes it). Pins the published tip uses are kept whatever their age. Other pins are dropped by `sweep -apply` after `module_pin_retention_seconds` (init default 7 days) since their last receipt (recorded in `<mirror>/pipeline-pins.json`), then the mirror is pruned (`git gc --prune=now`); a sweep skips a project whose modules lock is busy.
+Client streams (the main pack, submodule packs) are read completely into an anonymous file under `projects/.incoming` before any lock is taken, with an idle deadline of `request_timeout_seconds` (exit 75), at most 16 GiB and 4096 submodule entries. Mirrors change only under `locks/project-<p>.modules.lock` (taken after a project's up lock, if held, and released before the maintenance and state locks; `down -purge` takes it). A sweep skips a project whose modules lock is busy.
 
 **Claims.** `up` checks the workspace path against other projects' claims (and against the worktree root and mountpoint pattern a claim recorded by the retired worktree mode still names: the legacy worktrees there wait for `folder adopt-worktree`), under `locks/projects.lock`. Claims are recorded in `projects/<p>.claim`; `down -purge` removes the project's claim.
 

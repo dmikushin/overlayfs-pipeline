@@ -733,9 +733,6 @@ func (l *spaceLedger) loop(ctx context.Context) {
 // enginePaths lists every directory the engine writes, the store's first.
 func enginePaths(cfg *Config) []string {
 	paths := []string{cfg.Root, cfg.State}
-	if cfg.WorktreeLayers != "" {
-		paths = append(paths, cfg.WorktreeLayers)
-	}
 	if cfg.Projects != "" {
 		paths = append(paths, cfg.Projects)
 	}

@@ -34,18 +34,17 @@ set -euo pipefail
 
 say() { printf 'provision: %s\n' "$*" >&2; }
 name=overlayfs-pipeline prefix="" quota="" start=1 storeroot=/dev/shm
-clients=() paths=() layers=""
-while getopts n:c:q:p:w:L:s:N opt; do
+clients=() paths=()
+while getopts n:c:q:p:w:s:N opt; do
     case $opt in
         n) name=$OPTARG ;;
         c) clients+=("$OPTARG") ;;
         q) quota=$OPTARG ;;
         p) prefix=$OPTARG ;;
         w) paths+=(-project-path "$OPTARG") ;;
-        L) layers=$OPTARG ;;
         s) storeroot=$OPTARG ;;
         N) start="" ;;
-        *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-L WORKTREE_LAYERS] [-s STORE] [-N]"; exit 2 ;;
+        *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-s STORE] [-N]"; exit 2 ;;
     esac
 done
 [[ $name =~ ^[a-z][a-z0-9-]*$ ]] || { say "invalid name $name"; exit 2; }
@@ -112,16 +111,6 @@ done
 "${S[@]}" test -d "$storeroot" || "${S[@]}" install -d -m 0755 -o root -g root "$storeroot"
 "${S[@]}" install -d -m 0750 -o "$name" -g "$name" "$home/projects" "$home/log"
 "${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
-if [[ -n $layers ]]; then
-    # Worktree layers: the service writes them, the clients (this group)
-    # read them; setgid keeps every layer in the group whatever the service's
-    # primary group is (without it a client's mount fails with EACCES).
-    # Created by root before init: init runs as the service user, which
-    # cannot create it under a root-owned parent such as /var/lib.
-    "${S[@]}" install -d -m 2750 -o "$name" -g "$name" "$layers"
-    "${S[@]}" chgrp "$name" "$layers"
-    "${S[@]}" chmod 2750 "$layers"
-fi
 config=$home/config.json
 if "${S[@]}" test -e "$config"; then
     # An existing config gets the configured quota (B9; configs from before
@@ -144,7 +133,7 @@ if ! "${S[@]}" test -e "$config"; then
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/log/audit.jsonl" \
-        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${paths[@]}" ${layers:+-worktree-layers "$layers"} >/dev/null
+        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${paths[@]}" >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"
@@ -195,10 +184,7 @@ unit=/etc/systemd/system/$name.service
 # The unit's MemoryMax: a host backstop at 90 % of MemTotal (the daemon
 # caps its own leaf at service_memory_max_bytes, and each job itself).
 memory_max=$(( $(awk '$1 == "MemTotal:" {print $2}' /proc/meminfo) * 1024 / 10 * 9 ))
-# The layers line is kept only when worktree layers are configured.
-layers_sed=(-e "s|@LAYERS@|$layers|g")
-[[ -n $layers ]] || layers_sed=(-e "/@LAYERS@/d")
-rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" -e "s|@QUOTA_KIB@|$quota|g" -e "s|@QUOTAFS@|$quotafs|g" -e "s|@MEMORY_MAX@|$memory_max|g" "${layers_sed[@]}" "$here/overlayfs-pipeline.service")
+rendered=$(sed -e "s|@NAME@|$name|g" -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$home|g" -e "s|@STORE@|$store|g" -e "s|@QUOTA_KIB@|$quota|g" -e "s|@QUOTAFS@|$quotafs|g" -e "s|@MEMORY_MAX@|$memory_max|g" "$here/overlayfs-pipeline.service")
 if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
     printf '%s\n' "$rendered" | "${S[@]}" tee "$unit" >/dev/null
     "${S[@]}" systemctl daemon-reload

@@ -1085,7 +1085,7 @@ func initBorrowing(repo, objects string) error {
 // name, overlap or mount.
 func pipelineDirs(cfg *Config) []string {
 	var dirs []string
-	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, cfg.WorktreeLayers, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)} {
+	for _, own := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Dir(cfg.Socket), filepath.Dir(cfg.LogFile), filepath.Dir(cfg.Control)} {
 		if own != "" && own != "." {
 			dirs = append(dirs, own)
 		}
