@@ -303,6 +303,31 @@ def via_identical(fn):
     return fn
 
 
+@via_identical
+@scenario
+def fixture_project_file_matches_the_accepted_schema(tmp):
+    """The project file this harness writes (project_yml) is one the engine accepts, and the file `.up` writes to
+    prove a retired section is refused differs from it in that key only. The engine decodes the file itself
+    (parseProjectFile); its Go test of this fixture shape runs here, so a change on either side fails at this
+    scenario instead of in the up of every scenario with the engine's own "project file: ..." words."""
+    path = '/dev/shm/pipeline/agents/p'
+    tree = project_yml('p', path)
+    keys = [line.split(':', 1)[0] for line in tree.splitlines() if ':' in line]
+    assert keys == ['version', 'project', 'path'], keys
+    assert 'path: %s\n' % path in tree, tree
+    print("PASS: the harness writes the project file the engine's keys name", flush=True)
+    for retired in ('landing', 'worktree', 'sandbox'):
+        # The file `.up` writes as "the retired section is refused" differs from the accepted one in that key only.
+        bad = project_yml('p', path).replace('path:', retired + ':', 1)
+        assert bad != tree and retired + ':' in bad, bad
+        print('PASS: the fixture differs from the retired-%s file in that key only' % retired, flush=True)
+    r = subprocess.run(['go', 'test', '-count=1', '-run', '^TestFixtureProjectFileIsAccepted$', './cmd/workspace'],
+                       cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
+                       env=dict(os.environ, GO111MODULE='on'))
+    assert r.returncode == 0, (r.stdout + r.stderr)[-800:]
+    print("PASS: TestFixtureProjectFileIsAccepted accepts it with the engine's own decoder", flush=True)
+
+
 def memory_max(limit):
     """A scenario whose daemons need more than the default MemoryMax raises it
     here, explicitly: the daemon's admission books every job's reservation
