@@ -1,7 +1,7 @@
 {
  "clean": false,
- "head": "e310deb725b79af191a312a33d0bebac6deb8048",
- "head_tree": "a31cc08eda9ff2dbedcf49d91471dbac4d4771b3",
+ "head": "25e05aba2e4d2c0c9c7664cd9b9e272c216dc4ef",
+ "head_tree": "7d5cd88bd5bda4953563cbe79ab28f7d53331ce7",
  "ignored_build": 1,
  "ignored_work": [
   "build/keep.local",
@@ -11,11 +11,11 @@
  "ignored_work_not_stored": [
   "sub/x.o"
  ],
- "index_tree": "712e0be90bed4a070605cf49e78d7b863d70ed6f",
+ "index_tree": "d0b33a97ecd17bafc947415393d725e6012575cf",
  "mode": "shadow",
  "modes": {
   "secret.txt": "0640"
  },
  "unchanged": false,
- "w_tree": "9483393d47366ac09f08a86d565b8c1c3ef38c8b"
+ "w_tree": "eb6f6470968958f0346cff9381f1ecb46673a5d1"
 }

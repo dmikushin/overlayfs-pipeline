@@ -245,6 +245,12 @@ func copyTree(t *testing.T, src, dst string) {
 // Returns the folder record and the published commit.
 func shadowFixture(t *testing.T, root string) (*folderRecord, string) {
 	t.Helper()
+	// The goldens are content-addressed: the fixture's file modes must not follow
+	// the caller's umask, or every tree id in testdata/shadow moves with it. The
+	// fixture writes 0644/0755 (writeOverlay), so the conventional 0022 keeps the
+	// tree the goldens were recorded with.
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
 	store := filepath.Join(root, "p", "folders", "f")
 	repo := filepath.Join(root, "p", "folders", "f.git")
 	canon := filepath.Join(root, "p", "canon.git")
@@ -452,7 +458,9 @@ func publishedTip(t *testing.T, r *folderRecord) string {
 	return p
 }
 
-// shadowRefState(t *testing.T, repo, id string) (string, []string, map[string]any) {
+// shadowRefState: the shadow ref's tree, its parents' trees and the record
+// (minus the timestamp) of a shadow repository.
+func shadowRefState(t *testing.T, repo, id string) (string, []string, map[string]any) {
 	t.Helper()
 	ref := shadowRefPrefix + id
 	commit := gitRun(t, repo, "rev-parse", "--verify", ref+"^{commit}")
