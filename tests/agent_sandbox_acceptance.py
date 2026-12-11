@@ -71,7 +71,7 @@ def unit_tests():
 
 # ------------------------------------------------------------------ live
 class Launcher:
-    def __init__(self, e, a):
+    def __init__(self, e):
         self.e = e
         self.pkg = os.path.join(e.bin, "pkg")
 
@@ -192,7 +192,6 @@ def main_tests(e, L):
     check("s6_relaunch_same_folder", r.returncode == 0 and r.stdout.strip() == "s6: agent commit" and n == len(ls),
           "rc=%d out=%r folders=%d->%d err=%r" % (r.returncode, r.stdout, len(ls), n, r.stderr[-300:]))
     # 3. What no sandbox may see; each exists on the host (else its absence would prove nothing).
-    f = [x for x in json.loads(e.bs("folder", "ls", "--json").stdout)["folders"] if x["id"] == "s6a"][0]
     store = os.path.join(e.svc, "backend", "folders", "s6a")
     paths = [RUN + "/control.sock", RUN, "/run/docker.sock", "/var/run/docker.sock", "/run/user", "/run/user/%d" % e.svc_uid,
              store, os.path.join(store, "upper"), os.path.join(e.svc, "backend"), "/dev/fuse", e.home, os.path.expanduser("~marcusmae")]
@@ -293,10 +292,10 @@ def main_tests(e, L):
     r = L.run("s6r", "true", ("--release",))
     ids = [x["id"] for x in json.loads(e.bs("folder", "ls", "--json").stdout)["folders"]]
     check("s6_release_flag", r.returncode == 0 and "s6r" not in ids, "rc=%d ids=%s err=%r" % (r.returncode, ids, r.stderr[-300:]))
-    s6b_tests(e, L, probe)
+    s6b_tests(e, L)
 
 
-def s6b_tests(e, L, probe):
+def s6b_tests(e, L):
     """Slice S6b: the service-side lease (the project file's sandbox: section is retired: workspace
     containers take their network from the native bubblewrap options)."""
     # 12. `up` again with a short lease idle time and an idle reap time the folders exceed at once
@@ -391,7 +390,7 @@ def main():
         e = fa.Env(a)
         e.setup()
         try:
-            L = Launcher(e, a)
+            L = Launcher(e)
             L.install()
             try:
                 main_tests(e, L)

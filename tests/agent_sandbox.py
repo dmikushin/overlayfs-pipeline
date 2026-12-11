@@ -224,7 +224,7 @@ class NetworkGate:
                 break
             data += chunk
             try:
-                info = json.loads(data)
+                json.loads(data)   # parses: the info object is complete
                 break
             except ValueError:
                 continue
