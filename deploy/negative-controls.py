@@ -16,7 +16,10 @@ from a test binary compiled before any scenario, so a compile (or vet) failure
 of `go test` can never be read as a failing test.
 
 Each mutant repository is a git repository with the fork submodule checked out
-at the recorded commit (install.sh needs it), like a developer checkout. A
+at the recorded commit (install.sh needs it), like a developer checkout: the
+submodule is cloned from this checkout's own submodule directory, or, when a
+git worktree left that empty, from the superproject's .git/modules/<fork> that
+every worktree shares. A
 scenario whose output carries a setup-failure signature (SETUP_SIGNATURES: a
 missing commit, binary, toolchain...) proves nothing about the mutated
 mechanism: the mutant is reported ERROR, never HOLDS, and the run stops (no
@@ -325,6 +328,24 @@ def build_step(cmd, cwd, env, log, what):
         return f'{what} of the mutated tree does not compile (log {log}): {compiler_lines(f.read())}'
 
 
+def fork_repository(src, fork):
+    """(the repository to clone the fork submodule from, None), or (None, why there is none and what fixes it).
+
+    A checkout has the submodule's repository in its own directory. A git worktree leaves that directory empty,
+    but the submodule's repository is the superproject's (.git/modules/<fork>), shared by every worktree, so a
+    worktree needs no second checkout. Neither present: the message names the fix."""
+    if (src / fork / '.git').exists():
+        return src / fork, None
+    common = Path(subprocess.run(['git', '-C', str(src), 'rev-parse', '--git-common-dir'],
+                                 capture_output=True, text=True, check=True).stdout.strip())
+    modules = (common if common.is_absolute() else src / common) / 'modules' / fork
+    if (modules / 'HEAD').exists():
+        return modules, None
+    return None, (f'{src}/{fork} is not a git repository and {modules} does not exist; the fork submodule was '
+                  f'never initialized here. Initialize it in a checkout of this repository '
+                  f'(git -C {src} submodule update --init {fork}) and run the mutants from that checkout')
+
+
 def run(name, work, src, binary_dir):
     file, old, new, scenarios = MUTANTS[name]
     if STOP.is_set():
@@ -339,8 +360,12 @@ def run(name, work, src, binary_dir):
     fork = 'third_party/fuse-overlayfs'
     recorded = subprocess.run(['git', '-C', src, 'ls-tree', 'HEAD', fork], capture_output=True, text=True, check=True).stdout.split()[2]
     fuse = Path(scratch_paths.scratch_root(src) / 'fuse-build' / f'fuse-overlayfs-{recorded[:12]}')
+    source, why = fork_repository(src, fork)
+    if source is None:                                # no repository to clone from: no mutant can be judged
+        STOP.set()
+        return name, 'ERROR', f'setup: {why}'
     subprocess.run(['rm', '-rf', tree / fork], check=True)
-    subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', src / fork, tree / fork], check=True)
+    subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', source, tree / fork], check=True)
     subprocess.run(['git', '-C', tree / fork, 'checkout', '-q', '--detach', recorded], check=True)
     path = tree / GO_DIR / file if file.endswith('.go') else tree / file
     if not path.is_file():
