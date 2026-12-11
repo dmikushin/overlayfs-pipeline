@@ -1508,6 +1508,21 @@ func controlPath() string {
 	return defaultControl
 }
 
+// dialControl is controlPath for a connection. A test build of the user's program refuses the
+// live service's default socket: tests and agents run `workspace`, and a forgotten
+// BUILD_SNAPSHOTTER_CONTROL sent their calls to the live service twice on 2026-12-11. The
+// daemon's own program (a test build of it is what the harness starts, and it dials the socket
+// of the instance it serves) and a release keep the default.
+func dialControl() (string, error) {
+	if path := os.Getenv(controlEnv); path != "" {
+		return path, nil
+	}
+	if testHooksBuilt && program == ProgramWorkspace {
+		return "", usageError{fmt.Errorf("a test build refuses the live service's default control socket %s: set $%s to the instance you mean", defaultControl, controlEnv)}
+	}
+	return defaultControl, nil
+}
+
 // call sends one request with the given descriptors and returns the relayed
 // exit status. Cancelling ctx closes the connection, which the daemon treats
 // as a hangup.
@@ -1523,7 +1538,10 @@ func callRequest(ctx context.Context, request controlRequest, stdin, stdout, std
 // callRequestReply is callRequest returning the daemon's whole reply.
 func callRequestReply(ctx context.Context, request controlRequest, stdin, stdout, stderr *os.File, extra ...*os.File) (controlReply, error) {
 	argv := request.Argv
-	path := controlPath()
+	path, err := dialControl()
+	if err != nil {
+		return controlReply{}, err
+	}
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return controlReply{}, fmt.Errorf("client: connect to the pipeline daemon at %s (set $%s, or pass -config to run locally): %w", path, controlEnv, err)
