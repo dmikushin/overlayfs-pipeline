@@ -133,7 +133,7 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | Key | Default | Effect |
 |---|---|---|
 | `version` | none, required | `1`. |
-| `project` | none, required | The project name, `[a-z0-9][a-z0-9-]*`. |
+| `project` | none, required | The project name, `[a-z0-9][a-z0-9-]{0,63}` (at most 64 characters). |
 | `path` | none, required for folders | Absolute workspace mount path inside the sandbox, below an allowed `project_paths` prefix. |
 | `folder` | absent: folders take the defaults of the `folder:` section below | Bounds the project's agent folders (`max_upper_bytes`, `trash_max_bytes`, `build_dirs`, `ignored_work`, ...; see "Agent folders"). |
 | `restart` | absent: `unless-stopped` | `unless-stopped`: after a store loss the daemon restores a project that is up; `no`: it does not. |
@@ -153,7 +153,7 @@ Project file `overlayfs-pipeline.yml` (in the project's repository; strict: unkn
 
 ```yaml
 version: 1
-project: example                    # [a-z0-9][a-z0-9-]*
+project: example                    # [a-z0-9][a-z0-9-]{0,63}
 path: /dev/shm/example/workspace     # absolute, below a configured project_paths prefix
 restart: unless-stopped             # optional: unless-stopped (default) | no (R7 restart policy)
 folder:                             # optional; agent folders (folder.go)

@@ -49,7 +49,16 @@ import (
 // generation keeps serving until the new one is committed.
 const publishedRef = "refs/heads/published"
 
-var projectName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+// projectName: a project's name is a directory and file name (projects/<name>.json,
+// <name>.git, its lock files) and is quoted in refusals, so it is bounded:
+// maxProjectName characters of a-z, 0-9 and '-', not starting with '-'. The
+// request schemas (daemon.go) and the project file share this one pattern.
+const maxProjectName = 64
+
+var projectName = regexp.MustCompile(fmt.Sprintf(`^[a-z0-9][a-z0-9-]{0,%d}$`, maxProjectName-1))
+
+// projectNameRule states projectName for a refusal.
+var projectNameRule = fmt.Sprintf("%s (a-z, 0-9 and '-', at most %d characters)", projectName, maxProjectName)
 
 type projectFile struct {
 	Version int    `yaml:"version"`
@@ -129,6 +138,68 @@ func (p *project) folderBuildPaths() []string {
 	return out
 }
 
+// maxProblems and problemsBudget bound the list of problems a refusal
+// carries: problems are listed until maxProblems are listed or the next one
+// would take the list past problemsBudget bytes as the JSON of a reply (each
+// '<' of a quoted value is six bytes there), whichever comes first; the
+// first is always listed, then how many more there are. The problems come
+// from the client's file, so their number and size must not set the size of
+// the refusal: with the prefix and the reply's own fields it stays under 1 KiB.
+const (
+	maxProblems    = 10
+	problemsBudget = 900
+)
+
+func joinProblems(problems []string) string {
+	var b strings.Builder
+	size, listed := 0, 0
+	for _, p := range problems {
+		cost := jsonSize(p)
+		if listed > 0 {
+			cost += len("; ")
+		}
+		if listed == maxProblems || listed > 0 && size+cost > problemsBudget {
+			break
+		}
+		if listed > 0 {
+			b.WriteString("; ")
+		} else if cost > problemsBudget {
+			// One problem may quote several clipped values (a path, a
+			// root, a pattern): the first is listed cut to the budget.
+			p = cutJSON(p, problemsBudget-len("...(cut)")) + "...(cut)"
+			cost = jsonSize(p)
+		}
+		b.WriteString(p)
+		size += cost
+		listed++
+	}
+	if rest := len(problems) - listed; rest > 0 {
+		fmt.Fprintf(&b, "; and %d more", rest)
+	}
+	return b.String()
+}
+
+// cutJSON returns the longest prefix of s, cut on a rune boundary, whose
+// jsonSize is at most n.
+func cutJSON(s string, n int) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	size := 0
+	for i, r := range s {
+		size += jsonSize(string(r))
+		if size > n {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+// jsonSize: the bytes S takes inside a JSON string (json.Marshal escapes
+// '<', '>' and '&' as well as quotes, backslashes and controls).
+func jsonSize(s string) int {
+	data, _ := json.Marshal(s)
+	return len(data) - 2
+}
+
 // pathProblems checks the directory a project file names (its path): under an allowed prefix, and never over or around the pipeline's
 // own directories.
 func pathProblems(cfg *Config, key, dir string) []string {
@@ -175,7 +246,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		problems = append(problems, fmt.Sprintf("restart must be no or unless-stopped, got %q", clipClient(file.Restart)))
 	}
 	if !projectName.MatchString(file.Project) {
-		problems = append(problems, fmt.Sprintf("project %q must match %s", clipClient(file.Project), projectName))
+		problems = append(problems, fmt.Sprintf("project %q must match %s", clipClient(file.Project), projectNameRule))
 	}
 	for _, prefix := range reservedPrefixes {
 		if strings.HasPrefix(file.Project, prefix) {
@@ -207,7 +278,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		}
 	}
 	if len(problems) != 0 {
-		return nil, usageError{fmt.Errorf("project file: %s", strings.Join(problems, "; "))}
+		return nil, usageError{fmt.Errorf("project file: %s", joinProblems(problems))}
 	}
 	return &file, nil
 }
@@ -257,7 +328,7 @@ func loadProject(cfg *Config, name string) (*project, error) {
 		return nil, err
 	}
 	if !projectName.MatchString(name) {
-		return nil, usageError{fmt.Errorf("project name %q must match %s", name, projectName)}
+		return nil, usageError{fmt.Errorf("project name %q must match %s", clipClient(name), projectNameRule)}
 	}
 	p := &project{name: name, repo: filepath.Join(dir, name+".git"), cfg: cfg}
 	data, err := os.ReadFile(p.recordPath())

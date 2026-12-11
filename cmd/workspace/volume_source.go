@@ -838,17 +838,17 @@ func claim(cfg *Config, spec *projectFile) error {
 			for _, their := range theirs {
 				if pattern, root, ok := parseWorktreeClaim(their); ok {
 					if worktreeConflicts(dir, pattern, root) {
-						problems = append(problems, fmt.Sprintf("%s collides with the worktree root %s (pattern %s) of project %s", dir, root, pattern, other))
+						problems = append(problems, fmt.Sprintf("%s collides with the worktree root %s of project %s (pattern %s)", clipClient(dir), clipClient(root), clipClient(other), clipClient(pattern)))
 					}
 				} else if overlaps(dir, their) {
-					problems = append(problems, fmt.Sprintf("%s overlaps %s, claimed by project %s", dir, their, other))
+					problems = append(problems, fmt.Sprintf("%s overlaps %s, claimed by project %s", clipClient(dir), clipClient(their), clipClient(other)))
 				}
 			}
 		}
 	}
 	testPause("claim-checked")
 	if len(problems) != 0 {
-		return usageError{fmt.Errorf("up: %s", strings.Join(problems, "; "))}
+		return usageError{fmt.Errorf("up: %s", joinProblems(problems))}
 	}
 	data, err := json.Marshal(mine)
 	if err != nil {

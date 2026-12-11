@@ -60,7 +60,7 @@ import time
 
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")   # container names (a unit name part)
-VOLUME = re.compile(r"^[a-z0-9][a-z0-9-]*$")      # volume names = project names (project.go projectName)
+VOLUME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")  # volume names = project names (project.go projectName)
 UNIT_PREFIX = "overlayfs-workspace-"
 
 
