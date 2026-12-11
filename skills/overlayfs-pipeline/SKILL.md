@@ -1,78 +1,106 @@
 ---
 name: overlayfs-pipeline
-description: Develop and operate OverlayFS workspaces for Git projects, including workspace containers over named git bases, workspace lifecycle, snapshot and layer retention, worktree import, and incident recovery.
+description: Develop and operate the overlayfs-pipeline workspace service: two programs (workspaced, workspace), git bases with private per-container layers, named caches, agent folders and their leases, snapshot maintenance, releases and store loss.
 ---
 
 # OverlayFS pipeline
 
-`build-snapshotter daemon` supplies copy-on-write workspaces for projects declared by `overlayfs-pipeline.yml`. The `workspace` program starts native bubblewrap containers whose named git bases are those projects, each attachment a private folder. Git runs the project's own commit hooks; the service neither verifies nor publishes Git commits.
+Two programs, one build. `workspaced` is the daemon and the service's own commands, run as the service user;
+`workspace` is the user program: it starts containers as the caller and sends the operator's queries to the
+daemon's control socket. A *base* is a read-only versioned tree the service checks out of a Git repository
+(kind `git`); a container attaches bases and caches as named targets, each git attachment a private writable
+layer of its own. A `cache` is a Unix socket of a cache service the operator runs. Git owns commits, hooks,
+remotes and publication; the service neither runs project builds nor judges commits, and nothing in it is
+specific to one project.
 
-`README.md` at the repository root is the overview (architecture, install, quick start, threat model); this document is the operational reference. Before changing lifecycle or publication, read the commit history of the code you change (`git log -S`). Separate independently reproduced defects from hypotheses and record evidence against the exact revision.
+Coming, not in this release: an `overlay` base — a writable layer over any directory rather than a Git
+checkout — with its own create/update commands and store-loss re-seed.
 
-- Run project builds and ordinary Git commands inside the workspace. Preserve active leases and their ancestry; remove unneeded snapshots through the snapshotter API, leaf first. Do not delete backend directories or active workspace state directly.
-- Use a disposable backend, socket, and Git fixture for tests. Never aim a test at a live service.
-- For lifecycle changes, reproduce the failure first. Test normal operation, interruption, low space, and recovery; verify shared source layers are reused and retained storage stays bounded. Report component, operation, cause, and tested outcome. Keep an audit trail with job, snapshot, and Git identifiers.
-- The coordinator owns live deployment and any changes to shared refs. Do not restart workers, migrate live storage, or push without authorization.
+`README.md` at the repository root is the overview; this document is the operational reference. Read the
+commit history of the code you change (`git log -S`) before changing lifecycle or storage behaviour, and
+record evidence against the exact revision.
 
 ## Build and test
 
 ```sh
-GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter ./cmd/workspace   # OUT: any directory outside the checkout; test build for integration_test.py; install.sh builds the release without hooks
-GO111MODULE=on go test -count=1 ./...                                                                # unit: mountinfo, dqblk, config nesting, lease retry
-python3 integration_test.py OUT/build-snapshotter                     # every scenario: project, folder and review_* service-review regressions; the ones that mount or suspend a filesystem (SmallFS's tmpfs, the OOM units, the dstate devices) need passwordless sudo
-python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
-python3 integration_test.py BINARY -k compose_path_only                # workspace-only registration
-python3 integration_test.py BINARY -k repo_layout                       # repository layout, README sections, deny-list in documents
-python3 integration_test.py BINARY -k engine_has_no_project_identifiers # deny-list over engine sources and documents
-deploy/selftest-isolation.sh --negative                                 # real disposable system user (sudo): kernel-permission checks + their negative controls
-deploy/negative-controls.py MUTDIR [NAME...]                                    # one mutant per protection; its scenario must fail
+GO111MODULE=on go build -tags testhooks -o OUT/ ./cmd/workspaced ./cmd/workspace   # OUT outside the checkout; test build for integration_test.py
+GO111MODULE=on go build -o OUT/ ./cmd/workspaced ./cmd/workspace                  # release builds (no hooks)
+GO111MODULE=on go test -count=1 ./...                                             # unit tests (internal/engine)
+python3 integration_test.py OUT/workspaced                                        # every scenario; the ones that mount or suspend a filesystem need passwordless sudo
+python3 integration_test.py OUT/workspaced -k NAME                                # one scenario
+python3 integration_test.py OUT/workspaced -k engine_has_no_project_identifiers   # deny-list over engine sources and documents
+deploy/selftest-isolation.sh --negative             # real disposable system user (sudo): kernel-permission proof and its negative controls
+deploy/negative-controls.py MUTDIR [NAME...]        # one mutant per protection; its scenario must fail
 ```
 
-The folder scenarios need the fork's fuse-overlayfs (`$WT_TEST_FUSE`; the default, the build for the submodule commit HEAD records, is `SCRATCH/fuse-build/fuse-overlayfs-<commit>` (`tests/scratch_paths.py`, where SCRATCH is `$OVERLAYFS_PIPELINE_SCRATCH`, default `CHECKOUT/.scratch`; `python3 tests/scratch_paths.py` prints the defaults); built by `deploy/build-fuse-overlayfs.sh SCRATCH/fuse-build`; `tests/fuse_overlayfs_regress.py BINARY` must pass 24/24) and the `tests/` scripts that need the old-style fixture bring their own. Each scenario runs its own `serve` in a private `/dev/shm/bs-*` directory (real files, no symlinks) and removes it; `quota_reading` additionally uses a temporary directory under `$BS_DISK_TMP` (default SCRATCH) to check a filesystem without quota accounting. The maintenance scripts (`deploy/selftest-isolation.sh`, `deploy/negative-controls.py`) take their host paths from SCRATCH too; `cmd/workspace/host_paths_test.go` refuses a host's home directory in the code of tracked files. `--containerd` adds the proxy-plugin check; containerd usually cannot start as an unprivileged user, so it is skipped by default. Every safety mechanism needs a negative control: remove the mechanism and show the matching scenario fails.
+`tests/scratch_paths.py` prints the host paths the suites use (`$OVERLAYFS_PIPELINE_SCRATCH`, else
+`CHECKOUT/.scratch`). The folder scenarios need the fuse-overlayfs fork (`deploy/build-fuse-overlayfs.sh
+SCRATCH/fuse-build`; `tests/fuse_overlayfs_regress.py` must pass 24/24) and the legacy fixture
+`tests/legacy_wt.py`. Every safety mechanism needs a negative control: remove the mechanism and show the
+matching scenario fails.
+
+## The two programs
+
+`workspaced` runs as the service user (`cmd/workspaced`): `daemon`, `init`, `serve` (the plugin without the
+control socket), `sweep -apply`, `remove`, `archive`, `restore`, `pin`, `pause`, `resume`, `generation`,
+`check-state`, `check-quota-mount`, `handover`, `journal-points`, and the hidden helpers it re-executes itself
+(`mount-worker`, `mount-worker-wait`, `fork-mount-helper`, `build-exec-gate`, `request-supervisor`, `fs-read`,
+`audit-append`, `folder-mount`, `folder-job`, `restore-runtime`).
+
+`workspace` runs as the caller (`cmd/workspace`; it refuses root and setuid): `up`, `down`, `rm`, `logs`, `ps`,
+`git create|ls|rm`, `cache create|rm`, `agent`, and the queries it sends through the control socket (`status`,
+`explain`, `service-logs`, `config`, `list`, `head`, `folder`, the `sweep` plan), plus the hidden
+`run-container` its container units run.
+
+The control socket: `$BUILD_SNAPSHOTTER_CONTROL` (default `/run/overlayfs-pipeline/control.sock`, 0660). A
+request is one line `{"argv": [...]}` (at most 64 KiB and 5 descriptors, within `request_timeout_seconds`;
+replies within the same deadline) with stdin, stdout, stderr and any pack descriptors passed by SCM_RIGHTS.
+Every request is a typed operation checked field by field (`requestSchemas`: allowed flags with value
+patterns, required flags, descriptor counts, positionals); the rest is refused with exit 2. `sweep -apply`
+and `-everything`, `remove`, `archive`, `restore`, `pin`, `pause`, `resume`, `generation` and `down -purge`
+are operator-only: run them as the service user with `-config`.
+
+Exit status: 0 ok, 1 failure, 2 usage or configuration, 75 refused for now (paused, low space, lock timeout);
+a failing command keeps its own status. Every process logs to stderr (text) and, with `log_file`, to a
+size-rotated JSON audit log whose records carry `component`, `op`, `request` (one id per client request,
+shared by all its processes), `invocation`, `pid`, and the base or snapshot where relevant.
+
+**No operator authentication, by design.** Owner and agents run under one uid, so no check the engine could
+make (group membership, process ancestry, a second credential, out-of-band confirmation) separates them:
+every candidate is bypassable by the same uid. The engine's job is to make mistakes harmless, not to tell who
+made them: `up` is idempotent, `down` deletes nothing, destructive actions are bounded, and every request is
+audited with pid, uid and cmdline.
 
 ## Configuration
 
-The binary has no built-in paths. Every command reads the JSON config named by `-config` or `$BUILD_SNAPSHOTTER_CONFIG`; unknown fields and invalid values are rejected. `init` writes one (never overwrites, creates private directories, requires an empty view):
+The config file is the operator's: `workspaced init` writes it (`deploy/provision.sh` runs it) and
+`workspaced daemon -config FILE` reads it. Every command reads the JSON named by `-config` or
+`$BUILD_SNAPSHOTTER_CONFIG`; unknown keys and invalid values are errors. `init` never overwrites, creates the
+private directories and requires an empty view.
 
 ```sh
-build-snapshotter init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -state STATE -view VIEW \
+workspaced init -config CFG -root BACKEND -socket RUNDIR/plugin.sock -state STATE -view VIEW \
   [-log-file LOG] [-min-free-bytes N] [-max-backend-bytes N] [-user-quota auto|required|off] \
   [-checkpoint-depth 24] [-maintenance-every 8] [-maintenance-min-interval 60] \
   [-lock-timeout 600] [-publication-wait 3600] [-cleanup-timeout 30] [-log-max-bytes N] [-log-keep N] [-protect NAME]... \
   [-projects DIR] [-project-path PREFIX]... [-control SOCKET]
 ```
 
-`root`, `state`, `view` and `projects` (canonical repositories and project records for `daemon`) must be disjoint, and `socket`, `log_file` and `control` must lie outside all of them. A project's workspace path is checked against all of these (`pipelineDirs`).
-
-`user_quota=auto` reads the caller's quota with `quotactl_fd(2)` on the backend filesystem when its mount has a quota option (per-mount or super options), `required` always reads it; both fail closed if the read fails or is meaningless. The effective limit is the smaller non-zero of the soft and hard block limits. A reply with no limit and no accounted space is treated as meaningless, not unlimited: bcachefs without quota answers success with an all-zero dqblk (measured). `max_backend_bytes` caps the snapshotter's own usage accounting (0 disables it); it scans active uppers on every admission, measured at about 0.85 s for an active build holding 200,000 files (4 µs per file), so keep it off on hosts whose quota already bounds the backend.
-
-## Commands
-
-| Command | Purpose |
-|---|---|
-| `serve` | Upstream containerd OverlayFS snapshotter over gRPC. One server per socket (lock file); a stale socket left by a killed server is replaced. Reclaims orphaned backend directories at start. Refuses to start when `metadata.db` is missing or empty while `snapshots/` holds directories: an empty store reuses ids from 1, and the first Prepare collides with directory 1 and its failure path deletes it (measured). |
-| `run -commit NAME [-generation G] [-protect R]... -- cmd` | (internal) What `up` and the store-loss restore run to materialize a git's source checkout as the committed snapshot NAME. Validation (missing parent, existing name: exit 1/2 without counting or sweeping), admission, then the command in a private namespace at `view`; on exit 0 the result is committed as NAME, otherwise discarded. |
-| `status [-json]` | Head, pause flag, counter, last sweep, record counts, backend directories, held leases, space and quota. |
-| `list [-usage]`, `head` | Inventory; published generation. |
-| `sweep [-apply] [-everything] [ROOT...]` | Plan (default) or reclaim everything not reachable from head, config `protect`, the given roots, or a held lease. Refuses an empty root set unless `-everything`. |
-| `remove [-apply] NAME` | Delete one committed leaf that is not a root and not leased. Dry run by default. |
-| `archive -o FILE NAME` / `restore -i FILE [-head [-expect OLD]] NAME` | Tar of the merged view (sha256 printed); restore into a new snapshot, optionally publishing it as head by CAS (`-expect OLD`). Both check space first (archive: on the backend's filesystem the full admission check, elsewhere free space for the chain's stored usage). |
-| `pin NAME -- cmd` | Keep NAME (existing or not yet committed) from sweep/remove while cmd runs. |
-| `pause -reason TEXT` / `resume` | Operator stop for admissions; maintenance still works. |
-| `check-quota-mount PATH` | The B9 precondition `provision.sh` and the unit's `ExecStartPre` run: exit 0 when the filesystem holding PATH is mounted with `usrquota`; otherwise exit 1 printing the `/etc/fstab` line with `usrquota` added (without it `setquota` fails and every build would be refused with 75). |
-| (snapshot jobs) | The mount worker uses util-linux `nsenter` on the host. Workspace containers are separate: the engine binary run as `workspace` starts them as the caller. |
-| `daemon` | The service (below): runs `serve` in process, serves clients on the config's `control` socket, and runs client requests as itself. |
-| `up [-f FILE] [--source REPO]` | Register or update a workspace project. The client sends its configuration and, with `--source`, the Git objects for the source checkout's HEAD. For an existing project, `up --source` accepts only a fast-forward of the service's source ref. The service prepares a source-only snapshot; it does not run project build commands or commit hooks. |
-| `down -project P` / `down -project P -purge` | Stop the project; `up` brings it back. The operator-only `-purge` removes the project's stored data and refuses while the project still has folders. |
-| `ps`, `config [PROJECT]`, `logs [PROJECT]` | One line per project (state, epoch, published OID, generation); the stored file; the project's last 200 audit records. |
-| `explain [-full-argv] REQUEST\|COMMIT`, `logs [-full-argv] REQUEST` | What happened to one request (who, when, command, phase, outcome, cause, snapshot; a client that left: `client_gone`), or one line per request that carried a commit; every audit record of one request plus its transcript (what its client was shown on stderr; for an `exec` request in an audit log of a previous release, the command's own output went to the client and was not retained), uncapped. Command lines show only command, project and argument count; `-full-argv` shows them (each argument cut at 200 bytes on a UTF-8 boundary) and is itself recorded (`event=full_argv`). The group-readable audit log (0640) holds a command line only as `{command, project, args: count, commits, ref}`; the full list is in `<log>-argv.jsonl` next to it (0600, the service's only, same rotation), which `-full-argv` reads. The engine does not echo arguments; as defense in depth, for an `exec` request recorded by a previous release (no client can send `exec` now), every positional argument of 4 bytes or more that is not a flag and not the project's name is replaced by `<arg#N>` in the free-text fields of decoded records (`msg`, `error`, `line`, ...) and in non-engine lines of the transcript; the engine's own fields (component, op, project, snapshot) are never rewritten (1-3 byte arguments are kept, they would mangle every line). Engine messages quote a client string only up to 64 bytes. **argv is not a place for secrets**: it is visible in the process list to every uid on the host, and the engine cannot scrub a secret that a build tool prints itself; pass secrets in a file. History at the config's `previous_log_file` (set by provision.sh when it moved the log out of `private/`) is read too. Every request prints `build-snapshotter: request ID` first, and every refusal carries the ID. |
-| `folder create --project P [--name N] [--base REV]`, `folder ls --json`, `folder release ID`, `folder status\|rechain\|lease\|unlease ID` | Create, adopt, list, release and maintain agent folders (the private per-container layers). `workspace up` creates or reattaches the folders of a container. A live lease prevents release. |
-| `project -project P` | Print the canonical repository and the published ref (for clients that fetch it). |
-| `generation -project P` | (operator) The project's generation: the snapshot of the nearest first-parent ancestor of the published line with one in the current epoch. Sweeps and `remove` protect it for every project that is up. |
+`root`, `state`, `view` and `projects` must be disjoint, and `socket`, `log_file` and `control` must lie
+outside all of them; a base's path is checked against all of these. `user_quota=auto` reads the caller's quota
+with `quotactl_fd(2)` on the backend's filesystem when its mount has a quota option, `required` always reads
+it; both fail closed if the read fails or means nothing (bcachefs without quota answers with an all-zero
+quota block, measured).
 
 ### Settings reference
 
-Every key below is one this code reads: 39 in the daemon's config, 5 in the project file. The keys of retired mechanisms (publication_queue_max, speculation_depth, max_attempts, module_pin_retention_seconds, worktree_reap_interval_seconds, worktree_layers) are no longer accepted: a config carrying one is refused naming the key, so an older config must have them removed before this release starts. `TestSettingsAreDocumented` (unit_test.go) fails when a key the code declares is missing here, has no default, or is listed under another source's section. "Default" is what `init` writes or what the code substitutes when the key is absent or zero, as the code reads it.
+Every key below is one this code reads: 39 in the daemon's config, 5 in the project file. The keys of retired
+mechanisms (`publication_queue_max`, `speculation_depth`, `max_attempts`, `module_pin_retention_seconds`,
+`worktree_reap_interval_seconds`, `worktree_layers`) are not accepted: a config carrying one is refused
+naming the key. `TestSettingsAreDocumented` (`internal/engine/unit_test.go`) fails when a key the code
+declares is missing here, has no default, or is listed under another source's section. "Default" is what
+`init` writes or what the code substitutes when the key is absent or zero.
+
 
 #### Daemon config keys
 
@@ -132,65 +160,160 @@ The JSON config file (config.go `Config`, strict: an unknown key is an error). `
 | `folder` | absent: folders take the defaults of the `folder:` section below | Bounds the project's agent folders (`max_upper_bytes`, `trash_max_bytes`, `build_dirs`, `ignored_work`, ...; see "Agent folders"). |
 | `restart` | absent: `unless-stopped` | `unless-stopped`: after a store loss the daemon restores a project that is up; `no`: it does not. |
 
+## `git` — a checkout, imported by the service
 
-Exit status: 0 ok, 1 failure, 2 usage/config, 75 refused for now (paused, low space, lock timeout); a failing build keeps its own status. Logs go to stderr (text) and, with `log_file`, to a size-rotated JSON audit log; every record carries `component`, `op`, `request` (the daemon's one id for the client request; all its processes share it), `invocation`, `pid`, and snapshot or build names where relevant.
+`workspace git create [--git-root DIR] NAME DIRECTORY` imports the HEAD of DIRECTORY: the client packs the
+objects and the service makes the canonical repository `<projects>/<name>.git`, with the imported commit as
+`refs/heads/published`, and checks the tree out at `<git root>/NAME` (root: `--git-root` or
+`$WORKSPACE_GIT_ROOT`, a directory under `project_paths`). `workspace git ls` lists the bases with the
+caller's attachments to each; `workspace git rm NAME` removes one that none of the caller's containers
+attaches (`down -project NAME -purge` on the daemon), and names the attaching folders and containers when it
+refuses.
 
-## System service (`daemon`)
+- **Submodules.** `git create` sends the submodule packs too; the service keeps a bare mirror per submodule
+  path under `<projects>/<name>.modules/<path>.git`, pins each received commit at `refs/pipeline/<oid>`, and
+  checks the tree out from those mirrors (no network, no URL from `.gitmodules`). `down -purge` removes the
+  mirrors. A commit whose submodule commits are not all in the mirrors is refused.
+- **Versions and generations.** The published commit is the version. A snapshot is named
+  `<name>.<epoch>.git-<oid>`, and a folder's base is the nearest generation of its commit (first-parent
+  walk); sweeps and `remove` protect a base's generation for every base that is up.
+- **Restart.** After a store loss the daemon re-seeds a base that is up (and only that) from its canonical
+  repository; `restart: no` in the base's file opts out. `down` is never brought back.
 
-The pipeline runs as its own system user (`overlayfs-pipeline`, unit `overlayfs-pipeline.service`, like dockerd). Clients are the members of its group: the CLI without `-config`/`$BUILD_SNAPSHOTTER_CONFIG` sends `up down ps config logs explain project status list head sweep folder` to `$BUILD_SNAPSHOTTER_CONTROL` (`up --source` and `folder -op create -base` first prepare their object and submodule packs completely in unlinked temporary files, so the daemon's idle deadline measures only the transfer) (default `/run/overlayfs-pipeline/control.sock`, 0660). A request is one line `{"argv": [...]}` (at most 64 KiB and 5 descriptors in total, the control buffer is exactly that size and a truncated control message is refused (its descriptors are closed), within `request_timeout_seconds`; replies are written within the same deadline) with the client's stdin, stdout, stderr (and for `up` and `folder` the packs they send) passed by SCM_RIGHTS. Every request is a typed operation checked field by field (`daemon.go` `requestSchemas`): allowed flags with value patterns, required flags, the allowed descriptor counts, and positionals (`sweep`: plan only). Everything else is refused with exit 2; the rest is for operators: `sudo -u overlayfs-pipeline build-snapshotter CMD -config /var/lib/overlayfs-pipeline/config.json ...` (`serve init run pin restore remove archive pause resume generation handover`, `down -purge`, `sweep -apply`/`-everything`). The daemon runs `build-snapshotter request-supervisor CLEANUP EXTRA build-snapshotter ARGV[0] -config C ARGV[1:]` as itself; the supervisor runs itself again as the init of a new PID namespace (in a user namespace mapping the service's uid and gid to themselves; parent-death SIGKILL from the outer supervisor), and that init starts the command, so when the command ends, or either supervisor is killed, the kernel ends every process of the request, setsid'd, daemonized or fast-forking ones too. The daemon's reaper removes every managed transient snapshot (build-, ckpt-, arch-, rest-) whose lease is free: at start, after every request (triggered, never awaited by the handler; pending triggers coalesce into one run) and every `reap_interval_seconds`. Measured: one run over 3000 snapshots takes 16-21 ms. On a client hang-up (SIGTERM from the daemon) the command gets SIGTERM (the existing cancellation chain: run and pin remove their active snapshot) and SIGKILL after `cleanup_timeout_seconds`; its status is relayed as `{"exit": N}`. At most `max_clients` connections are served (more get exit 75 "busy"); a stop closes every connection; accept errors (EMFILE) back off instead of stopping the daemon. The audit log records peer uid, pid and cmdline of every request (`client request started`; the cmdline redacted like argv, in full only in the argv file).
+## `cache` — a socket of an operator-run service
 
-**No operator authentication, by design.** Owner and agents run under one uid, so nothing the engine could check (group membership, process ancestry, a second credential file, out-of-band confirmation) separates them: every candidate is bypassable by the same uid. With one uid a malicious agent can do anything the owner can. The engine's job is therefore to make mistakes harmless, not to tell who made them: `up` is idempotent, `down` deletes nothing, destructive actions are bounded by R3 alone, and every request is audited with pid, uid and cmdline.
+`workspace cache create NAME SOCKET` records the operator's statement that every container naming the socket
+may use it; `workspace cache rm NAME` forgets the name. A cache is not a base: nothing is copied. A
+registered socket that is no longer the same inode, a path that is not a socket, and the service's own
+control socket (under any alias: symlink, `..`, hard link, bind) are refused. Every container naming one
+cache reaches the same service, so one container's results serve the others — and one container can poison
+them; the cache service's own access control is the only limit.
 
-Kernel permissions, not conventions: the store (`/dev/shm/overlayfs-pipeline`, 0700), the private state and plugin socket (`/var/lib/overlayfs-pipeline/private`, 0700), the audit log and request transcripts (`/var/lib/overlayfs-pipeline/log`, 0750, files 0640: the group reads them; `status` prints `audit_log`) and the canonical repositories (`/var/lib/overlayfs-pipeline/projects/<p>.git`, group-readable, `core.sharedRepository=0640`, holding the project's locks) belong to the service; `/var/lib/overlayfs-pipeline` is `root:overlayfs-pipeline 0750` and the config (`/var/lib/overlayfs-pipeline/config.json`) `root:overlayfs-pipeline 0640`, so the service can neither change nor rename over it; `projects/` is the service's (`up` stores `<p>.json` and creates `<p>.git` there). A build path is an empty 0700 mount point: trees live only in snapshots. A build command (project code, running as the service) cannot reach the store either: the mount worker covers `root`, `state`, the plugin socket's directory, the audit log's directory and the daemon's control socket directory with an empty read-only tmpfs after mounting the snapshot, binds `projects` read-only, mounts a `/proc` of the build's PID namespace, and runs the build in a further user and mount namespace, so those mounts are locked (umount, `umount -l`, `mount --move` and a read-write remount fail) and `/proc/PID/{root,cwd,fd}` of service processes are out of reach. The service has its own usrquota on /dev/shm, which admission reads. Clients read the canonical repository with `-c safe.directory=<repo>` (git refuses another user's repository otherwise; measured).
+## Containers
 
-Project file `overlayfs-pipeline.yml` (in the project's repository; strict: unknown keys are errors):
+A document defines one container. Workspace consumes only `gits` and `caches`; every other field goes to the
+native bubblewrap configuration API unchanged, and nothing here is a copy of the bwrap option list. The
+document is validated by `bwrap --check` before anything is reserved; a native field error is bwrap's, a
+missing base is Workspace's. `up --bwrap BIN` (or `$BWRAP_BIN`) chooses the bubblewrap binary; the default is
+the release's `bin/bwrap`, a build that has `--check` and ships in every release.
 
 ```yaml
-version: 1
-project: example                    # [a-z0-9][a-z0-9-]{0,63}
-path: /dev/shm/example/workspace     # absolute, below a configured project_paths prefix
-restart: unless-stopped             # optional: unless-stopped (default) | no (R7 restart policy)
-folder:                             # optional; agent folders (folder.go)
-  lease_idle_seconds: 300           # optional: a folder lease not renewed that long is free (default 300; 0: only when its holder exits)
+from: host
+gits:
+  - {name: src, target: /work/src}
+caches:
+  - {name: cc, target: /run/cache/redis.sock}
+options:
+  - {ro-bind: [/usr, /usr]}
+  - {symlink: [usr/bin, /bin]}
+  - {symlink: [usr/lib, /lib]}
+  - {symlink: [usr/lib, /lib64]}
+  - {proc: [/proc]}
+  - {dev: [/dev]}
+command: [/bin/sh, -c, 'cd /work/src && git status --short && exec sleep infinity']
 ```
 
-A key not listed above is an error: a workspace container takes its network and `/tmp` from its native bubblewrap options.
+- **One layer per attachment.** An attachment is a folder: a private upper over the base's snapshot, owned
+  by the caller, id `w` + the first 20 hex of sha256(uid, container, attachment). Kept by `down`, reattached
+  by the next `up` of the same name; two containers never share a writable layer, and a retained container's
+  attachment set cannot change.
+- **`up`, `down`, `rm`.** `up` validates the document, takes `NAME.lock`, refuses a second running instance,
+  writes the record (`$XDG_STATE_HOME/overlayfs-pipeline/workspaces/NAME.json`), creates missing folders,
+  starts unit `overlayfs-workspace-NAME.service` in the caller's systemd user manager (`systemd-run --user`),
+  leases every folder on the unit's main pid, then releases `run-container`, which renews the leases, checks
+  it holds them, binds and spawns, and reports ready. Any failure before that: the unit is stopped and waited
+  for, the leases dropped, the folders this attempt created released, the record restored. `run-container`
+  gives up when `up` dies before releasing it. `down` stops the unit, waits until it is inactive, then drops
+  any lease left. `rm NAME [--discard]` removes a stopped container's record and folders and never its bases;
+  a folder whose last shadow does not prove it clean (clean index and working tree, no Git or ignored work)
+  is refused unless `--discard` is given.
+- **`logs`, `ps`.** `logs NAME` prints the container's own stdout, stderr and exit result from the file its
+  unit appends to (`<runtime>/NAME.log`); `ps` lists the caller's containers with their state and attachments.
+- **Inside the container.** Everything runs as the caller. A `git` attachment's repository is bound at its
+  target and `/git-store/objects` read-only beside it, so `git status`, `git add` and `git commit` work
+  there and the repository's own hooks run. The agent channel is at `/run/agent.sock`
+  (`$BUILD_SNAPSHOTTER_AGENT`): `workspace agent status|ls|explain|undelete|sync`, run inside the container.
+  `undelete` restores a file the rechain dropped; `sync` sends the folder's new Git objects to the service so
+  recovery and rechain see them. A `cache` attachment is that socket bound at its target; connecting
+  ignores a read-only mount, so the bind does not limit what a client sends.
+- **Refusals are explicit.** A missing base, a changed attachment set on a retained container, a malformed
+  native field, a unit that fails to start: each fails `up` before the payload runs, and nothing of the
+  failed attempt is left behind.
 
-**Project hooks.** Git invokes the repository's native `pre-commit` hook on `git commit`; the service does not invoke it.
+Tests: `tests/workspace_acceptance.py` (it needs `--bwrap-bin`, and its shared-cache part also a
+`--redis-server`, a `--storage-helper` and a `--demo-home`), and the Go tests in `internal/engine` with the
+recorded formats in `tests/engine/testdata`.
 
-**Submodules.** `up --source` sends the objects for the source commit and its submodules, including nested ones. The service stores submodule objects in bare mirrors under `projects/<p>.modules/` and materializes the tree from those mirrors, without fetching from URLs in `.gitmodules`.
+## Agent folders
 
-Client streams (the main pack, submodule packs) are read completely into an anonymous file under `projects/.incoming` before any lock is taken, with an idle deadline of `request_timeout_seconds` (exit 75), at most 16 GiB and 4096 submodule entries. Mirrors change only under `locks/project-<p>.modules.lock` (taken after a project's up lock, if held, and released before the maintenance and state locks; `down -purge` takes it). A sweep skips a project whose modules lock is busy.
+A folder is the private writable layer of one attachment, and the unit of everything the agent does.
+`workspace up` creates, leases and releases it; through the control socket an operator can act on one
+directly: `workspace folder create --project P [--name N] [--base REV]`, `folder ls [--json]`,
+`folder release ID`, `folder lease ID [--pid PID] [--label L]`, `folder unlease ID [--pid PID]`,
+`folder rechain ID [--base REV] [--json]`, `folder status ID` (also prints the folder unit's state, so it
+needs the caller's user manager).
 
-**Claims.** `up` checks the workspace path against other projects' claims, under `locks/projects.lock`; a claim entry in the retired worktree mode's `worktree:` form is refused at load, naming the file, and the operator removes it. Claims are recorded in `projects/<p>.claim`; `down -purge` removes the project's claim.
+- **Rechain.** An agent's commit moves the folder's view onto the base's newest version by a three-way merge
+  in Go (`internal/engine/folder_rechain_go.go`); the folder pass reconciles and later settles it. Conflicts
+  are reported, never resolved silently.
+- **Durability.** A folder's state is a shadow commit in `<base>.shadow.git`. Store loss restores a folder
+  from its shadow (see "Store lost and restart policy").
+- **Reaper.** An idle folder is removed only when clean: its shadow says clean index and working tree and no
+  Git or ignored work.
 
-**What a workspace command sees.** The container's native bubblewrap options set the filesystem and network view ([Workspace containers](#workspace-containers-deployworkspacepy)). The service's source-materialization job is separate and does not execute project builds.
+## Operations
 
-The imported source ref is `refs/heads/published` in the service's `<p>.git`; it is not a remote publication target. The service names source snapshots `<p>.<epoch>.git-<oid>`. The project record `<p>.json` stores the accepted file, epoch and down flag. `up` and `down` are serialized by `locks/project-<p>.up.lock`. `up` prepares the mount path without following symlinks and holds the snapshot's lease until it records the epoch.
+The service maintains itself. A background loop sweeps every `maintenance_interval_seconds` (and on
+`state/maintenance.request`); every `maintenance_every`-th admission only *asks* for a sweep, a low-space
+admission asks too (at most once per `maintenance_min_interval_seconds`, and may be refused 75 while the
+sweep it asked for still runs); a reaper removes every managed transient (`build-`, `ckpt-`, `arch-`,
+`rest-`) whose lease is free, at start, after every request and every `reap_interval_seconds`; a recovery
+pass finishes interrupted ups, purges, archives and releases, and sweeps atomic temporaries, Git locks,
+incoming packs and quarantines. Nothing above needs a command.
 
-The daemon ignores SIGHUP (logged; a terminal or session that goes away does not stop it), logs the signal that stops it, and logs `daemon stopped` or the error on every return. Provisioning (`deploy/`): `install.sh --activate /opt/overlayfs-pipeline`, `provision.sh -q KIB -c CLIENT -w PATH_PREFIX [-L WORKTREE_LAYERS]` (user, group, dirs, config with `project_paths`, quota, unit; idempotent; `-n NAME` for a disposable copy); projects are created by clients with `up --source`. Config-less clients find the daemon at `$BUILD_SNAPSHOTTER_CONTROL`, default `/run/overlayfs-pipeline/control.sock`; clients of an instance provisioned with `-n NAME` set `BUILD_SNAPSHOTTER_CONTROL=/run/NAME/control.sock` (provision.sh says so). Group membership reaches a client's processes only in a new login session (or through `sudo -u USER`). What a client does with its stdout and stderr (reads, closes, lets them fill) changes no outcome and no exit status, and no lock waits for it: Go commands buffer their stdout and print it when the process ends (after every lock is released), ignore SIGPIPE so a closed descriptor returns EPIPE instead of killing them, and send the source checkout's output (`up`) through a 65536-write queue that never blocks. When a client cannot keep up and lines are dropped, the count follows, and then again the lines that decide or explain the outcome (`level=ERROR` records and truncated lines, the last 64). A process waits at most 10 s for a client that does not read before it exits without the rest. The audit log handler is synchronous: a stalled audit filesystem stalls every process logging under a lock (not changed). No Go code writes a client's stderr synchronously: log lines go to the audit log at once and to stderr through a 256-line queue written by its own goroutine; a full queue (a client that does not read) drops lines and the process reports how many when it ends, holding no lock. Sweeps are bounded: `sweep_timeout_seconds` (init default 60) ends a sweep's context, its snapshotter RPCs and the git subprocesses that derive project generations included (not bounded: local filesystem calls on record, lock and lease files); the names a sweep reports are printed after it releases the lock, and a sweep stopped at its bound still records the maintenance stamp; it stops removing, logs `sweep stopped at its bound`, releases the maintenance lock and exits 75 with `left=N` eligible snapshots for the next sweep. The trade-off: while a sweep runs, every build's Prepare/Commit and epoch activation waits for the maintenance lock (builds up to `lock_timeout_seconds`, then 75; an `up` that already seeded up to `publication_wait_seconds`), so the bound limits that stall at the cost of reclaiming less per sweep. Measured: a sweep removing 3000 snapshots takes 16 s; a no-op `up` takes no lock at all. Every daemon config key, its default and its effect: "Settings reference" below. Test hooks exist only in the test build (`go build -tags testhooks`; `-version` prints `testhooks=on`); a release has none, and its daemon strip every `*_TEST_*` variable from what they run. Test pause points: `BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR` (`contended-<what>`: the first time a bounded lock wait finds the lock held; `modules-locked`: inside the mirrors' critical section, first request only (the one that creates `NAME.reached` waits, others pass); `up-seeded`, `up-purging`, `purge-finishing`, `claim-checked`, `sweep-roots-read`, `sweep-planned`, `sweep-removing`, `folder-create-journaled`), `BUILD_SNAPSHOTTER_TEST_QUEUE=N` (client output queue depth) creates `DIR/NAME.reached` and waits for `DIR/NAME.release`. Tests reach the window between the server's Prepare and its reply with `BUILD_SNAPSHOTTER_TEST_FAULT=after-prepare` (a successful Prepare is reported as failed; the build must still remove its active snapshot) and, for `serve`, `slow-prepare` (the server holds Prepare for `BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS`, default 1). Prepare runs on a context the build's cancellation does not cut (bounded by `lock_timeout_seconds`), because containerd creates the snapshot even for a client that gave up. The build command does not inherit the lease file (the mount worker, its PID namespace's init, holds it).
+| Operator command | What it does |
+|---|---|
+| `workspace status [-json]`, `explain [-full-argv] REQUEST\|COMMIT`, `service-logs [-project P]` / `service-logs REQUEST`, `list [-usage]`, `head` | Through the control socket: state, one request's history and transcript (stored per request; `-full-argv` reads the argv file, which only the service can read), the service's audit records, the inventory, the published generation. |
+| `workspace sweep [ROOT...]` | The plan: names a sweep would reclaim. A bare plan refuses when it has no root at all (no head, no `protect`, no base generation, no argument) unless `-everything`. |
+| `workspaced sweep -apply [-everything]` | Reclaim what the plan lists. Through the control socket `-apply` is refused: it is the service's own work on its own machine. |
+| `workspaced remove [-apply] NAME` | Delete one committed leaf that is not a root and not leased; dry run by default. |
+| `workspaced archive -o FILE NAME` / `workspaced restore -i FILE [-head [-expect OLD]] NAME` | Tar of the merged view (sha256 printed) and a restore into a new snapshot, optionally publishing it as head by compare-and-swap. Both check space first. |
+| `workspaced pin NAME -- cmd` | Keep NAME (existing or not yet committed) from sweep/remove while cmd runs. |
+| `workspaced pause -reason TEXT` / `workspaced resume` | Stop admissions; maintenance still works. |
+| `workspaced generation -project P` | The base's generation: the snapshot of the nearest first-parent ancestor of the published line within the current epoch. |
+| `workspaced down -project P [-purge]` | Mark a base down (`workspace up --source` brings it back); `-purge`, the operator's, also deletes its canonical repository and stored file. |
 
-## Lifecycle rules the code enforces
+Leases on the snapshot store: every build (`build-<id>`) and every checkpoint, archive and restore transient
+takes one; the file is `<state>/leases/<prefix>-<32hex>.lease`, and a sweep or the maintenance pass drops one
+whose snapshot is gone and nobody holds.
 
-- Reclaiming storage goes only through `sweep` (records, then directories without a record) or `remove`; never `rm` in the backend or the state directory. Guards against a cleanup that deleted service files: `serve` refuses a backend whose `metadata.db` is gone. What a sweep protects is head, config `protect`, given roots, held leases and every project's generation, derived from its canonical repository at sweep time, so no protection record can go stale.
+## Install, provision, unit, releases
 
-- Leases: every build (`build-<id>`) and every checkpoint/archive/restore transient (`ckpt-`, `arch-`, `rest-`) holds a flock in `state/leases`, inherited by the namespace. A record whose lease is free is abandoned and sweepable; a SIGKILLed client is reclaimed by the next sweep.
-- Maintenance lock (`state/locks/maintenance.lock`): sweep and remove hold it exclusively; builds hold it shared only around name resolution + Prepare and around Commit. A sweep never waits for a running build. Waits are bounded by `lock_timeout_seconds`; the refusal names the holder pids.
-- Admission: every `maintenance_every`-th build sweeps; low space forces a sweep at most once per `maintenance_min_interval_seconds`; a failing sweep is logged and does not block; insufficient space afterwards refuses with exit 75 naming the failing check. A build's own `-generation` parent is protected from the sweep its admission runs. Other non-root bases are collectable: protect long-lived ones with `-protect` or config `protect`.
-- Head: `state/head` names one committed snapshot; only `restore -head` moves it, by compare-and-swap under `state/publish.lock` (`publishHead`). Leftovers of a previous release under `state/locks/` are neither read nor written; `projects/<p>.live`, which nothing writes now, is removed only by `down -purge` with the project.
-- Lease acquisition verifies the locked inode and retries at most 6 times with exponential backoff when a concurrent sweep prunes the file.
-- Checkpoint: at `checkpoint_depth` layers the merged view is copied once into `flat-<parent>` (per-parent lock), after checking space for the chain's stored usage.
-- OverlayFS in a user namespace leaves `work/work` with mode 000; `serve` restores owner access before Remove/Cleanup, which otherwise left backend directories without records.
-
-## Migrating an installation of an older binary (not tested live)
-
-Worktree mode is retired, and so is its migration: a project file with a `worktree:` section is refused (an unknown key), `folder adopt-worktree` no longer exists, and the engine reads no legacy worktree state.
-
-Before switching a deployment that used `landing:`, stop dispatch and let existing requests finish. Update each project file to use top-level `path:` and remove the entire `landing:` section. The workspace service rejects the old schema; the project's native Git commit hooks are configured separately. Preserve existing repositories and workspace state before switching; review `sweep` in plan mode before applying any cleanup.
+- **Provision** (`deploy/provision.sh -n NAME -c CLIENT -q KIB -w STORE [-s STOREROOT]`): the user, group and
+  linger, the home, `projects`, log, private state, store, quota, config (`workspaced init`), and the unit
+  rendered from `deploy/overlayfs-pipeline.service`.
+- **Install** (`install.sh [--activate] PREFIX`): builds `git archive HEAD` into
+  `PREFIX/releases/<commit12>/` — `workspaced`, `workspace`, `bin/fuse-overlayfs` and `bin/bwrap` from the
+  pinned submodules, `SHA256SUMS`, and `bin/SHA256SUMS` — then verifies and points `PREFIX/current` at it.
+  `workspace up` runs the release's `bin/bwrap` unless `--bwrap` or `$BWRAP_BIN` names another one.
+- **Handover** (`install.sh --activate` runs `workspaced handover PREFIX` after the symlink; `systemctl
+  reload` runs the same command): the serving daemon verifies the new release, starts it with the listening
+  sockets and their locks passed by descriptor, the successor reports `READY=1`, and the old one stops
+  accepting, finishes its requests in flight and exits. A daemon from before socket handover writes no pid
+  file and is not signalled: it needs one `systemctl restart`, which cuts requests in flight.
+- **Rollback** (`install.sh --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX`): re-points
+  `current` (default the release `previous` names) and restarts the unit, which cuts requests in flight.
+  Refused: an unknown release, one that fails its `SHA256SUMS`, one from before `check-state`, and one whose
+  `workspaced check-state -config FILE` does not accept the state on disk. A failed restart switches back.
+- **The unit** (`deploy/overlayfs-pipeline.service`): `ExecStartPre` creates the store, view and
+  `/run/<name>-folders`, runs `check-quota-mount`, re-applies the quota and verifies `PREFIX/current`
+  against its manifest; `ExecStart` is `@PREFIX@/current/workspaced daemon -config …/config.json`;
+  `ExecReload` is the handover; `ExecStartPost` waits for the control socket; the daemon's own leaf cgroup
+  gets `service_memory_max_bytes` and no swap.
 
 ## Deploying
 
-A service runs a release, never this working tree: `./install.sh [--activate] PREFIX` builds `git archive HEAD` into the immutable `PREFIX/releases/<commit12>/` (`build-snapshotter`, `workspace` (the same binary under that name), `SHA256SUMS`, and the fork as `bin/fuse-overlayfs` with `bin/SHA256SUMS`; install.sh's header lists them); when PREFIX is not writable everything after `git archive` happens as root in a 0700 stage through `/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin` (sudo on this host keeps the caller's PATH; every deployment script calls root this way), root's own module cache `PREFIX/.gomodcache` (downloaded and verified against go.sum and the checksum database; needs network) and build cache `PREFIX/.gocache`. SHA256SUMS is written by the build step itself: it detects changes made after the install, nothing earlier. `--activate` verifies the release against its SHA256SUMS, then renames the symlink `PREFIX/current` to it; the unit checks `PREFIX/current` against its SHA256SUMS in `ExecStartPre` (a modified release does not start) and execs `PREFIX/current/build-snapshotter`. `build-snapshotter -version` prints `commit= built= state_format= testhooks=`; `status` prints `release`, `daemon_pid`, `daemon_release`, `daemon_started`, `daemon_uptime_seconds` (from `<state>/daemon.json`, written at the daemon's start) and `state_format_version`; a state whose `<state>/format_version` is not this release's format is refused by every command. Upgrading is `install.sh --activate PREFIX`: after the symlink it runs `build-snapshotter handover PREFIX`, which sends SIGUSR2 to the serving daemon (named by `CONTROL.pid`) of every pipeline running `PREFIX/current/build-snapshotter` (`systemctl reload` runs the same command; if the pid file names a daemon that has handed over already, the request follows its record to the successor). That daemon first verifies the target release against its SHA256SUMS and checks that it has `handover` (otherwise it refuses: a release from before handover, e.g. a rollback to one, needs a restart), then starts the release `PREFIX/current` names now and passes it the listening control and plugin sockets and their locks by descriptor; the new daemon reports `MAINPID=`/`READY=1` to systemd (`NotifyAccess=all`; the unit stays `Type=simple` with an `ExecStartPost` that waits up to 60 s for the control socket, so a release from before handover still starts under it) and accepts; the old one stops accepting, finishes every request in flight, stops its plugin server gracefully and exits 0. The new daemon's plugin server opens the metadata store when the old one has closed it. Nothing is cut and clients connecting meanwhile are served by the new daemon. The outcome is printed per daemon (`handover CONTROL: pid OLD finishes its N requests in flight, then exits; pid NEW (EXE) serving`) and recorded in `CONTROL.handover`; a new daemon that exits before accepting (or does not accept within 120 s) is killed and the old one keeps serving (exit 1); a successor running another release than `PREFIX/current` names when the command ends is reported as a failure. `KillMode=control-group`: a stop during a drain sends SIGTERM to both daemons, so both terminate their requests with cleanup. A daemon from before socket handover writes no `CONTROL.pid` and is not signalled (`handover` and `systemctl reload` fail naming this): it needs one `systemctl restart`, which, like stop, terminates requests in flight. Systemd socket activation was not used: systemd stops a service before starting it again, so the new release would wait for the slowest request in flight. Every activation records the release it replaces as the symlink `PREFIX/previous`. Rolling back needs no source tree: `./install.sh --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX` re-points `current` to RELEASE (a `<commit12>` under `PREFIX/releases`; default the one `previous` names) and `previous` to the release left, then restarts the unit (default `overlayfs-pipeline`; `none` leaves it to the operator). The rollback restarts the unit rather than handing over (a target may predate handover), so it cuts requests in flight. Refused, with `current` unchanged: an unknown release, one that fails its SHA256SUMS, one from before `check-state`, and one whose `build-snapshotter check-state -config FILE` (default `/var/lib/<unit>/config.json`) does not accept the state on disk; a missing state directory is refused, not read as format 0. When PREFIX needs root, `--config` and `--unit none` are refused and check-state runs as the unit's user; check-state only reads (no audit log, no lock). A failed restart switches `current` and `previous` back. `from` is what `current` pointed at when it was switched. check-state accepts the state format `STATE/format_version` of its own release or older (the daemon migrates older at its start) and refuses newer. It prints `from -> to` and the next step (check the service; undo with `--rollback FROM`).
+A service runs a release, never this working tree: `./install.sh [--activate] PREFIX` builds `git archive HEAD` into the immutable `PREFIX/releases/<commit12>/` (`workspaced`, `workspace`, `SHA256SUMS`, and the forks as `bin/fuse-overlayfs` and `bin/bwrap` with `bin/SHA256SUMS`); when PREFIX is not writable everything after `git archive` happens as root in a 0700 stage through `/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin` (sudo on this host keeps the caller's PATH; every deployment script calls root this way), root's own module cache `PREFIX/.gomodcache` (downloaded and verified against go.sum and the checksum database; needs network) and build cache `PREFIX/.gocache`. SHA256SUMS is written by the build step itself: it detects changes made after the install, nothing earlier. `--activate` verifies the release against its SHA256SUMS, then renames the symlink `PREFIX/current` to it; the unit checks `PREFIX/current` against its SHA256SUMS in `ExecStartPre` (a modified release does not start) and execs `PREFIX/current/workspaced`. `workspaced -version` prints `commit= built= state_format= testhooks=`; `status` prints `release`, `daemon_pid`, `daemon_release`, `daemon_started`, `daemon_uptime_seconds` (from `<state>/daemon.json`, written at the daemon's start) and `state_format_version`; a state whose `<state>/format_version` is not this release's format is refused by every command. Upgrading is `install.sh --activate PREFIX`: after the symlink it runs `workspaced handover PREFIX`, which sends SIGUSR2 to the serving daemon (named by `CONTROL.pid`) of every pipeline running `PREFIX/current/workspaced` (`systemctl reload` runs the same command; if the pid file names a daemon that has handed over already, the request follows its record to the successor). That daemon first verifies the target release against its SHA256SUMS and checks that it has `handover` (otherwise it refuses: a release from before handover, e.g. a rollback to one, needs a restart), then starts the release `PREFIX/current` names now and passes it the listening control and plugin sockets and their locks by descriptor; the new daemon reports `MAINPID=`/`READY=1` to systemd (`NotifyAccess=all`; the unit stays `Type=simple` with an `ExecStartPost` that waits up to 60 s for the control socket, so a release from before handover still starts under it) and accepts; the old one stops accepting, finishes every request in flight, stops its plugin server gracefully and exits 0. The new daemon's plugin server opens the metadata store when the old one has closed it. Nothing is cut and clients connecting meanwhile are served by the new daemon. The outcome is printed per daemon (`handover CONTROL: pid OLD finishes its N requests in flight, then exits; pid NEW (EXE) serving`) and recorded in `CONTROL.handover`; a new daemon that exits before accepting (or does not accept within 120 s) is killed and the old one keeps serving (exit 1); a successor running another release than `PREFIX/current` names when the command ends is reported as a failure. `KillMode=control-group`: a stop during a drain sends SIGTERM to both daemons, so both terminate their requests with cleanup. A daemon from before socket handover writes no `CONTROL.pid` and is not signalled (`handover` and `systemctl reload` fail naming this): it needs one `systemctl restart`, which, like stop, terminates requests in flight. Systemd socket activation was not used: systemd stops a service before starting it again, so the new release would wait for the slowest request in flight. Every activation records the release it replaces as the symlink `PREFIX/previous`. Rolling back needs no source tree: `./install.sh --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX` re-points `current` to RELEASE (a `<commit12>` under `PREFIX/releases`; default the one `previous` names) and `previous` to the release left, then restarts the unit (default `overlayfs-pipeline`; `none` leaves it to the operator). The rollback restarts the unit rather than handing over (a target may predate handover), so it cuts requests in flight. Refused, with `current` unchanged: an unknown release, one that fails its SHA256SUMS, one from before `check-state`, and one whose `workspaced check-state -config FILE` (default `/var/lib/<unit>/config.json`) does not accept the state on disk; a missing state directory is refused, not read as format 0. When PREFIX needs root, `--config` and `--unit none` are refused and check-state runs as the unit's user; check-state only reads (no audit log, no lock). A failed restart switches `current` and `previous` back. `from` is what `current` pointed at when it was switched. check-state accepts the state format `STATE/format_version` of its own release or older (the daemon migrates older at its start) and refuses newer. It prints `from -> to` and the next step (check the service; undo with `--rollback FROM`).
 
 
 ### Store lost and restart policy (R7)
@@ -208,6 +331,27 @@ A service runs a release, never this working tree: `./install.sh [--activate] PR
 - Maintenance drops a lease nobody holds whose snapshot no longer exists, and audits it.
 - `quota_bytes` (set by `provision.sh -q`) is re-applied by the unit at every start. With `user_quota=required`, a quota that reads no limit fails closed with 75.
 
+## Lifecycle rules the code enforces
+
+- Reclaiming storage goes only through `sweep` (records, then directories without a record) or `remove`; never `rm` in the backend or the state directory. Guards against a cleanup that deleted service files: `serve` refuses a backend whose `metadata.db` is gone. What a sweep protects is head, config `protect`, given roots, held leases and every project's generation, derived from its canonical repository at sweep time, so no protection record can go stale.
+
+- Leases: every build (`build-<id>`) and every checkpoint/archive/restore transient (`ckpt-`, `arch-`, `rest-`) holds a flock in `state/leases`, inherited by the namespace. A record whose lease is free is abandoned and sweepable; a SIGKILLed client is reclaimed by the next sweep.
+- Maintenance lock (`state/locks/maintenance.lock`): sweep and remove hold it exclusively; builds hold it shared only around name resolution + Prepare and around Commit. A sweep never waits for a running build. Waits are bounded by `lock_timeout_seconds`; the refusal names the holder pids.
+- Admission: every `maintenance_every`-th build sweeps; low space forces a sweep at most once per `maintenance_min_interval_seconds`; a failing sweep is logged and does not block; insufficient space afterwards refuses with exit 75 naming the failing check. A build's own `-generation` parent is protected from the sweep its admission runs. Other non-root bases are collectable: protect long-lived ones with `-protect` or config `protect`.
+- Head: `state/head` names one committed snapshot; only `restore -head` moves it, by compare-and-swap under `state/publish.lock` (`publishHead`). Leftovers of a previous release under `state/locks/` are neither read nor written; `projects/<p>.live`, which nothing writes now, is removed only by `down -purge` with the project.
+- Lease acquisition verifies the locked inode and retries at most 6 times with exponential backoff when a concurrent sweep prunes the file.
+- Checkpoint: at `checkpoint_depth` layers the merged view is copied once into `flat-<parent>` (per-parent lock), after checking space for the chain's stored usage.
+- OverlayFS in a user namespace leaves `work/work` with mode 000; `serve` restores owner access before Remove/Cleanup, which otherwise left backend directories without records.
+
+## Migrating an installation of an older binary
+
+Worktree mode is retired, and so is its migration: a project file with a `worktree:` section is refused (an
+unknown key), `folder adopt-worktree` no longer exists, and the engine reads no legacy worktree state. This
+release does not migrate a state directory of an older layout either: a record it cannot read is refused
+naming it, and a deployment starts with a fresh store. Between releases of this format, `install.sh
+--activate` hands the serving daemons over without cutting a request (see "Install, provision, unit,
+releases").
+
 ## Folder leases
 
 A sandbox that works in a folder holds it through a lease that the service records in the folder's record (design S5, folder_lease.go).
@@ -220,21 +364,36 @@ A sandbox that works in a folder holds it through a lease that the service recor
 - A lease is free, and treated as absent, when its holder pid is gone, when the pid was reused (different start time), or when it was not renewed within `folder.lease_idle_seconds` (default 300; 0: no time expiry).
 - Client requests run in their own PID namespace with their own `/proc`, so the daemon reads the processes a `folder` request may ask about (its `-pid` and every recorded holder) in the host's namespace and passes them in `BUILD_SNAPSHOTTER_HOST_PROCS`. A holder in a PID namespace the daemon does not share is refused as not existing.
 
-## Workspace containers (`workspace`)
+## Kernel permissions and the threat model
 
-```
-workspace git create NAME DIRECTORY
-workspace up -f FILE --name NAME
-workspace down NAME
-workspace ps
-```
+The store (`/dev/shm/overlayfs-pipeline`, 0700), the private state and plugin socket
+(`/var/lib/overlayfs-pipeline/private`, 0700), the audit log and transcripts
+(`/var/lib/overlayfs-pipeline/log`, 0750, files 0640) and the canonical repositories
+(`/var/lib/overlayfs-pipeline/projects/<p>.git`, group-readable) belong to the service;
+`/var/lib/overlayfs-pipeline` is `root:overlayfs-pipeline 0750` and the config `root:overlayfs-pipeline 0640`,
+so the service can neither change nor rename over it. A base's build path is an empty 0700 mount point: trees
+live only in snapshots. The service has its own user quota on the backend, which admission reads. Clients
+read the canonical repository with `-c safe.directory=<repo>`.
 
-- **One program.** The `workspace` program (`internal/engine/workspace_command.go`, `cmd/workspace/main.go`) serves `git create`, `cache create NAME SOCKET`, `cache rm NAME`, `up`, `down`, `ps` and the hidden `bridge` the container's unit runs; `install.sh` builds it from `cmd/workspace` beside `cmd/workspaced`, the service program the daemon unit runs.
-- **Git base.** A project of the service. `git create` writes `version: 1, project: NAME, path: <root>/NAME` (root: `--git-root` or `$WORKSPACE_GIT_ROOT`, under `project_paths`) and runs `up -f FILE --source DIRECTORY`; the service checks HEAD out into its source snapshot. No project code runs.
-- **Container file.** Native bubblewrap YAML plus `gits: [{name, target}]` and `caches: [{name, target}]`. It is read with a BaseLoader's rules (scalars stay their text, order kept; anchors, aliases, tags and duplicate keys refused); the two extra keys are removed and the remainder is validated by `bwrap --check FILE` before anything is reserved, then run by the `bwrap` binary (bubblewrap with `--check`, b1-config-check 4e6a68f or later). Targets are canonical absolute paths, not `/`, not overlapping between gits and caches. A `command` is required.
-- **Attachments.** One folder per caller uid, container and git base: id `w` + the first 20 hex of sha256(uid, container, git). Owned by the caller (the daemon's owner check); kept by `down`; reattached by the next `up` of the same name. Two containers never share a writable layer. The folder's mount is bound at the target after the native options.
-- **Lifecycle.** `up` validates the native configuration with `bwrap --check`, takes `NAME.lock`, refuses while the unit runs, writes the record (`$XDG_STATE_HOME/overlayfs-pipeline/workspaces/NAME.json`), creates missing folders, starts `overlayfs-workspace-NAME.service` in the caller's systemd user manager (`systemd-run --user`, Type=exec), leases every folder on the unit's main pid, then releases the bridge (`workspace bridge`), which renews the leases, checks it holds them, binds and spawns, and reports ready. Any failure before that: the unit is stopped and waited for, the leases dropped, the folders this attempt created released, the record restored. The bridge gives up when `up` dies before releasing it. `down` stops the unit, waits until it is inactive, then drops any lease left. A sandbox that exits by itself ends the unit; the bridge unleases.
-- **Credentials.** Everything in the container file runs as the caller; nothing of it runs as the service user.
-- **Not available inside a container:** git on the git base (the folder's `.git` names the service's repository, which is not bound), the agent channel (`/run/agent.sock`, `bs agent sync`), `/git-store`, and the launcher's fixed seccomp filter and forbidden-bind check (the native options decide).
+Boundaries that are not enforced, and are stated instead: one uid means no authentication (above); a cache
+attachment is one trust domain shared by every container that names it; arguments are visible in the process
+list to every uid, so pass secrets in a file; a tmpfs backend loses work on reboot, and the saved shadow is a
+bound, not a backup. **argv is not a place for secrets.**
 
-Tests: `tests/workspace_acceptance.py`, and the Go tests in `internal/engine` with the recorded formats in `tests/engine/testdata`. The folder suites keep a test-only launcher, `tests/agent_sandbox.py`, for the agent channel, repository protections and leases (`tests/agent_sandbox_acceptance.py`, `tests/agent_sandbox_mutants.py`).
+## Developer reference
+
+- **Build tags.** `testhooks` builds the hooks into the binary (`hooks_test_build.go`); a release has none
+  (`hooks_release.go`: every hook reads `""`, `journal-points` prints `none-in-release`, and `scrubEnv` strips
+  every `*_TEST_*` variable from what the daemon runs). `integration_test.py` refuses a binary whose
+  `-version` lacks `testhooks=on`.
+- **Test hooks** (test build only): `BUILD_SNAPSHOTTER_TEST_KILL_AT`/`KILL_ONCE`/`STORE_KILL_AT` (kill
+  points, exported by `workspaced journal-points`), the pause points (`PAUSE=NAME:DIR`), `ALLOCATE`,
+  `BOOT_ID`, `PLUGIN_SILENT`, `FS_READ_WRITE_PROBE`, and the file hooks under `test-hooks/`. A hook with no
+  setter in this tree was removed; add one only with the scenario that uses it.
+- **Suites.** `go test ./...`; `integration_test.py` (every scenario; `-k` one); the acceptances under
+  `tests/` (`folder_acceptance.py`, `folder_s3_acceptance.py`, `workspace_acceptance.py`,
+  `agent_sandbox_acceptance.py`, `fuse_overlayfs_regress.py`) run by scenarios or by hand; the mutation
+  drivers `deploy/negative-controls.py`, `tests/folder_mutants.py`, `tests/folder_s3_mutants.py` and
+  `tests/agent_sandbox_mutants.py`: a mutant must make its witness fail, and the no-op control must not.
+- **Host paths.** `tests/scratch_paths.py` is the one rule; `internal/engine/host_paths_test.go` refuses a
+  literal host path in tracked code (a comment may still name the host a measurement was taken on).

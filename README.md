@@ -1,94 +1,168 @@
 # overlayfs-pipeline
 
-A workspace service for Git projects on one Linux host. It shares read-only source layers and gives each agent a writable copy-on-write folder. The engine binary, run as `workspace`, attaches such folders to native bubblewrap containers as named git bases and runs the container as the caller.
-
-The service does not build, verify or publish commits. Run ordinary build commands in the workspace and let Git run the project's own commit hooks.
-
 ## What it is
 
-A shared read-only source tree with a private writable layer for each workspace. A workspace retains its own changes between launches until it is released or reaped.
+A single-host workspace service for agents and their owner. `workspaced` is the daemon: it runs as its own
+system user and keeps a snapshot store of read-only bases, each with a private writable layer per container.
+`workspace` is the user program: it starts native bubblewrap containers that attach the bases at named
+targets. An attachment is either a `git` base — the service's checkout of a Git repository whose published
+commit is its version — or a `cache`, a Unix socket of a cache service the operator runs. Git owns commits,
+hooks, remotes and publication; the service neither runs project builds nor judges commits, and nothing in it
+is specific to one project.
+
+Coming, not in this release: an `overlay` base — a writable layer over any directory rather than a Git
+checkout — with its own create/update commands and a store-loss re-seed.
 
 ## Quick start
 
-The [Hello workspace example](examples/hello/README.md) shows two containers editing the same file independently and exchanging commits through a disposable local Git remote. The [two-git example](examples/hello-two-gits/README.md) also verifies reuse of a shared compiler cache. See the [target Workspace specification](WORKSPACE-SPEC.md) for the intended interface.
+```sh
+# A disposable instance to play with (the unit name is the service's)
+deploy/provision.sh -n overlayfs-pipeline-exp
+export BUILD_SNAPSHOTTER_CONTROL=/run/overlayfs-pipeline-exp/control.sock
+
+# A base: the HEAD of a Git checkout, checked out by the service at <git root>/NAME.
+# --git-root (or $WORKSPACE_GIT_ROOT) is a directory under the service's project_paths that exists
+# and belongs to the service user; this one works for the default layout (store under /dev/shm,
+# project path <storeroot>/<name>). `workspace config` prints the instance's config if unsure.
+workspace git create src ~/src/repo --git-root /dev/shm/overlayfs-pipeline-exp/gits
+workspace git ls
+
+# A container attaching the base and a shared cache socket
+cat > app.yml <<'YML'
+from: host
+gits:
+  - {name: src, target: /work/src}
+caches:
+  - {name: cc, target: /run/cache/redis.sock}
+options:
+  - {ro-bind: [/usr, /usr]}
+  - {symlink: [usr/bin, /bin]}
+  - {symlink: [usr/lib, /lib]}
+  - {symlink: [usr/lib, /lib64]}
+  - {proc: [/proc]}
+  - {dev: [/dev]}
+command: [/bin/sh, -c, 'cd /work/src && git status --short && exec sleep infinity']
+YML
+workspace cache create cc /run/cache/redis.sock
+workspace up -f app.yml --name app
+workspace ps
+workspace logs app
+workspace down app
+workspace rm app
+```
+
+Edits inside a container stay in its own layer; two containers on one base never see each other's writes.
+`git status`, `git add` and `git commit` work at the target of a `git` attachment, with the repository's own
+hooks. `workspace rm` removes a stopped container and its layers and keeps the base; it refuses a layer whose
+last shadow does not prove it clean unless `--discard` is given. `workspace git rm` refuses while the caller's
+containers still attach the base and names them.
 
 ## Project file reference
 
-The project file is `overlayfs-pipeline.yml`, not a Docker Compose file:
+A `git` base is a project of the service: `overlayfs-pipeline.yml` in its repository (strict; an unknown key
+is an error), `[a-z0-9][a-z0-9-]{0,63}` as its name.
 
 ```yaml
 version: 1
-project: example-hello
-path: /dev/shm/pipeline-example-hello/workspace
-folder:
-  build_dirs: [build]
+project: example
+path: /dev/shm/overlayfs-pipeline/gits/example   # absolute, below a configured project_paths prefix
+restart: unless-stopped                          # optional: unless-stopped (default) | no
+folder:                                          # optional; agent folders
+  lease_idle_seconds: 300
 ```
 
-`path` is the service-side build path of the project's source snapshot, below a prefix in the service's `project_paths`. `build-snapshotter up -f overlayfs-pipeline.yml --source .` imports source from a Git checkout; it does not run project build commands. Unknown keys are errors.
+`workspace git create` writes this file itself and imports the checkout; every key, its default and its
+effect is in [the settings reference](skills/overlayfs-pipeline/SKILL.md#settings-reference). `restart:
+unless-stopped` makes the daemon re-seed a base that is up after a store loss; `path` is the build path the
+service checks the tree out into, not a sandbox target.
 
 ## Workspace containers over named git bases
 
-`workspace` (the engine binary under that name; bubblewrap with `--check`, b1-config-check 4e6a68f or later):
-
+```yaml
+from: host
+gits:
+  - {name: src, target: /work/src}
+caches:
+  - {name: cc, target: /run/cache/redis.sock}
+options:
+  - {ro-bind: [/usr, /usr]}
+  - {symlink: [usr/bin, /bin]}
+  - {symlink: [usr/lib, /lib]}
+  - {symlink: [usr/lib, /lib64]}
+  - {proc: [/proc]}
+  - {dev: [/dev]}
+command: [/bin/sh, -c, 'cd /work/src && git status --short && exec sleep infinity']
 ```
-workspace git create NAME DIRECTORY      # HEAD of the Git checkout becomes git base NAME
-workspace up -f FILE --name NAME         # start container NAME
-workspace down NAME                      # stop it; its uppers are kept
-workspace ps
-workspace cache create NAME SOCKET       # register an operator-approved cache socket
-workspace cache rm NAME
-```
 
-A git base is a project of the service; `git create` imports it with `up --source` (no project code runs) at the build path `<git root>/NAME`, where the root (`--git-root` or `$WORKSPACE_GIT_ROOT`) must lie under the service's `project_paths`. FILE is a native bubblewrap configuration plus `gits: [{name, target}]` and `caches: [{name, target}]`; both are removed and the rest is validated by `bwrap --check` and later run by the `bwrap` binary unchanged; the git binds are appended after the native options. Each attachment is a private, persistent upper (a folder owned by the caller) per caller, container and git; containers never share a writable layer, and the next `up` of the same name reattaches the same uppers. The container runs with the caller's credentials in the caller's systemd user manager (`overlayfs-workspace-NAME.service`), never as the service user. `up` reserves the container's record and its folders and leases them before the sandbox starts, and undoes a failed start; `down` waits for the unit to exit before it drops the leases. A named cache is a socket of a cache service the operator runs; every container naming it gets that one socket bound at its target and shares the service as one trust domain (the read-only bind does not limit what clients send). `cache create` refuses the storage service's control socket under any path. Acceptance: `tests/workspace_acceptance.py` (it needs `--bwrap-bin`, and its shared-cache part needs `--redis-server`, `--storage-helper` and `--demo-home`; it fails without them). The record, registry and `ps` formats are pinned by recorded goldens in `cmd/workspace/testdata` and the `cmd/workspace` Go tests.
+Workspace consumes `gits` and `caches`; every other field is the native bubblewrap configuration, validated by
+the release's `bwrap --check` before anything is reserved and run by `bwrap` unchanged. Each attachment is a
+private, persistent layer (a folder owned by the caller) per caller, container and base; the next `up` of the
+same name reattaches the same layers. The container runs as the caller in the caller's systemd user manager
+(`overlayfs-workspace-NAME.service`). `up --bwrap BIN` or `$BWRAP_BIN` picks another bubblewrap.
 
 ## Architecture
 
-- `build-snapshotter daemon` runs under its own system user. Clients connect through its group-restricted control socket; the store and state belong to the service.
-- The fuse-overlayfs fork mounts a writable folder over shared source layers. `workspace up` creates the folder and leases it on the container's unit for as long as the container runs. The service refuses to release a leased folder, and the idle reaper keeps it.
-- `workspace` runs the container with the caller's credentials in the caller's systemd user manager through the `bwrap` binary; its native options decide mounts, `/tmp` and network, and the folder mounts are bound at their targets. See the [workspace reference](skills/overlayfs-pipeline/SKILL.md#workspace-containers-workspace).
-- The folder's restricted agent socket is separate from the control socket. It supports workspace operations such as syncing Git objects to the service for recovery; it is not a Git remote. Workspace containers do not bind it.
+`workspaced` serves the containerd OverlayFS plugin on a socket and the clients on the control socket
+(`$BUILD_SNAPSHOTTER_CONTROL`), runs the reaper, the background sweep and the recovery pass, and starts a
+request's command in its own supervisor, PID namespace and session. `workspace` never touches the service's
+files: its queries are typed requests on the control socket, checked field by field before anything runs.
+`internal/engine/` is the library both programs link.
 
 ## Install
 
-Linux with user namespaces and FUSE, Go (see `go.mod`), Git and Python 3 are required. Building the fuse-overlayfs fork requires Rust. Workspace containers also need the bwrap Python module (bubblewrap 54d7fe3a6ca9 or later) and a systemd user manager. See [system service setup](skills/overlayfs-pipeline/SKILL.md#system-service-daemon) and [release installation](skills/overlayfs-pipeline/SKILL.md#deploying).
-
-The installer builds an immutable release from the committed tree. For experimentation use a disposable instance (`deploy/provision.sh -n NAME`) and set `BUILD_SNAPSHOTTER_CONTROL` to **that instance's socket**. Clients need membership in its service group. Do not use the live instance for the example.
+Linux with user namespaces and FUSE, Go (see `go.mod`), Git and Python 3. `deploy/provision.sh -n NAME`
+creates a service instance (user, directories, config, unit); `install.sh [--activate] PREFIX` builds an
+immutable release — `workspaced`, `workspace` and the pinned forks as `bin/fuse-overlayfs` and `bin/bwrap` —
+and `--activate` hands a serving daemon over to it without cutting a request. A rollback is
+`install.sh --rollback PREFIX`. Details: [SKILL.md](skills/overlayfs-pipeline/SKILL.md#install-provision-unit-releases).
 
 ## Operations
 
-| Task | Command |
+| Need | Command |
 |---|---|
-| List projects | `build-snapshotter ps` |
-| List agent folders | `build-snapshotter folder ls --json` |
-| Inspect status | `build-snapshotter status -json` |
-| Read the accepted project configuration | `build-snapshotter config PROJECT` |
-| Read the project audit log | `build-snapshotter logs PROJECT` |
-| Release an unleased folder | `build-snapshotter folder release ID` |
-| Plan snapshot cleanup | `build-snapshotter sweep` |
+| List my containers | `workspace ps` |
+| List the bases | `workspace git ls` |
+| Read my container's output | `workspace logs NAME` |
+| Remove a stopped container | `workspace rm NAME [--discard]` |
+| Remove an unattached base | `workspace git rm NAME` |
+| Service state | `workspace status -json` |
+| One request's history | `workspace explain REQUEST` (or `COMMIT`) |
+| The service's audit records | `workspace service-logs [-project P]` |
+| Plan snapshot cleanup | `workspace sweep` (the plan; `workspaced sweep -apply` applies it) |
+| Release a folder | `workspace folder release ID` |
 
-Without a config, `up`, `down`, `ps`, `config`, `logs`, `explain`, `project`, `status`, `list`, `head`, `sweep` (plan only) and `folder` go to the daemon's control socket; every other command is the operator's or the engine's own (`build-snapshotter help` lists them). Git and its hooks own commit verification and publication.
+The service maintains itself: a background sweep, a sweep asked for by admission, and a reaper of abandoned
+transients. See [Operations](skills/overlayfs-pipeline/SKILL.md#operations).
 
 ## Limits and threat model
 
-Use service commands to release folders and reclaim snapshots; do not remove mounted directories by hand. A tmpfs backend loses its contents on reboot; workspace recovery has its own limits and is not a substitute for saving work with Git. Command-line arguments may be visible on the host; do not pass secrets in them.
+One uid for owner and agents: there is no authentication inside the service, so every agent-side check is a
+mistake-limiter, not an identity check. A cache attachment is one trust domain shared by every container
+that names it. Arguments are visible in the process list to every uid, so pass secrets in a file. A tmpfs
+backend loses its contents on reboot; the saved folder shadows are a bound, not a backup. The service's files
+are 0700 under its own uid and group. **argv is not a place for secrets.** Details:
+[Kernel permissions and the threat model](skills/overlayfs-pipeline/SKILL.md#kernel-permissions-and-the-threat-model).
 
 ## Development
 
 ```sh
-GO111MODULE=on go build -o OUT/build-snapshotter ./cmd/workspace
+GO111MODULE=on go build -tags testhooks -o OUT/ ./cmd/workspaced ./cmd/workspace   # test build for integration_test.py
 GO111MODULE=on go test -count=1 ./...
-python3 integration_test.py OUT/build-snapshotter -k NAME
+python3 integration_test.py OUT/workspaced -k NAME
+deploy/negative-controls.py MUTDIR [NAME...]
 ```
 
-Put `OUT` outside the checkout. The folder acceptance tests use their own disposable service and sockets; see `tests/folder_acceptance.py`, `tests/workspace_acceptance.py` and `tests/agent_sandbox_acceptance.py` for fixture arguments.
+See [Build and test](skills/overlayfs-pipeline/SKILL.md#build-and-test) and
+[Developer reference](skills/overlayfs-pipeline/SKILL.md#developer-reference).
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `cmd/workspace/` | daemon and snapshot lifecycle |
-| `internal/engine/workspace*.go` | the `workspace` command: git bases, containers, caches |
-| `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
-| `examples/` | runnable project examples |
-| `tests/`, `integration_test.py` | acceptance and integration tests |
-| `third_party/fuse-overlayfs` | fuse-overlayfs fork (submodule) |
+| `cmd/workspaced/`, `cmd/workspace/` | the two programs: the daemon and the service-side commands; the user program |
+| `internal/engine/` | the engine as a library: snapshots, admission, maintenance, the Git base, the workspace commands |
+| `deploy/` | `provision.sh`, the systemd unit, the release helpers, the fuse-overlayfs build, the isolation self-test |
+| `examples/` | runnable containers over one or two Git bases, with a shared cache |
+| `tests/` | acceptance harnesses, fixtures, the R4/B6 lists, the mutation drivers |
+| `install.sh` | builds an immutable release under `PREFIX/releases/<commit12>/` |
+| `third_party/fuse-overlayfs`, `third_party/bubblewrap` | the pinned fork of each, built into the release's `bin/` |
