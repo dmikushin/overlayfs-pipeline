@@ -425,8 +425,14 @@ class Daemon:
         self.env = {k: v for k, v in p.env.items() if k != 'BUILD_SNAPSHOTTER_CONFIG'}
         self.env['BUILD_SNAPSHOTTER_CONTROL'] = str(self.control)
 
+    # `up` books a workspace container in the workspace program (R3: "up is the workspace program's command");
+    # `down` stays the service's (it stops a project as workspaced's own operator command, and the kill-point
+    # scenarios measure its journal on the service side), and `ps` is the service's inventory too.
+    CLIENT_PROGRAMS = {'up': 'workspace'}
+
     def client(self, *args, background=False, cwd=None, env=None, **kwargs):
-        cmd = [self.bs, *args]
+        program = workspace_binary() if args and args[0] in self.CLIENT_PROGRAMS else self.bs
+        cmd = [program, *args]
         env = dict(self.env, **(env or {}))
         if background:
             return subprocess.Popen(cmd, env=env, cwd=cwd, **kwargs)
