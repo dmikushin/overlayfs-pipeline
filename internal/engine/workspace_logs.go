@@ -30,6 +30,23 @@ func workspaceLogPath(name string) (string, error) {
 	return filepath.Join(dir, name+".log"), nil
 }
 
+// workspaceLogTail is the last LIMIT bytes of the container's unit log, without its trailing newline, or a
+// line naming the file when the unit wrote nothing: a failed start reports what the unit itself said.
+func workspaceLogTail(name string, limit int) string {
+	path, err := workspaceLogPath(name)
+	if err != nil {
+		return "no output"
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return "no output (the unit wrote nothing; log " + path + ")"
+	}
+	if len(b) > limit {
+		b = b[len(b)-limit:]
+	}
+	return strings.TrimRight(string(b), "\n")
+}
+
 // workspaceLogsArgs parses `logs NAME`.
 func workspaceLogsArgs(ctx context.Context, args []string) error {
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {

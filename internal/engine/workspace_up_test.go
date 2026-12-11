@@ -327,6 +327,31 @@ func TestWorkspaceUpRefusesTheOldVolumesKey(t *testing.T) {
 	}
 }
 
+func TestWorkspaceStartFailureCarriesTheUnitLog(t *testing.T) {
+	// The unit appends its output to <runtime>/NAME.log (workspaceRunUnit), so journalctl holds nothing: a
+	// start that died before READY must report what the unit said, not point at an empty journal.
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path, err := workspaceLogPath("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("no record of this caller\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := workspaceUnitShow
+	workspaceUnitShow = func(context.Context, string) (map[string]string, error) {
+		return map[string]string{"ActiveState": "inactive", "Result": "success", "MainPID": "0", "ExecMainStatus": "1"}, nil
+	}
+	defer func() { workspaceUnitShow = saved }()
+	err = workspaceWaitReady(context.Background(), "app", "overlayfs-workspace-app.service", 4242,
+		filepath.Join(dir, "ready-that-never-appears"))
+	if err == nil || !strings.Contains(err.Error(), "no record of this caller") {
+		t.Fatalf("want the unit's own line in the start failure, got %v", err)
+	}
+}
+
 func TestWorkspaceUpChecksBeforeReserving(t *testing.T) {
 	f := newUpFixture(t)
 	f.setenv()

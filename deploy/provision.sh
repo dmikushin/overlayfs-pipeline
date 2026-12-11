@@ -11,7 +11,7 @@
 #               (default /dev/shm; created root:root 0755 when missing)
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
 #   -w DIR      directory under which project files may put their path
-#               (path:; repeatable; only when the config is created)
+#               (path:; repeatable; on an existing config it replaces project_paths)
 #   -N          do not enable and start the unit
 #
 # Layout:
@@ -115,16 +115,27 @@ config=$home/config.json
 if "${S[@]}" test -e "$config"; then
     # An existing config gets the configured quota (B9; configs from before
     # quota_bytes have none), everything else kept.
+    # An existing config gets the configured quota (B9; configs from before
+    # quota_bytes have none) and, when -w is given, its project_paths: the flag
+    # used to reach only `init`, so a re-provision dropped it in silence and
+    # `git create` then refused every path ("not under an allowed prefix
+    # (config project_paths: )"). The operator's -w set replaces the old one.
     "${S[@]}" python3 -c 'import json, os, sys
-p, q = sys.argv[1], int(sys.argv[2])
+p, q, paths = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 c = json.load(open(p))
+changed = False
 if c.get("quota_bytes") != q:
     c["quota_bytes"] = q
+    changed = True
+if paths and c.get("project_paths") != paths:
+    c["project_paths"] = paths
+    changed = True
+if changed:
     t = p + ".new"
     with open(t, "w") as f:
         json.dump(c, f, indent=2); f.write("\n"); f.flush(); os.fsync(f.fileno())
     os.chmod(t, 0o640); os.rename(t, p)
-    print("provision: quota_bytes=%d set in %s" % (q, p), file=sys.stderr)' "$config" $((quota * 1024))
+    print("provision: quota_bytes=%d project_paths=%s set in %s" % (q, paths, p), file=sys.stderr)' "$config" $((quota * 1024)) "${paths[@]}"
 fi
 if ! "${S[@]}" test -e "$config"; then
     # init runs as the service user (it creates the private directories);

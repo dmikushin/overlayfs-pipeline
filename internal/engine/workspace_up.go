@@ -486,8 +486,11 @@ func workspaceWaitReady(ctx context.Context, name, unit string, pid int, ready s
 			return err
 		}
 		if st["ActiveState"] != "active" || st["MainPID"] != strconv.Itoa(pid) {
-			return fmt.Errorf("workspace: container %s failed to start (unit %s: %s/%s status %s); journalctl --user -u %s",
-				name, unit, st["ActiveState"], st["Result"], st["ExecMainStatus"], unit)
+			// The unit's own output is an append: file (workspaceRunUnit), so the journal holds nothing about
+			// why the bridge stopped: every start failure carries that file's tail, the bridge's own first
+			// error, and names the file for the rest.
+			return fmt.Errorf("workspace: container %s failed to start (unit %s: %s/%s status %s): %s",
+				name, unit, st["ActiveState"], st["Result"], st["ExecMainStatus"], workspaceLogTail(name, 2000))
 		}
 		select {
 		case <-ctx.Done():
@@ -569,8 +572,11 @@ func workspaceReleaseGo(ctx context.Context, name, unit string, pid int, fifo st
 			return serr
 		}
 		if st["ActiveState"] != "active" || st["MainPID"] != strconv.Itoa(pid) {
-			return fmt.Errorf("workspace: container %s failed to start (unit %s: %s/%s status %s); journalctl --user -u %s",
-				name, unit, st["ActiveState"], st["Result"], st["ExecMainStatus"], unit)
+			// The unit's own output is an append: file (workspaceRunUnit), so the journal holds nothing about
+			// why the bridge stopped: every start failure carries that file's tail, the bridge's own first
+			// error, and names the file for the rest.
+			return fmt.Errorf("workspace: container %s failed to start (unit %s: %s/%s status %s): %s",
+				name, unit, st["ActiveState"], st["Result"], st["ExecMainStatus"], workspaceLogTail(name, 2000))
 		}
 		select {
 		case <-ctx.Done():

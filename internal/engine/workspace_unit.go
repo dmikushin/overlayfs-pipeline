@@ -22,7 +22,7 @@ var systemdVerb = func(ctx context.Context, verb string, args ...string) (string
 // workspaceUnitShow queries the unit as the Python client's unit_show did:
 // a failed query is not evidence of a stop (SPEC §4 `ps`), except that systemd
 // does not know the unit at all.
-func workspaceUnitShow(ctx context.Context, unit string) (map[string]string, error) {
+var workspaceUnitShow = func(ctx context.Context, unit string) (map[string]string, error) {
 	out, code, err := systemdVerb(ctx, "show", "-p", "ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState", unit)
 	if err != nil {
 		return nil, err
