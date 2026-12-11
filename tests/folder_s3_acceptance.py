@@ -380,7 +380,7 @@ def joblock_tests(e, mode="joblock"):
 
     def release_bg(fid):
         return subprocess.Popen(["sudo", "-n", "-u", AGENT, "/usr/bin/env", "-i", "PATH=/usr/bin", "HOME=" + e.home,
-                                 "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, e.service_bs, "folder", "release", fid],
+                                 "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, e.client_bs, "folder", "release", fid],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd="/")
 
     def next_round_removes(fid):
@@ -474,7 +474,7 @@ def lockname_tests(e):
     e.as_svc("sh", "-c", ': > "$1"', "x", legacy)
     inode = e.as_svc("stat", "-c", "%i", legacy).stdout.strip()
     create(e, "--name", "orphan")
-    r = e.as_agent(e.service_bs, "folder", "release", "orphan", check_rc=False)
+    r = e.as_agent(e.client_bs, "folder", "release", "orphan", check_rc=False)
     exists = e.as_svc("test", "-e", legacy, check_rc=False).returncode == 0
     after = e.as_svc("stat", "-c", "%i", legacy, check_rc=False).stdout.strip() if exists else ""
     check("lockname_orphan_legacy_inode", r.returncode == 0 and exists and after == inode,

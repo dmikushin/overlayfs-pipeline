@@ -89,7 +89,7 @@ class Launcher:
                "BUILD_SNAPSHOTTER_CONTROL=%s/control.sock" % RUN, "GIT_CONFIG_NOSYSTEM=1", "BWRAP_PYTHON=" + self.pkg,
                "LD_LIBRARY_PATH=" + self.pkg]
         cmd = ["python3", os.path.join(e.bin, "agent_sandbox.py"), "--project", "p", "--name", name,
-               "--client", e.service_bs, "--control", RUN + "/control.sock"]
+               "--client", e.client_bs, "--control", RUN + "/control.sock"]
         for kv in IDENTITY:
             cmd += ["--env", kv]
         return env + cmd + list(extra) + ["--", "sh", "-c", script]
@@ -302,10 +302,10 @@ def s6b_tests(e, L):
     #     (section 18).
     pf = os.path.join(e.home, "project-s6b.yml")
     r = e.as_agent("sh", "-c", "cat %s/overlayfs-pipeline.yml > %s && printf '  lease_idle_seconds: 4\n' >> %s && cd %s && %s up -f %s" % (
-                       e.src, pf, pf, e.src, e.service_bs, pf), check_rc=False)
+                       e.src, pf, pf, e.src, e.client_bs, pf), check_rc=False)
     check("s6b_up_accepts_lease_idle", r.returncode == 0, "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-600:]))
     bad = e.as_agent("sh", "-c", "cat %s > %s.bad && printf 'sandbox:\n  network: true\n' >> %s.bad && cd %s && %s up -f %s.bad" % (
-        pf, pf, pf, e.src, e.service_bs, pf), check_rc=False)
+        pf, pf, pf, e.src, e.client_bs, pf), check_rc=False)
     check("s6b_up_rejects_retired_sandbox_section", bad.returncode != 0 and "sandbox" in bad.stderr, "rc=%d err=%r" % (bad.returncode, bad.stderr[-300:]))
     # 13. A held folder for sections 14 and 15.
     p = L.start("s6l", "exec sleep 600")
@@ -345,7 +345,7 @@ def s6b_tests(e, L):
     # 18. `up` again with an idle reap time every folder exceeds at once: the folder pass (the
     #     daemon's, and the one run here) reaps each clean folder it sees, except a leased one.
     r = e.as_agent("sh", "-c", "sed 's/lease_idle_seconds: 4/lease_idle_seconds: 4\\n  idle_reap_hours: 0.0001/' %s > %s.reap && cd %s && %s up -f %s.reap" % (
-        pf, pf, e.src, e.service_bs, pf), check_rc=False)
+        pf, pf, e.src, e.client_bs, pf), check_rc=False)
     check("s6b_up_idle_reap", r.returncode == 0, "rc=%d err=%r" % (r.returncode, r.stderr[-400:]))
     time.sleep(3)
     # 14. A leased folder: ls names the holder, release refuses naming it, the folder pass keeps it.

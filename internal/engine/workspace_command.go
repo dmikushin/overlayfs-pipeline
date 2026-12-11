@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 )
 
 const workspaceUsage = `usage: workspace up -f FILE --name NAME [--bwrap BIN]
@@ -22,6 +23,11 @@ const workspaceUsage = `usage: workspace up -f FILE --name NAME [--bwrap BIN]
        workspace rm NAME [--discard]
        workspace logs NAME
 `
+
+// workspaceClientCommands: the commands this program answers over the control socket. ps, down, logs and up
+// are absent on purpose: they are the container's own words in this program, and the service's forms of them
+// still need a name (the collision the R3 split left open).
+var workspaceClientCommands = []string{"folder", "status", "explain", "config", "list", "head"}
 
 func workspaceCommand(ctx context.Context, args []string) error {
 	// `workspace` and `workspace --help` print the usage; only the first is an
@@ -42,10 +48,43 @@ func workspaceCommand(ctx context.Context, args []string) error {
 	if os.Getuid() == 0 || os.Getuid() != os.Geteuid() {
 		return usageError{errors.New("workspace runs with the caller's own, ordinary credentials")}
 	}
+	// The client commands are sent to the daemon over its control socket: this
+	// program is the one a user and an operator run as themselves (R3). The
+	// container's own words above keep their meaning; the service's ps, down,
+	// logs and the up that imports a source generation are not settled yet and
+	// stay here only as the client forms their names do not collide with.
+	if slices.Contains(workspaceClientCommands, args[0]) {
+		setupLogging(nil, args[0])
+		return client(ctx, args[0], args[1:])
+	}
 	switch args[0] {
+	case "service-logs":
+		// Ruling R1: the service's log over the control socket under its own word, so the container's `logs`
+		// keeps its meaning. `logs` in this program is the container's.
+		setupLogging(nil, "logs")
+		return client(ctx, "logs", args[1:])
+	case "sweep":
+		// The plan is the operator's (over the socket); applying it is the service's own work.
+		if flagBefore(args[1:], "apply") {
+			return usageError{fmt.Errorf("sweep -apply is the service's: it runs on the daemon's own machine " +
+				"(`workspaced sweep -config FILE -apply`); this program prints the plan")}
+		}
+		setupLogging(nil, "sweep")
+		return client(ctx, "sweep", args[1:])
+	case "agent":
+		// The agent channel, not the control socket: its own name and its own socket (BUILD_SNAPSHOTTER_AGENT),
+		// routed exactly as this program's other commands are (the launcher runs it inside the sandbox).
+		setupLogging(nil, args[0])
+		return agentClient(ctx, args[1:])
 	case "volume":
 		return workspaceVolumeMain(ctx, args)
 	case "up":
+		// The container's up names the container; without a name the project's up goes to the daemon (with
+		// --source it imports a source generation, which is the daemon's work, not this process's).
+		if !flagBefore(args[1:], "name") {
+			setupLogging(nil, "up")
+			return client(ctx, "up", args[1:])
+		}
 		return workspaceUpArgs(ctx, args[1:])
 	case "run-container":
 		// The hidden command (the unit's ExecStart, never a user's): it runs

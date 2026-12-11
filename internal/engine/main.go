@@ -206,6 +206,11 @@ func versionAsked(args []string) bool {
 	return len(args) > 0 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version")
 }
 
+// unsplitClientCommands: client commands whose service form still has no name in `workspace` (its ps, down
+// and logs are the container's). They keep the old route - this program answers them over the socket - until
+// those names are settled; every other client command is workspace's alone.
+var unsplitClientCommands = []string{"ps", "down", "logs"}
+
 func dispatch(ctx context.Context, args []string) (err error) {
 	// -version is answered first, by both programs: it is one build, so both
 	// report the same identity (the harness refuses a binary that does not).
@@ -226,10 +231,20 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	}
 	command, args := args[0], args[1:]
 	rawArgs := args
-	// Without a config the client commands go to the daemon.
+	// Without a config a client command is the workspace program's: it is the
+	// one that talks to the daemon (R3: `workspace` carries the user's and the
+	// operator's commands), and this program says so instead of answering a
+	// command whose home is the other binary.
 	if slices.Contains(clientCommands, command) && !flagBefore(args, "config") && os.Getenv(configEnv) == "" {
-		setupLogging(nil, command)
-		return client(ctx, command, args)
+		if slices.Contains(unsplitClientCommands, command) {
+			// ps, down and logs are also this program's container words in `workspace`: the service's forms of
+			// them have no name there yet, so they keep answering here until the R3 split names them.
+			setupLogging(nil, command)
+			return client(ctx, command, args)
+		}
+		return usageError{fmt.Errorf("%s is the workspace program's command: run `%s %s` as yourself, "+
+			"or set the service's config (workspaced %s -config FILE) to run it here as the service user",
+			command, programNameForSelf(ProgramWorkspace), command, command)}
 	}
 	if command == "daemon" || command == "serve" || command == "init" {
 		// The unit's UMask=0027 (and for init, which makes the service's

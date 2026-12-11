@@ -88,7 +88,7 @@ class Env:
                    "GIT_COMMITTER_EMAIL=agent@x"] + list(cmd), **kw)
 
     def bs(self, *args, **kw):
-        return self.as_agent(self.service_bs, *args, **kw)
+        return self.as_agent(self.client_bs, *args, **kw)
 
     def sandbox(self, folder, script, env=(), **kw):
         """Run SCRIPT (sh -c) as the agent in the folder's sandbox, built by the recipe
@@ -104,7 +104,7 @@ class Env:
         return self.as_agent("env", "BWRAP_PYTHON=" + os.path.join(self.bin, "py"),
                              "LD_LIBRARY_PATH=" + os.path.join(self.bin, "py"),
                              "python3", os.path.join(self.bin, "agent_sandbox.py"), "--folder", spec,
-                             "--client", self.service_bs, "--control", RUN + "/control.sock",
+                             "--client", self.client_bs, "--control", RUN + "/control.sock",
                              *extra, "--", "sh", "-c", script, **kw)
 
     # ------------------------------------------------------------ setup
@@ -261,7 +261,7 @@ git -C "$P" checkout -q k
         self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "IDLE=" + getattr(self.a, "idle_reap_hours", ""), "sh", "-c", script)
         self.src = P
         self.oid = {t: self.as_agent("git", "-C", P, "rev-parse", t).stdout.strip() for t in ("k", "k1", "k2")}
-        r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, self.service_bs), check_rc=False)
+        r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, self.client_bs), check_rc=False)
         if r.returncode != 0:
             raise SystemExit("folder_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
 
@@ -273,7 +273,7 @@ git -C "$P" checkout -q k
         return pub
 
     def _up_from(self, pub, what):
-        bs = self.service_bs   # up --source imports a source generation: the service program's command
+        bs = self.client_bs   # up --source: the client packs the source and the daemon imports it
         r = self.as_agent("sh", "-c", 'cd "$1" && git -c protocol.file.allow=always submodule update -q --init --recursive && "$2" up -f overlayfs-pipeline.yml --source .',
                           "up", pub, bs, check_rc=False)
         if r.returncode != 0:
@@ -649,7 +649,7 @@ def s2(e):
     # on the line) and the difference is materialized with mtime = now.
     x = e.as_agent("sh", "-c", "set -eu; cd %s; git checkout -q k1; sed -i 's/f_value() +/f_value() + 1000 +/' src/lib.c; "
                    "git commit -qam offline; git rev-parse HEAD; git checkout -q k" % e.src).stdout.strip()
-    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name s2-offline --base %s --json" % (e.src, e.service_bs, x), check_rc=False)
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name s2-offline --base %s --json" % (e.src, e.client_bs, x), check_rc=False)
     if check("s2_offline_create", r.returncode == 0, r.stderr[-400:]):
         fo = json.loads(r.stdout)
         x_tree = e.as_agent("git", "-C", e.src, "rev-parse", x + "^{tree}").stdout.strip()
@@ -691,7 +691,7 @@ def kills(e):
     for n, point in enumerate(points):
         e.stop_daemon()
         e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
-        r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, e.service_bs, n, k))
+        r = e.as_agent("sh", "-c", "cd %s && %s folder create --project p --name kill%d --base %s --json" % (e.src, e.client_bs, n, k))
         f = json.loads(r.stdout)
         before = shape_prepare(e, f)
         deliver(e, f)  # ruling F8: the agent's commit reaches the engine only in a request's pack
@@ -919,10 +919,10 @@ def keep(e):
                            'git -c protocol.file.allow=always submodule update -q --init --recursive',
                "pnb-k1", pub, e.oid["k1"])
     r = e.as_agent("sh", "-c", 'cd "$1" && "$2" up -f "$3" --source . && "$2" up -f "$3" --source "$4"',
-                   "pnb-up", e.src, e.service_bs, nb, pub, check_rc=False)
+                   "pnb-up", e.src, e.client_bs, nb, pub, check_rc=False)
     if not check("keep_nb_project_up", r.returncode == 0, (r.stdout + r.stderr)[-400:]):
         return
-    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, e.service_bs, e.oid["k"]), check_rc=False)
+    r = e.as_agent("sh", "-c", "cd %s && %s folder create --project pnb --name nb --base %s --json" % (e.src, e.client_bs, e.oid["k"]), check_rc=False)
     if not check("keep_nb_create", r.returncode == 0, r.stderr[-300:]):
         return
     g = json.loads(r.stdout)
