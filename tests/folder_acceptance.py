@@ -1567,6 +1567,15 @@ def overlay(e):
           r.returncode == 0 and "is up (version 2" in r.stdout and versions() == ["ov.1.dir-1", "ov.1.dir-2"]
           and {"ov.1.dir-1", "ov.1.dir-2"} <= snapshots(),
           "rc=%d out=%r versions=%s snaps=%s" % (r.returncode, r.stdout[-300:], versions(), sorted(snapshots())))
+    # Version 2 is a layer over version 1 (the design's "new versions snapshot the previous ones"),
+    # so version 1 is version 2's parent and the sweep protects ancestors: the plan offers nothing.
+    # That is the design, not a leak - a version becomes collectable only when no version above it
+    # and no folder record names it, and both are exercised with a folder in the second half.
+    plan = e.as_svc(e.service_bs, "sweep", "-config", e.config, check_rc=False)
+    check("overlay_sweep_plan_offers_nothing_in_a_chain",
+          plan.returncode == 0 and "eligible=0" in plan.stdout and "kept=3" in plan.stdout,
+          "rc=%d out=%r err=%r" % (plan.returncode, plan.stdout[-400:], plan.stderr[-600:]))
+
     # A sweep leaves both versions in the store: the current one and the one the base's record
     # lists, which a folder may still be sitting on (the folder half of this scenario comes with
     # O2's create path on an overlay base).

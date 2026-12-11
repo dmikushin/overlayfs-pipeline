@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"golang.org/x/sys/unix"
 )
 
@@ -316,5 +317,40 @@ func TestIsolationExposesForAnOverlaySeed(t *testing.T) {
 	}
 	if !seen[filepath.Dir(tar)] {
 		t.Fatalf("exposes %v, want the tar's directory %s", iso.Exposes, filepath.Dir(tar))
+	}
+}
+
+// TestProjectGenerationsForAnOverlayBase: the sweep's roots for an overlay base
+// are the versions the base's kind names - the current one, plus any a folder
+// still references - and not every committed snapshot whose name starts with
+// the project's: that is what a project whose record does not load gets, and an
+// overlay base must load. An unreferenced older version is therefore eligible.
+func TestProjectGenerationsForAnOverlayBase(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	bp := filepath.Join(cfg.ProjectPaths[0], "ov")
+	if err := os.MkdirAll(bp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := &project{name: "ov", cfg: cfg, file: &projectFile{Project: "ov", Path: bp}}
+	p.state = projectState{File: "version: 1\nproject: ov\npath: " + bp + "\n", Epoch: 1, Kind: overlayKindName}
+	if err := p.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveOverlayVersions(cfg, "ov", &overlayVersions{Versions: []overlayVersion{
+		{N: 1, Key: overlayVersionKey(p, 1)},
+		{N: 2, Key: overlayVersionKey(p, 2)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	records := map[string]snapshots.Info{
+		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: snapshots.KindCommitted},
+		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted},
+	}
+	got, err := projectGenerations(context.Background(), cfg, records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "ov.1.dir-2" {
+		t.Fatalf("sweep roots %v, want the current version alone (an unloadable project protects every ov.* snapshot)", got)
 	}
 }
