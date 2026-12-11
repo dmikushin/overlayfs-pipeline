@@ -261,3 +261,8 @@ mount:backend/folders/*/scratch-gitstate/view	folder_gitstate_go.go:folderGitSta
 # tree's bs was made to resolve. Rows outside the life the scenario drives (the adopt rows it no longer has,
 # and the legacy-uppers rows an older client writes) were checked symbol by symbol, not by a picture.
 # signed-by: Dario agent (independent reviewer B6, subagent of a94bc19d64b2d82c2) 2026-12-11 5a1be63
+# Re-signed by the SR slot (2026-12-11, main 031e554 + this branch) at 42b5981: the nine uppers/* rows went
+# with the legacy worktree client (no Go source writes or reads those paths after b43f682, and no scenario
+# pictures them), and b6_lifecycle_table still passes with them gone -- 735 paths and 8 mounts of a folder's
+# life, unmatched 0 -- on a root unique to the run, which is what made the SIGN run fail.
+# signed-by: Dario agent (independent reviewer SR, subagent of a94bc19d64b2d82c2) 2026-12-11 42b5981
