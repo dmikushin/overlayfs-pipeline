@@ -95,9 +95,9 @@ func fsReadMain() int {
 	}
 	logger = slog.New(slog.DiscardHandler)
 	if fsWriteProbe(req.Group) && cfg != nil {
-		// Test hook (selftest-fsread-dstate.sh): open a file for writing
-		// first, which on a frozen filesystem sleeps uninterruptibly
-		// (mnt_want_write): a helper that SIGKILL cannot end.
+		// Test hook (integration_test.py auditbound_dstate_selftest): open a
+		// file for writing first, which on a frozen filesystem sleeps
+		// uninterruptibly (mnt_want_write): a helper SIGKILL cannot end.
 		if f, err := os.Create(filepath.Join(cfg.State, ".fs-read-write-probe")); err == nil {
 			f.Close()
 		}

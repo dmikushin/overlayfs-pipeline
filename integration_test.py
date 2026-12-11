@@ -3472,18 +3472,324 @@ def messages_request_line(tmp):
 @scenario
 @via_identical
 def auditbound_dstate_selftest(tmp):
-    """slice-auditbound: tests/selftest-fsread-dstate.sh runs whole and passes on this tree, its audit
-    section included (a request with the log filesystem frozen answers within one bound and status
-    shows audit_records_dropped=1). The real-hang check the daemon-writes-the-log mutant must fail."""
-    script = Path(__file__).resolve().parent / 'tests/selftest-fsread-dstate.sh'
+    """H1/H2/H3/H9 and slice-auditbound: every read-only command answers within about one bound while its
+    filesystem is really hung -- the state lives on a suspended dm device, where an open for writing sleeps
+    in mnt_want_write, a wait SIGKILL does not end (the FS_READ_WRITE_PROBE hook picks that path, fsread.go,
+    main.go and auditbound.go). Needs sudo for the devices only; every device and mount is named
+    overlayfs-pipeline-selftest-*."""
     work = Path(tmp) / 'dstate'
-    r = subprocess.run(['bash', script, str(binary), str(work)], capture_output=True, text=True,
-                       env=dict(os.environ, WT_TEST_FUSE=scratch_paths.fork_binary()))
-    tail = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ''
-    assert r.returncode == 0 and tail.startswith('total=') and ' failed=0' in tail, \
-        (r.returncode, tail, r.stdout[-2000:], r.stderr[-500:])
-    assert 'PASS: audit-request' in r.stdout and 'PASS: audit-drop-counted' in r.stdout, r.stdout[-2000:]
-    print(f'PASS: selftest-fsread-dstate.sh on this tree: {tail}', flush=True)
+    work.mkdir()
+    bound, limit_ms = 2, 3500  # bound + 0.2 s two polls of the stuck check + slack
+    dev, ldev = (f'overlayfs-pipeline-selftest-{n}-{os.getpid()}' for n in ('hy3r', 'ab'))
+    mnt, lmnt, fmt = work / f'{dev}-mnt', work / f'{ldev}-mnt', work / 'fmt'
+    loops, servers, checks = [], [], []
+    base_env = {k: v for k, v in os.environ.items()
+                if k not in ('BUILD_SNAPSHOTTER_CONTROL', 'BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE')}
+
+    def sudo(*cmd, **kw):
+        return subprocess.run(['sudo', '-n', *map(str, cmd)], capture_output=True, text=True, **kw)
+
+    def check(name, ok, detail):
+        checks.append((name, ok))
+        print(f'{"PASS" if ok else "FAIL"}: {name}: {detail}', flush=True)
+
+    def device(img, name, mountpoint):
+        """A 64 MiB ext4 on a dm device over IMG, mounted at MOUNTPOINT and owned by this uid."""
+        mountpoint.mkdir(exist_ok=True)
+        subprocess.run(['truncate', '-s', '64M', str(img)], check=True)
+        loop = sudo('losetup', '-f', '--show', img).stdout.strip()
+        loops.append(loop)
+        sectors = sudo('blockdev', '--getsz', loop).stdout.strip()
+        assert sudo('dmsetup', 'create', name, input=f'0 {sectors} linear {loop} 0\n').returncode == 0, name
+        assert sudo('mkfs.ext4', '-q', f'/dev/mapper/{name}').returncode == 0, name
+        assert sudo('mount', f'/dev/mapper/{name}', mountpoint).returncode == 0, name
+        assert sudo('chown', f'{os.getuid()}:{os.getgid()}', mountpoint).returncode == 0, name
+
+    def resume(name):
+        return lambda: sudo('dmsetup', 'resume', name)
+
+    def bounded(out, err, unblock, *cmd, env=None):
+        """CMD with its output in OUT/ERR, given 10 s: if it still runs, UNBLOCK it (a regression: the
+        command hangs with the filesystem) so this never hangs; (rc, ms), rc 124 when found hanging."""
+        start = time.monotonic()
+        with open(out, 'wb') as o, open(err, 'wb') as e:
+            proc = subprocess.Popen([str(c) for c in cmd], stdout=o, stderr=e, env=env or base_env)
+        for _ in range(100):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        ms = int((time.monotonic() - start) * 1000)
+        if proc.poll() is None:
+            unblock()
+            proc.wait()
+            return 124, ms
+        return proc.returncode, ms
+
+    def uncache(root):
+        """Drop every file's page cache (fadvise DONTNEED), so its next read goes to the suspended device."""
+        for dirpath, _, filenames in os.walk(root):
+            for name in filenames:
+                try:
+                    fd = os.open(os.path.join(dirpath, name), os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+
+    def helpers_in_d():
+        """fs-read helpers of this uid with a thread in D state. A helper killed while a thread is stuck is a
+        zombie leader whose environ, exe and cmdline are gone -- each read is separate, and the state file
+        is what still answers (measured: threads Z and D, /proc/PID/environ raising ESRCH). Only the binary
+        under test's processes count: another run of the suite may use a binary of the same name."""
+        found = 0
+        for pid in subprocess.run(['pgrep', '-u', str(os.getuid()), '-x', binary.name[:15]],
+                                  capture_output=True, text=True).stdout.split():
+            def read(path, encoding=None):
+                try:
+                    return Path(path).read_text(encoding=encoding) if encoding else Path(path).read_bytes()
+                except OSError:
+                    return None
+            environ = read(f'/proc/{pid}/environ')
+            status = read(f'/proc/{pid}/status', 'utf-8')
+            try:
+                exe = os.readlink(f'/proc/{pid}/exe')
+            except OSError:
+                exe = None  # a zombie: its exe link is gone, and its env and cmdline with it
+            zombie = status is not None and any(l.startswith('State:') and l.split()[1] == 'Z'
+                                                for l in status.splitlines())
+            if exe is not None and not zombie and os.path.realpath(exe) != os.path.realpath(binary):
+                continue
+            if not zombie and (environ is None or b'BUILD_SNAPSHOTTER_FS_READ_HELPER=1' not in environ.split(b'\0')):
+                continue
+            try:
+                tasks = os.listdir(f'/proc/{pid}/task')
+            except OSError:
+                continue
+            for task in tasks:
+                try:
+                    state = open(f'/proc/{pid}/task/{task}/status').read().splitlines()
+                    wchan = open(f'/proc/{pid}/task/{task}/wchan').read().strip()
+                except OSError:
+                    continue
+                if any(l.startswith('State:') and l.split()[1] == 'D' for l in state):
+                    with open(work / 'helpers.txt', 'a') as f:
+                        f.write(f'pid {pid} task {task} D wchan={wchan}\n')
+                    found += 1
+                    break
+        return found
+
+    def start_server(*args, err, env=None):
+        with open(err, 'wb') as e:
+            proc = subprocess.Popen([str(a) for a in (binary, *args)], stderr=e, env=env or base_env)
+        servers.append(proc)
+        return proc
+
+    def wait_for_socket(path, seconds=10):
+        for _ in range(int(seconds / 0.1)):
+            if Path(path).exists():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def cleanup():
+        sudo('dmsetup', 'resume', dev)
+        sudo('dmsetup', 'resume', ldev)
+        for proc in servers:
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in servers:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        for mountpoint in (mnt, lmnt):
+            sudo('umount', mountpoint)
+        for name in (dev, ldev):
+            if sudo('dmsetup', 'remove', '--retry', name).returncode:
+                # A process of another mount namespace that copied the mount keeps the device open.
+                for info in Path('/proc').glob('[0-9]*/mountinfo'):
+                    try:
+                        text = info.read_text()
+                    except OSError:
+                        continue
+                    if name in text:
+                        print(f'cleanup: {name} still mounted in the namespace of pid {info.parent.name}', flush=True)
+        for loop in loops:
+            sudo('losetup', '-d', loop)
+
+    def head_field(path):
+        return next((l for l in Path(path).read_text().splitlines() if l.startswith('head=')), '')
+
+    try:
+        # --- direct, with a serve for the plugin socket
+        device(work / f'{dev}.img', dev, mnt)
+        c = work / 'c.json'
+        good(subprocess.run([binary, 'init', '-config', c, '-root', work / 'root', '-socket', work / 'sock' / 's.sock',
+                             '-state', mnt / 'state', '-view', work / 'view', '-request-timeout', str(bound),
+                             '-readonly-plugin-timeout', '1', '-projects', mnt / 'projects', '-user-quota', 'off',
+                             '-control', work / 'ctl.sock', '-read-only-clients', '1', '-max-clients-per-uid', '64'],
+                            capture_output=True, text=True, env=base_env))
+        (mnt / 'state' / 'head').write_text('seed\n')
+        (mnt / 'projects').mkdir(parents=True, exist_ok=True)  # init made it
+        (mnt / 'projects' / 'q.json').write_text('{}')  # a record the gate's load reads
+        start_server('serve', '-config', c, err=work / 'serve.log')
+        assert wait_for_socket(work / 'sock' / 's.sock', 5), 'serve did not bind'
+        r = subprocess.run([binary, 'status', '-config', c], capture_output=True, text=True, env=base_env)
+        check('warm', r.returncode == 0, f'status before the suspend exit={r.returncode}')
+        subprocess.run(['sync'], check=True)
+        uncache(mnt / 'state')
+        (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
+        sudo('dmsetup', 'suspend', dev)
+        # H3: without the write hook, status takes no write access anywhere: every helper it kills sleeps
+        # killably and is gone 1 s later (an open for writing would sleep in mnt_want_write and stay).
+        rc, ms = bounded(work / 'ro.out', work / 'ro.err', resume(dev), binary, 'status', '-config', c)
+        time.sleep(1)
+        left = helpers_in_d()
+        check('readonly', rc == 0 and left == 0 and 'head=unknown' in (work / 'ro.out').read_text(),
+              f'status exited {rc} after {ms} ms; helpers left in D: {left}')
+        with_probe = dict(base_env, BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE='state')
+        rc, ms = bounded(work / 'direct.out', work / 'direct.err', resume(dev), binary, 'status', '-config', c, env=with_probe)
+        check('direct-exit', ms < limit_ms and rc == 0, f'status exited {rc} after {ms} ms with the device suspended (limit {limit_ms})')
+        field = head_field(work / 'direct.out')
+        check('direct-field', re.search(r'^head=unknown \(.*filesystem unresponsive: fs-read state', field) is not None, field[:150])
+        time.sleep(1)
+        hung = helpers_in_d()
+        check('direct-real-hang', hung >= 1, f'fs-read helpers still in D state 1 s after their SIGKILL: {hung}')
+        rc, ms = bounded(work / 'direct2.out', work / 'direct2.err', resume(dev), binary, 'status', '-config', c, env=with_probe)
+        field = head_field(work / 'direct2.out')
+        check('direct-one-in-flight', 'earlier command has not returned' in field and ms < limit_ms,
+              f'second status exited {rc} after {ms} ms: {field[:140]}')
+        sudo('dmsetup', 'resume', dev)
+        time.sleep(0.5)
+        gone = helpers_in_d()
+        check('direct-helpers-gone', gone == 0, 'no fs-read helper left after the resume')
+        servers[-1].terminate()
+        servers[-1].wait()
+
+        # --- through the daemon: every read-only command's helper opens a file for writing first (stuck
+        # where SIGKILL does not reach once the filesystem is frozen).
+        with_probe = dict(base_env, BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE='state,cmd-head,cmd-list,cmd-ps,'
+                                                            'cmd-logs,cmd-config,cmd-explain')
+        start_server('daemon', '-config', c, err=work / 'daemon.log', env=with_probe)
+        through = dict(with_probe, BUILD_SNAPSHOTTER_CONTROL=str(work / 'ctl.sock'))
+        # The daemon opens its control socket before its start has succeeded: until then every request
+        # answers 75 "starting since ..."; wait for an answer, not only for the sockets.
+        for _ in range(100):
+            if (work / 'ctl.sock').exists() and (work / 'sock' / 's.sock').exists() and \
+                    subprocess.run([binary, 'status'], capture_output=True, env=through).returncode == 0:
+                break
+            time.sleep(0.1)
+        r = subprocess.run([binary, 'status'], capture_output=True, text=True, env=through)
+        check('daemon-warm', r.returncode == 0, f'status through the daemon before the suspend (rc={r.returncode})')
+        subprocess.run(['sync'], check=True)
+        uncache(mnt / 'state')
+        uncache(mnt / 'projects')
+        (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
+        sudo('dmsetup', 'suspend', dev)
+        for n in (1, 2, 3):
+            rc, ms = bounded(work / f'daemon{n}.out', work / f'daemon{n}.err', resume(dev), binary, 'status', env=through)
+            check(f'daemon-exit-{n}', ms < limit_ms,
+                  f'status {n} through the daemon exited {rc} after {ms} ms (one read-only slot; limit {limit_ms})')
+        field = head_field(work / 'daemon3.out')
+        check('daemon-one-in-flight', 'earlier command has not returned' in field, field[:160])
+        in_d = helpers_in_d()
+        check('daemon-helpers', in_d == 1, f'fs-read helpers in D state after 3 requests: {in_d} (one: the state group\'s, in flight)')
+        # The other read-only commands, each through the daemon: refused with 75 naming the command within
+        # its bound (list and ps: + the plugin deadline).
+        for argv in (('head',), ('list',), ('ps',), ('logs',), ('config',), ('explain', '0123456789ab')):
+            name = argv[0]
+            limit = limit_ms + 1000 if name in ('list', 'ps') else limit_ms
+            rc, ms = bounded(work / f'cmd-{name}.out', work / f'cmd-{name}.err', resume(dev), binary, *argv, env=through)
+            err = (work / f'cmd-{name}.err').read_text()
+            unresponsive = f'filesystem unresponsive: {name} ('
+            check(f'cmd-{name}', ms < limit and rc == 75 and unresponsive in err,
+                  f'{" ".join(argv)} through the daemon exited {rc} after {ms} ms (limit {limit}): '
+                  + next((l for l in err.splitlines() if unresponsive in l), '')[-110:])
+        rc, ms = bounded(work / 'cmd-head2.out', work / 'cmd-head2.err', resume(dev), binary, 'head', env=through)
+        err = (work / 'cmd-head2.err').read_text()
+        check('cmd-head-one-in-flight', ms < 1000 and rc == 75 and 'earlier command has not returned' in err,
+              f'second head exited {rc} after {ms} ms')
+        # The runtime gate (H6): a folder create of project q, whose record the gate cannot read.
+        rc, ms = bounded(work / 'gate.out', work / 'gate.err', resume(dev), binary, 'folder', 'create', '--project', 'q', env=through)
+        err = (work / 'gate.err').read_text()
+        check('gate', ms < limit_ms and rc == 75 and 'runtime gate of project q' in err,
+              f'folder create --project q exited {rc} after {ms} ms: '
+              + next((l for l in err.splitlines() if 'runtime gate' in l), '')[-140:])
+        sudo('dmsetup', 'resume', dev)
+        servers[-1].terminate()
+        servers[-1].wait()
+
+        # --- audit (slice-auditbound): the LOG filesystem frozen, the state healthy. The daemon logs to
+        # LMNT/log/audit.jsonl on its own suspended dm device; its audit-append helper opens a file for
+        # writing there first, which on the frozen filesystem sleeps where SIGKILL does not reach. A client
+        # request through this daemon must still answer within about one bound, and status must show the
+        # drop counter.
+        a = work / 'audit'
+        a.mkdir()
+        lmnt.mkdir()
+        device(work / f'{ldev}.img', ldev, lmnt)
+        ac = a / 'c.json'
+        good(subprocess.run([binary, 'init', '-config', ac, '-root', a / 'root', '-socket', a / 'sock' / 's.sock',
+                             '-state', a / 'state', '-view', a / 'view', '-request-timeout', str(bound),
+                             '-user-quota', 'off', '-control', a / 'ctl.sock', '-log-file', lmnt / 'log' / 'audit.jsonl'],
+                            capture_output=True, text=True, env=base_env))
+        (a / 'state' / 'head').write_text('seed\n')
+        audit_env = dict(base_env, BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE='audit-append')
+        start_server('daemon', '-config', ac, err=a / 'daemon.log', env=audit_env)
+        through_audit = dict(audit_env, BUILD_SNAPSHOTTER_CONTROL=str(a / 'ctl.sock'))
+        for _ in range(100):
+            if (a / 'ctl.sock').exists() and 'daemon listening' in (a / 'daemon.log').read_text():
+                break
+            time.sleep(0.1)
+        r = subprocess.run([binary, 'status'], capture_output=True, text=True, env=through_audit)
+        check('audit-warm', r.returncode == 0, f'status through the audit daemon before the suspend exit={r.returncode}')
+        check('audit-counter-zero', 'audit_records_dropped=0' in r.stdout,
+              'status shows audit_records_dropped=0 before the suspend: ' + next((l for l in r.stdout.splitlines() if l.startswith('audit_records_dropped')), ''))
+        subprocess.run(['sync'], check=True)
+        uncache(lmnt)
+        uncache(a)
+        sudo('dmsetup', 'suspend', ldev)
+        rc, ms = bounded(a / 'req.out', a / 'req.err', resume(ldev), binary, 'head', env=through_audit)
+        check('audit-request', ms < limit_ms and rc == 0 and (a / 'req.out').read_text().startswith('seed'),
+              f'head through the daemon with the log frozen exited {rc} after {ms} ms (limit {limit_ms}): '
+              + (a / 'req.err').read_text()[:120])
+        # The first status can race the first bounded helper (still within its bound, its drop not yet
+        # counted); poll until the counter is non-zero (every run bounded).
+        drops = None
+        for _ in range(30):
+            rc, ms = bounded(a / 'st.out', a / 'st.err', resume(ldev), binary, 'status', env=through_audit)
+            drops = next((l.split('=', 1)[1] for l in (a / 'st.out').read_text().splitlines()
+                          if l.startswith('audit_records_dropped=')), None)
+            if drops is not None and drops.isdigit() and int(drops) >= 1:
+                break
+            time.sleep(0.2)
+        check('audit-drop-counted', drops is not None and drops.isdigit() and int(drops) >= 1,
+              f'status with the log frozen: audit_records_dropped={drops or "none"} (want >= 1), last exited {rc} after {ms} ms')
+        sudo('dmsetup', 'resume', ldev)
+        servers[-1].terminate()
+        servers[-1].wait()
+
+        # --- format_version a FIFO (no device)
+        good(subprocess.run([binary, 'init', '-config', fmt / 'c.json', '-root', fmt / 'root', '-socket', fmt / 'sock' / 's.sock',
+                             '-state', fmt / 'state', '-view', fmt / 'view', '-request-timeout', str(bound),
+                             '-user-quota', 'off'], capture_output=True, text=True, env=base_env))
+        (fmt / 'state' / 'format_version').unlink(missing_ok=True)
+        os.mkfifo(fmt / 'state' / 'format_version')
+        rc, ms = bounded(fmt / 'out', fmt / 'err', lambda: open(fmt / 'state' / 'format_version', 'w').close(),
+                         binary, 'status', '-config', fmt / 'c.json')
+        check('format-exit', ms < limit_ms and rc == 75,
+              f'status exited {rc} after {ms} ms with format_version a FIFO: '
+              + next((l for l in (fmt / 'out').read_text().splitlines() if 'state_format_error=' in l), '')[:120])
+    finally:
+        cleanup()
+    passed = sum(1 for _, ok in checks if ok)
+    print(f'auditbound_dstate_selftest: total={len(checks)} passed={passed} failed={len(checks) - passed}'
+          + ''.join(f' fail{i + 1}={n}' for i, (n, ok) in enumerate(checks) if not ok), flush=True)
+    assert len(checks) == 26, [n for n, _ in checks]
+    assert passed == len(checks), [n for n, ok in checks if not ok]
 
 
 # Fixtures are directories this harness creates and must reclaim (engine goal

@@ -340,9 +340,9 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return runCommandHelper(cfg, command, rawArgs)
 	}
 	if readOnlyHelped[command] && os.Getenv(fsReadHelperEnv) != "" && fsWriteProbe("cmd-"+command) {
-		// Test hook (selftest-fsread-dstate.sh): the command's helper opens
-		// a file for writing first, which on a frozen filesystem sleeps
-		// where SIGKILL does not reach.
+		// Test hook (integration_test.py auditbound_dstate_selftest): the
+		// command's helper opens a file for writing first, which on a frozen
+		// filesystem sleeps where SIGKILL does not reach.
 		if f, err := os.Create(filepath.Join(cfg.State, ".fs-read-write-probe")); err == nil {
 			f.Close()
 		}
