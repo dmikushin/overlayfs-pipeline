@@ -1,8 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -224,8 +224,8 @@ func TestAsyncWriterLineBound(t *testing.T) {
 			default:
 			}
 			w.mu.Lock()
-		n := cap(w.partial)
-		w.mu.Unlock()
+			n := cap(w.partial)
+			w.mu.Unlock()
 			select {
 			case sampled <- n:
 			default:

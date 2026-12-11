@@ -46,7 +46,7 @@ func TestSpaceBreakdownSums(t *testing.T) {
 	}
 	cfg := Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
 		Projects: filepath.Join(dir, "projects"),
-		LogFile: filepath.Join(dir, "log", "audit.jsonl"), ProjectPaths: []string{dir}, LogMaxBytes: 1 << 20, LogKeep: 2}
+		LogFile:  filepath.Join(dir, "log", "audit.jsonl"), ProjectPaths: []string{dir}, LogMaxBytes: 1 << 20, LogKeep: 2}
 	yml := fmt.Sprintf("version: 1\nproject: p\npath: %s\n", filepath.Join(dir, "land"))
 	if _, err := parseProjectFile(&cfg, []byte(yml)); err != nil {
 		t.Fatal(err)

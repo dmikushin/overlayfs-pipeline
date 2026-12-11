@@ -147,17 +147,17 @@ type auditItem struct {
 // the log filesystem: it queues the record and one goroutine appends the
 // queue, batch by batch, through bounded helpers, in order.
 type auditBounded struct {
-	cfg    *Config
-	drops  auditDrops
+	cfg     *Config
+	drops   auditDrops
 	argvOut *os.File // tests only (TestRedactingHandler): argv lines go direct
 
-	mu        sync.Mutex
-	cond      *sync.Cond
-	queue     []auditItem
-	closed    bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      []auditItem
+	closed     bool
 	generation int // queued batches seen
-	drained   int // batches appended (or counted as dropped)
-	wg        sync.WaitGroup
+	drained    int // batches appended (or counted as dropped)
+	wg         sync.WaitGroup
 }
 
 // auditSinkGlobal is the process's one audit sink (set by setupLogging); nil
