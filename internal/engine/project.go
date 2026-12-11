@@ -233,6 +233,10 @@ type projectState struct {
 	// it (an operator's own up, or one from before this field) stays
 	// operator-only for purging; nothing is migrated.
 	Owner int `json:"owner,omitempty"`
+	// Kind is the kind of the base (baseKind, OVERLAY-DESIGN O1). Empty in a
+	// record written before the kind existed, and then a git base: every base
+	// was a repository then, and a record is never migrated.
+	Kind string `json:"kind,omitempty"`
 }
 
 // reservedPrefixes are the managed and checkpoint prefixes of snapshot
@@ -874,33 +878,6 @@ func receiveObjectsFrom(repo string, objects io.Reader) error {
 	return nil
 }
 
-// generationOf is the snapshot of the nearest first-parent ancestor of the
-// published line (its tip first) that has one in the project's current epoch,
-// named <project>.<epoch>.git-<oid> (or its flat- checkpoint); "" when none of
-// the 256 nearest has.
-func generationOf(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
-	// Bounded by ctx (a sweep's sweep_timeout_seconds): a hung git ends with it.
-	if err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run(); err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", nil // nothing published
-	}
-	out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", publishedRef, "--").Output()
-	if err != nil {
-		return "", fmt.Errorf("project %s: list the history of %s: %w", p.name, publishedRef, err)
-	}
-	for _, oid := range strings.Fields(string(out)) {
-		name := p.prefix(p.state.Epoch) + oid
-		for _, candidate := range []string{name, "flat-" + name} {
-			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
-				return name, nil
-			}
-		}
-	}
-	return "", nil
-}
-
 func projectNames(cfg *Config) ([]string, error) {
 	if cfg.Projects == "" {
 		return nil, nil
@@ -942,13 +919,15 @@ func projectGenerations(ctx context.Context, cfg *Config, records map[string]sna
 		if p.state.Down {
 			continue
 		}
-		generation, err := generationOf(ctx, p, records)
+		k, err := kindOf(p)
 		if err != nil {
 			return nil, err
 		}
-		if generation != "" {
-			generations = append(generations, generation)
+		roots, err := k.Roots(ctx, p, records)
+		if err != nil {
+			return nil, err
 		}
+		generations = append(generations, roots...)
 	}
 	return generations, nil
 }
@@ -974,7 +953,11 @@ func printGeneration(ctx context.Context, cfg *Config, name string) error {
 	if err != nil {
 		return err
 	}
-	generation, err := generationOf(ctx, p, records)
+	k, err := kindOf(p)
+	if err != nil {
+		return err
+	}
+	generation, err := k.Generation(ctx, p, records)
 	if err != nil {
 		return err
 	}

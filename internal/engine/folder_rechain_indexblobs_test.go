@@ -85,8 +85,7 @@ func TestRecoverIndexBlobsReadsALinkTarget(t *testing.T) {
 			t.Fatalf("update-index: %v %s", err, out)
 		}
 	}
-	s := &shadowTake{r: &folderRecord{ID: "f", Project: "p", Store: d, Repo: filepath.Join(d, "p", "folders", "f.git"),
-		EmptyHooks: filepath.Join(d, "hooks"), Canonical: src}, view: view, gitView: gitView, store: src,
+	s := &shadowTake{r: &folderRecord{ID: "f", Project: "p", Store: d, Git: &folderGit{Repo: filepath.Join(d, "p", "folders", "f.git"), EmptyHooks: filepath.Join(d, "hooks"), Canonical: src}}, view: view, gitView: gitView, store: src,
 		scratch: d, objects: filepath.Join(d, "objects")}
 	if err := os.MkdirAll(s.objects, 0700); err != nil {
 		t.Fatal(err)
@@ -111,7 +110,7 @@ func TestRecoverIndexBlobsReportsGitFailure(t *testing.T) {
 	if err := os.MkdirAll(gitView, 0700); err != nil {
 		t.Fatal(err)
 	}
-	s := &shadowTake{r: &folderRecord{ID: "f", EmptyHooks: filepath.Join(d, "hooks")}, view: filepath.Join(d, "view"),
+	s := &shadowTake{r: &folderRecord{ID: "f", Git: &folderGit{EmptyHooks: filepath.Join(d, "hooks")}}, view: filepath.Join(d, "view"),
 		gitView: gitView, scratch: d, objects: filepath.Join(d, "objects")}
 	os.MkdirAll(s.view, 0700)
 	os.MkdirAll(s.objects, 0700)

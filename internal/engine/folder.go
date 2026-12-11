@@ -57,60 +57,81 @@ var (
 )
 
 // folderRecord is <state>/folders/<id>.json.
+//
+// The generic fields are every folder's. Git is the git kind's record
+// (folder_git.go, OVERLAY-DESIGN O1): the commit the folder stands on, its
+// repository, its shadow and restore state. nil for a folder of any other
+// kind, and nil in a record written before the kinds existed, which is
+// refused when it is read (loadFolder).
 type folderRecord struct {
 	ID       string `json:"id"`
 	Project  string `json:"project"`
 	OwnerUID int    `json:"owner_uid"`
 	OwnerGID int    `json:"owner_gid"`
-	// Base is the commit the folder stands on; Generation the snapshot of
-	// its nearest first-parent ancestor that has one (GenCommit), whose
-	// chain is Lowers (top first), pinned by the view snapshot View.
-	Base       string   `json:"base"`
-	Generation string   `json:"generation"`
-	GenCommit  string   `json:"gen_commit"`
-	Lowers     []string `json:"lowers"`
-	View       string   `json:"view"`
-	Views      int      `json:"views"`
-	// Head is HEAD as the engine last set it (create, rechain).
-	Head            string   `json:"head"`
-	Materialized    []string `json:"materialized,omitempty"`
-	Conflicts       []string `json:"conflicts,omitempty"`
+	// Kind is the kind of the folder's base: "" and "git" are the git kind
+	// (every folder made before the kinds is git's).
+	Kind string `json:"kind,omitempty"`
+	// Generation is the snapshot of the base's nearest first-parent ancestor
+	// that has one, whose chain is Lowers (top first), pinned by the view
+	// snapshot View.
+	Generation      string   `json:"generation"`
+	Lowers          []string `json:"lowers"`
+	View            string   `json:"view"`
+	Views           int      `json:"views"`
 	Mount           string   `json:"mount"`
 	Parent          string   `json:"parent"`
 	PathInContainer string   `json:"path_in_container"`
 	Store           string   `json:"store"`
-	SentObjects     string   `json:"sent_objects,omitempty"`
-	// The folder's own repository (folder_repo.go), its git mount and that
-	// mount's parent (a sandbox binds the parent at dir(Repo)), the engine's
-	// empty hooks directory, and the canonical repository.
-	Repo          string `json:"repo"`
-	RepoParent    string `json:"repo_parent"`
-	RepoMount     string `json:"repo_mount"`
-	EmptyHooks    string `json:"empty_hooks"`
-	Canonical     string `json:"canonical"`
-	MaxUpperBytes uint64 `json:"max_upper_bytes"`
-	TrashMaxBytes uint64 `json:"trash_max_bytes"`
-	Created       string `json:"created"`
-	Rechains      int    `json:"rechains"`
+	MaxUpperBytes   uint64   `json:"max_upper_bytes"`
+	TrashMaxBytes   uint64   `json:"trash_max_bytes"`
+	Created         string   `json:"created"`
 	// BuildDirs: the project's build paths inside the tree as of create or
 	// restore (project.folderWorkRules: folder.build_dirs plus the cache
-	// git bases inside the tree): the fork's trash_exclude prefixes (C4), the
+	// gits inside the tree): the fork's trash_exclude prefixes (C4), the
 	// only places a rechain deletes ignored files (C2 as corrected), and
 	// where ignored files are not work for the shadow and the reaper (A5).
 	// IgnoredWork: folder.ignored_work, globs of ignored files that are work
-	// even there. Cleaned: what the last rechain deleted, so the removal is
-	// shown by ls/status and never silent.
-	BuildDirs   []string       `json:"build_dirs,omitempty"`
-	IgnoredWork []string       `json:"ignored_work,omitempty"`
-	Cleaned     *folderCleaned `json:"cleaned,omitempty"`
+	// even there.
+	BuildDirs   []string `json:"build_dirs,omitempty"`
+	IgnoredWork []string `json:"ignored_work,omitempty"`
 	// Pending is the operation a job unit runs next (folder-job reads it).
 	Pending *folderPending `json:"pending,omitempty"`
-	// Shadow: the last shadow taken or confirmed current; Lost: why the
-	// folder could not be rebuilt after a store loss; Restored: what its
-	// last rebuild kept and lost.
-	Shadow   *folderShadow   `json:"shadow,omitempty"`
+	// Lost: why the folder could not be rebuilt after a store loss;
+	// Restored: what its last rebuild kept and lost.
 	Lost     *folderLost     `json:"lost,omitempty"`
 	Restored *folderRestored `json:"restored,omitempty"`
+	// Lease: the sandbox holding the folder (folder_lease.go, amendment
+	// S5); release and the reaper leave a live lease's folder alone.
+	Lease *folderLease `json:"lease,omitempty"`
+	// Git: the git kind's fields (folder_git.go).
+	Git *folderGit `json:"git"`
+}
+
+// folderGit is the git kind's part of a folder record (OVERLAY-DESIGN O1).
+type folderGit struct {
+	// Base is the commit the folder stands on; GenCommit the ancestor
+	// Generation is the snapshot of.
+	Base      string `json:"base"`
+	GenCommit string `json:"gen_commit"`
+	// Head is HEAD as the engine last set it (create, rechain).
+	Head         string   `json:"head"`
+	Materialized []string `json:"materialized,omitempty"`
+	Conflicts    []string `json:"conflicts,omitempty"`
+	SentObjects  string   `json:"sent_objects,omitempty"`
+	// The folder's own repository (folder_repo.go), its git mount and that
+	// mount's parent (a sandbox binds the parent at dir(Repo)), the engine's
+	// empty hooks directory, and the canonical repository.
+	Repo       string `json:"repo"`
+	RepoParent string `json:"repo_parent"`
+	RepoMount  string `json:"repo_mount"`
+	EmptyHooks string `json:"empty_hooks"`
+	Canonical  string `json:"canonical"`
+	Rechains   int    `json:"rechains"`
+	// Cleaned: what the last rechain deleted, so the removal is shown by
+	// ls/status and never silent.
+	Cleaned *folderCleaned `json:"cleaned,omitempty"`
+	// Shadow: the last shadow taken or confirmed current.
+	Shadow *folderShadow `json:"shadow,omitempty"`
 	// ShadowRefused: the last shadow would have made the shadow repository
 	// exceed its cap; it was refused and the folder is not reapable until a
 	// shadow fits (ruling F5).
@@ -122,9 +143,15 @@ type folderRecord struct {
 	// the folder's next request after its pack import.
 	Waiting        *folderWaiting `json:"waiting,omitempty"`
 	WaitingRechain *folderWaiting `json:"waiting_rechain,omitempty"`
-	// Lease: the sandbox holding the folder (folder_lease.go, amendment
-	// S5); release and the reaper leave a live lease's folder alone.
-	Lease *folderLease `json:"lease,omitempty"`
+}
+
+// gitOrNil is the git part of a record that may predate the split; a caller
+// that has not loaded the record through loadFolder sees nil.
+func (r *folderRecord) gitOrNil() *folderGit {
+	if r.Git == nil {
+		return &folderGit{}
+	}
+	return r.Git
 }
 
 // folderWaiting: a job deferred to the folder's next request (ruling F8).
@@ -632,16 +659,16 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		gid, _ = strconv.Atoi(u.Gid)
 	}
 	maxUpper, trashMax := p.folderCaps(cfg)
-	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id),
+	r := &folderRecord{ID: id, Project: name, OwnerUID: uid, OwnerGID: gid, Store: cfg.folderStore(id), Kind: gitFolder{}.Kind(),
 		Parent: filepath.Join(cfg.foldersDir(), id), PathInContainer: p.file.Path,
 		MaxUpperBytes: maxUpper, TrashMaxBytes: trashMax, Created: time.Now().UTC().Format(time.RFC3339)}
 	r.Mount = filepath.Join(r.Parent, filepath.Base(p.file.Path))
 	if r.BuildDirs, r.IgnoredWork, err = p.folderWorkRules(); err != nil {
 		return err
 	}
-	r.Repo, r.EmptyHooks, r.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
-	r.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
-	r.RepoMount = filepath.Join(r.RepoParent, id+".git")
+	r.Git.Repo, r.Git.EmptyHooks, r.Git.Canonical = cfg.folderRepo(name, id), cfg.folderEmptyHooks(name), p.repo
+	r.Git.RepoParent = filepath.Join(cfg.foldersDir(), id+".repo")
+	r.Git.RepoMount = filepath.Join(r.Git.RepoParent, id+".git")
 	r.Views = 1
 	r.View = fmt.Sprintf("folder-%s-%d", id, r.Views)
 	// The create's journal (the record as planned) exists before anything of
@@ -686,15 +713,15 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	} else if objects != nil {
 		// The client's commits go into a repository of the folder's own
 		// (borrowing the canonical objects), never into the canonical one.
-		r.SentObjects = filepath.Join(r.Store, "sent.git")
-		if err := initBorrowing(r.SentObjects, filepath.Join(p.repo, "objects")); err != nil {
+		r.Git.SentObjects = filepath.Join(r.Store, "sent.git")
+		if err := initBorrowing(r.Git.SentObjects, filepath.Join(p.repo, "objects")); err != nil {
 			return err
 		}
-		if err := receiveObjects(r.SentObjects, objects); err != nil {
+		if err := receiveObjects(r.Git.SentObjects, objects); err != nil {
 			return err
 		}
 		objects = nil
-		repo = r.SentObjects
+		repo = r.Git.SentObjects
 	}
 	if _, err := gitOutput(repo, "cat-file", "-e", base+"^{commit}"); err != nil {
 		return usageError{fmt.Errorf("folder: base %s is not a commit the service has (send it with --base from your repository)", base)}
@@ -703,15 +730,15 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	if err != nil {
 		return err
 	}
-	r.Base = base
-	if r.Generation, r.GenCommit, err = nearestGeneration(ctx, p, repo, base, records); err != nil {
+	r.Git.Base = base
+	if r.Generation, r.Git.GenCommit, err = nearestGeneration(ctx, p, repo, base, records); err != nil {
 		return err
 	}
 	if r.Lowers, err = chainLowers(ctx, cfg, sn, r.Generation, r.View); err != nil {
 		return err
 	}
 	killPoint("folder-create-view")
-	r.Head = r.GenCommit
+	r.Git.Head = r.Git.GenCommit
 	r.Pending = &folderPending{Op: "prepare", Base: base}
 	if err := saveFolder(cfg, r); err != nil {
 		return err
@@ -720,10 +747,10 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	if err := folderJob(ctx, cfg, r, r.Pending, &report); err != nil {
 		return err
 	}
-	if r.GenCommit != base {
-		r.Head = base
-		r.Materialized = jsonStrings(report["written"])
-		r.Materialized = append(r.Materialized, jsonStrings(report["deleted"])...)
+	if r.Git.GenCommit != base {
+		r.Git.Head = base
+		r.Git.Materialized = jsonStrings(report["written"])
+		r.Git.Materialized = append(r.Git.Materialized, jsonStrings(report["deleted"])...)
 	}
 	r.Pending = nil
 	if err := saveFolder(cfg, r); err != nil {
@@ -931,8 +958,8 @@ func startFolderMount(cfg *Config, r *folderRecord) error {
 		return err
 	}
 	type mountUnit struct{ unit, mountpoint, what string }
-	units := []mountUnit{{cfg.folderGitUnit(r.ID), r.RepoMount, "repository"}, {cfg.folderUnit(r.ID), r.Mount, "tree"}}
-	if r.Repo == "" {
+	units := []mountUnit{{cfg.folderGitUnit(r.ID), r.Git.RepoMount, "repository"}, {cfg.folderUnit(r.ID), r.Mount, "tree"}}
+	if r.Git.Repo == "" {
 		units = units[1:] // a folder created before S3: no repository of its own
 	}
 	for _, u := range units {
@@ -987,6 +1014,9 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := folderKindOf(r); err != nil {
+		return err
+	}
 	if err := folderAllowed(r, uid); err != nil {
 		return err
 	}
@@ -999,19 +1029,19 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	// S5: the upper goes only after the shadow holds the folder's final
 	// state (taken on the stopped upper); a lost folder has nothing to take.
 	shadow := ""
-	if r.Lost == nil && r.Repo != "" && folderLostReason(r) == "" {
+	if r.Lost == nil && r.Git.Repo != "" && folderLostReason(r) == "" {
 		if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
 			if merr := startFolderMount(cfg, r); merr != nil {
 				err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
 			}
 			return fmt.Errorf("folder release %s refused: its shadow could not be taken, so its upper stays: %w", id, err)
 		}
-		if r.Waiting != nil {
+		if r.Git.Waiting != nil {
 			// Ruling F8: the state names objects the client never delivered;
 			// the release goes on (the shadow repository goes with the folder).
-			logger.Warn("folder release: no final shadow, it waits for objects the client never delivered", "folder", id, "reason", r.Waiting.Reason)
+			logger.Warn("folder release: no final shadow, it waits for objects the client never delivered", "folder", id, "reason", r.Git.Waiting.Reason)
 		} else {
-			shadow = r.Shadow.Commit
+			shadow = r.Git.Shadow.Commit
 		}
 	}
 	if err := removeFolder(ctx, cfg, r); err != nil {
@@ -1032,6 +1062,9 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 	if err != nil {
 		return err
 	}
+	if _, err := folderKindOf(r); err != nil {
+		return err
+	}
 	if err := folderAllowed(r, uid); err != nil {
 		return err
 	}
@@ -1049,7 +1082,11 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		return err
 	}
 	if base == "" {
-		gen, err := generationOf(ctx, p, records)
+		k, err := kindOf(p)
+		if err != nil {
+			return err
+		}
+		gen, err := k.Generation(ctx, p, records)
 		if err != nil {
 			return err
 		}
@@ -1063,8 +1100,8 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", base, publishedRef).Run(); err != nil {
 		return usageError{fmt.Errorf("folder rechain: %s is not on the published line of %s", base, p.name)}
 	}
-	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", r.Base, base).Run(); err != nil && r.SentObjects == "" {
-		return usageError{fmt.Errorf("folder rechain: %s does not descend from the folder's base %s", base, r.Base)}
+	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", r.Git.Base, base).Run(); err != nil && r.Git.SentObjects == "" {
+		return usageError{fmt.Errorf("folder rechain: %s does not descend from the folder's base %s", base, r.Git.Base)}
 	}
 	gen := p.prefix(p.state.Epoch) + base
 	if info, ok := records[gen]; !ok || info.Kind != snapshots.KindCommitted {
@@ -1072,12 +1109,12 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 			return usageError{fmt.Errorf("folder rechain: %s has no snapshot %s", base, gen)}
 		}
 	}
-	if base == r.Base {
+	if base == r.Git.Base {
 		return printFolder(cfg, r, asJSON)
 	}
 	// R4: the journal names the new view before it exists, so a kill at any
 	// later step is finished or undone by folderRecover (recoveryPass).
-	j := &folderJournal{Base: base, OldBase: r.Base, Generation: gen, View: fmt.Sprintf("folder-%s-%d", id, r.Views+1),
+	j := &folderJournal{Base: base, OldBase: r.Git.Base, Generation: gen, View: fmt.Sprintf("folder-%s-%d", id, r.Views+1),
 		OldView: r.View, Started: time.Now().UTC().Format(time.RFC3339)}
 	if err := saveJournal(cfg, id, j); err != nil {
 		return err
@@ -1104,7 +1141,7 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		if err := rollBackRechain(ctx, cfg, sn, r, j, nil); err != nil {
 			return err
 		}
-		r.WaitingRechain = &folderWaiting{At: time.Now().UTC().Format(time.RFC3339), Reason: why, Base: base}
+		r.Git.WaitingRechain = &folderWaiting{At: time.Now().UTC().Format(time.RFC3339), Reason: why, Base: base}
 		if err := saveFolder(cfg, r); err != nil {
 			return err
 		}
@@ -1124,11 +1161,11 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		}
 		return rollBackRechain(ctx, cfg, sn, r, j, err)
 	}
-	r.WaitingRechain = nil
+	r.Git.WaitingRechain = nil
 	if err := finishRechain(ctx, cfg, sn, r, j, report); err != nil {
 		return err
 	}
-	logger.Info("folder rechained", "folder", id, "base", base, "head", r.Head, "conflicts", len(r.Conflicts),
+	logger.Info("folder rechained", "folder", id, "base", base, "head", r.Git.Head, "conflicts", len(r.Git.Conflicts),
 		"written", len(jsonStrings(report["written"])), "deleted_build_outputs", len(jsonStrings(report["deleted_build_outputs"])),
 		"dropped_same", len(jsonStrings(report["dropped_same_as_new_lower"])))
 	if asJSON {
@@ -1192,12 +1229,12 @@ func runRechainJob(ctx context.Context, cfg *Config, r *folderRecord, j *folderJ
 func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, j *folderJournal, report map[string]any) error {
 	if r.View != j.View {
 		r.Views++
-		r.View, r.Lowers, r.Base, r.Generation, r.GenCommit = j.View, j.Lowers, j.Base, j.Generation, j.Base
-		r.Head, _ = report["head"].(string)
-		r.Conflicts = jsonStrings(report["conflicts"])
+		r.View, r.Lowers, r.Git.Base, r.Generation, r.Git.GenCommit = j.View, j.Lowers, j.Base, j.Generation, j.Base
+		r.Git.Head, _ = report["head"].(string)
+		r.Git.Conflicts = jsonStrings(report["conflicts"])
 		bytes, _ := report["deleted_build_bytes"].(float64)
-		r.Cleaned = &folderCleaned{Base: j.Base, Files: len(jsonStrings(report["deleted_build_outputs"])), Bytes: uint64(bytes)}
-		r.Rechains++
+		r.Git.Cleaned = &folderCleaned{Base: j.Base, Files: len(jsonStrings(report["deleted_build_outputs"])), Bytes: uint64(bytes)}
+		r.Git.Rechains++
 		r.Pending = nil
 		if err := saveFolder(cfg, r); err != nil {
 			return err
@@ -1394,48 +1431,60 @@ func recoverFolders(ctx context.Context, cfg *Config) {
 }
 
 func folderView(cfg *Config, r *folderRecord) map[string]any {
+	// A record without its kind's part (written before a kind held fields of
+	// its own, or one of another kind) shows the zero values below.
+	if r.Git == nil {
+		r2 := *r
+		r2.Git = &folderGit{}
+		r = &r2
+	}
 	return map[string]any{
 		"id": r.ID, "project": r.Project, "owner_uid": r.OwnerUID,
 		"mount": r.Mount, "parent": r.Parent, "path_in_container": r.PathInContainer,
 		// The sandbox binds the parent at the build path's directory, so
 		// the folder appears at path_in_container.
 		"bind": map[string]string{"source": r.Parent, "target": filepath.Dir(r.PathInContainer)},
-		"base": r.Base, "head": r.Head, "generation": r.Generation, "materialized": r.Materialized,
-		"conflicts": r.Conflicts, "rechains": r.Rechains, "unit": cfg.folderUnit(r.ID), "state": folderUnitState(cfg, r.ID),
+		"base": r.Git.Base, "head": r.Git.Head, "generation": r.Generation, "materialized": r.Git.Materialized,
+		"conflicts": r.Git.Conflicts, "rechains": r.Git.Rechains, "unit": cfg.folderUnit(r.ID), "state": folderUnitState(cfg, r.ID),
 		"caps":   map[string]uint64{"max_upper_bytes": r.MaxUpperBytes, "trash_max_bytes": r.TrashMaxBytes},
 		"limits": map[string]any{"lockfile": true, "git_refs": "HEAD"},
 		// S3: the folder's repository (the sandbox binds repo_bind's source
 		// at its target, the canonical repository read-only at /git-store),
 		// and its agent channel.
-		"repo":         r.Repo,
-		"repo_bind":    map[string]string{"source": r.RepoParent, "target": filepath.Dir(r.Repo)},
-		"repo_mount":   r.RepoMount,
-		"git_store":    map[string]string{"source": r.Canonical, "target": gitStore},
+		"repo":         r.Git.Repo,
+		"repo_bind":    map[string]string{"source": r.Git.RepoParent, "target": filepath.Dir(r.Git.Repo)},
+		"repo_mount":   r.Git.RepoMount,
+		"git_store":    map[string]string{"source": r.Git.Canonical, "target": gitStore},
 		"agent_socket": agentSocketPath(r),
 		"created":      r.Created,
 		// What the last rechain deleted (ignored files under build_dirs).
 		"build_dirs": r.BuildDirs,
-		"cleaned":    r.Cleaned,
+		"cleaned":    r.Git.Cleaned,
 		// S5: the shadow, what a restore after a store loss kept and lost,
 		// or why the folder is lost; the cap, the upper's bytes (charged)
 		// and what the ledger books beyond them.
-		"shadow":   r.Shadow,
+		"shadow":   r.Git.Shadow,
 		"restored": r.Restored,
 		"lost":     r.Lost,
 		"space":    folderSpace(r),
 		// Ruling F8: jobs waiting for the folder's next request.
-		"waiting":         r.Waiting,
-		"waiting_rechain": r.WaitingRechain,
+		"waiting":         r.Git.Waiting,
+		"waiting_rechain": r.Git.WaitingRechain,
 		// S5: the lease (holder, liveness).
 		"lease": leaseView(cfg, r),
 	}
 }
 
 func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
+	if r.Git == nil {
+		r2 := *r
+		r2.Git = &folderGit{}
+		r = &r2
+	}
 	if asJSON {
 		return json.NewEncoder(os.Stdout).Encode(folderView(cfg, r))
 	}
-	fmt.Fprintf(os.Stdout, "%s\t%s\t%s\tbase=%s\thead=%s\tconflicts=%d\t%s\n", r.ID, r.Project, r.Mount, r.Base, r.Head, len(r.Conflicts), folderUnitState(cfg, r.ID))
+	fmt.Fprintf(os.Stdout, "%s\t%s\t%s\tbase=%s\thead=%s\tconflicts=%d\t%s\n", r.ID, r.Project, r.Mount, r.Git.Base, r.Git.Head, len(r.Git.Conflicts), folderUnitState(cfg, r.ID))
 	if r.Lost != nil {
 		fmt.Fprintf(os.Stdout, "\tlost\t%s: %s (store: %s)\n", r.Lost.At, r.Lost.Reason, r.Lost.Store)
 	}
@@ -1445,13 +1494,13 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 			fmt.Fprintf(os.Stdout, "\tlost\t%s\n", l)
 		}
 	}
-	for _, c := range r.Conflicts {
+	for _, c := range r.Git.Conflicts {
 		fmt.Fprintf(os.Stdout, "\tconflict\t%s\n", c)
 	}
-	if w := r.Waiting; w != nil {
+	if w := r.Git.Waiting; w != nil {
 		fmt.Fprintf(os.Stdout, "\twaiting\tshadow since %s: %s\n", w.At, w.Reason)
 	}
-	if w := r.WaitingRechain; w != nil {
+	if w := r.Git.WaitingRechain; w != nil {
 		fmt.Fprintf(os.Stdout, "\twaiting\trechain onto %s since %s: %s\n", w.Base, w.At, w.Reason)
 	}
 	if l := r.Lease; l != nil {
@@ -1461,8 +1510,8 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 			fmt.Fprintf(os.Stdout, "\tleased\t%s (not reaped, not released)\n", l.holder())
 		}
 	}
-	if r.Cleaned != nil {
-		fmt.Fprintf(os.Stdout, "\tcleaned\tfiles=%d\tbytes=%d\tbuild_dirs=%s\trechain=%s\n", r.Cleaned.Files, r.Cleaned.Bytes, strings.Join(r.BuildDirs, ":"), r.Cleaned.Base)
+	if r.Git.Cleaned != nil {
+		fmt.Fprintf(os.Stdout, "\tcleaned\tfiles=%d\tbytes=%d\tbuild_dirs=%s\trechain=%s\n", r.Git.Cleaned.Files, r.Git.Cleaned.Bytes, strings.Join(r.BuildDirs, ":"), r.Git.Cleaned.Base)
 	}
 	return nil
 }
@@ -1550,8 +1599,8 @@ func folderUnitCommand(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if r.Repo != "" {
-			if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+		if r.Git.Repo != "" {
+			if err := sanitizeFolderRepo(r.Git.Repo, r.Git.EmptyHooks); err != nil {
 				return err
 			}
 		}
@@ -1725,12 +1774,18 @@ func emptyDir(dir string) error {
 }
 
 func folderMountOptions(r *folderRecord) string {
+	return folderMountOptionsWith(r, folderClassifierOptions(r))
+}
+
+// folderMountOptionsWith is folderMountOptions with the kind's classifier
+// options already resolved (the mount path asks the kind once).
+func folderMountOptionsWith(r *folderRecord, classifier string) string {
 	return strings.Join([]string{
 		"lowerdir=" + strings.Join(r.Lowers, ":"), "upperdir=" + r.upper(), "workdir=" + r.work(),
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
 		"lockfile=" + r.lock(), "trash=" + r.trash(), "trash_max=" + strconv.FormatUint(r.TrashMaxBytes, 10),
 		"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
-	}, ",") + folderClassifierOptions(r) + trashExclude(r.BuildDirs)
+	}, ",") + classifier + trashExclude(r.BuildDirs)
 }
 
 // folderClassifierOptions: the git directory and refs the fork's trash
@@ -1739,7 +1794,7 @@ func folderMountOptions(r *folderRecord) string {
 // (shadowHeadRef). The classifier never reads the root `.git` the client
 // writes. Before the first shadow the ref is absent: every entry is precious.
 func folderClassifierOptions(r *folderRecord) string {
-	if r.Repo == "" {
+	if r.Git.Repo == "" {
 		return ",git_refs=HEAD"
 	}
 	return ",git_dir=" + r.shadowRepo() + ",git_refs=" + shadowHeadRef + r.ID
@@ -1771,18 +1826,18 @@ func folderDirs(r *folderRecord) error {
 	if err := os.Mkdir(r.Mount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if r.RepoParent == "" {
+	if r.Git.RepoParent == "" {
 		return nil
 	}
 	// The repository's mount has a parent of its own, outside the tree's
 	// parent: a sandbox binds it at dir(Repo), and nothing else of it.
-	if err := os.Mkdir(r.RepoParent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(r.Git.RepoParent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if out, err := sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.RepoParent).CombinedOutput(); err != nil {
-		return fmt.Errorf("folder: setfacl on %s: %w: %s", r.RepoParent, err, out)
+	if out, err := sessionCommand("setfacl", "-m", fmt.Sprintf("u:%d:x", r.OwnerUID), r.Git.RepoParent).CombinedOutput(); err != nil {
+		return fmt.Errorf("folder: setfacl on %s: %w: %s", r.Git.RepoParent, err, out)
 	}
-	if err := os.Mkdir(r.RepoMount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(r.Git.RepoMount, 0755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	return nil
@@ -1798,11 +1853,15 @@ func folderMount(r *folderRecord, fov string) error {
 	if err := emptyDir(r.work()); err != nil {
 		return err
 	}
-	// The fork's trash classifier runs git on git_dir= (the shadow
-	// repository, whose alternates name the canonical objects) with a clean
-	// environment of its own (no global or system config, hooks, fsmonitor
-	// or lazy fetch).
-	return unix.Exec(fov, []string{fov, "-o", folderMountOptions(r), r.Mount}, scrubEnv(os.Environ()))
+	k, err := folderKindOf(r)
+	if err != nil {
+		return err
+	}
+	// The fork's trash classifier options come from the kind: for a git
+	// folder, git runs on its shadow repository (whose alternates name the
+	// canonical objects) with a clean environment of its own (no global or
+	// system config, hooks, fsmonitor or lazy fetch).
+	return unix.Exec(fov, []string{fov, "-o", folderMountOptionsWith(r, k.ClassifierOptions(r)), r.Mount}, scrubEnv(os.Environ()))
 }
 
 // folderGitMount mounts the folder's repository for its owner: the fork
@@ -1821,24 +1880,34 @@ func folderGitMount(r *folderRecord, fov string) error {
 	if err := folderDirs(r); err != nil {
 		return err
 	}
-	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+	if err := sanitizeFolderRepo(r.Git.Repo, r.Git.EmptyHooks); err != nil {
 		return err
 	}
 	if err := emptyDir(r.repoWork()); err != nil {
 		return err
 	}
 	opts := strings.Join([]string{
-		"lowerdir=" + r.repoLower(), "upperdir=" + r.Repo, "workdir=" + r.repoWork(),
+		"lowerdir=" + r.repoLower(), "upperdir=" + r.Git.Repo, "workdir=" + r.repoWork(),
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
 		"lockfile=" + r.repoLock(), "protect=" + strings.Join(folderGitProtect, ":"), "max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
 	}, ",")
-	return unix.Exec(fov, []string{fov, "-o", opts, r.RepoMount}, os.Environ())
+	return unix.Exec(fov, []string{fov, "-o", opts, r.Git.RepoMount}, os.Environ())
 }
 
 // folderPrepare creates the folder's directories (the parent with an ACL for
 // the owner alone, S4) and, for a base off the published line, materializes
 // the difference to it into the upper.
 func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
+	k, err := folderKindOf(r)
+	if err != nil {
+		return err
+	}
+	return k.Prepare(cfg, r, fov)
+}
+
+// folderPrepareDirs makes the folder's store directories and its mount
+// points: every kind's prepare starts here.
+func folderPrepareDirs(cfg *Config, r *folderRecord) error {
 	for _, dir := range []string{r.upper(), r.work(), r.trash()} {
 		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
@@ -1850,12 +1919,22 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 	if err := folderDirs(r); err != nil {
 		return err
 	}
-	// The repository stands on the base's generation commit; a materialize
-	// below moves HEAD and the index to the base.
-	if err := buildFolderRepo(r, r.GenCommit); err != nil {
+	return nil
+}
+
+// gitPrepare: the git kind's prepare - the repository on the base's
+// generation commit, then the difference to the base materialized into the
+// upper when the folder stands off the published line.
+func gitPrepare(cfg *Config, r *folderRecord, fov string) error {
+	if err := folderPrepareDirs(cfg, r); err != nil {
 		return err
 	}
-	if r.GenCommit == r.Pending.Base {
+	// The repository stands on the base's generation commit; a materialize
+	// below moves HEAD and the index to the base.
+	if err := buildFolderRepo(r, r.Git.GenCommit); err != nil {
+		return err
+	}
+	if r.Git.GenCommit == r.Pending.Base {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"mode": "prepare", "written": []string{}})
 	}
 	p, err := loadProject(cfg, r.Project)
@@ -1877,7 +1956,7 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 		// own two values); it passes the same pair so a future caller cannot
 		// reintroduce the one-value defect: the caller's BASE is the folder's
 		// base, and the published tip is read here as takeFolderShadow reads it.
-		published, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
+		published, err := gitOutput(r.Git.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
 		if err != nil {
 			published = ""
 		}
@@ -1927,15 +2006,15 @@ func folderRemove(r *folderRecord) error {
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-shadow", "view")).Run()
 	// folderGitState's view (folder_shadow.go: <store>/scratch-gitstate), left by a killed shadow job.
 	_ = sessionCommand("fusermount3", "-u", "-z", filepath.Join(r.scratch()+"-gitstate", "view")).Run()
-	if r.RepoMount != "" {
-		_ = sessionCommand("fusermount3", "-u", "-z", r.RepoMount).Run()
+	if r.Git.RepoMount != "" {
+		_ = sessionCommand("fusermount3", "-u", "-z", r.Git.RepoMount).Run()
 	}
 	if err := os.RemoveAll(r.Store); err != nil {
 		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
 	}
 	killPoint("folder-remove-job-store")
-	if r.Repo != "" {
-		for _, dir := range []string{r.Repo + ".tmp", r.Repo, r.repoWork()} {
+	if r.Git.Repo != "" {
+		for _, dir := range []string{r.Git.Repo + ".tmp", r.Git.Repo, r.repoWork()} {
 			if err := os.RemoveAll(dir); err != nil {
 				return fmt.Errorf("folder-job: remove %s: %w", dir, err)
 			}
@@ -1945,7 +2024,7 @@ func folderRemove(r *folderRecord) error {
 	if err := os.Remove(agentSocketPath(r)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("folder-job: remove %s: %w", agentSocketPath(r), err)
 	}
-	for _, dir := range []string{r.Mount, r.Parent, r.RepoMount, r.RepoParent} {
+	for _, dir := range []string{r.Mount, r.Parent, r.Git.RepoMount, r.Git.RepoParent} {
 		if dir == "" {
 			continue
 		}

@@ -159,7 +159,7 @@ func (x *restoreRunner) git(work, obj, index string, args ...string) ([]byte, er
 	cmd.Env = x.gitEnv(obj, work, index)
 	if work != "" {
 		p := noSymFollow(work)
-		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + x.r.EmptyHooks,
+		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + x.r.Git.EmptyHooks,
 			"-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-c", "protocol.allow=never"}, args...)...)...)
 		cmd.Env = x.gitEnv(obj, work, index)
 	}

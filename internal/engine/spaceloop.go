@@ -28,6 +28,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"io/fs"
 	"math"
 	"os"
@@ -1078,7 +1079,8 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string) *spaceLedger 
 	return l
 }
 
-// warmSize is the first-time reservation: the project's generation snapshot.
+// warmSize is the first-time reservation: the base's warm tree, through its
+// kind (baseKind.WarmSize).
 func warmSize(ctx context.Context, cfg *Config, project string) uint64 {
 	p, err := loadProject(cfg, project)
 	if err != nil {
@@ -1093,16 +1095,15 @@ func warmSize(ctx context.Context, cfg *Config, project string) uint64 {
 	if err != nil {
 		return 0
 	}
-	generation, err := generationOf(ctx, p, records)
-	if err != nil || generation == "" {
+	return warmSizeOf(ctx, p, records)
+}
+
+// warmSizeOf: kindOf(p).WarmSize, 0 for a record whose kind this release does
+// not know (the caller's reservation then falls back to its floor).
+func warmSizeOf(ctx context.Context, p *project, records map[string]snapshots.Info) uint64 {
+	k, err := kindOf(p)
+	if err != nil {
 		return 0
 	}
-	for _, name := range []string{generation, "flat-" + generation} {
-		if _, ok := records[name]; ok {
-			if usage, err := sn.Usage(ctx, name); err == nil {
-				return uint64(max(usage.Size, 0))
-			}
-		}
-	}
-	return 0
+	return k.WarmSize(ctx, p, records)
 }

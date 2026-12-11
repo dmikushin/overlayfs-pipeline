@@ -32,7 +32,7 @@ func gitViewFixture(t *testing.T) (*folderRecord, string) {
 			t.Fatal(err)
 		}
 	}
-	return &folderRecord{ID: "f", Repo: repo, EmptyHooks: filepath.Join(d, "hooks"), MaxUpperBytes: 64 << 20}, d
+	return &folderRecord{ID: "f", MaxUpperBytes: 64 << 20, Git: &folderGit{Repo: repo, EmptyHooks: filepath.Join(d, "hooks")}}, d
 }
 
 // The engine's git view copies the state, never the client's configuration
@@ -43,7 +43,7 @@ func TestFolderGitViewCopiesStateNotConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view != r.gitView() || strings.HasPrefix(view, r.Repo+"/") {
+	if view != r.gitView() || strings.HasPrefix(view, r.Git.Repo+"/") {
 		t.Fatalf("view %s is not the service's own directory", view)
 	}
 	for name, want := range map[string]string{"HEAD": "1111111111111111111111111111111111111111\n", "index": "INDEX",
@@ -56,7 +56,7 @@ func TestFolderGitViewCopiesStateNotConfig(t *testing.T) {
 	}
 	for _, name := range []string{"config", "modules/sub/config"} {
 		got, _ := os.ReadFile(filepath.Join(view, name))
-		if string(got) != string(folderRepoConfig(r.EmptyHooks)) {
+		if string(got) != string(folderRepoConfig(r.Git.EmptyHooks)) {
 			t.Errorf("view %s is not the engine's template: %q", name, got)
 		}
 	}
@@ -99,7 +99,7 @@ func TestFolderJobViewReadsNoClientObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(other, "objects", oid[:2]), filepath.Join(r.Repo, "objects", oid[:2])); err != nil {
+	if err := os.Symlink(filepath.Join(other, "objects", oid[:2]), filepath.Join(r.Git.Repo, "objects", oid[:2])); err != nil {
 		t.Fatal(err)
 	}
 	// The shape is real: a repository borrowing the client's objects
@@ -108,7 +108,7 @@ func TestFolderJobViewReadsNoClientObjects(t *testing.T) {
 	if _, err := run(probe, "", "init", "-q", "--bare", probe); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(probe, "objects", "info", "alternates"), []byte(filepath.Join(r.Repo, "objects")+"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(probe, "objects", "info", "alternates"), []byte(filepath.Join(r.Git.Repo, "objects")+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := run(probe, "", "cat-file", "-p", oid); err != nil || got != "OTHER FOLDER SECRET" {
@@ -136,7 +136,7 @@ func TestFolderGitViewRefusesSymlinks(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(outside, "stash"), []byte("ENGINE SECRET"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			p := filepath.Join(r.Repo, link)
+			p := filepath.Join(r.Git.Repo, link)
 			if err := os.RemoveAll(p); err != nil {
 				t.Fatal(err)
 			}
@@ -172,8 +172,8 @@ func TestFolderGitViewSyncBackNoFollow(t *testing.T) {
 	if err := os.WriteFile(victim, []byte("ENGINE FILE"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(filepath.Join(r.Repo, "HEAD"))
-	if err := os.Symlink(victim, filepath.Join(r.Repo, "HEAD")); err != nil {
+	os.Remove(filepath.Join(r.Git.Repo, "HEAD"))
+	if err := os.Symlink(victim, filepath.Join(r.Git.Repo, "HEAD")); err != nil {
 		t.Fatal(err)
 	}
 	if err := syncBackFolderGitView(r, view); err == nil || !strings.Contains(err.Error(), "HEAD is or passes through a symbolic link") {
@@ -182,14 +182,14 @@ func TestFolderGitViewSyncBackNoFollow(t *testing.T) {
 	if got, _ := os.ReadFile(victim); string(got) != "ENGINE FILE" {
 		t.Errorf("sync-back wrote through the symlinked HEAD: victim=%q", got)
 	}
-	os.Remove(filepath.Join(r.Repo, "HEAD"))
+	os.Remove(filepath.Join(r.Git.Repo, "HEAD"))
 	if err := syncBackFolderGitView(r, view); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(r.Repo, "HEAD")); string(got) != "4444444444444444444444444444444444444444\n" {
+	if got, _ := os.ReadFile(filepath.Join(r.Git.Repo, "HEAD")); string(got) != "4444444444444444444444444444444444444444\n" {
 		t.Errorf("HEAD not written back: %q", got)
 	}
-	if got, _ := os.ReadFile(filepath.Join(r.Repo, "objects", "ab", "cdef")); string(got) != "OBJ" {
+	if got, _ := os.ReadFile(filepath.Join(r.Git.Repo, "objects", "ab", "cdef")); string(got) != "OBJ" {
 		t.Errorf("object not written back: %q", got)
 	}
 	// objects -> outside: refused, nothing written there.
@@ -197,8 +197,8 @@ func TestFolderGitViewSyncBackNoFollow(t *testing.T) {
 	if err := os.MkdirAll(outside, 0700); err != nil {
 		t.Fatal(err)
 	}
-	os.RemoveAll(filepath.Join(r.Repo, "objects"))
-	if err := os.Symlink(outside, filepath.Join(r.Repo, "objects")); err != nil {
+	os.RemoveAll(filepath.Join(r.Git.Repo, "objects"))
+	if err := os.Symlink(outside, filepath.Join(r.Git.Repo, "objects")); err != nil {
 		t.Fatal(err)
 	}
 	if err := syncBackFolderGitView(r, view); err == nil || !strings.Contains(err.Error(), "symbolic link") {
@@ -267,8 +267,7 @@ func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
 			t.Fatalf("fixture printed %q, want the commit and the missing blob", out)
 		}
 		return fixture{
-			r: &folderRecord{ID: "f", Repo: filepath.Join(d, "p", "folders", "f.git"), Store: d,
-				Canonical: filepath.Join(d, "canon", ".git"), EmptyHooks: filepath.Join(d, "hooks"), MaxUpperBytes: 64 << 20},
+			r: &folderRecord{ID: "f", Store: d, MaxUpperBytes: 64 << 20, Git: &folderGit{Repo: filepath.Join(d, "p", "folders", "f.git"), Canonical: filepath.Join(d, "canon", ".git"), EmptyHooks: filepath.Join(d, "hooks")}},
 			c: f[0], blob: f[1], marker: filepath.Join(d, "EXECUTED_AS_SERVICE"),
 		}
 	}
@@ -276,7 +275,7 @@ func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
 		f := build(t)
 		// An object access through the client's own module repository: the
 		// promisor fetch runs the command.
-		env := append(os.Environ(), "GIT_DIR="+filepath.Join(f.r.Repo, "modules", "sub"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		env := append(os.Environ(), "GIT_DIR="+filepath.Join(f.r.Git.Repo, "modules", "sub"), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 		c := exec.Command("git", "-c", "protocol.ext.allow=always", "cat-file", "-e", f.blob)
 		c.Env = env
 		_ = c.Run()
@@ -316,8 +315,8 @@ func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
 	gitT("init", "-q", "--bare", canon)
 	tree := gitT("--git-dir", canon, "hash-object", "-w", "-t", "tree", "/dev/null")
 	commit := gitT("--git-dir", canon, "-c", "user.name=a", "-c", "user.email=a@b", "commit-tree", tree, "-m", "c")
-	r.Canonical = canon
-	must(t, os.Remove(filepath.Join(r.Repo, "commondir")))
+	r.Git.Canonical = canon
+	must(t, os.Remove(filepath.Join(r.Git.Repo, "commondir")))
 	evil := filepath.Join(d, "evil")
 	gitT("init", "-q", "--bare", evil)
 	marker := filepath.Join(d, "EXECUTED_AS_SERVICE")
@@ -335,8 +334,8 @@ func TestAgentRequestIgnoresCommondirRace(t *testing.T) {
 				return
 			default:
 			}
-			_ = os.WriteFile(filepath.Join(r.Repo, "commondir.tmp"), []byte(evil+"\n"), 0600)
-			_ = os.Rename(filepath.Join(r.Repo, "commondir.tmp"), filepath.Join(r.Repo, "commondir"))
+			_ = os.WriteFile(filepath.Join(r.Git.Repo, "commondir.tmp"), []byte(evil+"\n"), 0600)
+			_ = os.Rename(filepath.Join(r.Git.Repo, "commondir.tmp"), filepath.Join(r.Git.Repo, "commondir"))
 		}
 	}()
 	missing := "1111111111111111111111111111111111111111"
@@ -414,14 +413,14 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	baseBlob := gitIn(canon, strings.Repeat("canonical line\n", 200), "hash-object", "-w", "--stdin")
 	baseTree := gitIn(canon, "100644 blob "+baseBlob+"\tbig\n", "mktree")
 	base := gitIn(canon, "", "commit-tree", baseTree, "-m", "base")
-	r.Canonical = canon
-	must(t, os.WriteFile(filepath.Join(r.Repo, "objects", "info", "alternates"), []byte(filepath.Join(canon, "objects")+"\n"), 0600))
-	must(t, os.Remove(filepath.Join(r.Repo, "commondir")))
-	must(t, os.WriteFile(filepath.Join(r.Repo, "HEAD"), []byte(base+"\n"), 0600))
+	r.Git.Canonical = canon
+	must(t, os.WriteFile(filepath.Join(r.Git.Repo, "objects", "info", "alternates"), []byte(filepath.Join(canon, "objects")+"\n"), 0600))
+	must(t, os.Remove(filepath.Join(r.Git.Repo, "commondir")))
+	must(t, os.WriteFile(filepath.Join(r.Git.Repo, "HEAD"), []byte(base+"\n"), 0600))
 	// The agent's commit, only in the folder's repository.
-	blob := gitIn(r.Repo, "agent edit\n", "hash-object", "-w", "--stdin")
-	tree := gitIn(r.Repo, "100644 blob "+baseBlob+"\tbig\n100644 blob "+blob+"\tnew\n", "mktree")
-	commit := gitIn(r.Repo, "", "commit-tree", tree, "-p", base, "-m", "agent")
+	blob := gitIn(r.Git.Repo, "agent edit\n", "hash-object", "-w", "--stdin")
+	tree := gitIn(r.Git.Repo, "100644 blob "+baseBlob+"\tbig\n100644 blob "+blob+"\tnew\n", "mktree")
+	commit := gitIn(r.Git.Repo, "", "commit-tree", tree, "-p", base, "-m", "agent")
 
 	// Without the client's objects the engine does not find the commit: it does not read the repository's.
 	if _, _, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, emptyPack(t)); err == nil || !strings.Contains(err.Error(), "is not in this folder's repository") {
@@ -432,7 +431,7 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	}
 	// The client's pack (as agentClient makes it: --revs --local) holds only the folder's own objects;
 	// imported, the commit is found.
-	argv, extra, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, packOf(t, r.Repo, commit+"\n", "--revs", "--local"))
+	argv, extra, err := agentTranslate(nil, r, "testrequest", []string{"explain", commit}, nil, packOf(t, r.Git.Repo, commit+"\n", "--revs", "--local"))
 	if err != nil || len(extra) != 0 || len(argv) != 2 || argv[0] != "explain" || argv[1] != commit {
 		t.Fatalf("explain with the client's pack: %v %v %v", argv, extra, err)
 	}
@@ -443,9 +442,9 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 		}
 	}
 	// A commit naming an object neither the pack nor the canonical objects hold: index-pack --strict refuses.
-	broken := gitIn(r.Repo, "tree "+tree+"\nparent 1234567890123456789012345678901234567890\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nbroken\n",
+	broken := gitIn(r.Git.Repo, "tree "+tree+"\nparent 1234567890123456789012345678901234567890\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nbroken\n",
 		"hash-object", "-t", "commit", "-w", "--stdin")
-	_, _, err = agentTranslate(nil, r, "testrequest", []string{"explain", broken}, nil, packOf(t, r.Repo, broken+"\n"))
+	_, _, err = agentTranslate(nil, r, "testrequest", []string{"explain", broken}, nil, packOf(t, r.Git.Repo, broken+"\n"))
 	if err == nil || !strings.Contains(err.Error(), "index-pack --strict") {
 		t.Fatalf("explain of a commit with a missing parent: want index-pack's refusal, got %v", err)
 	}
@@ -458,13 +457,13 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	}
 	// sync: the delivery is the request; its tips become the folder's head, and a pack less what the head
 	// reaches (what agentClient sends next) is empty and accepted.
-	if argv, _, err := agentTranslate(nil, r, "sync1", []string{"sync"}, []string{commit}, packOf(t, r.Repo, commit+"\n", "--revs", "--local")); err != nil || argv != nil {
+	if argv, _, err := agentTranslate(nil, r, "sync1", []string{"sync"}, []string{commit}, packOf(t, r.Git.Repo, commit+"\n", "--revs", "--local")); err != nil || argv != nil {
 		t.Fatalf("sync: %v %v", argv, err)
 	}
 	if head := folderHead(r); len(head) != 1 || head[0] != commit {
 		t.Fatalf("folder head after sync: %v, want [%s]", head, commit)
 	}
-	again := packOf(t, r.Repo, commit+"\n^"+commit+"\n", "--revs", "--local")
+	again := packOf(t, r.Git.Repo, commit+"\n^"+commit+"\n", "--revs", "--local")
 	if empty, err := emptyPackFile(again.Name()); err != nil || !empty {
 		t.Fatalf("the second sync's pack is not empty: %v %v", empty, err)
 	}
@@ -476,10 +475,10 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	r.MaxUpperBytes = held + 4096
 	bigData := make([]byte, 1<<20)
 	rand.New(rand.NewSource(1)).Read(bigData) // incompressible: its pack is about 1 MiB
-	bigBlob := gitIn(r.Repo, string(bigData), "hash-object", "-w", "--stdin")
-	bigTree := gitIn(r.Repo, "100644 blob "+bigBlob+"\tbig2\n", "mktree")
-	bigCommit := gitIn(r.Repo, "", "commit-tree", bigTree, "-p", commit, "-m", "big")
-	_, _, err = agentTranslate(nil, r, "sync3", []string{"sync"}, []string{bigCommit}, packOf(t, r.Repo, bigCommit+"\n^"+commit+"\n", "--revs", "--local"))
+	bigBlob := gitIn(r.Git.Repo, string(bigData), "hash-object", "-w", "--stdin")
+	bigTree := gitIn(r.Git.Repo, "100644 blob "+bigBlob+"\tbig2\n", "mktree")
+	bigCommit := gitIn(r.Git.Repo, "", "commit-tree", bigTree, "-p", commit, "-m", "big")
+	_, _, err = agentTranslate(nil, r, "sync3", []string{"sync"}, []string{bigCommit}, packOf(t, r.Git.Repo, bigCommit+"\n^"+commit+"\n", "--revs", "--local"))
 	if err == nil || !strings.Contains(err.Error(), "refused by the shadow repository's cap") {
 		t.Fatalf("an over-cap sync: want the cap's refusal, got %v", err)
 	}
@@ -494,7 +493,7 @@ func TestAgentRequestImportsClientPack(t *testing.T) {
 	gitIn(r.shadowRepo(), string(bigData), "hash-object", "-w", "--stdin")
 	// Room for the tree, the commit and their pack's files (dirBytes counts 4 KiB blocks), far below the blob.
 	r.MaxUpperBytes = dirBytes(r.shadowRepo()) + 64<<10
-	if _, _, err := agentTranslate(nil, r, "sync4", []string{"sync"}, []string{bigCommit}, packOf(t, r.Repo, bigCommit+"\n^"+commit+"\n", "--revs", "--local")); err != nil {
+	if _, _, err := agentTranslate(nil, r, "sync4", []string{"sync"}, []string{bigCommit}, packOf(t, r.Git.Repo, bigCommit+"\n^"+commit+"\n", "--revs", "--local")); err != nil {
 		t.Fatalf("a sync whose big blob the shadow already holds: %v", err)
 	}
 	if after := dirBytes(r.shadowRepo()); after > r.shadowCap() {

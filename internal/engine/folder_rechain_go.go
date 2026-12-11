@@ -68,7 +68,7 @@ func (x *rechainRunner) git(work, obj string, args ...string) ([]byte, error) {
 	cmd.Env = x.gitEnv(obj, work)
 	if work != "" {
 		p := noSymFollow(work)
-		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + x.r.EmptyHooks, "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-c", "protocol.allow=never"}, args...)...)...)
+		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + x.r.Git.EmptyHooks, "-c", "core.fsmonitor=false", "-c", "safe.directory=*", "-c", "protocol.allow=never"}, args...)...)...)
 		cmd.Env = x.gitEnv(obj, work)
 	}
 	var errb bytes.Buffer
@@ -658,7 +658,7 @@ func (s *shadowTake) git(in []byte, work, index string, args ...string) (string,
 		cmd = serviceGit(s.r, s.gitView, args...)
 	} else {
 		p := noSymFollow(work)
-		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + s.r.EmptyHooks, "-c", "core.fsmonitor=false",
+		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + s.r.Git.EmptyHooks, "-c", "core.fsmonitor=false",
 			"-c", "safe.directory=*", "-c", "protocol.allow=never"}, args...)...)...)
 	}
 	cmd.Env = s.env(index)
@@ -873,7 +873,7 @@ func (s *shadowTake) shadowIgnored(gitlinks []string) ([]string, error) {
 			}
 		}
 		p := noSymFollow(s.view)
-		cmd := sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + s.r.EmptyHooks, "-c", "core.fsmonitor=false",
+		cmd := sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + s.r.Git.EmptyHooks, "-c", "core.fsmonitor=false",
 			"-c", "safe.directory=*", "-c", "protocol.allow=never"}, "check-ignore", "--stdin", "-z")...)...)
 		if owner == "" {
 			// The folder's own repository: the job's environment (the view's
@@ -1282,8 +1282,8 @@ func runShadowGo(r *folderRecord, fov, store, base, published string, out io.Wri
 	s := &shadowTake{r: r, fov: fov, store: store, base: base, published: published,
 		scratch: r.scratch() + "-shadow", view: filepath.Join(r.scratch()+"-shadow", "view")}
 	s.objects = filepath.Join(s.scratch, "objects")
-	if r.SentObjects != "" && filepath.Join(r.SentObjects, "objects") != store {
-		s.extra = []string{filepath.Join(r.SentObjects, "objects")}
+	if r.Git.SentObjects != "" && filepath.Join(r.Git.SentObjects, "objects") != store {
+		s.extra = []string{filepath.Join(r.Git.SentObjects, "objects")}
 	}
 	unmountQuietly(s.view)
 	if err := os.RemoveAll(s.scratch); err != nil {

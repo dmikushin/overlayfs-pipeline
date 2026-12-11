@@ -178,9 +178,7 @@ func rechainShapeFixture(t *testing.T, root, shape string) (*folderRecord, strin
 		writeOverlay(t, upper, "d/new.c", "new\n", 0644)
 		opaqueSentinel(t, upper, "d")
 	}
-	r := &folderRecord{ID: "f", Project: "p", Repo: repo, Store: root, Canonical: filepath.Join(canon, ".git"),
-		EmptyHooks: hooks, Lowers: []string{filepath.Join(root, "l0")},
-		Pending: &folderPending{Op: "rechain", Base: n, OldBase: o, NewLowers: []string{filepath.Join(root, "l1"), filepath.Join(root, "l0")}}}
+	r := &folderRecord{ID: "f", Project: "p", Store: root, Lowers: []string{filepath.Join(root, "l0")}, Pending: &folderPending{Op: "rechain", Base: n, OldBase: o, NewLowers: []string{filepath.Join(root, "l1"), filepath.Join(root, "l0")}}, Git: &folderGit{Repo: repo, Canonical: filepath.Join(canon, ".git"), EmptyHooks: hooks}}
 	return r, o, n
 }
 
@@ -201,7 +199,7 @@ func TestRechainSafepathShapes(t *testing.T) {
 			root := t.TempDir()
 			r, _, n := rechainShapeFixture(t, root, "escape")
 			var out bytes.Buffer
-			err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out)
+			err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Git.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out)
 			var refused *refusedPathError
 			if !errors.As(err, &refused) || !strings.Contains(refused.Error(), filepath.Join(r.upper(), "gen")) {
 				t.Fatalf("the escape was not refused at the symlink: %v (%s)", err, out.String())
@@ -222,7 +220,7 @@ func TestRechainSafepathShapes(t *testing.T) {
 			root := t.TempDir()
 			r, _, n := rechainShapeFixture(t, root, "rmtree")
 			var out bytes.Buffer
-			err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out)
+			err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Git.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out)
 			var refused *refusedPathError
 			if !errors.As(err, &refused) || !strings.Contains(refused.Error(), filepath.Join(r.upper(), "gen")) {
 				t.Fatalf("the rmtree was not refused at the symlink: %v (%s)", err, out.String())
@@ -242,7 +240,7 @@ func TestRechainSafepathShapes(t *testing.T) {
 			root := t.TempDir()
 			r, _, n := rechainShapeFixture(t, root, "opaque")
 			var out bytes.Buffer
-			if err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out); err != nil {
+			if err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Git.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out); err != nil {
 				t.Fatalf("the opaque rechain failed: %v (%s)", err, out.String())
 			}
 			var rep map[string]any

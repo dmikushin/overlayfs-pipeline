@@ -91,12 +91,7 @@ func TestStoreLossReSeedsOnlyTheTipAndTheGitFolderNeedsNoMore(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(d, "run"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		r := &folderRecord{ID: id, Project: "p", Parent: filepath.Join(d, "run", id), Mount: filepath.Join(d, "run", id+"-mnt"),
-			OwnerUID: os.Getuid(), OwnerGID: os.Getgid(),
-			Store: filepath.Join(cfg.Root, "backend", "folders", id),
-			Repo:  filepath.Join(cfg.Projects, "p", "folders", id+".git"), EmptyHooks: filepath.Join(d, "hooks"),
-			Canonical: canon, BuildDirs: []string{}, Lowers: []string{layers[gen]}, Base: base,
-			Generation: "p.1.git-" + base, MaxUpperBytes: 64 << 20}
+		r := &folderRecord{ID: id, Project: "p", Parent: filepath.Join(d, "run", id), Mount: filepath.Join(d, "run", id+"-mnt"), OwnerUID: os.Getuid(), OwnerGID: os.Getgid(), Store: filepath.Join(cfg.Root, "backend", "folders", id), BuildDirs: []string{}, Lowers: []string{layers[gen]}, Generation: "p.1.git-" + base, MaxUpperBytes: 64 << 20, Git: &folderGit{Repo: filepath.Join(cfg.Projects, "p", "folders", id+".git"), EmptyHooks: filepath.Join(d, "hooks"), Canonical: canon, Base: base}}
 		for _, dir := range []string{r.Store, r.upper(), r.work(), r.trash()} {
 			if err := os.MkdirAll(dir, 0700); err != nil {
 				t.Fatal(err)
@@ -151,10 +146,10 @@ func TestStoreLossReSeedsOnlyTheTipAndTheGitFolderNeedsNoMore(t *testing.T) {
 	// The restore, for the folder on the OLDER generation: folderRestoreLost's
 	// own steps for the record (it cannot run here as a whole: its job is a
 	// unit), then the job body itself, on the tip's layers.
-	oldBase := a.Base
+	oldBase := a.Git.Base
 	a.Views++
 	a.View = "folder-a-" + a.ID + "-restored"
-	a.Lowers, a.Generation, a.GenCommit, a.SentObjects = []string{layers["k1"]}, gen, tip, ""
+	a.Lowers, a.Generation, a.Git.GenCommit, a.Git.SentObjects = []string{layers["k1"]}, gen, tip, ""
 	if err := os.MkdirAll(a.Store, 0700); err != nil {
 		t.Fatal(err)
 	}

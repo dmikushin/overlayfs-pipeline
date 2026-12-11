@@ -70,7 +70,7 @@ var folderGitProtect = []string{
 const objectsLinkGuard = ".overlayfs-pipeline-no-link"
 
 func (r *folderRecord) gitView() string {
-	return filepath.Join(filepath.Dir(filepath.Dir(r.Repo)), "gitviews", r.ID+".git")
+	return filepath.Join(filepath.Dir(filepath.Dir(r.Git.Repo)), "gitviews", r.ID+".git")
 }
 
 // gitStateFiles: the files of a repository directory the view copies.
@@ -307,20 +307,20 @@ func buildFolderGitViewAt(r *folderRecord, view string) (string, error) {
 	if err := os.RemoveAll(view); err != nil {
 		return "", err
 	}
-	rootfd, err := unix.Open(r.Repo, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	rootfd, err := unix.Open(r.Git.Repo, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return "", fmt.Errorf("folder %s: open its repository %s: %w", r.ID, r.Repo, err)
+		return "", fmt.Errorf("folder %s: open its repository %s: %w", r.ID, r.Git.Repo, err)
 	}
 	defer unix.Close(rootfd)
-	if err := copyRepoState(r.Repo, rootfd, "", view, r.EmptyHooks, []string{shadowObjs}); err != nil {
+	if err := copyRepoState(r.Git.Repo, rootfd, "", view, r.Git.EmptyHooks, []string{shadowObjs}); err != nil {
 		return "", err
 	}
-	mods, err := moduleDirs(r.Repo, rootfd, "")
+	mods, err := moduleDirs(r.Git.Repo, rootfd, "")
 	if err != nil {
 		return "", err
 	}
 	for _, m := range mods {
-		if err := copyRepoState(r.Repo, rootfd, m, view, r.EmptyHooks, append(lowerModuleObjects(r.Lowers, m), shadowObjs)); err != nil {
+		if err := copyRepoState(r.Git.Repo, rootfd, m, view, r.Git.EmptyHooks, append(lowerModuleObjects(r.Lowers, m), shadowObjs)); err != nil {
 			return "", err
 		}
 	}
@@ -383,9 +383,9 @@ func mkdirBeneath(root string, rootfd int, rel string) error {
 // syncBackFolderGitView writes what a job changed in the view into the
 // repository: HEAD, the index, and the objects the view holds itself.
 func syncBackFolderGitView(r *folderRecord, view string) error {
-	rootfd, err := unix.Open(r.Repo, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	rootfd, err := unix.Open(r.Git.Repo, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("folder %s: open its repository %s: %w", r.ID, r.Repo, err)
+		return fmt.Errorf("folder %s: open its repository %s: %w", r.ID, r.Git.Repo, err)
 	}
 	defer unix.Close(rootfd)
 	for _, name := range []string{"HEAD", "index"} {
@@ -396,14 +396,14 @@ func syncBackFolderGitView(r *folderRecord, view string) error {
 		if err != nil {
 			return err
 		}
-		have, _, err := readBeneath(r.Repo, rootfd, name)
+		have, _, err := readBeneath(r.Git.Repo, rootfd, name)
 		if err != nil {
 			return err
 		}
 		if bytes.Equal(have, want) {
 			continue
 		}
-		if err := writeBeneath(r.Repo, rootfd, name, want); err != nil {
+		if err := writeBeneath(r.Git.Repo, rootfd, name, want); err != nil {
 			return err
 		}
 	}
@@ -424,7 +424,7 @@ func syncBackFolderGitView(r *folderRecord, view string) error {
 		}
 		target := filepath.Join("objects", rel)
 		if d.IsDir() {
-			return mkdirBeneath(r.Repo, rootfd, target)
+			return mkdirBeneath(r.Git.Repo, rootfd, target)
 		}
 		if !d.Type().IsRegular() {
 			return nil
@@ -437,7 +437,7 @@ func syncBackFolderGitView(r *folderRecord, view string) error {
 		if err != nil {
 			return err
 		}
-		return writeBeneath(r.Repo, rootfd, target, data)
+		return writeBeneath(r.Git.Repo, rootfd, target, data)
 	})
 }
 
@@ -536,7 +536,7 @@ func ensureShadowRepo(r *folderRecord) error {
 	if _, err := shadowGitRun(tmp, "init", "-q", "--bare", tmp); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(tmp, "objects", "info", "alternates"), []byte(filepath.Join(r.Canonical, "objects")+"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "objects", "info", "alternates"), []byte(filepath.Join(r.Git.Canonical, "objects")+"\n"), 0600); err != nil {
 		return err
 	}
 	if _, err := shadowGitRun(tmp, "config", "gc.auto", "0"); err != nil {

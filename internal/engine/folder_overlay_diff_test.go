@@ -299,7 +299,7 @@ func shadowFixture(t *testing.T, root string) (*folderRecord, string) {
 	// fixture publishes TIP on top of PUBLISHED (same tree, so every path the
 	// tests read is unchanged), and the folder stands on PUBLISHED. The
 	// shadow's record names the folder's own base (--new-base), the pack
-	// boundary is the tip (--published); r.Base != published, so a port using
+	// boundary is the tip (--published); r.Git.Base != published, so a port using
 	// one value for both roles fails here.
 	// The advance adds a published file the folder's state does not need, and
 	// then the working tree goes back to the folder's base: the tip's blob is
@@ -417,8 +417,7 @@ func shadowFixture(t *testing.T, root string) (*folderRecord, string) {
 	if err := os.Chmod(filepath.Join(store, "upper", "secret.txt"), 0640); err != nil { // a bit the tree cannot hold
 		t.Fatal(err)
 	}
-	r := &folderRecord{ID: "f", Project: "p", Repo: repo, Store: store, Canonical: canon, EmptyHooks: hooks,
-		Lowers: []string{l0, l1}, Base: published, BuildDirs: []string{"build"}, IgnoredWork: []string{"*.local"}}
+	r := &folderRecord{ID: "f", Project: "p", Store: store, Lowers: []string{l0, l1}, BuildDirs: []string{"build"}, IgnoredWork: []string{"*.local"}, Git: &folderGit{Repo: repo, Canonical: canon, EmptyHooks: hooks, Base: published}}
 	return r, published
 }
 
@@ -434,10 +433,10 @@ func shadowGoRun(t *testing.T, r *folderRecord, fuse string) map[string]any {
 	t.Helper()
 	var out bytes.Buffer
 	published := ""
-	if p, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}"); err == nil {
+	if p, err := gitOutput(r.Git.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}"); err == nil {
 		published = p
 	}
-	if err := runShadowGo(r, fuse, filepath.Join(r.Canonical, "objects"), r.Base, published, &out); err != nil {
+	if err := runShadowGo(r, fuse, filepath.Join(r.Git.Canonical, "objects"), r.Git.Base, published, &out); err != nil {
 		t.Fatalf("runShadowGo: %v", err)
 	}
 	var rep map[string]any
@@ -451,9 +450,9 @@ func shadowGoRun(t *testing.T, r *folderRecord, fuse string) map[string]any {
 // publishes it into R's canonical repository), never the folder's own base.
 func publishedTip(t *testing.T, r *folderRecord) string {
 	t.Helper()
-	p, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
+	p, err := gitOutput(r.Git.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
 	if err != nil {
-		t.Fatalf("published tip of %s: %v", r.Canonical, err)
+		t.Fatalf("published tip of %s: %v", r.Git.Canonical, err)
 	}
 	return p
 }
@@ -504,10 +503,7 @@ func shadowFixtureRecord(t *testing.T, root string) (*folderRecord, string) {
 	if err != nil {
 		t.Fatalf("%s: no folder base: %v", root, err)
 	}
-	return &folderRecord{ID: "f", Project: "p", Repo: repo, Store: filepath.Join(root, "p", "folders", "f"),
-		Canonical: filepath.Join(root, "p", "canon.git"), EmptyHooks: filepath.Join(root, "hooks"),
-		Lowers: []string{filepath.Join(root, "l0"), filepath.Join(root, "l1")}, Base: strings.TrimSpace(string(fb)),
-		BuildDirs: []string{"build"}, IgnoredWork: []string{"*.local"}}, published
+	return &folderRecord{ID: "f", Project: "p", Store: filepath.Join(root, "p", "folders", "f"), Lowers: []string{filepath.Join(root, "l0"), filepath.Join(root, "l1")}, BuildDirs: []string{"build"}, IgnoredWork: []string{"*.local"}, Git: &folderGit{Repo: repo, Canonical: filepath.Join(root, "p", "canon.git"), EmptyHooks: filepath.Join(root, "hooks"), Base: strings.TrimSpace(string(fb))}}, published
 }
 
 // TestShadowWaitsOnMissingObjectsWhenPythonDoes: HEAD names a commit whose

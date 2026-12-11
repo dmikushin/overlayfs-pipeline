@@ -149,8 +149,8 @@ func TestLinkSubmodulesRefusesSymlinkedModuleDir(t *testing.T) {
 	victim := filepath.Join(d, "engine")
 	must(t, os.MkdirAll(victim, 0700))
 	must(t, os.WriteFile(filepath.Join(victim, "engine-state.json"), []byte("ENGINE DATA\n"), 0600))
-	r := &folderRecord{ID: "x", Store: filepath.Join(d, "store"), Repo: filepath.Join(d, "repo")}
-	gd := filepath.Join(r.Repo, "modules", "sub")
+	r := &folderRecord{ID: "x", Store: filepath.Join(d, "store"), Git: &folderGit{Repo: filepath.Join(d, "repo")}}
+	gd := filepath.Join(r.Git.Repo, "modules", "sub")
 	must(t, os.MkdirAll(gd, 0700))
 	must(t, os.WriteFile(filepath.Join(gd, "HEAD"), []byte("0000000000000000000000000000000000000000\n"), 0600))
 	must(t, os.WriteFile(filepath.Join(gd, "config"), []byte("[core]\n"), 0600))

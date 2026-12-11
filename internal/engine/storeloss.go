@@ -472,7 +472,11 @@ func (p *project) missingRuntime(ctx context.Context) (missing string, generatio
 	if err != nil {
 		return "", false, fmt.Errorf("walk the plugin's snapshot records (%s): %w", p.cfg.Socket, err)
 	}
-	generation, err := generationOf(ctx, p, records)
+	k, err := kindOf(p)
+	if err != nil {
+		return "", false, err
+	}
+	generation, err := k.Generation(ctx, p, records)
 	if err != nil {
 		return "", false, fmt.Errorf("git: find the generation of %s in %s: %w", publishedRef, p.repo, err)
 	}

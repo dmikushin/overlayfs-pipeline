@@ -1,12 +1,12 @@
 package engine
 
 // The shadow's pack boundary must be the published tip, as the Python
-// launcher passed it (folderPending.Base, takeFolderShadow), and not the
+// launcher passed it (folderPending.Git.Base, takeFolderShadow), and not the
 // folder's base: a folder created at an off-line base -- commits the client
 // sent, in <store>/sent.git, not in the published line -- must keep a shadow
 // that can still be read once the store (and sent.git with it) is gone, or
 // its restore reports the folder lost. The regression was
-// folderShadowJob passing r.Base; this test drives folderShadowJob itself.
+// folderShadowJob passing r.Git.Base; this test drives folderShadowJob itself.
 
 import (
 	"bytes"
@@ -80,11 +80,8 @@ func TestFolderShadowBoundaryIsThePublishedTip(t *testing.T) {
 	}
 	hooks := filepath.Join(d, "hooks")
 	os.MkdirAll(hooks, 0700)
-	r := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), Repo: repo, EmptyHooks: hooks,
-		Canonical: canon, BuildDirs: []string{}, Lowers: []string{lower}, Base: offline, SentObjects: sent,
-		MaxUpperBytes: 64 << 20,
-		// takeFolderShadow's pending, exactly as it records it before the job.
-		Pending: &folderPending{Op: "shadow", Base: published}}
+	r := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), BuildDirs: []string{}, Lowers: []string{lower}, MaxUpperBytes: 64 << 20, // takeFolderShadow's pending, exactly as it records it before the job.
+		Pending: &folderPending{Op: "shadow", Base: published}, Git: &folderGit{Repo: repo, EmptyHooks: hooks, Canonical: canon, Base: offline, SentObjects: sent}}
 	// The job writes its report to stdout; capture it so a "waiting" result
 	// cannot pass as a shadow that was taken.
 	outR, outW, err := os.Pipe()
@@ -114,8 +111,8 @@ func TestFolderShadowBoundaryIsThePublishedTip(t *testing.T) {
 	if why != "" || commit == "" {
 		t.Fatalf("no shadow record: %s", why)
 	}
-	if got := recBase["base"]; got != r.Base {
-		t.Fatalf("the record's base is %v, want the folder's own base %s (the published tip %s is the pack boundary, not the record)", got, r.Base, published)
+	if got := recBase["base"]; got != r.Git.Base {
+		t.Fatalf("the record's base is %v, want the folder's own base %s (the published tip %s is the pack boundary, not the record)", got, r.Git.Base, published)
 	}
 	rec, err := readRestoreShadow(r)
 	if err != nil {

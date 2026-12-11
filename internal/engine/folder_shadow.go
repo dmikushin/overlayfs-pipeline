@@ -95,7 +95,7 @@ type folderRestored struct {
 // shadowRepo: <private>/<project>/shadows/<id>.git (Repo is
 // <private>/<project>/folders/<id>.git).
 func (r *folderRecord) shadowRepo() string {
-	return filepath.Join(filepath.Dir(filepath.Dir(r.Repo)), "shadows", r.ID+".git")
+	return filepath.Join(filepath.Dir(filepath.Dir(r.Git.Repo)), "shadows", r.ID+".git")
 }
 
 // folderWorkRules: the build paths and ignored-work globs a folder records;
@@ -147,12 +147,12 @@ func folderStamp(r *folderRecord) int64 {
 	}
 	walk(r.upper())
 	for _, name := range []string{"HEAD", "index", "packed-refs"} {
-		note(filepath.Join(r.Repo, name))
+		note(filepath.Join(r.Git.Repo, name))
 	}
 	// A pack the client delivered over the channel (keepClientPack): a job
 	// waiting for objects (ruling F8) is retried.
 	note(filepath.Join(r.shadowRepo(), deliveredMarker))
-	walk(filepath.Join(r.Repo, "refs"))
+	walk(filepath.Join(r.Git.Repo, "refs"))
 	return newest
 }
 
@@ -179,15 +179,15 @@ func upperBytes(r *folderRecord) uint64 {
 // takeFolderShadow runs the shadow job (the folder's lock held) and records
 // the result; it returns the job's report.
 func takeFolderShadow(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any, error) {
-	if r.Repo == "" {
+	if r.Git.Repo == "" {
 		return nil, fmt.Errorf("folder %s was created before S3 and has no repository of its own; no shadow", r.ID)
 	}
-	published, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
+	published, err := gitOutput(r.Git.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
 	if err != nil {
 		published = ""
 	}
 	stamp := folderStamp(r)
-	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+	if err := sanitizeFolderRepo(r.Git.Repo, r.Git.EmptyHooks); err != nil {
 		return nil, err
 	}
 	var report map[string]any
@@ -199,35 +199,35 @@ func takeFolderShadow(ctx context.Context, cfg *Config, r *folderRecord) (map[st
 	}
 	if ref, ok := report["refused"].(map[string]any); ok {
 		size, _ := ref["bytes"].(float64)
-		r.ShadowRefused = &folderShadowRefused{At: time.Now().UTC().Format(time.RFC3339), Bytes: uint64(size), Cap: r.shadowCap(),
+		r.Git.ShadowRefused = &folderShadowRefused{At: time.Now().UTC().Format(time.RFC3339), Bytes: uint64(size), Cap: r.shadowCap(),
 			Reason: fmt.Sprintf("the shadow repository %s would hold %d bytes, above its cap of %d (the folder's max_upper_bytes)", r.shadowRepo(), uint64(size), r.shadowCap())}
 		if err := saveFolder(cfg, r); err != nil {
 			return nil, err
 		}
 		logger.Error("folder shadow refused: over the shadow cap; the folder is not reapable", "folder", r.ID, "project", r.Project,
 			"owner_uid", r.OwnerUID, "bytes", uint64(size), "cap", r.shadowCap(), "repo", r.shadowRepo())
-		return nil, fmt.Errorf("folder %s: shadow refused: %s; the folder is not reapable until a shadow fits", r.ID, r.ShadowRefused.Reason)
+		return nil, fmt.Errorf("folder %s: shadow refused: %s; the folder is not reapable until a shadow fits", r.ID, r.Git.ShadowRefused.Reason)
 	}
-	r.ShadowRefused = nil
+	r.Git.ShadowRefused = nil
 	if why, _ := report["waiting"].(string); why != "" {
 		// Ruling F8: the state names objects the service does not have; the
 		// last shadow stays, the folder waits for its next request.
-		if r.Waiting == nil || r.Waiting.Reason != why {
+		if r.Git.Waiting == nil || r.Git.Waiting.Reason != why {
 			logger.Warn("folder shadow waits for the folder's next request: objects the client has not delivered", "folder", r.ID,
 				"project", r.Project, "owner_uid", r.OwnerUID, "reason", why)
 		}
-		r.Waiting = &folderWaiting{At: time.Now().UTC().Format(time.RFC3339), Reason: why, Stamp: stamp}
+		r.Git.Waiting = &folderWaiting{At: time.Now().UTC().Format(time.RFC3339), Reason: why, Stamp: stamp}
 		if err := saveFolder(cfg, r); err != nil {
 			return nil, err
 		}
 		return report, nil
 	}
-	r.Waiting = nil
+	r.Git.Waiting = nil
 	commit, _ := report["commit"].(string)
 	taken, _ := report["taken"].(string)
 	clean, _ := report["clean"].(bool)
 	size, _ := report["shadow_bytes"].(float64)
-	r.Shadow = &folderShadow{Commit: commit, Taken: taken, Checked: time.Now().UTC().Format(time.RFC3339), Stamp: stamp,
+	r.Git.Shadow = &folderShadow{Commit: commit, Taken: taken, Checked: time.Now().UTC().Format(time.RFC3339), Stamp: stamp,
 		Clean: clean, IgnoredWork: jsonStrings(report["ignored_work"]), GitWork: jsonStrings(report["git_work"]),
 		GitState: stringOf(report["gitstate"]), Bytes: uint64(size)}
 	if err := saveFolder(cfg, r); err != nil {
@@ -235,7 +235,7 @@ func takeFolderShadow(ctx context.Context, cfg *Config, r *folderRecord) (map[st
 	}
 	if unchanged, _ := report["unchanged"].(bool); !unchanged {
 		logger.Info("folder shadow taken", "folder", r.ID, "project", r.Project, "commit", commit, "ref", shadowRefPrefix+r.ID,
-			"repo", r.shadowRepo(), "clean", clean, "ignored_work", len(r.Shadow.IgnoredWork))
+			"repo", r.shadowRepo(), "clean", clean, "ignored_work", len(r.Git.Shadow.IgnoredWork))
 	}
 	return report, nil
 }
@@ -264,11 +264,11 @@ func folderShadowCommand(ctx context.Context, cfg *Config, id string, asJSON boo
 	if asJSON {
 		return json.NewEncoder(os.Stdout).Encode(report)
 	}
-	if r.Waiting != nil {
-		fmt.Fprintf(os.Stdout, "%s\twaiting\t%s\n", id, r.Waiting.Reason)
+	if r.Git.Waiting != nil {
+		fmt.Fprintf(os.Stdout, "%s\twaiting\t%s\n", id, r.Git.Waiting.Reason)
 		return nil
 	}
-	fmt.Fprintf(os.Stdout, "%s\tshadow=%s\tclean=%v\tignored_work=%d\n", id, r.Shadow.Commit, r.Shadow.Clean, len(r.Shadow.IgnoredWork))
+	fmt.Fprintf(os.Stdout, "%s\tshadow=%s\tclean=%v\tignored_work=%d\n", id, r.Git.Shadow.Commit, r.Git.Shadow.Clean, len(r.Git.Shadow.IgnoredWork))
 	return nil
 }
 
@@ -348,7 +348,11 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	if err != nil {
 		return nil, err
 	}
-	gen, err := generationOf(ctx, p, records)
+	k, err := kindOf(p)
+	if err != nil {
+		return nil, err
+	}
+	gen, err := k.Generation(ctx, p, records)
 	if err != nil {
 		return nil, err
 	}
@@ -372,13 +376,13 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	// without following a link (ruling F8: no git runs in a directory the
 	// client can write; the review measured git here opening the agent's
 	// commondir config).
-	headAtLoss := folderRepoHead(r.Repo)
+	headAtLoss := folderRepoHead(r.Git.Repo)
 	shadowBase, _ := rec["base"].(string)
 	shadowHead, _ := rec["head"].(string)
 	shadowTaken, _ := rec["taken"].(string)
-	oldBase := r.Base
+	oldBase := r.Git.Base
 	r.Views++
-	r.View, r.Lowers, r.Generation, r.GenCommit, r.SentObjects = view, lowers, gen, tip, ""
+	r.View, r.Lowers, r.Generation, r.Git.GenCommit, r.Git.SentObjects = view, lowers, gen, tip, ""
 	if err := os.MkdirAll(r.Store, 0700); err != nil {
 		return nil, err
 	}
@@ -387,8 +391,8 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 		return nil, err
 	}
 	when := shadowTaken
-	if r.Shadow != nil && r.Shadow.Commit == shadow && r.Shadow.Checked != "" {
-		when = r.Shadow.Checked // the state was confirmed unchanged until then
+	if r.Git.Shadow != nil && r.Git.Shadow.Commit == shadow && r.Git.Shadow.Checked != "" {
+		when = r.Git.Shadow.Checked // the state was confirmed unchanged until then
 	}
 	res := &folderRestored{At: time.Now().UTC().Format(time.RFC3339), Shadow: shadow, ShadowTaken: when, OldBase: oldBase, Base: tip,
 		Written: len(jsonStrings(report["written"])), Conflicts: jsonStrings(report["conflicts"]),
@@ -398,13 +402,13 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	if headAtLoss != "" && shadowHead != "" && headAtLoss != shadowHead {
 		res.Lost = append(res.Lost, fmt.Sprintf("HEAD %s at the loss differs from the shadow's %s; the shadow's is restored (the other stays in the repository)", headAtLoss, shadowHead))
 	}
-	r.Base = tip
-	r.Head, _ = report["head"].(string)
-	res.Head = r.Head
-	r.Conflicts = res.Conflicts
-	r.Materialized = nil
+	r.Git.Base = tip
+	r.Git.Head, _ = report["head"].(string)
+	res.Head = r.Git.Head
+	r.Git.Conflicts = res.Conflicts
+	r.Git.Materialized = nil
 	r.Pending = nil
-	r.Rechains++
+	r.Git.Rechains++
 	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
 	}
@@ -416,7 +420,7 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 		return nil, err
 	}
 	logger.Warn("folder restored after a store loss", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID, "store", why,
-		"shadow", shadow, "shadow_as_of", when, "old_base", oldBase, "base", tip, "head", r.Head, "written", res.Written,
+		"shadow", shadow, "shadow_as_of", when, "old_base", oldBase, "base", tip, "head", r.Git.Head, "written", res.Written,
 		"conflicts", len(res.Conflicts), "lost", strings.Join(res.Lost, "; "))
 	return map[string]any{"id": r.ID, "action": "restored", "restored": res}, nil
 }
@@ -433,13 +437,13 @@ func folderRestoreJob(cfg *Config, r *folderRecord, fov string) error {
 	if err := folderDirs(r); err != nil {
 		return err
 	}
-	if err := buildFolderRepo(r, r.GenCommit); err != nil {
+	if err := buildFolderRepo(r, r.Git.GenCommit); err != nil {
 		return err
 	}
-	if err := sanitizeFolderRepo(r.Repo, r.EmptyHooks); err != nil {
+	if err := sanitizeFolderRepo(r.Git.Repo, r.Git.EmptyHooks); err != nil {
 		return err
 	}
-	return runRechainScript(r, fov, "restore", filepath.Join(r.Canonical, "objects"), nil, r.Lowers, r.Pending.Base)
+	return runRechainScript(r, fov, "restore", filepath.Join(r.Git.Canonical, "objects"), nil, r.Lowers, r.Pending.Base)
 }
 
 // folderTick is `folder -op tick [-id ID]`: the service's pass over its
@@ -512,29 +516,35 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	if fileExists(folderJournalPath(cfg, id)) || fileExists(folderCreatePath(cfg, id)) || fileExists(folderRemovePath(cfg, id)) {
 		return map[string]any{"id": id, "busy": "a rechain, create or remove journal exists (the recovery pass ends it)"}, nil
 	}
-	if why := folderLostReason(r); why != "" {
-		return folderRestoreLost(ctx, cfg, r, why)
+	k, err := folderKindOf(r)
+	if err != nil {
+		return nil, err
 	}
-	if r.Repo == "" {
+	if why := folderLostReason(r); why != "" {
+		return k.RestoreLost(ctx, cfg, r, why)
+	}
+	if r.Git.Repo == "" {
 		return nil, nil
+	}
+	return folderTickAfter(ctx, cfg, r, k)
+}
+
+// folderTickAfter is the rest of folderTickOne: the kind's pass (its shadow
+// and reaper for the git kind), the idle clock and the reaper's decision.
+func folderTickAfter(ctx context.Context, cfg *Config, r *folderRecord, k folderKind) (map[string]any, error) {
+	id := r.ID
+	entry, err := k.Tick(ctx, cfg, r)
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil {
+		entry = map[string]any{"id": id}
 	}
 	p, err := loadProject(cfg, r.Project)
 	if err != nil {
 		return nil, err
 	}
-	entry := map[string]any{"id": id}
-	stamp := folderStamp(r)
-	waiting := r.Waiting != nil && stamp <= r.Waiting.Stamp
-	if (r.Shadow == nil || stamp > r.Shadow.Stamp) && !waiting {
-		if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
-			return nil, err
-		}
-		if r.Waiting != nil {
-			entry["waiting"] = r.Waiting.Reason
-		} else {
-			entry["shadow"] = r.Shadow.Commit
-		}
-	}
+	stamp := k.Stamp(r)
 	hours := p.folderIdleReapHours()
 	idle := time.Since(time.Unix(0, stamp)).Hours()
 	entry["idle_hours"] = idle
@@ -554,6 +564,25 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	return entry, nil
 }
 
+// gitTick: the git kind's pass - the shadow, when the folder changed since
+// the last one; the reaper's clean test comes from the shadow.
+func gitTick(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any, error) {
+	entry := map[string]any{"id": r.ID}
+	stamp := folderStamp(r)
+	waiting := r.Git.Waiting != nil && stamp <= r.Git.Waiting.Stamp
+	if (r.Git.Shadow == nil || stamp > r.Git.Shadow.Stamp) && !waiting {
+		if _, err := takeFolderShadow(ctx, cfg, r); err != nil {
+			return nil, err
+		}
+		if r.Git.Waiting != nil {
+			entry["waiting"] = r.Git.Waiting.Reason
+		} else {
+			entry["shadow"] = r.Git.Shadow.Commit
+		}
+	}
+	return entry, nil
+}
+
 // folderReap: R3 for an idle folder (A5). The mount is stopped, so the shadow
 // taken next is the folder's final state; the folder is removed only when
 // that shadow is clean (index and working tree equal HEAD, untracked files
@@ -563,12 +592,12 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 // mounted again. Either way an audit line says why.
 func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours float64) (string, error) {
 	waitKeep := func() string {
-		keep := "it waits for its next request (ruling F8): " + r.Waiting.Reason
+		keep := "it waits for its next request (ruling F8): " + r.Git.Waiting.Reason
 		logger.Info("folder reaper: idle folder kept", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID,
 			"idle_hours", idle, "idle_reap_hours", hours, "reason", keep)
 		return "kept: " + keep
 	}
-	if r.Waiting != nil && folderStamp(r) <= r.Waiting.Stamp {
+	if r.Git.Waiting != nil && folderStamp(r) <= r.Git.Waiting.Stamp {
 		return waitKeep(), nil
 	}
 	if err := stopFolderMount(cfg, r); err != nil {
@@ -581,23 +610,22 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 		}
 		return "", err
 	}
-	if r.Waiting != nil {
+	if r.Git.Waiting != nil {
 		if err := startFolderMount(cfg, r); err != nil {
 			return "", err
 		}
 		return waitKeep(), nil
 	}
-	s := r.Shadow
-	var keep string
-	switch {
-	case !s.Clean:
-		keep = "uncommitted changes (index or working tree differ from HEAD, untracked files included)"
-	case len(s.GitWork) > 0:
-		keep = "git state that is work: " + strings.Join(firstN(s.GitWork, 5), "; ")
-	case len(s.IgnoredWork) > 0:
-		keep = fmt.Sprintf("ignored files outside the build directories count as work: %s", strings.Join(firstN(s.IgnoredWork, 5), ", "))
+	k, err := folderKindOf(r)
+	if err != nil {
+		return "", err
 	}
-	if keep != "" {
+	clean, keep, err := k.Clean(ctx, cfg, r)
+	if err != nil {
+		return "", err
+	}
+	s := r.Git.Shadow
+	if !clean {
 		if err := startFolderMount(cfg, r); err != nil {
 			return "", err
 		}
@@ -611,6 +639,24 @@ func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours f
 	logger.Info("folder reaped", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID, "idle_hours", idle,
 		"idle_reap_hours", hours, "shadow", s.Commit, "shadow_repo", r.shadowRepo(), "proof", "clean; no ignored work outside "+strings.Join(r.BuildDirs, ":"))
 	return "removed", nil
+}
+
+// gitClean: the git kind's reap proof - the folder's state is in its shadow
+// repository, and no ignored file outside the build directories is work.
+func gitClean(_ context.Context, _ *Config, r *folderRecord) (bool, string, error) {
+	s := r.Git.Shadow
+	if s == nil {
+		return false, "no shadow is recorded, so nothing shows the folder's state", nil
+	}
+	switch {
+	case !s.Clean:
+		return false, "uncommitted changes (index or working tree differ from HEAD, untracked files included)", nil
+	case len(s.GitWork) > 0:
+		return false, "git state that is work: " + strings.Join(firstN(s.GitWork, 5), "; "), nil
+	case len(s.IgnoredWork) > 0:
+		return false, fmt.Sprintf("ignored files outside the build directories count as work: %s", strings.Join(firstN(s.IgnoredWork, 5), ", ")), nil
+	}
+	return true, "", nil
 }
 
 func firstN(s []string, n int) []string {
@@ -643,7 +689,7 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 		return err
 	}
 	killPoint("folder-remove-store-removed")
-	if r.Repo != "" {
+	if r.Git.Repo != "" {
 		if err := removeShadowRepo(r.shadowRepo()); err != nil {
 			return fmt.Errorf("folder %s: %w", r.ID, err)
 		}
@@ -804,9 +850,9 @@ func runFolderPass(ctx context.Context, cfg *Config, self string) {
 	for _, f := range files {
 		if r, err := loadFolder(cfg, strings.TrimSuffix(filepath.Base(f), ".json")); err == nil {
 			charged[r.ID] = upperBytes(r)
-			if r.Repo != "" {
+			if r.Git.Repo != "" {
 				// The device of the directory that holds the shadow repositories.
-				dev, _ := deviceOf(filepath.Dir(filepath.Dir(r.Repo)))
+				dev, _ := deviceOf(filepath.Dir(filepath.Dir(r.Git.Repo)))
 				shadows[r.ID] = folderShadowBooking{project: r.Project, cap: r.shadowCap(), bytes: dirBytes(r.shadowRepo()), dev: dev}
 			}
 		}
@@ -961,7 +1007,7 @@ func folderShadowJob(r *folderRecord, fov string) error {
 		}
 	}
 	var out bytes.Buffer
-	store := filepath.Join(r.Canonical, "objects")
+	store := filepath.Join(r.Git.Canonical, "objects")
 	// Two values, as folder_rechain.py's --new-base and --published: the
 	// record's "base" is the folder's own base (restore merges onto it), while
 	// the pack boundary and the missing-object check are the published tip
@@ -974,7 +1020,7 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	if r.Pending != nil {
 		published = r.Pending.Base
 	}
-	if err := runShadowGo(r, fov, store, r.Base, published, &out); err != nil {
+	if err := runShadowGo(r, fov, store, r.Git.Base, published, &out); err != nil {
 		return err
 	}
 	var report map[string]any

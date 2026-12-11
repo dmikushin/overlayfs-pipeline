@@ -52,7 +52,7 @@ func (c *Config) folderEmptyHooks(project string) string {
 	return filepath.Join(c.folderPrivate(project), "empty-hooks")
 }
 
-func (r *folderRecord) repoWork() string  { return r.Repo + "-work" }
+func (r *folderRecord) repoWork() string  { return r.Git.Repo + "-work" }
 func (r *folderRecord) repoLower() string { return filepath.Join(r.Store, "git-lower") }
 func (r *folderRecord) repoLock() string  { return filepath.Join(r.Store, "git-lock") }
 
@@ -151,7 +151,7 @@ func folderGitEnv(repo string, alternates ...string) []string {
 // never the folder's repository itself (ruling F3). Global and system config
 // are /dev/null, hooks are the engine's empty directory, no fsmonitor.
 func serviceGit(r *folderRecord, gitdir string, args ...string) *exec.Cmd {
-	argv := append([]string{"-c", "core.hooksPath=" + r.EmptyHooks, "-c", "core.fsmonitor=false", "-c", "safe.directory=*",
+	argv := append([]string{"-c", "core.hooksPath=" + r.Git.EmptyHooks, "-c", "core.fsmonitor=false", "-c", "safe.directory=*",
 		"-c", "protocol.allow=never"}, args...)
 	cmd := sessionCommand("git", argv...)
 	cmd.Env = append(folderGitEnv(gitdir, r.alternates()...), "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
@@ -162,9 +162,9 @@ func serviceGit(r *folderRecord, gitdir string, args ...string) *exec.Cmd {
 // alternates: the canonical objects, and the objects a client sent with an
 // off-line base (copied into the repository at create; kept for the engine).
 func (r *folderRecord) alternates() []string {
-	alt := []string{filepath.Join(r.Canonical, "objects")}
-	if r.SentObjects != "" {
-		alt = append(alt, filepath.Join(r.SentObjects, "objects"))
+	alt := []string{filepath.Join(r.Git.Canonical, "objects")}
+	if r.Git.SentObjects != "" {
+		alt = append(alt, filepath.Join(r.Git.SentObjects, "objects"))
 	}
 	return alt
 }
@@ -187,7 +187,7 @@ func serviceGitOutput(r *folderRecord, gitdir string, args ...string) (string, e
 // empty lower, its workdir, the engine's empty hooks directory, and the
 // folder's `.git` file in the upper.
 func buildFolderRepo(r *folderRecord, base string) error {
-	for _, dir := range []string{filepath.Dir(filepath.Dir(r.Repo)), filepath.Dir(r.Repo), r.EmptyHooks, r.repoLower(), r.repoWork()} {
+	for _, dir := range []string{filepath.Dir(filepath.Dir(r.Git.Repo)), filepath.Dir(r.Git.Repo), r.Git.EmptyHooks, r.repoLower(), r.repoWork()} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
 		}
@@ -195,8 +195,8 @@ func buildFolderRepo(r *folderRecord, base string) error {
 			return err
 		}
 	}
-	if _, err := os.Stat(r.Repo); err != nil {
-		tmp := r.Repo + ".tmp"
+	if _, err := os.Stat(r.Git.Repo); err != nil {
+		tmp := r.Git.Repo + ".tmp"
 		if err := os.RemoveAll(tmp); err != nil {
 			return err
 		}
@@ -208,7 +208,7 @@ func buildFolderRepo(r *folderRecord, base string) error {
 		if err := os.WriteFile(filepath.Join(tmp, "HEAD"), []byte(base+"\n"), 0600); err != nil {
 			return err
 		}
-		if err := sanitizeFolderRepo(tmp, r.EmptyHooks); err != nil {
+		if err := sanitizeFolderRepo(tmp, r.Git.EmptyHooks); err != nil {
 			return err
 		}
 		// The submodules' repositories (their `.git` files name
@@ -219,8 +219,8 @@ func buildFolderRepo(r *folderRecord, base string) error {
 		if err := mergeLayerDir(r.Lowers, filepath.Join(".git", "modules"), filepath.Join(tmp, "modules")); err != nil {
 			return fmt.Errorf("folder repository: assemble .git/modules from the chain: %w", err)
 		}
-		if r.SentObjects != "" {
-			if err := copyObjects(filepath.Join(r.SentObjects, "objects"), filepath.Join(tmp, "objects")); err != nil {
+		if r.Git.SentObjects != "" {
+			if err := copyObjects(filepath.Join(r.Git.SentObjects, "objects"), filepath.Join(tmp, "objects")); err != nil {
 				return err
 			}
 		}
@@ -232,7 +232,7 @@ func buildFolderRepo(r *folderRecord, base string) error {
 			return err
 		}
 		killPoint("folder-create-repo")
-		if err := os.Rename(tmp, r.Repo); err != nil {
+		if err := os.Rename(tmp, r.Git.Repo); err != nil {
 			return err
 		}
 	}
@@ -240,7 +240,7 @@ func buildFolderRepo(r *folderRecord, base string) error {
 		return err
 	}
 	// The upper may be a lost folder's (restore): written without following a link (ruling F1).
-	return writeFileNoFollow(r.upper(), ".git", ".git.tmp", []byte("gitdir: "+r.Repo+"\n"), 0o600, time.Time{}, 0)
+	return writeFileNoFollow(r.upper(), ".git", ".git.tmp", []byte("gitdir: "+r.Git.Repo+"\n"), 0o600, time.Time{}, 0)
 }
 
 // linkSubmodules points every submodule checkout (top level) at its
@@ -250,12 +250,12 @@ func buildFolderRepo(r *folderRecord, base string) error {
 // and the module's core.worktree becomes <path_in_container>/<path> (the
 // relative value counted from the old git directory).
 func linkSubmodules(r *folderRecord) error {
-	paths, err := topModules(r.Repo)
+	paths, err := topModules(r.Git.Repo)
 	if err != nil {
 		return err
 	}
 	for _, rel := range paths {
-		gd := filepath.Join(r.Repo, "modules", rel)
+		gd := filepath.Join(r.Git.Repo, "modules", rel)
 		if err := writeFileNoFollow(r.upper(), filepath.Join(rel, ".git"), ".git.tmp", []byte("gitdir: "+gd+"\n"), 0o600, time.Time{}, 0o755); err != nil {
 			return err
 		}

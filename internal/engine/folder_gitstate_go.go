@@ -434,7 +434,7 @@ func folderGitState(r *folderRecord, fov string) (gitStateReport, error) {
 	}
 	shadow := r.shadowRepo()
 	objects := filepath.Join(scratch, "objects")
-	alts := append([]string{filepath.Join(r.gitView(), "objects"), filepath.Join(shadow, "objects"), filepath.Join(r.Canonical, "objects")}, r.alternates()[1:]...)
+	alts := append([]string{filepath.Join(r.gitView(), "objects"), filepath.Join(shadow, "objects"), filepath.Join(r.Git.Canonical, "objects")}, r.alternates()[1:]...)
 	top := &gitStateRepo{r, r.gitView(), view, objects, alts}
 	ref := "refs/overlayfs-pipeline/gitstate/" + r.ID
 	tips := append([]string{top.rev("HEAD"), top.rev("refs/stash")}, top.stash()...)

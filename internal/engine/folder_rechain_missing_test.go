@@ -71,8 +71,7 @@ func TestShadowExcludesThePublishedLineNotTheBase(t *testing.T) {
 	}
 	hooks := filepath.Join(d, "hooks")
 	os.MkdirAll(hooks, 0700)
-	r := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), Repo: repo, EmptyHooks: hooks,
-		Canonical: canon, BuildDirs: []string{}, Lowers: []string{lower}, Base: base, MaxUpperBytes: 64 << 20}
+	r := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), BuildDirs: []string{}, Lowers: []string{lower}, MaxUpperBytes: 64 << 20, Git: &folderGit{Repo: repo, EmptyHooks: hooks, Canonical: canon, Base: base}}
 	os.MkdirAll(r.upper(), 0700)
 	// The published tip's own blob goes from the canonical objects: the check,
 	// bounded by the tip, must not look at it.

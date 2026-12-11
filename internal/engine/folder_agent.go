@@ -88,7 +88,7 @@ func (a *agentChannels) sync() {
 	for _, f := range files {
 		id := strings.TrimSuffix(filepath.Base(f), ".json")
 		r, err := loadFolder(a.cfg, id)
-		if err != nil || r.Repo == "" || fileExists(folderCreatePath(a.cfg, id)) {
+		if err != nil || r.Git.Repo == "" || fileExists(folderCreatePath(a.cfg, id)) {
 			continue
 		}
 		live[id] = true
@@ -331,7 +331,7 @@ func agentTranslate(cfg *Config, r *folderRecord, request string, argv []string,
 	if !slices.Contains(agentChannelOps, op) {
 		return nil, nil, agentRefusal(id, "%q is not allowed (allowed: %s); the control socket is not reachable from a folder", clipClient(op), strings.Join(agentChannelOps, " "))
 	}
-	if r.Repo == "" {
+	if r.Git.Repo == "" {
 		return nil, nil, agentRefusal(id, "the folder has no repository of its own")
 	}
 	if len(tips) > maxAgentTips {
@@ -1124,21 +1124,21 @@ func dropDeliveryKeeps(repo string) error {
 // folder's lock), and a waiting shadow is retried by the folder pass (the
 // delivered marker moved the folder's stamp).
 func deliveredToWaiting(cfg *Config, r *folderRecord) {
-	if r.WaitingRechain != nil {
+	if r.Git.WaitingRechain != nil {
 		self, err := engineBin()
 		if err == nil {
-			cmd := sessionCommand(self, "folder", "-config", cfg.path, "-op", "rechain", "-id", r.ID, "-base", r.WaitingRechain.Base)
+			cmd := sessionCommand(self, "folder", "-config", cfg.path, "-op", "rechain", "-id", r.ID, "-base", r.Git.WaitingRechain.Base)
 			cmd.Env = scrubEnv(os.Environ())
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				logger.Warn("folder: the deferred rechain failed inside the request; it stays deferred", "folder", r.ID,
-					"base", r.WaitingRechain.Base, "error", err, "output", tail(strings.TrimSpace(string(out)), 2000))
+					"base", r.Git.WaitingRechain.Base, "error", err, "output", tail(strings.TrimSpace(string(out)), 2000))
 			} else {
-				logger.Info("folder: the deferred rechain was performed inside the request", "folder", r.ID, "base", r.WaitingRechain.Base)
+				logger.Info("folder: the deferred rechain was performed inside the request", "folder", r.ID, "base", r.Git.WaitingRechain.Base)
 			}
 		}
 	}
-	if r.Waiting != nil {
+	if r.Git.Waiting != nil {
 		kickFolderPass()
 	}
 }

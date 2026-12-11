@@ -176,7 +176,11 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			if err != nil {
 				return err
 			}
-			if generation, err = generationOf(ctx, old, records); err != nil {
+			k, err := kindOf(old)
+			if err != nil {
+				return err
+			}
+			if generation, err = k.Generation(ctx, old, records); err != nil {
 				return err
 			}
 		}
@@ -208,7 +212,11 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			if err != nil {
 				return err
 			}
-			generation, err := generationOf(ctx, &probe, records)
+			k, err := kindOf(&probe)
+			if err != nil {
+				return err
+			}
+			generation, err := k.Generation(ctx, &probe, records)
 			if err != nil {
 				return err
 			}
@@ -271,7 +279,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 			continue
 		}
 		unchanged := oldErr == nil && old.state.File == string(data) && !fresh && epoch == old.state.Epoch && !seeded
-		p.state = projectState{File: string(data), Epoch: epoch, Down: false, Owner: owner}
+		p.state = projectState{File: string(data), Epoch: epoch, Down: false, Owner: owner, Kind: gitBase{}.Kind()}
 		err = p.saveState()
 		if err == nil {
 			killPoint("up-state-saved")
@@ -626,7 +634,10 @@ func ps(ctx context.Context, cfg *Config) error {
 			}
 		}
 		published, _ := gitText(p.repo, "rev-parse", "--verify", publishedRef)
-		generation, _ := generationOf(ctx, p, records)
+		var generation string
+		if k, kerr := kindOf(p); kerr == nil {
+			generation, _ = k.Generation(ctx, p, records)
+		}
 		fmt.Fprintf(clientStdout, "%s\t%s\t%d\t%s\t%s\n", name, state, p.state.Epoch, published, generation)
 	}
 	// A new project being brought up has no record yet: shown by its marker.

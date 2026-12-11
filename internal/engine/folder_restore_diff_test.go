@@ -392,8 +392,7 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 	// folder_gitview.go), and the upper is <store>/upper as in production, so
 	// that the script (given these paths) and the port (which derives them)
 	// run on one layout.
-	record := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), Repo: repo,
-		EmptyHooks: hooks, Canonical: canon, BuildDirs: []string{}, Lowers: []string{lower}}
+	record := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), BuildDirs: []string{}, Lowers: []string{lower}, Git: &folderGit{Repo: repo, EmptyHooks: hooks, Canonical: canon}}
 	// The fixture built the repository at its production path and the upper
 	// at <d>/upper; the record's upper is <store>/upper, with the work and
 	// trash directories folderRestoreJob creates.
@@ -412,7 +411,7 @@ func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 	if ob == "" {
 		ob = base
 	}
-	return restoreSeed{d: d, canon: canon, lower: lower, upper: record.upper(), shadow: shadow, repo: record.Repo,
+	return restoreSeed{d: d, canon: canon, lower: lower, upper: record.upper(), shadow: shadow, repo: record.Git.Repo,
 		hooks: hooks, plan: plan, base: newBase, oldBase: ob, record: record}
 }
 

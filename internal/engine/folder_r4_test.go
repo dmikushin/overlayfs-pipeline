@@ -63,7 +63,7 @@ func treeOf(t *testing.T, dir string) map[string]string {
 // e540750 (the temporary stayed for good).
 func TestEnsureShadowRepoSweepsKilledCreator(t *testing.T) {
 	r, _ := gitViewFixture(t)
-	r.Canonical = filepath.Join(filepath.Dir(r.Repo), "canon.git")
+	r.Git.Canonical = filepath.Join(filepath.Dir(r.Git.Repo), "canon.git")
 	dead := fmt.Sprintf("%s.tmp-%d", r.shadowRepo(), deadPid(t))
 	live := fmt.Sprintf("%s.tmp-%d", r.shadowRepo(), os.Getppid())
 	mkfile(t, filepath.Join(dead, "objects", "x"), "half")
