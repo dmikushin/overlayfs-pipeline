@@ -794,7 +794,6 @@ def review_r9_release_manifest(tmp):
     r = subprocess.run([install, '--activate', prefix], text=True, capture_output=True)
     good(r)
     release = Path(r.stdout.split()[0]).parent
-    current = os.readlink(prefix / 'current')
     victim = release / 'folder_safepath.py'
     victim.chmod(0o755)
     victim.write_text(victim.read_text() + '\n# tampered\n')
@@ -1051,7 +1050,6 @@ def review_s3_descriptor_fragments(tmp):
 @via_identical
 def review_s4_unread_reply(tmp):
     """S4: a client that never reads its reply does not keep a handler or its slot."""
-    import socket
     f = project_fixture(tmp, max_clients=1)
     with open(os.devnull, 'r+b') as null:
         sock = f.d.raw_fds(['status'], [null.fileno()] * 3)
@@ -1101,7 +1099,6 @@ def review_s5_supervisor_killed(tmp):
 @via_identical
 def review_t3_unread_error_reply(tmp):
     """T3: an oversized invalid request from a client that never reads does not pin a handler."""
-    import socket
     f = project_fixture(tmp, max_clients=1, request_timeout=1)
     with open(os.devnull, 'r+b') as null:
         sock = f.d.raw_fds(['<' * 60000], [null.fileno()] * 3)
@@ -3189,7 +3186,7 @@ def spaceloop_job_oom_killable(tmp):
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for an OOM-protected unit')
     unit = f'overlayfs-pipeline-selftest-oom-{os.getpid()}-{time.monotonic_ns()}'
-    script = 'echo outer=$(cat /proc/self/oom_score_adj); exec "$0" request-supervisor 1 0 sh -c "echo job=\$(cat /proc/self/oom_score_adj)"'
+    script = r'echo outer=$(cat /proc/self/oom_score_adj); exec "$0" request-supervisor 1 0 sh -c "echo job=\$(cat /proc/self/oom_score_adj)"'
     r = subprocess.run(['sudo', '-n', 'systemd-run', f'--unit={unit}', '-q', '--pipe', '--wait', '-p', 'OOMScoreAdjust=-1000',
                         '-p', f'User={os.getuid()}', '-p', 'MemoryMax=1G', '-p', 'MemorySwapMax=0', 'sh', '-c', script, binary],
                        text=True, capture_output=True)
