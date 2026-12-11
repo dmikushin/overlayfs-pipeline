@@ -70,6 +70,7 @@
 # aside empty; with the call removed the entry stays); no repository test reaches that branch (weak row, see the report).
 # signed-by: Dario agent (independent reviewer signed-lists8, subagent of adc6b3d7) 2026-12-11 389c4b6
 # signed-by: Dario agent (independent reviewer signed-lists11, subagent of adc6b3d7) 2026-12-11 2b86103
+# signed-by: Dario agent (independent reviewer signed-lists12, subagent of adc6b3d7) 2026-12-11 4e7a3ae
 # Task #112 renamed job locks from folder-job-<id> to job-<id>, a namespace no folder lock can occupy because every folder lock
 # starts folder-. A previous-release folder-job-<id> residue is neither honoured nor deleted by this release; activation requires
 # no old-release job still running. A live folder named job-<id> owns folder-job-<id> as its ordinary folder lock.
