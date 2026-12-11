@@ -13,8 +13,6 @@ layer of its own. A `cache` is a Unix socket of a cache service the operator run
 remotes and publication; the service neither runs project builds nor judges commits, and nothing in it is
 specific to one project.
 
-Coming, not in this release: an `overlay` base — a writable layer over any directory rather than a Git
-checkout — with its own create/update commands and store-loss re-seed.
 
 `README.md` at the repository root is the overview; this document is the operational reference. Read the
 commit history of the code you change (`git log -S`) before changing lifecycle or storage behaviour, and
@@ -183,6 +181,21 @@ refuses.
   path under `<projects>/<name>.modules/<path>.git`, pins each received commit at `refs/pipeline/<oid>`, and
   checks the tree out from those mirrors (no network, no URL from `.gitmodules`). `down -purge` removes the
   mirrors. A commit whose submodule commits are not all in the mirrors is refused.
+## `overlay` — a directory, imported by the service
+
+`workspace overlay create [--git-root DIR] NAME DIRECTORY` makes DIRECTORY a base of the overlay kind: the
+client tars it (regular files, directories and symbolic links; a socket or device is refused, naming it) and
+sends the tar with its length and sha256; the service stores it as the base's version and checks it out at
+`<git root>/NAME` like a `git` base. The directory must be quiescent: it is copied, not mounted, so writes to
+it during `create` are not part of that version; run `create` again for a new version. `workspace overlay ls`
+and `workspace overlay rm NAME` are the `git` words over the same records (rm refuses while a container
+attaches the base). A container attaches the base with `overlays:` beside or instead of `gits:`; the folder it
+gets has no repository (`repo` and `repo_mount` are empty) and its writes are private as for any folder.
+
+- **Volatile until #116.** A folder is pinned to the base's version at `up`
+  (`<name>.<epoch>.dir-<N>`); after a store loss that upper is not yet re-seeded, so the folder's changes are
+  lost. Commit or copy anything that matters outside the base.
+
 - **Versions and generations.** The published commit is the version. A snapshot is named
   `<name>.<epoch>.git-<oid>`, and a folder's base is the nearest generation of its commit (first-parent
   walk); sweeps and `remove` protect a base's generation for every base that is up.
@@ -200,7 +213,7 @@ them; the cache service's own access control is the only limit.
 
 ## Containers
 
-A document defines one container. Workspace consumes only `gits` and `caches`; every other field goes to the
+A document defines one container. Workspace consumes only `gits`, `overlays` and `caches`; every other field goes to the
 native bubblewrap configuration API unchanged, and nothing here is a copy of the bwrap option list. The
 document is validated by `bwrap --check` before anything is reserved; a native field error is bwrap's, a
 missing base is Workspace's. `up --bwrap BIN` (or `$BWRAP_BIN`) chooses the bubblewrap binary; the default is
@@ -210,6 +223,8 @@ the release's `bin/bwrap`, a build that has `--check` and ships in every release
 from: host
 gits:
   - {name: src, target: /work/src}
+overlays:
+  - {name: data, target: /srv/data}
 caches:
   - {name: cc, target: /run/cache/redis.sock}
 options:

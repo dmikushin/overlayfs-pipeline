@@ -10,8 +10,6 @@ commit is its version — or a `cache`, a Unix socket of a cache service the ope
 hooks, remotes and publication; the service neither runs project builds nor judges commits, and nothing in it
 is specific to one project.
 
-Coming, not in this release: an `overlay` base — a writable layer over any directory rather than a Git
-checkout — with its own create/update commands and a store-loss re-seed.
 
 ## Quick start
 
@@ -57,6 +55,13 @@ workspace logs app
 workspace down app
 workspace rm app
 ```
+
+An *overlay* base is any directory rather than a Git checkout: `workspace overlay create NAME DIR` tars DIR
+(a quiescent tree, not a live upper) into the service, `workspace overlay ls` lists the bases and `workspace
+overlay rm NAME` removes one, refusing while a container attaches it. A container attaches it with `overlays:`
+in place of or beside `gits:`, the same way and with the same private writes. A folder is pinned to the base's
+version at `up` (`NAME.<epoch>.dir-<N>`), and that upper is volatile until #116: a store loss takes the changes
+made in the folder, so commit or copy what matters outside it.
 
 Edits inside a container stay in its own layer; two containers on one base never see each other's writes.
 `git status`, `git add` and `git commit` work at the target of a `git` attachment, with the repository's own
