@@ -257,9 +257,6 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 	prepareCtx, cancelPrepare := context.WithTimeout(context.WithoutCancel(ctx), cfg.lockTimeout())
 	mounts, err := sn.Prepare(prepareCtx, active, physical)
 	cancelPrepare()
-	if err == nil && testHook("FAULT") == "after-prepare" {
-		err = fmt.Errorf("injected fault after Prepare (test hook FAULT=after-prepare)")
-	}
 	maint.Close()
 	if err != nil {
 		return fmt.Errorf("prepare build from %q (layer %q): %w", parent, physical, err)

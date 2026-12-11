@@ -170,11 +170,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	}
 	command, args := args[0], args[1:]
 	rawArgs := args
-	// Test hook: the named command SIGKILLs its own process group at once,
-	// as a project's code running `kill -9 0` would.
-	if testHook("KILL_GROUP") == command {
-		_ = unix.Kill(0, unix.SIGKILL)
-	}
 	// Without a config the client commands go to the daemon.
 	if slices.Contains(clientCommands, command) && !flagBefore(args, "config") && os.Getenv(configEnv) == "" {
 		setupLogging(nil, command)
@@ -585,10 +580,6 @@ func (b backend) repairWorkdirs() {
 // each Remove made a sweep quadratic (measured: 1000 removals 13.5 s, 1.8 s
 // without).
 func (b backend) Remove(ctx context.Context, key string) error {
-	// Tests only: a slow (or hung) removal RPC.
-	if testHook("FAULT") == "slow-remove" {
-		time.Sleep(time.Second)
-	}
 	if mounts, err := b.Snapshotter.Mounts(ctx, key); err == nil {
 		restoreWorkdirs(mounts)
 	}
@@ -713,11 +704,6 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 			storeHandles.Done()
 			open <- opened{err: fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)}
 			return
-		}
-		if d, _ := strconv.Atoi(testHookFile(cfg, "STORE_OPEN_DELAY_SECONDS")); d > 0 {
-			// Test hook: a slow store open (a large store after an unclean reset).
-			logger.Info("test hook: store open delayed", "seconds", d)
-			time.Sleep(time.Duration(d) * time.Second)
 		}
 		sn := backend{upstream, cfg.Root}
 		// Reclaim directories orphaned before this server started.
@@ -1025,10 +1011,6 @@ func buildExecGate(args []string) error {
 // share fs state); exec ends every other thread and closes every
 // descriptor marked close-on-exec (all of them above stderr, set above).
 func leaveOldNamespace(child, gate int) error {
-	// Test hook: a slow join (as under load), so the order is what decides.
-	if ms, err := strconv.Atoi(testHook("JOIN_DELAY_MS")); err == nil {
-		time.Sleep(time.Duration(ms) * time.Millisecond)
-	}
 	// Every descriptor the worker holds into the host tree (the lease: `run`
 	// holds the same lock for the build's life; the worker dies with `run`
 	// by its parent-death signal) is closed by the exec.
@@ -1039,13 +1021,8 @@ func leaveOldNamespace(child, gate int) error {
 }
 
 // nsenterPath is util-linux nsenter on the host (reached through the
-// minimal root's /usr); a test names another path to see the refusal.
-func nsenterPath() string {
-	if p := testHook("NSENTER"); p != "" {
-		return p
-	}
-	return "/usr/bin/nsenter"
-}
+// minimal root's /usr).
+func nsenterPath() string { return "/usr/bin/nsenter" }
 
 // mountWorkerWait is the rest of the mount worker's life, in the build's
 // mount namespace: the PID namespace's init, it reaps every process of the

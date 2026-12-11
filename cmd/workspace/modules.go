@@ -145,9 +145,6 @@ func modulePacks(repoDir, commit, old string) (*os.File, func() error, error) {
 	done := make(chan error, 1)
 	go func() {
 		tw := tar.NewWriter(w)
-		if d, err := time.ParseDuration(testHook("PACK_DELAY")); err == nil {
-			time.Sleep(d) // test hook: a slow preparation of the submodule packs
-		}
 		err := collectModulePacks(tw, gitDir, commit, old, "")
 		if cerr := tw.Close(); err == nil {
 			err = cerr
@@ -188,7 +185,6 @@ func (p *project) receiveModules(stream *os.File) error {
 			return usageError{fmt.Errorf("receive submodules: bad entry %q (commit %q)", header.Name, commit)}
 		}
 		mirror := p.mirrorPath(modPath)
-		testMark("modules-mutating") // test marker: this request is about to change a mirror
 		if _, err := os.Stat(mirror); errors.Is(err, os.ErrNotExist) {
 			if err := os.MkdirAll(filepath.Dir(mirror), 0750); err != nil {
 				return err
@@ -349,7 +345,6 @@ func (p *project) importModulesIn(modules *os.File, commit, repo string) error {
 		return err
 	}
 	defer lock.Close()
-	testPauseFirst("modules-locked") // test barrier: the first request is held inside the mirrors' critical section
 	if modules != nil {
 		if err := p.receiveModules(modules); err != nil {
 			return err

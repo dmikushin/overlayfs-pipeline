@@ -18,10 +18,9 @@ func jobTrace(*Config, string, string) func() { return func() {} }
 
 func jobGate(*Config, string) {}
 
-// scrubEnv removes every variable whose name contains _TEST_ from env, so
-// no test hook of a script the daemon or the worktree client runs
-// (the retired worktree client's WTP_TEST_*, WT_TEST_*, OVERLAYFS_PIPELINE_TEST_*) is
-// reachable through the environment of a release.
+// scrubEnv removes every variable whose name contains _TEST_ from env: a
+// release carries no test hook, so nothing a script or a build it runs could
+// set under such a name reaches it through the environment.
 func scrubEnv(env []string) []string {
 	out := env[:0:0]
 	for _, kv := range env {

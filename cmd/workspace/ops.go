@@ -195,20 +195,13 @@ func openRotatingPath(cfg *Config, path string, mode os.FileMode) (*os.File, err
 // the processes holding the lock, read from /proc/locks.
 func flockWithin(file *os.File, how int, timeout time.Duration, what string) error {
 	deadline := time.Now().Add(timeout)
-	for contended := false; ; {
+	for {
 		err := unix.Flock(int(file.Fd()), how|unix.LOCK_NB)
 		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) {
 			return fmt.Errorf("lock %s (%s): %w", what, file.Name(), err)
-		}
-		if !contended {
-			// Test barrier: a test learns that this process waits for the
-			// lock (BUILD_SNAPSHOTTER_TEST_PAUSE=contended-<what>:DIR).
-			contended = true
-			testMark("contended-" + what)
-			testPause("contended-" + what)
 		}
 		if time.Now().After(deadline) {
 			return refusal{fmt.Errorf("lock %s (%s) not acquired within %s; held by pids %s", what, file.Name(), timeout, lockHolders(file))}
@@ -441,13 +434,7 @@ func lineTruncationMarker(n int) []byte {
 }
 
 func newAsyncWriter(name string, out io.Writer, depth int) *asyncWriter {
-	if n, err := strconv.Atoi(testHook("QUEUE")); err == nil && n > 0 {
-		depth = n // tests only: make overflow reachable
-	}
 	w := &asyncWriter{name: name, out: out, queue: make(chan []byte, depth), done: make(chan struct{}), lineMax: defaultLineMaxBytes}
-	if n, err := strconv.Atoi(testHook("LINE_MAX")); err == nil && n > 0 {
-		w.lineMax = n // tests only: make the bound reachable
-	}
 	go func() {
 		for line := range w.queue {
 			_, _ = w.out.Write(line)

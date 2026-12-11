@@ -815,12 +815,7 @@ func sampleSpace(ctx context.Context, cfg *Config) spaceSample {
 	return s
 }
 
-func fuseConfPath() string {
-	if path := testHook("FUSE_CONF"); path != "" {
-		return path // test hook: a host mount_max the test chooses
-	}
-	return "/etc/fuse.conf"
-}
+func fuseConfPath() string { return "/etc/fuse.conf" }
 
 // fuseMounts counts the FUSE mounts of the mount table and reads mount_max,
 // as fusermount does (default 1000).

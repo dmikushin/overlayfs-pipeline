@@ -95,17 +95,7 @@ func (r *reaper) reap(ctx context.Context) {
 	}
 }
 
-// Prepare under BUILD_SNAPSHOTTER_TEST_FAULT=slow-prepare is held for
-// BUILD_SNAPSHOTTER_TEST_PREPARE_SECONDS (default 1), so a test can end a
-// client while the server has not yet created the snapshot.
 func (b backend) Prepare(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
-	if testHook("FAULT") == "slow-prepare" {
-		seconds, err := strconv.Atoi(testHook("PREPARE_SECONDS"))
-		if err != nil || seconds < 1 {
-			seconds = 1
-		}
-		time.Sleep(time.Duration(seconds) * time.Second)
-	}
 	return b.Snapshotter.Prepare(ctx, key, parent, opts...)
 }
 

@@ -632,14 +632,8 @@ func (g *daemonGate) arm(reason string) {
 
 // startDeadline bounds one start attempt (a hung statfs or probe): past it
 // the refusal names the timeout while the attempt still runs; the next
-// attempt waits for it. A test shortens it with
-// BUILD_SNAPSHOTTER_TEST_START_DEADLINE_SECONDS.
-func startDeadline() time.Duration {
-	if v, err := strconv.Atoi(testHook("START_DEADLINE_SECONDS")); err == nil && v > 0 {
-		return time.Duration(v) * time.Second
-	}
-	return 30 * time.Second
-}
+// attempt waits for it.
+func startDeadline() time.Duration { return 30 * time.Second }
 
 var restoresLoaded sync.Once
 

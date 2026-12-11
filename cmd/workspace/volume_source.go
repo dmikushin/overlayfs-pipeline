@@ -332,38 +332,6 @@ func preparePath(path string) error {
 // testPause, under BUILD_SNAPSHOTTER_TEST_PAUSE=NAME:DIR (tests only),
 // creates DIR/NAME.reached and waits for DIR/NAME.release, so a test can
 // interleave another operation at exactly this point.
-// testMark records, without waiting, that this process reached NAME:
-// DIR/NAME.<pid>.reached, while any test pause is configured
-// (BUILD_SNAPSHOTTER_TEST_PAUSE=...:DIR); inert otherwise.
-func testMark(name string) {
-	_, dir, ok := strings.Cut(testHook("PAUSE"), ":")
-	if !ok {
-		return
-	}
-	_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s.%d.reached", name, os.Getpid())), nil, 0600)
-}
-
-// testPauseFirst is testPause for the first process only: the one that
-// creates NAME.reached waits; any other passes at once (a barrier that holds
-// one request inside a section while others run on).
-func testPauseFirst(name string) {
-	at, dir, ok := strings.Cut(testHook("PAUSE"), ":")
-	if !ok || at != name {
-		return
-	}
-	file, err := os.OpenFile(filepath.Join(dir, name+".reached"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return
-	}
-	file.Close()
-	for {
-		if _, err := os.Stat(filepath.Join(dir, name+".release")); err == nil {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
 func testPause(name string) {
 	at, dir, ok := strings.Cut(testHook("PAUSE"), ":")
 	if !ok || at != name {
@@ -794,7 +762,6 @@ func claim(cfg *Config, spec *projectFile) error {
 			}
 		}
 	}
-	testPause("claim-checked")
 	if len(problems) != 0 {
 		return usageError{fmt.Errorf("up: %s", joinProblems(problems))}
 	}

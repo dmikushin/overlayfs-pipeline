@@ -124,9 +124,6 @@ func readTrim(path string) string {
 // storeKillPoint is a test hook: BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT=<step>
 // kills the daemon at that step of the recovery.
 func storeKillPoint(step string) {
-	if testHook("STORE_HANG_AT") == step {
-		select {} // a test's hung filesystem: the start deadline must name it
-	}
 	if testHook("STORE_KILL_AT") == step {
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 	}

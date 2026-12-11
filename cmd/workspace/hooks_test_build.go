@@ -29,8 +29,8 @@ func testHookFile(cfg *Config, name string) string {
 	return strings.TrimSpace(string(data))
 }
 
-// scrubEnv keeps the environment: the harness drives the retired worktree client's hooks
-// through it.
+// scrubEnv keeps the environment unchanged: a test build carries every hook,
+// and its harness sets them for the processes it starts.
 func scrubEnv(env []string) []string { return env }
 
 // testHookPrefix is the daemon's test hook variables' prefix (testHook).

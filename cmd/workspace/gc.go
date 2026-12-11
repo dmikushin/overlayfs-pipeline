@@ -79,7 +79,6 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 		return nil, err
 	}
 	roots = append(slices.Clone(roots), generations...)
-	testPause("sweep-roots-read")
 	if len(roots) == 0 && !everything {
 		return nil, errors.New("sweep has no roots (no head, no config protect, no project generation, no arguments); refusing to reclaim every unleased snapshot without -everything")
 	}
@@ -244,7 +243,6 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			return result, err
 		}
 		if batch == 0 {
-			testPause("sweep-planned")
 			result.Kept, result.Eligible = len(plan.keep), len(plan.order)
 			logger.Info("sweep planned", "roots", strings.Join(roots, ","), "kept", result.Kept, "eligible", result.Eligible, "apply", apply)
 			if show != nil {
@@ -273,7 +271,6 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			}
 			err := error(nil)
 			if ctx.Err() == nil && time.Now().Before(stopAt) {
-				testPause("sweep-removing")
 				err = sn.Remove(ctx, name)
 			}
 			// Past the bound, or a removal cut by it (its RPC error may arrive
