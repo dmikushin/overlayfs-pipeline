@@ -362,10 +362,7 @@ func workspaceUp(ctx context.Context, o workspaceUpOptions) error {
 	// bridge would fall back to the default socket, which is not the one this up reached (a disposable
 	// instance, or any $BUILD_SNAPSHOTTER_CONTROL), and its first lease would be refused "permission
 	// denied" or "no such file" before the sandbox starts.
-	controlSocket := os.Getenv(controlEnv)
-	if controlSocket == "" {
-		controlSocket = defaultControl
-	}
+	controlSocket := controlPath()
 	rec := &workspaceRecord{
 		Name:          o.name,
 		UID:           os.Getuid(),
