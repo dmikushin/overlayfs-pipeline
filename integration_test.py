@@ -12,18 +12,14 @@ import shlex
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import shutil
 import socket
 import traceback
-import types
 
 # The harness runs with the unit's umask (deploy/overlayfs-pipeline.service
 # UMask=0027), set here and again before each scenario, so a caller's umask
@@ -274,21 +270,6 @@ class Pipeline:
     def records(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def expire_sweep_stamp(self):
-        stamp = self.state / 'maintenance.stamp'
-        stamp.touch()
-        os.utime(stamp, (0, 0))
-
-    def consistent(self):
-        """Every backend directory has a metadata record, and no removal failed."""
-        self.consistent_with(self.serve_err)
-
-    def consistent_with(self, server_err):
-        s = self.status()
-        assert s['backend_dirs'] == s['records'], s
-        text = server_err.read_text()
-        assert 'failed to remove directory' not in text, [l for l in text.splitlines() if 'failed to remove' in l][:3]
-
 
 def good(result):
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
@@ -297,11 +278,6 @@ def good(result):
 
 def refused(result, text, code=75):
     assert result.returncode == code and text in result.stderr, (result.returncode, result.stdout, result.stderr)
-
-
-def stats(env):
-    raw = subprocess.check_output(['ccache', '--print-stats'], env=env, text=True)
-    return dict((key, int(value)) for key, value in map(str.split, raw.splitlines()))
 
 
 scenarios = []
@@ -357,7 +333,6 @@ for t in "$@"; do
     esac
 done
 '''
-GATES = ['gate', 'gate2', 'gate3', 'gate4'] + [f'g{i}' for i in range(5, 16)]
 
 
 def release_dir(tmp):
@@ -480,9 +455,6 @@ fi
 '''
 
 
-IO_ROOT = None  # set by ProjectFixture: <tmp>/io/<project> is each fixture project's test I/O cache volume
-
-
 def project_yml(name, path, extra=''):
     """The fixture's project file: the engine only supplies workspaces, so a project declares its path and
     nothing about how it builds or verifies (ordinary Git remotes and their hooks own that)."""
@@ -498,8 +470,6 @@ class ProjectFixture:
     def __init__(self, tmp, daemon_env=None, **settings):
         self.tmp = Path(tmp)
         self.tmp.mkdir(parents=True, exist_ok=True)
-        global IO_ROOT
-        IO_ROOT = self.tmp / 'io'
         self.bs = release_dir(self.tmp)
         self.projects = self.tmp / 'projects'
         settings.setdefault('maintenance_every', 1)
@@ -591,11 +561,6 @@ def project_fixture(tmp, daemon_env=None, **settings):
     return ProjectFixture(tmp, daemon_env, **settings)
 
 
-def finish(proc):
-    out, err = proc.communicate(timeout=120)
-    return proc.returncode, err
-
-
 def seeded(f):
     return f.main()
 
@@ -651,14 +616,6 @@ def compose_path_only(tmp):
     assert r.returncode == 2 and 'only a fast-forward' in r.stderr and f.main() == nxt, (r.returncode, r.stderr[-400:])
     print('PASS: a rewind of the published line is refused', flush=True)
     f.d.stop()
-
-
-def rss_kb(pid):
-    """VmRSS of pid from /proc/<pid>/status, in KiB."""
-    for line in Path(f'/proc/{pid}/status').read_text().splitlines():
-        if line.startswith('VmRSS:'):
-            return int(line.split()[1])
-    raise AssertionError(f'no VmRSS in /proc/{pid}/status')
 
 
 def wait_for(predicate, what, seconds=15):
@@ -1602,33 +1559,7 @@ def release1_landing_in_layers(tmp):
 # ------------------------------------------------- one request id; explain and logs of one request (I2)
 
 
-def field(out, name):
-    """The value of one `name   value` line of explain's output."""
-    for line in out.splitlines():
-        if line.split(' ', 1)[0] == name:
-            return line.split(None, 1)[1] if len(line.split(None, 1)) > 1 else ''
-    raise AssertionError(f'explain printed no {name} line: {out}')
-
-
 # ------------------------------------------------- infrastructure failures during verify are not verdicts
-
-
-def descendants(root):
-    """(pid, pgrp, session) of every descendant of ROOT, from the host's /proc."""
-    kids, stat = {}, {}
-    for q in filter(str.isdigit, os.listdir('/proc')):
-        try:
-            f = open(f'/proc/{q}/stat').read().rsplit(')', 1)[1].split()
-        except (OSError, IndexError):
-            continue
-        kids.setdefault(int(f[1]), []).append(int(q))
-        stat[int(q)] = (int(f[2]), int(f[3]))
-    out, todo = [], [root]
-    while todo:
-        for c in kids.get(todo.pop(), []):
-            todo.append(c)
-            out.append((c, *stat[c]))
-    return out
 
 
 # ------------------------------------------------- space round
@@ -3008,17 +2939,6 @@ def review_r7_up_exclusive(tmp):
     f.d.stop()
 
 
-def _private(f):
-    """The project's service-private repository (engine states and shadows)."""
-    return Path(f.chain('info')[0]['private_repo'])
-
-
-def _private(f):
-    """The service-private repository of engine state (glm G-3); the store
-    of the fixture is tmpfs, so shadow_root defaults to the projects dir."""
-    return f.projects / f'{f.name}.shadow.git'
-
-
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'tests'))
 import fixture_guard  # noqa: E402
 
@@ -3197,25 +3117,22 @@ def hygiene_unit_verifies_release(tmp):
 
 # ------------------------------------------------- self-balancing (B1-B4, B8)
 class SmallFS:
-    """A disposable tmpfs of fixed size (and inodes) at <tmp>/overlayfs-pipeline-selftest-fs, mounted with sudo,
+    """A disposable tmpfs of fixed size at <tmp>/overlayfs-pipeline-selftest-fs, mounted with sudo,
     owned by the test's uid: the engine's thresholds derive from its size (LOW = 10 %, HIGH = 2 LOW, E = LOW / 2)."""
 
-    def __init__(self, tmp, size, inodes=None):
+    def __init__(self, tmp, size):
         self.path = Path(tmp) / 'overlayfs-pipeline-selftest-fs'
         self.path.mkdir()
-        opts = f'size={size},uid={os.getuid()},gid={os.getgid()},mode=0755' + (f',nr_inodes={inodes}' if inodes else '')
+        opts = f'size={size},uid={os.getuid()},gid={os.getgid()},mode=0755'
         subprocess.run(['sudo', '-n', 'mount', '-t', 'tmpfs', '-o', opts, 'none', self.path], check=True)
         st = os.statvfs(self.path)
-        self.size, self.inodes = st.f_blocks * st.f_frsize, st.f_files
-        self.low, self.low_inodes = self.size // 10, self.inodes // 10
+        self.size = st.f_blocks * st.f_frsize
+        self.low = self.size // 10
         self.high, self.e = 2 * self.low, self.low // 2
 
     def free(self):
         st = os.statvfs(self.path)
         return st.f_bavail * st.f_frsize
-
-    def free_inodes(self):
-        return os.statvfs(self.path).f_ffree
 
     def fill_to(self, target, name='filler'):
         """The test's own outside writer: writes until free == target (+ less than one chunk), then stops."""
@@ -3228,14 +3145,6 @@ class SmallFS:
             if rest > 0:
                 f.write(b'\0' * rest)
         return self.free()
-
-    def fill_inodes_to(self, target):
-        d = self.path / 'inode-filler'
-        d.mkdir(exist_ok=True)
-        i = 0
-        while self.free_inodes() > target:
-            (d / str(i)).touch()
-            i += 1
 
     def umount(self):
         subprocess.run(['sudo', '-n', 'umount', '-l', self.path], check=True)
@@ -3446,15 +3355,6 @@ def auditbound_dstate_selftest(tmp):
         (r.returncode, tail, r.stdout[-2000:], r.stderr[-500:])
     assert 'PASS: audit-request' in r.stdout and 'PASS: audit-drop-counted' in r.stdout, r.stdout[-2000:]
     print(f'PASS: selftest-fsread-dstate.sh on this tree: {tail}', flush=True)
-
-
-DELEGATED = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes']
-
-
-def _fork_binary():
-    """The fuse-overlayfs of the commit this tree records for its submodule
-    (built by deploy/build-fuse-overlayfs.sh), never an older build."""
-    return scratch_paths.fork_binary()
 
 
 # Fixtures are directories this harness creates and must reclaim (engine goal
