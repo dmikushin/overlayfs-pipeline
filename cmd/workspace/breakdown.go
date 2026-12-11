@@ -123,7 +123,7 @@ func (w *spaceWalker) add(c *spaceConsumer, path string, skip map[string]bool) (
 			return nil
 		}
 		if st.Dev != dev {
-			return fs.SkipDir // a mount on top (worktree, build view): not this filesystem
+			return fs.SkipDir // a mount on top (folder mount, build view): not this filesystem
 		}
 		key := [2]uint64{st.Dev, st.Ino}
 		if w.seen[key] {
@@ -216,16 +216,6 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 		out = append(out, f)
 	}
 	return out
-}
-
-func mapKeys[V any](m map[string]V) func(func(string) bool) {
-	return func(yield func(string) bool) {
-		for k := range m {
-			if !yield(k) {
-				return
-			}
-		}
-	}
 }
 
 // printSpace writes the breakdown as one line per consumer.
