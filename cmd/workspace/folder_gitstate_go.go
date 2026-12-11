@@ -1,6 +1,29 @@
 package main
 
-// folderGitState captures Git state a tree shadow cannot represent (ruling F4).
+// The git state of a folder that a tree shadow cannot hold: what the shadow job
+// stores beside the working tree's shadow and what the reaper reads as work
+// (design/one-folder.md A5; ruling F4).
+//
+// Work (any one keeps the folder from the reaper), as the shadow's "clean"
+// (index and working tree equal HEAD) cannot see it: a stash entry; an edit
+// hidden by assume-unchanged or skip-worktree; an operation in progress; a
+// note (refs/notes/*); a commit that HEAD, a branch, a tag or HEAD's reflog
+// reaches and the published line does not (the shadow repository is removed
+// with the folder, so only the published line is durable); per checked-out
+// submodule: a repository missing, a HEAD other than the recorded gitlink, a
+// changed or untracked file, a stash, a note.
+//
+// folderGitState stores the state in the shadow repository under
+// refs/overlayfs-pipeline/gitstate/<id>: a commit whose tree holds the hidden
+// edits and whose parents are every stash entry, every commit of HEAD's
+// reflog, the notes refs' tips and each submodule's HEAD and working tree; its
+// message records which parent is what. Objects go into one new pack, those
+// of the published line and of the previous state left out.
+//
+// Every repository is read through the folder's git view, never the
+// repository the client writes (ruling F3), and every object the state names
+// must be in the service's repositories: otherwise the folder waits for its
+// next request, whose pack delivers them (ruling F8).
 
 import (
 	"bytes"
@@ -88,6 +111,9 @@ func uniqueStrings(in []string) []string {
 	return out
 }
 
+// gitStateHidden: the index entries flagged assume-unchanged or skip-worktree
+// whose file in the view differs from the entry (prefix names a submodule's
+// directory of the view).
 func gitStateHidden(r *gitStateRepo, view, prefix string) ([]gitStateEdit, error) {
 	stage := map[string][]string{}
 	listed, err := r.git(nil, "", "ls-files", "-s", "-z")
@@ -134,6 +160,10 @@ func gitStateHidden(r *gitStateRepo, view, prefix string) ([]gitStateEdit, error
 	}
 	return out, nil
 }
+
+// gitStateMissing: the objects TIPS name that the service's repositories lack
+// (ruling F8: the view's objects borrow only from the shadow repository and
+// the canonical objects).
 func gitStateMissing(r *gitStateRepo, tips []string, published string) []string {
 	tips = uniqueStrings(tips)
 	if len(tips) == 0 {
@@ -167,9 +197,15 @@ func gitStateMissing(r *gitStateRepo, tips []string, published string) []string 
 	}
 	return missing
 }
+
+// gitStateWaiting: the report's waiting reason for WHAT: the folder waits for
+// its next request, whose pack delivers the objects (ruling F8).
 func gitStateWaiting(what string) string {
 	return what + ": not in the service's repositories (the shadow repository, the canonical objects); the engine does not read the client's object store, so the folder waits for its next request, whose pack delivers them (ruling F8)"
 }
+
+// gitStatePatchIDs: the patch-id of each of COMMITS (patch-id --verbatim: a
+// whitespace change is a different program, ruling F9 amendment N2).
 func gitStatePatchIDs(r *gitStateRepo, commits []string) map[string]bool {
 	if len(commits) == 0 {
 		return nil
@@ -190,6 +226,10 @@ func gitStatePatchIDs(r *gitStateRepo, commits []string) map[string]bool {
 	}
 	return ids
 }
+
+// gitStateLanded: COMMIT counts as landed when it is patch-equivalent to a
+// commit of the published line, or when the published tip holds its change
+// (ruling F9).
 func gitStateLanded(r *gitStateRepo, commit, published, publishedTree string, publishedIDs map[string]bool) bool {
 	for id := range gitStatePatchIDs(r, []string{commit}) {
 		if publishedIDs[id] {
@@ -203,6 +243,12 @@ func gitStateLanded(r *gitStateRepo, commit, published, publishedTree string, pu
 	out, err := r.git(nil, "", "merge-tree", "--write-tree", "--merge-base="+parent, published, commit)
 	return err == nil && strings.Split(out, "\n")[0] == publishedTree
 }
+
+// gitStateOwn: the first commit TIPS reach that the published line does not
+// and that is the folder's own work, or "". A rechain's merge (subject
+// rechainSubject, parents H and N) whose tree is N's tree and whose H is not
+// the folder's own adds nothing of the folder's: the engine recreates it. A
+// commit that landed is not the folder's own work either (gitStateLanded).
 func gitStateOwn(r *gitStateRepo, tips []string, published string) string {
 	if len(tips) == 0 {
 		return ""
@@ -232,6 +278,8 @@ func gitStateOwn(r *gitStateRepo, tips []string, published string) string {
 		}
 		if published != "" {
 			if publishedIDs == nil {
+				// The published line's commits the folder's tips do not reach
+				// (back to their merge bases).
 				side, _ := r.git([]byte(strings.Join(append([]string{published}, func() []string {
 					q := []string{}
 					for _, t := range tips {
@@ -250,6 +298,15 @@ func gitStateOwn(r *gitStateRepo, tips []string, published string) string {
 	}
 	return ""
 }
+
+// gitStateSubmodules: each checked-out submodule of the view, read in its
+// repository <git view>/modules/<path> with that directory of the view as its
+// work tree: its stashes and notes as parents, and as work a missing
+// repository, a HEAD other than the gitlink, a changed or untracked file, a
+// stash, a note, an operation in progress and the hidden edits. A submodule's
+// objects come only from the lowers' copies and the shadow repository (ruling
+// F8): a commit the service has not got counts as work, it is not read in
+// place.
 func gitStateSubmodules(top *gitStateRepo, view string, parents *[]gitStateParent, work *[]string) error {
 	listed, err := top.git(nil, "", "ls-files", "-s", "-z")
 	if err != nil {
@@ -309,12 +366,19 @@ func gitStateSubmodules(top *gitStateRepo, view string, parents *[]gitStateParen
 	}
 	return nil
 }
+
+// gitStateFirstN: the first N bytes of S, for naming an object id in a reason.
 func gitStateFirstN(s string, n int) string {
 	if len(s) > n {
 		return s[:n]
 	}
 	return s
 }
+
+// gitStatePack: the state's objects into one new pack of the shadow
+// repository, those of the published line (PUBLISHED) and of the previous
+// state (PREV) left out: an object both hold would count twice against the
+// cap.
 func gitStatePack(r *folderRecord, shadow, objects, commit, published, prev string, alternates []string) error {
 	if err := os.MkdirAll(filepath.Join(shadow, "objects", "pack"), 0700); err != nil {
 		return err
@@ -331,6 +395,13 @@ func gitStatePack(r *folderRecord, shadow, objects, commit, published, prev stri
 	return c.Run()
 }
 
+// folderGitState reads the folder's git state for its shadow job and reaper
+// (folderShadowJob). It runs on the folder's git view and a private read-only
+// view of the tree (lowerdir = upper:lowers, the .git mask above it). Waiting
+// is set when an object the state names is in neither the view, the shadow
+// repository nor the canonical objects (ruling F8); otherwise Commit is the
+// state's commit in the shadow repository, unchanged when the state is equal
+// to the previous one.
 func folderGitState(r *folderRecord, fov string) (gitStateReport, error) {
 	var report gitStateReport
 	scratch := r.scratch() + "-gitstate"
