@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh [--activate] PREFIX -- install the committed state of this
 # repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,workspace,SHA256SUMS,
+# {workspaced,workspace,SHA256SUMS,
 # bin/fuse-overlayfs,bin/bwrap,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
 # (the folders' FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
@@ -28,15 +28,15 @@
 # every activation checks that it equals the release's bin/fuse-overlayfs.
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
-# every daemon running PREFIX/current/build-snapshotter over to it
-# (`build-snapshotter handover PREFIX`: requests in flight finish on the old
+# every daemon running PREFIX/current/workspaced over to it
+# (`workspaced handover PREFIX`: requests in flight finish on the old
 # daemon, new ones go to the new; nothing is cut).
 #
 # A service must run a release, never this working tree: an edit here would
 # otherwise reach live landings before it is tested or committed. The release
 # is built from `git archive HEAD`, so uncommitted changes cannot leak into it,
 # and an existing release directory is never overwritten. The unit execs
-# PREFIX/current/build-snapshotter.
+# PREFIX/current/workspaced.
 #
 # When PREFIX is not writable by the caller (/opt/overlayfs-pipeline), every
 # step after `git archive` runs as root (sudo): the sources are unpacked,
@@ -53,7 +53,7 @@
 # install.sh --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX
 # re-points PREFIX/current to RELEASE (a <commit12> under PREFIX/releases;
 # default: PREFIX/previous) without any source tree. Refused: an unknown
-# release, one that fails its SHA256SUMS, and one whose `build-snapshotter
+# release, one that fails its SHA256SUMS, and one whose `workspaced
 # check-state -config FILE` (default /var/lib/<unit>/config.json; when
 # PREFIX needs root, --config is refused and check-state runs as the unit's
 # user) does not accept the state on disk, or that predates check-state. Then PREFIX/previous names the release
@@ -221,7 +221,7 @@ if [[ -n $rollback ]]; then
     release=$prefix/releases/$target
     verify
     # The target release must read the state the current one left on disk.
-    if ! check=$("${as_service[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1); then
+    if ! check=$("${as_service[@]}" "$release/workspaced" check-state -config "$config" 2>&1); then
         if [[ $check == *'unknown command \"check-state\"'* || $check == *'unknown command "check-state"'* ]]; then
             say "rollback: release $target predates check-state, so it cannot confirm it reads the state of $config; refusing it (current stays ${current:-unset})"
         else
@@ -253,7 +253,7 @@ if [[ -n $rollback ]]; then
             fi
             exit 1
         fi
-        say "next: check the service (systemctl status $unit; build-snapshotter status); undo with --rollback ${replaced:-RELEASE}"
+        say "next: check the service (systemctl status $unit; workspaced status); undo with --rollback ${replaced:-RELEASE}"
     fi
     exit 0
 fi
@@ -263,7 +263,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter workspace)
+files=(workspaced workspace)
 fork_record
 bwrap_record
 stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
@@ -292,9 +292,9 @@ else
     stage=$prefix/releases/.stage-$commit.$$
     "${sudo[@]}" install -d -m 0700 "${owner[@]}" "$stage"
     git -C "$src" archive HEAD | "${sudo[@]}" tar -x -C "$stage"
-    # The release's identity (build-snapshotter -version, status release=);
+    # The release's identity (workspaced -version, status release=);
     # a release build has no test hooks (no -tags testhooks).
-    ldflags="-X main.releaseCommit=$commit -X main.releaseDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    ldflags="-X build-snapshotter/internal/engine.releaseCommit=$commit -X build-snapshotter/internal/engine.releaseDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     if (( ${#sudo[@]} )); then
         # Nothing of the caller's environment: a fixed PATH (no caller-
         # writable directory before the system's), root's own module cache
@@ -302,17 +302,16 @@ else
         # checksum database, root's own build cache.
         "${sudo[@]}" GO111MODULE=on GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             GOMODCACHE="$prefix/.gomodcache" GOCACHE="$prefix/.gocache" \
-            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o build-snapshotter ./cmd/workspace' build "$stage" "$ldflags"
+            sh -c 'cd "$1" && go mod download && go build -trimpath -ldflags "$2" -o workspaced ./cmd/workspaced && go build -trimpath -ldflags "$2" -o workspace ./cmd/workspace' build "$stage" "$ldflags"
     else
-        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o build-snapshotter ./cmd/workspace )
+        ( cd "$stage" && GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o workspaced ./cmd/workspaced &&
+            GO111MODULE=on go build -trimpath -ldflags "$ldflags" -o workspace ./cmd/workspace )
     fi
     "${sudo[@]}" install -d -m 0755 "${owner[@]}" "$stage/release" "$stage/release/bin"
+    # Two programs, not one binary installed twice: workspaced (the daemon and
+    # the service's commands) and workspace (the user's).
     for file in "${files[@]}"; do
-        # `workspace` is the one engine binary under its own name: the same
-        # argv[0] is what makes it dispatch to the workspace commands.
-        source=$file
-        [[ $file != workspace ]] || source=build-snapshotter
-        "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$source" "$stage/release/$file"
+        "${sudo[@]}" install -m 0555 "${owner[@]}" "$stage/$file" "$stage/release/$file"
     done
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$forkbin" "$stage/release/bin/fuse-overlayfs"
     "${sudo[@]}" install -m 0555 "${owner[@]}" "$bwrapbuild/src/build/bwrap" "$stage/release/bin/bwrap"
@@ -340,7 +339,7 @@ if [[ -n $activate ]]; then
     # release: they finish their requests in flight and exit; nothing is cut.
     # `handover` prints what happened per daemon; a daemon from before
     # socket handover is named and left running (only a restart moves it).
-    "${sudo[@]}" "$release/build-snapshotter" handover "$prefix" ||
+    "${sudo[@]}" "$release/workspaced" handover "$prefix" ||
         { say "the handover of a running daemon failed (above); $prefix/current names $commit already"; exit 1; }
 fi
-printf '%s\n' "$release/build-snapshotter"
+printf '%s\n' "$release/workspaced"

@@ -14,7 +14,8 @@ import (
 )
 
 // Release identity, set by install.sh:
-// go build -ldflags "-X main.releaseCommit=<12 hex> -X main.releaseDate=<UTC>".
+// go build -ldflags "-X build-snapshotter/internal/engine.releaseCommit=<12 hex>
+// -X build-snapshotter/internal/engine.releaseDate=<UTC>".
 // A plain `go build` in a checkout falls back to the VCS stamp Go embeds.
 var releaseCommit, releaseDate string
 

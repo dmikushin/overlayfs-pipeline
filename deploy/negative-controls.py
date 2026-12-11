@@ -140,7 +140,7 @@ MUTANTS = {
     'fs_call_unbounded': ('fsread.go', '\t\tcase <-deadline.C:\n\t\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', '\t\tcase <-make(chan time.Time):\n\t\t\t_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)\n', ['go:TestStatusHungHeadRead', 'go:TestStatusHungReadGroups', 'go:TestReadOnlyCommandHelper']),
     'fs_call_per_request': ('fsguard.go', '\tc := fsCalls.inFlight[op]\n\tif c == nil {', '\tc := fsCalls.inFlight[op]\n\tif true {', ['go:TestBoundedFSHung']),
     # O7 rollback: the target release must accept the state on disk.
-    'o7_rollback_unchecked': ('install.sh', '    if ! check=$("${as_service[@]}" "$release/build-snapshotter" check-state -config "$config" 2>&1); then', '    if ! check=unchecked; then', ['review_o7_rollback']),
+    'o7_rollback_unchecked': ('install.sh', '    if ! check=$("${as_service[@]}" "$release/workspaced" check-state -config "$config" 2>&1); then', '    if ! check=unchecked; then', ['review_o7_rollback']),
     # compose.go's down moved to volume_source.go (f03293a); review_h1_down_drains went with the train (slice adoptfix).
     'h_down_releases_snapshots': ('volume_source.go', '\tif purge {\n\t\t// The purge removes the folder-private', '\tif true {\n\t\t// The purge removes the folder-private', ['review_r4_project_kill_points', 'review_r4_existing_up_kill_points']),
     # Self-balancing (B1-B4, B8; slice spaceloop).

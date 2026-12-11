@@ -34,7 +34,7 @@ ExecStartPre=+/usr/bin/install -d -m 0711 -o @NAME@ -g @NAME@ /run/@NAME@-folder
 # B9 precondition: the store's filesystem must be mounted with usrquota
 # (a /dev/shm remounted at boot without it makes setquota fail); the unit
 # does not start without it, and the journal shows the fstab line needed.
-ExecStartPre=@PREFIX@/current/build-snapshotter check-quota-mount @QUOTAFS@
+ExecStartPre=@PREFIX@/current/workspaced check-quota-mount @QUOTAFS@
 # The service's quota (provision.sh -q): a tmpfs quota does not survive a
 # reboot, so it is applied again at every start (B9). "-": a failure is
 # logged and the daemon still starts; its quota check then fails closed.
@@ -54,15 +54,15 @@ Delegate=yes
 # admission (which reads the host's MemAvailable). The daemon caps its own
 # leaf <service>/daemon at service_memory_max_bytes (default 16 GiB, no
 # memory.high: it stalls a runaway instead of killing it) and every job at 2 x its reservation (incident
-# 2026-12-09: an uncapped build-snapshotter process reached 421 GB).
+# 2026-12-09: an uncapped workspaced process reached 421 GB).
 MemoryMax=@MEMORY_MAX@
-ExecStart=@PREFIX@/current/build-snapshotter daemon -config @HOME@/config.json
+ExecStart=@PREFIX@/current/workspaced daemon -config @HOME@/config.json
 # reload = socket handover (install.sh --activate does the same through
-# `build-snapshotter handover @PREFIX@`): the daemon starts the release
+# `workspaced handover @PREFIX@`): the daemon starts the release
 # @PREFIX@/current names now on the same sockets, finishes its requests in
 # flight and exits; nothing is cut. restart/stop still terminate requests.
 # Fails (and names the cause) when the running daemon has no handover.
-ExecReload=@PREFIX@/current/build-snapshotter handover @PREFIX@
+ExecReload=@PREFIX@/current/workspaced handover @PREFIX@
 # Started when the control socket exists (a fresh start removes a stale one
 # first; the runtime directory is new at every start).
 ExecStartPost=/bin/sh -c 'i=0; while [ ! -S /run/@NAME@/control.sock ]; do i=$((i+1)); [ $i -le 600 ] || { echo "control socket /run/@NAME@/control.sock missing after 60 s" >&2; exit 1; }; sleep 0.1; done'

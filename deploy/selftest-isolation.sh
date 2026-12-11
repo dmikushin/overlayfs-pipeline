@@ -56,7 +56,7 @@ canonical=$home/projects/p.git warm=$store/warm-p
 # name would resolve through directories the caller can write.
 S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
 as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
-bs=$prefix/current/build-snapshotter
+bs=$prefix/current/workspace
 
 say() { printf 'selftest: %s\n' "$*" >&2; }
 total=0 passed=0 failed=()

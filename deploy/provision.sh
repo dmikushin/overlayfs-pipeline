@@ -53,7 +53,7 @@ done
 prefix=${prefix:-/opt/$name}
 home=/var/lib/$name
 store=$storeroot/$name
-bin=$prefix/current/build-snapshotter
+bin=$prefix/current/workspaced
 [[ -x $bin ]] || { say "$bin is missing: install a release first (install.sh --activate $prefix)"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 # Every privileged step runs as root with an empty environment and the
