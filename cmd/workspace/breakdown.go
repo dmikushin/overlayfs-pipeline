@@ -6,10 +6,9 @@ package main
 // no consumer accounts for is listed as outside_engine. An inode with several
 // links is counted once, by the first consumer that reaches it (blob objects
 // before the layers that link them). Walks never leave the filesystem they
-// started on, so worktree mounts and build views are not counted through.
+// started on, so folder mounts and build views are not counted through.
 //
-// A directory the caller cannot read (an agent's 0700 uppers seen by the
-// service) is not guessed at: the consumer reports how many entries were
+// A directory the caller cannot read (another user's private directory) is not guessed at: the consumer reports how many entries were
 // unreadable, and their bytes show up in outside_engine. Run status as root
 // to attribute them.
 
@@ -19,20 +18,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
 )
-
-// breakdownTop is how many of the largest worktrees each project lists.
-const breakdownTop = 5
-
-type spaceItem struct {
-	Name   string `json:"name"`
-	Bytes  uint64 `json:"bytes"`
-	Inodes uint64 `json:"inodes"`
-}
 
 type spaceConsumer struct {
 	Consumer   string   `json:"consumer"`
@@ -43,9 +32,8 @@ type spaceConsumer struct {
 	Unreadable int      `json:"unreadable,omitempty"`
 	// UnreadableDirs names what this caller could not read, as
 	// "uid <owner>: <path>": only that user (or root) sees inside.
-	UnreadableDirs []string    `json:"unreadable_dirs,omitempty"`
-	Reclaim        string      `json:"reclaim"`
-	Top            []spaceItem `json:"top,omitempty"`
+	UnreadableDirs []string `json:"unreadable_dirs,omitempty"`
+	Reclaim        string   `json:"reclaim"`
 }
 
 type spaceFS struct {
@@ -198,47 +186,9 @@ func (w *spaceWalker) measure(path, name, project, reclaim string, skip map[stri
 func spaceBreakdown(cfg *Config) []*spaceFS {
 	w := newSpaceWalker()
 	reserve := reserveDir(cfg)
-	type wtProject struct {
-		name   string
-		layers string
-		root   string
-	}
-	var projects []wtProject
-	if names, err := projectNames(cfg); err == nil {
-		for _, name := range names {
-			p, err := loadProject(cfg, name)
-			if err != nil {
-				continue
-			}
-			wp := wtProject{name: name}
-			if p.file.Worktree != nil {
-				wp.root = p.file.Worktree.Root
-				if cfg.WorktreeLayers != "" {
-					wp.layers = filepath.Join(cfg.WorktreeLayers, name)
-				}
-			}
-			projects = append(projects, wp)
-		}
-	}
 	// E first: preallocated, never reclaimable.
 	const eHint = "engine reserve E (preallocated for journals and audit at a full filesystem); not reclaimable"
 	w.measure(reserve, "engine.reserve", "", eHint, nil)
-	for _, p := range projects {
-		if p.layers != "" {
-			w.measure(filepath.Join(p.layers, ".reserve"), "engine.reserve", "", eHint, nil)
-		}
-	}
-	// Blob objects before the layers that hard-link them.
-	for _, p := range projects {
-		if p.layers == "" {
-			continue
-		}
-		gc := fmt.Sprintf("objects no layer links: `build-snapshotter wtchain -project %s -op gc -apply` (runs every reap_interval_seconds)", p.name)
-		w.measure(filepath.Join(p.layers, "objects"), "store.blob_objects", p.name, gc, nil)
-		w.measure(p.layers, "store.worktree_layers", p.name,
-			fmt.Sprintf("layers no registered worktree uses: `build-snapshotter wtchain -project %s -op gc -apply`; deep chains: `-op compact`", p.name),
-			map[string]bool{filepath.Join(p.layers, "objects"): true, filepath.Join(p.layers, ".reserve"): true})
-	}
 	w.measure(cfg.Root, "store.snapshots", "", "snapshots no root or lease holds: `build-snapshotter sweep -apply` (also run in the background every maintenance_min_interval_seconds)", nil)
 	temp := "temporary: build views of finished requests are removed every reap_interval_seconds; a held one belongs to a running request"
 	w.measure(cfg.View, "store.temporary", "", temp, nil)
@@ -251,11 +201,6 @@ func spaceBreakdown(cfg *Config) []*spaceFS {
 		logs, _ := filepath.Glob(cfg.LogFile + "*")
 		for _, log := range logs {
 			w.measure(log, "engine.logs", "", fmt.Sprintf("audit log, rotated at log_max_bytes=%d keeping log_keep=%d", cfg.LogMaxBytes, cfg.LogKeep), nil)
-		}
-	}
-	for _, p := range projects {
-		if p.root != "" {
-			w.uppers(p.name, p.root)
 		}
 	}
 	var out []*spaceFS
@@ -283,70 +228,6 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 	}
 }
 
-// uppers measures the worktree uppers of PROJECT under ROOT: every caller's
-// <root>/.overlayfs-pipeline-wt-<uid>/<project>/<name>, trash apart, with
-// the largest worktrees named.
-func (w *spaceWalker) uppers(project, root string) {
-	dirs, _ := filepath.Glob(filepath.Join(root, ".overlayfs-pipeline-wt-*", project))
-	parents, _ := filepath.Glob(filepath.Join(root, ".overlayfs-pipeline-wt-*"))
-	upperHint := fmt.Sprintf("worktree uppers: the owner runs `build-snapshotter worktree remove NAME` (project %s); idle saved ones: `worktree reap --apply`", project)
-	trashHint := "worktree trash: expires after trash_hours, evicted largest-first past trash_max_bytes; the owner restores with `worktree undelete`"
-	for _, parent := range parents {
-		if _, err := os.ReadDir(parent); err != nil {
-			if c := w.consumer(parent, "worktree.uppers", project, upperHint); c != nil {
-				c.unreadable(parent)
-				c.Paths = append(c.Paths, parent)
-			}
-		}
-	}
-	for _, dir := range dirs {
-		uid := strings.TrimPrefix(filepath.Base(filepath.Dir(dir)), ".overlayfs-pipeline-wt-")
-		w.measure(filepath.Join(dir, ".reserve"), "engine.reserve", "", "engine reserve E (preallocated for journals and audit at a full filesystem); not reclaimable", nil)
-		entries, err := os.ReadDir(dir)
-		uc := w.consumer(dir, "worktree.uppers", project, upperHint)
-		if uc == nil {
-			continue
-		}
-		if err != nil {
-			uc.unreadable(dir)
-			uc.Paths = append(uc.Paths, dir)
-			continue
-		}
-		var items []spaceItem
-		for _, e := range entries {
-			full := filepath.Join(dir, e.Name())
-			if e.Name() == ".reserve" {
-				continue
-			}
-			if e.IsDir() {
-				if tc := w.consumer(full, "worktree.trash", project, trashHint); tc != nil {
-					w.add(tc, filepath.Join(full, "trash"), nil)
-				}
-			}
-			b, i := w.add(uc, full, map[string]bool{filepath.Join(full, "trash"): true})
-			items = append(items, spaceItem{Name: uid + "/" + e.Name(), Bytes: b, Inodes: i})
-		}
-		uc.Top = append(uc.Top, items...)
-	}
-	// One top list per project and filesystem.
-	for _, f := range w.fss {
-		for _, c := range f.Consumers {
-			if c.Consumer == "worktree.uppers" && c.Project == project {
-				slices.SortFunc(c.Top, func(a, b spaceItem) int {
-					if a.Bytes != b.Bytes {
-						if a.Bytes > b.Bytes {
-							return -1
-						}
-						return 1
-					}
-					return strings.Compare(a.Name, b.Name)
-				})
-				c.Top = c.Top[:min(len(c.Top), breakdownTop)]
-			}
-		}
-	}
-}
-
 // printSpace writes the breakdown as one line per consumer.
 func printSpace(fss []*spaceFS) {
 	for _, f := range fss {
@@ -364,14 +245,10 @@ func printSpace(fss []*spaceFS) {
 			reclaim := c.Reclaim
 			if c.Unreadable > 0 {
 				reclaim += fmt.Sprintf("; %d directories are private to their owners (unreadable_dirs), their bytes are counted in outside_engine: "+
-					"run `build-snapshotter worktree ls` (or this status) as that uid, or as root, to see their breakdown", c.Unreadable)
+					"run this status as that uid, or as root, to see their breakdown", c.Unreadable)
 			}
 			fmt.Fprintf(clientStdout, "space fs=%s consumer=%s%s bytes=%d inodes=%d%s reclaim=%q\n",
 				f.Mount, c.Consumer, project, c.Bytes, c.Inodes, unreadable, reclaim)
-			for n, item := range c.Top {
-				fmt.Fprintf(clientStdout, "space fs=%s consumer=%s%s top%d=%s bytes=%d inodes=%d\n",
-					f.Mount, c.Consumer, project, n+1, item.Name, item.Bytes, item.Inodes)
-			}
 		}
 		fmt.Fprintf(clientStdout, "space fs=%s consumer=outside_engine bytes=%d inodes=%d reclaim=%q\n",
 			f.Mount, f.OutsideB, f.OutsideI, f.OutsideHint)

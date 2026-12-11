@@ -107,10 +107,12 @@ type Config struct {
 	// ProjectPaths are the directories under which a project file may put
 	// its path.
 	ProjectPaths []string `json:"project_paths,omitempty"`
-	// WorktreeLayers holds, per project, the source-layer chains of worktree
-	// mode (flat bases and delta layers, owned by the service and readable by
-	// its group) and the registry of worktrees using them; empty disables the
-	// worktree section of project files.
+	// WorktreeLayers is where the retired worktree mode kept, per project,
+	// its source-layer chains and the registry of worktrees using them.
+	// Nothing writes it now; it stays one of the pipeline's directories (no
+	// project path may lie in it: legacy worktrees awaiting `folder
+	// adopt-worktree` mount their lowers from it) and a store-loss record
+	// names the worktrees its registries list.
 	WorktreeLayers string `json:"worktree_layers,omitempty"`
 	// ShadowRoot holds, per project, the service-private repository
 	// <project>.shadow.git of worktree engine state (agents' unpublished
@@ -142,11 +144,9 @@ type Config struct {
 	// transient snapshots whose lease is free (it also runs at start and after
 	// every request).
 	ReapIntervalSeconds int `json:"reap_interval_seconds"`
-	// WorktreeReapIntervalSeconds is the period of each client's reaper timer
-	// (deploy/provision.sh renders it into <name>-reap@.timer) and of the
-	// daemon's registration watch (reaper.go): a registration whose mountpoint
-	// is absent and mounted in no mount namespace for 2 periods is listed as
-	// stale-registration (status, worktree ls); 0: 60.
+	// WorktreeReapIntervalSeconds is read by nothing since worktree mode was
+	// retired; the key stays accepted because init wrote it into every
+	// existing config and unknown keys are refused.
 	WorktreeReapIntervalSeconds int `json:"worktree_reap_interval_seconds,omitempty"`
 	// SweepTimeoutSeconds bounds one sweep: past it the sweep stops removing,
 	// releases the maintenance lock everything else waits for, and exits 75.
@@ -315,13 +315,6 @@ func (c *Config) defaultWorktreeReservation() uint64 {
 	return c.DefaultWorktreeReservationBytes
 }
 
-func (c *Config) worktreeReapInterval() int {
-	if c.WorktreeReapIntervalSeconds == 0 {
-		return 60
-	}
-	return c.WorktreeReapIntervalSeconds
-}
-
 func (c *Config) validate() error {
 	var problems []string
 	paths := map[string]string{"root": c.Root, "socket": c.Socket, "state": c.State, "view": c.View}
@@ -462,7 +455,7 @@ func initPipeline(args []string) error {
 	flags.StringVar(&cfg.State, "state", "", "publication/lease state directory (required)")
 	flags.StringVar(&cfg.View, "view", "", "stable build mount path (required)")
 	flags.StringVar(&cfg.Projects, "projects", "", "directory of canonical project repositories and settings (empty: none)")
-	flags.StringVar(&cfg.WorktreeLayers, "worktree-layers", "", "directory of worktree source-layer chains, readable by the service's group (empty: no worktree mode)")
+	flags.StringVar(&cfg.WorktreeLayers, "worktree-layers", "", "directory the retired worktree mode kept its layer chains in (legacy installations only)")
 	flags.StringVar(&cfg.LogFile, "log-file", "", "JSON audit log path (empty: stderr only)")
 	flags.Int64Var(&cfg.LogMaxBytes, "log-max-bytes", 16<<20, "rotate the audit log at this size")
 	flags.IntVar(&cfg.LogKeep, "log-keep", 4, "rotated audit logs to keep")
@@ -490,7 +483,6 @@ func initPipeline(args []string) error {
 	flags.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "the service's configured user quota (0: none configured)")
 	flags.IntVar(&cfg.RestoreTimeoutSeconds, "restore-timeout", 1800, "seconds one project's restore (its seed) may run after a store loss before it is killed and retried later")
 	flags.IntVar(&cfg.ReapIntervalSeconds, "reap-interval", 60, "seconds between the daemon's removals of abandoned transient snapshots")
-	flags.IntVar(&cfg.WorktreeReapIntervalSeconds, "worktree-reap-interval", 60, "period of the clients' reaper timers and of the daemon's registration watch (stale-registration after 2 periods without mountpoint)")
 	var protect, projectPaths stringList
 	flags.Var(&protect, "protect", "snapshot name every sweep keeps (repeatable)")
 	flags.Var(&projectPaths, "project-path", "directory under which project paths may lie (repeatable)")

@@ -488,79 +488,11 @@ func TestAdmissionCaps(t *testing.T) {
 	}
 }
 
-// Red-team finding 7: the daemon is the authority on worktree names; an
-// agent can call wtchain through the socket without the Python client.
-func TestWorktreeNameRules(t *testing.T) {
-	bad := []string{"x.lock", "a..b", "x.orphan-1", "x.reaping.json", "x.reaping-12", "x.rechain", "x.json", "x.",
-		".x", "../x", "a/b", "", "x y", "abc\n", "abc\n\n", strings.Repeat("a", 65)}
-	good := []string{"k", "ok-1.v2_b", "lock", "x.lockfile", "a.b.c", "json-x", strings.Repeat("a", 64)}
-	for _, n := range bad {
-		if why := worktreeNameProblem(n); why == "" {
-			t.Errorf("%q accepted", n)
-		}
-		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "register", "-name", n}, 0); err == nil {
-			t.Errorf("checkRequest accepted -name %q", n)
-		}
-	}
-	for _, n := range good {
-		if why := worktreeNameProblem(n); why != "" {
-			t.Errorf("%q refused: %s", n, why)
-		}
-		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "register", "-name", n}, 0); err != nil {
-			t.Errorf("checkRequest refused -name %q: %v", n, err)
-		}
-	}
-	// The ref rules agree with git itself on every name of both lists.
-	for _, n := range append(append([]string{}, bad...), good...) {
-		if worktreeName.MatchString(n) && worktreeNameProblem(n) == "" {
-			for _, ref := range []string{"refs/heads/" + n, "refs/worktree/" + n} {
-				if out, err := exec.Command("git", "check-ref-format", ref).CombinedOutput(); err != nil {
-					t.Errorf("%q accepted but git check-ref-format %s rejects it: %s", n, ref, out)
-				}
-			}
-		}
-	}
-	// wtchain refuses before it loads anything, for every op that takes -name.
-	for _, op := range []string{"info", "ensure", "register", "unregister", "release", "rechain", "switch", "event", "recover"} {
-		err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, false, "trash-evicted", "", "", "", "", "", "")
-		if err == nil || !strings.Contains(err.Error(), "invalid worktree name") {
-			t.Errorf("wtchain -op %s -name x.lock: %v", op, err)
-		}
-		// -legacy-name opens unregister only (the owner's ruling of 2026-12-08).
-		req := []string{"wtchain", "-project", "p", "-op", op, "-name", "x.lock", "-legacy-name"}
-		if err := checkRequest(req, 0); (err == nil) != (op == "unregister") {
-			t.Errorf("checkRequest %v: %v", req, err)
-		}
-		if op != "unregister" {
-			if err := wtchain(&Config{}, "p", op, "", "x.lock", "", false, true, "trash-evicted", "", "", "", "", "", ""); err == nil ||
-				!strings.Contains(err.Error(), "-legacy-name is accepted only with -op unregister") {
-				t.Errorf("wtchain -op %s -legacy-name: %v", op, err)
-			}
-		}
-	}
-	// release drops <uid>/<name>.rechain: never without a name.
-	if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "release"}, 0); err == nil ||
-		!strings.Contains(err.Error(), "-op release needs -name") {
-		t.Errorf("checkRequest release without -name: %v", err)
-	}
-	if err := wtchain(&Config{}, "p", "release", "", "", "", false, false, "", "", "", "", "", "", ""); err == nil ||
-		!strings.Contains(err.Error(), "-op release needs -name") {
-		t.Errorf("wtchain release without -name: %v", err)
-	}
-	// Even with -legacy-name the pattern holds: no separators, no leading dot.
-	for _, n := range []string{"../x", ".x", "a/b", "", "abc\n"} {
-		if err := checkRequest([]string{"wtchain", "-project", "p", "-op", "unregister", "-name", n, "-legacy-name"}, 0); err == nil {
-			t.Errorf("-legacy-name accepted -name %q", n)
-		}
-	}
-}
-
-// The service and its reaper units grant no capability (decision 2026-12-08:
-// the daemon stays unprivileged; the reaper runs as each client user from a
-// root-owned system timer, deploy/provision.sh).
+// The service unit grants no capability (decision 2026-12-08: the daemon
+// stays unprivileged).
 func TestUnitsGrantNoCapabilities(t *testing.T) {
 	// The units live in deploy/ at the repository root, two levels up from this package.
-	for _, unit := range []string{"../../deploy/overlayfs-pipeline.service", "../../deploy/overlayfs-pipeline-reap@.service", "../../deploy/overlayfs-pipeline-reap@.timer"} {
+	for _, unit := range []string{"../../deploy/overlayfs-pipeline.service"} {
 		data, err := os.ReadFile(unit)
 		if err != nil {
 			t.Fatal(err)
@@ -575,26 +507,6 @@ func TestUnitsGrantNoCapabilities(t *testing.T) {
 				t.Errorf("%s: %q runs as root", unit, line)
 			}
 		}
-	}
-}
-
-// R5: a /proc with hidepid hides other users' namespaces; the mount scan is
-// then incomplete and gc removes nothing.
-func TestHidepidIn(t *testing.T) {
-	line := func(opts string) string {
-		return "26 31 0:24 / /proc rw,nosuid,nodev,noexec,relatime shared:5 - proc proc " + opts + "\n"
-	}
-	for opts, want := range map[string]bool{
-		"rw": false, "rw,hidepid=0": false, "rw,hidepid=off": false,
-		"rw,hidepid=2": true, "rw,hidepid=invisible": true, "rw,gid=10,hidepid=noaccess": true,
-	} {
-		if got := hidepidIn(line(opts)); got != want {
-			t.Errorf("hidepidIn(%q) = %v, want %v", opts, got, want)
-		}
-	}
-	other := "40 26 0:50 / /run/x/proc rw - proc proc rw,hidepid=2\n"
-	if hidepidIn(other + line("rw")) {
-		t.Error("a proc mounted elsewhere than /proc decided it")
 	}
 }
 
@@ -616,14 +528,12 @@ func TestGitFsyncCovers(t *testing.T) {
 // struct left out of the map at all.
 var configStructs = map[string]string{
 	"Config":      "config.go",
-	"projectFile": "project.go", "worktreeSpec": "project.go",
+	"projectFile": "project.go",
 }
 
-// configPrefix is how a struct's keys are written in SKILL.md: the project
-// file's sections are dotted paths ("worktree.quota").
-var configPrefix = map[string]string{
-	"worktreeSpec": "worktree.",
-}
+// configPrefix is how a struct's keys are written in SKILL.md: a project
+// file section's keys would be dotted paths ("section.key").
+var configPrefix = map[string]string{}
 
 // customKeys: keys a struct reads in its own UnmarshalYAML, not through tags.
 var customKeys = map[string][]string{}
@@ -631,21 +541,11 @@ var customKeys = map[string][]string{}
 // settingsSection names the SKILL.md section that documents the settings of
 // each source.
 var settingsSection = map[string]string{
-	"config.go": "Daemon config keys", "project.go": "Project file keys", "worktree.py": "Caller environment keys",
+	"config.go": "Daemon config keys", "project.go": "Project file keys",
 }
 
-// callerEnvKeys: the environment keys worktree.py reads (its Client and
-// Service classes take the caller's environment), and where their defaults
-// are decided.
-var callerEnvKeys = []string{"WTP_PROJECT", "WTP_REPO", "WTP_PRIVATE_REPO", "WTP_REF", "WTP_LAYERS", "WTP_ROOT", "WTP_NAME",
-	"WTP_QUOTA", "WTP_MIN_FREE", "WTP_LOCK_TIMEOUT", "WTP_IDLE_REAP_HOURS", "WTP_DURABLE_REFS", "WTP_REAP_INTERVAL",
-	"WTP_TRASH_HOURS", "WTP_TRASH_MAX_BYTES", "WTP_DISCARD_HOURS", "WTP_LAST_SWEEP", "WTP_STORE_LOSSES_FILE",
-	"WTP_WORKTREES_LOST_FILE", "WTP_PROJECT_STATE", "WTP_PEER_UID", "WTP_PEER_PID", "WTP_SHADOW_MAX_BYTES",
-	"WTP_SHADOW_WORKTREE_MAX_BYTES", "WTP_TEST_FREE_BYTES"}
-
 // engineConfigKeys reads the configuration keys the engine declares: the
-// json tags of configStructs in config.go, their yaml tags in project.go,
-// and callerEnvKeys. Each key maps to its struct and file, so its section
+// json tags of configStructs in config.go and their yaml tags in project.go. Each key maps to its struct and file, so its section
 // can be decided.
 func engineConfigKeys(root string) (map[string][2]string, error) {
 	fset := token.NewFileSet()
@@ -718,9 +618,6 @@ func engineConfigKeys(root string) (map[string][2]string, error) {
 	if len(missing) != 0 {
 		return nil, fmt.Errorf("configStructs lists structs the sources do not declare: %s", strings.Join(missing, ", "))
 	}
-	for _, key := range callerEnvKeys {
-		keys[key] = [2]string{"worktree.py", "worktree.py"}
-	}
 	return keys, nil
 }
 
@@ -760,8 +657,7 @@ func documentedSettings(doc string) (defaults, sections map[string]string) {
 // TestSettingsAreDocumented: every configuration key the engine reads is
 // documented in skills/overlayfs-pipeline/SKILL.md, with a default, in the
 // settings section of its source: "Daemon config keys" for config.go,
-// "Project file keys" for project.go, "Caller environment keys" for
-// worktree.py. A key added to the code without its entry fails here.
+// "Project file keys" for project.go. A key added to the code without its entry fails here.
 func TestSettingsAreDocumented(t *testing.T) {
 	root, err := os.Getwd()
 	if err != nil {
@@ -796,8 +692,8 @@ func TestSettingsAreDocumented(t *testing.T) {
 	for _, where := range keys {
 		count[where[1]]++
 	}
-	stated := fmt.Sprintf("%d in the daemon's config, %d in the project file, %d in a client's environment",
-		count["config.go"], count["project.go"], count["worktree.py"])
+	stated := fmt.Sprintf("%d in the daemon's config, %d in the project file",
+		count["config.go"], count["project.go"])
 	if !strings.Contains(string(doc), stated) {
 		problems = append(problems, fmt.Sprintf("SKILL.md does not state the key counts %q", stated))
 	}

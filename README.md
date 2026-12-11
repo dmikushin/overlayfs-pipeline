@@ -66,7 +66,7 @@ The installer builds an immutable release from the committed tree. For experimen
 | Release an unleased folder | `build-snapshotter folder release ID` |
 | Plan snapshot cleanup | `build-snapshotter sweep` |
 
-Without a config, `up`, `down`, `ps`, `config`, `logs`, `explain`, `project`, `status`, `list`, `head`, `sweep` (plan only), `wtchain` and `folder` go to the daemon's control socket; every other command is the operator's or the engine's own (`build-snapshotter help` lists them). There is no `land`, `exec` or `run -publish`: Git and its hooks own commit verification and publication.
+Without a config, `up`, `down`, `ps`, `config`, `logs`, `explain`, `project`, `status`, `list`, `head`, `sweep` (plan only) and `folder` go to the daemon's control socket; every other command is the operator's or the engine's own (`build-snapshotter help` lists them). There is no `land`, `exec` or `run -publish`: Git and its hooks own commit verification and publication.
 
 ## Limits and threat model
 
@@ -87,7 +87,7 @@ Put `OUT` outside the checkout. The folder acceptance tests use their own dispos
 | Path | Contents |
 |---|---|
 | `cmd/workspace/` | daemon and snapshot lifecycle |
-| `worktree.py` | worktree tooling and source layer chains |
+| `folder_*.py` | the service's folder helpers (adopt, rechain, git state, safe paths) |
 | `deploy/workspace.py` | workspace containers over named volumes |
 | `deploy/provision.sh`, `install.sh` | service provisioning and immutable releases |
 | `examples/` | runnable project examples |

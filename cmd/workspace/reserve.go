@@ -3,7 +3,7 @@ package main
 // E, the engine's own budget (ENGINE-GOALS B4, B7), on the state
 // filesystem: a directory of spare files preallocated with fallocate while
 // space exists, and a preallocated counter of audit records the filesystem
-// refused. worktree.py keeps the same layout (class Reserve) in the worktree
+// refused. the retired worktree client keeps the same layout (class Reserve) in the worktree
 // layer store and in every caller's uppers. Not exclusive capacity: an
 // outside writer can take the blocks a refill would have used.
 
@@ -169,7 +169,7 @@ func (d auditDrops) count() (int, bool) {
 }
 
 // reserveState describes one pool (Go's in the state directory, or
-// worktree.py's in a layer store or an uppers directory, same layout).
+// the retired worktree client's in a layer store or an uppers directory, same layout).
 type reserveState struct {
 	Dir       string   `json:"dir"`
 	Spares    int      `json:"spares"`

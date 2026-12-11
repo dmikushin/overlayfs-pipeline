@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Acceptance of `folder adopt` (design/one-folder.md A6, C5, D1, ruling F6): an old-mode worktree
-(worktree.py, the client's own FUSE mount over the service's layer chain) converted into an agent
-folder of the service.
+"""Acceptance of `folder adopt` (design/one-folder.md A6, C5, D1, ruling F6): a legacy worktree (the
+client's own FUSE mount over a lower it exported itself) converted into an agent folder of the service.
 
-usage: folder_adopt_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill] [--keep]
+usage: folder_adopt_acceptance.py --tree DIR --fuse BINARY --bwrap DIR [--root DIR] [--only main|kill|b6adopt] [--keep]
 
 The harness is folder_acceptance.py's (Env: the disposable service and agent users of $FOLDER_SVC, the
-daemon as a system unit, the ninja fixture with a submodule), with worktree mode switched on: the service
-gets -worktree-layers and the project file a worktree section, so the agent can create old-mode worktrees.
+daemon as a system unit, the ninja fixture with a submodule). The legacy worktrees are made by
+tests/legacy_wt.py (the predecessor tool `wt`, run as the agent with the fork as its fuse-overlayfs) in the
+layout `folder adopt-worktree` reads: mount points <root>/w-NAME, uppers <root>/.overlayfs-pipeline-wt-<uid>/p.
+The service never registers them: it has no worktree mode, so the adopt is proven on a worktree only its
+client knows.
 
 main: a worktree with a staged, an unstaged and an untracked change, a replaced directory (an opaque
 directory in its upper), a stash entry, a submodule commit, ignored files outside the build directories
@@ -23,10 +25,7 @@ client's settle pass `folder adopt-worktree --settle PATH`) ends in exactly one 
 mounted with the same git state and no folder, or the folder adopted with the same git state and the old
 worktree retired.
 
-The adopt is the Go client's `workspace folder adopt-worktree PATH` (folder_adopt_worktree.go, --client go,
-the default) or, while worktree.py is still shipped, its reference `worktree adopt NAME` (--client py: kill
-family client-adopt, settle pass `worktree reap --mounts-only --apply`). Old-mode worktrees are made by
-worktree.py (`bs worktree create`), the fixture, in both.
+The adopt is `workspace folder adopt-worktree PATH` (folder_adopt_worktree.go).
 
 Prints PASS/FAIL lines and `total= passed= failed=`; exit 0 when all pass.
 """
@@ -50,18 +49,18 @@ STATE = ("git status --porcelain=v1 --untracked-files=all --ignore-submodules=no
 
 
 class AdoptEnv(fa.Env):
-    """folder_acceptance's Env with worktree mode: -worktree-layers for the service, a worktree section
-    in the project file. setup() and fixture() are folder_acceptance's with those two additions."""
+    """folder_acceptance's Env plus the agent's legacy worktrees (tests/legacy_wt.py). setup() and fixture()
+    are folder_acceptance's with the worktree root, the uppers directory and wt's config added."""
 
     def setup(self):
         self.teardown(quiet=True)
         self.root("install", "-d", "-m", "0755", self.X, self.bin, os.path.join(self.bin, "py"))
-        files = ["bs", "worktree.py", "worktree_holders.py", "folder_rechain.py", "folder_safepath.py",
-                 "folder_gitstate.py", "folder_adopt.py"]
+        files = ["bs", "folder_rechain.py", "folder_safepath.py", "folder_gitstate.py", "folder_adopt.py"]
         for f in files:
             self.root("install", "-m", "0755", os.path.join(self.a.tree, f), os.path.join(self.bin, f))
         self.root("install", "-D", "-m", "0755", self.a.fuse, os.path.join(self.bin, "bin", "fuse-overlayfs"))
         here = os.path.dirname(os.path.abspath(__file__))
+        self.root("install", "-m", "0755", os.path.join(here, "legacy_wt.py"), os.path.join(self.bin, "legacy_wt.py"))
         self.root("install", "-m", "0755", os.path.join(here, "folder_sbx.py"), os.path.join(self.bin, "folder_sbx.py"))
         self.root("install", "-m", "0755", os.path.join(os.path.dirname(here), "tests", "agent_sandbox.py"),
                   os.path.join(self.bin, "agent_sandbox.py"))
@@ -76,15 +75,15 @@ class AdoptEnv(fa.Env):
         self.root("install", "-d", "-m", "0700", "-o", fa.AGENT, self.home)
         # The worktrees' root: under the project paths the service allows (config project_paths), the agent's.
         self.root("install", "-d", "-m", "0700", "-o", fa.AGENT, self.wtroot)
-        # worktree.py makes the per-uid directory with makedirs under the caller's umask (022 under sudo):
-        # made 0700 here, as an agent's umask 077 would.
+        # The uppers directory adopt-worktree reads must be the agent's and 0700 (wt's upper_root below it).
         self.root("install", "-d", "-m", "0700", "-o", fa.AGENT, os.path.dirname(self.uppers()))
+        self.root("install", "-d", "-m", "0700", "-o", fa.AGENT, self.uppers())
         self.as_svc("systemctl", "--user", "reset-failed", check_rc=False)
         self.as_svc(os.path.join(self.bin, "bs"), "init", "-config", self.config, "-root", self.svc + "/backend",
                     "-socket", self.svc + "/run/plugin.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", fa.RUN + "/control.sock", "-min-free-bytes", "0",
                     "-user-quota", "off", "-project-path", self.bp, "-log-file", self.svc + "/audit.jsonl",
-                    "-checkpoint-depth", self.a.checkpoint_depth, "-worktree-layers", self.svc + "/layers")
+                    "-checkpoint-depth", self.a.checkpoint_depth)
         self.start_daemon()
         self.fixture()
 
@@ -148,37 +147,36 @@ folder:
   trash_max_bytes: "4194304"
   build_dirs: [obj, prog, .ninja_log, .ninja_deps]
   ignored_work: ["obj/*.keep"]
-worktree:
-  root: $WT
-  name: "w-{name}"
-  discard_hours: $DH
 EOF
 git -C "$P" -c protocol.file.allow=always submodule add -q "$S" sub
 git -C "$P" add -A; git -C "$P" commit -qm k; git -C "$P" tag k
 git -C "$P" checkout -q k
 '''
-        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "WT=" + self.wtroot, "DH=" + self.a.discard_hours, "sh", "-c", script)
+        self.as_agent("env", "S=" + S, "P=" + P, "BP=" + self.path, "CAP=" + self.a.cap, "sh", "-c", script)
         self.src = P
+        # wt's configuration: the agent's repository, mount points w-NAME in the worktree root, its lowers
+        # beside them, its uppers where adopt-worktree looks.
+        wt_config = {"repo": P, "ref": "refs/tags/k", "worktree_root": self.wtroot, "worktree_name": "w-{name}",
+                     "lower_root": os.path.join(self.wtroot, ".wt-lowers"), "upper_root": self.uppers(),
+                     "fuse_overlayfs": os.path.join(self.bin, "bin", "fuse-overlayfs")}
+        self.as_agent("sh", "-c", "cat > %s" % shlex.quote(self.wt_config()), inp=json.dumps(wt_config))
         self.oid = {"k": self.as_agent("git", "-C", P, "rev-parse", "k").stdout.strip()}
         r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
         if r.returncode != 0:
             raise SystemExit("folder_adopt_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
 
-    def wt_env(self, extra=()):
-        return ["env", "OVERLAYFS_PIPELINE_PROJECT=p", "OVERLAYFS_PIPELINE_FUSE=" + os.path.join(self.bin, "bin", "fuse-overlayfs")] + list(extra)
+    def wt_config(self):
+        return os.path.join(self.home, "wt.json")
 
-    def worktree(self, *args, extra=(), **kw):
-        """`bs worktree ARGS` as the agent, in its repository."""
-        cmd = " ".join(map(shlex.quote, self.wt_env(extra) + [os.path.join(self.bin, "bs"), "worktree"] + list(args)))
+    def worktree(self, *args, **kw):
+        """`legacy_wt.py -c <wt.json> ARGS` (the predecessor tool) as the agent, in its repository."""
+        cmd = " ".join(map(shlex.quote, ["python3", os.path.join(self.bin, "legacy_wt.py"), "-c", self.wt_config()] + list(args)))
         return self.as_agent("sh", "-c", "cd %s && %s" % (shlex.quote(self.src), cmd), **kw)
 
     def adopt(self, name, *args, extra=(), **kw):
-        """`bs folder adopt-worktree [ARGS] <worktree NAME's path>` as the agent, in its repository
-        (--client py: `bs worktree adopt NAME [ARGS]`)."""
-        if self.a.client == "py":
-            return self.worktree("adopt", name, *args, extra=extra, **kw)
-        cmd = " ".join(map(shlex.quote, self.wt_env(extra) + [os.path.join(self.bin, "bs"), "folder", "adopt-worktree"]
-                           + list(args) + [self.wt_path(name)]))
+        """`bs folder adopt-worktree [ARGS] <worktree NAME's path>` as the agent, in its repository."""
+        cmd = " ".join(map(shlex.quote, ["env", "OVERLAYFS_PIPELINE_PROJECT=p"] + list(extra)
+                           + [os.path.join(self.bin, "bs"), "folder", "adopt-worktree"] + list(args) + [self.wt_path(name)]))
         return self.as_agent("sh", "-c", "cd %s && %s" % (shlex.quote(self.src), cmd), **kw)
 
     def wt_path(self, name):
@@ -193,10 +191,10 @@ git -C "$P" checkout -q k
 
 
 def shape(e, name, full=True):
-    """Create worktree NAME and give it the shapes an adopt carries; returns its STATE text."""
+    """Create legacy worktree NAME (wt create) and give it the shapes an adopt carries; returns its STATE text."""
     r = e.worktree("create", name, check_rc=False)
     if r.returncode != 0:
-        raise SystemExit("folder_adopt_acceptance: worktree create %s failed rc=%d: %s %s" % (name, r.returncode, r.stdout, r.stderr))
+        raise SystemExit("folder_adopt_acceptance: wt create %s failed rc=%d: %s %s" % (name, r.returncode, r.stdout, r.stderr))
     script = r'''
 set -eu
 cd "$W"
@@ -316,19 +314,19 @@ def main_case(e):
 
 def b6adopt(e):
     """B6 (slice b6-leaks): an adopt's whole life with a picture after each step, for
-    integration_test.py:b6_lifecycle_table: an old-style worktree created, adopted, the folder released, the
-    parked upper expired by the reaper (run with a small --discard-hours) after a maintenance sweep. The
-    pictures are folder_acceptance's plus the agent's worktree uppers (named uppers, as the worktree swarm
-    names them). Writes the union (each path with the first step that saw it) to --picture-out."""
+    integration_test.py:b6_lifecycle_table: a legacy worktree created, adopted, the folder released. The parked
+    upper stays (nothing expires it since worktree mode was retired: it is the owner's to delete). The
+    pictures are folder_acceptance's plus the agent's worktree uppers (named uppers). Writes the union (each
+    path with the first step that saw it) to --picture-out."""
     seen, mounts = {}, {}
     roots = {n: os.path.join(e.svc, n) for n in ("backend", "state", "view", "run", "projects")}
     roots.update({"run-control": fa.RUN, "run-folders": fa.RUN + "-folders", "uppers": e.uppers()})
 
     def snap(step):
         p = json.loads(e.root("python3", "-c", fa.PICTURE_WALKER, json.dumps(roots), e.X).stdout)
-        # uppers/<name> classed as integration_test.py:b6_upper_classes classes it: <journaled> while an
-        # operation journal names it (uppers/<name>.adopting.json), <registered> while its meta.json is there
-        # and it is not adopted (the worktree is registered until adopt_finish retires it).
+        # uppers/<name> classed as the lifecycle table names it: <journaled> while an operation journal
+        # names it (uppers/<name>.adopting.json), <registered> while its meta.json is there and it is not
+        # adopted (the worktree is the client's until finishWorktreeAdopt retires it).
         paths = p["paths"]
         cls = {}
         for k in paths:
@@ -357,15 +355,9 @@ def b6adopt(e):
     check("b6adopt_parked", "uppers/.adopted/%s.json" % name in parked and "uppers/.adopted/" + name in parked, str(parked[:5]))
     r = e.bs("folder", "release", name, check_rc=False)
     check("b6adopt_released", r.returncode == 0 and folder_json(e, name) is None, r.stderr[-300:])
-    snap("release")
-    # The parked upper expires like a parked discard (worktree.discard_hours, after a maintenance sweep).
-    time.sleep(max(0.0, float(e.a.discard_hours) * 3600) + 1.0)
-    e.as_svc(os.path.join(e.bin, "bs"), "sweep", "-config", e.config, "-apply")
-    out = e.worktree("reap", "--apply", check_rc=False).stdout
-    exp = [l for l in out.splitlines() if '"adopted-expired"' in l]
-    final = snap("expire")
-    left = sorted(k for k in final["paths"] if k.startswith("uppers/.adopted/"))
-    check("b6adopt_parked_expired", len(exp) == 1 and not left, "expired=%s left=%s reap=%r" % (exp, left, out[-600:]))
+    final = snap("release")
+    left = sorted(k for k in final["paths"] if k.startswith("uppers/.adopted/" + name))
+    check("b6adopt_parked_kept", "uppers/.adopted/%s.json" % name in left, "parked=%s" % left[:5])
     with open(e.a.picture_out, "w") as f:
         json.dump({"seen": seen, "mounts": mounts, "final": final}, f, indent=1, sort_keys=True)
 
@@ -375,19 +367,16 @@ def journal_points(e, family):
             if l.startswith(family + "\t")]
 
 
-FORWARD = {"worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked",
-           "adopt-sent", "adopt-unregistered", "adopt-parked"}
+FORWARD = {"worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-parked"}
 # The client's points, in their order (folder_adopt_worktree.go): back before the service has the folder,
 # forward from worktree-adopt-sent on (the old mount is detached only after the service adopted).
 CLIENT_POINTS = ["worktree-adopt-journaled", "worktree-adopt-state-written", "worktree-adopt-upper-written",
-                 "worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked"]
+                 "worktree-adopt-sent", "worktree-adopt-detached", "worktree-adopt-parked"]
 
 
 def kills(e):
-    py = e.a.client == "py"
-    svc_points, client_points = journal_points(e, "folder-adopt"), journal_points(e, "client-adopt" if py else "worktree-adopt")
-    check("adopt_kill_points_exported", len(svc_points) == 8 and (len(client_points) == 5 if py else client_points == CLIENT_POINTS),
-          str(svc_points + client_points))
+    svc_points, client_points = journal_points(e, "folder-adopt"), journal_points(e, "worktree-adopt")
+    check("adopt_kill_points_exported", len(svc_points) == 8 and client_points == CLIENT_POINTS, str(svc_points + client_points))
     kdir = os.path.join(e.X, "killonce")
     e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
     for n, point in enumerate(svc_points + client_points):
@@ -397,8 +386,7 @@ def kills(e):
         if not client:
             e.stop_daemon()
             e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
-        hook = "WT_TEST_KILL_AT=" if py else "BUILD_SNAPSHOTTER_TEST_KILL_AT="
-        r = e.adopt(name, extra=([hook + point] if client else []), check_rc=False)
+        r = e.adopt(name, extra=(["BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point] if client else []), check_rc=False)
         killed = (r.returncode == -9 or r.returncode == 137) if client else \
             e.root("test", "-e", os.path.join(kdir, point + ".killed"), check_rc=False).returncode == 0
         # The next start: the daemon (its recovery pass), then the client's settle pass.
@@ -409,7 +397,7 @@ def kills(e):
             if e.root("test", "-e", journal, check_rc=False).returncode != 0:
                 break
             time.sleep(0.1)
-        s = e.worktree("reap", "--mounts-only", "--apply", check_rc=False) if py else e.adopt(name, "--settle", check_rc=False)
+        s = e.adopt(name, "--settle", check_rc=False)
         state = adopt_state(e, name)
         pending = e.as_agent("test", "-e", os.path.join(e.uppers(), name + ".adopting.json"), check_rc=False).returncode == 0
         # The adopt's work directory (the two tars) goes with the journal, rolled back or finished.
@@ -427,9 +415,9 @@ def kills(e):
             ok = state == "absent" and after == before and mounted
             detail = "state=%s same=%s mounted=%s" % (state, after == before, mounted)
         check("kill_adopt_%s" % point, killed and ok and not pending,
-              "killed=%s rc=%d %s journal_left=%s want=%s settle=%r adopt_err=%r" % (
+              "killed=%s rc=%d %s journal_left=%s want=%s settle=%r settle_err=%r adopt_err=%r" % (
                   killed, r.returncode, detail, pending, "forward" if point in FORWARD else "back",
-                  s.stdout[-300:], r.stderr[-400:]))
+                  s.stdout[-300:], s.stderr[-400:], r.stderr[-400:]))
 
 
 def main():
@@ -439,13 +427,9 @@ def main():
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/slice-folder-adopt/acc")
     a.add_argument("--only", choices=("main", "kill", "b6adopt"))
-    # Which client adopts: go (`folder adopt-worktree`) or py (worktree.py's reference `worktree adopt`).
-    a.add_argument("--client", choices=("go", "py"), default="go")
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--cap", default="67108864")
     a.add_argument("--keep", action="store_true")
-    # worktree.discard_hours of the project (b6adopt: small, so the reaper expires the adopted upper).
-    a.add_argument("--discard-hours", default="24")
     # b6adopt: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
     a.add_argument("--picture-out")
     a = a.parse_args()

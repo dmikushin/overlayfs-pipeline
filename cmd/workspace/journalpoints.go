@@ -8,7 +8,7 @@ package main
 // This table is the export, not the inventory: tests/destructive-inventory.txt
 // is derived from the source by a reviewer, and the scenario
 // r4_journal_points_exported checks this table against the kill hooks found in
-// the source (worktree.py kill_point/phase/WT_TEST_KILL_AT, storeKillPoint).
+// the source (storeKillPoint, killPoint).
 
 import (
 	"fmt"
@@ -25,8 +25,6 @@ type journalPoint struct {
 // release strips every *_TEST_* variable from what it runs and has no
 // daemon hook): a release names none.
 var (
-	envImport = testHookEnv("WT_TEST_KILL_AT")
-	envStore  = testHookEnv("WTP_TEST_KILL_AT")
 	envDaemon = testHookEnv(testHookPrefix + "STORE_KILL_AT")
 	// killPoint (journal.go): the daemon's destructive actions (slice
 	// r4-daemon); BUILD_SNAPSHOTTER_TEST_KILL_ONCE limits it to one process.
@@ -40,33 +38,6 @@ func journalPoints() []journalPoint {
 			out = append(out, journalPoint{family, p, env, sites})
 		}
 	}
-	importTxn := []string{"worktree.py:Client.import_txn"}
-	add("import", envImport, importTxn, "preparing", "staged", "detaching", "frozen", "mounted")
-	add("unimport", envImport, []string{"worktree.py:Client.unimport"}, "unimporting")
-	add("unimport", envImport, []string{"worktree.py:Client.recover_unimport", "worktree.py:Client.unimport"}, "unimport-frozen")
-	add("unimport", envImport, []string{"worktree.py:Client.unimport_finish"}, "unimport-mounting")
-	add("reap", envImport, []string{"worktree.py:Client.remove_frozen"}, "reaping-frozen", "reaping-deleting")
-	add("reap-restore", envImport, []string{"worktree.py:Client.restore_one"}, "parking")
-	add("store", envStore, []string{"worktree.py:Chain.op_started"}, "store-op-mark")
-	add("store", envStore, []string{"worktree.py:Chain.store_object"}, "store-object")
-	add("store", envStore, []string{"worktree.py:Chain.write_layer_tree"}, "build-link")
-	add("store", envStore, []string{"worktree.py:Chain.add_layer"}, "build-renamed")
-	add("store", envStore, []string{"worktree.py:Chain.op_dedup"}, "dedup-created", "dedup-link")
-	add("store", envStore, []string{"worktree.py:Chain.op_gc"}, "gc-record", "gc-object")
-	// Chain and store steps without a journal of their own (slice r4-chain):
-	// each is idempotent, rerun by the daemon's maintenance round (recover,
-	// extend, compact, gc -apply), whose gc removes write_json temporaries.
-	// rechain-held and switch-record are the service's half of a rechain,
-	// ended by the client's rechaining record (Client.settle_rechain).
-	add("chain", envStore, []string{"worktree.py:Chain.build_layer"}, "build-tmp")
-	add("chain", envStore, []string{"worktree.py:Chain.add_layer"}, "layer-record")
-	add("chain", envStore, []string{"worktree.py:Chain.save_chain"}, "chain-record")
-	add("chain", envStore, []string{"worktree.py:Chain.op_gc"}, "gc-temp", "gc-chain", "gc-layer")
-	add("chain", envStore, []string{"worktree.py:Chain.op_rechain"}, "rechain-held")
-	add("chain", envStore, []string{"worktree.py:Chain.op_switch"}, "switch-record")
-	// The rerun of a killed reaper removal (Client.restore_one, every reaper
-	// and watcher pass), killed itself: the next pass ends it.
-	add("reap-rerun", envImport, []string{"worktree.py:Client.restore_one"}, "rerun-putback", "rerun-deleting")
 	add("store-boot", envDaemon, []string{"storeloss.go:resetBoot"}, "boot-reset", "boot-id")
 	add("store-adoption", envDaemon, []string{"storeloss.go:recoverStore"}, "adopt-marked", "adopted-id")
 	add("store-adoption", envDaemon, []string{"storeloss.go:checkAdoption"}, "adopt-recorded")
@@ -114,7 +85,7 @@ func journalPoints() []journalPoint {
 	add("folder-create", envKill, []string{"folder.go:folderCreate"}, "folder-create-prepared", "folder-create-mounted")
 	// A folder adopt (folder_adopt.go): the create's journal
 	// <state>/folders/<id>.create, so a kill is undone by the adopt or by
-	// folderRecover (recoveryPass); the client's side is family client-adopt.
+	// folderRecover (recoveryPass); the client's side is family worktree-adopt.
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdopt"}, "folder-adopt-journaled", "folder-adopt-received", "folder-adopt-view")
 	add("folder-adopt", envKill, []string{"folder_adopt.go:folderAdoptJob"}, "folder-adopt-extracted")
 	add("folder-adopt", envKill, []string{"folder_adopt.py:main"}, "folder-adopt-written", "folder-adopt-applied")
@@ -123,7 +94,7 @@ func journalPoints() []journalPoint {
 	// journal <uppers>/NAME.adopting.json; the next run (or --settle) rolls
 	// back before the service adopted, finishes after.
 	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:adoptWorktreeLocked"}, "worktree-adopt-journaled", "worktree-adopt-state-written", "worktree-adopt-upper-written", "worktree-adopt-sent")
-	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-detached", "worktree-adopt-unregistered", "worktree-adopt-parked")
+	add("worktree-adopt", envKill, []string{"folder_adopt_worktree.go:finishWorktreeAdopt"}, "worktree-adopt-detached", "worktree-adopt-parked")
 	// A folder's removal (release, reap; folder_shadow.go removeFolder):
 	// journal <state>/folders/<id>.remove, the record as removed;
 	// folderRecover (recoveryPass) runs the removal again from it.
@@ -140,22 +111,6 @@ func journalPoints() []journalPoint {
 	// lease is free.
 	add("verify-folder", envKill, []string{"publication.go:runBuild"}, "vfolder-prepared", "vfolder-ran", "vfolder-committed")
 	add("verify-folder", envKill, []string{"forkmount.go:mount"}, "vfolder-mounted")
-	// Slice discard: `worktree remove --discard` parks the upper under
-	// <uppers>/.discarded (journal <entry>.discarding.json, finished by
-	// Client.restore_discarding in every reaper and watcher pass) and
-	// `worktree undelete NAME --discarded` re-creates it (journal
-	// <entry>.undeleting.json, ended by Client.restore_undeleting: rolled
-	// back before phase restored, finished from it).
-	add("discard", envImport, []string{"worktree.py:Client.discard_park"}, "discard-journaled")
-	add("discard", envImport, []string{"worktree.py:Client.discard_finish"}, "discard-moved")
-	add("undelete-discarded", envImport, []string{"worktree.py:Client.undelete_discarded"},
-		"undelete-discarded-journaled", "undelete-registered", "undelete-moved", "undelete-admin", "undelete-mounted", "undelete-restored")
-	// The client lifecycle (worktree.py CLIENT_KILL_POINTS): each family is
-	// one operation; Client.settle, run by every mount-watcher and reaper
-	// pass, finishes or undoes it.
-	for _, f := range clientKillPoints {
-		add("client-"+f.op, envImport, f.sites, f.points...)
-	}
 	return out
 }
 
@@ -168,40 +123,4 @@ func printJournalPoints(w io.Writer) error {
 		}
 	}
 	return nil
-}
-
-// clientKillPoints mirrors worktree.py CLIENT_KILL_POINTS (the scenario
-// review_r4_client_kill_points checks that both list the same points).
-var clientKillPoints = []struct {
-	op     string
-	sites  []string
-	points []string
-}{
-	// One row per group of points that share their sites, in the order of
-	// the family in CLIENT_KILL_POINTS.
-	{"create", []string{"worktree.py:Client.create"}, []string{"create-journaled", "create-ensured", "create-registered", "create-mounted", "create-meta"}},
-	{"remove", []string{"worktree.py:Client.remove_locked"}, []string{"remove-journaled"}},
-	{"remove", []string{"worktree.py:Client.remove_locked", "worktree.py:Client.settle_remove"}, []string{"remove-unmounted"}},
-	{"remove", []string{"worktree.py:Client.finish_remove"}, []string{"remove-pruned", "remove-upper-gone", "remove-unregistered"}},
-	{"rechain", []string{"worktree.py:Client.rechain"}, []string{"rechain-journaled", "rechain-reserved", "rechain-remounted", "rechain-switched"}},
-	{"rollback", []string{"worktree.py:Client.rollback"}, []string{"rollback-legacy-mounted", "rollback-upper-gone"}},
-	{"commit", []string{"worktree.py:Client.commit"}, []string{"commit-lower-kept", "commit-meta-moved"}},
-	{"unimport", []string{"worktree.py:Client.unimport_finish"}, []string{"unimport-kept"}},
-	{"reclaim", []string{"worktree.py:Client.reclaim"}, []string{"reclaim-marked", "reclaim-partial"}},
-	{"reap", []string{"worktree.py:Client.frozen_unfinished_work"}, []string{"reaping-view"}},
-	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-journaled"}},
-	{"undelete", []string{"worktree.py:Client.copy_rest"}, []string{"undelete-partial"}},
-	{"undelete", []string{"worktree.py:Client.undelete"}, []string{"undelete-written"}},
-	{"trash", []string{"worktree.py:Client.drop_trash_entry"}, []string{"trash-expiring"}},
-	{"settle", []string{"worktree.py:Client.undo_create"}, []string{"create-undo-pruned", "create-undo-unregistered"}},
-	{"settle", []string{"worktree.py:Client.settle_rechain"}, []string{"rechain-settle-switched", "rechain-settle-released"}},
-	{"orphan-discard", []string{"worktree.py:Client.discard_orphan_locked"}, []string{"orphan-discard-marked", "orphan-discard-deleted"}},
-	{"fuse-selftest", []string{"worktree.py:Client.fuse_selftest"}, []string{"fuse-selftest-mounted"}},
-	{"stray", []string{"worktree.py:Client.clear_mountpoint"}, []string{"stray-moved"}},
-	{"recover", []string{"worktree.py:Client.recover"}, []string{"recover-unregistered", "recover-ensured"}},
-	{"restore", []string{"worktree.py:Client.restore_from_shadow"}, []string{"restore-journaled", "restore-created"}},
-	{"restore", []string{"worktree.py:Client.apply_shadow"}, []string{"restore-partial"}},
-	{"engine-restore", []string{"worktree.py:Client.restore_from_engine_refs"}, []string{"engine-restore-journaled", "engine-restore-aside", "engine-restore-written"}},
-	{"adopt", []string{"worktree.py:Client.adopt_locked"}, []string{"adopt-journaled", "adopt-detached", "adopt-sent"}},
-	{"adopt", []string{"worktree.py:Client.adopt_finish"}, []string{"adopt-unregistered", "adopt-parked"}},
 }

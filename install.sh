@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # install.sh [--activate] PREFIX -- install the committed state of this
 # repository as an immutable release PREFIX/releases/<commit12>/
-# {build-snapshotter,worktree.py,worktree_holders.py,
+# {build-snapshotter,workspace,
 # folder_rechain.py,folder_safepath.py,folder_gitstate.py,folder_adopt.py,SHA256SUMS,
 # bin/fuse-overlayfs,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
-# (worktree.py's default FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
+# (the folders' FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
 # and resurrects lower files), built with cargo --locked by the invoking
 # user (that user's cargo: $HOME/.cargo/bin or PATH; root never runs cargo)
 # in a fresh private directory SCRATCH/install-build.XXXXXXXX (0700, made
@@ -21,8 +21,7 @@
 # also installs that binary as PREFIX/fuse-overlayfs-<fork12>, the clients'
 # FUSE path from any release: it outlives activations and rollbacks (also to
 # a release without bin/); later installs of that commit ship this file, and
-# every activation checks that it equals the release's bin/fuse-overlayfs. install.sh --user-fuse installs the same build for clients
-# run outside a release (see below).
+# every activation checks that it equals the release's bin/fuse-overlayfs.
 # --activate then verifies the release against its SHA256SUMS and points
 # PREFIX/current at it (atomic rename of a symlink) and hands the sockets of
 # every daemon running PREFIX/current/build-snapshotter over to it
@@ -97,27 +96,6 @@ build_fork() {
 cleanup() { [[ -z ${forkbuild:-} ]] || rm -rf -- "$forkbuild"; [[ -z ${stage:-} ]] || "${sudo[@]}" rm -rf "$stage"; }
 trap cleanup EXIT
 
-# install.sh --user-fuse: the fork for worktree clients run outside a release
-# (a checkout), at worktree.py's USER_FUSE: ${XDG_DATA_HOME:-~/.local/share}/
-# overlayfs-pipeline/bin/{fuse-overlayfs,FORK_COMMIT}, replaced atomically.
-if [[ ${1:-} == --user-fuse ]]; then
-    (( $# == 1 )) || { say "usage: install.sh --user-fuse"; exit 2; }
-    src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
-    commit=$(git -C "$src" rev-parse --short=12 HEAD)
-    sudo=()
-    fork_record
-    fork_checks
-    build_fork
-    dest=${XDG_DATA_HOME:-$HOME/.local/share}/overlayfs-pipeline/bin
-    mkdir -p "$dest"
-    install -m 0555 "$forkbuild/target/release/fuse-overlayfs" "$dest/.fuse-overlayfs.$$"
-    printf '%s\n' "$fork_commit" > "$dest/.FORK_COMMIT.$$"
-    mv -f "$dest/.fuse-overlayfs.$$" "$dest/fuse-overlayfs"
-    mv -f "$dest/.FORK_COMMIT.$$" "$dest/FORK_COMMIT"
-    say "installed $dest/fuse-overlayfs (fork $fork_commit)"
-    printf '%s\n' "$dest/fuse-overlayfs"
-    exit 0
-fi
 activate="" rollback="" target="" config="" unit=overlayfs-pipeline
 while (( $# > 1 )); do
     case $1 in
@@ -130,7 +108,7 @@ while (( $# > 1 )); do
         *) break ;;
     esac
 done
-(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] PREFIX | --user-fuse | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
+(( $# == 1 )) && [[ $1 == /* ]] || { say "usage: install.sh [--activate] PREFIX | --rollback [RELEASE] [--config FILE] [--unit NAME|none] PREFIX (PREFIX absolute)"; exit 2; }
 prefix=$1
 
 # Root for a PREFIX the caller cannot write (see above).
@@ -248,7 +226,7 @@ fi
 src=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)
 commit=$(git -C "$src" rev-parse --short=12 HEAD)
 release=$prefix/releases/$commit
-files=(build-snapshotter workspace worktree.py worktree_holders.py folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
+files=(build-snapshotter workspace folder_rechain.py folder_safepath.py folder_gitstate.py folder_adopt.py)
 fork_record
 stable=$prefix/fuse-overlayfs-${fork_commit:0:12}
 [[ -z $(git -C "$src" status --porcelain --untracked-files=no) ]] ||

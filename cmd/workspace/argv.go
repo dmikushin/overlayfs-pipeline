@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -324,4 +325,61 @@ func cutUTF8(s string, n int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// peerUIDEnv carries the requesting peer's uid into a request process.
+const peerUIDEnv = "BUILD_SNAPSHOTTER_PEER_UID"
+
+// flagValue returns the value of -name (or --name, or -name=value) in args,
+// "" when absent. args are read as flags up to "--" or the first non-flag
+// argument; a flag's value is the argument after it, never itself read as a
+// flag name (so in "-op event -event X" the lookup of "event" is "X", not
+// the "-event" that follows -op's value).
+func flagValue(args []string, name string) string {
+	return parseFlags(args)[name]
+}
+
+// parseFlags reads the leading flags of a request's arguments (after the
+// command) into name -> value. A flag that some request schema declares
+// boolean takes no value (its entry is ""); any other flag takes the next
+// argument, unless that argument is itself a flag (an operator's boolean the
+// schemas do not know).
+func parseFlags(args []string) map[string]string {
+	out := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		if n, v, ok := strings.Cut(name, "="); ok {
+			out[n] = v
+			continue
+		}
+		if !schemaBool(name) && i+1 < len(args) && (schemaValue(name) || !strings.HasPrefix(args[i+1], "-")) {
+			out[name] = args[i+1]
+			i++
+			continue
+		}
+		out[name] = ""
+	}
+	return out
+}
+
+func schemaBool(name string) bool {
+	for _, s := range requestSchemas {
+		if slices.Contains(s.bools, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemaValue(name string) bool {
+	for _, s := range requestSchemas {
+		if _, ok := s.values[name]; ok {
+			return true
+		}
+	}
+	return false
 }

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -51,9 +50,9 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		fields []string
 	}{
 		{"state", &st, []string{"daemon_pid", "head", "paused", "admissions_counter", "admissions_counter_valid", "last_sweep",
-			"discarded_bytes", "discarded_records", "space", "audit_records_dropped"}},
+			"space", "audit_records_dropped"}},
 		{"dirs", &dirs, []string{"backend_dirs", "leases_held", "lease_files"}},
-		{"projects", &projects, []string{"stale_registrations", "owner_passes", "reserves", "repos_without_fsync"}},
+		{"projects", &projects, []string{"reserves", "repos_without_fsync"}},
 		{"breakdown", &space, []string{"space_breakdown"}},
 		{"quota", &quota, []string{"quota"}},
 		{"space", &measured, []string{"fs_avail_bytes", "quota_checked", "admission_space"}},
@@ -104,12 +103,6 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		} else {
 			delete(facts, "last_sweep")
 		}
-		if st.DiscardedError != "" {
-			facts["discarded_error"] = st.DiscardedError
-		} else {
-			facts["discarded_bytes"] = st.DiscardedBytes
-			facts["discarded_records"] = st.DiscardedRecords
-		}
 		if st.Space != nil {
 			facts["space"] = st.Space
 			// The daemon's own memory ceiling (memory.max of its leaf
@@ -146,7 +139,6 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 		}
 	}
 	if ok["projects"] {
-		facts["stale_registrations"], facts["owner_passes"] = projects.Stale, projects.Passes
 		// Repositories whose core.fsync does not cover refs, loose objects
 		// and packs; the next maintenance period (and daemon start) sets it.
 		facts["repos_without_fsync"] = strings.Join(projects.ReposWithoutFsync, ",")
@@ -228,18 +220,15 @@ func status(ctx context.Context, cfg *Config, asJSON bool) error {
 // statusStateFacts is the fs-read group "state": the files of the state
 // directory status shows.
 type statusStateFacts struct {
-	Daemon           map[string]any `json:"daemon"`
-	Head             string         `json:"head"`
-	HeadError        string         `json:"head_error,omitempty"`
-	Paused           string         `json:"paused"`
-	Admissions       *int           `json:"admissions,omitempty"`
-	AdmissionsValid  bool           `json:"admissions_valid"`
-	LastSweep        string         `json:"last_sweep,omitempty"`
-	DiscardedBytes   uint64         `json:"discarded_bytes"`
-	DiscardedRecords int            `json:"discarded_records"`
-	DiscardedError   string         `json:"discarded_error,omitempty"`
-	Space            map[string]any `json:"space,omitempty"`
-	AuditDrops       *int           `json:"audit_drops,omitempty"`
+	Daemon          map[string]any `json:"daemon"`
+	Head            string         `json:"head"`
+	HeadError       string         `json:"head_error,omitempty"`
+	Paused          string         `json:"paused"`
+	Admissions      *int           `json:"admissions,omitempty"`
+	AdmissionsValid bool           `json:"admissions_valid"`
+	LastSweep       string         `json:"last_sweep,omitempty"`
+	Space           map[string]any `json:"space,omitempty"`
+	AuditDrops      *int           `json:"audit_drops,omitempty"`
 }
 
 func readStatusState(cfg *Config) statusStateFacts {
@@ -265,11 +254,6 @@ func readStatusState(cfg *Config) statusStateFacts {
 	}
 	if info, err := os.Stat(maintenanceDeferredPath(cfg)); err == nil && (stampErr != nil || info.ModTime().After(stamp.ModTime())) {
 		st.LastSweep = "deferred at " + info.ModTime().UTC().Format("2006-01-02T15:04:05Z") + " (builds held the maintenance lock; retried with backoff)"
-	}
-	if n, recs, err := discardedBytes(cfg); err != nil {
-		st.DiscardedError = err.Error()
-	} else {
-		st.DiscardedBytes, st.DiscardedRecords = n, recs
 	}
 	// The daemon's space ledger (B1-B4), as its sampler last wrote it.
 	if data, err := os.ReadFile(spaceViewPath(cfg)); err == nil {
@@ -333,15 +317,12 @@ func readStatusDirs(cfg *Config) statusDirFacts {
 
 // statusProjectFacts is the fs-read group "projects".
 type statusProjectFacts struct {
-	Stale             string         `json:"stale"`
-	Passes            string         `json:"passes"`
 	Reserves          []reserveState `json:"reserves"`
 	ReposWithoutFsync []string       `json:"repos_without_fsync"`
 }
 
 func readStatusProjects(cfg *Config) statusProjectFacts {
 	var p statusProjectFacts
-	p.Stale, p.Passes = staleRegistrations(cfg)
 	p.Reserves = engineReserves(cfg)
 	p.ReposWithoutFsync = reposWithoutFsync(cfg)
 	return p
@@ -402,24 +383,9 @@ func readStatusSpace(cfg *Config) statusSpaceFacts {
 	return out
 }
 
-// engineReserves reads every reserve pool status can see: the state
-// directory's, each worktree layer store's, and each readable uppers
-// directory's (an agent's own 0700 pool is reported by `worktree status`).
+// engineReserves reads the state directory's reserve pool.
 func engineReserves(cfg *Config) []reserveState {
 	dirs := []string{reserveDir(cfg)}
-	if names, err := projectNames(cfg); err == nil {
-		for _, name := range names {
-			p, err := loadProject(cfg, name)
-			if err != nil || p.file.Worktree == nil {
-				continue
-			}
-			if cfg.WorktreeLayers != "" {
-				dirs = append(dirs, filepath.Join(cfg.WorktreeLayers, name, ".reserve"))
-			}
-			found, _ := filepath.Glob(filepath.Join(p.file.Worktree.Root, ".overlayfs-pipeline-wt-*", name, ".reserve"))
-			dirs = append(dirs, found...)
-		}
-	}
 	var out []reserveState
 	for _, dir := range dirs {
 		if _, err := os.Stat(filepath.Dir(dir)); err != nil {
@@ -428,66 +394,4 @@ func engineReserves(cfg *Config) []reserveState {
 		out = append(out, readReserve(dir))
 	}
 	return out
-}
-
-// staleRegistrations lists, for every project with a worktree section, the
-// registrations the daemon's registration watch has found missing for 2 periods
-// (worktree.py stale_registrations): "project/uid/name age=Ns layers=N
-// pinned_bytes=B", comma-separated. Reported only; nothing is removed.
-//
-// The second result is the owner passes reported with `wtchain -op seen`
-// (information only): "project/uid uppers=DIR last=T pid=P names=N
-// [failed=...]", comma-separated.
-func staleRegistrations(cfg *Config) (string, string) {
-	names, err := projectNames(cfg)
-	if err != nil || cfg.WorktreeLayers == "" {
-		return "", ""
-	}
-	var out, passes []string
-	for _, name := range names {
-		p, err := loadProject(cfg, name)
-		if err != nil || p.file.Worktree == nil {
-			continue
-		}
-		cmd, err := wtchainCommand(cfg, p, "stale", "", "", "", false, "", "", "")
-		if err != nil {
-			out = append(out, name+": "+err.Error())
-			continue
-		}
-		data, err := cmd.Output()
-		if err != nil {
-			out = append(out, fmt.Sprintf("%s: stale listing failed: %v", name, err))
-			continue
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			var e struct {
-				UID         int     `json:"uid"`
-				Name        string  `json:"name"`
-				AgeSeconds  int64   `json:"age_seconds"`
-				Layers      int     `json:"layers"`
-				PinnedBytes int64   `json:"pinned_bytes"`
-				Uppers      string  `json:"uppers"`
-				At          float64 `json:"at"`
-				PID         int     `json:"pid"`
-				NamesFound  int     `json:"names_found"`
-				Failed      string  `json:"failed"`
-				OwnerPass   string  `json:"owner_pass"`
-			}
-			if json.Unmarshal([]byte(line), &e) != nil {
-				continue
-			}
-			switch {
-			case e.OwnerPass != "":
-				entry := fmt.Sprintf("%s/%d uppers=%s last=%s pid=%d names=%d", name, e.UID, e.Uppers,
-					time.Unix(int64(e.At), 0).UTC().Format(time.RFC3339), e.PID, e.NamesFound)
-				if e.Failed != "" {
-					entry += fmt.Sprintf(" failed=%q", e.Failed)
-				}
-				passes = append(passes, entry)
-			case e.Name != "":
-				out = append(out, fmt.Sprintf("%s/%d/%s age=%ds layers=%d pinned_bytes=%d", name, e.UID, e.Name, e.AgeSeconds, e.Layers, e.PinnedBytes))
-			}
-		}
-	}
-	return strings.Join(out, ","), strings.Join(passes, ",")
 }

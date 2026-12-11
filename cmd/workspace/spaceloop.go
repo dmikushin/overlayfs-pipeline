@@ -27,10 +27,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -267,10 +265,6 @@ func admissionKind(argv []string) string {
 		// A folder books its upper cap from its create (or adopt) to its release.
 		if flags := flagPairs(argv); flags["op"] == "create" || flags["op"] == "adopt" {
 			return "folder"
-		}
-	case "wtchain":
-		if flags := parseFlags(argv[1:]); flags["op"] == "ensure" && flags["name"] != "" {
-			return "worktree"
 		}
 	}
 	return ""
@@ -937,9 +931,6 @@ func enginePaths(cfg *Config) []string {
 		if err != nil {
 			continue
 		}
-		if p.file.Worktree != nil {
-			paths = append(paths, p.file.Worktree.Root) // where the uppers live
-		}
 		if p.file.Path != "" {
 			paths = append(paths, p.file.Path)
 		}
@@ -1217,33 +1208,6 @@ func largestConsumers(v fsView, byInodes bool) string {
 
 // ---------------------------------------------------------------- reclaim steps
 
-// worktreeProjects lists the projects in worktree mode.
-func worktreeProjects(cfg *Config) []string {
-	names, _ := projectNames(cfg)
-	var out []string
-	for _, name := range names {
-		if p, err := loadProject(cfg, name); err == nil && p.file.Worktree != nil {
-			out = append(out, name)
-		}
-	}
-	return out
-}
-
-func runWtchainSteps(ctx context.Context, cfg *Config, self string, ops ...[]string) error {
-	var failed []string
-	for _, name := range worktreeProjects(cfg) {
-		for _, op := range ops {
-			if out, err, _ := runMaintenanceStep(ctx, cfg, self, name, op); err != nil {
-				failed = append(failed, fmt.Sprintf("%s %s: %v %s", name, op[0], err, strings.TrimSpace(string(out))))
-			}
-		}
-	}
-	if failed != nil {
-		return fmt.Errorf("%s", strings.Join(failed, "; "))
-	}
-	return nil
-}
-
 // trimCache removes the least recently used files of dir (by the later of
 // atime and mtime) until it holds at most soft bytes.
 func trimCache(dir string, soft uint64) (removed int, err error) {
@@ -1285,8 +1249,7 @@ func spaceSteps(cfg *Config, self string, l *spaceLedger) []reclaimStep {
 	return []reclaimStep{
 		{"garbage", func(ctx context.Context) error {
 			// The snapshot store's sweep keeps every root and held lease
-			// (builds, pins, project generations); worktree gc keeps every
-			// registered chain.
+			// (builds, pins, project generations).
 			var errs []string
 			if sn, closeConn, err := dial(cfg); err != nil {
 				errs = append(errs, err.Error())
@@ -1296,68 +1259,16 @@ func spaceSteps(cfg *Config, self string, l *spaceLedger) []reclaimStep {
 				}
 				closeConn()
 			}
-			if err := runWtchainSteps(ctx, cfg, self, []string{"recover"}, []string{"gc", "-apply"}); err != nil {
-				errs = append(errs, err.Error())
-			}
 			if errs != nil {
 				return fmt.Errorf("%s", strings.Join(errs, "; "))
 			}
 			return nil
 		}},
-		{"dedup", func(ctx context.Context) error {
-			return runWtchainSteps(ctx, cfg, self, []string{"dedup", "-apply"}, []string{"compact"}, []string{"gc", "-apply"})
-		}},
-		{"worktrees", func(ctx context.Context) error {
-			// R3: an agent's files go only with its owner's discard, or when
-			// the worktree is proven clean and saved; that proof reads the
-			// upper and the git registration, which live in the owner's uid
-			// (0700) where the service cannot look. The service therefore
-			// deletes no worktree; it names them for their owners.
-			for _, name := range worktreeProjects(cfg) {
-				keys := slices.Sorted(maps.Keys(registeredWorktrees(cfg, name)))
-				// A worktree whose owner reported trash holds work (R3, R6).
-				var withTrash []string
-				for key, n := range theLedgerTrash(name) {
-					if n > 0 {
-						withTrash = append(withTrash, fmt.Sprintf("%s:%d", key, n))
-					}
-				}
-				slices.Sort(withTrash)
-				logger.Warn("reclaim: worktrees kept (R3: only their owners can prove them saved)", "project", name,
-					"worktrees", strings.Join(keys, ","), "count", len(keys), "with_trash_bytes", strings.Join(withTrash, ","))
-			}
-			return nil
-		}},
 	}
-}
-
-func theLedgerTrash(project string) map[string]uint64 {
-	if theLedger == nil {
-		return nil
-	}
-	return theLedger.trashOf(project)
 }
 
 // spaceViewPath is where the daemon's ledger view is written for status.
 func spaceViewPath(cfg *Config) string { return filepath.Join(cfg.State, "space.json") }
-
-// registeredWorktrees reads a project's worktree registry ("<uid>/<name>"
-// keys); nil when it cannot be read.
-func registeredWorktrees(cfg *Config, project string) map[string]bool {
-	data, err := os.ReadFile(filepath.Join(cfg.WorktreeLayers, project, "registry.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]bool{}
-	}
-	reg := map[string]json.RawMessage{}
-	if err != nil || json.Unmarshal(data, &reg) != nil {
-		return nil
-	}
-	out := map[string]bool{}
-	for key := range reg {
-		out[key] = true
-	}
-	return out
-}
 
 // delegationMissing starts every refusal and status line about it.
 const delegationMissing = "cgroup delegation missing: the unit needs Delegate=yes"
@@ -1373,12 +1284,6 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	l.measure = func() spaceSample { return sampleSpace(ctx, cfg) }
 	l.devOf = func(kind, project string) uint64 {
 		path := cfg.Root
-		if kind == "worktree" {
-			path = cfg.WorktreeLayers
-			if p, err := loadProject(cfg, project); err == nil && p.file.Worktree != nil {
-				path = p.file.Worktree.Root
-			}
-		}
 		dev, _ := deviceOf(path)
 		return dev
 	}
@@ -1400,15 +1305,9 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	if cgroups.err != nil {
 		l.delegation = fmt.Sprintf("%s: %v", delegationMissing, cgroups.err)
 	}
-	l.registered = func(project string) map[string]bool { return registeredWorktrees(cfg, project) }
 	l.steps = spaceSteps(cfg, self, l)
 	l.consumers = largestConsumers
 	l.statePath = spaceViewPath(cfg)
-	for _, name := range worktreeProjects(cfg) {
-		for key := range registeredWorktrees(cfg, name) {
-			l.bookWorktree(name, key)
-		}
-	}
 	l.folderCap = func(project string) uint64 {
 		p, err := loadProject(cfg, project)
 		if err != nil {

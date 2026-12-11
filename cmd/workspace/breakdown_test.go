@@ -17,7 +17,7 @@ const breakdownTmpfsEnv = "BS_TEST_BREAKDOWN_TMPFS"
 // TestSpaceBreakdownSums lays out every consumer the engine writes on a
 // private tmpfs (its own mount namespace, no sudo) with known sizes, plus one
 // file outside the engine, and checks that status's breakdown attributes each
-// consumer exactly, names the largest worktree, and that consumers plus
+// consumer exactly, and that consumers plus
 // outside_engine equal the filesystem's usage: outside_engine is exactly the
 // foreign file (within E would hide an omitted consumer smaller than E).
 func TestSpaceBreakdownSums(t *testing.T) {
@@ -45,11 +45,9 @@ func TestSpaceBreakdownSums(t *testing.T) {
 		}
 	}
 	cfg := Config{Root: filepath.Join(dir, "root"), State: filepath.Join(dir, "state"), View: filepath.Join(dir, "view"),
-		Projects: filepath.Join(dir, "projects"), WorktreeLayers: filepath.Join(dir, "layers"),
+		Projects: filepath.Join(dir, "projects"),
 		LogFile: filepath.Join(dir, "log", "audit.jsonl"), ProjectPaths: []string{dir}, LogMaxBytes: 1 << 20, LogKeep: 2}
-	wtRoot := filepath.Join(dir, "wt")
-	yml := fmt.Sprintf("version: 1\nproject: p\nworktree:\n  root: %s\n  name: w-{name}\npath: %s\n",
-		wtRoot, filepath.Join(dir, "land"))
+	yml := fmt.Sprintf("version: 1\nproject: p\npath: %s\n", filepath.Join(dir, "land"))
 	if _, err := parseProjectFile(&cfg, []byte(yml)); err != nil {
 		t.Fatal(err)
 	}
@@ -61,23 +59,9 @@ func TestSpaceBreakdownSums(t *testing.T) {
 	write(filepath.Join(cfg.Projects, "p.git", "objects", "pack"), 12*k) // + one page of record
 	write(filepath.Join(cfg.Root, "snapshots", "1", "fs", "a"), 100*k)
 	write(filepath.Join(cfg.Root, "metadata.db"), 32*k)
-	obj := filepath.Join(cfg.WorktreeLayers, "p", "objects", "ab", "cdef")
-	write(obj, 200*k)
-	layer := filepath.Join(cfg.WorktreeLayers, "p", "layers", "L1")
-	if err := os.MkdirAll(layer, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(obj, filepath.Join(layer, "linked")); err != nil {
-		t.Fatal(err)
-	}
-	write(filepath.Join(layer, "own"), 48*k)
 	write(filepath.Join(cfg.View, "v", "x"), 4*k)
 	write(filepath.Join(cfg.State, "head"), 4*k)
 	write(cfg.LogFile, 16*k)
-	uppers := filepath.Join(wtRoot, fmt.Sprintf(".overlayfs-pipeline-wt-%d", os.Getuid()), "p")
-	write(filepath.Join(uppers, "big", "upper", "f"), 300*k)
-	write(filepath.Join(uppers, "big", "trash", "1-1", "t"), 40*k)
-	write(filepath.Join(uppers, "small", "upper", "f"), 8*k)
 	write(filepath.Join(dir, "foreign"), 120*k)
 	fillReserve(&cfg)
 	reserveBytes := uint64(reserveSpares*reserveSpareBytes + 4096)
@@ -92,16 +76,12 @@ func TestSpaceBreakdownSums(t *testing.T) {
 		t.Fatalf("no report for the filesystem at %s", dir)
 	}
 	want := map[string]uint64{
-		"engine.reserve":        reserveBytes,
-		"store.blob_objects":    200 * k,
-		"store.worktree_layers": 48 * k,
-		"store.snapshots":       132 * k,
-		"store.temporary":       4 * k,
-		"store.repositories":    16 * k,
-		"engine.state":          4 * k,
-		"engine.logs":           16 * k,
-		"worktree.uppers":       308 * k,
-		"worktree.trash":        40 * k,
+		"engine.reserve":     reserveBytes,
+		"store.snapshots":    132 * k,
+		"store.temporary":    4 * k,
+		"store.repositories": 16 * k,
+		"engine.state":       4 * k,
+		"engine.logs":        16 * k,
 	}
 	var sum uint64
 	seen := map[string]bool{}
@@ -113,11 +93,6 @@ func TestSpaceBreakdownSums(t *testing.T) {
 		}
 		if c.Reclaim == "" {
 			t.Errorf("consumer %s has no reclaim hint", c.Consumer)
-		}
-		if c.Consumer == "worktree.uppers" {
-			if len(c.Top) != 2 || c.Top[0].Name != fmt.Sprintf("%d/big", os.Getuid()) || c.Top[0].Bytes != 300*k {
-				t.Errorf("top worktrees: %+v", c.Top)
-			}
 		}
 	}
 	for name := range want {
@@ -177,12 +152,12 @@ func TestMaintenanceLockNoStarvation(t *testing.T) {
 	t.Logf("exclusive lock taken after %s", took)
 }
 
-// TestSpaceUnreadableNamed: uppers the caller cannot read (an agent's 0700
-// directory seen by the service) are named with their owner's uid, and the
+// TestSpaceUnreadableNamed: an engine directory the caller cannot read
+// (another uid's 0700 directory) is named with their owner's uid, and the
 // line says who can see inside (review B-3).
 func TestSpaceUnreadableNamed(t *testing.T) {
 	root := t.TempDir()
-	private := filepath.Join(root, fmt.Sprintf(".overlayfs-pipeline-wt-%d", os.Getuid()), "p")
+	private := filepath.Join(root, "state", "p")
 	if err := os.MkdirAll(filepath.Join(private, "w"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +169,7 @@ func TestSpaceUnreadableNamed(t *testing.T) {
 		t.Skip("this caller reads a mode-0 directory (CAP_DAC_OVERRIDE): nothing is unreadable")
 	}
 	w := newSpaceWalker()
-	w.uppers("p", root)
+	w.measure(filepath.Join(root, "state"), "engine.state", "", "hint", nil)
 	clientStdout.mu.Lock()
 	clientStdout.buf.Reset()
 	clientStdout.mu.Unlock()
@@ -209,6 +184,6 @@ func TestSpaceUnreadableNamed(t *testing.T) {
 	clientStdout.mu.Unlock()
 	want := fmt.Sprintf("uid %d: %s", os.Getuid(), private)
 	if !strings.Contains(out, "unreadable=1 ") || !strings.Contains(out, want) || !strings.Contains(out, "as that uid, or as root") {
-		t.Fatalf("unreadable uppers not named (want %q):\n%s", want, out)
+		t.Fatalf("unreadable directory not named (want %q):\n%s", want, out)
 	}
 }

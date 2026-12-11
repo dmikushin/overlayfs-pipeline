@@ -204,26 +204,6 @@ if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
     "${S[@]}" systemctl daemon-reload
     say "unit $unit written"
 fi
-# The worktree reaper (redteam finding 9): one root-owned system timer per
-# client user, running `worktree reap --apply` as that user (no capability
-# for the service). Period: the config's worktree_reap_interval_seconds.
-if [[ -n $layers ]]; then
-    interval=$("${S[@]}" python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("worktree_reap_interval_seconds") or 60)' "$config")
-    rendered=$("$here/render-reaper-units.sh" "$name" "$prefix" "$interval")
-    for ext in service timer; do
-        if [[ $ext == service ]]; then text=${rendered%%$'\n# ---'*}; else text=${rendered#*$'# ---\n'}; fi
-        runit=/etc/systemd/system/$name-reap@.$ext
-        if [[ $("${S[@]}" cat "$runit" 2>/dev/null || true) != "$text" ]]; then
-            printf '%s\n' "$text" | "${S[@]}" tee "$runit" >/dev/null
-            "${S[@]}" systemctl daemon-reload
-            say "unit $runit written"
-        fi
-    done
-    for client in "${clients[@]}"; do
-        "${S[@]}" systemctl enable --now "$name-reap@$client.timer" >/dev/null
-        say "reaper timer $name-reap@$client.timer enabled"
-    done
-fi
 if [[ -n $start ]]; then
     "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2 || true; say "systemctl enable --now $name.service failed (status above)"; exit 1; }
     # The unit's ExecStartPost waits for the control socket; it is checked

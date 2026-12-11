@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"slices"
 	"runtime"
 	"strconv"
 	"strings"
@@ -787,7 +786,6 @@ func startRestore(ctx context.Context, cfg *Config, name, missing string) {
 		restorer.Unlock()
 		logger.Info("project runtime restored", "project", name)
 		showRuntime(cfg, name, "up", "restored")
-		go extendWorktreeChain(ctx, cfg, restorer.self, name)
 		kickFolderPass() // the project's folders are rebuilt on the re-seeded tip
 	}()
 }
@@ -1011,20 +1009,15 @@ func runtimeGate(daemonCtx, ctx context.Context, cfg *Config, name string) strin
 }
 
 // gatedRequest: the requests a missing runtime would make fail or mislead
-// (the generation, a folder's creation on the project's checkouts, and the
-// worktree operations that build or hand out chains). Read-only ones
-// (status, logs, config, ls, info, list) and up and down stay available.
+// (the generation and a folder's creation on the project's checkouts).
+// Read-only ones (status, logs, config, ls, list) and up and down stay
+// available.
 func gatedRequest(argv []string) bool {
 	switch argv[0] {
 	case "generation":
 		return true
 	case "folder":
 		return flagValue(argv[1:], "op") == "create"
-	case "wtchain":
-		switch flagValue(argv[1:], "op") {
-		case "ensure", "register", "extend", "compact", "rechain", "switch", "dedup":
-			return true
-		}
 	}
 	return false
 }
@@ -1075,87 +1068,4 @@ func dropStaleLeases(ctx context.Context, cfg *Config) {
 		}
 		file.Close()
 	}
-}
-
-// worktreesLostPath is the service's list of lost worktrees: one JSON line
-// per worktree an owner's pass unregistered because its upper is gone, or a
-// store loss took ({"time", "project", "uid", "name"}); entries older than
-// worktreesLostKeep are dropped at the next append and by every
-// maintenance round (pruneWorktreesLost). It pins no chain.
-func worktreesLostPath(cfg *Config) string { return filepath.Join(cfg.State, "worktrees-lost.jsonl") }
-
-const worktreesLostKeep = 30 * 24 * time.Hour
-
-type worktreeLost struct {
-	Time    string `json:"time"`
-	Project string `json:"project"`
-	UID     string `json:"uid"`
-	Name    string `json:"name"`
-}
-
-// readWorktreesLost returns the unexpired entries of the list and whether
-// any line was dropped (expired or unreadable). The caller holds the lock.
-func readWorktreesLost(cfg *Config, now time.Time) (keep []worktreeLost, dropped bool) {
-	data, err := os.ReadFile(worktreesLostPath(cfg))
-	if err != nil {
-		return nil, false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if line == "" {
-			continue
-		}
-		var e worktreeLost
-		if json.Unmarshal([]byte(line), &e) != nil {
-			dropped = true
-			continue
-		}
-		if t, err := time.Parse(time.RFC3339, e.Time); err == nil && now.Sub(t) <= worktreesLostKeep {
-			keep = append(keep, e)
-		} else {
-			dropped = true
-		}
-	}
-	return keep, dropped
-}
-
-func writeWorktreesLost(cfg *Config, keep []worktreeLost) error {
-	var out []byte
-	for _, e := range keep {
-		line, _ := json.Marshal(e)
-		out = append(append(out, line...), '\n')
-	}
-	return writeAtomic(worktreesLostPath(cfg), out)
-}
-
-// recordWorktreeLost appends one entry (one per project, uid and name: a
-// repeated report keeps the first time) and drops the expired ones.
-func recordWorktreeLost(cfg *Config, project, uid, name string) error {
-	lock, err := lockFile(cfg, "worktrees-lost.lock", unix.LOCK_EX, cfg.lockTimeout(), "lost worktrees")
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	now := time.Now().UTC()
-	keep, _ := readWorktreesLost(cfg, now)
-	if !slices.ContainsFunc(keep, func(e worktreeLost) bool { return e.Project == project && e.UID == uid && e.Name == name }) {
-		keep = append(keep, worktreeLost{Time: now.Format(time.RFC3339), Project: project, UID: uid, Name: name})
-	}
-	return writeWorktreesLost(cfg, keep)
-}
-
-// pruneWorktreesLost is the reclaim rule of the list: each background
-// maintenance round (maintenance.go startStoreMaintenance) rewrites it
-// atomically without the entries older than worktreesLostKeep, so the list
-// is bounded even when no worktree is lost again (an append also prunes).
-func pruneWorktreesLost(cfg *Config) error {
-	lock, err := lockFile(cfg, "worktrees-lost.lock", unix.LOCK_EX, cfg.lockTimeout(), "lost worktrees")
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	keep, dropped := readWorktreesLost(cfg, time.Now().UTC())
-	if !dropped {
-		return nil
-	}
-	return writeWorktreesLost(cfg, keep)
 }

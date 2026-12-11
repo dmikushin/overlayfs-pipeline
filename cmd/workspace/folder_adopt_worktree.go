@@ -2,10 +2,10 @@ package main
 
 // `folder adopt-worktree`: the client half of the migration of an old-mode
 // worktree (a FUSE mount the client made over the service's worktree layer
-// chain, worktree.py) into an agent folder (design/one-folder.md A6, C5, D1,
+// chain, the retired worktree client) into an agent folder (design/one-folder.md A6, C5, D1,
 // ruling F6). The service half is folder_adopt.go (`folder adopt`); this file
 // packages the two tars it takes and retires the old worktree once the
-// service reports the folder adopted. It replaces worktree.py's
+// service reports the folder adopted. It replaces the retired worktree client's
 // Client.adopt / adopt_locked / adopt_git_state / adopt_upper_tar /
 // settle_adopt / adopt_finish and keeps their on-disk contract, so either
 // client settles what the other left:
@@ -16,7 +16,7 @@ package main
 //	<uppers>/.adopted/NAME        the parked upper directory (never deleted here)
 //	<uppers>/.adopted/NAME.json   the marker {name, folder, parked, time}
 //
-// One deliberate difference: worktree.py detached the old mount BEFORE it
+// One deliberate difference: the retired worktree client detached the old mount BEFORE it
 // wrote the upper tar, so an interrupted adopt had to mount the old worktree
 // again (Client.recover: the fork's options, the service's trash and upper
 // caps, its lock file -- the worktree mode's surface). Here the old mount
@@ -70,7 +70,7 @@ var worktreeNameRule = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // adoptWorktreeCommand: `folder adopt-worktree [--project P] [--folder ID]
 // [--branch REF]... [--settle] PATH`. PATH is the old worktree's mount point.
 // --settle only ends an adopt an earlier run left (rolled back or finished),
-// as worktree.py's settle pass did; it starts none.
+// as the retired worktree client's settle pass did; it starts none.
 func adoptWorktreeCommand(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("folder adopt-worktree", flag.ContinueOnError)
 	project := flags.String("project", os.Getenv("OVERLAYFS_PIPELINE_PROJECT"), "project (default $OVERLAYFS_PIPELINE_PROJECT)")
@@ -150,7 +150,7 @@ func sweepAdoptTemps(w *adoptWorktree) {
 }
 
 // findAdoptWorktree resolves PATH to the worktree its client recorded: the
-// uppers are <dir of PATH>/.overlayfs-pipeline-wt-<uid>/<project> (worktree.py
+// uppers are <dir of PATH>/.overlayfs-pipeline-wt-<uid>/<project> (the retired worktree client
 // Client.uppers: the worktree root is the directory of every worktree path) or
 // $OVERLAYFS_PIPELINE_WT_UPPERS; the name is the upper whose meta.json records
 // PATH as its worktree.
@@ -205,7 +205,16 @@ func findAdoptWorktree(project, path string) (*adoptWorktree, error) {
 	if w.name != "" {
 		w.repo, _ = w.meta["repo"].(string)
 		if w.repo == "" {
-			return nil, fmt.Errorf("folder adopt-worktree: no meta.json of worktree %s records its repository (looked in %s and its parked upper)", w.name, w.upperDir())
+			// The predecessor tool (wt) recorded no repository in meta.json;
+			// the worktree's own .git pointer, kept in its upper, names it.
+			upper := w.upperDir()
+			var mk adoptMarker
+			if ok, _ := readJSONFile(w.marker(), &mk); ok && mk.Parked != "" {
+				upper = mk.Parked
+			}
+			if w.repo, err = repoOfGitPointer(filepath.Join(upper, "upper", ".git")); err != nil {
+				return nil, fmt.Errorf("folder adopt-worktree: no meta.json of worktree %s records its repository, and its .git pointer names none: %w", w.name, err)
+			}
 		}
 		return w, nil
 	}
@@ -220,8 +229,38 @@ func findAdoptWorktree(project, path string) (*adoptWorktree, error) {
 	return nil, usageError{fmt.Errorf("folder adopt-worktree: no upper in %s records the worktree %s", uppers, abs)}
 }
 
+// repoOfGitPointer: the repository a worktree's .git file ("gitdir: DIR")
+// belongs to. git keeps a linked worktree's admin directory at
+// <common>/worktrees/<id>, so the common directory is read from the path
+// itself: after an interrupted adopt the admin directory is already gone
+// (finishWorktreeAdopt removed it) while the repository is not. The
+// repository is the common directory's work tree (<repo>/.git), or the
+// common directory itself when it is bare.
+func repoOfGitPointer(pointer string) (string, error) {
+	data, err := os.ReadFile(pointer)
+	if err != nil {
+		return "", err
+	}
+	gitdir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: ")
+	if !ok || !filepath.IsAbs(gitdir) {
+		return "", fmt.Errorf("%s is not a \"gitdir: ABSOLUTE-PATH\" file", pointer)
+	}
+	gitdir = filepath.Clean(gitdir)
+	if filepath.Base(filepath.Dir(gitdir)) != "worktrees" {
+		return "", fmt.Errorf("%s names %s, not a linked worktree's <common>/worktrees/<id>", pointer, gitdir)
+	}
+	common := filepath.Dir(filepath.Dir(gitdir))
+	if st, err := os.Stat(common); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("%s names the repository %s, which is not there: %v", pointer, common, err)
+	}
+	if filepath.Base(common) == ".git" {
+		return filepath.Dir(common), nil
+	}
+	return common, nil
+}
+
 // worktreePathFromParked: the worktree a parked upper's meta.json names
-// (markers worktree.py wrote carry no worktree path).
+// (markers the retired worktree client wrote carry no worktree path).
 func worktreePathFromParked(parked string) string {
 	var meta map[string]any
 	readJSONFile(filepath.Join(parked, "meta.json"), &meta)
@@ -229,7 +268,7 @@ func worktreePathFromParked(parked string) string {
 	return s
 }
 
-// adoptFolderID: the default folder id of worktree NAME (worktree.py
+// adoptFolderID: the default folder id of worktree NAME (the retired worktree client
 // adopt_folder_id): lower case, every other character a '-'.
 func adoptFolderID(name string) (string, error) {
 	id := strings.Trim(regexp.MustCompile(`[^a-z0-9-]`).ReplaceAllString(strings.ToLower(name), "-"), "-")
@@ -243,7 +282,7 @@ func adoptFolderID(name string) (string, error) {
 }
 
 // lockWorktreeName takes <uppers>/.NAME.lock, the lock every state change of
-// the worktree holds in worktree.py (Client.name_lock): flock, and the lock
+// the worktree holds in the retired worktree client (Client.name_lock): flock, and the lock
 // counts only while its inode is the one at the path (the reaper unlinks a
 // free lock file).
 func lockWorktreeName(w *adoptWorktree, wait time.Duration) (*os.File, error) {
@@ -291,9 +330,6 @@ type adoptMarker struct {
 	// (between the tar and the detach). The folder does not have them; the
 	// parked upper does.
 	ChangedAfterSend []string `json:"changed_after_send,omitempty"`
-	// ServiceRegistration: how the service's record of the old worktree's
-	// layer chain ended (`wtchain -op unregister`).
-	ServiceRegistration string `json:"service_registration,omitempty"`
 }
 
 func readJSONFile(path string, v any) (bool, error) {
@@ -522,7 +558,7 @@ func adoptWorktreeLocked(ctx context.Context, w *adoptWorktree, id string, branc
 }
 
 // settleWorktreeAdopt ends an adopt a kill interrupted or one that failed,
-// from the service's answer (worktree.py settle_adopt): adopted (by this
+// from the service's answer (the retired worktree client settle_adopt): adopted (by this
 // worktree) -> the old worktree is retired; pending -> nothing yet; absent or
 // another folder -> the journal and the work directory go (the old worktree
 // was never detached). Returns "finished", "rolled back" or "pending: <why>".
@@ -552,10 +588,9 @@ func settleWorktreeAdopt(ctx context.Context, w *adoptWorktree, j *adoptJournal)
 }
 
 // finishWorktreeAdopt retires the old worktree of an adopted folder, each
-// step idempotent, the journal last (worktree.py adopt_finish): the mount is
+// step idempotent, the journal last (the retired worktree client adopt_finish): the mount is
 // detached, the git registration ends (the commits only it records are kept
-// as lost refs), the service's record of the chain ends, the upper is parked
-// under <uppers>/.adopted/NAME (never deleted) and the marker names the folder.
+// as lost refs), the upper is parked under <uppers>/.adopted/NAME (never deleted) and the marker names the folder.
 // SENT: the upper's fingerprint when its tar was made (nil after a kill).
 func finishWorktreeAdopt(ctx context.Context, w *adoptWorktree, id string, sent upperFingerprint) error {
 	switch fuseMountState(w.path) {
@@ -585,7 +620,7 @@ func finishWorktreeAdopt(ctx context.Context, w *adoptWorktree, id string, sent 
 		if err != nil {
 			return err
 		}
-		// One rename takes the registration away whole (worktree.py
+		// One rename takes the registration away whole (the retired worktree client
 		// unregister, R4); the directory is then deleted outside worktrees/.
 		aside := filepath.Join(common, "overlayfs-pipeline-unregistered")
 		if err := os.MkdirAll(aside, 0755); err != nil {
@@ -597,15 +632,6 @@ func finishWorktreeAdopt(ctx context.Context, w *adoptWorktree, id string, sent 
 		}
 		os.RemoveAll(dst)
 	}
-	registration := "ended"
-	if code, _, errb, err := serviceRequest(ctx, w.uppers, []string{"wtchain", "-project", w.project, "-op", "unregister", "-name", w.name}); err != nil || code != 0 {
-		// The service's record of the old chain: only the worktree mode's
-		// service side (worktree.py service) holds it. Without it the record
-		// stays until that mode's layers go; the folder does not depend on it.
-		registration = fmt.Sprintf("not ended: wtchain -op unregister: exit %d %v %s", code, err, tail(strings.TrimSpace(string(errb)), 300))
-		fmt.Fprintf(os.Stderr, "folder adopt-worktree: the service's record of %s's layer chain was %s\n", w.name, registration)
-	}
-	killPoint("worktree-adopt-unregistered")
 	if err := os.MkdirAll(w.adoptedRoot(), 0700); err != nil {
 		return err
 	}
@@ -627,7 +653,7 @@ func finishWorktreeAdopt(ctx context.Context, w *adoptWorktree, id string, sent 
 	}
 	if mark == nil {
 		if err := writeJSONAtomic(w.marker(), adoptMarker{Name: w.name, Folder: id, Parked: parked, Worktree: w.path,
-			Time: time.Now().Format("2006-01-02T15:04:05"), ChangedAfterSend: changed, ServiceRegistration: registration}); err != nil {
+			Time: time.Now().Format("2006-01-02T15:04:05"), ChangedAfterSend: changed}); err != nil {
 			return err
 		}
 	}
@@ -643,6 +669,12 @@ func finishWorktreeAdopt(ctx context.Context, w *adoptWorktree, id string, sent 
 		return err
 	}
 	if err := os.Remove(w.journal()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// The name's lock goes last: the name has no upper and no journal any
+	// more, and a waiter that locked the unlinked inode sees it replaced
+	// (lockWorktreeName checks the inode) and takes a fresh one.
+	if err := os.Remove(filepath.Join(w.uppers, "."+w.name+".lock")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -699,8 +731,8 @@ func worktreeAdminDir(w *adoptWorktree) (string, error) {
 // keepWorktreeCommits: before the registration ADMIN goes, every commit it
 // alone records (its HEAD, its per-worktree refs, the commits of its reflogs)
 // that no ref of the repository reaches gets
-// refs/overlayfs-pipeline/lost/<name>/<oid12> (worktree.py keep_unsaved_head,
-// R3). worktree.py measured "reaches" against the canonical repository's
+// refs/overlayfs-pipeline/lost/<name>/<oid12> (the retired worktree client keep_unsaved_head,
+// R3). the retired worktree client measured "reaches" against the canonical repository's
 // durable refs, which only the worktree mode's service names; here it is
 // every ref of the user's repository, which keeps at least as much.
 func keepWorktreeCommits(w *adoptWorktree, admin string) error {
@@ -787,7 +819,7 @@ var adoptGitIdentity = []string{"GIT_AUTHOR_NAME=overlayfs-pipeline", "GIT_AUTHO
 // W, the stash entries and the branches, without what the old base B has: the
 // service's repository has B, since the old worktree's layer chain was made
 // from it) and modules/<n>.pack (each initialized submodule's HEAD).
-// worktree.py excluded the published line's tip instead, fetched from the
+// the retired worktree client excluded the published line's tip instead, fetched from the
 // worktree mode's service; B is a commit of that line, so the pack is the
 // same or larger, never missing an object.
 func writeAdoptGitState(w *adoptWorktree, admin string, branches []string, work string) (*adoptWorktreeState, error) {
@@ -963,7 +995,7 @@ func addFileToTar(tw *tar.Writer, path, name string) error {
 
 // ---------------------------------------------------------------- the upper
 
-// writeUpperTar writes the raw upper UPPER as a PAX tar at DST (worktree.py
+// writeUpperTar writes the raw upper UPPER as a PAX tar at DST (the retired worktree client
 // adopt_upper_tar; read by extractUpperTar): entries as they are (no link
 // followed), whiteouts as 0/0 character devices, hard links as links, opaque
 // directories with their opaque xattr. A socket refuses.
@@ -1069,7 +1101,7 @@ func xattrNames(path string) ([]string, error) {
 
 // upperFingerprint: every entry of an upper with what any write changes
 // (mode, size, mtime, ctime, device, xattrs); equal fingerprints mean the
-// upper was not written in between (worktree.py Client.fingerprint).
+// upper was not written in between (the retired worktree client Client.fingerprint).
 type upperFingerprint map[string]string
 
 func fingerprintUpper(upper string) (upperFingerprint, error) {
@@ -1120,7 +1152,7 @@ func (f upperFingerprint) changed(now upperFingerprint) []string {
 // ---------------------------------------------------------------- the mount
 
 // fuseMountState: "mounted", "stale" (its FUSE daemon is gone) or "absent"
-// (worktree.py Client.mount_state).
+// (the retired worktree client Client.mount_state).
 func fuseMountState(path string) string {
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	listed := false
@@ -1295,7 +1327,7 @@ func forkBusy(lockfile string) bool {
 // detachWorktreeMount unmounts WT (never lazily: a user that came after the
 // holder check keeps its mount, EBUSY retried 20 x 50 ms for the detached git
 // maintenance child of a commit) and waits for its FUSE daemon to exit (a fuse
-// daemon unmounts its mountpoint by path when it exits) -- worktree.py
+// daemon unmounts its mountpoint by path when it exits) -- the retired worktree client
 // unmount_retrying and detach_and_wait.
 func detachWorktreeMount(wt string) error {
 	daemon, _ := fuseDaemonOf(wt)
@@ -1331,4 +1363,28 @@ func detachWorktreeMount(wt string) error {
 		}
 	}
 	return nil
+}
+
+// fuseOverlayfsArgs returns the mountpoint and lowerdir (top first) of a
+// fuse-overlayfs command line, or "" when it is not one.
+func fuseOverlayfsArgs(cmdline []byte) (string, []string) {
+	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
+	if len(args) < 2 || !strings.HasPrefix(filepath.Base(args[0]), "fuse-overlayfs") {
+		return "", nil
+	}
+	var lowers []string
+	mp := ""
+	for i := 1; i < len(args); i++ {
+		if args[i] == "-o" && i+1 < len(args) {
+			i++
+			for _, opt := range strings.Split(args[i], ",") {
+				if v, ok := strings.CutPrefix(opt, "lowerdir="); ok {
+					lowers = strings.Split(v, ":")
+				}
+			}
+		} else if !strings.HasPrefix(args[i], "-") {
+			mp = args[i]
+		}
+	}
+	return mp, lowers
 }

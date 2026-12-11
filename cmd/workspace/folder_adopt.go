@@ -1,10 +1,10 @@
 package main
 
-// `folder adopt`: the migration of a worktree of the old mode (worktree.py)
+// `folder adopt`: the migration of a worktree of the old mode (the retired worktree client)
 // into an agent folder (design/one-folder.md A6, C5, D1, ruling F6).
 //
 // The service cannot read the client's upper (0700, the client's uid) and the
-// client refuses any other mode (worktree.py ensure_uppers), so the client
+// client refuses any other mode (the retired worktree client ensure_uppers), so the client
 // SENDS its state; nothing is read in place:
 //
 //	descriptor 3  the git state: a tar of state.json (HEAD, branch, index and
@@ -19,7 +19,7 @@ package main
 // the journal goes, the create is undone (by the adopt itself or by
 // folderRecover in the next recovery pass), so the service ends with either
 // no folder or a fully adopted one. The client keeps its old worktree intact
-// until `folder adopt-state` reports the folder adopted (worktree.py
+// until `folder adopt-state` reports the folder adopted (the retired worktree client
 // Client.adopt / settle_adopt).
 //
 // The folder's lowers are the snapshots up to the nearest first-parent
@@ -106,14 +106,14 @@ func (r *folderRecord) adoptDir() string { return filepath.Join(r.Store, "adopt"
 // ---------------------------------------------------------------- client
 
 // folderAdoptClient: `folder adopt --project P --name ID --state FILE --upper
-// FILE [--json]` (run by worktree.py's adopt, which prepares both files) and
+// FILE [--json]` (run by `folder adopt-worktree`, which prepares both files) and
 // `folder adopt-state ID`.
 func folderAdoptClient(ctx context.Context, op string, args []string) error {
 	flags := flag.NewFlagSet("folder "+op, flag.ContinueOnError)
 	project := flags.String("project", "", "project name")
 	name := flags.String("name", "", "folder id")
-	state := flags.String("state", "", "the git state tar (worktree.py adopt writes it)")
-	upper := flags.String("upper", "", "the old upper as a tar (worktree.py adopt writes it)")
+	state := flags.String("state", "", "the git state tar (folder adopt-worktree writes it)")
+	upper := flags.String("upper", "", "the old upper as a tar (folder adopt-worktree writes it)")
 	asJSON := flags.Bool("json", false, "print one JSON object")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err}
@@ -125,7 +125,7 @@ func folderAdoptClient(ctx context.Context, op string, args []string) error {
 		return relay(ctx, []string{"folder", "-op", "adopt-state", "-id", flags.Arg(0)})
 	}
 	if *project == "" || *name == "" || *state == "" || *upper == "" || flags.NArg() != 0 {
-		return usageError{errors.New("folder adopt --project P --name ID --state FILE --upper FILE [--json] (worktree.py: `worktree adopt NAME`)")}
+		return usageError{errors.New("folder adopt --project P --name ID --state FILE --upper FILE [--json] (the client runs it: `folder adopt-worktree PATH`)")}
 	}
 	sf, err := os.Open(*state)
 	if err != nil {

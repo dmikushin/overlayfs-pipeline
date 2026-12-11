@@ -41,6 +41,11 @@
 # derivation (check_inv.py in the slice directory).
 # Slice adoptgo (~/scratch/overlayfs-pipeline/adoptgo/REPORT.md, unsigned) added the seven rows of
 # folder_adopt_worktree.go (the Go client of `folder adopt`, `folder adopt-worktree`); 208 rows.
+# Slice wtdel (~/scratch/overlayfs-pipeline/wtdel/REPORT.md, unsigned) removed the 99 rows of functions deleted with
+# worktree mode: 93 of worktree.py (the file is gone), worktree.go:{wtchain,runMaintenanceStep,writeMountScan,
+# recordDiscarded} (the file is gone), reaper.go:watchRegistrations and storeloss.go:writeWorktreesLost (deleted with
+# the registration watch and the lost-worktree list). 109 rows, one per derived function, KINDS equal to the
+# derivation (~/scratch/overlayfs-pipeline/wtdel/check_inventory.py: stale=0 missing=0 kinds=0).
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 #
@@ -141,7 +146,6 @@ publication.go:countAdmission	overwrite	idempotent:journal.go:sweepAtomicTemps
 publication.go:publishHead	overwrite	idempotent:journal.go:sweepAtomicTemps
 publication.go:runBuild	unlink	journal
 reaper.go:reap	gc,unlink	idempotent:reaper.go:reap (periodic)
-reaper.go:watchRegistrations	overwrite,rename	idempotent:reaper.go:watchRegistrations (fixed-name temp rewritten every pass)
 reserve.go:writeReserved	overwrite,rename,unlink	journal
 spaceloop.go:publish	overwrite	idempotent:journal.go:sweepAtomicTemps
 spaceloop.go:trimCache	unlink	idempotent:spaceloop.go:trimCache (periodic reclaim)
@@ -154,101 +158,3 @@ storeloss.go:recoverStore	overwrite,unlink	journal
 storeloss.go:resetBoot	overwrite,unlink	journal
 storeloss.go:showRuntime	overwrite	idempotent:journal.go:sweepAtomicTemps
 storeloss.go:writeStoreID	overwrite,unlink	journal
-storeloss.go:writeWorktreesLost	overwrite	idempotent:journal.go:sweepAtomicTemps (writeAtomic temporary in state/; the list is rewritten whole by the next recordWorktreeLost or pruneWorktreesLost)
-worktree.go:recordDiscarded	overwrite	idempotent:journal.go:sweepAtomicTemps
-worktree.go:runMaintenanceStep	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
-worktree.go:writeMountScan	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
-worktree.go:wtchain	unlink	idempotent:journal.go:sweepAtomicTemps (.mount-scan-*)
-worktree.py:Chain.add_layer	overwrite,rename,rmtree	journal
-worktree.py:Chain.build_layer	rmtree	journal
-worktree.py:Chain.drop_lockfile	unlink	idempotent:worktree.py:Chain.op_unregister (rerun whole by the journaled client operation that called it, settled by every pass; a rerun now removes a .busy left without .alive; tests/r4_none_unit.py test_drop_lockfile, r4_none_drop_lockfile_rerun, both fail on afdf608)
-worktree.py:Chain.drop_trash_bytes	unlink	idempotent:worktree.py:Chain.sweep_trash_bytes (removal of one trash-bytes entry of an unregistered name, FileNotFoundError ignored; a kill before it leaves the entry, which every gc -apply round sweeps)
-worktree.py:Chain.op_dedup	rename	journal
-worktree.py:Chain.op_finished	unlink	idempotent:worktree.py:Chain.op_recover
-worktree.py:Chain.op_gc	rmtree,unlink	journal
-worktree.py:Chain.op_gitstate	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.op_recover	unlink	idempotent:worktree.py:Chain.op_recover (first step of every maintenance round)
-worktree.py:Chain.op_release	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.op_seen	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.op_started	overwrite	journal
-worktree.py:Chain.op_switch	overwrite	journal
-worktree.py:Chain.op_trashbytes	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.op_unregister	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.op_verify	unlink	idempotent:worktree.py:Chain.pinned
-worktree.py:Chain.pinned	unlink	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.private_repo	rename,rmtree	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.register	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.save_chain	overwrite	journal
-worktree.py:Chain.save_inuse	overwrite	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.store_object	rename	journal
-worktree.py:Chain.sweep_relink	unlink	idempotent:worktree.py:Chain.op_gc
-worktree.py:Chain.sweep_trash_bytes	unlink	idempotent:worktree.py:Chain.op_gc (a sweep of entries of names no longer registered, rerun at every gc -apply round under the chain lock)
-worktree.py:Client.adopt_finish	overwrite,rename,rmtree,unlink,unregister	journal
-worktree.py:Client.adopt_locked	overwrite,rmtree	journal
-worktree.py:Client.apply_shadow	unlink	journal
-worktree.py:Client.clear_lost_registration	unregister	idempotent:worktree.py:Client.create (what a kill leaves, a registration or registry entry without upper, is the state it is called to clear; the rerun of create NAME clears it and keeps the lost commits; r4_none_unregister_killed at unregister-aside and lost-registration-cleared)
-worktree.py:Client.commit	overwrite,rename	journal
-worktree.py:Client.confirm	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.create	overwrite,rename,unlink	journal
-worktree.py:Client.discard_finish	overwrite,rename,unlink,unregister	journal
-worktree.py:Client.discard_orphan_locked	overwrite,rmtree,unlink	journal
-worktree.py:Client.discard_park	overwrite	journal
-worktree.py:Client.drop_import_staging	rmtree	idempotent:worktree.py:Client.sweep_uppers (sweep_import_leftovers reruns it every reaper and watcher pass while uppers/<name>.import exists and import_needed is false; a kill mid-rmtree leaves a partial .import that the next pass removes)
-worktree.py:Client.drop_shadow_staging	rmtree	idempotent:worktree.py:Client.sweep_shadow_staging (slice lists3: removes <name>.snap and <name>.tmp-* of a removed name; a kill before or during it leaves staging of a name without a worktree, which every settle sweeps under the name lock)
-worktree.py:Client.drop_trash_entry	rename,rmtree	journal
-worktree.py:Client.empty_trash	unlink	idempotent:worktree.py:Client.expire_trash (slice lists3: trash.refused is removed BEFORE the entries, so a kill at any point leaves no stale record, only whole trash entries (each drop_trash_entry is journaled at trash-expiring) that expiry removes as they age; a trash still full is recorded again by the mount's next refusal via Client.forward_evictions)
-worktree.py:Client.expire_adopted	rmtree,unlink	idempotent:worktree.py:Client.expire_adopted (full reaper; the marker goes last, so a kill midway leaves it and the next pass finishes; review_adopted_expiry)
-worktree.py:Client.expire_discarded	rmtree	idempotent:worktree.py:Client.expire_discarded (full reaper)
-worktree.py:Client.finish_remove	rmtree,unlink,unregister	journal
-worktree.py:Client.forward_evictions	overwrite,unlink	idempotent:worktree.py:Client.forward_evictions (watcher; a kill forwards twice, no loss; trash.refused is write_json, its temporary swept by Client.sweep_uppers)
-worktree.py:Client.frozen_unfinished_work	unlink	journal
-worktree.py:Client.fuse_selftest	rename,rmtree,unlink	journal
-worktree.py:Client.import_txn	overwrite,rmtree,unlink	journal
-worktree.py:Client.keep_old_lower	rename,rmtree	idempotent:worktree.py:Client.recover_import (expose -> commit reruns it after phase mounted; it removes its own old-lower.tmp first, the rename is last; tests/r4_none_unit.py test_keep_old_lower)
-worktree.py:Client.mount_legacy	overwrite,rename	idempotent:worktree.py:Client.recover_import (recover_unimport/rollback rerun it; a rerun after a kill between the copy's rename and its .complete marker now writes the marker; tests/r4_none_unit.py test_mount_legacy, fails on afdf608)
-worktree.py:Client.move_stray	overwrite,rename,rmtree,unlink	idempotent:worktree.py:Client.settle_stray
-worktree.py:Client.new_upper_changed	unlink	idempotent:worktree.py:Client.recover_unimport (unimport_finish reruns it; it detaches a .frozen mount a killed run left before mounting; r4_none_import_kills at unimport-frozen-mounted, fails without the detach)
-worktree.py:Client.park_unrecoverable_uppers	rename,unregister	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass; killed after unregister and before the rename, the next pass finds the same unrecoverable upper and parks it; the rename is atomic)
-worktree.py:Client.phase	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.rechain	overwrite,unlink	journal
-worktree.py:Client.reclaim	overwrite,rmtree	journal
-worktree.py:Client.record_client	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.recover	overwrite,unregister	journal
-worktree.py:Client.remove_frozen	overwrite,rename,rmtree,unlink,unregister	journal
-worktree.py:Client.remove_locked	overwrite,unlink,unregister	journal
-worktree.py:Client.report_lost_once	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.restore_from_engine_refs	overwrite,rename,unlink	journal
-worktree.py:Client.restore_from_shadow	overwrite,unlink	journal
-worktree.py:Client.restore_one	overwrite,rename,rmtree,unlink,unregister	journal
-worktree.py:Client.rollback	rmtree,unlink,unregister	journal
-worktree.py:Client.settle_adopt	rmtree,unlink	idempotent:worktree.py:Client.settle (runs it again while the adopting journal exists; the journal goes last; tests/r4_none_unit.py test_settle_adopt, killed in its rmtree and before the journal removal)
-worktree.py:Client.settle_rechain	overwrite,unlink	journal
-worktree.py:Client.settle_remove	unlink	journal
-worktree.py:Client.settle_restore	unlink	idempotent:worktree.py:Client.settle (drops or finishes the restoring record; a kill before its unlink is settled again; r4_none_restore_kill_points)
-worktree.py:Client.settle_stray	rename,rmtree,unlink	idempotent:worktree.py:Client.settle_name
-worktree.py:Client.settle_undelete	unlink	idempotent:worktree.py:Client.settle_name
-worktree.py:Client.stage_and_verify	unlink	idempotent:worktree.py:Client.recover_import (rollback detaches and removes .verify; r4_none_import_kills at import-verify-mounted)
-worktree.py:Client.sweep_import_leftovers	rmtree	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass; a .stray-/.unimported- aside past discard_hours is removed again by the next pass if a kill left it partial)
-worktree.py:Client.sweep_selftests	rmtree	idempotent:worktree.py:Client.sweep_selftests (every reaper and watcher pass)
-worktree.py:Client.sweep_unregistered	rmtree	idempotent:worktree.py:Client.settle (a sweep of admin dirs already unregistered; rerun every pass)
-worktree.py:Client.sweep_uppers	unlink	idempotent:worktree.py:Client.sweep_uppers (every reaper and watcher pass)
-worktree.py:Client.sync_engine_refs	overwrite,unlink	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.take_shadow	overwrite,rename,rmtree	idempotent:worktree.py:Client.take_shadow (rerun by `shadow --all` on the shadow timer and by remove, both under the name lock: it removes <name>.tmp-XXXXXXXX left by a killed run; a killed rmtree of the old .snap is redone; r4_none_shadow_killed, fails without the sweep)
-worktree.py:Client.undelete	overwrite,unlink	journal
-worktree.py:Client.undelete_discarded	overwrite,rename,unlink	journal
-worktree.py:Client.undelete_forward	rmtree,unlink	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)
-worktree.py:Client.undelete_point	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Client.undelete_rollback	rename,unlink,unregister	idempotent:worktree.py:Client.restore_undeleting (every reaper and watcher pass)
-worktree.py:Client.undo_create	rmtree,unlink,unregister	journal
-worktree.py:Client.unimport_finish	overwrite,rename,unregister	journal
-worktree.py:Client.unregister	rename,rmtree	idempotent:worktree.py:Client.sweep_unregistered (the admin dir goes in one rename to <common>/overlayfs-pipeline-unregistered, then rmtree; settle sweeps what a kill leaves; a rerun finds no registration; r4_none_unregister_killed)
-worktree.py:Client.unregister_lost	unregister	idempotent:worktree.py:Client.unregister_lost (full reaper)
-worktree.py:Client.write_layer	rename	idempotent:worktree.py:Client.recover_import (a kill in phase preparing is rolled back; the reimport removes the staging dir with layer.tar.tmp, and its rerun truncates the .tmp; r4_none_import_kills at layer-tmp-written)
-worktree.py:Client.write_meta	overwrite	idempotent:worktree.py:Client.sweep_uppers
-worktree.py:Reserve.write	rename	idempotent:worktree.py:Chain.op_gc
-worktree.py:cap_log	rename	idempotent:worktree.py:Client.sweep_uppers (stale_temps removes the fuse.log.1.tmp-<pid> a kill leaves; cap_log reruns every watcher pass)
-worktree.py:client_main	overwrite	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)
-worktree.py:drop_dead_temps	unlink	idempotent:worktree.py:drop_dead_temps (removes only temporaries of dead pids; a rerun is a no-op)
-worktree.py:rotate_log	rename	idempotent:worktree.py:rotate_log (atomic replace; rerun at the next audit line)
-worktree.py:write_json	rename,unlink	idempotent:worktree.py:Chain.op_gc (service), worktree.py:Client.sweep_uppers (client)
-worktree.py:write_json_text	rename	idempotent:worktree.py:write_json_text (the next write of the unit, a rerun of `worktree reaper install`, removes <path>.tmp-<pid> of dead pids; tests/r4_none_unit.py test_write_json_text)

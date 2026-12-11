@@ -52,7 +52,7 @@ const (
 // before anything runs. Operator-only (sudo -u the service user, with
 // -config): serve, init, run, pin, restore, remove, archive, pause,
 // resume, root NAME SNAPSHOT and sweep -apply/-everything.
-var clientCommands = []string{"up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "wtchain", "folder"}
+var clientCommands = []string{"up", "down", "ps", "config", "logs", "explain", "project", "status", "list", "head", "sweep", "folder"}
 
 var (
 	oidPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
@@ -127,11 +127,6 @@ var requestSchemas = map[string]requestSchema{
 		"pid": regexp.MustCompile(`^[1-9][0-9]{0,9}$`), "label": regexp.MustCompile(`^[A-Za-z0-9._:@/-]{1,128}$`)}, needs: []string{"op"}, extra: []int{0, 1, 2},
 		requires: map[string][]string{"upper-fd": {"objects-fd"}},
 		fdFlags: []string{"objects-fd", "upper-fd"}, positional: folderPaths},
-	// wtchain: the service side of worktree mode (worktree.go). gc and
-	// compact through the socket are plans only; -apply is the operator's.
-	"wtchain": {values: map[string]*regexp.Regexp{"project": projectName, "op": wtchainClientOps, "base": oidPattern,
-		"name": worktreeName, "chain": chainID, "event": clientEvent, "bytes": regexp.MustCompile(`^[0-9]{1,20}$`),
-		"entry": eventEntry, "uppers": uppersPath, "names": seenNames, "failed": seenFailure, "at": regexp.MustCompile(`^[0-9]{1,12}$`)}, bools: []string{"legacy-name"}, check: checkWtchainRequest, needs: []string{"project", "op"}},
 }
 
 // checkRequest validates a client request against its schema.
@@ -836,12 +831,8 @@ func startMaintenance(ctx context.Context, cfg *Config, self string) {
 	startGate.Lock()
 	startGate.reap = reap
 	startGate.Unlock()
-	// Worktree chains catch up with the published line (the same
-	// maintenance, every reap interval).
-	startWorktreeMaintenance(ctx, cfg, self)
 	// S5: folders' shadows, lost-store restore, reaper and ledger charges.
 	defer startFolderPass(ctx, cfg, self)
-	startRegistrationWatch(ctx, cfg)
 	// B1-B4: the sampler, the reservation ledger and reclaim until HIGH.
 	theLedger = startSpaceLoop(ctx, cfg, self, theCgroups)
 	// Journals of destructive actions killed midway (R4) and writeAtomic
@@ -1241,37 +1232,15 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 			defer releaseTakeOver(name)
 		}
 	}
-	// A client's report of its worktree's trash and upper bytes (it alone can
-	// read its upper) goes into the ledger, shown by status.
+	// The request's flags: admission, post-reply actions.
 	flags := parseFlags(req.Argv[1:])
-	worktreeKey := fmt.Sprintf("%d/%s", cred.Uid, flags["name"])
-	if req.Argv[0] == "wtchain" && flags["op"] == "event" && theLedger != nil {
-		if n, err := strconv.ParseUint(flags["bytes"], 10, 64); err == nil {
-			var err error
-			switch flags["event"] {
-			case "trash-bytes":
-				err = theLedger.noteTrash(flags["project"], worktreeKey, n)
-			case "upper-bytes":
-				err = theLedger.noteUpper(flags["project"], worktreeKey, n)
-			}
-			if err != nil {
-				log.Warn("client report refused", "argv", req.Argv, "error", err)
-				reply(controlReply{Exit: exitUsage, Error: err.Error()})
-				return
-			}
-		}
-	}
-	// B3: worktree and folder creates are admitted against the ledger and
-	// stay booked until they are unregistered or released.
+	// B3: folder creates are admitted against the ledger and stay booked
+	// until they are released.
 	kind := admissionKind(req.Argv)
 	var job *spaceJob
 	if kind != "" && theLedger != nil {
 		var err error
-		key := worktreeKey
-		if kind == "folder" {
-			key = flags["id"]
-		}
-		job, err = theLedger.admit(ctx, kind, flags["project"], key)
+		job, err = theLedger.admit(ctx, kind, flags["project"], flags["id"])
 		if err != nil {
 			log.Warn("client request refused: space", "argv", req.Argv, "error", err)
 			reply(controlReply{Exit: exitTempfail, Error: err.Error()})
@@ -1385,11 +1354,8 @@ func runRequest(ctx context.Context, cfg *Config, self string, conn *net.UnixCon
 	// The records this request produced (started/finished, the argv ref)
 	// must be on disk before a reader can observe the reply's effect:
 	// flush before the post-reply actions whose side effects are observable
-	// (dropWorktree writes the ledger).
+	// (dropFolder writes the ledger).
 	flushAudit()
-	if req.Argv[0] == "wtchain" && flags["op"] == "unregister" && code == 0 && theLedger != nil {
-		theLedger.dropWorktree(flags["project"], worktreeKey)
-	}
 	if req.Argv[0] == "folder" && flags["op"] == "release" && code == 0 && theLedger != nil {
 		theLedger.dropFolder(flags["id"])
 	}

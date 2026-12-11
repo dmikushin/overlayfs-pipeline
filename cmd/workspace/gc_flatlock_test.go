@@ -58,15 +58,13 @@ func TestPruneFlatLocks(t *testing.T) {
 	}
 }
 
-// B6 (slice r4-chain): sweepAtomicTemps removes a stale .mount-scan-*.json
-// beside the layer stores and stale writeAtomic temporaries in state/restore
-// and state/discarded; fresh ones (a live writer) stay.
+// B6 (slice r4-chain): sweepAtomicTemps removes a stale writeAtomic
+// temporary in state/restore; a fresh one (a live writer) stays.
 func TestSweepAtomicTempsR4Chain(t *testing.T) {
-	cfg := &Config{State: t.TempDir(), WorktreeLayers: t.TempDir()}
+	cfg := &Config{State: t.TempDir()}
 	old := time.Now().Add(-2 * time.Hour)
-	stale := []string{filepath.Join(cfg.WorktreeLayers, ".mount-scan-wp-123.json"),
-		filepath.Join(cfg.State, "restore", ".wp.json-456"), filepath.Join(discardedDir(cfg), ".wp-1000-789")}
-	fresh := filepath.Join(cfg.WorktreeLayers, ".mount-scan-wp-124.json")
+	stale := []string{filepath.Join(cfg.State, "restore", ".wp.json-456")}
+	fresh := filepath.Join(cfg.State, "restore", ".wp.json-457")
 	for _, p := range append(stale, fresh) {
 		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 			t.Fatal(err)

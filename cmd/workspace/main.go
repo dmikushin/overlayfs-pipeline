@@ -70,14 +70,12 @@ Projects (declared by overlayfs-pipeline.yml in the project's repository):
   logs      audit records about a project: logs [-project P] (the last 200); logs [-full-argv] REQUEST (every record and the transcript of one request)
   explain   what happened to a request: explain [-full-argv] REQUEST|COMMIT (who, when, phase, outcome, cause, snapshot)
   project   print the project's canonical repository and published ref: project -project P
-  worktree  worktree mode, as the caller: worktree create NAME [--base OID] | remove NAME [--discard] | ls | status [NAME] | verify | recover [NAME] | import PATH|--all [--dry-run] [--jobs N]
-  wtchain   the service side of worktree mode: wtchain -project P -op OP [-base OID] [-name N] [-chain ID]
   folder    agent folders: folder create --project P [--name N] [--base REV] | release ID | ls | status ID |
             rechain ID [--base REV] | lease ID | unlease ID | adopt | adopt-state  [--json]
   agent     inside a folder's sandbox: one request to the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT): agent OP ...
 
 Without -config and $BUILD_SNAPSHOTTER_CONFIG, up, down, ps, config, logs,
-explain, project, status, list, head, sweep (plan only), wtchain and folder
+explain, project, status, list, head, sweep (plan only) and folder
 are sent to the daemon at $BUILD_SNAPSHOTTER_CONTROL (default
 /run/overlayfs-pipeline/control.sock). Everything else is for operators, run
 as the service user with -config.
@@ -185,8 +183,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return folderUnitCommand(command, args)
 	case "journal-points":
 		return printJournalPoints(os.Stdout)
-	case "worktree":
-		return worktreeClient(args)
 	case "mount-worker":
 		return mounted(ctx, args)
 	case "mount-worker-wait":
@@ -218,33 +214,19 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	configPath := configFlag(flags)
 	var generation, commit, reason, output, input, expect string
-	var apply, everything, usageFlag, asJSON, setHead, purge, fullArgv, legacyName bool
+	var apply, everything, usageFlag, asJSON, setHead, purge, fullArgv bool
 	var protect stringList
-	var projectFlag, tip, wtOp, wtBase, wtName, wtChain, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt string
+	var projectFlag, tip string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
 	switch command {
 	case "daemon", "check-state":
 	case "explain":
 		flags.BoolVar(&fullArgv, "full-argv", false, "print the requests' full command lines (audited); default: command, project and argument count")
-	case "project", "generation", "down", "config", "logs", "wtchain", "restore-runtime":
+	case "project", "generation", "down", "config", "logs", "restore-runtime":
 		flags.StringVar(&projectFlag, "project", "", "project name")
 		switch command {
 		case "logs":
 			flags.BoolVar(&fullArgv, "full-argv", false, "logs REQUEST: keep the full command lines in the records (audited)")
-		case "wtchain":
-			flags.StringVar(&wtOp, "op", "", "operation: info ensure register unregister list gc verify extend compact")
-			flags.StringVar(&wtBase, "base", "", "commit of the canonical repository")
-			flags.StringVar(&wtName, "name", "", "worktree name")
-			flags.StringVar(&wtChain, "chain", "", "chain id")
-			flags.StringVar(&wtEvent, "event", "", "op event: the client event to record (trash-evicted)")
-			flags.StringVar(&wtBytes, "bytes", "", "op event: bytes; op seen: the worktree's trash bytes")
-			flags.StringVar(&wtEntry, "entry", "", "op event: the trash entry")
-			flags.StringVar(&wtUppers, "uppers", "", "op ensure with -name: the caller's uppers directory (its reaper pass reports it with op seen); op seen: the directory the pass covered")
-			flags.StringVar(&wtNames, "names", "", "op seen: comma-separated worktree names the reaper pass found in -uppers")
-			flags.StringVar(&wtFailed, "failed", "", "op seen: why the reaper pass failed (nothing is marked seen)")
-			flags.StringVar(&wtAt, "at", "", "op gitread: the engine-copy entry (default: the newest)")
-			flags.BoolVar(&apply, "apply", false, "gc/compact: perform it (operator); without it only the plan is printed")
-			flags.BoolVar(&legacyName, "legacy-name", false, "op unregister: accept a name an older client created that the name rules now refuse (audited)")
 		case "down":
 			flags.BoolVar(&purge, "purge", false, "also delete the canonical repository and the stored file (operator only)")
 		}
@@ -376,8 +358,6 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		return printCheckState(cfg)
 	case "generation":
 		return printGeneration(ctx, cfg, projectFlag)
-	case "wtchain":
-		return wtchain(cfg, projectFlag, wtOp, wtBase, wtName, wtChain, apply, legacyName, wtEvent, wtBytes, wtEntry, wtUppers, wtNames, wtFailed, wtAt)
 	case "project":
 		return projectCommand(cfg, projectFlag)
 	case "up":

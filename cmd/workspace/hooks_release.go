@@ -16,7 +16,7 @@ func testHookFile(*Config, string) string { return "" }
 
 // scrubEnv removes every variable whose name contains _TEST_ from env, so
 // no test hook of a script the daemon or the worktree client runs
-// (worktree.py's WTP_TEST_*, WT_TEST_*, OVERLAYFS_PIPELINE_TEST_*) is
+// (the retired worktree client's WTP_TEST_*, WT_TEST_*, OVERLAYFS_PIPELINE_TEST_*) is
 // reachable through the environment of a release.
 func scrubEnv(env []string) []string {
 	out := env[:0:0]

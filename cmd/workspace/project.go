@@ -56,65 +56,12 @@ type projectFile struct {
 	// Path: where the project tree appears in its folders (absolute, under
 	// config project_paths). The service only supplies workspaces there;
 	// verification and publication belong to ordinary Git remotes and hooks.
-	Path     string        `yaml:"path"`
-	Worktree *worktreeSpec `yaml:"worktree"`
+	Path string `yaml:"path"`
 	// Folder bounds the project's agent folders (folder.go).
 	Folder *folderSpec `yaml:"folder"`
 	// Restart is the restart policy (as compose's restart:): unless-stopped
 	// (default) or no; see storeloss.go.
 	Restart string `yaml:"restart"`
-}
-
-// defaultIdleReapHours: a worktree whose upper did not change for a day is
-// past an agent's working session (sessions end within hours; a day also
-// spans a night's pause), and R3 still keeps any with unsaved work. With
-// ~150 agents the alternative, 0, leaves every abandoned worktree pinning
-// its layers until someone deletes it by hand (redteam finding 9).
-const defaultIdleReapHours = 24.0
-
-func (w *worktreeSpec) idleReapHours() float64 {
-	if w.IdleReapHours == nil {
-		return defaultIdleReapHours
-	}
-	return *w.IdleReapHours
-}
-
-// worktreeSpec declares worktree mode: development trees mounted by clients
-// (fuse-overlayfs, as themselves) over the service's source-layer chain.
-type worktreeSpec struct {
-	Root  string `yaml:"root"`  // where mountpoints are created; under config project_paths
-	Name  string `yaml:"name"`  // mountpoint name pattern, exactly one {name}, no "/"
-	Quota string `yaml:"quota"` // optional: bytes of the project's lower layers
-	// IdleReapHours: a worktree nobody holds whose upper did not change for
-	// that long and that holds no unsaved work (R3) is removed by its owner's
-	// reaper timer (deploy/provision.sh); absent: defaultIdleReapHours; 0: never.
-	IdleReapHours *float64 `yaml:"idle_reap_hours"`
-	// DurableRefs: refs of the canonical repository (besides the published
-	// one) whose history counts as saved: an idle worktree whose HEAD is
-	// contained in one may be reaped (R3).
-	DurableRefs []string `yaml:"durable_refs"`
-	// TrashHours: how long files removed from a worktree's upper through its
-	// mount stay restorable (`worktree undelete`); 0: the default, 24.
-	TrashHours float64 `yaml:"trash_hours"`
-	// TrashMaxBytes bounds each worktree's trash (oldest evicted first);
-	// "" : 1 GiB.
-	TrashMaxBytes string `yaml:"trash_max_bytes"`
-	// ShadowMaxBytes caps the project's private repository of engine state
-	// (oldest states dropped first, audited); "" : 8 GiB.
-	ShadowMaxBytes string `yaml:"shadow_max_bytes"`
-	// DiscardHours: how long `worktree remove --discard` keeps the upper and
-	// its trash parked under <uppers>/.discarded (`worktree undelete NAME
-	// --discarded`); unset: 24; 0: kept until removed by hand.
-	DiscardHours *float64 `yaml:"discard_hours"`
-	// ShadowWorktreeMaxBytes caps one worktree's shadow (R8: its changes and
-	// index in the private repository), "" : 256 MiB; a larger shadow is
-	// refused whole, never truncated.
-	ShadowWorktreeMaxBytes string `yaml:"shadow_worktree_max_bytes"`
-	// MaxUpperBytes bounds each worktree's private upper (the trash has its
-	// own bound, trash_max_bytes): a write through the mount that would grow
-	// it beyond this fails with ENOSPC (the fork's max_upper_bytes).
-	// "": the client's default, 2 GiB; "0": no limit.
-	MaxUpperBytes string `yaml:"max_upper_bytes"`
 }
 
 // folderSpec: a folder's upper cap (the fork's max_upper_bytes, the trash
@@ -146,6 +93,13 @@ type folderSpec struct {
 	// by time (only when its holder exits).
 	LeaseIdleSeconds *float64 `yaml:"lease_idle_seconds"`
 }
+
+// defaultIdleReapHours: a folder whose upper did not change for a day is
+// past an agent's working session (sessions end within hours; a day also
+// spans a night's pause), and R3 still keeps any with unsaved work. With
+// ~150 agents the alternative, 0, leaves every abandoned tree pinning its
+// layers until someone deletes it by hand (redteam finding 9).
+const defaultIdleReapHours = 24.0
 
 // folderIdleReapHours: the project's folder.idle_reap_hours, default 24.
 func (p *project) folderIdleReapHours() float64 {
@@ -225,70 +179,6 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 	for _, prefix := range reservedPrefixes {
 		if strings.HasPrefix(file.Project, prefix) {
 			problems = append(problems, fmt.Sprintf("project %q starts with %s, a reserved snapshot prefix", file.Project, prefix))
-		}
-	}
-	if w := file.Worktree; w != nil {
-		if cfg.WorktreeLayers == "" {
-			problems = append(problems, fmt.Sprintf("worktree: config %s has no worktree_layers directory", cfg.path))
-		}
-		if !absolute(w.Root) {
-			problems = append(problems, fmt.Sprintf("worktree.root %q must be an absolute canonical path", w.Root))
-		} else if !slices.ContainsFunc(cfg.ProjectPaths, func(prefix string) bool { return w.Root == prefix || strings.HasPrefix(w.Root, prefix+"/") }) {
-			problems = append(problems, fmt.Sprintf("worktree.root %q is not under an allowed prefix (config project_paths: %s)", w.Root, strings.Join(cfg.ProjectPaths, " ")))
-		} else {
-			// The root may hold the pipeline's directories (the root's file system
-			// may hold the store), but never lie inside one, and none of them may be named
-			// like a worktree mountpoint.
-			pre, post, _ := strings.Cut(w.Name, "{name}")
-			for _, own := range pipelineDirs(cfg) {
-				if w.Root == own || strings.HasPrefix(w.Root, own+"/") {
-					problems = append(problems, fmt.Sprintf("worktree.root %q lies inside the pipeline's directory %s", w.Root, own))
-				} else if base := filepath.Base(own); filepath.Dir(own) == w.Root && strings.HasPrefix(base, pre) && strings.HasSuffix(base, post) {
-					problems = append(problems, fmt.Sprintf("the pipeline's directory %s is named like a worktree of pattern %q", own, w.Name))
-				}
-			}
-		}
-		if strings.Count(w.Name, "{name}") != 1 || strings.Contains(w.Name, "/") || strings.HasPrefix(w.Name, ".") {
-			problems = append(problems, fmt.Sprintf("worktree.name %q must contain {name} exactly once, no \"/\" and not start with \".\"", w.Name))
-		}
-		if w.Quota != "" {
-			if _, err := parseSize(w.Quota); err != nil {
-				problems = append(problems, fmt.Sprintf("worktree.quota: %v", err))
-			}
-		}
-		for _, ref := range w.DurableRefs {
-			if !strings.HasPrefix(ref, "refs/") || sessionCommand("git", "check-ref-format", ref).Run() != nil {
-				problems = append(problems, fmt.Sprintf("worktree.durable_refs: %q is not a full ref name (refs/...)", ref))
-			}
-		}
-		if w.MaxUpperBytes != "" && w.MaxUpperBytes != "0" {
-			if _, err := parseSize(w.MaxUpperBytes); err != nil {
-				problems = append(problems, fmt.Sprintf("worktree.max_upper_bytes: %v", err))
-			}
-		}
-		if w.TrashMaxBytes != "" {
-			if _, err := parseSize(w.TrashMaxBytes); err != nil {
-				problems = append(problems, fmt.Sprintf("worktree.trash_max_bytes: %v", err))
-			}
-		}
-		if w.ShadowMaxBytes != "" {
-			if _, err := parseSize(w.ShadowMaxBytes); err != nil {
-				problems = append(problems, fmt.Sprintf("worktree.shadow_max_bytes: %v", err))
-			}
-		}
-		if w.DiscardHours != nil && *w.DiscardHours < 0 {
-			problems = append(problems, "worktree.discard_hours must not be negative (0: kept forever; unset: 24)")
-		}
-		if w.ShadowWorktreeMaxBytes != "" {
-			if _, err := parseSize(w.ShadowWorktreeMaxBytes); err != nil {
-				problems = append(problems, fmt.Sprintf("worktree.shadow_worktree_max_bytes: %v", err))
-			}
-		}
-		if w.TrashHours < 0 {
-			problems = append(problems, "worktree.trash_hours must not be negative (0: the default, 24)")
-		}
-		if w.IdleReapHours != nil && *w.IdleReapHours < 0 {
-			problems = append(problems, "worktree.idle_reap_hours must not be negative (0: never)")
 		}
 	}
 	if f := file.Folder; f != nil {

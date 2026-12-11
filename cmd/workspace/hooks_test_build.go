@@ -26,7 +26,7 @@ func testHookFile(cfg *Config, name string) string {
 	return strings.TrimSpace(string(data))
 }
 
-// scrubEnv keeps the environment: the harness drives worktree.py's hooks
+// scrubEnv keeps the environment: the harness drives the retired worktree client's hooks
 // through it.
 func scrubEnv(env []string) []string { return env }
 
