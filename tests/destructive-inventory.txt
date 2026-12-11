@@ -31,7 +31,8 @@
 # worktree.py:Client.expire_adopted, the reclaim rules of the five b6-folder leaks.
 # Slice train-removal (~/scratch/overlayfs-pipeline/train-removal/REPORT.md, unsigned) removed the rows of
 # journal.go:reconcileTrains and journal.go:sweepRejections (deleted with the landing train), journal.go:finishExistingUp
-# (its only unlink, of the train-*.closed flag, is gone) and narrowed git_source.go:down to unlink.
+# (its only unlink, of the train-*.closed flag, is gone) and narrowed volume_source.go:down to unlink (the file it names
+# then; renamed git_source.go by O0, which moved its six rows with it).
 # Slice train2 (~/scratch/overlayfs-pipeline/train2/REPORT.md, unsigned) removed the rows of reservation.go:enqueue,
 # reservation.go:release, reservation.go:scan (run -publish and its reservation queue deleted), modules.go:liveCommits
 # (the landing markers it read are no longer written), jobcgroup.go:create (per-request job cgroups of land/exec deleted),
@@ -190,3 +191,16 @@ overlay_base.go:overlayUp	unlink,rename	journal:the client's tar is received int
 # before 380f855). Semantics beyond that: the rows of the families the signing slices worked in were read
 # against the code; the rest were not re-derived line by line, which is what this signature claims and no more.
 # signed-by: Dario agent (independent reviewer SIGN, subagent of a94bc19d64b2d82c2) 2026-12-11 380f855
+# Signed by the SIGN2 review (2026-12-11, main 37be091 + this branch): the rows added or changed since the
+# 380f855 signature were read against the code -- O0's rename of the six volume_source.go rows to git_source.go
+# (claim, createGitSourceRepository, down, releaseProjectSnapshots, testPause, up: each function exists, the journal
+# rows name a createGitSourceRepository/kill point site of `workspaced journal-points`), 357a54f's guards
+# (saveWorkspaceRecord, workspaceCacheRm, workspaceUnwind: the idempotent: pass each names does what the text says,
+# and the Test... names exist), 625e618's workspace_rm.go:workspaceRm (releases each attached folder, then removes the
+# record, an absent record not an error; a live unit, a live lease or a folder whose shadow is not clean is refused
+# unless --discard), and 61137fc's folderPrepare -> gitPrepare (the rmtree body, O1's move). The header's
+# train-removal note said volume_source.go:down, the pre-O0 name of a row that no longer exists; it now says so.
+# R3-parity.py derived=116 rows=116 missing=0 stale=0 kinds=0; integration_test.py -k r4_destructive_inventory
+# passes on a testhooks build (workspaced and workspace side by side) at this commit. Rows outside those families
+# were not re-read line by line; this signature claims the derivation, the guards and the changed rows, no more.
+# signed-by: Dario agent (independent reviewer SIGN2, subagent of a94bc19d64b2d82c2) 2026-12-11 37be091

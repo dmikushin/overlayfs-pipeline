@@ -176,17 +176,17 @@ projects/*.new/**	git (git_source.go:createGitSourceRepository)	one up	with proj
 projects/*.modules	modules.go:receiveModules	project lifetime	dir removed by down -purge; nothing prunes the mirrors now (the pin collection went: nothing read the pins)
 projects/*.modules/**	modules.go:receiveModules (mirrors, git)	project lifetime	down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
 uppers/.fuse-selftest-*	the legacy worktree client's fuse self-test marker (wt and worktree.py of an earlier release write it beside the uppers)	until its owner deletes it	not the engine's: no current code writes or reads it (one empty file per fuse binary)
-uppers/<registered>	the legacy worktree client (worktree.py Client.create of an earlier release, or wt create)	until the worktree is adopted	folder_adopt_worktree.go:finishWorktreeAdopt renames it to uppers/.adopted/<name> (never deleted)
+uppers/<registered>	the legacy worktree client (worktree.py Client.create of an earlier release, or wt create)	until its owner deletes it	not the engine's: the adopt code that renamed it to uppers/.adopted/<name> (folder_adopt_worktree.go, finishWorktreeAdopt) went with #117, and no current code writes, reads or reclaims it
 uppers/<registered>/upper	the legacy worktree client	with its upper dir	with its upper dir
 uppers/<registered>/upper/**	the agent, through the legacy mount	with its upper dir	with its upper dir (R3)
 uppers/<registered>/work	the legacy worktree client	with its upper dir	with its upper dir
 uppers/<registered>/work/**	fuse-overlayfs	with its upper dir	with its upper dir
 uppers/<registered>/meta.json	the legacy worktree client	with its upper dir	with its upper dir
 uppers/<registered>/fuse.log	the legacy worktree client (run_fuse)	with its upper dir	with its upper dir
-uppers/<journaled>	the legacy worktree client (the upper of a name whose adopt journal uppers/<name>.adopting.json exists)	one adopt	folder_adopt_worktree.go:settleWorktreeAdopt (rolled back: stays the legacy upper) or finishWorktreeAdopt (parked under uppers/.adopted)
+uppers/<journaled>	the legacy worktree client (the upper of a name whose adopt journal uppers/<name>.adopting.json exists)	until its owner deletes it	not the engine's: settleWorktreeAdopt and finishWorktreeAdopt (folder_adopt_worktree.go) went with #117; no current code writes, reads or reclaims it
 uppers/<journaled>/**	as uppers/<registered>/**	with its upper dir	with its upper dir (same reclaim)
 state/folders	folder.go:saveFolder, folder.go:folderStateDir (every record, journal and request file of a folder makes it)	pipeline lifetime (it stays when the last folder goes)	never (directory)
-state/folders/*.json	folder.go:saveFolder (folderCreate, folderAdopt, every record change)	create or adopt to release or reap	folder_shadow.go:removeFolder (release, reaper); folder.go:undoCreate (a failed create); after a kill: folder.go:folderRecover -> recoverCreate / folder_shadow.go:recoverRemove (recoveryPass, daemon start)
+state/folders/*.json	folder.go:saveFolder (folderCreate and every record change)	create to release or reap	folder_shadow.go:removeFolder (release, reaper); folder.go:undoCreate (a failed create); after a kill: folder.go:folderRecover -> recoverCreate / folder_shadow.go:recoverRemove (recoveryPass, daemon start)
 state/folders/*.rechain	folder.go:saveJournal (folderRechain)	one rechain	folder.go:finishRechain or rollBackRechain; after a kill folder.go:folderRecover (recoverOne)
 state/folders/*.remove	folder_shadow.go:removeFolder (writeAtomic before its first step)	one release or reap	removeFolder at its end; after a kill folder.go:folderRecover -> folder_shadow.go:recoverRemove
 state/folders/*.restore	folder_shadow.go:saveRestoreJournal (folderRestoreLost, after a store loss)	one restore	folder_shadow.go:finishRestore, folderRestoreLost; after a kill folder.go:folderRecover
@@ -286,3 +286,16 @@ mount:backend/folders/*/scratch-gitstate/view	folder_gitstate_go.go:folderGitSta
 # pictures them), and b6_lifecycle_table still passes with them gone -- 735 paths and 8 mounts of a folder's
 # life, unmatched 0 -- on a root unique to the run, which is what made the SIGN run fail.
 # signed-by: Dario agent (independent reviewer SR, subagent of a94bc19d64b2d82c2) 2026-12-11 42b5981
+# Signed by the SIGN2 review (2026-12-11, main 37be091 + this branch): the rows added or changed since the
+# 42b5981 signature were read against the code. bedd300's rows: backend/folders (folder.go:folderStore's parent,
+# made by folderPrepare and the folder-job units), backend/folders/* (one level, made by folderPrepare),
+# backend/folders/<project>/<store> (folderStore, removed with the store), state/folders (folderStateDir),
+# state/locks/folder-* (folderLockPath, unlinked by forgetFolder) name functions that exist and do what the rows
+# say; its uppers/* rows describe the retired client only. Two of them, and one word of state/folders/*.json, named
+# folder_adopt_worktree.go:settleWorktreeAdopt/finishWorktreeAdopt or folderAdopt, which went with #117: they now
+# say what is true -- nothing of the engine writes, reads or reclaims those paths -- and the adopt life no longer
+# creates state/folders/*.json. 2667af8's rename (volume_source.go -> git_source.go) moved its rows' sites with the
+# code: releaseProjectSnapshots, claim, createGitSourceRepository and down all exist in git_source.go.
+# b6_lifecycle_table on this branch with a disposable pair: PASS, 734 paths and 8 mounts of a folder's life,
+# unmatched 0. Rows the folder life never pictures (the legacy client's uppers) were checked symbol by symbol only.
+# signed-by: Dario agent (independent reviewer SIGN2, subagent of a94bc19d64b2d82c2) 2026-12-11 37be091
