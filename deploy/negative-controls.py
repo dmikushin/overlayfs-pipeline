@@ -29,7 +29,9 @@ NOT SHOWN; if it HOLDS, the scenarios fail for a reason of the runner's, and the
 exits 2.
 
 Nothing runs at import (a tool that loads this module starts no mutant, no
-build and no mount); --list names every mutant without running one.
+build and no mount); --list names every mutant without running one, and
+--selftest builds only its two deliberately broken fixtures, in a temporary
+WORKDIR, to prove that a tree which does not compile is ERROR, never HOLDS.
 
 The fork binaries and cargo home are under the scratch root of the checkout
 ($OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch/fuse-build; the trees
@@ -39,9 +41,12 @@ import argparse
 import concurrent.futures
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import sys
+import time
 from pathlib import Path
 
 # The Go daemon's sources live under this directory; mutant entries name the
@@ -274,6 +279,23 @@ NOOP_CONTROL = 'noop_control'
 MUTANTS[NOOP_CONTROL] = ('README.md', '\n## Operations\n', '\n## Operations\n',
                          ['review_r9_release_manifest', 'review_o7_rollback', 'go:TestFlagValuePairs'])
 
+# The fixtures of --selftest: a tree that does not compile must be ERROR with the compiler's own text, never HOLDS
+# or NOT SHOWN (the defect 0f4730e fixed: go:TestName scenarios ran through `go test`, which folds a test-file
+# compile failure into the failing-test exit, so a broken mutant read as HOLDS). They are not MUTANTS: they are a
+# broken tree on purpose, and only --selftest adds them, in its own process.
+SELFTEST_FIXTURES = {
+    # The package itself does not compile: an undefined identifier.
+    'fixture_no_compile': ('publication.go', 'func publishHead(state, expected, next string) error {\n',
+                           'var _ = undefinedByFixture\n\nfunc publishHead(state, expected, next string) error {\n',
+                           ['go:TestSpaceReclaimOrder']),
+    # Only the test files do not compile: `go build` passes, `go test -c` fails to build.
+    'fixture_test_no_compile': ('spaceloop_test.go', 'func TestSpaceReclaimOrder(t *testing.T) {\n',
+                                'func TestSpaceReclaimOrder(t *testing.T) {\n\tundefinedByFixture()\n',
+                                ['go:TestSpaceReclaimOrder']),
+}
+# The compiler's own text either fixture must carry in its ERROR verdict: the name they inject, undefined.
+SELFTEST_COMPILER_TEXT = 'undefinedByFixture'
+
 STOP = threading.Event()
 
 SCENARIO_LIMIT = int(os.environ.get('NEGATIVE_CONTROLS_SCENARIO_LIMIT', '900'))
@@ -413,17 +435,54 @@ def run(name, work, src, binary_dir):
     return name, 'NOT SHOWN', f'all of {" ".join(scenarios)} pass without it (log {log})'
 
 
+def selftest():
+    """Prove, through run() itself, that a mutant whose tree does not compile is ERROR carrying the compiler's
+    text, never HOLDS or NOT SHOWN.
+
+    The two SELFTEST_FIXTURES run in parallel in a temporary WORKDIR. They need what any mutant needs (this
+    checkout's fork submodule as a repository, a Go toolchain and module cache); their build fails before any
+    scenario, so no FUSE binary and no daemon is involved. A green run removes the trees; a red one keeps them.
+    """
+    src = Path(__file__).resolve().parent.parent
+    MUTANTS.update(SELFTEST_FIXTURES)
+    work = Path(tempfile.mkdtemp(prefix='negative-controls-selftest-'))
+    started = time.monotonic()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(len(SELFTEST_FIXTURES)) as pool:
+            results = list(pool.map(lambda n: run(n, work, src, None), SELFTEST_FIXTURES))
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    passed = 0
+    for name, verdict, detail in results:
+        ok = verdict == 'ERROR' and SELFTEST_COMPILER_TEXT in detail
+        passed += ok
+        print(f'{"PASS" if ok else "FAIL"} {name}: expected ERROR carrying {SELFTEST_COMPILER_TEXT!r}, '
+              f'got {verdict}: {detail}')
+    print(f'selftest total={len(results)} passed={passed} failed={len(results) - passed} '
+          f'took={time.monotonic() - started:.1f}s')
+    if passed == len(results):
+        shutil.rmtree(work, ignore_errors=True)
+    else:
+        print(f'selftest: the trees and logs of the failed fixtures stay under {work}')
+    return 0 if passed == len(results) else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description='Remove one protection at a time and show that the integration '
                                              'scenario guarding it fails. Without NAME every mutant runs.')
     ap.add_argument('workdir', type=Path, nargs='?', help='each mutant is unpacked into WORKDIR/<name> and built there')
     ap.add_argument('names', nargs='*', metavar='NAME', help='mutants to run (default: all, see --list)')
     ap.add_argument('--list', action='store_true', help='list the mutant names and their scenarios, run nothing')
+    ap.add_argument('--selftest', action='store_true',
+                    help='on a temporary WORKDIR, prove a mutant whose tree does not compile is ERROR, then exit')
     args = ap.parse_args()
     if args.list:
         for name, (file, _, _, scenarios) in MUTANTS.items():
             print(f'{name}\t{file}\t{" ".join(scenarios)}')
         return 0
+    if args.selftest:
+        return selftest()
     if args.workdir is None:
         ap.error('WORKDIR is required (each mutant is unpacked into WORKDIR/<name> and built there)')
     unknown = [n for n in args.names if n not in MUTANTS]
