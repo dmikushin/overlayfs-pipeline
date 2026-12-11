@@ -180,14 +180,21 @@ type overlayBase struct{}
 
 func (overlayBase) Kind() string { return overlayKindName }
 
-// Generation is the current version's snapshot key; "" when the base has none.
-// A folder created now is seeded from it.
+// Generation is the current version's snapshot key; "" when the base has none
+// or when the store no longer holds that version. The store answers, not the
+// versions list: after a store loss the base has no generation to be used from,
+// the restore policy is told so (missingRuntime) and re-seeds it from the tars
+// (overlayReseed). A folder created now is seeded from the generation.
 func (overlayBase) Generation(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
 	v, err := loadOverlayVersions(p.cfg, p.name)
 	if err != nil {
 		return "", err
 	}
-	if cur := v.current(); cur != nil {
+	cur := v.current()
+	if cur == nil {
+		return "", nil
+	}
+	if info, ok := records[cur.Key]; ok && info.Kind == snapshots.KindCommitted {
 		return cur.Key, nil
 	}
 	return "", nil
@@ -216,8 +223,14 @@ func (overlayBase) Roots(ctx context.Context, p *project, records map[string]sna
 		}
 		referenced[r.Generation] = true
 	}
+	// A version the store no longer has is no root: planSweep refuses a missing
+	// root rather than letting the sweep proceed on an empty one, and after a
+	// store loss there is nothing there to protect until the restore re-seeds it.
 	var roots []string
 	for _, ver := range v.Versions {
+		if info, ok := records[ver.Key]; !ok || info.Kind != snapshots.KindCommitted {
+			continue
+		}
 		if cur := v.current(); (cur != nil && ver.N == cur.N) || referenced[ver.Key] {
 			roots = append(roots, ver.Key)
 		}
@@ -436,6 +449,22 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	if cur := v.current(); cur != nil {
 		parent = cur.Key
 	}
+	// A store loss takes the snapshots and leaves the tars: if the version this
+	// one lays on is gone, the chain is re-seeded first, the way a git up
+	// re-seeds a missing generation. `up` is not gated on a missing runtime
+	// (storeloss.gatedRequest), so without this the base could not be brought
+	// forward until something else asked for a generation.
+	if parent != "" {
+		if sn, closeConn, derr := dial(cfg); derr == nil {
+			info, statErr := sn.Stat(ctx, parent)
+			closeConn()
+			if statErr != nil || info.Kind != snapshots.KindCommitted {
+				if rerr := overlayReseed(ctx, cfg, p); rerr != nil {
+					return rerr
+				}
+			}
+		}
+	}
 	if err := overlaySeed(ctx, cfg, p, key, n, parent); err != nil {
 		_ = os.Remove(tar)
 		if oldErr != nil {
@@ -454,50 +483,24 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	return nil
 }
 
-// overlayReseed re-seeds every version of the base that a folder still
-// references and that the store no longer holds, each from its own tar: a store
-// loss takes the snapshots, never the tars (rule 4: an overlay folder itself has
-// no durability before #116, and is marked lost by its own kind).
+// overlayReseed re-seeds every version of the base from its own tar after a
+// store loss. Every registered version is a lower of the next one until a
+// sweep collects it (a sweep never collects a version another lays on), and a
+// folder pins one of them, so all of them are references and all of them come
+// back: in order, each layered over the one before it now that it is there.
+// overlaySeed leaves a snapshot that survived alone, so a partial loss only
+// costs the versions that went.
 func overlayReseed(ctx context.Context, cfg *Config, p *project) error {
-	sn, closeConn, err := dial(cfg)
-	if err != nil {
-		return err
-	}
-	records, err := walkRecords(ctx, sn)
-	closeConn()
-	if err != nil {
-		return fmt.Errorf("walk the plugin's snapshot records (%s): %w", cfg.Socket, err)
-	}
 	v, err := loadOverlayVersions(cfg, p.name)
 	if err != nil {
 		return err
 	}
-	roots, err := overlayBase{}.Roots(ctx, p, records)
-	if err != nil {
-		return err
-	}
-	referenced := map[string]bool{}
-	for _, key := range roots {
-		referenced[key] = true
-	}
+	prev := ""
 	for _, ver := range v.Versions {
-		if !referenced[ver.Key] {
-			continue
-		}
-		if info, ok := records[ver.Key]; ok && info.Kind == snapshots.KindCommitted {
-			continue
-		}
-		parent := ""
-		if ver.N > 1 {
-			if prev := v.get(ver.N - 1); prev != nil && referenced[prev.Key] {
-				if info, ok := records[prev.Key]; ok && info.Kind == snapshots.KindCommitted {
-					parent = prev.Key
-				}
-			}
-		}
-		if err := overlaySeed(ctx, cfg, p, ver.Key, ver.N, parent); err != nil {
+		if err := overlaySeed(ctx, cfg, p, ver.Key, ver.N, prev); err != nil {
 			return err
 		}
+		prev = ver.Key
 	}
 	return nil
 }

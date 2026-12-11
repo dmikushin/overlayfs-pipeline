@@ -111,9 +111,14 @@ func TestOverlayVersionKeyAndGeneration(t *testing.T) {
 	if err != nil || loaded.current() == nil || loaded.current().N != 2 {
 		t.Fatalf("loaded versions %+v: %v", loaded, err)
 	}
+	store := map[string]snapshots.Info{"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted}}
 	gen, err = b.Generation(context.Background(), p, nil)
+	if err != nil || gen != "" {
+		t.Fatalf("generation with an empty store %q: %v, want none", gen, err)
+	}
+	gen, err = b.Generation(context.Background(), p, store)
 	if err != nil || gen != "ov.1.dir-2" {
-		t.Fatalf("generation %q: %v", gen, err)
+		t.Fatalf("generation with the version in the store %q: %v", gen, err)
 	}
 }
 
@@ -136,9 +141,13 @@ func TestOverlayRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := overlayBase{}
+	store := map[string]snapshots.Info{
+		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: snapshots.KindCommitted},
+		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted},
+	}
 	roots := func() []string {
 		t.Helper()
-		got, err := b.Roots(context.Background(), p, nil)
+		got, err := b.Roots(context.Background(), p, store)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -352,5 +361,33 @@ func TestProjectGenerationsForAnOverlayBase(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != "ov.1.dir-2" {
 		t.Fatalf("sweep roots %v, want the current version alone (an unloadable project protects every ov.* snapshot)", got)
+	}
+}
+
+// TestOverlayGenerationFollowsTheStore: the versions list names the current
+// version, but only the store can say the base has it. After a store loss the
+// generation is none, which is what the restore policy acts on; the versions
+// list alone would claim the base is whole.
+func TestOverlayGenerationFollowsTheStore(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	p := &project{name: "ov", cfg: cfg, file: &projectFile{Project: "ov"}}
+	p.state = projectState{Epoch: 1, Kind: overlayKindName}
+	if err := p.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveOverlayVersions(cfg, "ov", &overlayVersions{Versions: []overlayVersion{
+		{N: 1, Key: overlayVersionKey(p, 1)}, {N: 2, Key: overlayVersionKey(p, 2)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	b := overlayBase{}
+	if gen, err := b.Generation(context.Background(), p, map[string]snapshots.Info{}); err != nil || gen != "" {
+		t.Fatalf("generation of a lost store %q: %v, want none", gen, err)
+	}
+	if gen, err := b.Generation(context.Background(), p, map[string]snapshots.Info{
+		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: snapshots.KindCommitted},
+		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted},
+	}); err != nil || gen != "ov.1.dir-2" {
+		t.Fatalf("generation of a whole store %q: %v", gen, err)
 	}
 }

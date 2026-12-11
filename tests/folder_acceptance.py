@@ -1523,23 +1523,24 @@ def overlay(e):
     work = os.path.join(e.X, "ov-work")
     e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, work)
 
-    def send(tag):
+    def send(tag, env=(), name="ov"):
         """Tar the tree and send it: the project file on 3, the tar on 4, both declared. The
         descriptors are opened by the service user's own shell (sudo closes inherited ones), so the
-        numbers the flags carry are 3 and 4."""
+        numbers the flags carry are 3 and 4. ENV, when given, is the operator's own environment
+        (the kill hooks of the test build)."""
         tar, spec = os.path.join(work, tag + ".tar"), os.path.join(work, tag + ".yml")
         e.root("tar", "-c", "-f", tar, "-C", src, ".")
         e.root("chown", "%s:%s" % (SVC, SVC), tar)
         size = e.as_svc("stat", "-c", "%s", tar).stdout.strip()
         sha = e.as_svc("sha256sum", tar).stdout.split()[0]
-        e.as_svc("sh", "-c", 'printf "version: 1\nproject: ov\npath: " > "$1"; printf "%s\n" "$2" >> "$1"',
-                 "sh", spec, e.bp + "/ov")
-        return e.as_svc("sh", "-c", 'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 -kind '
-                         'overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
+        e.as_svc("sh", "-c", 'printf "version: 1\nproject: %s\npath: " "$2" > "$1"; printf "%s\n" "$3" >> "$1"',
+                 "sh", spec, name, e.bp + "/" + name)
+        return e.as_svc("env", *env, "sh", "-c", 'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 '
+                         '-kind overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
                          "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
 
-    def versions():
-        r = e.as_svc("cat", e.svc + "/projects/ov.overlay/versions.json", check_rc=False)
+    def versions(name="ov"):
+        r = e.as_svc("cat", e.svc + "/projects/" + name + ".overlay/versions.json", check_rc=False)
         try:
             return [v["key"] for v in json.loads(r.stdout)["versions"]]
         except (ValueError, KeyError):
@@ -1584,6 +1585,44 @@ def overlay(e):
     check("overlay_sweep_keeps_versions",
           sw.returncode == 0 and {"ov.1.dir-1", "ov.1.dir-2"} <= kept,
           "rc=%d kept=%s err=%r" % (sw.returncode, sorted(kept), sw.stderr[-400:]))
+
+    # Store loss: the store gone the way a tmpfs reboot leaves it, the daemon back, and the base's
+    # versions back from their own tars - every one of them, the chain rebuilt in order.
+    e.stop_daemon()
+    e.root("rm", "-rf", os.path.join(e.svc, "backend"))
+    e.start_daemon()
+    # A missing runtime is restored by the first request that needs it: generation is one of the two
+    # gated requests (storeloss.gatedRequest), and asking for it is what starts the restore.
+    back = set()
+    for _ in range(300):
+        e.as_svc(e.service_bs, "generation", "-config", e.config, "-project", "ov", check_rc=False)
+        back = snapshots()
+        if {"ov.1.dir-1", "ov.1.dir-2"} <= back:
+            break
+        time.sleep(0.2)
+    check("overlay_store_loss_reseeds_every_version", {"ov.1.dir-1", "ov.1.dir-2"} <= back,
+          "after=%s" % sorted(back))
+    # The re-seeded chain is usable: a new tar seeds version 3 over version 2.
+    e.as_agent("sh", "-c", 'printf "a2\n" > "$1/a.txt"', "sh", src)
+    r = send("v3")
+    check("overlay_reseeded_version_is_usable",
+          r.returncode == 0 and "is up (version 3" in r.stdout and versions()[-1:] == ["ov.1.dir-3"],
+          "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-700:]))
+
+    # The four kill points, each reached once by the operator's own process, and a rerun that leaves
+    # the base one version richer and whole.
+    kv = "kv"
+    for point in ("overlay-record", "overlay-tar", "overlay-seeded", "overlay-version"):
+        e.as_agent("sh", "-c", 'printf "%s\n" >> "$1/a.txt"', "sh", src, point)
+        before = len(versions(kv))
+        r = send("kill-" + point, name=kv, env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point,
+                                                "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + work))
+        killed = os.path.exists(os.path.join(work, point + ".killed"))
+        r2 = send("kill-" + point + "-again", name=kv)
+        now = versions(kv)
+        check("overlay_kill_" + point[len("overlay-"):],
+              r.returncode != 0 and killed and r2.returncode == 0 and len(now) == before + 1,
+              "%s: rc=%d killed=%s rerun_rc=%d versions=%s" % (point, r.returncode, killed, r2.returncode, now))
 
 
 def main():
