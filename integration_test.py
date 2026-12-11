@@ -3627,14 +3627,14 @@ def auditbound_dstate_selftest(tmp):
     def keep_fixture(reason):
         """Copy what a failure has to be read from -- the serve's and the daemon's logs, every command's
         stdout and stderr, the configs, the helpers' D-state trail and the audit daemon's log on its own
-        device -- to ~/scratch/overlayfs-pipeline/swarm/D16-fail/<timestamp>/, before the harness's guard
-        removes the fixture. The devices are resumed first so the files on them can be read; the 64 MiB
-        images stay behind (truncate makes them again). A FIFO (format_version) is not readable and is
-        skipped."""
+        device -- to <scratch>/dstate-fail/<timestamp>-<pid>/ (the scratch root is
+        $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch, tests/scratch_paths.py; $BS_DISK_TMP when
+        set), before the harness's guard removes the fixture. The devices are resumed first so the files on
+        them can be read; the 64 MiB images stay behind (truncate makes them again). A FIFO
+        (format_version) is not readable and is skipped."""
         sudo('dmsetup', 'resume', dev)
         sudo('dmsetup', 'resume', ldev)
-        keep = Path(os.path.expanduser('~/scratch/overlayfs-pipeline/swarm/D16-fail')) / \
-            f'{time.strftime("%Y%m%dT%H%M%S")}-{os.getpid()}'
+        keep = scratch_paths.disk_tmp() / 'dstate-fail' / f'{time.strftime("%Y%m%dT%H%M%S")}-{os.getpid()}'
         keep.mkdir(parents=True, exist_ok=True)
         for found in sorted(work.rglob('*')):
             if not found.is_file() or found.suffix == '.img':

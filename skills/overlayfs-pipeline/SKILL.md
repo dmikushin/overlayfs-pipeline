@@ -19,7 +19,7 @@ description: Develop and operate OverlayFS workspaces for Git projects, includin
 ```sh
 GO111MODULE=on go build -tags testhooks -o OUT/build-snapshotter ./cmd/workspace   # OUT: any directory outside the checkout; test build for integration_test.py; install.sh builds the release without hooks
 GO111MODULE=on go test -count=1 ./...                                                                # unit: mountinfo, dqblk, config nesting, lease retry
-python3 integration_test.py OUT/build-snapshotter                     # every scenario: compose_* project files, review_* service review regressions (review_w1 needs sudo for an /opt/overlayfs-pipeline-selftest-* prefix); about 10 min
+python3 integration_test.py OUT/build-snapshotter                     # every scenario: project, folder and review_* service-review regressions; the ones that mount or suspend a filesystem (SmallFS's tmpfs, the OOM units, the dstate devices) need passwordless sudo
 python3 integration_test.py BINARY --via-daemon                         # same, `daemon` instead of `serve`; client commands through the control socket
 python3 integration_test.py BINARY -k compose_path_only                # workspace-only registration
 python3 integration_test.py BINARY -k repo_layout                       # repository layout, README sections, deny-list in documents
@@ -235,6 +235,7 @@ python3 deploy/workspace.py down NAME
 python3 deploy/workspace.py ps
 ```
 
+- **Two command surfaces.** The engine binary, invoked under the name `workspace`, serves `cache create NAME SOCKET`, `cache rm NAME`, `ps` and `down NAME` itself (`cmd/workspace/workspace_command.go`); `volume create`, `up` and the hidden `bridge` are `deploy/workspace.py`, which has those four commands too and is what `install.sh` installs as `workspace` in a release.
 - **Volume.** A project of the service. `volume create` writes `version: 1, project: NAME, path: <root>/NAME` (root: `--volume-root` or `$WORKSPACE_VOLUME_ROOT`, under `project_paths`) and runs `up -f FILE --source DIRECTORY`; the service checks HEAD out into its source snapshot. No project code runs.
 - **Container file.** Native bubblewrap YAML plus `volumes: [{name, target}]`. It is read with YAML's BaseLoader (scalars stay strings, order kept; anchors, aliases, tags and duplicate keys refused); `volumes` is removed and the remainder goes to `bwrap.parse_config` unchanged (bubblewrap 54d7fe3a6ca9 or later). Targets are canonical absolute paths, not `/`, not overlapping. A `command` is required.
 - **Attachments.** One folder per caller uid, container and volume: id `w` + the first 20 hex of sha256(uid, container, volume). Owned by the caller (the daemon's owner check); kept by `down`; reattached by the next `up` of the same name. Two containers never share a writable layer. The folder's mount is bound at the target after the native options.
