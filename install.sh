@@ -277,6 +277,11 @@ else
     printf '%s\n' "$fork_commit" | "${sudo[@]}" sh -c 'cat > "$1" && chmod 0444 "$1"' fork-commit "$stage/release/bin/FORK_COMMIT"
     "${sudo[@]}" sh -c 'cd "$1" && sha256sum -- fuse-overlayfs FORK_COMMIT > SHA256SUMS && chmod 0444 SHA256SUMS' manifest "$stage/release/bin"
     "${sudo[@]}" mv -T "$stage/release" "$release"
+    # Each installed file is read-only (0444) so a later handover finds no
+    # unreadable one in the release left as PREFIX/previous (the caller's
+    # umask, 077 under the systemd manager, made the release's own files
+    # 0400: root read them, the daemon's user could not).
+    "${sudo[@]}" chmod -R u+rwX,go+rX,go-w "$release"
     if [[ ! -e $stable ]]; then
         "${sudo[@]}" install -m 0555 "${owner[@]}" "$release/bin/fuse-overlayfs" "$prefix/.fuse-overlayfs.$$"
         "${sudo[@]}" mv -T "$prefix/.fuse-overlayfs.$$" "$stable"
