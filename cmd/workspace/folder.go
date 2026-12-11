@@ -1888,7 +1888,7 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 
 func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string) error {
 	if mode == "restore" {
-		return runRechainScriptTo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
+		return runRestoreGo(r, fov, r.Pending.OldBase, os.Stdout)
 	}
 	if mode == "shadow" {
 		return runShadowGo(r, fov, store, base, os.Stdout)
@@ -1896,8 +1896,8 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 	return runRechainGo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
 }
 
-// runRechainScriptTo is runRechainScript with the report written to OUT: the
-// shadow job's (runShadowGo) or, for restore, the Python script's.
+// runRechainScriptTo is runRechainScript with the report written to OUT: no
+// mode reaches its Python launch any more, and the next commit removes it.
 func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string, out io.Writer) error {
 	if mode == "shadow" {
 		return runShadowGo(r, fov, store, base, out)
@@ -1913,9 +1913,6 @@ func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, new
 		"--scratch", scratch, "--plan", r.planDir(), "--fov", fov,
 		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks,
 		"--build-dirs", strings.Join(r.BuildDirs, ":"), "--ignored-work", strings.Join(r.IgnoredWork, ":")}
-	// restore: the lost folder's objects (its HEAD, its sent base) are in its shadow repository.
-	args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--old-base", r.Pending.OldBase,
-		"--extra-objects", filepath.Join(r.shadowRepo(), "objects"))
 	if r.Repo != "" {
 		// Engine-side git runs on the service-owned git view, never on the
 		// repository the client writes (ruling F3; folder_gitview.go).

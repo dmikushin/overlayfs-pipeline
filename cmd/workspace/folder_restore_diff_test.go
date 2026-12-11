@@ -1,14 +1,19 @@
 package main
 
-// Differential harness for `folder_rechain.py --mode restore`, which a Go port
-// (rechainRunner, "restore") must reproduce byte for byte: for each seeded
-// fixture it runs the Python script the folder job runs and records what the
-// script answered (exit code, stderr's last line with the harness's paths made
-// relative, the JSON report without its object ids and duration) and what it
-// left on disk (the upper's tree, whether a plan was written). Each fixture's
-// want is the measured outcome: the test fails when the script's behaviour
-// moves, and the same recorder then serves a Go port, which runs instead of the
-// script here and is compared against the same outcome.
+// Differential harness for restore: the Go port (runRestoreGo,
+// folder_restore_go.go) against folder_rechain.py --mode restore, which it
+// replaced. For each seeded fixture both run from identical fresh state, and
+// each run is compared with the outcome measured against the script when it was
+// the only implementation (C3's, swarm/C3-restore.md): exit code, stderr's last
+// line with the harness's paths made relative, the JSON report without its
+// object ids and duration, the upper's tree and whether a plan was written. The
+// Go port also compares with the Python run of the same fixture, so a fixture
+// added later needs no recorded outcome to catch a divergence.
+//
+// One divergence is expected and stated per fixture (fixture.goDiverges):
+// record-without-modes. The Python dies in apply with KeyError after writing
+// the plan; the port refuses the record before planning (exit 3), which is what
+// C3-restore.md asked for.
 //
 // The script mounts with the fork's fuse-overlayfs: testFuseOverlayfs finds it
 // (FOLDER_TEST_FUSE names it; set empty, it is the marker that the host has
@@ -109,6 +114,15 @@ func testFuseOverlayfs(t *testing.T) string {
 	return ""
 }
 
+// goDiverges: the fixtures whose Go outcome is expected to differ from the
+// Python's, and why. record-without-modes: the Python dies in apply with
+// KeyError after writing the plan; the port refuses the record before
+// planning, which C3-restore.md asked for ("a Go port should treat a record
+// without a modes map as unreadable (exit 3) rather than reproduce a crash").
+var goDiverges = map[string]string{
+	"record-without-modes": "the port refuses a record without modes (exit 3, no plan); the Python crashes in apply (exit 1, plan written)",
+}
+
 func TestFolderRestoreDifferential(t *testing.T) {
 	fov := testFuseOverlayfs(t)
 	script, err := filepath.Abs("../../folder_rechain.py")
@@ -117,25 +131,48 @@ func TestFolderRestoreDifferential(t *testing.T) {
 	}
 	for _, name := range sortedKeys(restoreFixtures()) {
 		t.Run(name, func(t *testing.T) {
-			got := runRestoreFixture(t, fov, script, restoreFixtures()[name])
-			want := restoreFixtures()[name].want
-			if want.Exit == 0 && got.Exit == 0 {
-				// canonicalJSON drops the ids and the duration; every other
-				// field compares exactly.
-				if g, w := canonicalJSON(got.Report), canonicalJSON(want.Report); g != w {
-					t.Errorf("report differs:\n got %s\nwant %s", g, w)
+			f := restoreFixtures()[name]
+			py := runRestoreFixture(t, fov, script, f)
+			goOut := runRestoreGoFixture(t, fov, f)
+			// Each implementation against the outcome measured when the script
+			// was the only one; the port's own goldens are the Python's here.
+			compareOutcome(t, "python", py, f.want)
+			if why, diverges := goDiverges[name]; diverges {
+				if goOut.Exit != 3 || goOut.Plan || !strings.HasPrefix(goOut.Stderr, "folder_rechain: ") {
+					t.Errorf("the port must refuse the record (exit 3, a reason, no plan): exit=%d plan=%v stderr=%q", goOut.Exit, goOut.Plan, goOut.Stderr)
 				}
-				if strings.Join(got.Upper, "\n") != strings.Join(want.Upper, "\n") {
-					t.Errorf("upper differs:\n got %q\nwant %q", got.Upper, want.Upper)
-				}
-				if got.Plan != want.Plan {
-					t.Errorf("plan written = %v, want %v", got.Plan, want.Plan)
-				}
+				t.Logf("expected divergence: %s", why)
+				return
 			}
-			if got.Exit != want.Exit || got.Stderr != want.Stderr {
-				t.Errorf("exit/stderr: got %d %q, want %d %q", got.Exit, got.Stderr, want.Exit, want.Stderr)
-			}
+			// The Go port against the same measured outcome, and directly
+			// against this run's Python, so a fixture added later needs no
+			// recorded want to catch a divergence.
+			compareOutcome(t, "go", goOut, f.want)
+			compareOutcome(t, "go vs python", goOut, py)
 		})
+	}
+}
+
+// compareOutcome reports every way GOT differs from WANT.
+func compareOutcome(t *testing.T, who string, got, want restoreOutcome) {
+	t.Helper()
+	if got.Exit != want.Exit || got.Stderr != want.Stderr {
+		t.Errorf("%s: exit/stderr: got %d %q, want %d %q", who, got.Exit, got.Stderr, want.Exit, want.Stderr)
+		return
+	}
+	if want.Exit != 0 {
+		return
+	}
+	// canonicalJSON drops the ids and the duration; every other field
+	// compares exactly.
+	if g, w := canonicalJSON(got.Report), canonicalJSON(want.Report); g != w {
+		t.Errorf("%s: report differs:\n got %s\nwant %s", who, g, w)
+	}
+	if strings.Join(got.Upper, "\n") != strings.Join(want.Upper, "\n") {
+		t.Errorf("%s: upper differs:\n got %q\nwant %q", who, got.Upper, want.Upper)
+	}
+	if got.Plan != want.Plan {
+		t.Errorf("%s: plan written = %v, want %v", who, got.Plan, want.Plan)
 	}
 }
 
@@ -164,9 +201,17 @@ func canonicalJSON(v map[string]any) string {
 	return string(b)
 }
 
-// runRestoreFixture seeds the fixture in a fresh directory, runs the script
-// the way runRechainScript does for a restore, and records the outcome.
-func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) restoreOutcome {
+// restoreSeed is a fixture's fresh state: the paths the Python argv and the
+// Go record both name.
+type restoreSeed struct {
+	d, canon, lower, upper, shadow, repo, hooks, plan, base string
+	config                                                  *Config
+	record                                                  *folderRecord
+}
+
+// seedRestoreFixture seeds the fixture in a fresh directory, the way
+// folderRestoreJob leaves it before the job runs.
+func seedRestoreFixture(t *testing.T, f restoreFixture) restoreSeed {
 	t.Helper()
 	d := t.TempDir()
 	git := func(gd string, args ...string) string { return restoreGit(t, gd, nil, args...) }
@@ -231,10 +276,21 @@ func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) resto
 		if err := os.WriteFile(p, []byte(e.target), perm); err != nil {
 			t.Fatal(err)
 		}
+		// The mode is the fixture's, not the process umask's: main.go sets a
+		// umask for the service's own start, and the outcome must not depend
+		// on who runs the test.
+		if err := os.Chmod(p, perm); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// The shadow repository: the record's commit under the shadow ref.
-	shadow := filepath.Join(d, "shadow.git")
+	// The shadow repository: the record's commit under the shadow ref. It is
+	// built where record.shadowRepo() reads it (the script gets the path as
+	// --shadow-repo), so both implementations read one repository.
+	shadow := filepath.Join(d, "p", "shadows", "f.git")
 	if !f.noShadowRepo {
+		if err := os.MkdirAll(filepath.Dir(shadow), 0700); err != nil {
+			t.Fatal(err)
+		}
 		git(shadow, "init", "-q", "--bare")
 		os.MkdirAll(filepath.Join(shadow, "objects", "info"), 0700)
 		if err := os.WriteFile(filepath.Join(shadow, "objects", "info", "alternates"), []byte(filepath.Join(canon, "objects")+"\n"), 0600); err != nil {
@@ -271,20 +327,53 @@ func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) resto
 			restoreGit(t, shadow, nil, "update-ref", "refs/overlayfs-pipeline/shadow/f", ref)
 		}
 	}
-	repo := filepath.Join(d, "f.git")
+	repo := filepath.Join(d, "p", "folders", "f.git")
+	if err := os.MkdirAll(filepath.Dir(repo), 0700); err != nil {
+		t.Fatal(err)
+	}
 	git(repo, "init", "-q", "--bare")
 	hooks := filepath.Join(d, "hooks")
 	os.MkdirAll(hooks, 0700)
 	work := filepath.Join(d, "work")
 	os.MkdirAll(work, 0700)
 	plan := filepath.Join(d, "plan")
+	// The record derives shadowRepo and gitView from Repo (folder_shadow.go,
+	// folder_gitview.go), and the upper is <store>/upper as in production, so
+	// that the script (given these paths) and the port (which derives them)
+	// run on one layout.
+	record := &folderRecord{ID: "f", Project: "p", Store: filepath.Join(d, "store"), Repo: repo,
+		EmptyHooks: hooks, Canonical: canon, BuildDirs: []string{}, Lowers: []string{lower}}
+	// The fixture built the repository at its production path and the upper
+	// at <d>/upper; the record's upper is <store>/upper, with the work and
+	// trash directories folderRestoreJob creates.
+	if err := os.MkdirAll(record.Store, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(upper, record.upper()); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{record.work(), record.trash()} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return restoreSeed{d: d, canon: canon, lower: lower, upper: record.upper(), shadow: shadow, repo: record.Repo,
+		hooks: hooks, plan: plan, base: base, record: record}
+}
+
+// runRestoreFixture runs the script the way runRechainScript did for a restore
+// and records the outcome.
+func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) restoreOutcome {
+	t.Helper()
+	seed := seedRestoreFixture(t, f)
+	work := filepath.Join(seed.d, "work")
 	scriptArgs := []string{"--mode", "restore",
-		"--upper", upper, "--work", work, "--old-lowers", lower, "--new-lowers", lower,
-		"--store", filepath.Join(canon, "objects"), "--new-base", base,
-		"--scratch", filepath.Join(d, "scratch"), "--plan", plan, "--fov", fov,
-		"--git-dir", repo, "--hooks-dir", hooks,
-		"--shadow-repo", shadow, "--shadow-ref", "refs/overlayfs-pipeline/shadow/f",
-		"--old-base", base, "--extra-objects", filepath.Join(shadow, "objects")}
+		"--upper", seed.upper, "--work", work, "--old-lowers", seed.lower, "--new-lowers", seed.lower,
+		"--store", filepath.Join(seed.canon, "objects"), "--new-base", seed.base,
+		"--scratch", filepath.Join(seed.d, "scratch"), "--plan", seed.plan, "--fov", fov,
+		"--git-dir", seed.repo, "--hooks-dir", seed.hooks,
+		"--shadow-repo", seed.shadow, "--shadow-ref", "refs/overlayfs-pipeline/shadow/f",
+		"--old-base", seed.base, "--extra-objects", filepath.Join(seed.shadow, "objects")}
 	run := func() (int, string, string) {
 		cmd := exec.Command("/usr/bin/python3", append([]string{script}, scriptArgs...)...)
 		cmd.Env = gitEnv()
@@ -308,22 +397,50 @@ func runRestoreFixture(t *testing.T, fov, script string, f restoreFixture) resto
 			t.Fatalf("first run: exit %d: %s", code, errText)
 		}
 	}
-	var out restoreOutcome
-	var stdout, stderr string
-	out.Exit, stdout, stderr = run()
-	// The last stderr line: a traceback's frames name this harness's paths
-	// and line numbers, and only its exception is the behaviour.
+	code, stdout, stderr := run()
+	return recordOutcome(t, seed, code, stdout, stderr, seed.plan)
+}
+
+// runRestoreGoFixture runs the Go port on its own copy of the fixture and
+// records the outcome the same way.
+func runRestoreGoFixture(t *testing.T, fov string, f restoreFixture) restoreOutcome {
+	t.Helper()
+	seed := seedRestoreFixture(t, f)
+	seed.record.Pending = &folderPending{Op: "restore", Base: seed.base, OldBase: seed.base}
+	run := func() (int, string, string) {
+		var stdout, stderr strings.Builder
+		if err := runRestoreGoWith(seed.record, fov, seed.record.Pending.OldBase, &stdout, &stderr); err != nil {
+			return exitCode(err), stdout.String(), stderr.String()
+		}
+		return 0, stdout.String(), stderr.String()
+	}
+	if f.rerun {
+		if code, _, errText := run(); code != 0 {
+			t.Fatalf("first run: exit %d: %s", code, errText)
+		}
+	}
+	code, stdout, stderr := run()
+	return recordOutcome(t, seed, code, stdout, stderr, seed.record.planDir())
+}
+
+// recordOutcome turns one run's (exit, stdout, stderr) into the compared
+// outcome: the last stderr line with the fixture's directory made relative,
+// the report, the upper's tree and whether a plan exists.
+func recordOutcome(t *testing.T, seed restoreSeed, code int, stdout, stderr string, plan string) restoreOutcome {
+	t.Helper()
+	out := restoreOutcome{Exit: code}
 	errText := strings.TrimSpace(stderr)
 	if i := strings.LastIndex(errText, "\n"); i >= 0 {
 		errText = errText[i+1:]
 	}
-	out.Stderr = strings.ReplaceAll(errText, d, "<d>")
+	out.Stderr = strings.ReplaceAll(errText, seed.d, "<d>")
 	if out.Exit == 0 {
 		if uerr := json.Unmarshal([]byte(stdout), &out.Report); uerr != nil {
 			t.Fatalf("report: %v %s", uerr, stdout)
 		}
 	}
-	out.Upper, err = upperSnapshot(upper)
+	var err error
+	out.Upper, err = upperSnapshot(seed.upper)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +582,7 @@ func restoreFixtures() map[string]restoreFixture {
 		"no-shadow-repository": {
 			base: b, noShadowRepo: true,
 			shadow: shadowSeed{w: b, index: b, taken: "2026-01-01T00:00:00Z"},
-			want:   restoreOutcome{Exit: 3, Stderr: "folder_rechain: no shadow repository <d>/shadow.git"},
+			want:   restoreOutcome{Exit: 3, Stderr: "folder_rechain: no shadow repository <d>/p/shadows/f.git"},
 		},
 		// A path the base has and the shadow's tree lacks: deleted, a 0/0
 		// whiteout written for it (the lower still has the file), and listed
@@ -481,7 +598,7 @@ func restoreFixtures() map[string]restoreFixture {
 					r["deleted"] = []string{"a.txt"}
 					return r
 				}(),
-				Upper: []string{"a.txt w 0:0 -rw-------", "keep -rw------- K"}},
+				Upper: []string{"a.txt w 0:0 -rw-------", "keep -rw-r--r-- K"}},
 		},
 		// A second run reads the plan the first wrote and resumes it: every
 		// step of the report repeats, resumed = true.
@@ -499,8 +616,9 @@ func restoreFixtures() map[string]restoreFixture {
 		// The folder lost its store before a shadow was taken: no shadow ref,
 		// read_shadow's reason, exit 3, no plan (nothing to resume, and
 		// folderRestoreJob creates the upper's directories before the run).
-		// A record without "modes" (not one take_shadow wrote) passes
-		// read_shadow and dies in apply after the plan exists.
+		// A record without "modes" (not one take_shadow wrote) passes the
+		// Python's read_shadow and dies in apply after the plan exists; the
+		// port refuses it (goDiverges).
 		"record-without-modes": {
 			base: b, modesNil: true,
 			shadow: shadowSeed{w: b, index: b, taken: "2026-01-01T00:00:00Z"},
@@ -510,7 +628,7 @@ func restoreFixtures() map[string]restoreFixture {
 			base: b, breakShadowRef: "absent",
 			shadow: shadowSeed{w: b, index: b, taken: "2026-01-01T00:00:00Z"},
 			want: restoreOutcome{Exit: 3,
-				Stderr: "folder_rechain: no shadow ref refs/overlayfs-pipeline/shadow/f in <d>/shadow.git"},
+				Stderr: "folder_rechain: no shadow ref refs/overlayfs-pipeline/shadow/f in <d>/p/shadows/f.git"},
 		},
 		// A symlink in the upper on the way to a path the plan writes: refused
 		// before anything is written, no plan.
@@ -518,9 +636,10 @@ func restoreFixtures() map[string]restoreFixture {
 			base:  b,
 			upper: []upperEntry{{path: "sub", mode: "120000", target: "../outside"}},
 			shadow: shadowSeed{w: map[string][2]string{"a.txt": {"100644", "A\n"}, "bin/r.sh": {"100755", "echo\n"},
-				"sub/x.txt": {"100644", "X\n"}, "node": {"120000", "a.txt"}}, index: b, taken: "2026-01-01T00:00:00Z"},
+				"sub/x.txt": {"100644", "X\n"}, "node": {"120000", "a.txt"}}, index: b, modes: map[string]string{},
+				taken: "2026-01-01T00:00:00Z"},
 			want: restoreOutcome{Exit: 2, Upper: []string{"sub l ../outside"},
-				Stderr: "folder_rechain: refused <d>/upper/sub: a symlink; a service-side write never follows a link the client placed (ruling F1)"},
+				Stderr: "folder_rechain: refused <d>/store/upper/sub: a symlink; a service-side write never follows a link the client placed (ruling F1)"},
 		},
 	}
 }
