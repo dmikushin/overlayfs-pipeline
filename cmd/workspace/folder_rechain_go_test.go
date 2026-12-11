@@ -206,13 +206,15 @@ func TestRechainSafepathShapes(t *testing.T) {
 			if !errors.As(err, &refused) || !strings.Contains(refused.Error(), filepath.Join(r.upper(), "gen")) {
 				t.Fatalf("the escape was not refused at the symlink: %v (%s)", err, out.String())
 			}
+			planExists := "no"
 			if _, e := os.Stat(filepath.Join(r.planDir(), "plan.json")); e == nil {
+				planExists = "yes"
 				t.Errorf("the refusal came after the plan existed")
 			}
 			if b, e := os.ReadFile(filepath.Join(root, "outside", "victim.txt")); e != nil || string(b) != "ENGINE\n" {
 				t.Errorf("outside/victim.txt was written: %q %v", b, e)
 			}
-			report["escape_rc"], report["escape_plan_exists"] = "2", "no"
+			report["escape_rc"], report["escape_plan_exists"] = "2", planExists
 			report["escape_stderr"] = err.Error()
 			report["escape_outside"] = outsideListing(t, filepath.Join(root, "outside"), "victim.txt")
 		}},
@@ -225,10 +227,14 @@ func TestRechainSafepathShapes(t *testing.T) {
 			if !errors.As(err, &refused) || !strings.Contains(refused.Error(), filepath.Join(r.upper(), "gen")) {
 				t.Fatalf("the rmtree was not refused at the symlink: %v (%s)", err, out.String())
 			}
+			planExists := "no"
+			if _, e := os.Stat(filepath.Join(r.planDir(), "plan.json")); e == nil {
+				planExists = "yes"
+			}
 			if b, e := os.ReadFile(filepath.Join(root, "outside", "precious", "state.json")); e != nil || string(b) != "ENGINE\n" {
 				t.Errorf("outside/precious/state.json was written: %q %v", b, e)
 			}
-			report["rmtree_rc"], report["rmtree_plan_exists"] = "2", "no"
+			report["rmtree_rc"], report["rmtree_plan_exists"] = "2", planExists
 			report["rmtree_stderr"] = err.Error()
 			report["rmtree_outside"] = outsideListing(t, filepath.Join(root, "outside"), filepath.Join("precious", "state.json"))
 		}},
