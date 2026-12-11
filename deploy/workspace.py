@@ -375,9 +375,9 @@ def unlease_free(client, fid):
 
 # ------------------------------------------------------------------ container file
 def load_container(filename):
-    """The container YAML: `volumes` is taken out; the remainder is returned for bwrap.parse_config
-    as it was written (YAML BaseLoader: every scalar stays the string the file holds, mapping order is
-    kept, so the native parser decides their meaning)."""
+    """The container YAML: the two extra keys `volumes` and `caches` are taken out; the remainder is
+    returned for bwrap.parse_config as it was written (YAML BaseLoader: every scalar stays the string
+    the file holds, mapping order is kept, so the native parser decides their meaning)."""
     import yaml
 
     class ContainerLoader(yaml.BaseLoader):
@@ -405,40 +405,34 @@ def load_container(filename):
         die("cannot read container YAML %s: %s" % (filename, exc))
     if not isinstance(doc, dict):
         die("%s: container YAML must be a mapping" % filename)
-    volumes = doc.pop("volumes", [])
-    if not isinstance(volumes, list):
-        die("%s: volumes must be a list" % filename)
-    attachments, targets = [], []
-    for volume in volumes:
-        if not isinstance(volume, dict) or set(volume) != {"name", "target"}:
-            die("%s: each volume has exactly name and target" % filename)
-        name, target = volume["name"], volume["target"]
-        if not isinstance(name, str) or not VOLUME.match(name) or any(a["volume"] == name for a in attachments):
-            die("%s: invalid or repeated volume name %r" % (filename, name))
-        if (not isinstance(target, str) or not target.startswith("/") or target.startswith("//")
-                or target == "/" or os.path.normpath(target) != target or "\0" in target):
-            die("%s: volume %s: target must be a canonical absolute path other than /" % (filename, name))
-        if any(target == t or target.startswith(t + "/") or t.startswith(target + "/") for t in targets):
-            die("%s: volume %s: overlapping mount target %r" % (filename, name, target))
-        targets.append(target)
-        attachments.append({"volume": name, "target": target})
-    caches = doc.pop("caches", [])
-    if not isinstance(caches, list):
-        die("%s: caches must be a list" % filename)
-    endpoints = []
-    for cache in caches:
-        if not isinstance(cache, dict) or set(cache) != {"name", "target"}:
-            die("%s: each cache has exactly name and target" % filename)
-        name, target = cache["name"], cache["target"]
-        if not isinstance(name, str) or not NAME.match(name) or any(c["cache"] == name for c in endpoints):
-            die("%s: invalid or repeated cache name %r" % (filename, name))
-        if (not isinstance(target, str) or not target.startswith("/") or target.startswith("//")
-                or target == "/" or os.path.normpath(target) != target or "\0" in target):
-            die("%s: cache %s: target must be a canonical absolute path other than /" % (filename, name))
-        if any(target == t or target.startswith(t + "/") or t.startswith(target + "/") for t in targets):
-            die("%s: cache %s: overlapping mount target %r" % (filename, name, target))
-        targets.append(target)
-        endpoints.append({"cache": name, "target": target})
+
+    targets = []
+
+    def mount_entries(key, name_re, value):
+        """The validated {name, target} entries of the extra key KEY: each entry holds exactly name and
+        target, its name matches NAME_RE and does not repeat, and its target is a canonical absolute
+        path other than / that overlaps no target taken so far (volumes and caches share one set, so a
+        cache target can never subsume a volume target)."""
+        if not isinstance(value, list):
+            die("%s: %s must be a list" % (filename, key + "s"))
+        out = []
+        for entry in value:
+            if not isinstance(entry, dict) or set(entry) != {"name", "target"}:
+                die("%s: each %s has exactly name and target" % (filename, key))
+            name, target = entry["name"], entry["target"]
+            if not isinstance(name, str) or not name_re.match(name) or any(e[key] == name for e in out):
+                die("%s: invalid or repeated %s name %r" % (filename, key, name))
+            if (not isinstance(target, str) or not target.startswith("/") or target.startswith("//")
+                    or target == "/" or os.path.normpath(target) != target or "\0" in target):
+                die("%s: %s %s: target must be a canonical absolute path other than /" % (filename, key, name))
+            if any(target == t or target.startswith(t + "/") or t.startswith(target + "/") for t in targets):
+                die("%s: %s %s: overlapping mount target %r" % (filename, key, name, target))
+            targets.append(target)
+            out.append({key: name, "target": target})
+        return out
+
+    attachments = mount_entries("volume", VOLUME, doc.pop("volumes", []))
+    endpoints = mount_entries("cache", NAME, doc.pop("caches", []))
     return doc, attachments, endpoints
 
 
@@ -522,9 +516,8 @@ def cmd_up(o):
         systemctl("reset-failed", unit)
         for a in attachments:
             a["folder"] = folder_id(o.name, a["volume"])
-        rec = {"name": o.name, "uid": os.getuid(), "unit": unit, "file": os.path.abspath(o.file),
-               "native": doc, "attachments": attachments, "caches": caches,
-               "folders": sorted(set((old or {}).get("folders", [])) | {a["folder"] for a in attachments})}
+        rec = {"name": o.name, "uid": os.getuid(), "unit": unit,
+               "native": doc, "attachments": attachments, "caches": caches}
         created, leased, started = [], [], False
         fifo = os.path.join(runtime_dir(), o.name + ".go")
         ready = os.path.join(runtime_dir(), o.name + ".ready")
