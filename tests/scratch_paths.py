@@ -9,8 +9,8 @@ The scratch root is $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch
 and it is the default BS_DISK_TMP (a directory on a filesystem without quota
 accounting, beside the checkout).
 
-The shell scripts read the same rule without Python (tests/scratch_root.sh);
-keep the two in step.
+The shell script deploy/selftest-isolation.sh runs this file (scratch_root=,
+its first line) instead of a copy of this rule.
 
 python3 tests/scratch_paths.py prints the defaults for this checkout.
 """
@@ -22,7 +22,7 @@ CHECKOUT = Path(__file__).resolve().parent.parent
 
 
 def scratch_root(checkout=CHECKOUT):
-    return Path(os.environ.get('OVERLAYFS_PIPELINE_SCRATCH') or Path(checkout) / '.scratch')
+    return Path((os.environ.get('OVERLAYFS_PIPELINE_SCRATCH') or str(Path(checkout) / '.scratch')).removesuffix('/'))
 
 
 def fork_binary(checkout=CHECKOUT):

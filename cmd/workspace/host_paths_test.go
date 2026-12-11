@@ -12,9 +12,9 @@ import (
 
 // hostPathPatterns are the spellings of one host's scratch directory that a
 // tracked file must not carry in code: the scripts take the scratch root from
-// $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch (tests/scratch_paths.py
-// for Python, tests/scratch_root.sh for shell), so a checkout works from any
-// directory. A comment may still name the host where a measurement was taken.
+// $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch (tests/scratch_paths.py),
+// so a checkout works from any directory. A comment may still name the host
+// where a measurement was taken.
 // Assembled at run time so that this file does not match itself.
 var hostPathPatterns = []string{"~" + "/scr", accountScratch()}
 
@@ -94,7 +94,7 @@ func TestNoHostScratchPathInTrackedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(hits) != 0 {
-		t.Fatalf("tracked files name a host's scratch directory in code (use tests/scratch_paths.py or tests/scratch_root.sh: $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch):\n%s",
+		t.Fatalf("tracked files name a host's scratch directory in code (use tests/scratch_paths.py: $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch):\n%s",
 			strings.Join(hits, "\n"))
 	}
 }

@@ -42,8 +42,10 @@ src=$(cd "$here/.." && pwd)
 # The scratch root is the user's (this script is not run under sudo):
 # $OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch, as the Python harness does.
 CHECKOUT=$src
-. "$src/tests/scratch_root.sh"
-work=${SELFTEST_WORK:-$SCRATCH_ROOT/service/selftest}
+# The scratch root, from the one place that computes it (tests/scratch_paths.py, whose scratch_root= line prints first).
+scratch_root=$(python3 "$src/tests/scratch_paths.py" | sed -n 's/^scratch_root=//p')
+[[ -n $scratch_root ]] || { echo "selftest-isolation: scratch_paths.py printed no scratch_root=" >&2; exit 2; }
+work=${SELFTEST_WORK:-$scratch_root/service/selftest}
 # A store root other than the default, as provision.sh -s gives it.
 # SELFTEST_STOREROOT: another one, e.g. on a tmpfs of the selftest's own
 # mounted with usrquota, so that no quota on /dev/shm itself is touched.
