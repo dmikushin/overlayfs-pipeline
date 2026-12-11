@@ -160,7 +160,6 @@ git -C "$P" checkout -q k
                      "lower_root": os.path.join(self.wtroot, ".wt-lowers"), "upper_root": self.uppers(),
                      "fuse_overlayfs": os.path.join(self.bin, "bin", "fuse-overlayfs")}
         self.as_agent("sh", "-c", "cat > %s" % shlex.quote(self.wt_config()), inp=json.dumps(wt_config))
-        self.oid = {"k": self.as_agent("git", "-C", P, "rev-parse", "k").stdout.strip()}
         r = self.as_agent("sh", "-c", "cd %s && %s up -f overlayfs-pipeline.yml --source ." % (P, os.path.join(self.bin, "bs")), check_rc=False)
         if r.returncode != 0:
             raise SystemExit("folder_adopt_acceptance: up failed rc=%d: %s %s" % (r.returncode, r.stdout[-2000:], r.stderr[-2000:]))
