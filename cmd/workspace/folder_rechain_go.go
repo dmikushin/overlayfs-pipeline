@@ -1,7 +1,7 @@
 package main
 
-// Go implementation of folder_rechain.py's rechain and materialize modes.
-// shadow and restore intentionally remain in Python while their importers do.
+// Go implementation of folder_rechain.py's rechain, materialize and shadow
+// modes. restore intentionally remains in Python while its importer does.
 
 import (
 	"bytes"
@@ -574,4 +574,692 @@ func runRechainGo(r *folderRecord, fov, mode, store string, old, next []string, 
 		return e
 	}
 	return syncBackFolderGitView(r, r.gitView())
+}
+
+// --------------------------------------------------------------- shadow
+//
+// folder_rechain.py's take_shadow: the folder's state as git objects in its
+// private shadow repository, under refs/overlayfs-pipeline/shadow/<id>. A
+// commit whose tree is the working tree W (tracked and untracked files, plus
+// the ignored files that count as work, A5), whose parents are HEAD, a commit
+// of the index and the tips of the folder's branches and tags, and whose
+// message records HEAD, the index's tree, the refs, the permission bits a tree
+// cannot hold, and the time. Read through a private read-only view
+// (lowerdir = upper:lowers, the .git mask above it); the folder's own mount is
+// not touched. Also reports what the reaper needs: clean (index and working
+// tree equal HEAD) and the ignored files of the upper that count as work.
+
+// shadowReport is the shadow job's report: folderShadowJob unmarshals it,
+// adds the git state and the bytes, and folder ls/status show it.
+type shadowReport struct {
+	Mode                 string            `json:"mode"`
+	Head                 string            `json:"head"`
+	HeadTree             string            `json:"head_tree"`
+	IndexTree            string            `json:"index_tree"`
+	WTree                string            `json:"w_tree"`
+	Clean                bool              `json:"clean"`
+	IgnoredWork          []string          `json:"ignored_work"`
+	IgnoredWorkNotStored []string          `json:"ignored_work_not_stored"`
+	IgnoredBuild         int               `json:"ignored_build"`
+	Modes                map[string]string `json:"modes"`
+	Commit               string            `json:"commit,omitempty"`
+	Unchanged            bool              `json:"unchanged"`
+	Taken                string            `json:"taken,omitempty"`
+	Waiting              string            `json:"waiting,omitempty"`
+	Seconds              float64           `json:"seconds"`
+}
+
+// shadowTake is one run of the shadow job: the folder, the view it reads and
+// the object stores git borrows from.
+type shadowTake struct {
+	r               *folderRecord
+	fov             string
+	store, base     string
+	scratch         string
+	view            string
+	objects         string
+	gitView, shadow string
+	extra           []string
+}
+
+// env: the shadow job's git environment. The view's objects are the folder's
+// own (objects of the shadow repository and of what the client delivered);
+// everything the job writes goes to SCRATCH/objects, never into the folder's
+// repositories.
+func (s *shadowTake) env(index string) []string {
+	alts := append([]string{filepath.Join(s.gitView, "objects"), filepath.Join(s.shadow, "objects"), s.store}, s.extra...)
+	e := append(scrubEnv(os.Environ()), "GIT_DIR="+s.gitView, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_AUTHOR_NAME=overlayfs-pipeline", "GIT_AUTHOR_EMAIL=overlayfs-pipeline@localhost",
+		"GIT_COMMITTER_NAME=overlayfs-pipeline", "GIT_COMMITTER_EMAIL=overlayfs-pipeline@localhost",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES="+strings.Join(alts, ":"),
+		"GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_WORK_TREE="+s.view, "GIT_OBJECT_DIRECTORY="+s.objects)
+	if index != "" {
+		e = append(e, "GIT_INDEX_FILE="+index)
+	}
+	return e
+}
+
+// git: one engine-side git run with the shadow environment. WORK names the
+// directory git walks (the view): the call goes through noSymFollow, so no
+// link the client placed is followed on the way (ruling F1/F3).
+func (s *shadowTake) git(in []byte, work, index string, args ...string) (string, error) {
+	var cmd *exec.Cmd
+	if work == "" {
+		cmd = serviceGit(s.r, s.gitView, args...)
+	} else {
+		p := noSymFollow(work)
+		cmd = sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + s.r.EmptyHooks, "-c", "core.fsmonitor=false",
+			"-c", "safe.directory=*", "-c", "protocol.allow=never"}, args...)...)...)
+	}
+	cmd.Env = s.env(index)
+	cmd.Dir = "/"
+	cmd.Stdin = bytes.NewReader(in)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("folder %s: git %s: %w: %s", s.r.ID, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (s *shadowTake) out(work, index string, args ...string) (string, error) {
+	return s.git(nil, work, index, args...)
+}
+
+// viewRef: the object id the ref NAME (HEAD, refs/...) of the git view names,
+// read from its files (loose, then packed-refs), "" when it does not resolve.
+// No git runs: git skips a ref whose object is missing, which would hide a ref
+// the folder has to wait for (folder_rechain.py view_ref).
+func viewRef(gitDir, name string) string {
+	for range 5 {
+		b, err := os.ReadFile(filepath.Join(gitDir, name))
+		if err != nil {
+			break
+		}
+		v := strings.TrimSpace(string(b))
+		if ref, ok := strings.CutPrefix(v, "ref: "); ok {
+			name = ref
+			continue
+		}
+		if oidPattern.MatchString(v) {
+			return v
+		}
+		return ""
+	}
+	packed, err := os.ReadFile(filepath.Join(gitDir, "packed-refs"))
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(string(packed), "\n") {
+		if oid, ref, found := strings.Cut(strings.TrimSpace(l), " "); found && ref == name && oidPattern.MatchString(oid) {
+			return oid
+		}
+	}
+	return ""
+}
+
+// viewRefs: {refname: oid} of the view's refs below PREFIXES, loose files and
+// packed-refs (folder_rechain.py view_refs).
+func viewRefs(gitDir string, prefixes ...string) map[string]string {
+	refs := map[string]string{}
+	if packed, err := os.ReadFile(filepath.Join(gitDir, "packed-refs")); err == nil {
+		for _, l := range strings.Split(string(packed), "\n") {
+			oid, ref, found := strings.Cut(strings.TrimSpace(l), " ")
+			if !found || !oidPattern.MatchString(oid) {
+				continue
+			}
+			for _, p := range prefixes {
+				if strings.HasPrefix(ref, p+"/") {
+					refs[ref] = oid
+				}
+			}
+		}
+	}
+	for _, p := range prefixes {
+		root := filepath.Join(gitDir, p)
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			rel, e := filepath.Rel(gitDir, path)
+			if e != nil {
+				return nil
+			}
+			if oid := viewRef(gitDir, rel); oid != "" {
+				refs[rel] = oid
+			}
+			return nil
+		})
+	}
+	return refs
+}
+
+// recoverIndexBlobs (folder_rechain.py recover_index_blobs, ruling F8): the
+// index's blobs the service does not have, recovered from the folder's tree
+// where the file the view shows still hashes to the index's blob; written into
+// the job's object directory. Returns the paths still missing.
+func (s *shadowTake) recoverIndexBlobs() []string {
+	listed, err := s.out(s.view, "", "ls-files", "-s", "-z")
+	if err != nil {
+		return nil
+	}
+	type entry struct{ mode, path string }
+	need := map[string]entry{}
+	var oids []string
+	for _, l := range strings.Split(listed, "\x00") {
+		meta, path, found := strings.Cut(l, "\t")
+		if !found {
+			continue
+		}
+		f := strings.Fields(meta)
+		if len(f) < 2 || f[0] == "160000" {
+			continue
+		}
+		if _, seen := need[f[1]]; !seen {
+			need[f[1]] = entry{f[0], path}
+			oids = append(oids, f[1])
+		}
+	}
+	if len(oids) == 0 {
+		return nil
+	}
+	check, err := s.git([]byte(strings.Join(oids, "\n")+"\n"), "", "", "cat-file", "--batch-check")
+	if err != nil {
+		return nil
+	}
+	var still []string
+	for _, l := range strings.Split(check, "\n") {
+		if !strings.HasSuffix(l, " missing") {
+			continue
+		}
+		oid := strings.Fields(l)[0]
+		ent, ok := need[oid]
+		if !ok {
+			continue
+		}
+		var data []byte
+		if ent.mode == "120000" {
+			if st, e := lstatNoFollow(s.view, ent.path); e == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				data, _ = os.ReadFile(filepath.Join(s.view, ent.path))
+			}
+		} else {
+			data, _ = os.ReadFile(filepath.Join(s.view, ent.path))
+		}
+		if data != nil {
+			got, e := s.git(data, "", "", "hash-object", "-w", "--no-filters", "--stdin")
+			if e == nil && got == oid {
+				continue
+			}
+		}
+		still = append(still, ent.path)
+	}
+	return still
+}
+
+// shadowIgnored: the upper's files git ignores in VIEW, decided per repository
+// (a path inside a submodule follows the submodule's own rules;
+// folder_rechain.py ignored_upper).
+func (s *shadowTake) shadowIgnored(gitlinks []string) ([]string, error) {
+	files, err := upperFiles(s.r.upper())
+	if err != nil {
+		return nil, err
+	}
+	groups := map[string][]string{}
+	for _, q := range files {
+		owner := ""
+		for _, gl := range gitlinks {
+			if strings.HasPrefix(q, gl+"/") && len(gl) > len(owner) {
+				owner = gl
+			}
+		}
+		groups[owner] = append(groups[owner], q)
+	}
+	var ignored []string
+	for owner, paths := range groups {
+		in := append([]string{}, paths...)
+		dir := s.gitView
+		if owner != "" {
+			dir = filepath.Join(s.gitView, "modules", owner)
+			if st, e := os.Stat(dir); e != nil || !st.IsDir() {
+				continue
+			}
+			in = nil
+			for _, q := range paths {
+				in = append(in, strings.TrimPrefix(q, owner+"/"))
+			}
+		}
+		p := noSymFollow(s.view)
+		cmd := sessionCommand(p[0], append(p[1:], append([]string{"git", "-c", "core.hooksPath=" + s.r.EmptyHooks, "-c", "core.fsmonitor=false",
+			"-c", "safe.directory=*", "-c", "protocol.allow=never"}, "check-ignore", "--stdin", "-z")...)...)
+		if owner == "" {
+			// The folder's own repository: the job's environment (the view's
+			// objects borrow from the shadow repository and the canonical ones).
+			cmd.Env = s.env("")
+		} else {
+			// A submodule's repository is the git view's modules/<path>; its
+			// rules decide for the files below it.
+			cmd.Env = append(folderGitEnv(dir), "GIT_WORK_TREE="+filepath.Join(s.view, owner))
+		}
+		cmd.Dir = "/"
+		cmd.Stdin = strings.NewReader(strings.Join(in, "\x00") + "\x00")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+				return nil, fmt.Errorf("folder %s: check-ignore in %q: %w: %s", s.r.ID, owner, err, strings.TrimSpace(stderr.String()))
+			}
+		}
+		for _, q := range strings.Split(string(out), "\x00") {
+			if q == "" {
+				continue
+			}
+			if owner != "" {
+				q = owner + "/" + q
+			}
+			ignored = append(ignored, q)
+		}
+	}
+	slices.Sort(ignored)
+	return slices.Compact(ignored), nil
+}
+
+// globCase: fnmatch.fnmatchcase (folder_rechain.py's ignored-work match): '*'
+// matches any run of characters including '/', '?' one character, [set] and
+// [!set] a class. filepath.Match would differ on '*': it stops at '/'.
+func globCase(pattern, name string) bool {
+	pi, ni := 0, 0
+	starP, starN := -1, -1
+	for ni < len(name) {
+		switch {
+		case pi < len(pattern) && pattern[pi] == '*':
+			starP, starN = pi, ni
+			pi++
+		case pi < len(pattern) && pattern[pi] == '?':
+			pi++
+			ni++
+		case pi < len(pattern) && pattern[pi] == '[':
+			cls, next, negate := "", pi+1, false
+			if next < len(pattern) && (pattern[next] == '!' || pattern[next] == '^') {
+				negate, next = true, next+1
+			}
+			if next < len(pattern) && pattern[next] == ']' {
+				cls, next = "]", next+1
+			}
+			for next < len(pattern) && pattern[next] != ']' {
+				cls += string(pattern[next])
+				next++
+			}
+			if next >= len(pattern) { // no closing bracket: a literal '['
+				if name[ni] != '[' {
+					return false
+				}
+				pi++
+				ni++
+				continue
+			}
+			hit, ok := matchClass(cls, name[ni])
+			if !ok || hit == negate {
+				return false
+			}
+			pi, ni = next+1, ni+1
+		case pi < len(pattern) && pattern[pi] == name[ni]:
+			pi++
+			ni++
+		case starP >= 0:
+			starN++
+			pi, ni = starP+1, starN
+		default:
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+// matchClass: whether C is in the set CLS (a-z ranges and single characters).
+func matchClass(cls string, c byte) (hit, ok bool) {
+	ok = true
+	for i := 0; i < len(cls); i++ {
+		if i+2 < len(cls) && cls[i+1] == '-' {
+			if cls[i] <= c && c <= cls[i+2] {
+				hit = true
+			}
+			i += 2
+			continue
+		}
+		if cls[i] == c {
+			hit = true
+		}
+	}
+	return hit, ok
+}
+
+// shadowRecordOf: the commit, record and working-tree id of the folder's
+// shadow ref, or ("", nil, "", reason) when it is missing or unreadable
+// (folder_rechain.py shadow_record; readShadowRecord in folder_shadow.go reads
+// the same record without its working tree).
+func shadowRecordOf(r *folderRecord) (string, map[string]any, string, string) {
+	repo := r.shadowRepo()
+	if _, err := os.Stat(repo); err != nil {
+		return "", nil, "", "no shadow repository " + repo
+	}
+	commit, err := gitOutput(repo, "rev-parse", "--verify", "-q", shadowRefPrefix+r.ID+"^{commit}")
+	if err != nil {
+		return "", nil, "", "no shadow ref " + shadowRefPrefix + r.ID + " in " + repo
+	}
+	body, err := gitOutput(repo, "cat-file", "commit", commit)
+	if err != nil {
+		return "", nil, "", "shadow " + commit + " unreadable: " + err.Error()
+	}
+	parts := strings.SplitN(body, "\n\n", 3)
+	if len(parts) < 3 {
+		return "", nil, "", "shadow " + commit + ": its record does not parse"
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(parts[2]), &rec); err != nil {
+		return "", nil, "", "shadow " + commit + ": its record does not parse"
+	}
+	wTree := ""
+	if f := strings.Fields(strings.SplitN(body, "\n", 2)[0]); len(f) == 2 && f[0] == "tree" {
+		wTree = f[1]
+	}
+	missing, err := gitOutput(repo, "rev-list", "--objects", "--missing=print", commit, "--")
+	if err != nil {
+		return "", nil, "", "shadow " + commit + " unreadable: " + err.Error()
+	}
+	for _, l := range strings.Split(missing, "\n") {
+		if strings.HasPrefix(l, "?") {
+			return "", nil, "", "shadow " + commit + " unreadable: object " + l[1:] + " missing"
+		}
+	}
+	return commit, rec, wTree, ""
+}
+
+// sameJSON: whether two report values are equal as JSON (the record's values
+// come back from json.Unmarshal, the fresh ones from Go types).
+func sameJSON(a, b any) bool {
+	x, err1 := json.Marshal(a)
+	y, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && bytes.Equal(x, y)
+}
+
+// takeShadow is the shadow job (folder_rechain.py take_shadow). It returns the
+// report; a folder whose objects the service lacks waits for its next request
+// (ruling F8) and the report says so.
+func (s *shadowTake) takeShadow() (shadowReport, error) {
+	rep := shadowReport{Mode: "shadow"}
+	if err := ensureShadowRepo(s.r); err != nil {
+		return rep, err
+	}
+	s.gitView = s.r.gitView()
+	s.shadow = s.r.shadowRepo()
+	lower, err := (&rechainRunner{r: s.r, fov: s.fov}).masked(s.r.Lowers)
+	if err != nil {
+		return rep, err
+	}
+	if err = (&rechainRunner{r: s.r, fov: s.fov}).mount(s.view, lower, false); err != nil {
+		return rep, err
+	}
+	defer unmountQuietly(s.view)
+	// The objects HEAD, the branches, the tags and the index name must be in
+	// the service's repositories; a folder whose client never delivered them
+	// waits (ruling F8). The refs are read from the view's files: git would
+	// skip a ref whose object is missing.
+	refs := viewRefs(s.gitView, "refs/heads", "refs/tags")
+	tips := []string{viewRef(s.gitView, "HEAD")}
+	for _, oid := range refs {
+		tips = append(tips, oid)
+	}
+	missing := gitStateMissing(&gitStateRepo{r: s.r, gitdir: s.gitView, work: s.view, objects: s.objects,
+		alternates: append([]string{filepath.Join(s.gitView, "objects"), filepath.Join(s.shadow, "objects"), s.store}, s.extra...)}, tips, s.base)
+	if len(missing) == 0 {
+		var gone []string
+		for _, p := range s.recoverIndexBlobs() {
+			if len(p) > 3 {
+				p = p[:3]
+			}
+			gone = append(gone, "index entries "+p)
+		}
+		missing = gone
+	}
+	if len(missing) > 0 {
+		rep.Waiting = gitStateWaiting("objects of HEAD, the branches, tags or index (" + strings.Join(missing[:min(3, len(missing))], ", ") + ")")
+		return rep, nil
+	}
+	head, err := s.out(s.view, "", "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return rep, err
+	}
+	headTree, err := s.out(s.view, "", "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		return rep, err
+	}
+	// I: the folder's index; W: its working tree (index + add -A), both through
+	// a copy of the index, so the folder's own index is not touched.
+	idx := filepath.Join(s.scratch, "index")
+	if b, e := os.ReadFile(filepath.Join(s.gitView, "index")); e == nil {
+		if e = os.WriteFile(idx, b, 0600); e != nil {
+			return rep, e
+		}
+	} else if _, e = s.out(s.view, idx, "read-tree", "HEAD"); e != nil {
+		return rep, e
+	}
+	iTree, err := s.out(s.view, idx, "write-tree")
+	if err != nil {
+		return rep, err
+	}
+	if _, err = s.out(s.view, idx, "add", "-A"); err != nil {
+		return rep, err
+	}
+	wTree, err := s.out(s.view, idx, "write-tree")
+	if err != nil {
+		return rep, err
+	}
+	listed, err := s.out(s.view, "", "ls-tree", "-r", "-z", wTree)
+	if err != nil {
+		return rep, err
+	}
+	var gitlinks []string
+	for _, l := range strings.Split(listed, "\x00") {
+		if strings.HasPrefix(l, "160000 ") {
+			if _, p, ok := strings.Cut(l, "\t"); ok {
+				gitlinks = append(gitlinks, p)
+			}
+		}
+	}
+	ignored, err := s.shadowIgnored(gitlinks)
+	if err != nil {
+		return rep, err
+	}
+	build := s.r.BuildDirs
+	var work, unstored, stored []string
+	for _, q := range ignored {
+		worth := !underBuildDir(q, build)
+		for _, g := range s.r.IgnoredWork {
+			worth = worth || globCase(g, q)
+		}
+		if !worth {
+			continue
+		}
+		work = append(work, q)
+		sub := false
+		for _, gl := range gitlinks {
+			sub = sub || strings.HasPrefix(q, gl+"/")
+		}
+		if sub {
+			unstored = append(unstored, q)
+		} else {
+			stored = append(stored, q)
+		}
+	}
+	// A5: the ignored files outside the build directories are the agent's work,
+	// so the shadow keeps them too (a file inside a submodule belongs to the
+	// submodule's repository and is not stored).
+	sTree := wTree
+	if len(stored) > 0 {
+		if _, err = s.git([]byte(strings.Join(stored, "\x00")+"\x00"), s.view, idx, "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+			return rep, err
+		}
+		if sTree, err = s.out(s.view, idx, "write-tree"); err != nil {
+			return rep, err
+		}
+	}
+	// The permission bits a tree cannot hold (mode 100644/100755 only).
+	modes := map[string]string{}
+	listed, err = s.out(s.view, "", "ls-tree", "-r", "-z", sTree)
+	if err != nil {
+		return rep, err
+	}
+	for _, l := range strings.Split(listed, "\x00") {
+		meta, path, ok := strings.Cut(l, "\t")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(meta)
+		if len(f) < 3 || (f[0] != "100644" && f[0] != "100755") {
+			continue
+		}
+		st, e := lstatNoFollow(s.view, path)
+		if e != nil {
+			continue
+		}
+		want := uint32(0644)
+		if f[0] == "100755" {
+			want = 0755
+		}
+		if perm := st.Mode & 07777; perm != want {
+			modes[path] = fmt.Sprintf("%04o", perm)
+		}
+	}
+	unmountQuietly(s.view)
+	refs = map[string]string{}
+	out, err := s.out("", "", "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags")
+	if err != nil {
+		return rep, err
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if name, oid, ok := strings.Cut(strings.TrimSpace(l), " "); ok {
+			refs[name] = oid
+		}
+	}
+	rep.Head, rep.HeadTree, rep.IndexTree, rep.WTree = head, headTree, iTree, sTree
+	rep.Clean = iTree == headTree && wTree == headTree
+	rep.IgnoredWork, rep.IgnoredWorkNotStored, rep.IgnoredBuild = rechainList(work), rechainList(unstored), len(ignored)-len(work)
+	rep.Modes = modes
+	prev, prec, prevW, why := shadowRecordOf(s.r)
+	// Unchanged: the recorded state is the one just read. The working-tree id is
+	// the previous commit's own tree (the record does not repeat it).
+	if prev != "" && why == "" && prevW == sTree && sameJSON(prec["head"], head) && sameJSON(prec["index_tree"], iTree) &&
+		sameJSON(prec["refs"], refs) && sameJSON(prec["modes"], modes) {
+		rep.Commit, rep.Unchanged = prev, true
+		if t, ok := prec["taken"].(string); ok {
+			rep.Taken = t
+		}
+		return rep, nil
+	}
+	taken := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	rec := map[string]any{"folder": s.r.ID, "base": s.base, "head": head, "index_tree": iTree, "refs": refs, "modes": modes, "taken": taken}
+	index, err := s.out("", "", "commit-tree", iTree, "-p", head, "-m", "folder shadow: index")
+	if err != nil {
+		return rep, err
+	}
+	parents := []string{head, index}
+	seen := map[string]bool{head: true, index: true}
+	var more []string
+	for _, oid := range refs {
+		if !seen[oid] {
+			seen[oid] = true
+			more = append(more, oid)
+		}
+	}
+	slices.Sort(more)
+	parents = append(parents, more...)
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return rep, err
+	}
+	argv := []string{"commit-tree", sTree}
+	for _, p := range parents {
+		argv = append(argv, "-p", p)
+	}
+	msg := "overlayfs-pipeline folder shadow " + s.r.ID + "\n\n" + string(body) + "\n"
+	commit, err := s.git([]byte(msg), "", "", argv...)
+	if err != nil {
+		return rep, err
+	}
+	// Everything the commit reaches that neither the published line (the
+	// canonical objects) nor the previous shadow already holds, into one new
+	// pack of the shadow repository.
+	shadowObjs := filepath.Join(s.shadow, "objects")
+	if err := os.MkdirAll(filepath.Join(shadowObjs, "pack"), 0700); err != nil {
+		return rep, err
+	}
+	revs := commit + "\n"
+	for _, q := range []string{s.base, prev} {
+		if q != "" {
+			revs += "^" + q + "\n"
+		}
+	}
+	pack := serviceGit(s.r, s.shadow, "-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "pack-objects", "--revs",
+		"--honor-pack-keep", "-q", filepath.Join(shadowObjs, "pack", "pack"))
+	pack.Env = append(folderGitEnv(s.shadow, append([]string{s.objects, filepath.Join(s.gitView, "objects"), s.store}, s.extra...)...), "GIT_OBJECT_DIRECTORY="+shadowObjs)
+	pack.Stdin = strings.NewReader(revs)
+	var perr bytes.Buffer
+	pack.Stderr = &perr
+	if err := pack.Run(); err != nil {
+		return rep, fmt.Errorf("folder %s: pack the shadow state: %w: %s", s.r.ID, err, strings.TrimSpace(perr.String()))
+	}
+	upd := []string{"-c", "core.fsync=all", "update-ref", "-m", "shadow " + taken, shadowRefPrefix + s.r.ID, commit}
+	if prev != "" {
+		upd = append(upd, prev)
+	}
+	if _, err := shadowGitRun(s.shadow, upd...); err != nil {
+		return rep, err
+	}
+	rep.Commit, rep.Taken = commit, taken
+	return rep, nil
+}
+
+// runShadowGo is the shadow job's entry (runRechainScriptTo): the scratch of
+// its own (never the rechain's), the report on OUT. Nothing of the folder's
+// state is written; a kill leaves the scratch, which the next run removes.
+func runShadowGo(r *folderRecord, fov, store, base string, out io.Writer) error {
+	t0 := time.Now()
+	s := &shadowTake{r: r, fov: fov, store: store, base: base, scratch: r.scratch() + "-shadow", view: filepath.Join(r.scratch()+"-shadow", "view")}
+	s.objects = filepath.Join(s.scratch, "objects")
+	if r.SentObjects != "" && filepath.Join(r.SentObjects, "objects") != store {
+		s.extra = []string{filepath.Join(r.SentObjects, "objects")}
+	}
+	unmountQuietly(s.view)
+	if err := os.RemoveAll(s.scratch); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(s.objects, "info"), 0700); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.view, 0700); err != nil {
+		return err
+	}
+	defer os.RemoveAll(s.scratch)
+	if _, err := buildFolderGitView(r); err != nil {
+		return err
+	}
+	rep, err := s.takeShadow()
+	if err != nil {
+		return err
+	}
+	if rep.Waiting != "" {
+		// As folder_rechain.py: a waiting job reports the reason and nothing
+		// else (nothing of the folder's state was read).
+		return json.NewEncoder(out).Encode(map[string]any{"mode": "shadow", "waiting": rep.Waiting,
+			"seconds": time.Since(t0).Seconds()})
+	}
+	rep.Seconds = time.Since(t0).Seconds()
+	return json.NewEncoder(out).Encode(rep)
 }

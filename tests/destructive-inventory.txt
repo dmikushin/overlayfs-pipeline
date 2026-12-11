@@ -51,6 +51,11 @@
 # and a kill leaves no name (signed-lists6 found .reply-*/.stderr-* left in <uppers>); added
 # folder_adopt_worktree.go:unregisterWorktree (the rename aside and the removal of the whole aside root, moved out of
 # finishWorktreeAdopt; journal: kill point worktree-adopt-unregistered). 109 rows.
+# Slice c2shadow (this branch, unsigned) added the two rows of folder_rechain_go.go:runShadowGo and
+# folder_rechain_go.go:takeShadow: the shadow job is Go now (folder_rechain.py --mode shadow ported), so its
+# scratch-shadow directory and the index copy in it are the engine's own site; restore stays in the Python script.
+# 119 rows, one per derived function, KINDS equal to the derivation (runShadowGo rmtree, takeShadow overwrite; the
+# derivation scans .go files only, so the Python script keeps no row).
 # Previous signature (covers none of the current rows; the gate stays red until an independent review signs again):
 #   GLM-5.3 (Dario agent, independent reviewer signed-lists5) 2026-12-09 f1038464d237
 # signed-by: Dario agent (independent reviewer signed-lists8, subagent of adc6b3d7) 2026-12-11 389c4b6
@@ -110,6 +115,8 @@ folder_overlay.go:overlayGitfileMask	overwrite,rmtree	idempotent:folder_overlay.
 folder_rechain_go.go:indexTrees	overwrite	idempotent:folder_rechain_go.go:plan (the index trees are rebuilt from the plan on every attempt; a kill leaves them for the next run, which recomputes them)
 folder_rechain_go.go:plan	overwrite,rename,rmtree	idempotent:folder_rechain_go.go:plan (every attempt removes <store>/rechain-plan.tmp before writing it and renames it into place atomically; a kill before the rename leaves a .tmp the next attempt removes, after it the plan is the record the recovery reads; kill point folder-planned)
 folder_rechain_go.go:runRechainGo	rmtree	journal
+folder_rechain_go.go:runShadowGo	rmtree	idempotent:folder_rechain_go.go:runShadowGo (every run unmounts and removes <store>/scratch-shadow before recreating it, as folderGitState does for scratch-gitstate; folder.go:folderRemove removes it with the store; the shadow ref moves only after the state it names is complete, so a kill before it leaves the previous shadow, one after it an unreferenced object the cap check and gcShadowRepo collect)
+folder_rechain_go.go:takeShadow	overwrite	idempotent:folder_rechain_go.go:runShadowGo (the scratch index is copied from the folder's own index on every run, inside the scratch the run removes first, so a kill leaves nothing the next run reads)
 folder_gitstate_go.go:folderGitState	rmtree	idempotent:folder_gitstate_go.go:folderGitState (every shadow job unmounts and removes scratch-gitstate before recreating it; folder.go:folderRemove removes it with the store)
 folder_repo.go:applyLayerDir	overwrite,rmtree	idempotent:folder_repo.go:buildFolderRepo (writes only into <repo>.tmp, removed before every build and by undoCreate; folder_create_kill_points at folder-create-repo)
 folder_repo.go:buildFolderRepo	overwrite,rename,rmtree	journal

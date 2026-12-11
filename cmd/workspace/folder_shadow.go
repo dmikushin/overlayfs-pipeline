@@ -947,8 +947,8 @@ func gcShadowRepo(repo string) error {
 }
 
 // folderShadowJob is the shadow job (folder-job, the folder's lock held by
-// the caller): folder_rechain.py --mode shadow and folderGitState on the
-// folder's git view, the classifier's HEAD ref, then the cap: the shadow
+// the caller): runShadowGo (folder_rechain_go.go) and folderGitState on
+// the folder's git view, the classifier's HEAD ref, then the cap: the shadow
 // repository is collected when it grows, and a shadow that leaves it above
 // the cap is refused (its refs set back, its objects collected) and reported
 // as "refused". Prints the combined report.

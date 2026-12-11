@@ -1887,41 +1887,35 @@ func folderPrepare(cfg *Config, r *folderRecord, fov string) error {
 }
 
 func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string) error {
-	if mode == "rechain" || mode == "materialize" {
-		return runRechainGo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
+	if mode == "restore" {
+		return runRechainScriptTo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
 	}
-	return runRechainScriptTo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
+	if mode == "shadow" {
+		return runShadowGo(r, fov, store, base, os.Stdout)
+	}
+	return runRechainGo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
 }
 
-// runRechainScriptTo is runRechainScript with the script's report written to OUT.
+// runRechainScriptTo is runRechainScript with the report written to OUT: the
+// shadow job's (runShadowGo) or, for restore, the Python script's.
 func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, newLowers []string, base string, out io.Writer) error {
+	if mode == "shadow" {
+		return runShadowGo(r, fov, store, base, out)
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	// A shadow has scratch of its own: never the rechain's (wiped at start).
 	scratch := r.scratch()
-	if mode == "shadow" {
-		scratch = r.scratch() + "-shadow"
-	}
 	args := []string{filepath.Join(filepath.Dir(self), "folder_rechain.py"), "--mode", mode,
 		"--upper", r.upper(), "--work", r.work(), "--old-lowers", strings.Join(oldLowers, ":"),
 		"--new-lowers", strings.Join(newLowers, ":"), "--store", store, "--new-base", base,
 		"--scratch", scratch, "--plan", r.planDir(), "--fov", fov,
 		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks,
 		"--build-dirs", strings.Join(r.BuildDirs, ":"), "--ignored-work", strings.Join(r.IgnoredWork, ":")}
-	switch mode {
-	case "shadow":
-		args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--folder", r.ID,
-			"--published", r.Pending.Base)
-	case "restore":
-		// The lost folder's objects (its HEAD, its sent base) are in its shadow repository.
-		args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--old-base", r.Pending.OldBase,
-			"--extra-objects", filepath.Join(r.shadowRepo(), "objects"))
-	}
-	if r.SentObjects != "" && mode != "restore" {
-		args = append(args, "--extra-objects", filepath.Join(r.SentObjects, "objects"))
-	}
+	// restore: the lost folder's objects (its HEAD, its sent base) are in its shadow repository.
+	args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--old-base", r.Pending.OldBase,
+		"--extra-objects", filepath.Join(r.shadowRepo(), "objects"))
 	if r.Repo != "" {
 		// Engine-side git runs on the service-owned git view, never on the
 		// repository the client writes (ruling F3; folder_gitview.go).
@@ -1940,7 +1934,7 @@ func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, new
 	if err := cmd.Run(); err != nil {
 		return err
 	}
-	if r.Repo != "" && mode != "shadow" {
+	if r.Repo != "" {
 		// The objects the job made (the rechain's merge and index commits,
 		// a materialized base's, blobs recovered from the tree) go into the
 		// folder's shadow repository too: the next job reads them from there,
