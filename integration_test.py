@@ -428,7 +428,7 @@ class Daemon:
     # `up` books a workspace container in the workspace program (R3: "up is the workspace program's command");
     # `down` stays the service's (it stops a project as workspaced's own operator command, and the kill-point
     # scenarios measure its journal on the service side), and `ps` is the service's inventory too.
-    CLIENT_PROGRAMS = {'up': 'workspace', 'config': 'workspace', 'explain': 'workspace', 'project': 'workspace',
+    CLIENT_PROGRAMS = {'up': 'workspace', 'config': 'workspace', 'explain': 'workspace',
                        'status': 'workspace', 'list': 'workspace', 'head': 'workspace', 'sweep': 'workspace',
                        'folder': 'workspace'}
     # workspaced keeps answering these without a config (unsplitClientCommands, internal/engine/main.go:219).
@@ -2124,7 +2124,9 @@ def review_r7_boot_reset(tmp):
         restart_daemon(f, {'BUILD_SNAPSHOTTER_TEST_BOOT_ID': boot})
         assert left() == [], (step, left())
         assert (f.p.state / 'boot-id').read_text().strip() == boot and (f.p.backend / '.store-id').read_text() == store_id
-        good(f.d.client('project', '-project', 'p'))
+        # The service's record of the project (`workspaced project`); the workspace program has no such word.
+        good(subprocess.run([str(binary), 'project', '-config', str(f.p.config), '-project', 'p'],
+                            capture_output=True, text=True, env=f.d.env))
         assert generation_back(f, 'p')
         print(f'PASS: new boot (killed at {step}), store id kept: the dead boot\'s lease and mount point cleared', flush=True)
     f.d.stop()
