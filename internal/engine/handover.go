@@ -5,7 +5,7 @@ package engine
 // The serving daemon takes SIGUSR2 (the unit's ExecReload; `handover PREFIX`,
 // which install.sh --activate runs) as "hand over to the release that
 // PREFIX/current names now". It starts os.Args[0] again (the unit execs
-// PREFIX/current/build-snapshotter, so that path now names the new release)
+// PREFIX/current/workspaced, so that path now names the new release)
 // and passes it, by descriptor, the listening control socket, the control
 // lock, the listening plugin socket and the plugin lock. Both daemons then
 // hold the same sockets and locks, so no third daemon can start, no client
@@ -177,7 +177,7 @@ type handoverRecord struct {
 func startSuccessor(control *net.UnixListener, controlLock *os.File, plugin *net.UnixListener, pluginLock *os.File) (int, string, error) {
 	path := os.Args[0]
 	if !filepath.IsAbs(path) {
-		return 0, "", fmt.Errorf("the daemon was started as %q, not by an absolute path (PREFIX/current/build-snapshotter), so the new release cannot be found", path)
+		return 0, "", fmt.Errorf("the daemon was started as %q, not by an absolute path (PREFIX/current/workspaced), so the new release cannot be found", path)
 	}
 	if err := checkRelease(path); err != nil {
 		return 0, "", err
@@ -253,20 +253,21 @@ func dupListener(l *net.UnixListener, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-// handoverCommand is `build-snapshotter handover PREFIX`: it asks the serving
-// daemon of every pipeline that runs PREFIX/current/build-snapshotter to hand
+// handoverCommand is `workspaced handover PREFIX`: it asks the serving
+// daemon of every pipeline that runs PREFIX/current/workspaced to hand
 // over to the release PREFIX/current names now, and prints what happened.
 func handoverCommand(args []string) error {
+	name := programNameForSelf(ProgramWorkspaced)
 	if len(args) != 1 || !filepath.IsAbs(args[0]) {
-		return usageError{errors.New("usage: build-snapshotter handover PREFIX (absolute; the daemons run PREFIX/current/build-snapshotter)")}
+		return usageError{fmt.Errorf("usage: %s handover PREFIX (absolute; the daemons run PREFIX/current/%s)", name, name)}
 	}
 	prefix := filepath.Clean(args[0])
-	entry := filepath.Join(prefix, "current", "build-snapshotter")
+	entry := filepath.Join(prefix, "current", name)
 	target, err := filepath.EvalSymlinks(entry)
 	if err != nil {
 		return fmt.Errorf("handover: %s: %w", entry, err)
 	}
-	// Every daemon process started as PREFIX/current/build-snapshotter, by
+	// Every daemon process started as PREFIX/current/workspaced, by
 	// the control socket of its config.
 	daemons := map[string][]int{}
 	procs, _ := os.ReadDir("/proc")
@@ -439,7 +440,7 @@ func checkRelease(path string) error {
 	// `handover` without arguments answers with its usage line in every
 	// release that has it.
 	out, _ := sessionCommand(exe, "handover").CombinedOutput()
-	if !bytes.Contains(out, []byte("build-snapshotter handover PREFIX")) {
+	if !bytes.Contains(out, []byte(programNameForSelf(ProgramWorkspaced)+" handover PREFIX")) {
 		return fmt.Errorf("release %s has no socket handover (a release from before it); a switch to it needs a restart, which terminates requests in flight", dir)
 	}
 	return nil

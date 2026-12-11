@@ -25,11 +25,15 @@ import (
 
 // Exit codes. Build commands keep their own exit status.
 const (
-	exitFailure   = 1
-	exitUsage     = 2
-	exitTempfail  = 75 // EX_TEMPFAIL: paused, low space or lock timeout; retry later
-	exitConfig    = 78 // EX_CONFIG: the service's configuration does not allow it; retrying does not help
-	componentName = "build-snapshotter"
+	exitFailure  = 1
+	exitUsage    = 2
+	exitTempfail = 75 // EX_TEMPFAIL: paused, low space or lock timeout; retry later
+	exitConfig   = 78 // EX_CONFIG: the service's configuration does not allow it; retrying does not help
+	// componentName is the `component=` field of every log record this engine writes. It names
+	// the daemon's program since R3 split the engine into workspaced and workspace; nothing
+	// outside this package parses it (the audit log, explain and the argv scrub read it through
+	// this constant, and no test, harness or script greps the literal).
+	componentName = "workspaced"
 )
 
 // usageError marks invalid invocations (exit 2).

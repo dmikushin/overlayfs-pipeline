@@ -93,7 +93,7 @@ func TestRedactingHandler(t *testing.T) {
 	var plain strings.Builder
 	hid := &redactingHandler{inner: slog.NewJSONHandler(&plain, nil), sink: &argvSink{}}
 	slog.New(hid).With("component", componentName, "snapshot", "p.1.git-x").Info("build failed", "error", "snapshotter said no")
-	if !strings.Contains(plain.String(), `"component":"build-snapshotter"`) || !strings.Contains(plain.String(), `"error":"snapshotter said no"`) {
+	if !strings.Contains(plain.String(), `"component":"workspaced"`) || !strings.Contains(plain.String(), `"error":"snapshotter said no"`) {
 		t.Fatal(plain.String())
 	}
 	cfg := &Config{LogFile: filepath.Join(dir, "audit.jsonl"), LogKeep: 1}

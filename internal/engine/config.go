@@ -107,7 +107,7 @@ type Config struct {
 	Folders string `json:"folders,omitempty"`
 	// FuseOverlayfs is the fork's binary the service mounts folders with;
 	// empty: bin/fuse-overlayfs of the release (install.sh lays the fork
-	// there, beside build-snapshotter).
+	// there, beside workspaced).
 	FuseOverlayfs string `json:"fuse_overlayfs,omitempty"`
 	// MaxClients caps the daemon's open client connections; more are
 	// refused with exit 75 at once.
