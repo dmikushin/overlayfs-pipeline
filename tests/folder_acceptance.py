@@ -140,6 +140,10 @@ class Env:
                     "-socket", self.svc + "/run/plugin.sock", "-state", self.svc + "/state", "-view", self.svc + "/view",
                     "-projects", self.svc + "/projects", "-control", RUN + "/control.sock", "-min-free-bytes", "0",
                     "-user-quota", "off", "-project-path", self.bp, "-project-path", self.svc + "/projects",
+                    # Every acceptance root of these users: each run of integration_test.py's kill drivers and b6 uses
+                    # its own (FOLDER_ROOT, /dev/shm/slice-folder/acc-it-*), the service's config is shared, so the next
+                    # run's files must be under a prefix it allows -- the run's root and its parent (the lanes' roots).
+                    "-project-path", self.X, "-project-path", os.path.dirname(os.path.abspath(self.X)),
                     "-log-file", self.svc + "/audit.jsonl",
                     "-checkpoint-depth", self.a.checkpoint_depth)
         self.start_daemon()
