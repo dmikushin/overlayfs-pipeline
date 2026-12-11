@@ -1871,60 +1871,6 @@ def review_r4_store_kill_points(tmp):
 
 @scenario
 @via_identical
-def review_r4_pins_kill_points(tmp):
-    """R4: pin collection and submodule receive killed at each exported point are finished by the daemon's round: no
-    collection marker, no pin without its ref, no ref without its pin, only the published tip's submodule commit kept."""
-    # The exported daemon-pins family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
-    assert set(kill_points('daemon-pins')) == {'pins-written', 'pins-collecting', 'pins-ref-dropped', 'modules-ref-created'}, ('daemon-pins', set(kill_points('daemon-pins')) ^ {'pins-written', 'pins-collecting', 'pins-ref-dropped', 'modules-ref-created'})
-    f = project_fixture(tmp, maintenance_every=1000, module_pin_retention=1, reap_interval=1)
-    src, git = submodule_source(f, 'sm')
-    file, path = f.yml('sm')
-    good(f.d.client('up', '-f', str(file), '--source', str(src)))
-    mirror = f.projects / 'sm.modules' / 'lib.git'
-    n = [1]
-
-    def bump(times=2):
-        for _ in range(times):
-            n[0] += 1
-            (src / 'lib' / 'lib.txt').write_text(f'lib{n[0]}\n')
-            git(src / 'lib', 'commit', '-qam', f'lib{n[0]}')
-            git(src, 'commit', '-qam', f'bump lib {n[0]}')
-            # up --source moves the published line forward and receives the submodule commits (pins them).
-            good(f.d.client('up', '-f', str(file), '--source', str(src)))
-
-    def settled():
-        refs = set(f.git(mirror, 'for-each-ref', '--format=%(objectname)', 'refs/pipeline/').split())
-        pins = set(json.loads((mirror / 'pipeline-pins.json').read_text())) if (mirror / 'pipeline-pins.json').exists() else set()
-        tip = f.git(f.projects / 'sm.git', 'rev-parse', 'refs/heads/published:lib')
-        return not (mirror / 'pins.collecting').exists() and refs == pins == {tip}, (refs, pins, tip)
-
-    for point in ('pins-collecting', 'pins-ref-dropped', 'pins-written', 'atomic-temp:pipeline-pins.json'):
-        bump()
-        time.sleep(2)
-        r4_cli(f, point, 'sweep', '-apply')
-        r4_backdate_temps(f, mirror)
-        r4_restart(f)
-        wait_for(lambda: settled()[0] and not r4_temps(mirror), f'{point}: {settled()[1]} {r4_temps(mirror)}', 20)
-        print(f'PASS: pin collection killed at {point}: the round finished it (refs == pins == the tip\'s)', flush=True)
-    bump(1)
-    time.sleep(2)
-    good(f.p.cli('sweep', '-apply'))
-    reached = r4_daemon_killing(f, 'modules-ref-created')
-    n[0] += 1
-    (src / 'lib' / 'lib.txt').write_text(f'lib{n[0]}\n')
-    git(src / 'lib', 'commit', '-qam', f'lib{n[0]}')
-    git(src, 'commit', '-qam', f'bump lib {n[0]}')
-    r = f.d.client('up', '-f', str(file), '--source', str(src))
-    assert r.returncode != 0 and reached(), r.stderr[-300:]
-    r4_restart(f)
-    wait_for(lambda: settled()[0], f'modules-ref-created: {settled()[1]}', 20)
-    # up --source moved the published line before its receive was killed: the tip uses the unpinned ref, so the
-    # round pins it (an unused one it drops, as old pins).
-    print('PASS: a receive killed between its ref and its pin: the round pins the ref the tip uses and drops the rest', flush=True)
-    f.d.stop()
-
-@scenario
-@via_identical
 def review_r4_log_kill_points(tmp):
     """R4: an audit-log rotation killed after its shifts ends in one terminal state: every rotated log kept exactly once."""
     # The exported daemon-rejection family is exactly what this scenario kills at (journal-points; KILL_DRIVERS).
@@ -2160,7 +2106,7 @@ KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
                 'restore': 'review_r7_restore_state_persists',
                 'daemon-purge': 'review_r4_daemon_kill_points', 'daemon-project': 'review_r4_project_kill_points',
                 'daemon-up-existing': 'review_r4_existing_up_kill_points', 'daemon-store': 'review_r4_store_kill_points',
-                'daemon-pins': 'review_r4_pins_kill_points', 'daemon-rejection': 'review_r4_log_kill_points',
+                'daemon-rejection': 'review_r4_log_kill_points',
                 'daemon-archive': 'r4_archive_kill_points',
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',

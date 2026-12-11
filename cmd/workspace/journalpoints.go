@@ -68,7 +68,6 @@ func journalPoints() []journalPoint {
 	add("daemon-store", envKill, []string{"publication.go:runBuild"}, "build-lease-left")
 	add("daemon-store", envKill, []string{"publication.go:close"}, "transient-close")
 	add("daemon-pins", envKill, []string{"modules.go:receiveModules"}, "modules-ref-created")
-	add("daemon-pins", envKill, []string{"modules.go:collectPins"}, "pins-collecting", "pins-ref-dropped", "pins-written")
 	add("daemon-rejection", envKill, []string{"ops.go:openRotatingPath"}, "log-rotating")
 	// A folder's rechain (folder.go): journal <state>/folders/<id>.rechain,
 	// ended by folderRecover in recoveryPass: rolled back before the job's

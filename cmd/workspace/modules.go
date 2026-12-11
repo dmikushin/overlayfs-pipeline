@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -214,9 +213,6 @@ func (p *project) receiveModules(stream *os.File) error {
 			return fmt.Errorf("receive submodule %s: %w", modPath, err)
 		}
 		killPoint("modules-ref-created")
-		if err := touchPin(mirror, commit); err != nil {
-			return fmt.Errorf("receive submodule %s: %w", modPath, err)
-		}
 	}
 }
 
@@ -362,159 +358,7 @@ func (p *project) importModulesIn(modules *os.File, commit, repo string) error {
 	return p.checkModules(repo, commit, "")
 }
 
-// Every received submodule commit is pinned (refs/pipeline/<oid>) and its
-// last receipt recorded in <mirror>/pipeline-pins.json, so collectPins can
-// drop pins the published line no longer uses once they are older than
-// module_pin_retention_seconds (a landing in flight is younger).
-func pinsPath(mirror string) string { return filepath.Join(mirror, "pipeline-pins.json") }
-
-func readPins(mirror string) map[string]int64 {
-	pins := map[string]int64{}
-	if data, err := os.ReadFile(pinsPath(mirror)); err == nil {
-		_ = json.Unmarshal(data, &pins)
-	}
-	return pins
-}
-
-func touchPin(mirror, commit string) error {
-	pins := readPins(mirror)
-	pins[commit] = time.Now().Unix()
-	data, err := json.Marshal(pins)
-	if err != nil {
-		return err
-	}
-	return writeAtomic(pinsPath(mirror), data)
-}
-
-// usedModules maps each submodule path (nested joined with /) to the commits
-// the published tip uses, recursively.
-func (p *project) usedModules() (map[string]map[string]bool, error) {
-	used := map[string]map[string]bool{}
-	var walk func(dir, commit, prefix string) error
-	walk = func(dir, commit, prefix string) error {
-		links, err := gitlinks(dir, commit)
-		if err != nil {
-			return err
-		}
-		for _, l := range links {
-			if used[prefix+l.path] == nil {
-				used[prefix+l.path] = map[string]bool{}
-			}
-			used[prefix+l.path][l.commit] = true
-			if mirror := p.mirrorPath(prefix + l.path); dirExists(mirror) {
-				if err := walk(mirror, l.commit, prefix+l.path+"/"); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if tip, err := gitText(p.repo, "rev-parse", "--verify", publishedRef); err == nil {
-		if err := walk(p.repo, tip, ""); err != nil {
-			return used, err
-		}
-	}
-	return used, nil
-}
-
 func dirExists(dir string) bool {
 	info, err := os.Stat(dir)
 	return err == nil && info.IsDir()
-}
-
-// collectPins drops, in every mirror of the project, the pins the published
-// tip does not use that are older than the retention, then prunes what they
-// alone kept. It skips a project whose modules lock is busy (it runs inside a
-// sweep, which holds the maintenance lock: it must never wait for a lock
-// taken before maintenance).
-func (p *project) collectPins() (dropped int, err error) {
-	lock, err := lockFile(p.cfg, "project-"+p.name+".modules.lock", unix.LOCK_EX|unix.LOCK_NB, 0, "project "+p.name+" modules")
-	if err != nil {
-		return 0, nil
-	}
-	defer lock.Close()
-	used, err := p.usedModules()
-	if err != nil {
-		return 0, err
-	}
-	retention := time.Duration(p.cfg.ModulePinRetentionSeconds) * time.Second
-	err = filepath.WalkDir(p.modulesDir(), func(dir string, d os.DirEntry, werr error) error {
-		if werr != nil || !d.IsDir() || !strings.HasSuffix(dir, ".git") || strings.Contains(strings.TrimPrefix(dir, p.modulesDir()), ".git/") {
-			return werr
-		}
-		rel, _ := filepath.Rel(p.modulesDir(), dir)
-		modPath := filepath.ToSlash(strings.TrimSuffix(rel, ".git"))
-		pins := readPins(dir)
-		refs, err := gitIn(dir, "for-each-ref", "--format=%(objectname)", "refs/pipeline/")
-		if err != nil {
-			return err
-		}
-		// Journaled by pins.collecting (R4): a collection killed after
-		// dropping refs is finished (pins rewritten, objects pruned) by
-		// this same code, rerun by the daemon's recovery pass.
-		marker := filepath.Join(dir, pinsCollecting)
-		_, merr := os.Stat(marker)
-		changed := merr == nil
-		live := map[string]bool{}
-		var drop []string
-		for _, oid := range strings.Fields(refs) {
-			live[oid] = true
-			if _, pinned := pins[oid]; !pinned && used[modPath][oid] {
-				// A ref without its pin that the published tip uses: a
-				// receive killed at modules-ref-created after up --source
-				// had moved the line. Pin it, or every round finds it again.
-				pins[oid] = time.Now().Unix()
-				changed = true
-			}
-			if used[modPath][oid] || time.Since(time.Unix(pins[oid], 0)) < retention {
-				continue
-			}
-			drop = append(drop, oid)
-		}
-		// A pin whose ref is gone is the trace of a killed collection.
-		for oid := range pins {
-			if !live[oid] {
-				delete(pins, oid)
-				changed = true
-			}
-		}
-		if len(drop) > 0 && !changed {
-			if err := os.WriteFile(marker, nil, 0600); err != nil {
-				return err
-			}
-			changed = true
-			killPoint("pins-collecting")
-		}
-		for _, oid := range drop {
-			if _, err := gitIn(dir, "update-ref", "-d", "refs/pipeline/"+oid); err != nil {
-				return err
-			}
-			killPoint("pins-ref-dropped")
-			delete(pins, oid)
-			dropped++
-		}
-		if changed {
-			if _, err := os.Stat(marker); err != nil {
-				if err := os.WriteFile(marker, nil, 0600); err != nil {
-					return err
-				}
-			}
-			data, _ := json.Marshal(pins)
-			if err := writeAtomic(pinsPath(dir), data); err != nil {
-				return err
-			}
-			killPoint("pins-written")
-			if _, err := gitIn(dir, "gc", "-q", "--prune=now"); err != nil {
-				return err
-			}
-			if err := os.Remove(marker); err != nil {
-				return err
-			}
-		}
-		return filepath.SkipDir
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	return dropped, err
 }

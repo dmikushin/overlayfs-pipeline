@@ -149,9 +149,7 @@ main.go:Remove	gc	idempotent:gc.go:sweep
 main.go:dispatch	gc,overwrite,unlink	idempotent:journal.go:sweepAtomicTemps (pause), gc.go:sweep (rm)
 main.go:pluginListen	unlink	idempotent:main.go:pluginListen (removes the stale socket at every start)
 maintenance.go:startStoreMaintenance	unlink	idempotent:maintenance.go:startStoreMaintenance (request marker consumed by the periodic loop)
-modules.go:collectPins	overwrite,unlink	journal
 modules.go:spool	unlink	idempotent:journal.go:sweepIncoming (recoveryPass removes projects/.incoming files older than atomicTempAge; TestSweepIncomingAfterKilledSpool)
-modules.go:touchPin	overwrite	idempotent:journal.go:sweepAtomicTemps
 ops.go:openRotatingPath	rename,unlink	journal
 ops.go:writeAtomic	overwrite,rename,unlink	journal
 project.go:Close	unlink	idempotent:project.go:upLock (marker overwritten at the next up; one per project)

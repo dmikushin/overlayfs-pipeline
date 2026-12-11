@@ -164,8 +164,8 @@ projects/*.git	volume_source.go:createVolumeSourceRepository	project lifetime	vo
 projects/*.git/**	git (createVolumeSourceRepository, receiveObjectsFrom)	project lifetime	down -purge; objects/incoming-* removed by receiveObjectsFrom defer; after a kill by journal.go:sweepQuarantines (recoveryPass) once unchanged for gitLockAge
 projects/*.new	volume_source.go:createVolumeSourceRepository	one up	removed (RemoveAll) at the next createVolumeSourceRepository, renamed into place on success
 projects/*.new/**	git (volume_source.go:createVolumeSourceRepository)	one up	with projects/*.new
-projects/*.modules	modules.go:receiveModules	project lifetime	pins dropped by modules.go:collectPins (gc --prune=now); dir removed by down -purge
-projects/*.modules/**	modules.go:receiveModules (mirrors, git), modules.go:touchPin	project lifetime	modules.go:collectPins; down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
+projects/*.modules	modules.go:receiveModules	project lifetime	dir removed by down -purge; nothing prunes the mirrors now (the pin collection went: nothing read the pins)
+projects/*.modules/**	modules.go:receiveModules (mirrors, git)	project lifetime	down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
 layers	config.go:initPipeline	pipeline lifetime	never
 uppers	the legacy worktree client of an earlier release (worktree.py, or wt); folder_adopt_worktree.go:findAdoptWorktree requires it 0700 and the caller's	until its owner deletes it	never by the engine: it holds the parked uppers of adopted worktrees (uppers/.adopted)
 uppers/.*.lock	folder_adopt_worktree.go:lockWorktreeName (and the legacy client's name lock)	while the name has an upper, a journal or an adopt in progress	folder_adopt_worktree.go:finishWorktreeAdopt removes it last, once the upper is parked and the journal is gone

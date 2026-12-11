@@ -311,16 +311,6 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			lock.Close()
 			continue
 		}
-		// Submodule pins the published lines no longer use, past retention.
-		if loaded, _, err := loadProjectsForPass(cfg, "submodule pin collection"); err == nil {
-			for _, p := range loaded {
-				if n, err := p.collectPins(); err != nil {
-					logger.Warn("collecting submodule pins failed", "project", p.name, "error", err)
-				} else if n > 0 {
-					logger.Info("submodule pins collected", "project", p.name, "dropped", n)
-				}
-			}
-		}
 		result.LeasesRemoved = pruneLeases(cfg, plan)
 		plan.close()
 		if n := pruneFlatLocks(cfg); n > 0 {

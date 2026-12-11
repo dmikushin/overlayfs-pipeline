@@ -53,7 +53,6 @@ func recoveryPass(ctx context.Context, cfg *Config) {
 	finishArchives(cfg)
 	finishUps(ctx, cfg)
 	finishReleases(ctx, cfg)
-	finishPinCollections(cfg)
 	sweepMountPoints(cfg)
 	sweepAtomicTemps(cfg)
 	sweepGitLocks(cfg)
@@ -389,53 +388,6 @@ func finishReleases(ctx context.Context, cfg *Config) {
 		}
 		_ = os.Remove(releaseJournalPath(cfg, name))
 		lock.Close()
-	}
-}
-
-// --- submodule pins ------------------------------------------------------
-
-const pinsCollecting = "pins.collecting"
-
-// finishPinCollections reruns pin collection for every project with a mirror
-// whose collection was killed (pins.collecting left).
-func finishPinCollections(cfg *Config) {
-	loaded, _, _ := loadProjectsForPass(cfg, "finish pin collections")
-	for _, p := range loaded {
-		name := p.name
-		// A collection was killed (pins.collecting), or a receive was killed
-		// between its ref and its pin (a ref without a pin: unused, it is
-		// past retention and collected now; used by the published tip, which
-		// up --source moves before it receives, it is pinned).
-		marked := false
-		_ = filepath.WalkDir(p.modulesDir(), func(path string, d os.DirEntry, err error) error {
-			if err != nil || marked {
-				return filepath.SkipAll
-			}
-			if !d.IsDir() || !strings.HasSuffix(path, ".git") {
-				return nil
-			}
-			if _, err := os.Stat(filepath.Join(path, pinsCollecting)); err == nil {
-				marked = true
-				return filepath.SkipAll
-			}
-			pins := readPins(path)
-			refs, _ := gitIn(path, "for-each-ref", "--format=%(objectname)", "refs/pipeline/")
-			for _, oid := range strings.Fields(refs) {
-				if _, ok := pins[oid]; !ok {
-					marked = true
-					return filepath.SkipAll
-				}
-			}
-			return filepath.SkipDir
-		})
-		if !marked {
-			continue
-		}
-		if n, err := p.collectPins(); err != nil {
-			logger.Warn("finishing an interrupted pin collection failed; retried next round", "project", name, "error", err)
-		} else {
-			logger.Warn("interrupted pin collection finished", "project", name, "dropped", n)
-		}
 	}
 }
 
