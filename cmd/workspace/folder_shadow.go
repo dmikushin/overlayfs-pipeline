@@ -962,16 +962,19 @@ func folderShadowJob(r *folderRecord, fov string) error {
 	}
 	var out bytes.Buffer
 	store := filepath.Join(r.Canonical, "objects")
-	// The boundary is the published tip takeFolderShadow put in Pending.Base,
-	// as the Python launcher passed it: the shadow's pack leaves out what the
-	// published objects already hold, so r.Base (the folder's own base, which
-	// an off-line base need not equal) would exclude history only the client
-	// still holds and leave the shadow unreadable once the store is lost.
-	base := r.Base
-	if r.Pending != nil && r.Pending.Base != "" {
-		base = r.Pending.Base
+	// Two values, as folder_rechain.py's --new-base and --published: the
+	// record's "base" is the folder's own base (restore merges onto it), while
+	// the pack boundary and the missing-object check are the published tip
+	// takeFolderShadow put in Pending.Base. One value for both either leaves
+	// history only the client holds out of the pack (an off-line base: the
+	// shadow becomes unreadable once the store is lost) or records the
+	// published tip as the folder's base, so a restore silently reverts the
+	// published line's changes.
+	published := ""
+	if r.Pending != nil {
+		published = r.Pending.Base
 	}
-	if err := runShadowGo(r, fov, store, base, &out); err != nil {
+	if err := runShadowGo(r, fov, store, r.Base, published, &out); err != nil {
 		return err
 	}
 	var report map[string]any

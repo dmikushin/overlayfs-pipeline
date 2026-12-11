@@ -106,6 +106,17 @@ func TestFolderShadowBoundaryIsThePublishedTip(t *testing.T) {
 	if strings.Contains(report.String(), `"waiting"`) || strings.Contains(report.String(), `"refused"`) {
 		t.Fatalf("the shadow job neither waited nor refused but took no shadow: %s", report.String())
 	}
+	// The record names the folder's OWN base, never the pack boundary: restore
+	// merges onto the record's base, so a published tip there would silently
+	// revert the published line's changes (measured in the integrated build:
+	// Go restored a.txt=A0 where Python kept A1).
+	commit, recBase, _, why := shadowRecordOf(r)
+	if why != "" || commit == "" {
+		t.Fatalf("no shadow record: %s", why)
+	}
+	if got := recBase["base"]; got != r.Base {
+		t.Fatalf("the record's base is %v, want the folder's own base %s (the published tip %s is the pack boundary, not the record)", got, r.Base, published)
+	}
 	rec, err := readRestoreShadow(r)
 	if err != nil {
 		t.Fatalf("the shadow is unreadable before the loss: %v", err)

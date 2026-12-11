@@ -615,9 +615,15 @@ type shadowReport struct {
 // shadowTake is one run of the shadow job: the folder, the view it reads and
 // the object stores git borrows from.
 type shadowTake struct {
-	r               *folderRecord
-	fov             string
-	store, base     string
+	r     *folderRecord
+	fov   string
+	store string
+	// base and published are Python's --new-base and --published: the
+	// record's "base" is the folder's own base (what restore merges onto),
+	// while the pack and the missing-object check leave out the PUBLISHED
+	// line. One value for both silently reverts the published line's changes
+	// on restore (measured: Go restored a.txt=A0 where Python kept A1).
+	base, published string
 	scratch         string
 	view            string
 	objects         string
@@ -1056,7 +1062,7 @@ func (s *shadowTake) takeShadow() (shadowReport, error) {
 		tips = append(tips, oid)
 	}
 	missing := gitStateMissing(&gitStateRepo{r: s.r, gitdir: s.gitView, work: s.view, objects: s.objects,
-		alternates: append([]string{filepath.Join(s.gitView, "objects"), filepath.Join(s.shadow, "objects"), s.store}, s.extra...)}, tips, s.base)
+		alternates: append([]string{filepath.Join(s.gitView, "objects"), filepath.Join(s.shadow, "objects"), s.store}, s.extra...)}, tips, s.published)
 	if len(missing) == 0 {
 		still, rerr := s.recoverIndexBlobs()
 		if rerr != nil {
@@ -1244,7 +1250,7 @@ func (s *shadowTake) takeShadow() (shadowReport, error) {
 		return rep, err
 	}
 	revs := commit + "\n"
-	for _, q := range []string{s.base, prev} {
+	for _, q := range []string{s.published, prev} {
 		if q != "" {
 			revs += "^" + q + "\n"
 		}
@@ -1272,9 +1278,10 @@ func (s *shadowTake) takeShadow() (shadowReport, error) {
 // runShadowGo is the shadow job's entry (folderShadowJob): the scratch of
 // its own (never the rechain's), the report on OUT. Nothing of the folder's
 // state is written; a kill leaves the scratch, which the next run removes.
-func runShadowGo(r *folderRecord, fov, store, base string, out io.Writer) error {
+func runShadowGo(r *folderRecord, fov, store, base, published string, out io.Writer) error {
 	t0 := time.Now()
-	s := &shadowTake{r: r, fov: fov, store: store, base: base, scratch: r.scratch() + "-shadow", view: filepath.Join(r.scratch()+"-shadow", "view")}
+	s := &shadowTake{r: r, fov: fov, store: store, base: base, published: published,
+		scratch: r.scratch() + "-shadow", view: filepath.Join(r.scratch()+"-shadow", "view")}
 	s.objects = filepath.Join(s.scratch, "objects")
 	if r.SentObjects != "" && filepath.Join(r.SentObjects, "objects") != store {
 		s.extra = []string{filepath.Join(r.SentObjects, "objects")}

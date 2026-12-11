@@ -427,8 +427,24 @@ func shadowFixture(t *testing.T, root string) (*folderRecord, string) {
 	gitRun(t, work, "update-index", "--add", "--replace", "--cacheinfo", "160000,"+subHead+",sub")
 	gitRun(t, work, "commit", "-qm", "base")
 	published := gitRun(t, work, "rev-parse", "HEAD")
-	// The published tip, where the fixture keeps it for the two copies.
-	writeOverlay(t, root, "published", published+"\n", 0644)
+	// The published line advances one commit past the folder's base: the
+	// fixture publishes TIP on top of PUBLISHED (same tree, so every path the
+	// tests read is unchanged), and the folder stands on PUBLISHED. The
+	// shadow's record names the folder's own base (--new-base), the pack
+	// boundary is the tip (--published); r.Base != published, so a port using
+	// one value for both roles fails here.
+	// The advance adds a published file the folder's state does not need, and
+	// then the working tree goes back to the folder's base: the tip's blob is
+	// reachable from the boundary but not from the shadow's state, so a pack
+	// that excludes the BASE instead of the TIP carries it -- the two values
+	// give different packs, not merely a different record.
+	writeOverlay(t, work, "advanced.txt", "advanced on the published line\n", 0644)
+	gitRun(t, work, "add", "-A")
+	gitRun(t, work, "commit", "-q", "-m", "published advances")
+	gitRun(t, work, "checkout", "-q", published, "--", ".")
+	tip := gitRun(t, work, "rev-parse", "HEAD")
+	writeOverlay(t, root, "published", tip+"\n", 0644)
+	writeOverlay(t, root, "folder-base", published+"\n", 0644)
 	// The agent's own work: a commit, a branch, a tag, and a staged change.
 	writeOverlay(t, work, "src/f.c", "int f(void) { return 2; }\n", 0644)
 	writeOverlay(t, work, "notes.txt", "agent notes\n", 0644)
@@ -545,7 +561,11 @@ func mkdirAllT(t *testing.T, dir string) {
 func shadowGoRun(t *testing.T, r *folderRecord, fuse string) map[string]any {
 	t.Helper()
 	var out bytes.Buffer
-	if err := runShadowGo(r, fuse, filepath.Join(r.Canonical, "objects"), r.Base, &out); err != nil {
+	published := ""
+	if p, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}"); err == nil {
+		published = p
+	}
+	if err := runShadowGo(r, fuse, filepath.Join(r.Canonical, "objects"), r.Base, published, &out); err != nil {
 		t.Fatalf("runShadowGo: %v", err)
 	}
 	var rep map[string]any
@@ -553,6 +573,17 @@ func shadowGoRun(t *testing.T, r *folderRecord, fuse string) map[string]any {
 		t.Fatalf("Go shadow report %q: %v", out.String(), err)
 	}
 	return rep
+}
+
+// publishedTip: the published tip the shadow's pack boundary is (the fixture
+// publishes it into R's canonical repository), never the folder's own base.
+func publishedTip(t *testing.T, r *folderRecord) string {
+	t.Helper()
+	p, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
+	if err != nil {
+		t.Fatalf("published tip of %s: %v", r.Canonical, err)
+	}
+	return p
 }
 
 // shadowPythonRun runs folder_rechain.py --mode shadow (the oracle) on R's
@@ -565,11 +596,11 @@ func shadowPythonRun(t *testing.T, r *folderRecord, fuse string) map[string]any 
 	}
 	args := []string{"folder_rechain.py", "--mode", "shadow", "--upper", r.upper(), "--work", r.work(),
 		"--old-lowers", strings.Join(r.Lowers, ":"), "--new-lowers", strings.Join(r.Lowers, ":"),
-		"--store", filepath.Join(r.Canonical, "objects"), "--new-base", r.Base,
+		"--store", filepath.Join(r.Canonical, "objects"), "--new-base", r.Base, "--published", publishedTip(t, r),
 		"--scratch", r.scratch() + "-shadow", "--plan", r.planDir(), "--fov", fuse,
 		"--git-dir", view, "--hooks-dir", r.EmptyHooks, "--build-dirs", strings.Join(r.BuildDirs, ":"),
 		"--ignored-work", strings.Join(r.IgnoredWork, ":"), "--shadow-repo", r.shadowRepo(),
-		"--shadow-ref", shadowRefPrefix + r.ID, "--folder", r.ID, "--published", r.Base}
+		"--shadow-ref", shadowRefPrefix + r.ID, "--folder", r.ID}
 	cmd := exec.Command("python3", args...)
 	cmd.Dir = repoRoot(t)
 	cmd.Env = append(scrubEnv(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
@@ -680,8 +711,11 @@ func TestShadowGoMatchesPython(t *testing.T) {
 	copyTree(t, tmpl, pyRoot)
 	gr, published := shadowFixtureRecord(t, goRoot)
 	pr, _ := shadowFixtureRecord(t, pyRoot)
-	if gr.Base != published || pr.Base != published {
-		t.Fatalf("fixtures disagree on the published tip: %s %s %s", gr.Base, pr.Base, published)
+	// The folder's base is NOT the published tip: that is what makes the two
+	// values distinguishable (the record names the base, the pack boundary is
+	// the tip). The two fixtures must agree on the tip.
+	if gr.Base != pr.Base || gr.Base == published {
+		t.Fatalf("fixtures: Go base=%s Python base=%s published=%s (the base must differ from the tip)", gr.Base, pr.Base, published)
 	}
 	goRep := shadowGoRun(t, gr, fuse)
 	pyRep := shadowPythonRun(t, pr, fuse)
@@ -703,6 +737,15 @@ func TestShadowGoMatchesPython(t *testing.T) {
 	}
 	if !sameJSON(goRec, pyRec) {
 		t.Errorf("shadow record: Go=%v Python=%v", goRec, pyRec)
+	}
+	// The record's "base" is the folder's own base, not the pack boundary: a
+	// port that puts the published tip here makes restore merge onto the tip
+	// and silently revert the published line's changes.
+	if goRec["base"] != gr.Base || pyRec["base"] != pr.Base {
+		t.Errorf("record base: Go=%v (r.Base %s) Python=%v (r.Base %s)", goRec["base"], gr.Base, pyRec["base"], pr.Base)
+	}
+	if gr.Base == published {
+		t.Errorf("the fixture no longer exercises r.Base != published: both are %s", published)
 	}
 	// Each implementation reads the other's shadow.
 	if commit, rec := shadowPythonRead(t, gr.shadowRepo(), "f"); commit == "" || rec == nil ||
@@ -731,9 +774,13 @@ func shadowFixtureRecord(t *testing.T, root string) (*folderRecord, string) {
 		t.Fatalf("%s: no published tip: %v", root, err)
 	}
 	published := strings.TrimSpace(string(b))
+	fb, err := os.ReadFile(filepath.Join(root, "folder-base"))
+	if err != nil {
+		t.Fatalf("%s: no folder base: %v", root, err)
+	}
 	return &folderRecord{ID: "f", Project: "p", Repo: repo, Store: filepath.Join(root, "p", "folders", "f"),
 		Canonical: filepath.Join(root, "p", "canon.git"), EmptyHooks: filepath.Join(root, "hooks"),
-		Lowers: []string{filepath.Join(root, "l0"), filepath.Join(root, "l1")}, Base: published,
+		Lowers: []string{filepath.Join(root, "l0"), filepath.Join(root, "l1")}, Base: strings.TrimSpace(string(fb)),
 		BuildDirs: []string{"build"}, IgnoredWork: []string{"*.local"}}, published
 }
 

@@ -1890,7 +1890,15 @@ func runRechainScript(r *folderRecord, fov, mode, store string, oldLowers, newLo
 		return runRestoreGo(r, fov, r.Pending.OldBase, os.Stdout)
 	}
 	if mode == "shadow" {
-		return runShadowGo(r, fov, store, base, os.Stdout)
+		// No caller reaches this arm (folderShadowJob runs the shadow with its
+		// own two values); it passes the same pair so a future caller cannot
+		// reintroduce the one-value defect: the caller's BASE is the folder's
+		// base, and the published tip is read here as takeFolderShadow reads it.
+		published, err := gitOutput(r.Canonical, "rev-parse", "--verify", "-q", publishedRef+"^{commit}")
+		if err != nil {
+			published = ""
+		}
+		return runShadowGo(r, fov, store, base, published, os.Stdout)
 	}
 	return runRechainGo(r, fov, mode, store, oldLowers, newLowers, base, os.Stdout)
 }
