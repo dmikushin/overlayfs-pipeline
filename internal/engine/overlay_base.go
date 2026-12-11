@@ -270,10 +270,16 @@ func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[strin
 // (--no-same-owner), which is what the design asks of a base's members.
 const overlayExtract = `
 mkdir -p -- "$2"
-# The path is the project's, and a previous seed wrote through it: empty it
-# before the tar goes in, so the snapshot is the tar and nothing else (a file
-# that replaced a directory in the new version cannot be extracted over the
-# old directory otherwise, and a member the new tar dropped would stay).
+# The build's working directory is the view, and run -commit captures the view;
+# the project path is only a writable bind of the host directory. The git seed
+# binds the view onto the path for the same reason (project.go:sourceCheckout):
+# without it the extraction lands on the host path and the committed version is
+# an empty tree - measured on the pair, the review's blocker. With it, what the
+# tar extracts is the snapshot.
+mount --bind "$PWD" "$2"
+# A seed over a view that already holds something (a re-seed of a version whose
+# snapshot went) starts from the tar alone: a member the new tar dropped must not
+# survive, and a file that replaced a directory cannot be extracted over it.
 find "$2" -mindepth 1 -delete
 tar --extract --file "$1" --directory "$2" --no-same-owner
 `

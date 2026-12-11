@@ -1560,7 +1560,9 @@ def overlay(e):
                        'find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; }')
 
     def host_manifest(source):
-        return e.as_agent("sh", "-c", manifest_script, "sh", source, check_rc=False).stdout
+        # Root reads both sides: the input tree is the agent's (0700) and the
+        # extracted snapshot keeps the tar's modes (0700 for the tree root).
+        return e.root("sh", "-c", manifest_script, "sh", source, check_rc=False).stdout
 
     def version_manifest(key):
         """The stored tree of a committed version: `archive` writes the snapshot as a tar and the tar
