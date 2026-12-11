@@ -18,9 +18,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import folder_acceptance as fa  # noqa: E402
-from folder_acceptance import AGENT, RUN, SVC, check, create, record, results, unit_active  # noqa: E402
-
-CANON = "svc/projects/p.git"
+from folder_acceptance import AGENT, RUN, SVC, check, create, record, results  # noqa: E402
 
 
 def canon(e):
@@ -489,7 +487,6 @@ def jobterm_cases(e, h):
     (t3) its unit stopped while the job has a child that ignores SIGTERM. Each: the stop's duration, the job dead
     and its lock free right after, the .remove journal left, the client's answer, then the next round finishes the
     removal. H: joblock_tests' helpers."""
-    import subprocess
     hooks = os.path.join(e.svc, "test-hooks")
     bound = 5.0 + 3.0  # folderJobCancelBound + the stop's own overhead
     def job_units(fid):
