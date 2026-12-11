@@ -525,8 +525,8 @@ func forgetFolder(cfg *Config, id string) error {
 
 // chainLowers resolves the committed snapshot NAME (or its flat- checkpoint)
 // and pins its chain with the view snapshot KEY: the lowers, top first.
-// A view is a non-managed, non-committed snapshot, so a sweep keeps it and
-// its ancestors (gc.go planSweep: "unmanaged ... kept").
+// A view a folder record names is a sweep root by name (gc.go planSweep,
+// folderViews), and the view's ancestors are protected with it.
 func chainLowers(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, key string) ([]string, error) {
 	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
 	if err != nil {

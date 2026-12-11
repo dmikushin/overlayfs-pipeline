@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -106,6 +107,26 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 			return nil, err
 		}
 	}
+	// The views the folder records name are roots too, by name. A view is the
+	// identity of a folder's mount: only its record names it, so a sweep that
+	// did not read the records would keep it by accident -- the default branch
+	// below, as an "unmanaged non-committed snapshot" it does not understand,
+	// with a Warn on every pass. Reading the records makes the protection the
+	// engine intends (the record is the reference, and a record whose view went
+	// is what folderRestoreLost handles), and leaves the default branch for
+	// snapshots nothing here references.
+	views, err := folderViews(cfg)
+	if err != nil {
+		return nil, err
+	}
+	for view, id := range views {
+		if _, ok := plan.records[view]; !ok {
+			continue // the record names a view the store no longer has
+		}
+		if err := protect(view, "folder "+id+" view"); err != nil {
+			return nil, err
+		}
+	}
 	names := make([]string, 0, len(plan.records))
 	for name := range plan.records {
 		names = append(names, name)
@@ -147,6 +168,9 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 		case info.Kind == snapshots.KindCommitted:
 		case managedName.MatchString(name):
 			// Abandoned transient of a dead build, checkpoint, archive or restore.
+		case views[name] != "":
+			// A folder record references this view: kept above, by name, with the
+			// folder in the reason. Not the default branch's accident.
 		default:
 			logger.Warn("unmanaged non-committed snapshot kept", "snapshot", name, "kind", info.Kind.String())
 			if err := protect(name, "unmanaged "+info.Kind.String()); err != nil {
@@ -485,4 +509,32 @@ func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name
 	logger.Info("snapshot removed", "snapshot", name, "parent", info.Parent)
 	fmt.Fprintln(clientStdout, "removed", name)
 	return cleanupBackend(ctx, sn)
+}
+
+// folderViews: the view each folder record names, by view name, with the folder
+// id as the value. A record that does not parse is not this pass's business
+// (folderTick reports it, and a folder whose record is unreadable has no root
+// here); it is skipped, so the view of such a folder falls to the default
+// branch: kept, and Warned about, exactly as before this read existed.
+func folderViews(cfg *Config) (map[string]string, error) {
+	views := map[string]string{}
+	files, err := filepath.Glob(filepath.Join(cfg.folderStateDir(), "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("sweep roots: read folder record %s: %w", path, err)
+		}
+		var r struct {
+			ID   string `json:"id"`
+			View string `json:"view"`
+		}
+		if json.Unmarshal(data, &r) != nil || r.View == "" {
+			continue
+		}
+		views[r.View] = r.ID
+	}
+	return views, nil
 }
