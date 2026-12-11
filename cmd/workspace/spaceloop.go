@@ -9,10 +9,10 @@ package main
 //	B2  one ledger under one mutex holds every admitted (live) and queued
 //	    job's reservation; it lives in memory only and starts empty with the
 //	    daemon (no job outlives the daemon that admitted it);
-//	B3  a worktree create (`wtchain -op ensure -name`) and a folder create
-//	    or adopt state a reservation and are admitted only while
-//	    free - SUM(Q x reservation) - E > LOW on the filesystem they write,
-//	    and free inodes - E_inodes > LOW_inodes;
+//	B3  a folder create or adopt (with its shadow's cap) states a
+//	    reservation and is admitted only while
+//	    free - SUM(Q x reservation) - E > LOW on the filesystem it writes,
+//	    and free inodes - E_inodes > LOW_inodes, and a FUSE mount is free;
 //	B4  reclaim, started by the sampler when bytes, inodes or memory are short
 //	    (or by a queued admission that does not fit), runs ordered steps and
 //	    stops as soon as HIGH holds; afterwards the queue resumes in order, at
@@ -97,12 +97,13 @@ type spaceSample struct {
 	// DaemonMemMax and DaemonMemCurrent: memory.max and memory.current of
 	// the daemon's own leaf cgroup (status; 0 max: none).
 	DaemonMemMax, DaemonMemCurrent uint64
-	PSIMem      float64
-	PSICPU      float64
-	SwapUsed    uint64
-	FDs, Procs  int
+	PSIMem                         float64
+	PSICPU                         float64
+	SwapUsed                       uint64
+	FDs, Procs                     int
 	// FUSE mounts in the mount table and the host's mount_max
-	// (/etc/fuse.conf, 1000 when unset): a worktree create mounts one more.
+	// (/etc/fuse.conf, 1000 when unset): work a job starts under its
+	// folder's mount adds mounts to it.
 	FuseMounts, FuseMountMax int
 }
 
@@ -131,38 +132,28 @@ func (s spaceSample) memoryShort() bool {
 
 type spaceJob struct {
 	id      uint64
-	kind    string // worktree, folder
+	kind    string // folder
 	project string
-	key     string // worktree: "<uid>/<name>"
+	key     string // folder: its id
 	reserve uint64
 	basis   string // "measured", "warm tree" or "default"
 	dev     uint64 // the filesystem it writes
-	// created: a worktree whose create succeeded; it stays booked for its
-	// lifetime (until unregistered).
+	// created: a folder whose create succeeded; it stays booked for its
+	// lifetime (until released).
 	created bool
-	// upper: a worktree's upper bytes as its owner last reported them.
-	// They are already out of the filesystem's free space, so only the rest
-	// of the worktree's allowance is booked (review SP-2: no double count).
+	// upper is what the folder's upper holds now (charged, reported by the
+	// folder pass).
 	upper uint64
 	// shadow: a folder's second booking, its shadow repository's cap on the
 	// filesystem that holds it (ruling F5); upper is then its size.
 	shadow bool
 }
 
-// booked is what j holds back from free space: Q x its reservation, less
-// what a worktree has already written.
+// booked is what j holds back from free space: for a folder, the cap itself
+// from create to release (the fork refuses growth of the upper, the trash
+// not counted, beyond it).
 func (j *spaceJob) booked() uint64 {
-	if j.kind == "folder" {
-		// The cap itself, from create to release: the fork refuses growth
-		// of the upper (the trash not counted) beyond it. Upper is what the
-		// upper holds now (charged), reported by the folder pass.
-		return j.reserve
-	}
-	b := satMul(reservationFactor, j.reserve)
-	if j.kind == "worktree" {
-		b -= min(b, j.upper)
-	}
-	return b
+	return j.reserve
 }
 
 // satAdd and satMul saturate at the largest uint64 instead of wrapping
@@ -205,29 +196,16 @@ type spaceLedger struct {
 	steps   []reclaimStep
 	// consumers names the largest consumers of a filesystem, for refusals.
 	consumers func(v fsView, inodes bool) string
-	// registered lists the "<uid>/<name>" keys of a project's registered
-	// worktrees (nil: unknown, nothing is dropped).
-	registered func(project string) map[string]bool
-	// defaultReserve: the reservation of a job of another kind (unit tests;
-	// the daemon admits only worktrees and folders) never measured whose
-	// warm tree is unknown or smaller (never 0); defaultWorktree the same
-	// for a worktree.
-	defaultReserve, defaultWorktree uint64
+	// defaultReserve: the reservation of a folder never measured whose warm
+	// tree is unknown or smaller (never 0).
+	defaultReserve uint64
 	// ceiling is the absolute cap of a reservation and what sets it (nil:
 	// none): a measured or warm-tree reservation otherwise ratchets up with
 	// every job, and its memory.max (Q x it) with it.
 	ceiling func(kind, project string) (uint64, string)
 	// folderCap: a folder's booking, its project's upper cap (folder.go).
 	folderCap func(project string) uint64
-	// fsSize is the size of the filesystem a job kind of a project writes:
-	// the bound of any reported upper size.
-	fsSize func(kind, project string) uint64
 
-	// trash: project -> "<uid>/<name>" -> bytes in that worktree's trash, as
-	// its owner's client last reported (wtchain -op event -event trash-bytes).
-	trash map[string]map[string]uint64
-	// trimming: projects whose caches reclaim is cutting now; their jobs wait.
-	trimming map[string]bool
 	// statePath: where every sample and the ledger are written for status.
 	statePath string
 	// delegation: "ok", or why the daemon's own leaf is not capped (status).
@@ -251,8 +229,8 @@ type spaceLedger struct {
 var theLedger *spaceLedger
 
 func newSpaceLedger() *spaceLedger {
-	l := &spaceLedger{live: map[uint64]*spaceJob{}, history: map[string][]uint64{}, trash: map[string]map[string]uint64{},
-		trimming: map[string]bool{}, trigger: make(chan struct{}, 1)}
+	l := &spaceLedger{live: map[uint64]*spaceJob{}, history: map[string][]uint64{},
+		trigger: make(chan struct{}, 1)}
 	l.cond = sync.NewCond(&l.mu)
 	return l
 }
@@ -306,9 +284,6 @@ func (l *spaceLedger) reservation(kind, project string) (uint64, string) {
 		return max(l.folderCap(project), 1), "folder cap"
 	}
 	floor := l.defaultReserve
-	if kind == "worktree" && l.defaultWorktree != 0 {
-		floor = l.defaultWorktree
-	}
 	// The default is a floor, never undercut by a measurement: shmem + anon
 	// is polled (every 200 ms), so a short job's peak can be missed, and a
 	// job of the same kind may do more next time (measured: an exec measured
@@ -360,15 +335,15 @@ func (l *spaceLedger) sums(dev uint64, upTo *spaceJob) (uint64, int) {
 // fits decides B3 for j against s; why names the failing check with its
 // measured numbers, and the filesystem whose consumers should be named.
 func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, short *fsView) {
-	if (j.kind == "worktree" || j.kind == "folder") && s.FuseMountMax > 0 {
+	if j.kind == "folder" && s.FuseMountMax > 0 {
 		creating := 0
 		for _, o := range l.live {
-			if o.kind == "worktree" && !o.created {
+			if o.kind == "folder" && !o.created {
 				creating++
 			}
 		}
 		for _, o := range l.queue {
-			if o.kind == "worktree" {
+			if o.kind == "folder" {
 				creating++
 			}
 			if o == j {
@@ -376,7 +351,7 @@ func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, sho
 			}
 		}
 		if s.FuseMounts+creating > s.FuseMountMax {
-			return false, fmt.Sprintf("FUSE mount limit: %d FUSE mounts are mounted and %d worktree creates are admitted or queued (this one included), mount_max=%d in %s; remove unused worktrees (worktree reap) or raise mount_max",
+			return false, fmt.Sprintf("FUSE mount limit: %d FUSE mounts are mounted and %d folder creates are admitted or queued (this one included), mount_max=%d in %s; raise mount_max",
 				s.FuseMounts, creating, s.FuseMountMax, fuseConfPath()), nil
 		}
 	}
@@ -397,8 +372,8 @@ func (l *spaceLedger) fits(s spaceSample, j *spaceJob) (ok bool, why string, sho
 			if v.Quota && v.QuotaLimit != 0 {
 				what = fmt.Sprintf("filesystem (user quota %d bytes, %d used)", v.QuotaLimit, v.QuotaUsed)
 			}
-			return false, fmt.Sprintf("%s of %s: free %d of %d bytes, booked %d over %d jobs (%d x reservation, less a worktree's upper already written), E=%d, LOW=%d: free - booked - E = %d <= LOW",
-				what, strings.Join(v.Paths, ","), v.Free, v.Size, booked, n, reservationFactor, tb.Critical, tb.Low,
+			return false, fmt.Sprintf("%s of %s: free %d of %d bytes, booked %d over %d jobs (a folder's cap each), E=%d, LOW=%d: free - booked - E = %d <= LOW",
+				what, strings.Join(v.Paths, ","), v.Free, v.Size, booked, n, tb.Critical, tb.Low,
 				satSub(v.Free, satAdd(booked, tb.Critical))), v
 		}
 	}
@@ -475,7 +450,7 @@ func (l *spaceLedger) rateOK(now time.Time) bool {
 
 // admit queues a job and returns once it is admitted, or a refusal (exit 75)
 // with the measured numbers and the filesystem's largest consumers. key
-// names a worktree ("<uid>/<name>"), "" for other kinds.
+// names the job's resource (a folder's id).
 func (l *spaceLedger) admit(ctx context.Context, kind, project, key string) (*spaceJob, error) {
 	reserve, basis := l.reservation(kind, project)
 	dev := l.devOf(kind, project)
@@ -490,8 +465,7 @@ func (l *spaceLedger) admit(ctx context.Context, kind, project, key string) (*sp
 		l.sample = s
 		now := time.Now()
 		ok, why, short := l.fits(s, j)
-		// A job of a project whose caches reclaim is cutting waits for it.
-		if ok && l.queue[0] == j && l.rateOK(now) && !l.trimming[project] {
+		if ok && l.queue[0] == j && l.rateOK(now) {
 			l.dequeue(j)
 			l.live[j.id] = j
 			if l.throttled {
@@ -548,27 +522,15 @@ func (l *spaceLedger) remember(kind, project string, measured uint64) {
 	l.history[key] = h
 }
 
-// worktreeCreated ends a worktree create request: a created worktree stays
-// booked for its lifetime; a failed create releases its reservation.
+// worktreeCreated ends a folder create request (named for the worktree it
+// once served): a created folder stays booked for its lifetime; a failed
+// create releases its reservation.
 func (l *spaceLedger) worktreeCreated(j *spaceJob, ok bool) {
 	l.mu.Lock()
 	if ok {
 		j.created = true
 	} else {
 		delete(l.live, j.id)
-	}
-	l.cond.Broadcast()
-	l.mu.Unlock()
-	l.publish()
-}
-
-// dropWorktree releases a worktree's booking (it was unregistered).
-func (l *spaceLedger) dropWorktree(project, key string) {
-	l.mu.Lock()
-	for id, j := range l.live {
-		if j.kind == "worktree" && j.project == project && j.key == key && j.created {
-			delete(l.live, id)
-		}
 	}
 	l.cond.Broadcast()
 	l.mu.Unlock()
@@ -646,98 +608,8 @@ func (l *spaceLedger) bookFolder(project, id string, cap uint64) {
 	l.mu.Unlock()
 }
 
-// bookWorktree books a registered worktree found at daemon start (B2: the
-// ledger is rebuilt from live jobs, never read from disk).
-func (l *spaceLedger) bookWorktree(project, key string) {
-	reserve, basis := l.reservation("worktree", project)
-	dev := l.devOf("worktree", project)
-	l.mu.Lock()
-	l.nextID++
-	l.live[l.nextID] = &spaceJob{id: l.nextID, kind: "worktree", project: project, key: key, reserve: reserve, basis: basis, dev: dev, created: true}
-	l.mu.Unlock()
-}
-
-// checkReport bounds a size a client reports: no upper or trash can hold
-// more than the filesystem it is on (review SP-2: 2^63 was taken as is).
-func (l *spaceLedger) checkReport(what, project, key string, n uint64) error {
-	if l.fsSize == nil {
-		return nil
-	}
-	if size := l.fsSize("worktree", project); size != 0 && n > size {
-		logger.Warn("client report refused: larger than its filesystem", "what", what, "project", project, "worktree", key, "bytes", n, "fs_size", size)
-		return fmt.Errorf("%s of worktree %s of project %s reported as %d bytes, more than its filesystem holds (%d bytes); not recorded", what, key, project, n, size)
-	}
-	return nil
-}
-
-// noteUpper records a worktree's upper bytes as its owner's client reported
-// them (only it can read the upper): the measured volume of worktrees of
-// the project; the worktree's reservation grows to it, and its booking is
-// what is left of Q x that reservation beyond those bytes.
-func (l *spaceLedger) noteUpper(project, key string, n uint64) error {
-	if err := l.checkReport("upper", project, key, n); err != nil {
-		return err
-	}
-	l.mu.Lock()
-	if n > 0 {
-		l.remember("worktree", project, n)
-	}
-	for _, j := range l.live {
-		if j.kind == "worktree" && j.project == project && j.key == key {
-			j.upper = n
-			if n > j.reserve {
-				j.reserve, j.basis = n, "measured"
-			}
-		}
-	}
-	l.cond.Broadcast()
-	l.mu.Unlock()
-	l.publish()
-	return nil
-}
-
-// beginTrim marks project's caches as being cut, unless it has admitted or
-// queued jobs (they may use the caches now); endTrim lets its jobs in again.
-func (l *spaceLedger) beginTrim(project string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, j := range l.live {
-		if j.project == project && j.kind != "worktree" {
-			return false
-		}
-	}
-	for _, j := range l.queue {
-		if j.project == project && j.kind != "worktree" {
-			return false
-		}
-	}
-	l.trimming[project] = true
-	return true
-}
-
-func (l *spaceLedger) endTrim(project string) {
-	l.mu.Lock()
-	delete(l.trimming, project)
-	l.cond.Broadcast()
-	l.mu.Unlock()
-}
-
-func (l *spaceLedger) noteTrash(project, key string, n uint64) error {
-	if err := l.checkReport("trash", project, key, n); err != nil {
-		return err
-	}
-	l.mu.Lock()
-	if l.trash[project] == nil {
-		l.trash[project] = map[string]uint64{}
-	}
-	l.trash[project][key] = n
-	l.mu.Unlock()
-	l.publish()
-	return nil
-}
-
 // view is what status shows of the ledger: the last sample, every live and
-// queued reservation, the thresholds and the reported trash.
+// queued reservation and the thresholds.
 func (l *spaceLedger) view() map[string]any {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -765,7 +637,7 @@ func (l *spaceLedger) view() map[string]any {
 		"mem_headroom": l.sample.MemHeadroom, "mem_source": l.sample.MemSource, "mem_total": l.sample.MemSize, "daemon_memory_max": l.sample.DaemonMemMax, "daemon_memory_current": l.sample.DaemonMemCurrent, "psi_memory_some_avg10": l.sample.PSIMem,
 		"psi_cpu_some_avg10": l.sample.PSICPU, "swap_used": l.sample.SwapUsed, "fds": l.sample.FDs, "procs": l.sample.Procs,
 		"fuse_mounts": l.sample.FuseMounts, "fuse_mount_max": l.sample.FuseMountMax, "memory_short": l.sample.memoryShort(),
-		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "worktree_trash_bytes": l.trash, "cgroup_delegation": l.delegation}
+		"reclaim_running": l.running, "reclaim_episodes": l.episodes, "cgroup_delegation": l.delegation}
 }
 
 // publish writes the view for status (a report, never read back by the
@@ -783,31 +655,11 @@ func (l *spaceLedger) publish() {
 	}
 }
 
-// observe records a sample, drops bookings of worktrees no longer registered,
-// and says whether reclaim is due.
+// observe records a sample and says whether reclaim is due.
 func (l *spaceLedger) observe(s spaceSample) bool {
-	projects := map[string]bool{}
-	l.mu.Lock()
-	for _, j := range l.live {
-		if j.kind == "worktree" && j.created {
-			projects[j.project] = true
-		}
-	}
-	l.mu.Unlock()
-	registered := map[string]map[string]bool{}
-	if l.registered != nil {
-		for project := range projects {
-			registered[project] = l.registered(project)
-		}
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sample = s
-	for id, j := range l.live {
-		if reg := registered[j.project]; j.kind == "worktree" && j.created && reg != nil && !reg[j.key] {
-			delete(l.live, id)
-		}
-	}
 	l.cond.Broadcast()
 	return l.short(s)
 }
@@ -1106,13 +958,6 @@ func mountRoot(path string) string {
 	return path
 }
 
-// treeBytes sums the allocated bytes below root on its filesystem, each inode
-// once; unreadable directories count with what is visible.
-func treeBytes(root string, dev uint64, seen map[uint64]bool) uint64 {
-	total, _ := treeUsage(root, dev, seen)
-	return total
-}
-
 // treeUsage returns the bytes and inodes below root on its filesystem.
 func treeUsage(root string, dev uint64, seen map[uint64]bool) (total, inodes uint64) {
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -1262,8 +1107,8 @@ const delegationMissing = "cgroup delegation missing: the unit needs Delegate=ye
 // theCgroups is the daemon's delegated cgroup (jobcgroup.go).
 var theCgroups *jobCgroups
 
-// startSpaceLoop builds the daemon's ledger (with the registered worktrees,
-// booked for their lifetime) and starts its sampler.
+// startSpaceLoop builds the daemon's ledger (with the folders booked for
+// their lifetime) and starts its sampler.
 func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobCgroups) *spaceLedger {
 	l := newSpaceLedger()
 	serviceCgroup = cgroups.service
@@ -1273,20 +1118,11 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 		dev, _ := deviceOf(path)
 		return dev
 	}
-	l.warm = func(kind, project string) uint64 { return warmSize(ctx, cfg, kind, project) }
-	l.ceiling = func(kind, project string) (uint64, string) { return reservationCeiling(cfg, kind, project, meminfo("MemTotal")) }
-	l.defaultReserve = cfg.defaultReservation()
-	l.defaultWorktree = cfg.defaultWorktreeReservation()
-	l.fsSize = func(kind, project string) uint64 {
-		var st unix.Statfs_t
-		dev := l.devOf(kind, project)
-		for _, path := range enginePaths(cfg) {
-			if d, ok := deviceOf(path); ok && d == dev && unix.Statfs(path, &st) == nil {
-				return st.Blocks * uint64(st.Bsize)
-			}
-		}
-		return 0
+	l.warm = func(kind, project string) uint64 { return warmSize(ctx, cfg, project) }
+	l.ceiling = func(kind, project string) (uint64, string) {
+		return reservationCeiling(cfg, kind, project, meminfo("MemTotal"))
 	}
+	l.defaultReserve = cfg.defaultReservation()
 	l.delegation = "ok"
 	if cgroups.err != nil {
 		l.delegation = fmt.Sprintf("%s: %v", delegationMissing, cgroups.err)
@@ -1315,14 +1151,8 @@ func startSpaceLoop(ctx context.Context, cfg *Config, self string, cgroups *jobC
 	return l
 }
 
-// warmSize is the first-time reservation: its worktree layers for a
-// worktree, the project's generation snapshot otherwise.
-func warmSize(ctx context.Context, cfg *Config, kind, project string) uint64 {
-	if kind == "worktree" {
-		dir := filepath.Join(cfg.WorktreeLayers, project)
-		dev, _ := deviceOf(dir)
-		return treeBytes(dir, dev, map[uint64]bool{})
-	}
+// warmSize is the first-time reservation: the project's generation snapshot.
+func warmSize(ctx context.Context, cfg *Config, project string) uint64 {
 	p, err := loadProject(cfg, project)
 	if err != nil {
 		return 0
