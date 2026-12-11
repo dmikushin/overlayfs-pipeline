@@ -6,13 +6,17 @@ usage: folder_s3_mutants.py RUNNER [NAME...]
 
 RUNNER is slices/folder-s3/run.sh (`RUNNER LOGNAME SCRIPT ARGS...`, building $FOLDER_SRC into
 $FOLDER_TREE). Prints one line per mutant and `mutants total= held=`.
+
+A mutant whose edit does not apply, whose acceptance ran no check, or whose check the acceptance
+printed no PASS/FAIL line for (a renamed check, a run that stopped first) is ERROR: it proves
+nothing, it is never counted as HELD or ESCAPED, it stops the run, and the exit status is 2.
 """
 import os
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from folder_mutants import tree  # noqa: E402
+from folder_mutants import tree, verdict  # noqa: E402
 
 WORK = "/dev/shm/slice-folder-s3/mutants"
 MAIN = ["folder_s3_acceptance.py", "--only", "main"]
@@ -63,23 +67,34 @@ MUTANTS = {
 
 def main():
     runner, names = sys.argv[1], sys.argv[2:] or list(MUTANTS)
-    held = 0
+    held = ran = 0
+    void = None
     for name in names:
         edits, args, target = MUTANTS[name]
         src = os.path.join(WORK, name)
-        tree(src, edits)
+        try:
+            tree(src, edits)
+        except ValueError as e:
+            print("ERROR %s: not applied: %s" % (name, e), flush=True)
+            void = "%s: the edit was not applied" % name
+            break
         env = dict(os.environ, FOLDER_SRC=src, FOLDER_TREE=os.path.join(WORK, name + "-bin"))
         if args is KILL:
             env["FOLDER_TAGS"] = "testhooks"
         p = subprocess.run([runner, "mutant-" + name] + args, env=env, capture_output=True, text=True)
-        lines = p.stdout.splitlines()
-        failed = any(l.startswith("FAIL %s:" % target) for l in lines)
-        ran = any(l.startswith("total=") for l in lines)
-        ok = failed and ran
-        held += ok
-        print("%s %s: %s fails=%s total_line=%s" % ("HELD" if ok else "ESCAPED", name, target, failed, ran), flush=True)
-    print("mutants total=%d held=%d" % (len(names), held))
-    sys.exit(0 if held == len(names) else 1)
+        ran += 1
+        v, detail = verdict(p.stdout, target, p.stderr)
+        if v == "ERROR":
+            print("ERROR %s: %s" % (name, detail), flush=True)
+            void = "%s: %s" % (name, detail)
+            break
+        held += v == "HELD"
+        print("%s %s: %s %s" % (v, name, target, detail), flush=True)
+    print("mutants total=%d held=%d" % (ran, held))
+    if void:
+        print("s3 mutants: the run is void: %s; no mutant after it ran" % void, flush=True)
+        sys.exit(2)
+    sys.exit(0 if held == ran else 1)
 
 
 if __name__ == "__main__":

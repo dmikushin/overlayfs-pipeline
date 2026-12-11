@@ -9,6 +9,10 @@ $FOLDER_TREE and runs tests/folder_acceptance.py ARGS (slices/folder/run.sh). Th
 applied on top of BASE_S2 (default: the tree without max_upper_bytes, whose fork defect would
 otherwise mask them; see logs/repro_recreate_ebadf.log). Prints one line per mutant and
 `mutants total= held=`.
+
+A mutant whose edit does not apply, whose acceptance ran no check, or whose check the acceptance
+printed no PASS/FAIL line for (a renamed check, a run that stopped first) is ERROR: it proves
+nothing, it is never counted as HELD or NOT-HELD, it stops the run, and the exit status is 2.
 """
 import os
 import subprocess
@@ -160,6 +164,48 @@ NOCAP = ("folder.go", '"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 
          '\n\t}, ",") + folderClassifierOptions(r)')
 
 
+def summary_total(stdout):
+    """The number of checks the acceptance ran, from its `total=` line; None when it printed no summary at all
+    (it did not finish)."""
+    for line in stdout.splitlines():
+        if line.startswith("total="):
+            return int(line[len("total="):].split()[0])
+    return None
+
+
+def check_lines(stdout, name):
+    """The PASS/FAIL lines the acceptance printed for check NAME: one when it ran, none when the tree has no such
+    check or the run stopped before reaching it."""
+    return [l for l in stdout.splitlines() if l.startswith(("PASS " + name + ":", "FAIL " + name + ":"))]
+
+
+def acceptance_ran(stdout, stderr=""):
+    """None when the acceptance ran checks; otherwise the ERROR detail: it printed no summary (it did not finish),
+    or its summary says it selected no check at all."""
+    total = summary_total(stdout)
+    if total is None:
+        return "the acceptance printed no total= line (it did not finish): %s" % (stderr or stdout)[-300:].strip()
+    if total == 0:
+        return "the acceptance selected no check (total=0): %s" % stdout[-300:].strip()
+    return None
+
+
+def verdict(stdout, name, stderr=""):
+    """(HELD|ESCAPED|ERROR, detail) for the mutant whose witness is check NAME, from the acceptance's own output.
+
+    A witness that did not run cannot judge a mutant: zero selected checks, a run that did not finish, and a check
+    the tree no longer has are ERROR, never ESCAPED. A check that ran and passed is ESCAPED: the mutant survived
+    its witness, which is a real finding."""
+    why = acceptance_ran(stdout, stderr)
+    if why:
+        return "ERROR", why
+    lines = check_lines(stdout, name)
+    if len(lines) != 1:
+        return "ERROR", ("the acceptance printed %d PASS/FAIL lines for %s (no such check in this tree, or the run "
+                         "stopped before it): %s" % (len(lines), name, stdout[-300:].strip()))
+    return ("HELD" if lines[0].startswith("FAIL") else "ESCAPED"), lines[0][:300]
+
+
 def tree(dest, edits):
     subprocess.run(["rm", "-rf", dest], check=True)
     os.makedirs(dest)
@@ -178,7 +224,8 @@ def tree(dest, edits):
 
 def main():
     runner, names = sys.argv[1], sys.argv[2:] or list(MUTANTS)
-    held = 0
+    held = ran = 0
+    void = None
     for name in names:
         f, old, new, args, target = MUTANTS[name]
         edits = list(f) if isinstance(f, list) else [(f, old, new)]  # a list: several edits in one mutant
@@ -190,17 +237,25 @@ def main():
         except ValueError as e:
             # An anchor that matches nothing (or twice) leaves the mechanism in place: the mutant proves nothing.
             print("ERROR mutant=%s check=%s: not applied: %s" % (name, target, e), flush=True)
-            continue
+            void = "%s: the edit was not applied" % name
+            break
         env = dict(os.environ, FOLDER_SRC=src, FOLDER_TREE=os.path.join(WORK, name + "-bin"))
         if args[-1] == "kill":
             env["FOLDER_TAGS"] = "testhooks"  # the kill hooks exist only in a test build
         p = subprocess.run([runner, "mutant-" + name] + args, env=env, capture_output=True, text=True)
-        lines = [l for l in p.stdout.splitlines() if l.startswith(("PASS " + target + ":", "FAIL " + target + ":"))]
-        ok = len(lines) == 1 and lines[0].startswith("FAIL")
-        held += ok
-        print("%s mutant=%s check=%s: %s" % ("HELD" if ok else "NOT-HELD", name, target, (lines or [p.stdout[-300:]])[0][:300]), flush=True)
-    print("mutants total=%d held=%d" % (len(names), held))
-    sys.exit(0 if held == len(names) else 1)
+        ran += 1
+        v, detail = verdict(p.stdout, target, p.stderr)
+        if v == "ERROR":
+            print("ERROR mutant=%s check=%s: %s" % (name, target, detail), flush=True)
+            void = "%s: %s" % (name, detail)
+            break
+        held += v == "HELD"
+        print("%s mutant=%s check=%s: %s" % ("HELD" if v == "HELD" else "NOT-HELD", name, target, detail), flush=True)
+    print("mutants total=%d held=%d" % (ran, held))
+    if void:
+        print("folder mutants: the run is void: %s; no mutant after it ran" % void, flush=True)
+        sys.exit(2)
+    sys.exit(0 if held == ran else 1)
 
 
 if __name__ == "__main__":

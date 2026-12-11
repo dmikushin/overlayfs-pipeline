@@ -8,12 +8,19 @@ Each mutant runs in DIR/<name>, a copy of this checkout's tests/ and deploy/ wit
 applied, so the acceptance installs the mutated launcher. ACCEPTANCE-ARGS are passed through
 (--tree, --fuse, --bwrap, --bwrap-package, --root). Prints `HELD name` when the expected check
 failed, `SURVIVED name` otherwise, then `total= held= survived=`; exit 0 when every mutant held.
+
+A mutant whose edit does not apply, whose acceptance ran no check, or whose check the acceptance
+printed no PASS/FAIL line for (a renamed check, a run that stopped first) is ERROR: it proves
+nothing, it is never counted as HELD or SURVIVED, it stops the run, and the exit status is 2.
 """
 import argparse
 import os
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from folder_mutants import acceptance_ran, verdict  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -49,7 +56,8 @@ def main():
     a.add_argument("rest", nargs=argparse.REMAINDER)
     o = a.parse_args()
     rest = o.rest[1:] if o.rest[:1] == ["--"] else o.rest
-    held = survived = 0
+    held = survived = ran = 0
+    void = None
     for name, (old, new, must_fail) in MUTANTS.items():
         if o.only and name not in o.only:
             continue
@@ -60,30 +68,43 @@ def main():
         path = os.path.join(d, "tests", "agent_sandbox.py")
         src = open(path).read()
         if src.count(old) != 1:
-            print("BROKEN %s: the text to mutate occurs %d times" % (name, src.count(old)), flush=True)
-            survived += 1
-            continue
+            print("ERROR %s: the text to mutate occurs %d times in tests/agent_sandbox.py (must be exactly once)"
+                  % (name, src.count(old)), flush=True)
+            void = "%s: the edit was not applied" % name
+            break
         open(path, "w").write(src.replace(old, new))
         p = subprocess.run([sys.executable, os.path.join(d, "tests", "agent_sandbox_acceptance.py"), "--only", "main"] + rest,
                            capture_output=True, text=True)
         with open(os.path.join(o.work, name + ".log"), "w") as f:
             f.write(p.stdout + p.stderr)
+        ran += 1
         failed = [l.split()[1].rstrip(":") for l in p.stdout.splitlines() if l.startswith("FAIL ")]
-        if not any(l.startswith("total=") for l in p.stdout.splitlines()):
-            print("BROKEN %s: the acceptance did not finish (exit %d): %s" % (name, p.returncode, p.stderr.strip()[-300:]), flush=True)
-            survived += 1
-            continue
         if must_fail is None:
-            # A probe of necessity, not a mutant: report which checks it breaks, if any.
+            # A probe of necessity, not a mutant: it only needs the acceptance to have run checks at all.
+            why = acceptance_ran(p.stdout, p.stderr)
+            if why:
+                print("ERROR %s: %s" % (name, why), flush=True)
+                void = "%s: %s" % (name, why)
+                break
             print("PROBE %s failed=%s" % (name, failed), flush=True)
             continue
-        if must_fail in failed:
+        # A witness that did not run cannot judge the mutant: no summary, zero selected checks, or no line for the
+        # check the mutant must break (renamed, or a run that stopped before it) are ERROR, never SURVIVED.
+        v, detail = verdict(p.stdout, must_fail, p.stderr)
+        if v == "ERROR":
+            print("ERROR %s: %s" % (name, detail), flush=True)
+            void = "%s: %s" % (name, detail)
+            break
+        if v == "HELD":
             held += 1
             print("HELD %s (%s failed; all failed: %s)" % (name, must_fail, failed), flush=True)
         else:
             survived += 1
             print("SURVIVED %s (failed: %s)" % (name, failed), flush=True)
-    print("total=%d held=%d survived=%d" % (held + survived, held, survived))
+    print("total=%d held=%d survived=%d" % (ran, held, survived))
+    if void:
+        print("sandbox mutants: the run is void: %s; no mutant after it ran" % void, flush=True)
+        sys.exit(2)
     sys.exit(0 if survived == 0 else 1)
 
 
