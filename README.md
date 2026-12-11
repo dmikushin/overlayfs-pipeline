@@ -15,35 +15,42 @@ checkout — with its own create/update commands and a store-loss re-seed.
 
 ## Quick start
 
+Two things are needed besides the release: a disposable service *instance* (its own user, group, store and
+control socket) and a `project_paths` prefix the service's build paths may live under. `provision.sh -w` sets
+that prefix — but only when it creates the config, so give it on the first run, and use the same `-p` prefix
+that `install.sh` used:
+
 ```sh
-# A disposable instance to play with (the unit name is the service's)
-deploy/provision.sh -n overlayfs-pipeline-exp
+./install.sh --activate /opt/overlayfs-pipeline-exp            # builds and activates PREFIX/current
+deploy/provision.sh -n overlayfs-pipeline-exp -c "$USER" -q 4194304 \
+  -p /opt/overlayfs-pipeline-exp -w /dev/shm/overlayfs-pipeline-exp/gits
 export BUILD_SNAPSHOTTER_CONTROL=/run/overlayfs-pipeline-exp/control.sock
 
 # A base: the HEAD of a Git checkout, checked out by the service at <git root>/NAME.
-# --git-root (or $WORKSPACE_GIT_ROOT) is a directory under the service's project_paths that exists
-# and belongs to the service user; this one works for the default layout (store under /dev/shm,
-# project path <storeroot>/<name>). `workspace config` prints the instance's config if unsure.
+# --git-root (or $WORKSPACE_GIT_ROOT) is a directory under that project_paths prefix that exists
+# and belongs to the service user. `workspace config` prints the instance's config if unsure.
 workspace git create src ~/src/repo --git-root /dev/shm/overlayfs-pipeline-exp/gits
 workspace git ls
 
-# A container attaching the base and a shared cache socket
+# A container attaching the base
 cat > app.yml <<'YML'
 from: host
 gits:
   - {name: src, target: /work/src}
-caches:
-  - {name: cc, target: /run/cache/redis.sock}
 options:
+  - {unshare-all: []}
+  - {die-with-parent: []}
+  - {clearenv: []}
+  - {setenv: [PATH, /usr/bin:/bin]}
   - {ro-bind: [/usr, /usr]}
   - {symlink: [usr/bin, /bin]}
   - {symlink: [usr/lib, /lib]}
   - {symlink: [usr/lib, /lib64]}
   - {proc: [/proc]}
   - {dev: [/dev]}
-command: [/bin/sh, -c, 'cd /work/src && git status --short && exec sleep infinity']
+  - {chdir: [/work/src]}
+command: [/bin/sh, -c, "git status --short && exec sleep infinity"]
 YML
-workspace cache create cc /run/cache/redis.sock
 workspace up -f app.yml --name app
 workspace ps
 workspace logs app
@@ -56,6 +63,15 @@ Edits inside a container stay in its own layer; two containers on one base never
 hooks. `workspace rm` removes a stopped container and its layers and keeps the base; it refuses a layer whose
 last shadow does not prove it clean unless `--discard` is given. `workspace git rm` refuses while the caller's
 containers still attach the base and names them.
+
+A *cache* is added by naming it in the container file and registering the operator's socket first:
+
+```sh
+workspace cache create cc /run/cache/redis.sock        # an operator-run service's Unix socket
+# ... then add to app.yml:
+#   caches:
+#     - {name: cc, target: /run/cache/redis.sock}
+```
 
 ## Project file reference
 
@@ -78,6 +94,11 @@ service checks the tree out into, not a sandbox target.
 
 ## Workspace containers over named git bases
 
+A document defines one container. Workspace reads `gits` and `caches` from it and nothing else: every
+remaining field is the native bubblewrap configuration, and the service passes the document to `bwrap`
+unchanged. The container's file is **not** something `bwrap --check` validates — a document carrying
+`gits`/`caches` is refused by `bwrap --check` as an unknown key, and the service itself passes it through.
+
 ```yaml
 from: host
 gits:
@@ -85,20 +106,25 @@ gits:
 caches:
   - {name: cc, target: /run/cache/redis.sock}
 options:
+  - {unshare-all: []}
+  - {die-with-parent: []}
+  - {clearenv: []}
+  - {setenv: [PATH, /usr/bin:/bin]}
   - {ro-bind: [/usr, /usr]}
   - {symlink: [usr/bin, /bin]}
   - {symlink: [usr/lib, /lib]}
   - {symlink: [usr/lib, /lib64]}
   - {proc: [/proc]}
   - {dev: [/dev]}
-command: [/bin/sh, -c, 'cd /work/src && git status --short && exec sleep infinity']
+  - {chdir: [/work/src]}
+command: [/bin/sh, -c, "git status --short && exec sleep infinity"]
 ```
 
-Workspace consumes `gits` and `caches`; every other field is the native bubblewrap configuration, validated by
-the release's `bwrap --check` before anything is reserved and run by `bwrap` unchanged. Each attachment is a
-private, persistent layer (a folder owned by the caller) per caller, container and base; the next `up` of the
-same name reattaches the same layers. The container runs as the caller in the caller's systemd user manager
-(`overlayfs-workspace-NAME.service`). `up --bwrap BIN` or `$BWRAP_BIN` picks another bubblewrap.
+Each `gits` entry becomes a bind of the base's private layer at its `target`, and each `caches` entry a
+read-only bind of the registered socket: one private, persistent layer per caller, container and base, which
+the next `up` of the same name reattaches. The container runs as the caller in the caller's systemd user
+manager (`overlayfs-workspace-NAME.service`); `up --bwrap BIN` or `$BWRAP_BIN` chooses the bubblewrap binary.
+`tests/workspace_acceptance.py` holds the formats the code is tested against.
 
 ## Architecture
 
