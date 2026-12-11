@@ -3624,6 +3624,30 @@ def auditbound_dstate_selftest(tmp):
         for loop in loops:
             sudo('losetup', '-d', loop)
 
+    def keep_fixture(reason):
+        """Copy what a failure has to be read from -- the serve's and the daemon's logs, every command's
+        stdout and stderr, the configs, the helpers' D-state trail and the audit daemon's log on its own
+        device -- to ~/scratch/overlayfs-pipeline/swarm/D16-fail/<timestamp>/, before the harness's guard
+        removes the fixture. The devices are resumed first so the files on them can be read; the 64 MiB
+        images stay behind (truncate makes them again). A FIFO (format_version) is not readable and is
+        skipped."""
+        sudo('dmsetup', 'resume', dev)
+        sudo('dmsetup', 'resume', ldev)
+        keep = Path(os.path.expanduser('~/scratch/overlayfs-pipeline/swarm/D16-fail')) / \
+            f'{time.strftime("%Y%m%dT%H%M%S")}-{os.getpid()}'
+        keep.mkdir(parents=True, exist_ok=True)
+        for found in sorted(work.rglob('*')):
+            if not found.is_file() or found.suffix == '.img':
+                continue
+            target = keep / found.relative_to(work)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy(found, target)
+            except OSError as e:
+                print(f'keep: {found} not copied: {e}', flush=True)
+        (keep / 'reason.txt').write_text(f'{reason}\n')
+        return keep
+
     def head_field(path):
         return next((l for l in Path(path).read_text().splitlines() if l.startswith('head=')), '')
 
@@ -3788,7 +3812,15 @@ def auditbound_dstate_selftest(tmp):
               f'status exited {rc} after {ms} ms with format_version a FIFO: '
               + next((l for l in (fmt / 'out').read_text().splitlines() if 'state_format_error=' in l), '')[:120])
     finally:
-        cleanup()
+        # A failure has to stay readable after the harness's guard has removed the fixture: one run on
+        # 2026-12-11 failed 8 daemon-phase checks with empty output files and left nothing to read.
+        try:
+            bad = [name for name, ok in checks if not ok]
+            if bad or sys.exc_info()[0] is not None:
+                print(f'KEPT: {keep_fixture("failed checks: " + (", ".join(bad) or repr(sys.exc_info()[1])))}',
+                      flush=True)
+        finally:
+            cleanup()
     passed = sum(1 for _, ok in checks if ok)
     print(f'auditbound_dstate_selftest: total={len(checks)} passed={passed} failed={len(checks) - passed}'
           + ''.join(f' fail{i + 1}={n}' for i, (n, ok) in enumerate(checks) if not ok), flush=True)
