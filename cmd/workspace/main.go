@@ -35,9 +35,9 @@ const usage = `usage: build-snapshotter <command> [-config FILE] [flags]
 
   build-snapshotter -version   print the release commit, build date, state format and whether test hooks are built in
 
-Every command except init reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
+Every command reads the config named by -config or $BUILD_SNAPSHOTTER_CONFIG.
 
-  init      create a config and its private directories
+  init      create a config and its private directories (provision.sh)
   journal-points  print the kill points of every destructive action (R4 tests)
   check-quota-mount PATH
             fail (exit 1, with the fstab line needed) unless the filesystem
@@ -46,19 +46,19 @@ Every command except init reads the config named by -config or $BUILD_SNAPSHOTTE
   status    show configuration, head, pause flag, space and inventory
   head      print the published generation
   list      list snapshots (-usage adds bytes and inodes)
-  run       commit a command's result in a mounted snapshot as NAME (up uses it to materialize a
-            volume's source): run -commit NAME [-generation G] [-protect R]... -- cmd...
+  run       commit a command's result in a mounted snapshot as NAME (up starts it to
+            materialize a volume's source): run -commit NAME [-generation G] [-protect R]... -- cmd...
   sweep     reclaim unprotected snapshots: sweep [-apply] [-everything] [ROOT...]
   remove    delete one unprotected committed leaf: remove [-apply] NAME
   archive   write a committed snapshot as tar: archive -o FILE NAME
   restore   create a snapshot from tar: restore -i FILE [-head [-expect OLD]] NAME
-  pin       keep NAME (existing or future) from sweep/remove while a command runs: pin NAME -- cmd...
+  pin       hold a lease on NAME (an existing snapshot) while a command runs: pin NAME -- cmd...
   pause     refuse new builds: pause -reason TEXT
   resume    admit builds again
   daemon    run the plugin and serve clients on the config's control socket
   check-state  exit 0 if this release accepts the state format on disk (its own or an older one), non-zero naming both formats if not
   handover  PREFIX: hand the serving daemons over to the release PREFIX/current names (install.sh --activate, systemctl reload)
-  generation  print the generation of a project's published line: generation -project P
+  generation  print the generation snapshot of the project's published line: generation -project P
 
 Projects (declared by overlayfs-pipeline.yml in the project's repository):
   up        converge a project to its file: up [-f FILE] [--source REPO] (--source: HEAD of REPO becomes the source of a new project
