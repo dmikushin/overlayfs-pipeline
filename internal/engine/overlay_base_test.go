@@ -6,6 +6,7 @@ package engine
 // re-seed must keep.
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -163,5 +164,103 @@ func TestOverlayRoots(t *testing.T) {
 	}
 	if got := roots(); len(got) != 1 || got[0] != "ov.1.dir-2" {
 		t.Fatalf("roots after the folder is gone %v, want the current version alone", got)
+	}
+}
+
+// writeTar writes a tar of HEADERS (names and type flags; a regular member's
+// body is its name) and returns its path.
+func writeTar(t *testing.T, headers []*tar.Header) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "base.tar")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	for _, h := range headers {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte(h.Name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestOverlayValidateTar: a base takes regular files, directories and symlinks
+// at names inside the tree, and names what it refuses.
+func TestOverlayValidateTar(t *testing.T) {
+	reg := &tar.Header{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len("a.txt"))}
+	dir := &tar.Header{Name: "sub/", Typeflag: tar.TypeDir, Mode: 0755}
+	link := &tar.Header{Name: "sub/l", Typeflag: tar.TypeSymlink, Linkname: "../a.txt", Mode: 0777}
+	fifo := &tar.Header{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0644}
+	dev := &tar.Header{Name: "dev", Typeflag: tar.TypeBlock, Mode: 0644}
+	abs := &tar.Header{Name: "/etc/passwd", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len("/etc/passwd"))}
+	up := &tar.Header{Name: "../out", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len("../out"))}
+	for _, c := range []struct {
+		name    string
+		headers []*tar.Header
+		want    string
+	}{
+		{"regular, dir and symlink", []*tar.Header{dir, reg, link}, ""},
+		{"fifo", []*tar.Header{fifo}, "pipe"},
+		{"device", []*tar.Header{dev}, "dev"},
+		{"absolute", []*tar.Header{abs}, "leaves the tree"},
+		{"dot-dot", []*tar.Header{up}, "leaves the tree"},
+	} {
+		err := validateOverlayTar(writeTar(t, c.headers))
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v, want accepted", c.name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v, want a refusal naming %q", c.name, err, c.want)
+		}
+	}
+}
+
+// TestNextOverlayVersion: the same hash is the current version (a no-op), a
+// different one is the next number; there is no rebase.
+func TestNextOverlayVersion(t *testing.T) {
+	v := &overlayVersions{}
+	if n, noop := nextOverlayVersion(v, strings.Repeat("a", 64)); n != 1 || noop {
+		t.Fatalf("first version: n=%d noop=%v", n, noop)
+	}
+	v.Versions = []overlayVersion{{N: 1, Key: "ov.1.dir-1", SHA256: strings.Repeat("a", 64)}}
+	if n, noop := nextOverlayVersion(v, strings.Repeat("a", 64)); n != 1 || !noop {
+		t.Fatalf("same hash: n=%d noop=%v, want the current version and a no-op", n, noop)
+	}
+	if n, noop := nextOverlayVersion(v, strings.Repeat("b", 64)); n != 2 || noop {
+		t.Fatalf("new hash: n=%d noop=%v, want version 2", n, noop)
+	}
+}
+
+// TestOverlayPurgePaths: an overlay base's purge takes its versions and tars,
+// never a canonical repository or mirrors; a git base's takes those.
+func TestOverlayPurgePaths(t *testing.T) {
+	cfg := overlayTestConfig(t)
+	p := &project{name: "ov", cfg: cfg, repo: filepath.Join(cfg.Projects, "ov.git")}
+	ov := overlayBase{}.PurgePaths(cfg, p)
+	joined := strings.Join(ov, "\n")
+	if !strings.Contains(joined, overlayBaseDir(cfg, "ov")) || !strings.Contains(joined, p.recordPath()) {
+		t.Fatalf("overlay purge paths %v, want the tars' directory and the record", ov)
+	}
+	if strings.Contains(joined, p.repo) || strings.Contains(joined, p.modulesDir()) {
+		t.Fatalf("overlay purge paths %v name a repository it does not have", ov)
+	}
+	git := strings.Join(gitBase{}.PurgePaths(cfg, p), "\n")
+	if !strings.Contains(git, p.repo) || !strings.Contains(git, p.modulesDir()) {
+		t.Fatalf("git purge paths %q, want the repository and its mirrors", git)
+	}
+	if strings.Contains(git, overlayBaseDir(cfg, "ov")) {
+		t.Fatalf("git purge paths %q name the overlay tars", git)
 	}
 }

@@ -307,6 +307,8 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	var protect stringList
 	var projectFlag, tip string
 	objectsFD, fileFD, modulesFD := -1, -1, -1
+	var kind, tarSHA string
+	tarFD, tarBytes := -1, int64(0)
 	switch command {
 	case "daemon", "check-state":
 	case "explain":
@@ -321,6 +323,10 @@ func dispatch(ctx context.Context, args []string) (err error) {
 		}
 	case "up":
 		flags.IntVar(&fileFD, "file-fd", -1, "descriptor carrying the project file (required)")
+		flags.StringVar(&kind, "kind", "", "kind of base: git (default) or overlay")
+		flags.IntVar(&tarFD, "tar-fd", -1, "descriptor carrying a tar of the base's directory (up -kind overlay)")
+		flags.Int64Var(&tarBytes, "tar-bytes", 0, "the tar's byte count, as the client declares it (up -kind overlay)")
+		flags.StringVar(&tarSHA, "tar-sha256", "", "the tar's sha256, as the client declares it (up -kind overlay)")
 		flags.IntVar(&objectsFD, "objects-fd", -1, "descriptor carrying a pack with the first published commit of a new project")
 		flags.StringVar(&tip, "tip", "", "the first published commit of a new project")
 		flags.IntVar(&modulesFD, "modules-fd", -1, "descriptor carrying a tar of packs of the submodule commits of the published tip")
@@ -452,6 +458,15 @@ func dispatch(ctx context.Context, args []string) (err error) {
 	case "up":
 		if fileFD < 0 {
 			return usageError{errors.New("up requires -file-fd (the client sends the project file)")}
+		}
+		if kind == overlayKindName {
+			if tarFD < 0 {
+				return usageError{errors.New("up -kind overlay requires -tar-fd, -tar-bytes and -tar-sha256 (the client sends its tar)")}
+			}
+			return overlayUp(ctx, cfg, fileFD, tarFD, tarBytes, tarSHA)
+		}
+		if kind != "" && kind != "git" {
+			return usageError{fmt.Errorf("up -kind %s: the kinds are git and overlay", kind)}
 		}
 		return up(ctx, cfg, fileFD, objectsFD, modulesFD, tip)
 	case "down":

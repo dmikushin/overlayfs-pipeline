@@ -512,8 +512,11 @@ func down(ctx context.Context, cfg *Config, name string, purge bool) error {
 			return unfinished("its mirrors could not be locked, so nothing was purged", err)
 		}
 		defer mods.Close()
-		paths := []string{p.repo, p.recordPath(), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, name),
-			cfg.shadowRepo(name), cfg.shadowRepo(name) + ".lock", cfg.folderPrivate(name)}
+		kind, kerr := kindOf(p)
+		if kerr != nil {
+			return unfinished("its record's kind is unknown, so nothing was purged", kerr)
+		}
+		paths := kind.PurgePaths(cfg, p)
 		// Journaled before the first removal: a kill midway is rolled
 		// forward by the daemon (finishPurges) or by the next up.
 		if err := writePurgeJournal(cfg, name, paths); err != nil {

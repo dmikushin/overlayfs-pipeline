@@ -88,3 +88,11 @@ func generationOf(ctx context.Context, p *project, records map[string]snapshots.
 	}
 	return "", nil
 }
+
+// PurgePaths: the canonical repository, the mirrors of its submodules and the
+// paths every kind shares (the project record, its claim, the shadow
+// repository and the folder-private directory).
+func (gitBase) PurgePaths(cfg *Config, p *project) []string {
+	return []string{p.repo, p.recordPath(), p.modulesDir(), p.liveModulesDir(), claimPath(cfg, p.name),
+		cfg.shadowRepo(p.name), cfg.shadowRepo(p.name) + ".lock", cfg.folderPrivate(p.name)}
+}

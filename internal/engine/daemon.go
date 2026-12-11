@@ -93,8 +93,12 @@ var requestSchemas = map[string]requestSchema{
 	"project": {values: map[string]*regexp.Regexp{"project": projectName}},
 	// up: the project file on descriptor 3; a new project's first commit as
 	// a pack on descriptor 4 with its id.
-	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "modules-fd": regexp.MustCompile(`^5$`), "tip": oidPattern},
-		needs: []string{"file-fd"}, extra: []int{1, 2, 3}},
+	// up -kind overlay: the tar on descriptor 4, with its declared length and
+	// sha256; the file is on 3 as for a git base.
+	"up": {values: map[string]*regexp.Regexp{"file-fd": fdPattern, "objects-fd": regexp.MustCompile(`^4$`), "modules-fd": regexp.MustCompile(`^5$`), "tip": oidPattern,
+		"kind": regexp.MustCompile(`^(git|overlay)$`), "tar-fd": regexp.MustCompile(`^4$`),
+		"tar-bytes": regexp.MustCompile(`^[0-9]+$`), "tar-sha256": regexp.MustCompile(`^[0-9a-f]{64}$`)},
+		needs: []string{"file-fd"}, extra: []int{1, 2, 3, 4}},
 	// down: any client (reversible by up). --purge is the one destructive
 	// form a client may ask for, because `workspace git rm` is a user
 	// command (WORKSPACE-SPEC §4) and it is how a base goes: the daemon

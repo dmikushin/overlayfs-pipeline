@@ -864,6 +864,15 @@ func restoreProject(ctx context.Context, cfg *Config, name string) error {
 	if err := preparePath(p.file.Path); err != nil {
 		return err
 	}
+	kind, err := kindOf(p)
+	if err != nil {
+		return err
+	}
+	if kind.Kind() == overlayKindName {
+		// An overlay base's runtime is its versions: every one a folder still
+		// references is seeded from its own tar, whatever is missing.
+		return overlayReseed(ctx, cfg, p)
+	}
 	_, generationMissing, err := p.missingRuntime(ctx)
 	if err != nil || !generationMissing {
 		return err

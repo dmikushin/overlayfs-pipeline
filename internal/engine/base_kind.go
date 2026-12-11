@@ -26,6 +26,10 @@ type baseKind interface {
 	// WarmSize is the bytes of the base's warm tree, the part of the space
 	// ledger a base contributes.
 	WarmSize(ctx context.Context, p *project, records map[string]snapshots.Info) uint64
+	// PurgePaths is what a purge deletes for the base, besides the snapshots
+	// (released generically): the git kind's canonical repository and mirrors,
+	// the overlay kind's tars and version list.
+	PurgePaths(cfg *Config, p *project) []string
 }
 
 // gitBase is the git kind (git_base.go); overlayBase is the overlay kind

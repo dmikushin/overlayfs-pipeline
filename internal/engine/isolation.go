@@ -132,6 +132,11 @@ func (c *Config) isolation() *isolation {
 		iso.Network = false
 		iso.Exposes = append(iso.Exposes, cover{Dir: os.Getenv("OVERLAY_LAND_REPO")}, cover{Dir: os.Getenv("OVERLAY_LAND_MODULES")},
 			cover{Dir: c.View, Writable: true}, cover{Dir: os.Getenv("OVERLAY_LAND_PATH"), Writable: true, Single: true})
+		// An overlay seed unpacks the version's tar from the base's own
+		// directory, which the build reads and does not write.
+		if tar := os.Getenv("OVERLAY_LAND_TAR"); tar != "" {
+			iso.Exposes = append(iso.Exposes, cover{Dir: filepath.Dir(tar)})
+		}
 	}
 	iso.Exposes = slices.DeleteFunc(iso.Exposes, func(e cover) bool { return !absolute(e.Dir) })
 	// A directory inside another covered one is already covered; mounting

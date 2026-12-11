@@ -20,6 +20,7 @@ package engine
 // tars.
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
+	"golang.org/x/sys/unix"
 )
 
 // overlayKindName is the kind recorded for an overlay base and for a folder of
@@ -245,4 +247,262 @@ func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[strin
 		}
 	}
 	return 0
+}
+
+// overlayExtract is the seed's script: it unpacks the version's tar into the
+// project's path inside the same run -commit sandbox a git seed uses. Modes are
+// kept as the tar holds them; the owner is squashed to the build user
+// (--no-same-owner), which is what the design asks of a base's members.
+const overlayExtract = `
+mkdir -p -- "$2"
+tar --extract --file "$1" --directory "$2" --no-same-owner
+`
+
+// validateOverlayTar refuses a tar whose members are not what an overlay base
+// takes: regular files, directories and symlinks, at relative paths that stay
+// inside the tree. Everything else is named, with its member path, before
+// anything is extracted.
+func validateOverlayTar(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return usageError{fmt.Errorf("overlay create: read the tar: %v", err)}
+		}
+		switch h.Typeflag {
+		case tar.TypeReg, tar.TypeRegA, tar.TypeDir, tar.TypeSymlink:
+		default:
+			return usageError{fmt.Errorf("overlay create: %s holds %q, which is not a regular file, a directory or a symlink; a base takes only those", path, h.Name)}
+		}
+		if !filepath.IsLocal(h.Name) {
+			return usageError{fmt.Errorf("overlay create: %s holds %q, a path that leaves the tree", path, h.Name)}
+		}
+	}
+}
+
+// nextOverlayVersion is the version a create with HASH becomes: the current one
+// when the hash is its own (a no-op, as a git up on the same tip), else the
+// next number. There is no rebase: a folder created on an older version keeps
+// its lowers, and moving a container to the new version means creating it
+// again.
+func nextOverlayVersion(v *overlayVersions, hash string) (n int, noop bool) {
+	if cur := v.current(); cur != nil && strings.EqualFold(cur.SHA256, hash) {
+		return cur.N, true
+	}
+	return len(v.Versions) + 1, false
+}
+
+// overlaySeed commits the snapshot KEY from version N's tar through run -commit,
+// layered over PARENT when one is given (an update costs its change, not a copy
+// of the tree). A snapshot already committed is left alone: the seed is
+// idempotent, which a killed create relies on.
+func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int, parent string) error {
+	self, err := engineBin()
+	if err != nil {
+		return err
+	}
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	info, statErr := sn.Stat(ctx, key)
+	closeConn()
+	if statErr == nil && info.Kind == snapshots.KindCommitted {
+		return nil
+	}
+	tar := overlayTarPath(cfg, p.name, n)
+	if p.file.Path == "" {
+		return usageError{fmt.Errorf("project %s declares no path", p.name)}
+	}
+	argv := []string{"run", "-config", cfg.path, "-commit", key}
+	if parent != "" {
+		argv = append(argv, "-generation", parent)
+	}
+	argv = append(argv, "--", "bash", "-euc", overlayExtract, "seed", tar, p.file.Path)
+	cmd := sessionCommandContext(ctx, self, argv...)
+	// The sandbox sees the tar through OVERLAY_LAND_TAR (isolation.go exposes
+	// its directory read-only) and writes the path, which it already exposes.
+	cmd.Env = append(scrubEnv(os.Environ()), configEnv+"="+cfg.path,
+		"OVERLAY_LAND_PROJECT="+p.name, "OVERLAY_LAND_PATH="+p.file.Path, "OVERLAY_LAND_TAR="+tar)
+	cmd.Stdout, cmd.Stderr = buildOutput, buildOutput
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("seed version %s of project %s from %s: %w", key, p.name, tar, err)
+	}
+	return nil
+}
+
+// overlayUp is `up` for an overlay base: receive the client's tar (its declared
+// length and sha256 checked before anything is recorded), refuse it unless its
+// members are what a base takes, and make it a version - a no-op when the hash
+// is the current version's. Unlike a git up it names no repository and moves no
+// published line.
+func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int64, hash string) (err error) {
+	if _, err := projectsDir(cfg); err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fileFD), "project-file")
+	data, err := io.ReadAll(io.LimitReader(file, maxRequest+1))
+	file.Close()
+	if err != nil {
+		return fmt.Errorf("up: read the project file: %w", err)
+	}
+	if len(data) > maxRequest {
+		return usageError{fmt.Errorf("up: project file larger than %d bytes", maxRequest)}
+	}
+	spec, err := parseProjectFile(cfg, data)
+	if err != nil {
+		return err
+	}
+	if err := preparePath(spec.Path); err != nil {
+		return err
+	}
+	p := &project{name: spec.Project, cfg: cfg, file: spec}
+	// The tar is received before the project is locked: the client's stream can
+	// be slow, and nothing of it is recorded until both checks pass.
+	if err := os.MkdirAll(overlayBaseDir(cfg, spec.Project), 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(overlayBaseDir(cfg, spec.Project), ".incoming-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := receiveOverlayTar(cfg, tarFD, declared, hash, tmp); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := validateOverlayTar(tmp.Name()); err != nil {
+		return err
+	}
+	lock, err := upLock(cfg, spec.Project, "bringing up")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	state, err := stateLock(cfg, spec.Project, unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer state.Close()
+	old, oldErr := loadProject(cfg, spec.Project)
+	if oldErr == nil && old.state.Kind != "" && old.state.Kind != overlayKindName {
+		return usageError{fmt.Errorf("project %s is a %s base; up -kind overlay does not convert a base of another kind", spec.Project, old.state.Kind)}
+	}
+	v, err := loadOverlayVersions(cfg, spec.Project)
+	if err != nil {
+		return err
+	}
+	if n, noop := nextOverlayVersion(v, hash); noop {
+		fmt.Fprintf(clientStdout, "project %s is up to date (version %d, sha256 %s)\n", p.name, n, hash)
+		return nil
+	}
+	owner := 0
+	epoch := 1
+	if oldErr == nil {
+		owner, epoch = old.state.Owner, old.state.Epoch
+	} else if uid, client := peerUID(); client {
+		owner = uid
+	}
+	p.state = projectState{File: string(data), Epoch: epoch, Down: false, Owner: owner, Kind: overlayKindName}
+	n := len(v.Versions) + 1
+	key := overlayVersionKey(p, n)
+	tar := overlayTarPath(cfg, p.name, n)
+	// The record (identity and kind) first, then the tar, then the seed, then
+	// the version: a version is recorded only when its source and its snapshot
+	// are both there.
+	if err := p.saveState(); err != nil {
+		return err
+	}
+	killPoint("overlay-record")
+	if err := os.Rename(tmp.Name(), tar); err != nil {
+		return err
+	}
+	killPoint("overlay-tar")
+	parent := ""
+	if cur := v.current(); cur != nil {
+		parent = cur.Key
+	}
+	if err := overlaySeed(ctx, cfg, p, key, n, parent); err != nil {
+		_ = os.Remove(tar)
+		if oldErr != nil {
+			_ = os.Remove(p.recordPath())
+		}
+		return err
+	}
+	killPoint("overlay-seeded")
+	v.Versions = append(v.Versions, overlayVersion{Key: key})
+	v.Versions[len(v.Versions)-1] = overlayVersion{N: n, Key: key, SHA256: strings.ToLower(hash), Bytes: declared}
+	if err := saveOverlayVersions(cfg, p.name, v); err != nil {
+		return err
+	}
+	killPoint("overlay-version")
+	fmt.Fprintf(clientStdout, "project %s is up (version %d, sha256 %s)\n", p.name, n, strings.ToLower(hash))
+	return nil
+}
+
+// overlayReseed re-seeds every version of the base that a folder still
+// references and that the store no longer holds, each from its own tar: a store
+// loss takes the snapshots, never the tars (rule 4: an overlay folder itself has
+// no durability before #116, and is marked lost by its own kind).
+func overlayReseed(ctx context.Context, cfg *Config, p *project) error {
+	sn, closeConn, err := dial(cfg)
+	if err != nil {
+		return err
+	}
+	records, err := walkRecords(ctx, sn)
+	closeConn()
+	if err != nil {
+		return fmt.Errorf("walk the plugin's snapshot records (%s): %w", cfg.Socket, err)
+	}
+	v, err := loadOverlayVersions(cfg, p.name)
+	if err != nil {
+		return err
+	}
+	roots, err := overlayBase{}.Roots(ctx, p, records)
+	if err != nil {
+		return err
+	}
+	referenced := map[string]bool{}
+	for _, key := range roots {
+		referenced[key] = true
+	}
+	for _, ver := range v.Versions {
+		if !referenced[ver.Key] {
+			continue
+		}
+		if info, ok := records[ver.Key]; ok && info.Kind == snapshots.KindCommitted {
+			continue
+		}
+		parent := ""
+		if ver.N > 1 {
+			if prev := v.get(ver.N - 1); prev != nil && referenced[prev.Key] {
+				if info, ok := records[prev.Key]; ok && info.Kind == snapshots.KindCommitted {
+					parent = prev.Key
+				}
+			}
+		}
+		if err := overlaySeed(ctx, cfg, p, ver.Key, ver.N, parent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// overlayPurgePaths is what an overlay base's purge removes: its versions and
+// tars, beside the project record and the paths every kind shares. The
+// canonical repository and mirrors of the git kind do not exist here.
+func (overlayBase) PurgePaths(cfg *Config, p *project) []string {
+	return []string{p.recordPath(), overlayBaseDir(cfg, p.name), claimPath(cfg, p.name),
+		cfg.shadowRepo(p.name), cfg.shadowRepo(p.name) + ".lock", cfg.folderPrivate(p.name)}
 }
