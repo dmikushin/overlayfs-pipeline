@@ -1,4 +1,4 @@
-# One source volume, two independent worktrees
+# One source volume, two independent containers
 
 [`run.sh`](run.sh) gives Alice and Bob separate bwrap containers over the same read-only source volume. They edit the same `hello.c` without seeing each other's changes, then exchange their commits through a local Git remote.
 

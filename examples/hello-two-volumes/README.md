@@ -1,4 +1,4 @@
-# Two worktrees over a shared source and a shared compiler cache
+# Two containers over a shared source and a shared compiler cache
 
 [`run.sh`](run.sh) gives Alice and Bob separate bwrap containers over the same source volume and the same named cache: a disposable Redis-compatible server listening only on a Unix socket. ccache runs remote-only through the [`ccache-storage-redis`](https://github.com/ccache/ccache-storage-redis) helper. Each container edits `hello.c` independently and builds in a fresh `/tmp/build`.
 
