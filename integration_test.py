@@ -1629,6 +1629,14 @@ def release1_worktree_claims(tmp):
 # Project names, and build systems, artefacts or tools of particular projects:
 # the engine and its documents name none of them (I4).
 DENY = ('openhrs', 'hampson', 'ns-nvrtc', 'nvrtc', 'nmcensus', 'cmake', 'ninja', r'\.obj\b', 'ccache')
+# The build systems a DEPENDENCY is built with are install glue, not the engine's: the deny list guards against the
+# engine choosing a project's build system (the self-test fixture builds with sh), and install.sh builds the
+# bubblewrap fork -- a submodule of this tree -- with cmake and ninja since f18ff24, necessarily by name. A line of a
+# shell script that names cmake or ninja as an invocation or binary (at the start, after "$", "=", "/") is exempt
+# when the file builds that dependency: install.sh, or a script that names third_party/. A Go source, a document or
+# an installation that names the engine's own build with one is not.
+DEP_BUILD = re.compile(r'third_party/|\$bwrapbuild|\$forkbuild')
+DEP_BUILDERS = {'install.sh'}
 
 
 def tracked_documents(here):
@@ -1638,9 +1646,20 @@ def tracked_documents(here):
     return sorted(here / n for n in out.split('\0') if n and not n.startswith(('third_party/', 'examples/')) and (here / n).is_file())
 
 
+def deny_exempt(path, line):
+    if not (path.name in DEP_BUILDERS or path.suffix == '.sh' and DEP_BUILD.search(path.read_text())):
+        return False
+    if line.lstrip().startswith('#'):
+        return True  # a comment of that same build (install.sh's header says what bin/ is built with)
+    # As a tool of its own (cmake=, command -v cmake, "$cmake", -G Ninja, "$ninja" -C ...), not as the name of the
+    # generator (CMAKE_BUILD_TYPE) or inside a longer word.
+    return re.search(r'(^|[\s"$/])(cmake|ninja)(=|\s|"|$)', line.strip(), re.IGNORECASE) is not None
+
+
 def deny_hits(paths):
     return [f'{p.name}:{i}: {line.strip()[:100]}' for p in paths
-            for i, line in enumerate(p.read_text().splitlines(), 1) if any(re.search(d, line.lower()) for d in DENY)]
+            for i, line in enumerate(p.read_text().splitlines(), 1)
+            if any(re.search(d, line.lower()) for d in DENY) and not deny_exempt(p, line)]
 
 
 @scenario
