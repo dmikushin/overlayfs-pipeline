@@ -102,16 +102,6 @@ denied() { # CHECK DESCRIPTION COMMAND...
     fi
 }
 
-service_pids_matching() { # TEXT: pids of the service user whose cmdline contains TEXT
-    local uid pid
-    uid=$(id -u "$name")
-    for pid in /proc/[0-9]*; do
-        [[ $(stat -c %u "$pid" 2>/dev/null) == "$uid" ]] || continue
-        tr '\0' ' ' <"$pid/cmdline" 2>/dev/null | grep -q -- "$1" && echo "${pid#/proc/}"
-    done
-    return 0
-}
-
 if id -u "$name" >/dev/null 2>&1 || [[ -e $prefix ]]; then
     say "removing leftovers of a previous run"
     keep_saved=$keep keep=""

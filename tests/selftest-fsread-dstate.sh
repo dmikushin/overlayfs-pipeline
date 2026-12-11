@@ -155,7 +155,12 @@ kill $SP; wait $SP 2>/dev/null; SP=
 export BUILD_SNAPSHOTTER_TEST_FS_READ_WRITE_PROBE=state,cmd-head,cmd-list,cmd-ps,cmd-logs,cmd-config,cmd-explain
 $BS daemon -config $W/c.json 2>$W/daemon.log & DP=$!
 export BUILD_SNAPSHOTTER_CONTROL=$W/ctl.sock
-for i in $(seq 100); do [ -S $W/ctl.sock ] && [ -S $W/sock/s.sock ] && break; sleep 0.1; done
+# The daemon opens its control socket before its start has succeeded: until then every
+# request answers 75 "starting since ..." (selftest-isolation.sh waits the same way). The
+# sockets alone let the warm check run while the daemon was still starting: measured
+# "daemon refused status (request 7a0b4a806e7e): ... starting since ...", and the check
+# failed for that, so wait for an answer before checking one.
+for i in $(seq 100); do [ -S $W/ctl.sock ] && [ -S $W/sock/s.sock ] && $BS status >/dev/null 2>&1 && break; sleep 0.1; done
 $BS status > $W/dwarm.out 2>&1; check daemon-warm $? "status through the daemon before the suspend"
 sync; uncache $MNT/state; uncache $MNT/projects
 cat $MNT/state/format_version >/dev/null  # cached: the hang is in status's own groups
