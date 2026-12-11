@@ -1905,14 +1905,6 @@ func runRechainScriptTo(r *folderRecord, fov, mode, store string, oldLowers, new
 		"--scratch", scratch, "--plan", r.planDir(), "--fov", fov,
 		"--git-dir", r.Repo, "--hooks-dir", r.EmptyHooks,
 		"--build-dirs", strings.Join(r.BuildDirs, ":"), "--ignored-work", strings.Join(r.IgnoredWork, ":")}
-	if mode == "rechain" {
-		args = append(args, "--old-base", r.Pending.OldBase)
-	}
-	// Test builds: the script's kill points (folder-planned, -applying,
-	// -written, -applied), claimed once like killPoint's.
-	if point := testHook("KILL_AT"); (mode == "rechain" || mode == "materialize") && slices.Contains(rechainScriptKillPoints, point) && killOnceClaim(point) {
-		args = append(args, "--kill-at", point)
-	}
 	switch mode {
 	case "shadow":
 		args = append(args, "--shadow-repo", r.shadowRepo(), "--shadow-ref", shadowRefPrefix+r.ID, "--folder", r.ID,
@@ -1973,9 +1965,6 @@ func keepPlanObjects(r *folderRecord) error {
 	defer lock.Close()
 	return copyObjects(src, filepath.Join(r.shadowRepo(), "objects"))
 }
-
-// rechainScriptKillPoints: folder_rechain.py's kill points (kill_point).
-var rechainScriptKillPoints = []string{"folder-planned", "folder-applying", "folder-written", "folder-applied"}
 
 // killOnceClaim: killPoint's once-only rule (KILL_ONCE) for a point another
 // process acts on: true when this caller may pass the point on.
