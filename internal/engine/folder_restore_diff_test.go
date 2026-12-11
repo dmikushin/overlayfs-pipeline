@@ -106,10 +106,18 @@ func testFuseOverlayfs(t *testing.T) string {
 		return fov
 	}
 	home, _ := os.UserHomeDir()
-	candidates := []string{
-		filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs"),
-		"/usr/local/bin/fuse-overlayfs", "/usr/bin/fuse-overlayfs",
+	// The pinned fork first: the unversioned fuse-build/fuse-overlayfs link
+	// follows whatever build last ran on the host, and its classifier
+	// differed from the pinned one (TestTrashClassifierClasses failed on it).
+	var candidates []string
+	if out, err := exec.Command("git", "-C", "../..", "ls-tree", "HEAD", "third_party/fuse-overlayfs").Output(); err == nil {
+		if f := strings.Fields(string(out)); len(f) >= 3 && len(f[2]) >= 12 {
+			candidates = append(candidates, filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs-"+f[2][:12]))
+		}
 	}
+	candidates = append(candidates,
+		filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs"),
+		"/usr/local/bin/fuse-overlayfs", "/usr/bin/fuse-overlayfs")
 	for _, p := range candidates {
 		if resolved, err := filepath.EvalSymlinks(p); err == nil {
 			return resolved
