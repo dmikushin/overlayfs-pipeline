@@ -101,6 +101,7 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if modules, err = spool(cfg, modulesFD, "modules"); err != nil {
 			return err
 		}
+		defer modules.Close()
 	}
 	lock, err := upLock(cfg, spec.Project, "bringing up")
 	if err != nil {
@@ -132,17 +133,16 @@ func up(ctx context.Context, cfg *Config, fileFD, objectsFD, modulesFD int, tip 
 		if uid, client := peerUID(); client {
 			owner = uid
 		}
-		if err := createGitSourceRepository(p.repo, objects, tip); err != nil {
+		if err := createGitSourceRepository(p, objects, modules, tip); err != nil {
 			return err
 		}
 		killPoint("up-canonical")
 		logger.Info("project created", "project", p.name, "tip", tip, "owner", owner)
 	} else if objects != nil {
-		if advanced, err = fastForwardGitSource(cfg, p, objects, tip); err != nil {
+		if advanced, err = fastForwardGitSource(cfg, p, objects, modules, tip); err != nil {
 			return err
 		}
-	}
-	if spec.Path != "" {
+	} else if spec.Path != "" {
 		published, err := gitText(p.repo, "rev-parse", "--verify", publishedRef)
 		if err != nil {
 			return fmt.Errorf("up: read the published line of %s: %w", p.name, err)
@@ -378,7 +378,7 @@ func gitText(dir string, args ...string) (string, error) {
 // to TIP, whose objects the client sent (up --source on an existing project):
 // a fast-forward only, compare-and-swap under the project's state lock.
 // Reports whether the line moved.
-func fastForwardGitSource(cfg *Config, p *project, objects *os.File, tip string) (bool, error) {
+func fastForwardGitSource(cfg *Config, p *project, objects, modules *os.File, tip string) (bool, error) {
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
 		return false, usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}
@@ -389,15 +389,17 @@ func fastForwardGitSource(cfg *Config, p *project, objects *os.File, tip string)
 		return false, fmt.Errorf("up: read the published line of %s: %w", p.name, err)
 	}
 	if old == tip {
-		// Already the published tip: nothing to import.
 		objects.Close()
-		return false, nil
+		return false, importGitSourceModules(p, modules, tip, p.repo)
 	}
 	if err := receiveObjects(p.repo, objects); err != nil {
 		return false, err
 	}
 	if err := sessionCommand("git", "-C", p.repo, "merge-base", "--is-ancestor", old, tip).Run(); err != nil {
 		return false, usageError{fmt.Errorf("up: --source HEAD %s does not descend from the published %s of project %s; only a fast-forward is accepted", tip, old, p.name)}
+	}
+	if err := importGitSourceModules(p, modules, tip, p.repo); err != nil {
+		return false, err
 	}
 	state, err := stateLock(cfg, p.name, unix.LOCK_EX)
 	if err != nil {
@@ -414,7 +416,20 @@ func fastForwardGitSource(cfg *Config, p *project, objects *os.File, tip string)
 	return true, nil
 }
 
-func createGitSourceRepository(repo string, objects *os.File, tip string) error {
+// Finish durable module imports before making their gitlinks visible on the
+// published line. Recovery cannot reconstruct the caller's upload after a kill.
+func importGitSourceModules(p *project, modules *os.File, tip, repo string) error {
+	if p.file.Path == "" {
+		return nil
+	}
+	if err := p.importModulesIn(modules, tip, repo); err != nil {
+		return refusal{fmt.Errorf("up: %w (up --source from a checkout that has it)", err)}
+	}
+	return nil
+}
+
+func createGitSourceRepository(p *project, objects, modules *os.File, tip string) error {
+	repo := p.repo
 	if !oidPattern.MatchString(tip) {
 		objects.Close()
 		return usageError{fmt.Errorf("up: -tip %q is not a full commit id", tip)}
@@ -433,6 +448,9 @@ func createGitSourceRepository(repo string, objects *os.File, tip string) error 
 		}
 	}
 	if err := receiveObjects(staging, objects); err != nil {
+		return err
+	}
+	if err := importGitSourceModules(p, modules, tip, staging); err != nil {
 		return err
 	}
 	if out, err := sessionCommand("git", "-C", staging, "update-ref", publishedRef, tip, "").CombinedOutput(); err != nil {
