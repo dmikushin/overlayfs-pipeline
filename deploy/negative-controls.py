@@ -36,7 +36,7 @@ build and no mount); --list names every mutant without running one, and
 --selftest builds only its two deliberately broken fixtures, in a temporary
 WORKDIR, to prove that a tree which does not compile is ERROR, never HOLDS.
 
-The fork binaries and cargo home are under the scratch root of the checkout
+The fork binary is under the scratch root of the checkout
 ($OVERLAYFS_PIPELINE_SCRATCH, else CHECKOUT/.scratch/fuse-build; the trees
 themselves are under WORKDIR).
 """
@@ -249,7 +249,8 @@ SETUP_SIGNATURES = (
     r'third_party/fuse-overlayfs lacks commit',
     r'third_party/fuse-overlayfs is not at the recorded commit',
     r'third_party/fuse-overlayfs has local changes',
-    r'no cargo for user',
+    r'no cmake for user',
+    r'no ninja for user',
     r'is not a test build',
     r'needs passwordless sudo',
 )
@@ -406,12 +407,14 @@ def run(name, work, src, binary_dir):
         # vet failure into the same non-zero exit as a failing test.
         err = build_step(['go', 'test', '-c', '-vet=off', '-o', tree / 'bs.test', './' + GO_DIR], tree, goenv, log, 'go test -c')
     if err is None and file.startswith(fork + '/'):
-        target = work / 'cargo-target' / name
-        err = build_step(['cargo', 'build', '--release', '--locked', '--offline'], tree / fork,
-                         dict(os.environ, CARGO_TARGET_DIR=str(target),
-                              CARGO_HOME=os.environ.get('CARGO_HOME_OVERRIDE') or scratch_paths.scratch_root(src) / 'fuse-build' / 'cargo-home'),
-                         log, 'cargo build of the fork')
-        fuse = target / 'release/fuse-overlayfs'
+        # The fork is C++ (CMake, C++23, Ninja): the mutated tree's own source
+        # is built, so a mutant's edit is what the scenarios run.
+        target = work / 'fuse-target' / name
+        err = build_step(['cmake', '-S', str(tree / fork), '-B', str(target), '-G', 'Ninja',
+                          '-DCMAKE_BUILD_TYPE=Release'], tree, dict(os.environ), log, 'cmake configure of the fork')
+        if err is None:
+            err = build_step(['ninja', '-C', str(target), 'fuse-overlayfs'], tree, dict(os.environ), log, 'build of the fork')
+        fuse = target / 'fuse-overlayfs'
     if err is not None:
         return name, 'ERROR', err
     with open(log, 'a') as out:

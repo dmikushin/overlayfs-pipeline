@@ -11,18 +11,20 @@
 # lower file; the lower file reappears and the next O_CREAT|O_EXCL fails with
 # EEXIST (git checkout -- f, git reset --hard after write-then-rename saves).
 # tests/fuse_overlayfs_regress.py: 12/24 on upstream, 24/24 on the fork.
+#
+# The fork is C++ (CMake, C++23, Ninja): built with CMake, in tree, by the
+# invoking user. The googletest and jemalloc submodules are not part of the
+# daemon's build (CMakeLists.txt skips both when absent), so a checkout without
+# them still yields the daemon.
 set -euo pipefail
 PREFIX=${1:?usage: build-fuse-overlayfs.sh PREFIX}
 SRC=$(cd "$(dirname "$0")/.." && pwd)/third_party/fuse-overlayfs
 [[ -e $SRC/.git ]] || { printf 'build-fuse-overlayfs: %s is not checked out; run git submodule update --init third_party/fuse-overlayfs\n' "$SRC" >&2; exit 2; }
 mkdir -p "$PREFIX"
 FULL=$(git -C "$SRC" rev-parse --short=12 HEAD)
-# A private CARGO_HOME: a foreign cargo holding the shared package-cache lock
-# must not block this build.
-export CARGO_HOME=${CARGO_HOME_OVERRIDE:-$PREFIX/cargo-home}
-export CARGO_TARGET_DIR=$PREFIX/target
-(cd "$SRC" && cargo build --release --locked)
-install -m 755 "$CARGO_TARGET_DIR/release/fuse-overlayfs" "$PREFIX/fuse-overlayfs-$FULL"
+cmake -S "$SRC" -B "$SRC/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C "$SRC/build" fuse-overlayfs
+install -m 755 "$SRC/build/fuse-overlayfs" "$PREFIX/fuse-overlayfs-$FULL"
 ln -sfn "fuse-overlayfs-$FULL" "$PREFIX/fuse-overlayfs"
 "$PREFIX/fuse-overlayfs" --version | head -1
 printf 'installed %s/fuse-overlayfs -> fuse-overlayfs-%s\n' "$PREFIX" "$FULL"

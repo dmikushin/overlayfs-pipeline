@@ -876,25 +876,32 @@ def review_r9_release_manifest(tmp):
 @scenario
 @via_identical
 def install_ships_fork_fuse(tmp):
-    """Rehearsal B5: install.sh builds the fork at the submodule commit HEAD records with the invoking user's cargo
-    (root never runs cargo; there is no /usr/bin/cargo) and copies it, as root, into a root-owned prefix's
-    release as bin/fuse-overlayfs (sum in bin/SHA256SUMS). Without a cargo it fails naming it. The binary mounts with
-    lockfile= (the distro build lacks it) and is also installed as PREFIX/fuse-overlayfs-<fork12>. A tampered
-    bin/fuse-overlayfs, or a changed PREFIX/fuse-overlayfs-<fork12>, is refused by --activate."""
+    """Rehearsal B5: install.sh builds the fork at the submodule commit HEAD records, with the invoking user's cmake
+    and ninja (root never builds the fork) from `git archive` of the private submodule store, and copies it, as root,
+    into a root-owned prefix's release as bin/fuse-overlayfs (sum in bin/SHA256SUMS). Without cmake or ninja it fails
+    naming it. The binary mounts with lockfile= (the distro build lacks it) and is also installed as
+    PREFIX/fuse-overlayfs-<fork12>. A tampered bin/fuse-overlayfs, or a changed PREFIX/fuse-overlayfs-<fork12>, is
+    refused by --activate."""
     here = Path(__file__).resolve().parent
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for a root-owned prefix')
-    # Only the user's own cargo: PATH has no ~/.cargo/bin, and there is no /usr/bin/cargo.
-    assert not os.path.exists('/usr/bin/cargo') and (Path.home() / '.cargo/bin/cargo').exists()
-    ienv = {'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin', 'GOCACHE': os.environ.get('GOCACHE', str(Path(tmp) / 'gocache')),
+    ienv ={'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin', 'GOCACHE': os.environ.get('GOCACHE', str(Path(tmp) / 'gocache')),
             'GOTMPDIR': os.environ.get('GOTMPDIR', '/dev/shm'), 'TMPDIR': os.environ.get('TMPDIR', '/dev/shm'),
             'OVERLAYFS_PIPELINE_SCRATCH': str(Path(tmp) / 'scratch')}
-    nohome = Path(tmp) / 'nohome'
-    nohome.mkdir()
+    # No cmake for the caller: the fork cannot be built, and install.sh says so, naming it, before anything runs.
+    # A PATH keeping only the shell's own tools: the caller's cmake and ninja are not there.
+    notools = Path(tmp) / 'notools'
+    notools.mkdir()
+    for tool in ('bash', 'sh', 'git', 'mktemp', 'mkdir', 'awk', 'install', 'ls', 'head', 'cmp', 'readlink',
+                 'mv', 'ln', 'rm', 'cat', 'chmod', 'date', 'tar', 'basename', 'dirname', 'sed'):
+        found = shutil.which(tool)
+        if found:
+            (notools / tool).symlink_to(found)
     userprefix = Path(tmp) / 'userprefix'
-    r = subprocess.run([here / 'install.sh', userprefix], text=True, capture_output=True, env=dict(ienv, HOME=str(nohome)))
-    assert r.returncode == 1 and 'no cargo for user' in r.stderr and not list((userprefix / 'releases').glob('*')), (r.returncode, r.stderr[-500:])
-    print('PASS: install.sh without a cargo for the user fails naming it, nothing installed', flush=True)
+    r = subprocess.run([here / 'install.sh', userprefix], text=True, capture_output=True,
+                       env=dict(ienv, PATH=str(notools)))
+    assert r.returncode == 1 and 'no cmake for user' in r.stderr and not list((userprefix / 'releases').glob('*')), (r.returncode, r.stderr[-500:])
+    print('PASS: install.sh without a cmake for the user fails naming it, nothing installed', flush=True)
     # The fork is built only from a clean submodule checkout at the recorded commit (a clone of this checkout).
     co = Path(tmp) / 'checkout'
     subprocess.run(['git', 'clone', '-q', '--shared', here, co], check=True)
@@ -907,7 +914,7 @@ def install_ships_fork_fuse(tmp):
     r = subprocess.run([co / 'install.sh', Path(tmp) / 'p1'], text=True, capture_output=True, env=ienv)
     assert r.returncode == 1 and 'is not at the recorded commit' in r.stderr, (r.returncode, r.stderr[-500:])
     subprocess.run(['git', '-C', co / 'third_party' / 'fuse-overlayfs', 'checkout', '-q', '--detach', fork_head], check=True)
-    with open(co / 'third_party' / 'fuse-overlayfs' / 'src' / 'main.rs', 'a') as fh:
+    with open(co / 'third_party' / 'fuse-overlayfs' / 'src' / 'main.cpp', 'a') as fh:
         fh.write('// local change\n')
     r = subprocess.run([co / 'install.sh', Path(tmp) / 'p2'], text=True, capture_output=True, env=ienv)
     assert r.returncode == 1 and 'has local changes' in r.stderr, (r.returncode, r.stderr[-500:])
@@ -916,17 +923,16 @@ def install_ships_fork_fuse(tmp):
     prefix = Path(tmp) / 'overlayfs-pipeline-selftest-prefix'
     subprocess.run(['sudo', '-n', 'install', '-d', '-m', '0755', '-o', 'root', '-g', 'root', prefix], check=True)
     try:
-        # The calling user's own cargo, as install.sh documents ($HOME/.cargo/bin or PATH): the harness runs
-        # with a bare PATH (ienv), so it is named here beside the system tools.
-        r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True,
-                           env=dict(ienv, PATH=f'{Path.home()}/.cargo/bin:/usr/bin:/bin'))
+        # The calling user's cmake and ninja, as install.sh documents (PATH): the harness runs with a bare PATH
+        # (ienv), so the system's tools are named here.
+        r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True, env=ienv)
         if r.returncode != 0:
-            # The release needs the submodules' toolchains (cargo, cmake, ninja); a host without them cannot
+            # The release needs the submodules' toolchains (cmake, ninja); a host without them cannot
             # build it, and the scenario says what was not shown instead of failing on the environment.
             print(f'SKIP: install_ships_fork_fuse: install.sh of this tree did not build a release here: '
                   f'{[l for l in r.stderr.splitlines() if l.startswith("install:")][-1:]}', flush=True)
             return
-        # The last line: install.sh's build prints to stdout too (cargo, cmake, ninja).
+        # The last line: install.sh's build prints to stdout too (cmake, ninja).
         release = Path(r.stdout.splitlines()[-1].strip()).parent
         fuse = release / 'bin' / 'fuse-overlayfs'
         st = fuse.stat()
@@ -938,7 +944,7 @@ def install_ships_fork_fuse(tmp):
         recorded = subprocess.run(['git', '-C', here, 'ls-tree', 'HEAD', 'third_party/fuse-overlayfs'], capture_output=True,
                                   text=True, check=True).stdout.split()[2]
         assert not list((Path(tmp) / 'scratch').glob('install-build.*')), list((Path(tmp) / 'scratch').iterdir())
-        print(f'PASS: install.sh into a root-owned prefix, cargo only in ~/.cargo/bin: bin/fuse-overlayfs (root, 0555) for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS; its private build directory is gone', flush=True)
+        print(f'PASS: install.sh into a root-owned prefix, the fork built by CMake as the caller: bin/fuse-overlayfs (root, 0555) for the submodule commit {recorded[:12]}, listed in bin/SHA256SUMS; its private build directory is gone', flush=True)
 
         work = Path(tmp) / 'mount'
         for d in ('low', 'up', 'work', 'm'):

@@ -5,14 +5,16 @@
 # bin/fuse-overlayfs,bin/bwrap,bin/SHA256SUMS}; bin/fuse-overlayfs is the fork
 # third_party/fuse-overlayfs at the commit HEAD records for the submodule
 # (the folders' FUSE binary: /usr/bin/fuse-overlayfs lacks lockfile=
-# and resurrects lower files), built with cargo --locked by the invoking
-# user (that user's cargo: $HOME/.cargo/bin or PATH; root never runs cargo)
-# in a fresh private directory SCRATCH/install-build.XXXXXXXX (0700, made
-# for this install and removed after it; SCRATCH: $OVERLAYFS_PIPELINE_SCRATCH,
-# default CHECKOUT/.scratch), from a submodule checkout that must be at the
-# recorded commit and clean; no build output of an earlier run is reused.
+# and resurrects lower files), built by the invoking user (root never builds
+# the fork) in a fresh private directory SCRATCH/install-build.XXXXXXXX (0700,
+# made for this install and removed after it; SCRATCH:
+# $OVERLAYFS_PIPELINE_SCRATCH, default CHECKOUT/.scratch) from `git archive`
+# of that commit in the private submodule store, so the build never touches
+# the checkout at any path; no build output of an earlier run is reused.
+# The fork is C++ (CMake, C++23, Ninja): the build needs cmake and ninja from
+# PATH, and nothing out of a checkout beyond its own commit.
 # Only the copy into PREFIX runs as root; the sums are computed from the
-# copies in PREFIX. Without a cargo
+# copies in PREFIX. Without cmake or ninja
 # the install fails: no other fuse-overlayfs is shipped. Its sum is in
 # bin/SHA256SUMS (the top-level manifest's names have no "/": a running
 # daemon of an older release checks it before a handover and refuses one).
@@ -70,32 +72,35 @@ fork_record() {
     fork_commit=$(git -C "$src" ls-tree HEAD "$fork" | awk '$2 == "commit" {print $3}')
     [[ -n $fork_commit ]] || { say "HEAD $commit records no commit for $fork"; exit 1; }
 }
-# Before a build: the fork submodule must be at that commit, with no local changes.
+# Before a build: the private submodule store must hold that commit.
 fork_checks() {
     git -C "$src/$fork" cat-file -e "$fork_commit^{commit}" 2>/dev/null ||
         { say "$src/$fork lacks commit $fork_commit (HEAD's record); run git submodule update --init $fork"; exit 1; }
-    [[ $(git -C "$src/$fork" rev-parse HEAD) == "$fork_commit" ]] ||
-        { say "$src/$fork is not at the recorded commit $fork_commit (HEAD of the checkout: $(git -C "$src/$fork" rev-parse HEAD)); run git submodule update $fork"; exit 1; }
-    [[ -z $(git -C "$src/$fork" status --porcelain) ]] ||
-        { say "$src/$fork has local changes (git -C $src/$fork status); the fork is built only from a clean checkout of the recorded commit"; exit 1; }
 }
 
 # Build the fork as the invoking user in a fresh private directory
-# ($forkbuild, removed at exit); the binary is $forkbuild/target/release/fuse-overlayfs.
+# ($forkbuild, removed at exit); the binary is $forkbuild/build/fuse-overlayfs.
 build_fork() {
     # The fork at the recorded commit (git archive leaves submodules out),
     # built as the invoking user before anything runs as root, in a private
-    # directory of this install only.
-    cargo=$(PATH=$HOME/.cargo/bin:$PATH command -v cargo) ||
-        { say "no cargo for user $(id -un) (looked in $HOME/.cargo/bin and PATH): $fork cannot be built; install a Rust toolchain (rustup) for this user"; exit 1; }
+    # directory of this install only. The tree is C++ (CMake, C++23, Ninja);
+    # the googletest and jemalloc submodules are not part of it (tests and an
+    # allocator the CMakeLists.txt skips when the submodule is absent), so the
+    # archive alone is a complete source tree.
+    cmake=$(command -v cmake) ||
+        { say "no cmake for user $(id -un): $fork cannot be built; install cmake"; exit 1; }
+    ninja=$(command -v ninja) ||
+        { say "no ninja for user $(id -un): $fork cannot be built; install ninja"; exit 1; }
     scratchroot=${OVERLAYFS_PIPELINE_SCRATCH:-$src/.scratch}
     mkdir -p "$scratchroot"
     forkbuild=$(mktemp -d "$scratchroot/install-build.XXXXXXXX")
     chmod 0700 "$forkbuild"
     mkdir "$forkbuild/src"
     git -C "$src/$fork" archive "$fork_commit" | tar -x -C "$forkbuild/src"
-    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cargo"):$PATH CARGO_TARGET_DIR=$forkbuild/target "$cargo" build --release --locked ) ||
-        { say "cargo build of $fork $fork_commit failed (above)"; exit 1; }
+    ( cd "$forkbuild/src" && PATH=$(dirname -- "$cmake"):$(dirname -- "$ninja"):$PATH \
+        "$cmake" -S . -B "$forkbuild/build" -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+        "$ninja" -C "$forkbuild/build" fuse-overlayfs ) ||
+        { say "the build of $fork $fork_commit failed (above)"; exit 1; }
 }
 # The bubblewrap fork: the commit HEAD records, the same checks as the
 # fuse-overlayfs fork, and a build from that commit only.
@@ -285,7 +290,7 @@ else
     else
         fork_checks
         build_fork
-        forkbin=$forkbuild/target/release/fuse-overlayfs
+        forkbin=$forkbuild/build/fuse-overlayfs
     fi
     bwrap_checks
     build_bwrap
