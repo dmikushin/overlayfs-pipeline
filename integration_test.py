@@ -893,7 +893,7 @@ def install_ships_fork_fuse(tmp):
     notools = Path(tmp) / 'notools'
     notools.mkdir()
     for tool in ('bash', 'sh', 'git', 'mktemp', 'mkdir', 'awk', 'install', 'ls', 'head', 'cmp', 'readlink',
-                 'mv', 'ln', 'rm', 'cat', 'chmod', 'date', 'tar', 'basename', 'dirname', 'sed'):
+                 'mv', 'ln', 'rm', 'cat', 'chmod', 'date', 'tar', 'basename', 'dirname', 'sed', 'id'):
         found = shutil.which(tool)
         if found:
             (notools / tool).symlink_to(found)
