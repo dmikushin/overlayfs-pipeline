@@ -122,7 +122,11 @@ var (
 )
 
 func isNotFound(err error) bool {
-	return errors.Is(err, errNotFound) || errors.Is(err, os.ErrNotExist)
+	// A missing layer file is not a missing snapshot record. containerd's
+	// not-found does not match a plain lstat error; matching it made
+	// backendUsage skip a live active snapshot whose upper was gone and
+	// report zero.
+	return errors.Is(err, errNotFound)
 }
 
 func isFailedPrecondition(err error) bool {
@@ -441,7 +445,11 @@ func (s *store) Usage(ctx context.Context, key string) (Usage, error) {
 		return Usage{}, err
 	}
 	if snapKind(rec.Kind) == KindActive {
-		return diskUsage(ctx, s.upper(rec.ID))
+		usage, err := diskUsage(ctx, s.upper(rec.ID))
+		if err != nil {
+			return Usage{}, fmt.Errorf("snapshot %q upper %s: %w", key, s.upper(rec.ID), err)
+		}
+		return usage, nil
 	}
 	return Usage{Inodes: rec.Inodes, Size: rec.Size}, nil
 }
@@ -522,12 +530,34 @@ func (s *store) create(ctx context.Context, kind Kind, key, parent string) ([]Mo
 		return err
 	})
 	if err != nil && placed {
-		// withMeta does not save the document when the callback fails, so the
-		// directory it placed is unnamed. A kill, rather than this error,
-		// is what leaves it for Cleanup.
-		_ = s.discardSnapshotDir(id)
+		// Discard only a directory the durable document does not name.
+		// saveMeta can fail after writeAtomic's rename (the directory
+		// fsync): the document already names this id, and deleting the
+		// directory would leave a record whose mounts point nowhere. A
+		// callback error, or a save that fails before the rename, leaves
+		// the previous document, which does not name the id.
+		named, nerr := s.idNamed(id)
+		if nerr == nil && !named {
+			_ = s.discardSnapshotDir(id)
+		}
 	}
 	return mounts, err
+}
+
+// idNamed reports whether the durable document names id. A read error is
+// not "unnamed": the caller must not delete a directory it cannot prove
+// is absent from the document.
+func (s *store) idNamed(id string) (bool, error) {
+	doc, err := s.load()
+	if err != nil {
+		return false, err
+	}
+	for _, rec := range doc.Snaps {
+		if rec.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *store) Commit(ctx context.Context, name, key string, _ ...Opt) error {

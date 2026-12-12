@@ -391,16 +391,37 @@ func writeAtomic(path string, data []byte) error {
 	}
 	killPoint("atomic-temp")
 	killPoint("atomic-temp:" + filepath.Base(path))
+	if err := atomicFaultBeforeRename(path); err != nil {
+		return err
+	}
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	if err := atomicFaultAfterRename(path); err != nil {
+		return err
+	}
+	return fsyncDir(filepath.Dir(path))
+}
+
+// fsyncDir is the directory fsync after writeAtomic's rename. Tests replace
+// it to inject a failure of that fsync; the rename has already published the
+// new file.
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	return dir.Sync()
+	defer d.Close()
+	return d.Sync()
 }
+
+// atomicFaultBeforeRename and atomicFaultAfterRename are nil in production.
+// A test sets one to inject a saveMeta failure on either side of the rename
+// that publishes metadata.db.
+var (
+	atomicFaultBeforeRename = func(string) error { return nil }
+	atomicFaultAfterRename  = func(string) error { return nil }
+)
 
 // asyncWriter queues writes for a goroutine that writes them to out, so a
 // writer never waits for out's reader. Overflow is dropped and counted. Lines

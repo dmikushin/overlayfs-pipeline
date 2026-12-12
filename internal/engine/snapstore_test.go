@@ -137,6 +137,97 @@ func TestStoreOrphanIsCleanedAndNotReused(t *testing.T) {
 	}
 }
 
+func TestUsageOfActiveWithMissingUpperIsNotCountedAsZero(t *testing.T) {
+	root := t.TempDir()
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	mounts, err := s.Prepare(ctx, "active", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(mounts[0].Source); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := s.Usage(ctx, "active")
+	if err == nil || isNotFound(err) {
+		t.Fatalf("Usage of a registered active snapshot whose upper is gone = %+v, %v; want a non-not-found error", usage, err)
+	}
+	total, err := backendUsage(ctx, s)
+	if err == nil {
+		t.Fatalf("backendUsage counted the missing upper as %d", total)
+	}
+}
+
+func TestPrepareKeepsDirNamedByDocumentWhenDirSyncFailsAfterRename(t *testing.T) {
+	root := t.TempDir()
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	prev := atomicFaultAfterRename
+	atomicFaultAfterRename = func(path string) error {
+		if filepath.Base(path) == metaName {
+			return errors.New("probe: directory fsync failed after rename")
+		}
+		return nil
+	}
+	defer func() { atomicFaultAfterRename = prev }()
+	_, err = s.Prepare(context.Background(), "active", "")
+	if err == nil || !strings.Contains(err.Error(), "fsync failed after rename") {
+		t.Fatalf("Prepare: %v", err)
+	}
+	doc, err := os.ReadFile(filepath.Join(root, metaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `"name":"active"`) {
+		t.Fatalf("document does not name the snapshot: %s", doc)
+	}
+	if _, err := os.Stat(filepath.Join(root, "snapshots", "1", "fs")); err != nil {
+		t.Fatalf("published snapshot directory was discarded: %v", err)
+	}
+}
+
+func TestPrepareDiscardsDirWhenSaveFailsBeforeRename(t *testing.T) {
+	root := t.TempDir()
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	prev := atomicFaultBeforeRename
+	atomicFaultBeforeRename = func(path string) error {
+		if filepath.Base(path) == metaName {
+			return errors.New("probe: rename not reached")
+		}
+		return nil
+	}
+	defer func() { atomicFaultBeforeRename = prev }()
+	_, err = s.Prepare(context.Background(), "active", "")
+	if err == nil || !strings.Contains(err.Error(), "rename not reached") {
+		t.Fatalf("Prepare: %v", err)
+	}
+	doc, err := os.ReadFile(filepath.Join(root, metaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(doc), `"name":"active"`) {
+		t.Fatalf("unpublished name is in the document: %s", doc)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unpublished directory left behind: %v", entries)
+	}
+}
+
 // A committed snapshot whose document is missing or whitespace must not be
 // opened. openMeta used to write an empty document; the next Cleanup then
 // deleted the directory. checkMetadata refused only a missing or zero-length
