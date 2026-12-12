@@ -211,3 +211,6 @@ overlay_base.go:reclaimOverlayBase	unlink	idempotent:gc.go:sweep (sweep -apply c
 # passes on a testhooks build (workspaced and workspace side by side) at this commit. Rows outside those families
 # were not re-read line by line; this signature claims the derivation, the guards and the changed rows, no more.
 # signed-by: Dario agent (independent reviewer SIGN2, subagent of a94bc19d64b2d82c2) 2026-12-11 37be091
+snapstore.go:discardSnapshotDir	rmtree	idempotent:snapstore.go:Cleanup (a directory the document no longer names, including one placeSnapshotDir renamed into place before a killed saveMeta; also the work/work chmod before RemoveAll)
+snapstore.go:placeSnapshotDir	rename,rmtree	idempotent:snapstore.go:Cleanup (rename of new-* into snapshots/<id> before the document names it; a kill leaves the directory, Cleanup removes every directory the document does not name, and allocID skips every existing directory so the id is not reused)
+snapstore.go:saveMeta	overwrite	idempotent:ops.go:writeAtomic (metadata.db replaced by rename after fsync of the file and the directory: a kill leaves the previous document or the new one; the next open reads whichever rename left)
