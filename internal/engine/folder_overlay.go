@@ -232,13 +232,25 @@ func upperDirs(upper string, lowers []string, rel string) (int, error) {
 				return -1, e
 			}
 			mode := uint32(0755)
+			copied := false
 			if low != "" {
 				if x, statErr := lstatNoFollow(low, prefix); statErr == nil && overlayKind(x) == unix.S_IFDIR {
 					mode = x.Mode & 0777
+					copied = true
 				}
 			}
 			if e = unix.Mkdirat(fd, c, mode); e == nil {
 				nfd, e = unix.Openat(fd, c, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				if e == nil && copied {
+					// Copy-up preserves the lower permissions, but not its special bits.
+					// Keep any special bits inherited from the upper parent on mkdir.
+					if e = unix.Fstat(nfd, &st); e == nil && st.Mode&0777 != mode {
+						e = unix.Fchmod(nfd, st.Mode&07000|mode)
+					}
+					if e != nil {
+						unix.Close(nfd)
+					}
+				}
 			}
 		}
 		if e != nil {

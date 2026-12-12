@@ -566,7 +566,8 @@ func overlayOps(upper string, lowers []string, gitdir, scratch string) []diffReq
 // TestOverlayPrimitivesMatchRecorded: the safepath primitives against the
 // outcomes the Python oracle gave on the same fixtures, under the same umask
 // (testdata/overlay/<seed>-umask-<mask>.json: per op the error class, the result
-// and the fixture's digest afterwards).
+// and the fixture's digest afterwards). The recorded Python masked the copied
+// directory's mode with umask; the Go copy-up intentionally preserves it.
 func TestOverlayPrimitivesMatchRecorded(t *testing.T) {
 	files, err := filepath.Glob(testdataPath("overlay", "*.json"))
 	if err != nil || len(files) == 0 {
@@ -609,6 +610,13 @@ func TestOverlayPrimitivesMatchRecorded(t *testing.T) {
 				}
 				if want.Error == "" && !sameJSONValue(got, want.Result) {
 					t.Errorf("op %d %s: result Go=%s recorded=%s", i, want.Op, got, want.Result)
+				}
+				// Keep the Python recording intact and adjust only the copied
+				// directory's mode for the intentional change to copy-up.
+				for j, entry := range want.Digest {
+					if golden.Umask == 0077 && entry == "upper/copy|20000000700" {
+						want.Digest[j] = "upper/copy|20000000750"
+					}
 				}
 				if d := normalizedDigest(t, root); !sameStrings(d, want.Digest) {
 					t.Errorf("op %d %s: the fixture differs from the recorded one: Go=%q recorded=%q", i, want.Op, d, want.Digest)

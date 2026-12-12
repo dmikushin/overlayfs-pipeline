@@ -30,7 +30,7 @@ func opaqueSentinel(t *testing.T, root, rel string) {
 	writeOverlay(t, p, overlayOpaqueSentinel, "", 0600)
 }
 
-func TestOverlayCopyUpAppliesProcessUmask(t *testing.T) {
+func TestOverlayCopyUpPreservesLowerDirectoryMode(t *testing.T) {
 	for _, mask := range []int{0077, 0022} {
 		t.Run(fmt.Sprintf("umask-%#o", mask), func(t *testing.T) {
 			old := syscall.Umask(mask)
@@ -53,9 +53,26 @@ func TestOverlayCopyUpAppliesProcessUmask(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := os.FileMode(0750 &^ mask)
-			if got := st.Mode().Perm(); got != want {
-				t.Fatalf("copy-up mode=%#o want lowerMode&^umask=%#o", got, want)
+			if got := st.Mode().Perm(); got != 0750 {
+				t.Errorf("copy-up mode=%#o, want lower mode 0750", got)
+			}
+			if err := os.Chmod(filepath.Join(upper, "d"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := overlayPut(upper, []string{lower}, "d/second", "file", nil, 0644, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := overlayPut(upper, []string{lower}, "new/entry", "file", nil, 0644, false); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]os.FileMode{"d": 0700, "new": os.FileMode(0755 &^ mask)} {
+				st, err := os.Stat(filepath.Join(upper, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := st.Mode().Perm(); got != want {
+					t.Errorf("%s mode=%#o, want %#o", name, got, want)
+				}
 			}
 		})
 	}
