@@ -292,6 +292,55 @@ func TestOpenMetaRefusesMissingOrWhitespaceDocumentBesideSnapshots(t *testing.T)
 	}
 }
 
+func TestOpenMetaRefusesVersion1DocumentThatNamesNothing(t *testing.T) {
+	docs := []string{
+		"{\"version\":1}\n",
+		"{\"version\":1,\"next\":0,\"snaps\":[]}\n",
+		"{\"version\":1,\"next\":0,\"snaps\":null}\n",
+		"{\n  \"version\": 1,\n  \"snaps\": []\n}\n",
+	}
+	for _, doc := range docs {
+		t.Run(doc, func(t *testing.T) {
+			root := t.TempDir()
+			s, err := openMeta(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if _, err := s.Prepare(ctx, "active", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Commit(ctx, "kept", "active"); err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			layer := filepath.Join(root, "snapshots", "1", "fs")
+			if err := os.WriteFile(filepath.Join(layer, "kept"), []byte("x"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, metaName), []byte(doc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := openMeta(root); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+				t.Fatalf("openMeta: %v", err)
+			}
+			if _, err := openStoreShared(root); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+				t.Fatalf("openStoreShared: %v", err)
+			}
+			if err := checkMetadata(root); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+				t.Fatalf("checkMetadata: %v", err)
+			}
+			got, err := os.ReadFile(filepath.Join(root, metaName))
+			if err != nil || string(got) != doc {
+				t.Fatalf("document rewritten: %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(layer, "kept")); err != nil {
+				t.Fatalf("snapshot file deleted: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenMetaStillInitsAFreshStoreAndRefusesBolt(t *testing.T) {
 	fresh := t.TempDir()
 	s, err := openMeta(fresh)

@@ -230,16 +230,20 @@ func openMeta(root string) (*store, error) {
 }
 
 // lostMetadata is the check serveOn and every dial share. A missing or
-// whitespace metadata.db beside snapshot directories must not be opened:
-// writing an empty document and then Cleanup deletes the layers. A non-blank
-// file is not this check (a containerd metadata.db is refused by load).
+// whitespace metadata.db, or a version-1 document that names no snapshots,
+// beside snapshot directories must not be opened: Cleanup would delete the
+// layers. A store with no snapshot directories is not this case, so a fresh
+// root is still initialized. A non-blank file that is not that empty
+// version-1 document is not this check (a containerd metadata.db, a wrong
+// version, and truncated JSON are refused by load, not rewritten).
 func lostMetadata(root string) error {
 	path := filepath.Join(root, metaName)
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("serve: inspect %s: %w", path, err)
 	}
-	if err == nil && len(bytesTrimSpace(b)) > 0 {
+	blank := err != nil || len(bytesTrimSpace(b)) == 0
+	if !blank && !version1NamesNothing(b) {
 		return nil
 	}
 	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
@@ -249,7 +253,21 @@ func lostMetadata(root string) error {
 	if err != nil {
 		return fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
 	}
-	return fmt.Errorf("serve: %s is missing or empty but %s/snapshots holds %d directories; refusing to start, because an empty metadata store reuses their ids and its failure paths delete them. Restore metadata.db, or move the snapshot directories away yourself", path, root, len(entries))
+	why := "is missing or empty"
+	if !blank {
+		why = "names no snapshots"
+	}
+	return fmt.Errorf("serve: %s %s but %s/snapshots holds %d directories; refusing to start, because an empty metadata store's Cleanup deletes them. Restore metadata.db, or move the snapshot directories away yourself", path, why, root, len(entries))
+}
+
+// version1NamesNothing reports whether b is a version-1 document with no
+// snapshot records. Other bytes are not this shape: load refuses them.
+func version1NamesNothing(b []byte) bool {
+	var doc metaDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return false
+	}
+	return doc.Version == metaVersion && len(doc.Snaps) == 0
 }
 
 // openStoreShared is what a command uses: the plugin has already answered a
@@ -351,6 +369,11 @@ func (s *store) load() (*metaDoc, error) {
 	}
 	if doc.Version != metaVersion {
 		return nil, fmt.Errorf("snapshot store: %s version %d, this store writes %d", path, doc.Version, metaVersion)
+	}
+	if len(doc.Snaps) == 0 {
+		if err := lostMetadata(s.root); err != nil {
+			return nil, err
+		}
 	}
 	return &doc, nil
 }
@@ -548,8 +571,18 @@ func (s *store) create(ctx context.Context, kind Kind, key, parent string) ([]Mo
 // not "unnamed": the caller must not delete a directory it cannot prove
 // is absent from the document.
 func (s *store) idNamed(id string) (bool, error) {
-	doc, err := s.load()
+	// Read the file directly. load refuses an empty version-1 document
+	// beside snapshot directories, and that refusal must not be taken as
+	// "this id might be named": an unpublished directory would then be kept.
+	b, err := os.ReadFile(filepath.Join(s.root, metaName))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytesTrimSpace(b)) == 0) {
+		return false, nil
+	}
 	if err != nil {
+		return false, err
+	}
+	var doc metaDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
 		return false, err
 	}
 	for _, rec := range doc.Snaps {
