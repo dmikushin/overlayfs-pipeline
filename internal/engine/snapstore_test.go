@@ -115,7 +115,7 @@ func TestKilledFirstPrepareMarkedOrphanIsCleanedAndIdNotReused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "snapshots", "1", "fs"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "snapshots", "1.preparing"), []byte("preparing 1\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, metaName), []byte("{\"version\":1,\"next\":1,\"txn\":{\"op\":\"create\",\"id\":\"1\",\"name\":\"killed\",\"kind\":\"active\"}}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s, err = openMeta(root)
@@ -145,7 +145,7 @@ func TestStoreOrphanIsCleanedAndNotReused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "snapshots", "1", "fs"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "snapshots", "1.preparing"), []byte("preparing 1\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, metaName), []byte("{\"version\":1,\"next\":1,\"txn\":{\"op\":\"create\",\"id\":\"1\",\"name\":\"killed\",\"kind\":\"active\"}}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Prepare(context.Background(), "a", ""); err != nil {
@@ -203,11 +203,16 @@ func TestPrepareKeepsDirNamedByDocumentWhenDirSyncFailsAfterRename(t *testing.T)
 	}
 	defer s.Close()
 	prev := atomicFaultAfterRename
+	writes := 0
 	atomicFaultAfterRename = func(path string) error {
-		if filepath.Base(path) == metaName {
-			return errors.New("probe: directory fsync failed after rename")
+		if filepath.Base(path) != metaName {
+			return nil
 		}
-		return nil
+		writes++
+		if writes < 2 {
+			return nil
+		}
+		return errors.New("probe: directory fsync failed after rename")
 	}
 	defer func() { atomicFaultAfterRename = prev }()
 	_, err = s.Prepare(context.Background(), "active", "")
@@ -440,5 +445,79 @@ func TestWholeBackendLossStillOpensAFreshStore(t *testing.T) {
 	s.Close()
 	if _, err := s.Prepare(context.Background(), "again", ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMetadataTempInSnapshotsDoesNotWedgeAPublishedStore(t *testing.T) {
+	root := t.TempDir()
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Prepare(context.Background(), "active", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(context.Background(), "kept", "active"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	kept := filepath.Join(root, "snapshots", "1", "fs", "kept")
+	if err := os.WriteFile(kept, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// The name writeAtomic would leave under snapshots/. It is a file, not a
+	// snapshot directory, and it must not make a published store refuse open.
+	if err := os.WriteFile(filepath.Join(root, "snapshots", ".2.preparing-18446744073709551615"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(root, metaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openMeta(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkMetadata(root); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(filepath.Join(root, metaName))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("document rewritten: %s", after)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareHoldsMetadataLockWhileUnpublished(t *testing.T) {
+	root := t.TempDir()
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Prepare(context.Background(), "base", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(context.Background(), "kept", "base"); err != nil {
+		t.Fatal(err)
+	}
+	prev := atomicFaultAfterRename
+	atomicFaultAfterRename = func(path string) error {
+		if filepath.Base(path) != metaName {
+			return nil
+		}
+		if !metadataLockBusy(root) {
+			return errors.New("metadata lock was not held")
+		}
+		return errors.New("probe: stop before publish rename")
+	}
+	defer func() { atomicFaultAfterRename = prev }()
+	_, err = s.Prepare(context.Background(), "child", "kept")
+	if err == nil || strings.Contains(err.Error(), "metadata lock was not held") || !strings.Contains(err.Error(), "stop before publish") {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "snapshots", "1", "fs")); err != nil {
+		t.Fatalf("published directory touched: %v", err)
 	}
 }

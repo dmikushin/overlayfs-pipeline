@@ -153,10 +153,19 @@ type snapRec struct {
 	Updated int64  `json:"updated"`
 }
 
+type txnRec struct {
+	Op     string `json:"op"`
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	Parent string `json:"parent,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+}
+
 type metaDoc struct {
 	Version int       `json:"version"`
 	Next    int       `json:"next"`
 	Snaps   []snapRec `json:"snaps"`
+	Txn     *txnRec   `json:"txn,omitempty"`
 }
 
 func (d *metaDoc) byName() map[string]*snapRec {
@@ -192,258 +201,56 @@ func lockBoot(root string, how int) (*os.File, error) {
 	return f, nil
 }
 
-// openMeta loads the document. It does not take the boot lock: the caller
-// holds it. A missing or whitespace document beside snapshot directories is
-// refused, not replaced: an empty document makes Cleanup delete those
-// directories. A truly empty store (no snapshot directories) is initialized.
-// A document this process did not write is refused, not replaced.
+// openMeta loads the document under metadata.lock, rolls back one
+// in-flight transaction, and initializes a missing document only when no
+// snapshot directory is unexplained.
 func openMeta(root string) (*store, error) {
-	if err := lostMetadata(root); err != nil {
-		return nil, err
-	}
 	s := &store{root: root, options: overlayOptions()}
-	path := filepath.Join(root, metaName)
-	b, err := os.ReadFile(path)
-	missing := errors.Is(err, os.ErrNotExist)
-	if err != nil && !missing {
-		return nil, fmt.Errorf("snapshot store: read %s: %w", path, err)
-	}
-	if missing || len(bytesTrimSpace(b)) == 0 || version1NamesNothing(b) {
-		// Directories here are pre-publication only: lostMetadata refused
-		// any unmarked one. Reclaim the marked ones, keeping Next monotonic,
-		// then initialize a missing or blank document.
-		if err := s.recoverPrePublication(); err != nil {
-			return nil, err
+	err := s.withLock(func() error {
+		doc, err := s.readDocLocked()
+		if err != nil {
+			return err
 		}
-		if missing || len(bytesTrimSpace(b)) == 0 {
+		if err := s.refuseUnexplained(doc); err != nil {
+			return err
+		}
+		if err := s.recoverTxnLocked(); err != nil {
+			return err
+		}
+		path := filepath.Join(root, metaName)
+		b, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytesTrimSpace(b)) == 0) {
 			if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
-				return nil, err
+				return err
 			}
-			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-				if err := s.saveMeta(&metaDoc{Version: metaVersion}); err != nil {
-					return nil, err
-				}
-			}
+			return s.saveMeta(&metaDoc{Version: metaVersion})
 		}
-		return s, nil
-	}
-	if _, err := s.load(); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// lostMetadata is the check serveOn and every dial share. A missing or
-// whitespace metadata.db, or a version-1 document that names no snapshots,
-// beside snapshot directories must not be opened: Cleanup would delete the
-// layers. A store with no snapshot directories is not this case, so a fresh
-// root is still initialized. A non-blank file that is not that empty
-// version-1 document is not this check (a containerd metadata.db, a wrong
-// version, and truncated JSON are refused by load, not rewritten).
+// lostMetadata is the check serveOn and every dial share. It holds the
+// metadata lock. A directory the document does not name, and that is not the
+// single in-flight transaction, is refused. Nothing is rewritten or deleted.
 func lostMetadata(root string) error {
-	path := filepath.Join(root, metaName)
-	b, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("serve: inspect %s: %w", path, err)
-	}
-	class, cerr := classifySnapshotDirs(root)
-	if cerr != nil {
-		return cerr
-	}
-	if len(class.unmarked) == 0 {
-		return nil
-	}
-	// A foreign document is load's refusal. Do not rewrite it and do not
-	// delete the directories here.
-	if err == nil && len(bytesTrimSpace(b)) > 0 {
-		var doc metaDoc
-		if json.Unmarshal(b, &doc) != nil || doc.Version != metaVersion {
-			return nil
+	s := &store{root: root}
+	return s.withLock(func() error {
+		doc, err := s.readDocLocked()
+		if err != nil {
+			return err
 		}
-		if !version1NamesNothing(b) {
-			named := map[string]bool{}
-			for _, rec := range doc.Snaps {
-				named[rec.ID] = true
-			}
-			for _, id := range class.unmarked {
-				if !named[id] {
-					return unmarkedSnapshot(root, path, id)
-				}
-			}
-			return nil
-		}
-	}
-	return unmarkedSnapshot(root, path, class.unmarked[0])
-}
-
-func unmarkedSnapshot(root, meta, id string) error {
-	return fmt.Errorf("serve: %s/snapshots/%s has no pre-publication marker and %s does not name it; refusing to start, because deleting an unmarked directory can destroy a snapshot whose record was lost. Restore metadata.db, or move the snapshot directories away yourself", root, id, meta)
+		return s.refuseUnexplained(doc)
+	})
 }
 
 // version1NamesNothing reports whether b is a version-1 document with no
 // snapshot records. Other bytes are not this shape: load refuses them.
-func version1NamesNothing(b []byte) bool {
-	var doc metaDoc
-	if err := json.Unmarshal(b, &doc); err != nil {
-		return false
-	}
-	return doc.Version == metaVersion && len(doc.Snaps) == 0
-}
-
-const preparingSuffix = ".preparing"
-
-// A preparing marker is written before placeSnapshotDir and removed only
-// after saveMeta has returned, so the rename and the directory fsync have
-// both finished. A kill in between leaves the marker. An unmarked numeric
-// directory is not that kill: it may already have been published.
-func preparingPath(root, id string) string {
-	return filepath.Join(root, "snapshots", id+preparingSuffix)
-}
-
-func markPreparing(root, id string) error {
-	if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
-		return err
-	}
-	return writeAtomic(preparingPath(root, id), []byte("preparing "+id+"\n"))
-}
-
-func preparingMarkValid(root, id string) bool {
-	b, err := os.ReadFile(preparingPath(root, id))
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(string(b)) == "preparing "+id
-}
-
-func clearPreparing(root, id string) error {
-	if err := os.Remove(preparingPath(root, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return fsyncDir(filepath.Join(root, "snapshots"))
-}
-
-type dirClass struct {
-	marked   []string
-	unmarked []string
-	temps    []string
-	maxID    int
-}
-
-func classifySnapshotDirs(root string) (dirClass, error) {
-	var class dirClass
-	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
-	if errors.Is(err, os.ErrNotExist) {
-		return class, nil
-	}
-	if err != nil {
-		return class, fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, "new-") && entry.IsDir() {
-			class.temps = append(class.temps, name)
-			continue
-		}
-		if strings.HasSuffix(name, preparingSuffix) && !entry.IsDir() {
-			continue
-		}
-		if !entry.IsDir() {
-			class.unmarked = append(class.unmarked, name)
-			continue
-		}
-		id, err := strconv.Atoi(name)
-		if err != nil {
-			class.unmarked = append(class.unmarked, name)
-			continue
-		}
-		if id > class.maxID {
-			class.maxID = id
-		}
-		if preparingMarkValid(root, name) {
-			class.marked = append(class.marked, name)
-		} else {
-			class.unmarked = append(class.unmarked, name)
-		}
-	}
-	return class, nil
-}
-
-// recoverPrePublication deletes directories that were marked before
-// publication, and only those, after the document's Next is at least the
-// highest such id. An unmarked directory is not deleted.
-func (s *store) recoverPrePublication() error {
-	class, err := classifySnapshotDirs(s.root)
-	if err != nil {
-		return err
-	}
-	if len(class.unmarked) > 0 {
-		return lostMetadata(s.root)
-	}
-	if class.maxID > 0 {
-		if err := s.bumpNext(class.maxID); err != nil {
-			return err
-		}
-	}
-	for _, id := range class.marked {
-		if err := s.discardSnapshotDir(id); err != nil {
-			return err
-		}
-		if err := clearPreparing(s.root, id); err != nil {
-			return err
-		}
-	}
-	for _, name := range class.temps {
-		if err := s.discardSnapshotDir(name); err != nil {
-			return err
-		}
-	}
-	entries, err := os.ReadDir(filepath.Join(s.root, "snapshots"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), preparingSuffix) {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), preparingSuffix)
-		if _, err := os.Stat(filepath.Join(s.root, "snapshots", id)); errors.Is(err, os.ErrNotExist) {
-			if err := clearPreparing(s.root, id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (s *store) bumpNext(maxID int) error {
-	path := filepath.Join(s.root, metaName)
-	b, err := os.ReadFile(path)
-	var doc metaDoc
-	if err == nil && len(bytesTrimSpace(b)) > 0 {
-		if err := json.Unmarshal(b, &doc); err != nil || doc.Version != metaVersion || len(doc.Snaps) != 0 {
-			return lostMetadata(s.root)
-		}
-	}
-	if doc.Next >= maxID && err == nil && len(bytesTrimSpace(b)) > 0 {
-		return nil
-	}
-	if doc.Next < maxID {
-		doc.Next = maxID
-	}
-	doc.Version = metaVersion
-	doc.Snaps = nil
-	return s.saveMeta(&doc)
-}
-
-// openStoreShared is what a command uses: the plugin has already answered a
-// Stat, so the opener has downgraded, and this shared lock keeps a successor
-// from running Cleanup over a command that is still in the store.
+// openStoreShared is what a command uses after the plugin has answered a
+// Stat. The boot lock stays shared until Close so a successor waits.
 func openStoreShared(root string) (*store, error) {
 	boot, err := lockBoot(root, unix.LOCK_SH)
 	if err != nil {
@@ -465,6 +272,14 @@ func (s *store) Close() error {
 		return err
 	}
 	return nil
+}
+
+func version1NamesNothing(b []byte) bool {
+	var doc metaDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return false
+	}
+	return doc.Version == metaVersion && len(doc.Snaps) == 0
 }
 
 func overlayOptions() []string {
@@ -490,48 +305,41 @@ func inUserNS() bool {
 }
 
 func (s *store) withMeta(write bool, fn func(*metaDoc) error) error {
-	f, err := os.OpenFile(filepath.Join(s.root, metaLockName), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return fmt.Errorf("snapshot store: open metadata lock: %w", err)
-	}
-	defer f.Close()
-	how := unix.LOCK_SH
-	if write {
-		how = unix.LOCK_EX
-	}
-	if err := unix.Flock(int(f.Fd()), how); err != nil {
-		return fmt.Errorf("snapshot store: lock metadata: %w", err)
-	}
-	defer unix.Flock(int(f.Fd()), unix.LOCK_UN)
-	doc, err := s.load()
-	if err != nil {
-		return err
-	}
-	if err := fn(doc); err != nil {
-		return err
-	}
-	if write {
-		return s.saveMeta(doc)
-	}
-	return nil
+	return s.withLock(func() error {
+		doc, err := s.readDocLocked()
+		if err != nil {
+			return err
+		}
+		if err := s.refuseUnexplained(doc); err != nil {
+			return err
+		}
+		if err := s.recoverTxnLocked(); err != nil {
+			return err
+		}
+		doc, err = s.load()
+		if err != nil {
+			return err
+		}
+		if err := fn(doc); err != nil {
+			return err
+		}
+		if write {
+			return s.saveMeta(doc)
+		}
+		return nil
+	})
 }
 
 func (s *store) load() (*metaDoc, error) {
 	path := filepath.Join(s.root, metaName)
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := lostMetadata(s.root); err != nil {
-			return nil, err
-		}
 		return &metaDoc{Version: metaVersion}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("snapshot store: read %s: %w", path, err)
 	}
 	if len(bytesTrimSpace(b)) == 0 {
-		if err := lostMetadata(s.root); err != nil {
-			return nil, err
-		}
 		return &metaDoc{Version: metaVersion}, nil
 	}
 	var doc metaDoc
@@ -540,11 +348,6 @@ func (s *store) load() (*metaDoc, error) {
 	}
 	if doc.Version != metaVersion {
 		return nil, fmt.Errorf("snapshot store: %s version %d, this store writes %d", path, doc.Version, metaVersion)
-	}
-	if len(doc.Snaps) == 0 {
-		if err := lostMetadata(s.root); err != nil {
-			return nil, err
-		}
 	}
 	return &doc, nil
 }
@@ -681,68 +484,11 @@ func (s *store) create(ctx context.Context, kind Kind, key, parent string) ([]Mo
 		return nil, errors.New("snapshot store: empty snapshot name")
 	}
 	var mounts []Mount
-	var id string
-	var placed bool
-	err := s.withMeta(true, func(doc *metaDoc) error {
-		names := doc.byName()
-		if _, ok := names[key]; ok {
-			return fmt.Errorf("snapshot %q: %w", key, errAlreadyExists)
-		}
-		if parent != "" {
-			p, ok := names[parent]
-			if !ok {
-				return fmt.Errorf("parent %q: %w", parent, errNotFound)
-			}
-			if snapKind(p.Kind) != KindCommitted {
-				return fmt.Errorf("parent %q is not committed: %w", parent, errFailedPrecondition)
-			}
-		}
+	err := s.withLock(func() error {
 		var err error
-		id, err = s.allocID(doc)
-		if err != nil {
-			return err
-		}
-		// The marker is durable before the directory exists. A kill after
-		// the directory rename and before saveMeta leaves a marked orphan
-		// open/Cleanup may reclaim. An unmarked directory is not that kill.
-		if err := markPreparing(s.root, id); err != nil {
-			return err
-		}
-		if err := s.placeSnapshotDir(id, kind); err != nil {
-			return err
-		}
-		placed = true
-		if parent != "" {
-			p := names[parent]
-			if err := chownLike(s.upper(id), s.upper(p.ID)); err != nil {
-				return err
-			}
-		}
-		now := time.Now().UTC().UnixNano()
-		doc.Snaps = append(doc.Snaps, snapRec{
-			ID: id, Name: key, Parent: parent, Kind: kindName(kind), Created: now, Updated: now,
-		})
-		rec := &doc.Snaps[len(doc.Snaps)-1]
-		mounts, err = s.mounts(doc, rec)
+		mounts, err = s.finishCreateLocked(kind, key, parent)
 		return err
 	})
-	if err != nil && placed {
-		// Discard only a directory the durable document does not name.
-		// saveMeta can fail after writeAtomic's rename (the directory
-		// fsync): the document already names this id, and deleting the
-		// directory would leave a record whose mounts point nowhere. A
-		// callback error, or a save that fails before the rename, leaves
-		// the previous document, which does not name the id.
-		named, nerr := s.idNamed(id)
-		if nerr == nil && !named {
-			_ = s.discardSnapshotDir(id)
-			_ = clearPreparing(s.root, id)
-		}
-		return mounts, err
-	}
-	if cerr := clearPreparing(s.root, id); cerr != nil {
-		logger.Warn("snapshot store: pre-publication marker left after a durable save", "id", id, "error", cerr)
-	}
 	return mounts, err
 }
 
@@ -823,59 +569,7 @@ func (s *store) Remove(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var id string
-	err := s.withMeta(false, func(doc *metaDoc) error {
-		rec, ok := doc.byName()[key]
-		if !ok {
-			return errNotFound
-		}
-		id = rec.ID
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	// The marker is durable before the document drops the name. A kill after
-	// that rename and before the directory removal leaves a marked directory
-	// Cleanup may reclaim, not an unmarked one it must keep.
-	if err := markPreparing(s.root, id); err != nil {
-		return err
-	}
-	err = s.withMeta(true, func(doc *metaDoc) error {
-		names := doc.byName()
-		rec, ok := names[key]
-		if !ok {
-			return errNotFound
-		}
-		for _, other := range doc.Snaps {
-			if other.Parent == key {
-				return fmt.Errorf("snapshot %q has child %q: %w", key, other.Name, errFailedPrecondition)
-			}
-		}
-		id = rec.ID
-		kept := doc.Snaps[:0]
-		for _, other := range doc.Snaps {
-			if other.Name != key {
-				kept = append(kept, other)
-			}
-		}
-		doc.Snaps = kept
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	// The document no longer names the directory. A failed removal leaves an
-	// orphan; Cleanup removes it. The caller sees success, as containerd's
-	// Remove did when the directory removal failed after the record was gone.
-	if err := s.discardSnapshotDir(id); err != nil {
-		logger.Warn("snapshot store: directory left for cleanup", "id", id, "error", err)
-		return nil
-	}
-	if err := clearPreparing(s.root, id); err != nil {
-		logger.Warn("snapshot store: pre-publication marker left after remove", "id", id, "error", err)
-	}
-	return nil
+	return s.withLock(func() error { return s.finishRemoveLocked(key) })
 }
 
 func (s *store) Walk(ctx context.Context, fn WalkFunc, filters ...string) error {
@@ -904,69 +598,22 @@ func (s *store) Walk(ctx context.Context, fn WalkFunc, filters ...string) error 
 	return nil
 }
 
-// Cleanup removes snapshot directories the document does not name only when
-// they carry a pre-publication marker, plus placement temps. An unmarked
-// directory the document does not name is left in place and reported.
+// Cleanup retries a transaction whose directory delete failed, under the
+// metadata lock. It does not delete a directory the document does not account for.
 func (s *store) Cleanup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	class, err := classifySnapshotDirs(s.root)
-	if err != nil {
-		return err
-	}
-	doc, err := s.readDocForCleanup()
-	if err != nil {
-		return err
-	}
-	known := map[string]bool{}
-	for _, rec := range doc.Snaps {
-		known[rec.ID] = true
-	}
-	for _, id := range class.unmarked {
-		if !known[id] {
-			return unmarkedSnapshot(s.root, filepath.Join(s.root, metaName), id)
-		}
-	}
-	var first error
-	for _, id := range class.marked {
-		if err := ctx.Err(); err != nil {
+	return s.withLock(func() error {
+		doc, err := s.readDocLocked()
+		if err != nil {
 			return err
 		}
-		if known[id] {
-			if err := clearPreparing(s.root, id); err != nil && first == nil {
-				first = err
-			}
-			continue
+		if err := s.refuseUnexplained(doc); err != nil {
+			return err
 		}
-		if err := s.discardSnapshotDir(id); err != nil && first == nil {
-			first = err
-		}
-		if err := clearPreparing(s.root, id); err != nil && first == nil {
-			first = err
-		}
-	}
-	for _, name := range class.temps {
-		if err := s.discardSnapshotDir(name); err != nil && first == nil {
-			first = err
-		}
-	}
-	return first
-}
-
-func (s *store) readDocForCleanup() (*metaDoc, error) {
-	b, err := os.ReadFile(filepath.Join(s.root, metaName))
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytesTrimSpace(b)) == 0) {
-		return &metaDoc{Version: metaVersion}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var doc metaDoc
-	if err := json.Unmarshal(b, &doc); err != nil {
-		return nil, fmt.Errorf("snapshot store: %s is not this store's document (refusing to replace it, its directories would be reused): %w", filepath.Join(s.root, metaName), err)
-	}
-	return &doc, nil
+		return s.recoverTxnLocked()
+	})
 }
 
 func (s *store) upper(id string) string {
@@ -1054,35 +701,19 @@ func (s *store) allocID(doc *metaDoc) (string, error) {
 	return id, nil
 }
 
-// placeSnapshotDir creates snapshots/<id> as a temp directory and renames it
-// into place. The rename is the point a kill leaves an orphan directory.
+// placeSnapshotDir creates snapshots/<id> directly. A temp name would be an
+// unmarked directory, and the transaction record already names this id.
 func (s *store) placeSnapshotDir(id string, kind Kind) error {
-	parent := filepath.Join(s.root, "snapshots")
-	td, err := os.MkdirTemp(parent, "new-")
-	if err != nil {
-		return fmt.Errorf("snapshot store: create snapshot directory: %w", err)
-	}
-	if err := os.Mkdir(filepath.Join(td, "fs"), 0755); err != nil {
-		_ = s.discardSnapshotDir(filepath.Base(td))
-		return err
+	dest := filepath.Join(s.root, "snapshots", id)
+	if err := os.MkdirAll(filepath.Join(dest, "fs"), 0755); err != nil {
+		return fmt.Errorf("snapshot store: create snapshot directory %s: %w", id, err)
 	}
 	if kind == KindActive {
-		if err := os.Mkdir(filepath.Join(td, "work"), 0711); err != nil {
-			_ = s.discardSnapshotDir(filepath.Base(td))
+		if err := os.Mkdir(filepath.Join(dest, "work"), 0711); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
 	}
-	dest := filepath.Join(parent, id)
-	if err := os.Rename(td, dest); err != nil {
-		_ = os.RemoveAll(td)
-		return fmt.Errorf("snapshot store: place snapshot directory %s: %w", id, err)
-	}
-	dir, err := os.Open(parent)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return fsyncDir(filepath.Join(s.root, "snapshots"))
 }
 
 // discardSnapshotDir removes a snapshot directory, restoring owner access to
