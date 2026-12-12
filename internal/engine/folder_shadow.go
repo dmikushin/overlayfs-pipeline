@@ -36,7 +36,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -370,7 +369,7 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 	}
 	tip := strings.TrimPrefix(gen, p.prefix(p.state.Epoch))
 	view := fmt.Sprintf("folder-%s-%d", r.ID, r.Views+1)
-	if err := sn.Remove(ctx, view); err != nil && !errdefs.IsNotFound(err) {
+	if err := sn.Remove(ctx, view); err != nil && !isNotFound(err) {
 		return nil, fmt.Errorf("folder %s: remove a stale view %s: %w", r.ID, view, err)
 	}
 	lowers, err := chainLowers(ctx, cfg, sn, gen, view)
@@ -378,7 +377,7 @@ func folderRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why st
 		return nil, err
 	}
 	killPoint("folder-restore-view")
-	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
+	if err := sn.Remove(ctx, r.View); err != nil && !isNotFound(err) {
 		logger.Warn("folder restore: old view not removed", "folder", r.ID, "view", r.View, "error", err)
 	}
 	// HEAD at the loss, read from the repository's files without git and
@@ -713,7 +712,7 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
+	if err := sn.Remove(ctx, r.View); err != nil && !isNotFound(err) {
 		logger.Warn("folder view not removed", "folder", r.ID, "view", r.View, "error", err)
 	}
 	closeSn()

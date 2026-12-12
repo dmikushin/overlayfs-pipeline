@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // The daemon's reaper removes every managed transient snapshot (build-,
@@ -66,7 +64,7 @@ func (r *reaper) reap(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.cleanupTimeout())
 	defer cancel()
 	var names []string
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+	if err := sn.Walk(ctx, func(_ context.Context, info Info) error {
 		walked++
 		if managedName.MatchString(info.Name) {
 			names = append(names, info.Name)
@@ -95,7 +93,7 @@ func (r *reaper) reap(ctx context.Context) {
 	}
 }
 
-func (b backend) Prepare(ctx context.Context, key, parent string, opts ...snapshots.Opt) ([]mount.Mount, error) {
+func (b backend) Prepare(ctx context.Context, key, parent string, opts ...Opt) ([]Mount, error) {
 	return b.Snapshotter.Prepare(ctx, key, parent, opts...)
 }
 

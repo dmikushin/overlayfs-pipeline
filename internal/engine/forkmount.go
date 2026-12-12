@@ -37,7 +37,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/containerd/containerd/v2/core/mount"
 	"golang.org/x/sys/unix"
 )
 
@@ -47,8 +46,8 @@ const forkMountType = "fuse-overlayfs-fork"
 
 // forkMounts turns the snapshotter's kernel overlay mounts into mounts of the
 // fork; bind mounts (a snapshot without a parent) stay as they are.
-func (c *Config) forkMounts(mounts []mount.Mount) ([]mount.Mount, error) {
-	out := make([]mount.Mount, 0, len(mounts))
+func (c *Config) forkMounts(mounts []Mount) ([]Mount, error) {
+	out := make([]Mount, 0, len(mounts))
 	for _, m := range mounts {
 		if m.Type != "overlay" {
 			out = append(out, m)
@@ -73,14 +72,14 @@ func (c *Config) forkMounts(mounts []mount.Mount) ([]mount.Mount, error) {
 		// writeback=0, no passthrough; fork commit 6fcb11d, measured in
 		// slices/fork-cost). Agent folders keep the fork's defaults.
 		opts = append(opts, "verify_cost")
-		out = append(out, mount.Mount{Type: forkMountType, Source: fov, Options: opts})
+		out = append(out, Mount{Type: forkMountType, Source: fov, Options: opts})
 	}
 	return out, nil
 }
 
 // mountFork runs the fork, which mounts at TARGET and daemonizes once the
 // mount is usable; its exit status is the mount's.
-func mountFork(m mount.Mount, target string) error {
+func mountFork(m Mount, target string) error {
 	cmd := sessionCommand(m.Source, "-o", strings.Join(m.Options, ","), target)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Dir = "/"
@@ -117,7 +116,7 @@ type forkFiles struct {
 	options []string // the fork's options, naming forkLayerDir/<index>
 }
 
-func openForkFiles(m mount.Mount) (*forkFiles, error) {
+func openForkFiles(m Mount) (*forkFiles, error) {
 	f := &forkFiles{bin: m.Source}
 	// The upper and the workdir are bound as their common parent (the
 	// active snapshot's directory): the fork renames between them, which

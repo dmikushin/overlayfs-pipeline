@@ -12,17 +12,12 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"google.golang.org/grpc/codes"
-	grpcstatus "google.golang.org/grpc/status"
-
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 )
 
 // resolveRoot maps a protected name to the snapshot builds actually use: a
 // committed flat-<name> checkpoint supersedes the layered chain under name.
-func resolveRoot(records map[string]snapshots.Info, name string) string {
-	if info, ok := records["flat-"+name]; ok && info.Kind == snapshots.KindCommitted && info.Parent == "" {
+func resolveRoot(records map[string]Info, name string) string {
+	if info, ok := records["flat-"+name]; ok && info.Kind == KindCommitted && info.Parent == "" {
 		return "flat-" + name
 	}
 	return name
@@ -33,7 +28,7 @@ type sweepPlan struct {
 	keep    map[string]string // name -> reason
 	order   []string          // leaf-first removal order
 	leases  map[string]*os.File
-	records map[string]snapshots.Info
+	records map[string]Info
 }
 
 func (p *sweepPlan) close() {
@@ -62,14 +57,14 @@ func rootNames(cfg *Config, extra []string) ([]string, error) {
 
 // planSweep must run under the exclusive maintenance lock. A missing or
 // non-committed root fails the whole plan (fail closed).
-func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots []string, everything bool) (_ *sweepPlan, err error) {
-	plan := &sweepPlan{keep: map[string]string{}, leases: map[string]*os.File{}, records: map[string]snapshots.Info{}}
+func planSweep(ctx context.Context, cfg *Config, sn Snapshotter, roots []string, everything bool) (_ *sweepPlan, err error) {
+	plan := &sweepPlan{keep: map[string]string{}, leases: map[string]*os.File{}, records: map[string]Info{}}
 	defer func() {
 		if err != nil {
 			plan.close()
 		}
 	}()
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { plan.records[info.Name] = info; return nil }); err != nil {
+	if err := sn.Walk(ctx, func(_ context.Context, info Info) error { plan.records[info.Name] = info; return nil }); err != nil {
 		return nil, fmt.Errorf("walk snapshots: %w", err)
 	}
 	// A project's published line protects the snapshot of its tip (or its
@@ -100,7 +95,7 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 	}
 	for _, root := range roots {
 		name := resolveRoot(plan.records, root)
-		if plan.records[name].Kind != snapshots.KindCommitted {
+		if plan.records[name].Kind != KindCommitted {
 			return nil, fmt.Errorf("protected root %q is not committed or missing; refusing deletion", root)
 		}
 		if err := protect(name, "root "+root); err != nil {
@@ -165,7 +160,7 @@ func planSweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, roots
 			if err := protect(name, "lease held"); err != nil {
 				return nil, err
 			}
-		case info.Kind == snapshots.KindCommitted:
+		case info.Kind == KindCommitted:
 		case managedName.MatchString(name):
 			// Abandoned transient of a dead build, checkpoint, archive or restore.
 		case views[name] != "":
@@ -235,7 +230,7 @@ const sweepYield = 60 * time.Millisecond
 // skipped, the rest proceeds, and every failure is reported. A record that
 // gained a child since the plan (a build prepared on it between batches) is
 // kept, not failed.
-func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoots []string, apply, everything bool, show func(string)) (sweepResult, error) {
+func sweep(ctx context.Context, cfg *Config, sn Snapshotter, extraRoots []string, apply, everything bool, show func(string)) (sweepResult, error) {
 	var result sweepResult
 	// A sweep is bounded: past sweep_timeout_seconds it stops removing
 	// (snapshot RPCs and git subprocesses included) and reports what it
@@ -299,7 +294,7 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 			}
 			// Past the bound, or a removal cut by it (its RPC error may arrive
 			// before the context reports the deadline): stop here.
-			if ctx.Err() != nil || !time.Now().Before(stopAt) || errors.Is(err, context.DeadlineExceeded) || grpcstatus.Code(err) == codes.DeadlineExceeded || grpcstatus.Code(err) == codes.Canceled {
+			if ctx.Err() != nil || !time.Now().Before(stopAt) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				result.Left = len(plan.order) - removedNow - len(skip)
 				plan.close()
 				logger.Warn("sweep stopped at its bound", "sweep_timeout_seconds", cfg.SweepTimeoutSeconds, "removed", result.Removed, "left", result.Left)
@@ -309,12 +304,12 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 				return result, refusal{fmt.Errorf("sweep stopped after sweep_timeout_seconds=%d: removed %d, left %d eligible snapshots for the next sweep",
 					cfg.SweepTimeoutSeconds, result.Removed, result.Left)}
 			}
-			if err != nil && errdefs.IsFailedPrecondition(err) {
+			if err != nil && isFailedPrecondition(err) {
 				logger.Info("sweep keeps a snapshot that gained a child since the plan", "snapshot", name, "error", err)
 				skip[name], blocked[info.Parent] = true, true
 				continue
 			}
-			if err != nil && !errdefs.IsNotFound(err) {
+			if err != nil && !isNotFound(err) {
 				logger.Error("sweep removal failed; ancestors skipped", "snapshot", name, "kind", info.Kind.String(), "error", err)
 				failures = append(failures, fmt.Errorf("remove %q: %w", name, err))
 				skip[name], blocked[info.Parent] = true, true
@@ -414,8 +409,8 @@ func pruneFlatLocks(cfg *Config) int {
 }
 
 // cleanupBackend asks the plugin to reclaim directories that have no record.
-func cleanupBackend(ctx context.Context, sn snapshots.Snapshotter) error {
-	cleaner, ok := sn.(snapshots.Cleaner)
+func cleanupBackend(ctx context.Context, sn Snapshotter) error {
+	cleaner, ok := sn.(Cleaner)
 	if !ok {
 		return nil
 	}
@@ -425,12 +420,12 @@ func cleanupBackend(ctx context.Context, sn snapshots.Snapshotter) error {
 	return nil
 }
 
-func list(ctx context.Context, sn snapshots.Snapshotter, usage bool) error {
-	var infos []snapshots.Info
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { infos = append(infos, info); return nil }); err != nil {
+func list(ctx context.Context, sn Snapshotter, usage bool) error {
+	var infos []Info
+	if err := sn.Walk(ctx, func(_ context.Context, info Info) error { infos = append(infos, info); return nil }); err != nil {
 		return fmt.Errorf("walk snapshots: %w", err)
 	}
-	slices.SortFunc(infos, func(a, b snapshots.Info) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(infos, func(a, b Info) int { return strings.Compare(a.Name, b.Name) })
 	for _, info := range infos {
 		if !usage {
 			fmt.Fprintf(clientStdout, "%s\t%s\t%s\n", info.Name, info.Kind, info.Parent)
@@ -447,21 +442,21 @@ func list(ctx context.Context, sn snapshots.Snapshotter, usage bool) error {
 
 // safeRemove deletes one committed leaf that no root or held lease protects.
 // Without apply it only reports what it would do.
-func safeRemove(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name string, apply bool) error {
+func safeRemove(ctx context.Context, cfg *Config, sn Snapshotter, name string, apply bool) error {
 	lock, err := lockMaintenance(cfg, unix.LOCK_EX)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	records := map[string]snapshots.Info{}
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { records[info.Name] = info; return nil }); err != nil {
+	records := map[string]Info{}
+	if err := sn.Walk(ctx, func(_ context.Context, info Info) error { records[info.Name] = info; return nil }); err != nil {
 		return fmt.Errorf("walk snapshots: %w", err)
 	}
 	info, ok := records[name]
 	if !ok {
 		return fmt.Errorf("remove: snapshot %q does not exist", name)
 	}
-	if info.Kind != snapshots.KindCommitted {
+	if info.Kind != KindCommitted {
 		return fmt.Errorf("remove refuses non-committed snapshot %q (%s); abandoned transients are reclaimed by sweep", name, info.Kind)
 	}
 	roots, err := rootNames(cfg, nil)

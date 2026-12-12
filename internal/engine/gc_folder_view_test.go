@@ -20,25 +20,24 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // viewSweepFake: the records of a store as planSweep and sweep see them, and
 // the names a sweep removed.
 type viewSweepFake struct {
-	snapshots.Snapshotter
+	Snapshotter
 	mu     sync.Mutex
-	infos  map[string]snapshots.Info
+	infos  map[string]Info
 	remove []string
 }
 
-func (f *viewSweepFake) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
+func (f *viewSweepFake) Walk(ctx context.Context, fn WalkFunc, filters ...string) error {
 	f.mu.Lock()
 	names := make([]string, 0, len(f.infos))
 	for n := range f.infos {
 		names = append(names, n)
 	}
-	infos := map[string]snapshots.Info{}
+	infos := map[string]Info{}
 	for n, i := range f.infos {
 		infos[n] = i
 	}
@@ -79,11 +78,11 @@ func viewSweepFixture(t *testing.T) (*Config, *viewSweepFake) {
 		}
 	}
 	gen := "p.1.git-" + strings.Repeat("a", 40)
-	f := &viewSweepFake{infos: map[string]snapshots.Info{
-		gen:                                  {Name: gen, Kind: snapshots.KindCommitted},
-		"p.1.git-" + strings.Repeat("b", 40): {Name: "p.1.git-" + strings.Repeat("b", 40), Kind: snapshots.KindCommitted},
-		"folder-f-1":                         {Name: "folder-f-1", Kind: snapshots.KindView, Parent: gen},
-		"nobodys-view-1":                     {Name: "nobodys-view-1", Kind: snapshots.KindView, Parent: gen},
+	f := &viewSweepFake{infos: map[string]Info{
+		gen:                                  {Name: gen, Kind: KindCommitted},
+		"p.1.git-" + strings.Repeat("b", 40): {Name: "p.1.git-" + strings.Repeat("b", 40), Kind: KindCommitted},
+		"folder-f-1":                         {Name: "folder-f-1", Kind: KindView, Parent: gen},
+		"nobodys-view-1":                     {Name: "nobodys-view-1", Kind: KindView, Parent: gen},
 	}}
 	// The folder's record: id f, its view folder-f-1.
 	rec := map[string]any{"id": "f", "project": "p", "view": "folder-f-1", "views": 1,

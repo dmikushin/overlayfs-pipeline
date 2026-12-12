@@ -17,7 +17,7 @@ package engine
 // finishes every request it has (its commands run unchanged), stops its
 // plugin server (graceful: running calls finish; clients reconnect to the
 // same socket) and exits 0. The new daemon's plugin server waits for the
-// metadata store the old one holds (bolt's file lock) before it accepts, so
+// metadata store the old one holds (the boot lock) before it accepts, so
 // until then the old one serves every plugin call. A new daemon that fails
 // to start, or does not report within handoverReadyTimeout, is killed and the
 // old one keeps serving: a bad release cannot take the service down.

@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/mount"
 )
 
 // TestFolderListOnlyId: `folder -op ls -id A` lists A alone even when the
@@ -147,15 +146,15 @@ func TestFolderRequests(t *testing.T) {
 
 // TestMountLowers: the lowers of a view, top first, from either mount form.
 func TestMountLowers(t *testing.T) {
-	got, err := mountLowers([]mount.Mount{{Type: "overlay", Source: "overlay", Options: []string{"index=off", "lowerdir=/s/3/fs:/s/2/fs:/s/1/fs"}}})
+	got, err := mountLowers([]Mount{{Type: "overlay", Source: "overlay", Options: []string{"index=off", "lowerdir=/s/3/fs:/s/2/fs:/s/1/fs"}}})
 	if err != nil || !slices.Equal(got, []string{"/s/3/fs", "/s/2/fs", "/s/1/fs"}) {
 		t.Errorf("overlay view: %v %v", got, err)
 	}
-	got, err = mountLowers([]mount.Mount{{Type: "bind", Source: "/s/1/fs", Options: []string{"ro", "rbind"}}})
+	got, err = mountLowers([]Mount{{Type: "bind", Source: "/s/1/fs", Options: []string{"ro", "rbind"}}})
 	if err != nil || !slices.Equal(got, []string{"/s/1/fs"}) {
 		t.Errorf("bind view: %v %v", got, err)
 	}
-	if _, err := mountLowers([]mount.Mount{{Type: "overlay", Options: []string{"ro"}}}); err == nil {
+	if _, err := mountLowers([]Mount{{Type: "overlay", Options: []string{"ro"}}}); err == nil {
 		t.Error("a view without lowerdir accepted")
 	}
 }

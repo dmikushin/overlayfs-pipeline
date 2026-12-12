@@ -34,7 +34,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 func TestStoreLossReSeedsOnlyTheTipAndTheGitFolderNeedsNoMore(t *testing.T) {
@@ -123,7 +122,7 @@ func TestStoreLossReSeedsOnlyTheTipAndTheGitFolderNeedsNoMore(t *testing.T) {
 	if err := os.RemoveAll(layers["k"]); err != nil {
 		t.Fatal(err)
 	}
-	records := map[string]snapshots.Info{"p.1.git-" + k1: {Kind: snapshots.KindCommitted}}
+	records := map[string]Info{"p.1.git-" + k1: {Kind: KindCommitted}}
 	if _, ok := records["p.1.git-"+k]; ok {
 		t.Fatalf("the test's premise is wrong: the older generation is in the re-seeded records")
 	}

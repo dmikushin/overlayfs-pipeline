@@ -11,9 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,7 +55,7 @@ type buildOptions struct {
 // waited for. Low space waits for the sweep at most admissionWait and says
 // so; insufficient space after it refuses with exit 75, naming whether the
 // sweep finished.
-func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) error {
+func admit(ctx context.Context, cfg *Config, sn Snapshotter) error {
 	if reason, err := os.ReadFile(cfg.pausedFile()); err == nil {
 		return refusal{fmt.Errorf("admission paused by operator: %s (run `resume` to admit builds)", strings.TrimSpace(string(reason)))}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -112,7 +109,7 @@ func admit(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) error {
 // spaceAccount says where the space went, so a refusal names what a sweep
 // can and cannot reclaim: the snapshot store's own bytes, the part of the
 // quota used outside the store, and when the store was last swept.
-func spaceAccount(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, h headroom) string {
+func spaceAccount(ctx context.Context, cfg *Config, sn Snapshotter, h headroom) string {
 	store, err := backendUsage(ctx, sn)
 	if err != nil {
 		return fmt.Sprintf("snapshot store usage unknown: %v", err)
@@ -244,7 +241,7 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), cfg.cleanupTimeout())
 		defer cancel()
-		if rerr := sn.Remove(cleanup, active); rerr != nil && !errdefs.IsNotFound(rerr) {
+		if rerr := sn.Remove(cleanup, active); rerr != nil && !isNotFound(rerr) {
 			log.Error("remove active snapshot failed; the next sweep reclaims it once this lease is released", "error", rerr)
 			return
 		}
@@ -308,11 +305,11 @@ func runBuild(ctx context.Context, cfg *Config, o buildOptions) error {
 // resolveBuild runs under the shared maintenance lock and returns the
 // physical parent layer. compact means the parent chain reached
 // checkpoint_depth and must be flattened first.
-func resolveBuild(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, o buildOptions) (physical, parent string, compact bool, err error) {
+func resolveBuild(ctx context.Context, cfg *Config, sn Snapshotter, o buildOptions) (physical, parent string, compact bool, err error) {
 	parent = o.parent
 	if _, err := sn.Stat(ctx, o.name); err == nil {
 		return "", "", false, fmt.Errorf("snapshot %q already exists; refusing to run build", o.name)
-	} else if !errdefs.IsNotFound(err) {
+	} else if !isNotFound(err) {
 		return "", "", false, fmt.Errorf("inspect destination %q: %w", o.name, err)
 	}
 	physical, depth, err := snapshotDepth(ctx, sn, parent)
@@ -325,15 +322,15 @@ func resolveBuild(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, o 
 	return physical, parent, false, nil
 }
 
-func snapshotDepth(ctx context.Context, sn snapshots.Snapshotter, parent string) (string, int, error) {
+func snapshotDepth(ctx context.Context, sn Snapshotter, parent string) (string, int, error) {
 	if parent != "" {
 		flat := "flat-" + parent
 		if info, err := sn.Stat(ctx, flat); err == nil {
-			if info.Kind != snapshots.KindCommitted || info.Parent != "" {
+			if info.Kind != KindCommitted || info.Parent != "" {
 				return "", 0, fmt.Errorf("invalid checkpoint %q", flat)
 			}
 			return flat, 1, nil
-		} else if !errdefs.IsNotFound(err) {
+		} else if !isNotFound(err) {
 			return "", 0, fmt.Errorf("inspect checkpoint %q: %w", flat, err)
 		}
 	}
@@ -343,7 +340,7 @@ func snapshotDepth(ctx context.Context, sn snapshots.Snapshotter, parent string)
 		if err != nil {
 			return "", 0, fmt.Errorf("inspect parent %q: %w", key, err)
 		}
-		if info.Kind != snapshots.KindCommitted {
+		if info.Kind != KindCommitted {
 			return "", 0, fmt.Errorf("parent %q is not committed", key)
 		}
 		key = info.Parent
@@ -353,7 +350,7 @@ func snapshotDepth(ctx context.Context, sn snapshots.Snapshotter, parent string)
 
 // chainUsage sums the stored usage of a committed chain: an upper bound on
 // the size of its merged view.
-func chainUsage(ctx context.Context, sn snapshots.Snapshotter, name string) (uint64, error) {
+func chainUsage(ctx context.Context, sn Snapshotter, name string) (uint64, error) {
 	var total uint64
 	for key := name; key != ""; {
 		usage, err := sn.Usage(ctx, key)
@@ -374,14 +371,14 @@ func chainUsage(ctx context.Context, sn snapshots.Snapshotter, name string) (uin
 // mountpoint for one checkpoint, archive or restore operation.
 type transient struct {
 	cfg   *Config
-	sn    snapshots.Snapshotter
+	sn    Snapshotter
 	id    string
 	lease *os.File
 	keys  []string
 	mnt   string
 }
 
-func newTransient(cfg *Config, sn snapshots.Snapshotter, prefix string) (*transient, error) {
+func newTransient(cfg *Config, sn Snapshotter, prefix string) (*transient, error) {
 	t := &transient{cfg: cfg, sn: sn, id: prefix + "-" + newID()}
 	lease, err := acquireLease(cfg, t.id, unix.LOCK_EX)
 	if err != nil {
@@ -413,7 +410,7 @@ func (t *transient) close() {
 	defer cancel()
 	clean := true
 	for i := len(t.keys) - 1; i >= 0; i-- {
-		if err := t.sn.Remove(cleanup, t.keys[i]); err != nil && !errdefs.IsNotFound(err) {
+		if err := t.sn.Remove(cleanup, t.keys[i]); err != nil && !isNotFound(err) {
 			clean = false
 			logger.Error("remove temporary snapshot failed; the next sweep reclaims it", "snapshot", t.keys[i], "error", err)
 		}
@@ -430,7 +427,7 @@ func (t *transient) close() {
 // and opaque directories must already be resolved in the new root. Space for
 // the copy is checked first. The copy lands in the backend; the temporary
 // mountpoint is only mounted inside the private namespace.
-func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, parent string) (string, error) {
+func checkpoint(ctx context.Context, cfg *Config, sn Snapshotter, parent string) (string, error) {
 	name := "flat-" + parent
 	// gc.go:pruneFlatLocks removes a free flat-*.lock (B6): the lock counts
 	// only on the inode still at the path.
@@ -462,7 +459,7 @@ func checkpoint(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, pare
 			}
 		}
 	}
-	var view, root []mount.Mount
+	var view, root []Mount
 	if err == nil {
 		if view, err = sn.View(ctx, t.id+"-view", physical); err == nil {
 			t.track(t.id + "-view")

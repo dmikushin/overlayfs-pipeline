@@ -12,15 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
 // archiveSnapshot writes the merged view of a committed snapshot (or its
 // flat- checkpoint) as a tar file. Ownership is recorded numerically as seen
 // inside the build user namespace, which is what restore reproduces.
-func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, output string) error {
+func archiveSnapshot(ctx context.Context, cfg *Config, sn Snapshotter, name, output string) error {
 	if !filepath.IsAbs(output) {
 		return usageError{errors.New("archive requires an absolute -o path")}
 	}
@@ -85,7 +83,7 @@ func archiveSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 // usage) does not fit. On the backend's filesystem the full admission check
 // applies (min_free_bytes, user quota, backend cap); elsewhere the tar must
 // fit in the destination's free space.
-func archiveSpace(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, source, output string) error {
+func archiveSpace(ctx context.Context, cfg *Config, sn Snapshotter, source, output string) error {
 	need, err := chainUsage(ctx, sn, source)
 	if err != nil {
 		return err
@@ -121,7 +119,7 @@ func archiveSpace(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, so
 // restoreSnapshot creates committed snapshot name from a tar file written by
 // archive. With setHead it then publishes name as head by compare-and-swap
 // against expectHead.
-func restoreSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, input string, setHead bool, expectHead string) error {
+func restoreSnapshot(ctx context.Context, cfg *Config, sn Snapshotter, name, input string, setHead bool, expectHead string) error {
 	if !filepath.IsAbs(input) {
 		return usageError{errors.New("restore requires an absolute -i path")}
 	}
@@ -131,7 +129,7 @@ func restoreSnapshot(ctx context.Context, cfg *Config, sn snapshots.Snapshotter,
 	}
 	if _, err := sn.Stat(ctx, name); err == nil {
 		return fmt.Errorf("restore: snapshot %q already exists", name)
-	} else if !errdefs.IsNotFound(err) {
+	} else if !isNotFound(err) {
 		return fmt.Errorf("restore: inspect %q: %w", name, err)
 	}
 	h, err := measure(ctx, cfg, sn)

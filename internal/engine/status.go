@@ -14,7 +14,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // status prints one fact per line (or one JSON object): configuration,
@@ -369,7 +368,7 @@ func readStatusRecords(cfg *Config) (statusRecordFacts, error) {
 	defer closeConn()
 	ctx := context.Background()
 	ro := readOnly{sn, cfg.readonlyPluginTimeout()}
-	if err := ro.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+	if err := ro.Walk(ctx, func(_ context.Context, info Info) error {
 		out.Total++
 		out.Kinds[strings.ToLower(info.Kind.String())]++
 		if managedName.MatchString(info.Name) {

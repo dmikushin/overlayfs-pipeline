@@ -10,8 +10,6 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,7 +56,7 @@ func (h headroom) shortfall(cfg *Config, extra uint64) string {
 
 // measure observes the backend's space. Any check that is configured but
 // cannot be read fails closed with an error naming the check.
-func measure(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) (headroom, error) {
+func measure(ctx context.Context, cfg *Config, sn Snapshotter) (headroom, error) {
 	var h headroom
 	fs, err := boundedStatfs(cfg, cfg.Root)
 	if err != nil {
@@ -102,10 +100,10 @@ func measure(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) (headro
 
 // backendUsage sums the snapshotter's own accounting: stored at commit time
 // for committed layers, scanned for active ones.
-func backendUsage(ctx context.Context, sn snapshots.Snapshotter) (uint64, error) {
+func backendUsage(ctx context.Context, sn Snapshotter) (uint64, error) {
 	var names []string
-	if err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error {
-		if info.Kind != snapshots.KindView {
+	if err := sn.Walk(ctx, func(_ context.Context, info Info) error {
+		if info.Kind != KindView {
 			names = append(names, info.Name)
 		}
 		return nil
@@ -116,7 +114,7 @@ func backendUsage(ctx context.Context, sn snapshots.Snapshotter) (uint64, error)
 	for _, name := range names {
 		usage, err := sn.Usage(ctx, name)
 		if err != nil {
-			if errdefs.IsNotFound(err) {
+			if isNotFound(err) {
 				continue // removed concurrently
 			}
 			return 0, fmt.Errorf("usage of %q: %w", name, err)

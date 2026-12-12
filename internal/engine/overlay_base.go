@@ -38,8 +38,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -415,7 +413,7 @@ func (overlayBase) Kind() string { return overlayKindName }
 // versions list: after a store loss the base has no generation to be used from,
 // the restore policy is told so (missingRuntime) and re-seeds it from the tars
 // (overlayReseed). A folder created now is seeded from the generation.
-func (overlayBase) Generation(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
+func (overlayBase) Generation(ctx context.Context, p *project, records map[string]Info) (string, error) {
 	v, err := loadOverlayVersions(p.cfg, p.name)
 	if err != nil {
 		return "", err
@@ -424,7 +422,7 @@ func (overlayBase) Generation(ctx context.Context, p *project, records map[strin
 	if cur == nil {
 		return "", nil
 	}
-	if info, ok := records[cur.Key]; ok && info.Kind == snapshots.KindCommitted {
+	if info, ok := records[cur.Key]; ok && info.Kind == KindCommitted {
 		return cur.Key, nil
 	}
 	return "", nil
@@ -435,7 +433,7 @@ func (overlayBase) Generation(ctx context.Context, p *project, records map[strin
 // version it was seeded from is not collectable while the folder lives. A
 // folder names that version in its Generation (opaque to the folder kind) and
 // the folders of the base are its record's project, of the overlay kind.
-func (overlayBase) Roots(ctx context.Context, p *project, records map[string]snapshots.Info) ([]string, error) {
+func (overlayBase) Roots(ctx context.Context, p *project, records map[string]Info) ([]string, error) {
 	v, err := loadOverlayVersions(p.cfg, p.name)
 	if err != nil {
 		return nil, err
@@ -448,7 +446,7 @@ func (overlayBase) Roots(ctx context.Context, p *project, records map[string]sna
 		var roots []string
 		prefix := p.name + "."
 		for key, info := range records {
-			if info.Kind == snapshots.KindCommitted && strings.HasPrefix(strings.TrimPrefix(key, "flat-"), prefix) {
+			if info.Kind == KindCommitted && strings.HasPrefix(strings.TrimPrefix(key, "flat-"), prefix) {
 				roots = append(roots, key)
 			}
 		}
@@ -459,7 +457,7 @@ func (overlayBase) Roots(ctx context.Context, p *project, records map[string]sna
 	// store loss there is nothing there to protect until the restore re-seeds it.
 	var roots []string
 	for _, ver := range v.Versions {
-		if info, ok := records[ver.Key]; !ok || info.Kind != snapshots.KindCommitted {
+		if info, ok := records[ver.Key]; !ok || info.Kind != KindCommitted {
 			continue
 		}
 		if cur := v.current(); (cur != nil && ver.N == cur.N) || referenced[ver.Key] {
@@ -471,7 +469,7 @@ func (overlayBase) Roots(ctx context.Context, p *project, records map[string]sna
 
 // WarmSize is the stored usage of the current version's snapshot: what a fresh
 // folder of this base is seeded from (spaceloop.go's first-time reservation).
-func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[string]snapshots.Info) uint64 {
+func (b overlayBase) WarmSize(ctx context.Context, p *project, records map[string]Info) uint64 {
 	sn, closeConn, err := dial(p.cfg)
 	if err != nil {
 		return 0
@@ -583,7 +581,7 @@ func overlaySeed(ctx context.Context, cfg *Config, p *project, key string, n int
 		return err
 	}
 	info, statErr := sn.Stat(ctx, key)
-	if statErr == nil && info.Kind == snapshots.KindCommitted {
+	if statErr == nil && info.Kind == KindCommitted {
 		if overlaySeededFrom(cfg, p.name, n, sha256Hex) {
 			closeConn()
 			return nil
@@ -762,7 +760,7 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 
 // reclaimOverlayArchives runs after sweep releases maintenance, so the up lock
 // cannot deadlock with a seed or folder create taking shared maintenance.
-func reclaimOverlayArchives(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) error {
+func reclaimOverlayArchives(ctx context.Context, cfg *Config, sn Snapshotter) error {
 	if cfg.Projects == "" {
 		return nil
 	}
@@ -799,7 +797,7 @@ func reclaimOverlayArchives(ctx context.Context, cfg *Config, sn snapshots.Snaps
 // Caller holds the base's up lock, shared with import, restore, purge and
 // overlay folder generation selection. Retire the registry entry before its
 // files; the orphan scan can finish an interrupted unlink on the next pass.
-func reclaimOverlayBase(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name string) error {
+func reclaimOverlayBase(ctx context.Context, cfg *Config, sn Snapshotter, name string) error {
 	p, err := loadProject(cfg, name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -826,7 +824,7 @@ func reclaimOverlayBase(ctx context.Context, cfg *Config, sn snapshots.Snapshott
 		last = ver.N
 		if ver.N != cur.N && !pins[ver.Key] {
 			_, err := sn.Stat(ctx, ver.Key)
-			if errdefs.IsNotFound(err) {
+			if isNotFound(err) {
 				continue
 			}
 			if err != nil {
@@ -877,7 +875,7 @@ func reclaimOverlayBase(ctx context.Context, cfg *Config, sn snapshots.Snapshott
 		if err == nil {
 			continue
 		}
-		if !errdefs.IsNotFound(err) {
+		if !isNotFound(err) {
 			return err
 		}
 		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {

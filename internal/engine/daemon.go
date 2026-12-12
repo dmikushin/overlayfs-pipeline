@@ -23,12 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	api "github.com/containerd/containerd/api/services/snapshots/v1"
 	"golang.org/x/sys/unix"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	grpcstatus "google.golang.org/grpc/status"
 )
 
 // The daemon is the pipeline running as its own system user. Clients (the
@@ -956,21 +951,19 @@ func waitServing(ctx context.Context, cfg *Config, served chan error) error {
 const readinessKey = ".readiness-probe"
 
 func pluginAnswers(ctx context.Context, cfg *Config) error {
-	conn, err := grpc.NewClient("unix://"+cfg.Socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return fmt.Errorf("daemon: plugin server %s: connect: %w", cfg.Socket, err)
-	}
-	defer conn.Close()
 	bound := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
 	callCtx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	_, err = api.NewSnapshotsClient(conn).Stat(callCtx, &api.StatSnapshotRequest{Snapshotter: "build-overlay", Key: readinessKey},
-		grpc.WaitForReady(true))
-	if err == nil || grpcstatus.Code(err) == codes.NotFound {
+	err := probeSnapshotter(callCtx, cfg.Socket)
+	if err == nil {
 		return nil
 	}
 	if errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 		return fmt.Errorf("daemon: plugin server %s did not answer a Stat within request_timeout_seconds=%d (it accepts but its store is not serving)", cfg.Socket, cfg.RequestTimeoutSeconds)
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return fmt.Errorf("daemon: plugin server %s: connect: %w", cfg.Socket, err)
 	}
 	return fmt.Errorf("daemon: plugin server %s: readiness Stat failed: %v", cfg.Socket, err)
 }

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // The parse error of a project file with the retired landing: section.
@@ -62,11 +61,11 @@ func TestBrokenProjectSkippedByPasses(t *testing.T) {
 // protected by it.
 func TestBrokenProjectSnapshotsProtectedBySweep(t *testing.T) {
 	cfg := brokenNeighbourFixture(t)
-	committed := snapshots.Info{Kind: snapshots.KindCommitted}
-	records := map[string]snapshots.Info{
+	committed := Info{Kind: KindCommitted}
+	records := map[string]Info{
 		"q.1.git-aaaa":      committed,
 		"flat-q.1.git-bbbb": committed,
-		"q.1.git-cccc":      {Kind: snapshots.KindActive},
+		"q.1.git-cccc":      {Kind: KindActive},
 		"qq.1.git-dddd":     committed,
 		"p.1.git-eeee":      committed,
 	}

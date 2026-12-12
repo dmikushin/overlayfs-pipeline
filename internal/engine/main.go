@@ -19,16 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	api "github.com/containerd/containerd/api/services/snapshots/v1"
-	"github.com/containerd/containerd/v2/contrib/snapshotservice"
-	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/containerd/v2/core/snapshots/proxy"
-	"github.com/containerd/containerd/v2/plugins/snapshots/overlay"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 const usageTemplate = `usage: %s <command> [-config FILE] [flags]
@@ -602,16 +593,27 @@ func absolute(path string) bool {
 
 // dial connects to the plugin and checks the socket exists first, so a
 // stopped plugin is reported as such instead of as an RPC failure.
-func dial(cfg *Config) (snapshots.Snapshotter, func(), error) {
+func dial(cfg *Config) (Snapshotter, func(), error) {
 	info, err := os.Stat(cfg.Socket)
 	if err != nil || info.Mode()&os.ModeSocket == 0 {
 		return nil, nil, fmt.Errorf("plugin socket %s is missing or not a socket (is `serve` running?): %v", cfg.Socket, err)
 	}
-	conn, err := grpc.NewClient("unix://"+cfg.Socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
+	// The socket only answers the readiness Stat. Snapshot calls open the store
+	// here. The probe is bounded like the read-only plugin calls: a server that
+	// accepts and never answers must not hang status, list or ps.
+	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.readonlyPluginTimeout())
+	defer cancel()
+	if err := probeSnapshotter(probeCtx, cfg.Socket); err != nil {
+		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+			return nil, nil, fmt.Errorf("plugin unresponsive: Stat timed out after %d s", int(cfg.readonlyPluginTimeout().Seconds()))
+		}
 		return nil, nil, fmt.Errorf("connect to plugin %s: %w", cfg.Socket, err)
 	}
-	return proxy.NewSnapshotter(api.NewSnapshotsClient(conn), "build-overlay"), func() { conn.Close() }, nil
+	sn, err := openStoreShared(cfg.Root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open snapshot store %s: %w", cfg.Root, err)
+	}
+	return backend{sn, cfg.Root}, func() { sn.Close() }, nil
 }
 
 // readOnly wraps the plugin client of a read-only command: Walk, Stat and
@@ -620,7 +622,7 @@ func dial(cfg *Config) (snapshots.Snapshotter, func(), error) {
 // answer) and, past it, fail naming the
 // operation.
 type readOnly struct {
-	snapshots.Snapshotter
+	Snapshotter
 	timeout time.Duration
 }
 
@@ -634,16 +636,16 @@ func (r readOnly) bound(ctx context.Context, op string, call func(context.Contex
 	return err
 }
 
-func (r readOnly) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
+func (r readOnly) Walk(ctx context.Context, fn WalkFunc, filters ...string) error {
 	return r.bound(ctx, "Walk", func(ctx context.Context) error { return r.Snapshotter.Walk(ctx, fn, filters...) })
 }
 
-func (r readOnly) Stat(ctx context.Context, key string) (info snapshots.Info, err error) {
+func (r readOnly) Stat(ctx context.Context, key string) (info Info, err error) {
 	err = r.bound(ctx, "Stat "+key, func(ctx context.Context) (e error) { info, e = r.Snapshotter.Stat(ctx, key); return })
 	return
 }
 
-func (r readOnly) Usage(ctx context.Context, key string) (u snapshots.Usage, err error) {
+func (r readOnly) Usage(ctx context.Context, key string) (u Usage, err error) {
 	err = r.bound(ctx, "Usage "+key, func(ctx context.Context) (e error) { u, e = r.Snapshotter.Usage(ctx, key); return })
 	return
 }
@@ -653,7 +655,7 @@ func (r readOnly) Usage(ctx context.Context, key string) (u snapshots.Usage, err
 // fails with EACCES and leaves the directory behind without a record. The
 // wrapper restores owner access before every Remove and Cleanup.
 type backend struct {
-	snapshots.Snapshotter
+	Snapshotter
 	root string
 }
 
@@ -683,8 +685,8 @@ func (b backend) Remove(ctx context.Context, key string) error {
 
 // Walk treats a store that has never held a snapshot as empty; upstream
 // reports its missing bucket as NotFound.
-func (b backend) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...string) error {
-	if err := b.Snapshotter.Walk(ctx, fn, filters...); err != nil && !errdefs.IsNotFound(err) {
+func (b backend) Walk(ctx context.Context, fn WalkFunc, filters ...string) error {
+	if err := b.Snapshotter.Walk(ctx, fn, filters...); err != nil && !isNotFound(err) {
 		return err
 	}
 	return nil
@@ -692,7 +694,7 @@ func (b backend) Walk(ctx context.Context, fn snapshots.WalkFunc, filters ...str
 
 func (b backend) Cleanup(ctx context.Context) error {
 	b.repairWorkdirs()
-	if err := b.Snapshotter.(snapshots.Cleaner).Cleanup(ctx); err != nil && !errdefs.IsNotFound(err) {
+	if err := b.Snapshotter.(Cleaner).Cleanup(ctx); err != nil && !isNotFound(err) {
 		return err
 	}
 	return nil
@@ -775,7 +777,7 @@ var storeHandles sync.WaitGroup
 // serveOn serves the plugin on listener until ctx ends (graceful: running
 // calls finish). The metadata store is opened before the first accept; a
 // daemon that took the socket over waits there until its predecessor has
-// closed the store (bolt's file lock).
+// closed the store (the boot lock, held shared until exit).
 func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error {
 	defer listener.Close()
 	if err := checkMetadata(cfg.Root); err != nil {
@@ -794,10 +796,12 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 	// closed, also when a stopped server leaves the open to finish alone.
 	storeHandles.Add(1)
 	go func() {
-		upstream, err := overlay.NewSnapshotter(cfg.Root)
+		// Exclusive until Cleanup has run; then shared until this process
+		// exits, so a successor's open waits out the predecessor.
+		boot, err := lockBoot(cfg.Root, unix.LOCK_EX)
 		if err != nil {
 			storeHandles.Done()
-			open <- opened{err: fmt.Errorf("serve: open OverlayFS backend %s: %w", cfg.Root, err)}
+			open <- opened{err: fmt.Errorf("serve: lock snapshot store %s: %w", cfg.Root, err)}
 			return
 		}
 		if d, _ := strconv.Atoi(testHookFile(cfg, "STORE_OPEN_DELAY_SECONDS")); d > 0 {
@@ -805,10 +809,24 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 			logger.Info("test hook: store open delayed", "seconds", d)
 			time.Sleep(time.Duration(d) * time.Second)
 		}
+		upstream, err := openMeta(cfg.Root)
+		if err != nil {
+			boot.Close()
+			storeHandles.Done()
+			open <- opened{err: fmt.Errorf("serve: open snapshot store %s: %w", cfg.Root, err)}
+			return
+		}
+		upstream.boot = boot
 		sn := backend{upstream, cfg.Root}
 		// Reclaim directories orphaned before this server started.
 		if err := sn.Cleanup(context.WithoutCancel(ctx)); err != nil {
 			logger.Warn("startup cleanup failed", "error", err)
+		}
+		if err := unix.Flock(int(boot.Fd()), unix.LOCK_SH); err != nil {
+			sn.Close()
+			storeHandles.Done()
+			open <- opened{err: fmt.Errorf("serve: downgrade snapshot store lock: %w", err)}
+			return
 		}
 		open <- opened{sn: sn}
 	}()
@@ -845,11 +863,8 @@ func serveOn(ctx context.Context, cfg *Config, listener *net.UnixListener) error
 		// Test hook: a plugin server that accepts and never answers.
 		return acceptSilently(ctx, listener)
 	}
-	server := grpc.NewServer()
-	api.RegisterSnapshotsServer(server, snapshotservice.FromSnapshotter(sn))
-	go func() { <-ctx.Done(); server.GracefulStop() }()
 	logger.Info("serving", "root", cfg.Root, "socket", cfg.Socket, "pid", os.Getpid())
-	return server.Serve(listener)
+	return serveReadiness(ctx, listener, sn)
 }
 
 // acceptSilently accepts connections and never answers them until ctx ends
@@ -874,7 +889,7 @@ func acceptSilently(ctx context.Context, listener *net.UnixListener) error {
 	}
 }
 
-func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *isolation, args []string, leases ...*os.File) error {
+func execute(ctx context.Context, path string, mounts []Mount, isolate *isolation, args []string, leases ...*os.File) error {
 	payload, err := json.Marshal(mounts)
 	if err != nil {
 		return err
@@ -917,7 +932,7 @@ func execute(ctx context.Context, path string, mounts []mount.Mount, isolate *is
 
 // restoreWorkdirs gives the owner access back to the work/work directory
 // OverlayFS left with mode 000 in the workdirs named by mounts.
-func restoreWorkdirs(mounts []mount.Mount) {
+func restoreWorkdirs(mounts []Mount) {
 	for _, m := range mounts {
 		for _, option := range m.Options {
 			workdir, ok := strings.CutPrefix(option, "workdir=")
@@ -958,7 +973,7 @@ func mounted(ctx context.Context, args []string) error {
 	if len(entries) != 0 {
 		return fmt.Errorf("mount path %s must be empty", path)
 	}
-	var mounts []mount.Mount
+	var mounts []Mount
 	if err := json.Unmarshal([]byte(args[1]), &mounts); err != nil {
 		return err
 	}
@@ -994,7 +1009,7 @@ func mounted(ctx context.Context, args []string) error {
 			}
 			continue
 		}
-		if err := mount.All([]mount.Mount{m}, path); err != nil {
+		if err := mountAll([]Mount{m}, path); err != nil {
 			return fmt.Errorf("mount snapshot at %s: %w", path, err)
 		}
 	}

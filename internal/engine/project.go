@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
@@ -576,7 +575,7 @@ func (p *project) prepareSourceSnapshotCommand(ctx context.Context, epoch int, t
 		return nil, err
 	}
 	info, statErr := sn.Stat(ctx, name)
-	if statErr == nil && info.Kind == snapshots.KindCommitted {
+	if statErr == nil && info.Kind == KindCommitted {
 		closeConn()
 		return sessionCommandContext(ctx, "true"), nil
 	}
@@ -607,7 +606,7 @@ func (p *project) prepareSourceSnapshotCommand(ctx context.Context, epoch int, t
 // ancestorCheckout is the committed checkout (or its flat- checkpoint) of
 // the nearest proper first-parent ancestor of TIP in EPOCH; "" when none of
 // the 256 nearest has one.
-func (p *project) ancestorCheckout(ctx context.Context, epoch int, tip string, records map[string]snapshots.Info) string {
+func (p *project) ancestorCheckout(ctx context.Context, epoch int, tip string, records map[string]Info) string {
 	out, err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-list", "--first-parent", "--max-count=256", tip+"^", "--").Output()
 	if err != nil {
 		return "" // a root commit, or no history: a checkout from nothing
@@ -615,7 +614,7 @@ func (p *project) ancestorCheckout(ctx context.Context, epoch int, tip string, r
 	for _, oid := range strings.Fields(string(out)) {
 		name := p.prefix(epoch) + oid
 		for _, candidate := range []string{name, "flat-" + name} {
-			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
+			if info, ok := records[candidate]; ok && info.Kind == KindCommitted {
 				return candidate
 			}
 		}
@@ -904,7 +903,7 @@ func projectNames(cfg *Config) ([]string, error) {
 // generation, and whether it is up is unknown: every committed snapshot of
 // it (<name>.<epoch>.git-<oid>, flat- or not) is protected instead, so the
 // sweep reclaims nothing of it and still serves the other projects.
-func projectGenerations(ctx context.Context, cfg *Config, records map[string]snapshots.Info) ([]string, error) {
+func projectGenerations(ctx context.Context, cfg *Config, records map[string]Info) ([]string, error) {
 	loaded, broken, err := loadProjectsForPass(cfg, "sweep roots")
 	if err != nil {
 		return nil, err
@@ -912,7 +911,7 @@ func projectGenerations(ctx context.Context, cfg *Config, records map[string]sna
 	var generations []string
 	for _, name := range broken {
 		for snapshot, info := range records {
-			if info.Kind == snapshots.KindCommitted && strings.HasPrefix(strings.TrimPrefix(snapshot, "flat-"), name+".") {
+			if info.Kind == KindCommitted && strings.HasPrefix(strings.TrimPrefix(snapshot, "flat-"), name+".") {
 				generations = append(generations, snapshot)
 			}
 		}
@@ -935,9 +934,9 @@ func projectGenerations(ctx context.Context, cfg *Config, records map[string]sna
 	return generations, nil
 }
 
-func walkRecords(ctx context.Context, sn snapshots.Snapshotter) (map[string]snapshots.Info, error) {
-	records := map[string]snapshots.Info{}
-	err := sn.Walk(ctx, func(_ context.Context, info snapshots.Info) error { records[info.Name] = info; return nil })
+func walkRecords(ctx context.Context, sn Snapshotter) (map[string]Info, error) {
+	records := map[string]Info{}
+	err := sn.Walk(ctx, func(_ context.Context, info Info) error { records[info.Name] = info; return nil })
 	return records, err
 }
 

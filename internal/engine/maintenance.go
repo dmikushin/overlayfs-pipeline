@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // maintenancePoll is how often the background loop looks for a request.
@@ -78,7 +77,7 @@ func maintenanceDeferredPath(cfg *Config) string {
 // it) is deferred, not dropped: it is logged as such, recorded for status
 // (state/maintenance.deferred) and retried with a growing pause (1 s
 // doubling, at most the interval); the loop never ends on it.
-func startStoreMaintenance(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) {
+func startStoreMaintenance(ctx context.Context, cfg *Config, sn Snapshotter) {
 	go func() {
 		lastAttempt := time.Now()
 		if info, err := os.Stat(filepath.Join(cfg.State, "maintenance.stamp")); err == nil {

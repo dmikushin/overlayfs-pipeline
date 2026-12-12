@@ -28,7 +28,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/containerd/containerd/v2/core/snapshots"
 	"io/fs"
 	"math"
 	"os"
@@ -1100,7 +1099,7 @@ func warmSize(ctx context.Context, cfg *Config, project string) uint64 {
 
 // warmSizeOf: kindOf(p).WarmSize, 0 for a record whose kind this release does
 // not know (the caller's reservation then falls back to its floor).
-func warmSizeOf(ctx context.Context, p *project, records map[string]snapshots.Info) uint64 {
+func warmSizeOf(ctx context.Context, p *project, records map[string]Info) uint64 {
 	k, err := kindOf(p)
 	if err != nil {
 		return 0

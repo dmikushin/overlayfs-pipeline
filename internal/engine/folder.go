@@ -43,9 +43,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -562,7 +559,7 @@ func forgetFolder(cfg *Config, id string) error {
 // and pins its chain with the view snapshot KEY: the lowers, top first.
 // A view a folder record names is a sweep root by name (gc.go planSweep,
 // folderViews), and the view's ancestors are protected with it.
-func chainLowers(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name, key string) ([]string, error) {
+func chainLowers(ctx context.Context, cfg *Config, sn Snapshotter, name, key string) ([]string, error) {
 	maint, err := lockMaintenance(cfg, unix.LOCK_SH)
 	if err != nil {
 		return nil, err
@@ -585,7 +582,7 @@ func chainLowers(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, nam
 }
 
 // mountLowers reads the layer directories (top first) of a read-only view.
-func mountLowers(mounts []mount.Mount) ([]string, error) {
+func mountLowers(mounts []Mount) ([]string, error) {
 	if len(mounts) != 1 {
 		return nil, fmt.Errorf("folder: a view has %d mounts, expected 1", len(mounts))
 	}
@@ -604,7 +601,7 @@ func mountLowers(mounts []mount.Mount) ([]string, error) {
 // nearestGeneration is the snapshot of the nearest first-parent ancestor of
 // COMMIT (itself first) in the project's current epoch, the rule verify
 // uses; repo is a repository that has COMMIT.
-func nearestGeneration(ctx context.Context, p *project, repo, commit string, records map[string]snapshots.Info) (string, string, error) {
+func nearestGeneration(ctx context.Context, p *project, repo, commit string, records map[string]Info) (string, string, error) {
 	out, err := sessionCommandContext(ctx, "git", "-C", repo, "rev-list", "--first-parent", "--max-count=256", commit, "--").Output()
 	if err != nil {
 		return "", "", fmt.Errorf("folder: list the first-parent history of %s: %w", commit, err)
@@ -612,7 +609,7 @@ func nearestGeneration(ctx context.Context, p *project, repo, commit string, rec
 	for _, oid := range strings.Fields(string(out)) {
 		name := p.prefix(p.state.Epoch) + oid
 		for _, candidate := range []string{name, "flat-" + name} {
-			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
+			if info, ok := records[candidate]; ok && info.Kind == KindCommitted {
 				return name, oid, nil
 			}
 		}
@@ -831,7 +828,7 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 
 // pinOverlayFolder orders generation selection and durable pin publication
 // against updates and reclamation, without holding the base through mounting.
-func pinOverlayFolder(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, base string) (string, error) {
+func pinOverlayFolder(ctx context.Context, cfg *Config, sn Snapshotter, r *folderRecord, base string) (string, error) {
 	lock, err := upLockWithin(cfg, r.Project, "pinning an overlay version", cfg.lockTimeout())
 	if err != nil {
 		return "", err
@@ -861,7 +858,7 @@ func pinOverlayFolder(ctx context.Context, cfg *Config, sn snapshots.Snapshotter
 // answer in place of the git published line, which an overlay base does not have
 // (the defect it fixes: create walked refs/heads/published in a repository that
 // does not exist).
-func overlayCreateBase(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, p *project, r *folderRecord, base string) (string, error) {
+func overlayCreateBase(ctx context.Context, cfg *Config, sn Snapshotter, p *project, r *folderRecord, base string) (string, error) {
 	if base != "" {
 		return "", usageError{fmt.Errorf("folder: project %s is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of", p.name)}
 	}
@@ -903,14 +900,14 @@ func saveCreateJournal(cfg *Config, r *folderRecord) error {
 // undoCreate removes everything a create made, each step idempotent: the
 // mounts, the store, the repository (and its .tmp), the directories, the
 // view, the record, and last the journal.
-func undoCreate(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord) error {
+func undoCreate(ctx context.Context, cfg *Config, sn Snapshotter, r *folderRecord) error {
 	if err := stopFolderMount(cfg, r); err != nil {
 		return err
 	}
 	if err := folderJob(ctx, cfg, r, &folderPending{Op: "remove"}, nil); err != nil {
 		return err
 	}
-	if err := sn.Remove(ctx, r.View); err != nil && !errdefs.IsNotFound(err) {
+	if err := sn.Remove(ctx, r.View); err != nil && !isNotFound(err) {
 		return fmt.Errorf("remove view %s: %w", r.View, err)
 	}
 	if err := os.Remove(folderRecordPath(cfg, r.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -1228,8 +1225,8 @@ func folderRechain(ctx context.Context, cfg *Config, uid int, id, base string, a
 		return usageError{fmt.Errorf("folder rechain: %s does not descend from the folder's base %s", base, r.Git.Base)}
 	}
 	gen := p.prefix(p.state.Epoch) + base
-	if info, ok := records[gen]; !ok || info.Kind != snapshots.KindCommitted {
-		if info, ok := records["flat-"+gen]; !ok || info.Kind != snapshots.KindCommitted {
+	if info, ok := records[gen]; !ok || info.Kind != KindCommitted {
+		if info, ok := records["flat-"+gen]; !ok || info.Kind != KindCommitted {
 			return usageError{fmt.Errorf("folder rechain: %s has no snapshot %s", base, gen)}
 		}
 	}
@@ -1350,7 +1347,7 @@ func runRechainJob(ctx context.Context, cfg *Config, r *folderRecord, j *folderJ
 // finishRechain records the new chain, drops the old view and mounts; each
 // step is idempotent (a recovery of a journal whose record already names
 // the new view resumes after the record).
-func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, j *folderJournal, report map[string]any) error {
+func finishRechain(ctx context.Context, cfg *Config, sn Snapshotter, r *folderRecord, j *folderJournal, report map[string]any) error {
 	if r.View != j.View {
 		r.Views++
 		r.View, r.Lowers, r.Git.Base, r.Generation, r.Git.GenCommit = j.View, j.Lowers, j.Base, j.Generation, j.Base
@@ -1365,7 +1362,7 @@ func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r
 		}
 	}
 	killPoint("folder-recorded")
-	if err := sn.Remove(ctx, j.OldView); err != nil && !errdefs.IsNotFound(err) {
+	if err := sn.Remove(ctx, j.OldView); err != nil && !isNotFound(err) {
 		logger.Warn("folder: old view not removed", "folder", r.ID, "view", j.OldView, "error", err)
 	}
 	killPoint("folder-old-view-removed")
@@ -1380,11 +1377,11 @@ func finishRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r
 
 // rollBackRechain undoes a rechain whose plan does not exist: the upper is
 // untouched, so the folder comes back on its old chain.
-func rollBackRechain(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, j *folderJournal, cause error) error {
+func rollBackRechain(ctx context.Context, cfg *Config, sn Snapshotter, r *folderRecord, j *folderJournal, cause error) error {
 	if err := folderJob(ctx, cfg, r, &folderPending{Op: "settle"}, nil); err != nil {
 		return fmt.Errorf("%w; rolling back: %v", cause, err)
 	}
-	if err := sn.Remove(ctx, j.View); err != nil && !errdefs.IsNotFound(err) {
+	if err := sn.Remove(ctx, j.View); err != nil && !isNotFound(err) {
 		return fmt.Errorf("%w; rolling back: remove view %s: %v", cause, j.View, err)
 	}
 	r.Pending = nil

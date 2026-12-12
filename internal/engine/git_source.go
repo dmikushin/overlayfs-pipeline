@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -603,7 +602,7 @@ func releaseProjectSnapshots(ctx context.Context, cfg *Config, name string) (int
 			if err != nil || held {
 				continue
 			}
-			if err := sn.Remove(ctx, info.Name); err != nil && !errdefs.IsNotFound(err) {
+			if err := sn.Remove(ctx, info.Name); err != nil && !isNotFound(err) {
 				logger.Warn("down: remove snapshot failed", "snapshot", info.Name, "error", err)
 			} else {
 				removed++

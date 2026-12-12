@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 // baseKind is what a kind of base supplies to the generic machinery.
@@ -19,13 +18,13 @@ type baseKind interface {
 	// Generation is the snapshot of the nearest first-parent ancestor of the
 	// published line that has one, in the project's current epoch; "" when the
 	// base has nothing published.
-	Generation(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error)
+	Generation(ctx context.Context, p *project, records map[string]Info) (string, error)
 	// Roots are the snapshots a sweep keeps for the base: its generation and,
 	// for a kind whose versions a folder may still reference, those versions.
-	Roots(ctx context.Context, p *project, records map[string]snapshots.Info) ([]string, error)
+	Roots(ctx context.Context, p *project, records map[string]Info) ([]string, error)
 	// WarmSize is the bytes of the base's warm tree, the part of the space
 	// ledger a base contributes.
-	WarmSize(ctx context.Context, p *project, records map[string]snapshots.Info) uint64
+	WarmSize(ctx context.Context, p *project, records map[string]Info) uint64
 	// PurgePaths is what a purge deletes for the base, besides the snapshots
 	// (released generically): the git kind's canonical repository and mirrors,
 	// the overlay kind's tars and version list.

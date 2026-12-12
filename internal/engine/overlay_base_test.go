@@ -17,8 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -169,10 +167,10 @@ func TestOverlayStagesReclaimInterruptedReservations(t *testing.T) {
 	}
 }
 
-type overlayArchiveTestStore struct{ snapshots.Snapshotter }
+type overlayArchiveTestStore struct{ Snapshotter }
 
-func (overlayArchiveTestStore) Stat(context.Context, string) (snapshots.Info, error) {
-	return snapshots.Info{}, errdefs.ErrNotFound
+func (overlayArchiveTestStore) Stat(context.Context, string) (Info, error) {
+	return Info{}, errNotFound
 }
 
 func TestOverlayReclaimsUnpinnedArchiveCapacity(t *testing.T) {
@@ -411,7 +409,7 @@ func TestOverlayVersionKeyAndGeneration(t *testing.T) {
 	if err != nil || loaded.current() == nil || loaded.current().N != 2 {
 		t.Fatalf("loaded versions %+v: %v", loaded, err)
 	}
-	store := map[string]snapshots.Info{"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted}}
+	store := map[string]Info{"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: KindCommitted}}
 	gen, err = b.Generation(context.Background(), p, nil)
 	if err != nil || gen != "" {
 		t.Fatalf("generation with an empty store %q: %v, want none", gen, err)
@@ -441,9 +439,9 @@ func TestOverlayRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := overlayBase{}
-	store := map[string]snapshots.Info{
-		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: snapshots.KindCommitted},
-		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted},
+	store := map[string]Info{
+		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: KindCommitted},
+		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: KindCommitted},
 	}
 	roots := func() []string {
 		t.Helper()
@@ -661,9 +659,9 @@ func TestProjectGenerationsForAnOverlayBase(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	records := map[string]snapshots.Info{
-		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: snapshots.KindCommitted},
-		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted},
+	records := map[string]Info{
+		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: KindCommitted},
+		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: KindCommitted},
 	}
 	got, err := projectGenerations(context.Background(), cfg, records)
 	if err != nil {
@@ -691,12 +689,12 @@ func TestOverlayGenerationFollowsTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := overlayBase{}
-	if gen, err := b.Generation(context.Background(), p, map[string]snapshots.Info{}); err != nil || gen != "" {
+	if gen, err := b.Generation(context.Background(), p, map[string]Info{}); err != nil || gen != "" {
 		t.Fatalf("generation of a lost store %q: %v, want none", gen, err)
 	}
-	if gen, err := b.Generation(context.Background(), p, map[string]snapshots.Info{
-		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: snapshots.KindCommitted},
-		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: snapshots.KindCommitted},
+	if gen, err := b.Generation(context.Background(), p, map[string]Info{
+		"ov.1.dir-1": {Name: "ov.1.dir-1", Kind: KindCommitted},
+		"ov.1.dir-2": {Name: "ov.1.dir-2", Kind: KindCommitted},
 	}); err != nil || gen != "ov.1.dir-2" {
 		t.Fatalf("generation of a whole store %q: %v", gen, err)
 	}
@@ -749,7 +747,7 @@ func TestOverlayUpPinsSnapshotThroughPublication(t *testing.T) {
 		return fds[0]
 	}
 	sum := sha256.Sum256(body)
-	store := &viewSweepFake{infos: map[string]snapshots.Info{}}
+	store := &viewSweepFake{infos: map[string]Info{}}
 	const key = "ov.1.dir-1"
 	check := func(want string) {
 		t.Helper()
@@ -772,7 +770,7 @@ func TestOverlayUpPinsSnapshotThroughPublication(t *testing.T) {
 			t.Fatalf("seed %q, want %q", name, key)
 		}
 		// Model the committed snapshot after runBuild drops its own lease.
-		store.infos[name] = snapshots.Info{Name: name, Kind: snapshots.KindCommitted}
+		store.infos[name] = Info{Name: name, Kind: KindCommitted}
 		check("lease held")
 		return nil
 	}

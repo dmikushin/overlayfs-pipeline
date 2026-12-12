@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/containerd/containerd/v2/core/snapshots"
 )
 
 func (gitBase) Kind() string { return "git" }
@@ -19,7 +18,7 @@ func (gitBase) Kind() string { return "git" }
 // Generation is the snapshot of the nearest first-parent ancestor of the
 // base's published line that has one, in the project's current epoch: the
 // generation of the current version. "" when nothing is published.
-func (gitBase) Generation(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
+func (gitBase) Generation(ctx context.Context, p *project, records map[string]Info) (string, error) {
 	return generationOf(ctx, p, records)
 }
 
@@ -27,7 +26,7 @@ func (gitBase) Generation(ctx context.Context, p *project, records map[string]sn
 // line, never onto an older commit, so no folder of a git base keeps a
 // version the generation does not reach (the chain's commits are ancestors
 // of it, or in the folder's own repository).
-func (b gitBase) Roots(ctx context.Context, p *project, records map[string]snapshots.Info) ([]string, error) {
+func (b gitBase) Roots(ctx context.Context, p *project, records map[string]Info) ([]string, error) {
 	gen, err := b.Generation(ctx, p, records)
 	if err != nil {
 		return nil, err
@@ -41,7 +40,7 @@ func (b gitBase) Roots(ctx context.Context, p *project, records map[string]snaps
 // WarmSize: the stored usage of the base's warm tree, the generation snapshot
 // a fresh folder is seeded from (spaceloop.go:warmSize, the first-time
 // reservation). 0 when the base has no generation or the store cannot say.
-func (b gitBase) WarmSize(ctx context.Context, p *project, records map[string]snapshots.Info) uint64 {
+func (b gitBase) WarmSize(ctx context.Context, p *project, records map[string]Info) uint64 {
 	sn, closeConn, err := dial(p.cfg)
 	if err != nil {
 		return 0
@@ -66,7 +65,7 @@ func (b gitBase) WarmSize(ctx context.Context, p *project, records map[string]sn
 // generationOf is the snapshot of the nearest first-parent ancestor of the
 // published line with one in the project's current epoch; "" when nothing is
 // published. Reached through gitBase.Generation.
-func generationOf(ctx context.Context, p *project, records map[string]snapshots.Info) (string, error) {
+func generationOf(ctx context.Context, p *project, records map[string]Info) (string, error) {
 	// Bounded by ctx (a sweep's sweep_timeout_seconds): a hung git ends with it.
 	if err := sessionCommandContext(ctx, "git", "-C", p.repo, "rev-parse", "--verify", "--quiet", publishedRef).Run(); err != nil {
 		if ctx.Err() != nil {
@@ -81,7 +80,7 @@ func generationOf(ctx context.Context, p *project, records map[string]snapshots.
 	for _, oid := range strings.Fields(string(out)) {
 		name := p.prefix(p.state.Epoch) + oid
 		for _, candidate := range []string{name, "flat-" + name} {
-			if info, ok := records[candidate]; ok && info.Kind == snapshots.KindCommitted {
+			if info, ok := records[candidate]; ok && info.Kind == KindCommitted {
 				return name, nil
 			}
 		}
