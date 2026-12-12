@@ -76,6 +76,10 @@ fork_record() {
 fork_checks() {
     git -C "$src/$fork" cat-file -e "$fork_commit^{commit}" 2>/dev/null ||
         { say "$src/$fork lacks commit $fork_commit (HEAD's record); run git submodule update --init $fork"; exit 1; }
+    [[ $(git -C "$src/$fork" rev-parse HEAD) == "$fork_commit" ]] ||
+        { say "$src/$fork is not at the recorded commit $fork_commit (HEAD of the checkout: $(git -C "$src/$fork" rev-parse HEAD)); run git submodule update $fork"; exit 1; }
+    [[ -z $(git -C "$src/$fork" status --porcelain) ]] ||
+        { say "$src/$fork has local changes (git -C $src/$fork status); the fork is built only from a clean checkout of the recorded commit"; exit 1; }
 }
 
 # Build the fork as the invoking user in a fresh private directory

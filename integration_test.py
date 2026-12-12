@@ -885,7 +885,7 @@ def install_ships_fork_fuse(tmp):
     here = Path(__file__).resolve().parent
     if subprocess.run(['sudo', '-n', 'true']).returncode:
         raise AssertionError('needs passwordless sudo for a root-owned prefix')
-    ienv ={'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin', 'GOCACHE': os.environ.get('GOCACHE', str(Path(tmp) / 'gocache')),
+    ienv = {'HOME': str(Path.home()), 'PATH': '/usr/bin:/bin', 'GOCACHE': os.environ.get('GOCACHE', str(Path(tmp) / 'gocache')),
             'GOTMPDIR': os.environ.get('GOTMPDIR', '/dev/shm'), 'TMPDIR': os.environ.get('TMPDIR', '/dev/shm'),
             'OVERLAYFS_PIPELINE_SCRATCH': str(Path(tmp) / 'scratch')}
     # No cmake for the caller: the fork cannot be built, and install.sh says so, naming it, before anything runs.
