@@ -323,7 +323,7 @@ func TestOverlayAdmissionRefusesBeforeCreatingPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	unix.Close(spec[1])
-	err := overlayUp(context.Background(), cfg, spec[0], body[0], maxSpoolBytes+1, strings.Repeat("0", 64))
+	err := overlayUp(context.Background(), cfg, spec[0], body[0], maxSpoolBytes+1, strings.Repeat("0", 64), overlaySeed)
 	if err == nil || !strings.Contains(err.Error(), "request may carry") {
 		t.Fatalf("oversized declaration: %v", err)
 	}
@@ -596,7 +596,7 @@ func TestOverlayUpClosesTheTarDescriptor(t *testing.T) {
 	go func() { _, _ = unix.Write(filePipe[1], []byte(spec)); unix.Close(filePipe[1]) }()
 	go func() { _, _ = unix.Write(tarPipe[1], body); unix.Close(tarPipe[1]) }()
 	tarFD := tarPipe[0]
-	err := overlayUp(context.Background(), cfg, filePipe[0], tarFD, int64(len(body)), strings.Repeat("0", 64))
+	err := overlayUp(context.Background(), cfg, filePipe[0], tarFD, int64(len(body)), strings.Repeat("0", 64), overlaySeed)
 	if err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("a wrong hash: %v, want the sha256 refusal", err)
 	}
@@ -728,6 +728,65 @@ func TestOverlaySeededFrom(t *testing.T) {
 	}
 }
 
+func TestOverlayUpPinsSnapshotThroughPublication(t *testing.T) {
+	ctx := context.Background()
+	cfg := overlayBaseTestConfig(t)
+	body, err := os.ReadFile(writeTar(t, []*tar.Header{{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 5}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"
+	pipe := func(body []byte) int {
+		t.Helper()
+		var fds [2]int
+		if err := unix.Pipe(fds[:]); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer unix.Close(fds[1])
+			_, _ = unix.Write(fds[1], body)
+		}()
+		return fds[0]
+	}
+	sum := sha256.Sum256(body)
+	store := &viewSweepFake{infos: map[string]snapshots.Info{}}
+	const key = "ov.1.dir-1"
+	check := func(want string) {
+		t.Helper()
+		maint, err := lockMaintenance(cfg, unix.LOCK_EX)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer maint.Close()
+		plan, err := planSweep(ctx, cfg, store, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plan.close()
+		if plan.keep[key] != want {
+			t.Fatalf("snapshot %q: sweep keep reason = %q, want %q (eligible: %v)", key, plan.keep[key], want, plan.order)
+		}
+	}
+	seed := func(_ context.Context, _ *Config, _ *project, name string, _ int, _ string) error {
+		if name != key {
+			t.Fatalf("seed %q, want %q", name, key)
+		}
+		// Model the committed snapshot after runBuild drops its own lease.
+		store.infos[name] = snapshots.Info{Name: name, Kind: snapshots.KindCommitted}
+		check("lease held")
+		return nil
+	}
+	if err := overlayUp(ctx, cfg, pipe([]byte(spec)), pipe(body), int64(len(body)), hex.EncodeToString(sum[:]), seed); err != nil {
+		t.Fatal(err)
+	}
+	check("root " + key)
+	if held, file, err := probeLease(leasePath(cfg, key)); err != nil || held {
+		t.Fatalf("publication did not release caller lease: held=%t err=%v", held, err)
+	} else if file != nil {
+		file.Close()
+	}
+}
+
 // TestOverlayUpFailsClosedOnAnUnreadableRecord: a record that will not parse is
 // not an absent base. Up refuses before it records anything, and the record it
 // could not read is still there, byte for byte.
@@ -759,7 +818,7 @@ func TestOverlayUpFailsClosedOnAnUnreadableRecord(t *testing.T) {
 	}
 	go func() { _, _ = unix.Write(filePipe[1], []byte(spec)); unix.Close(filePipe[1]) }()
 	go func() { _, _ = unix.Write(tarPipe[1], tarBody); unix.Close(tarPipe[1]) }()
-	err = overlayUp(context.Background(), cfg, filePipe[0], tarPipe[0], int64(len(tarBody)), hex.EncodeToString(sum[:]))
+	err = overlayUp(context.Background(), cfg, filePipe[0], tarPipe[0], int64(len(tarBody)), hex.EncodeToString(sum[:]), overlaySeed)
 	if err == nil || !strings.Contains(err.Error(), "read its record") {
 		t.Fatalf("up over an unreadable record: %v, want a refusal naming the record", err)
 	}

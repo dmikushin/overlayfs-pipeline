@@ -463,7 +463,7 @@ func dispatch(ctx context.Context, args []string) (err error) {
 			if tarFD < 0 {
 				return usageError{errors.New("up -kind overlay requires -tar-fd, -tar-bytes and -tar-sha256 (the client sends its tar)")}
 			}
-			return overlayUp(ctx, cfg, fileFD, tarFD, tarBytes, tarSHA)
+			return overlayUp(ctx, cfg, fileFD, tarFD, tarBytes, tarSHA, overlaySeed)
 		}
 		if kind != "" && kind != "git" {
 			return usageError{fmt.Errorf("up -kind %s: the kinds are git and overlay", kind)}

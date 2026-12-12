@@ -624,7 +624,7 @@ func overlaySeededFrom(cfg *Config, name string, n int, sha256Hex string) bool {
 // members are what a base takes, and make it a version - a no-op when the hash
 // is the current version's. Unlike a git up it names no repository and moves no
 // published line.
-func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int64, hash string) (err error) {
+func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int64, hash string, seed func(context.Context, *Config, *project, string, int, string) error) (err error) {
 	defer func() {
 		if tarFD >= 0 {
 			_ = unix.Close(tarFD)
@@ -710,6 +710,13 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 		return fmt.Errorf("project %s: overlay version number exhausted", p.name)
 	}
 	key := overlayVersionKey(p, n)
+	// runBuild releases its lease on return. Keep this version pinned until
+	// the durable registry names it as a sweep root.
+	pin, err := acquireLease(cfg, key, unix.LOCK_SH)
+	if err != nil {
+		return fmt.Errorf("pin overlay version %q until publication: %w", key, err)
+	}
+	defer pin.Close()
 	tar := overlayTarPath(cfg, p.name, n)
 	// The record (identity and kind) first, then the tar, then the seed, then
 	// the version: a version is recorded only when its source and its snapshot
@@ -728,7 +735,7 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	// A version is a snapshot of its own, so an update needs no parent: after a
 	// store loss it seeds from its tar alone, and the versions a folder still
 	// references come back through the restore (overlayReseed).
-	if err := overlaySeed(ctx, cfg, p, key, n, strings.ToLower(hash)); err != nil {
+	if err := seed(ctx, cfg, p, key, n, strings.ToLower(hash)); err != nil {
 		// This attempt's version goes and the record goes back to what it was:
 		// a failed update leaves the base as it found it.
 		_ = os.Remove(tar)
