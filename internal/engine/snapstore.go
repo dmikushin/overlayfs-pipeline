@@ -189,32 +189,63 @@ func lockBoot(root string, how int) (*os.File, error) {
 }
 
 // openMeta loads the document. It does not take the boot lock: the caller
-// holds it. A missing document is an empty store. A document this process
-// did not write is refused, not replaced: replacing it would reuse ids and
-// delete the directories checkMetadata exists to protect.
+// holds it. A missing or whitespace document beside snapshot directories is
+// refused, not replaced: an empty document makes Cleanup delete those
+// directories. A truly empty store (no snapshot directories) is initialized.
+// A document this process did not write is refused, not replaced.
 func openMeta(root string) (*store, error) {
-	if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
+	if err := lostMetadata(root); err != nil {
 		return nil, err
 	}
 	s := &store{root: root, options: overlayOptions()}
-	// A document exists before any snapshot directory is named, so a killed
-	// create leaves an orphan Cleanup can remove rather than a missing
-	// document checkMetadata must refuse. An existing document is not
-	// rewritten: every command opens the store, and a rewrite would fire
-	// writeAtomic's kill point on a command that did not mean to write.
 	path := filepath.Join(root, metaName)
 	b, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
 		return nil, fmt.Errorf("snapshot store: read %s: %w", path, err)
 	}
-	if len(bytesTrimSpace(b)) == 0 {
+	if missing || len(bytesTrimSpace(b)) == 0 {
+		// No snapshot directories (lostMetadata returned). Write the document
+		// before any snapshot directory is named, so a killed create leaves an
+		// orphan Cleanup can remove rather than a missing document.
+		if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
+			return nil, err
+		}
 		if err := s.saveMeta(&metaDoc{Version: metaVersion}); err != nil {
 			return nil, err
 		}
-	} else if _, err := s.load(); err != nil {
+		return s, nil
+	}
+	if _, err := s.load(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// lostMetadata is the check serveOn and every dial share. A missing or
+// whitespace metadata.db beside snapshot directories must not be opened:
+// writing an empty document and then Cleanup deletes the layers. A non-blank
+// file is not this check (a containerd metadata.db is refused by load).
+func lostMetadata(root string) error {
+	path := filepath.Join(root, metaName)
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("serve: inspect %s: %w", path, err)
+	}
+	if err == nil && len(bytesTrimSpace(b)) > 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
+	}
+	return fmt.Errorf("serve: %s is missing or empty but %s/snapshots holds %d directories; refusing to start, because an empty metadata store reuses their ids and its failure paths delete them. Restore metadata.db, or move the snapshot directories away yourself", path, root, len(entries))
 }
 
 // openStoreShared is what a command uses: the plugin has already answered a
@@ -296,12 +327,18 @@ func (s *store) load() (*metaDoc, error) {
 	path := filepath.Join(s.root, metaName)
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		if err := lostMetadata(s.root); err != nil {
+			return nil, err
+		}
 		return &metaDoc{Version: metaVersion}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("snapshot store: read %s: %w", path, err)
 	}
 	if len(bytesTrimSpace(b)) == 0 {
+		if err := lostMetadata(s.root); err != nil {
+			return nil, err
+		}
 		return &metaDoc{Version: metaVersion}, nil
 	}
 	var doc metaDoc

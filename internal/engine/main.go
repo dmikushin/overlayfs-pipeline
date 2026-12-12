@@ -706,22 +706,7 @@ func (b backend) Cleanup(ctx context.Context) error {
 // with the existing directory 1 and its failure path deletes that directory,
 // so one stray `rm` of metadata.db destroys published snapshots one by one.
 func checkMetadata(root string) error {
-	db := filepath.Join(root, "metadata.db")
-	info, err := os.Stat(db)
-	if err == nil && info.Size() > 0 {
-		return nil
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("serve: inspect %s: %w", db, err)
-	}
-	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
-	}
-	return fmt.Errorf("serve: %s is missing or empty but %s/snapshots holds %d directories; refusing to start, because an empty metadata store reuses their ids and its failure paths delete them. Restore metadata.db, or move the snapshot directories away yourself", db, root, len(entries))
+	return lostMetadata(root)
 }
 
 func serve(ctx context.Context, cfg *Config) error {

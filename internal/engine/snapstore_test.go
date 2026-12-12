@@ -136,3 +136,136 @@ func TestStoreOrphanIsCleanedAndNotReused(t *testing.T) {
 		t.Fatalf("orphan remains: %v", err)
 	}
 }
+
+// A committed snapshot whose document is missing or whitespace must not be
+// opened. openMeta used to write an empty document; the next Cleanup then
+// deleted the directory. checkMetadata refused only a missing or zero-length
+// file, and only on the daemon's serve path, so a dial rewrote it.
+func TestOpenMetaRefusesMissingOrWhitespaceDocumentBesideSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wipe func(t *testing.T, root string)
+	}{
+		{"missing", func(t *testing.T, root string) {
+			if err := os.Remove(filepath.Join(root, metaName)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"whitespace", func(t *testing.T, root string) {
+			if err := os.WriteFile(filepath.Join(root, metaName), []byte(" \n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			s, err := openMeta(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if _, err := s.Prepare(ctx, "active", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Commit(ctx, "kept", "active"); err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			layer := filepath.Join(root, "snapshots", "1", "fs")
+			if _, err := os.Stat(layer); err != nil {
+				t.Fatal(err)
+			}
+			tc.wipe(t, root)
+			before, err := os.ReadFile(filepath.Join(root, metaName))
+			missing := errors.Is(err, os.ErrNotExist)
+			if err != nil && !missing {
+				t.Fatal(err)
+			}
+			if _, err := openMeta(root); err == nil {
+				t.Fatal("openMeta replaced a lost document")
+			} else if !strings.Contains(err.Error(), "refusing to") {
+				t.Fatalf("openMeta: %v", err)
+			}
+			if err := checkMetadata(root); err == nil {
+				t.Fatal("checkMetadata allowed a lost document beside snapshot directories")
+			}
+			after, err := os.ReadFile(filepath.Join(root, metaName))
+			stillMissing := errors.Is(err, os.ErrNotExist)
+			if missing != stillMissing || string(before) != string(after) {
+				t.Fatalf("document changed: missing %v->%v %q -> %q", missing, stillMissing, before, after)
+			}
+			if _, err := os.Stat(layer); err != nil {
+				t.Fatalf("snapshot directory deleted: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenMetaStillInitsAFreshStoreAndRefusesBolt(t *testing.T) {
+	fresh := t.TempDir()
+	s, err := openMeta(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := os.Stat(filepath.Join(fresh, metaName)); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(fresh, "snapshots"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("fresh store has snapshot directories: %v", entries)
+	}
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "snapshots", "1", "fs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	bolt := []byte("not-a-json-document")
+	if err := os.WriteFile(filepath.Join(root, metaName), bolt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openMeta(root); err == nil || !strings.Contains(err.Error(), "refusing to replace") {
+		t.Fatalf("bbolt document: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, metaName))
+	if err != nil || string(got) != string(bolt) {
+		t.Fatalf("bbolt document rewritten: %q %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "snapshots", "1")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWholeBackendLossStillOpensAFreshStore(t *testing.T) {
+	d := t.TempDir()
+	cfg := &Config{Root: filepath.Join(d, "backend"), State: filepath.Join(d, "state"),
+		View: filepath.Join(d, "view"), Projects: filepath.Join(d, "projects")}
+	for _, dir := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeStoreID(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(cfg.Root); err != nil {
+		t.Fatal(err)
+	}
+	if err := recoverStore(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if readTrim(recordedIDPath(cfg)) == "" || readTrim(recordedIDPath(cfg)) != readTrim(storeIDPath(cfg)) {
+		t.Fatalf("store ids after loss: recorded=%q store=%q", readTrim(recordedIDPath(cfg)), readTrim(storeIDPath(cfg)))
+	}
+	s, err := openMeta(cfg.Root)
+	if err != nil {
+		t.Fatalf("fresh store after a whole-backend loss: %v", err)
+	}
+	s.Close()
+	if _, err := s.Prepare(context.Background(), "again", ""); err != nil {
+		t.Fatal(err)
+	}
+}
