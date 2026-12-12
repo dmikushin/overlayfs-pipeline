@@ -740,15 +740,11 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 		if base != "" {
 			return usageError{fmt.Errorf("folder: project %s is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of", name)}
 		}
-		gen, e := overlayCreateBase(ctx, cfg, sn, p, r, base)
+		gen, e := pinOverlayFolder(ctx, cfg, sn, r, base)
 		if e != nil {
 			return e
 		}
 		killPoint("folder-create-view")
-		r.Pending = &folderPending{Op: "prepare", Base: gen}
-		if e := saveFolder(cfg, r); e != nil {
-			return e
-		}
 		var report map[string]any
 		if e := folderJob(ctx, cfg, r, r.Pending, &report); e != nil {
 			return e
@@ -831,6 +827,32 @@ func folderCreate(ctx context.Context, cfg *Config, uid int, name, id, base stri
 	created = true
 	logger.Info("folder created", "folder", id, "project", name, "owner_uid", uid, "base", base, "generation", r.Generation, "lowers", len(r.Lowers))
 	return printFolder(cfg, r, asJSON)
+}
+
+// pinOverlayFolder orders generation selection and durable pin publication
+// against updates and reclamation, without holding the base through mounting.
+func pinOverlayFolder(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, r *folderRecord, base string) (string, error) {
+	lock, err := upLockWithin(cfg, r.Project, "pinning an overlay version", cfg.lockTimeout())
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	p, err := loadProject(cfg, r.Project)
+	if err != nil {
+		return "", err
+	}
+	if p.state.Kind != overlayKindName || p.state.Down || p.file.Path != r.PathInContainer {
+		return "", refusal{fmt.Errorf("folder %s: overlay base %s changed during create; retry", r.ID, r.Project)}
+	}
+	gen, err := overlayCreateBase(ctx, cfg, sn, p, r, base)
+	if err != nil {
+		return "", err
+	}
+	if err := saveCreateJournal(cfg, r); err != nil {
+		return "", err
+	}
+	r.Pending = &folderPending{Op: "prepare", Base: gen}
+	return gen, saveFolder(cfg, r)
 }
 
 // overlayCreateBase: what a folder of an OVERLAY base takes from its base at

@@ -100,6 +100,11 @@ func journalPoints() []journalPoint {
 	// lease is free.
 	add("verify-folder", envKill, []string{"publication.go:runBuild"}, "vfolder-prepared", "vfolder-ran", "vfolder-committed")
 	add("verify-folder", envKill, []string{"forkmount.go:mount"}, "vfolder-mounted")
+	// An overlay base's up (overlay_base.go overlayUp): record, tar, seed,
+	// version, in that order; a killed up leaves no version that names a
+	// missing tar or snapshot, and the rerun records the version (overlaySeed
+	// reuses a committed snapshot only when <N>.seeded proves its input).
+	add("overlay-up", envKill, []string{"overlay_base.go:overlayUp"}, "overlay-record", "overlay-tar", "overlay-seeded", "overlay-version")
 	return out
 }
 

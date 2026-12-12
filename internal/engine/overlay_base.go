@@ -34,10 +34,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -152,18 +154,235 @@ func (hw *hashWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// receiveOverlayTar streams FD into DST and refuses it unless it is exactly
-// DECLARED bytes long and hashes to SHA256 (the request's declaration, hex).
-// A truncated transfer is refused here, before anything is spooled into a
-// version: the red team's case reads as a clean EOF and would otherwise pass as
-// a complete tar. Nothing is committed by this function; the caller records the
-// version only after it returns nil.
-func receiveOverlayTar(cfg *Config, fd int, declared int64, sha256Hex string, dst *os.File) error {
+// Two maximum-sized transfers fit in the archive budget so an update can
+// coexist with its previous full archive. Independently bound the number of
+// archive directories and payload files, including interrupted staging files.
+const (
+	overlayArchiveByteLimit  = 2 * maxSpoolBytes
+	overlayArchiveEntryLimit = 4096
+)
+
+const (
+	overlayStagePrefix = ".overlay-stage-"
+	// A nonnumeric suffix keeps leased stages out of sweepAtomicTemps.
+	overlayStageSuffix = ".upload"
+)
+
+func isOverlayStage(name string) bool {
+	return strings.HasPrefix(name, overlayStagePrefix) && strings.HasSuffix(name, overlayStageSuffix)
+}
+
+func stageOverlayArchive(cfg *Config, declared, byteLimit int64, entryLimit int) (*os.File, error) {
+	lock, err := admitOverlayArchive(cfg, declared, byteLimit, entryLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	f, err := os.CreateTemp(cfg.Projects, overlayStagePrefix+"*"+overlayStageSuffix)
+	if err != nil {
+		return nil, err
+	}
+	// Keep a lease on this name until publication or cleanup. The logical
+	// size is the full reservation even while reception is incomplete.
+	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if err == nil {
+		err = f.Truncate(declared)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		f.Close()
+		return nil, fmt.Errorf("overlay create: reserve archive staging: %w", err)
+	}
+	return f, nil
+}
+
+// Called under the admission lock: no stage can appear without its flock.
+func reapOverlayStages(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !isOverlayStage(entry.Name()) || !entry.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			err = os.Remove(path)
+		} else if errors.Is(err, unix.EWOULDBLOCK) {
+			err = nil
+		}
+		unix.Close(fd)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("overlay: reclaim staging file %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func admitOverlayArchive(cfg *Config, declared, byteLimit int64, entryLimit int) (*os.File, error) {
+	lock, err := lockFile(cfg, "overlay-archives.lock", unix.LOCK_EX, cfg.lockTimeout(), "overlay archive admission")
+	if err != nil {
+		return nil, err
+	}
+	if err := reapOverlayStages(cfg.Projects); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	if err := checkOverlayArchiveBudget(cfg.Projects, declared, byteLimit, entryLimit); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+// Serialize the stage-to-base move with accounting, so a scan cannot miss a
+// file that moves between the two directories. This never waits on a base.
+func publishOverlayArchive(cfg *Config, name, stage, tar string) error {
+	lock, err := lockFile(cfg, "overlay-archives.lock", unix.LOCK_EX, cfg.lockTimeout(), "overlay archive publication")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := os.MkdirAll(overlayBaseDir(cfg, name), 0700); err != nil {
+		return err
+	}
+	return os.Rename(stage, tar)
+}
+
+func checkOverlayArchiveBudget(dir string, declared, byteLimit int64, entryLimit int) error {
+	byteRefusal := refusal{fmt.Errorf("overlay create: the declared %d bytes exceed the remaining overlay archive byte budget under %s (limit %d bytes)", declared, dir, byteLimit)}
+	entryRefusal := refusal{fmt.Errorf("overlay create: the overlay archive entry budget under %s is exhausted (limit %d directories and payload files)", dir, entryLimit)}
+	if declared <= 0 || declared > byteLimit {
+		return byteRefusal
+	}
+	remaining := byteLimit - declared
+	// Reserve a base directory and a staged payload (renamed in place when
+	// published). Charge both even for an update or a same-input retry.
+	entriesLeft := entryLimit - 2
+	if entriesLeft < 0 {
+		return entryRefusal
+	}
+	bases, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("overlay create: scan archive storage %s: %w", dir, err)
+	}
+	defer bases.Close()
+	for {
+		batch, readErr := bases.ReadDir(128)
+		if readErr != nil && readErr != io.EOF {
+			return fmt.Errorf("overlay create: read archive storage %s: %w", dir, readErr)
+		}
+		for _, base := range batch {
+			if isOverlayStage(base.Name()) {
+				info, err := base.Info()
+				if errors.Is(err, os.ErrNotExist) {
+					continue // an uploader finished cleaning up its stage
+				}
+				if err != nil {
+					return err
+				}
+				if !info.Mode().IsRegular() {
+					return fmt.Errorf("overlay create: staging entry %s is not a regular file", base.Name())
+				}
+				if info.Size() > remaining {
+					return byteRefusal
+				}
+				remaining -= info.Size()
+				entriesLeft -= 2 // stage plus its reserved base directory
+				if entriesLeft < 0 {
+					return entryRefusal
+				}
+				continue
+			}
+			name, ok := strings.CutSuffix(base.Name(), ".overlay")
+			if !ok || !projectName.MatchString(name) {
+				continue
+			}
+			path := filepath.Join(dir, base.Name())
+			if !base.IsDir() {
+				return fmt.Errorf("overlay create: archive storage %s is not a directory", path)
+			}
+			entriesLeft--
+			if entriesLeft < 0 {
+				return entryRefusal
+			}
+			if err := func() error {
+				files, err := os.Open(path)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil // a concurrent purge only removes capacity
+				}
+				if err != nil {
+					return fmt.Errorf("overlay create: scan archive directory %s: %w", path, err)
+				}
+				defer files.Close()
+				for {
+					batch, readErr := files.ReadDir(128)
+					if readErr != nil && readErr != io.EOF {
+						return fmt.Errorf("overlay create: read archive directory %s: %w", path, readErr)
+					}
+					for _, file := range batch {
+						if !strings.HasSuffix(file.Name(), ".tar") && !strings.HasPrefix(file.Name(), ".incoming-") {
+							continue
+						}
+						info, err := file.Info()
+						if errors.Is(err, os.ErrNotExist) {
+							continue // concurrent removal can only decrease usage
+						}
+						if err != nil {
+							return fmt.Errorf("overlay create: account for archive %s/%s: %w", path, file.Name(), err)
+						}
+						if !info.Mode().IsRegular() {
+							return fmt.Errorf("overlay create: archive %s/%s is not a regular file", path, file.Name())
+						}
+						if info.Size() > remaining {
+							return byteRefusal
+						}
+						remaining -= info.Size()
+						entriesLeft--
+						if entriesLeft < 0 {
+							return entryRefusal
+						}
+					}
+					if readErr == io.EOF {
+						return nil
+					}
+				}
+			}(); err != nil {
+				return err
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+	}
+}
+
+// validateOverlayDeclaration rejects invalid transfers before taking archive capacity.
+func validateOverlayDeclaration(declared int64, sha256Hex string) error {
 	if declared <= 0 || len(sha256Hex) != 2*sha256.Size {
 		return usageError{errors.New("overlay create: the request must declare the tar's byte count and its sha256")}
 	}
 	if declared > maxSpoolBytes {
 		return usageError{fmt.Errorf("overlay create: the tar declares %d bytes, more than the %d a request may carry", declared, int64(maxSpoolBytes))}
+	}
+	if _, err := hex.DecodeString(sha256Hex); err != nil {
+		return usageError{errors.New("overlay create: the tar's sha256 must be hexadecimal")}
+	}
+	return nil
+}
+
+func receiveOverlayTar(cfg *Config, fd int, declared int64, sha256Hex string, dst *os.File) error {
+	if err := validateOverlayDeclaration(declared, sha256Hex); err != nil {
+		return err
 	}
 	idle := time.Duration(cfg.RequestTimeoutSeconds) * time.Second
 	hw := &hashWriter{h: sha256.New(), w: dst}
@@ -223,7 +442,17 @@ func (overlayBase) Roots(ctx context.Context, p *project, records map[string]sna
 	}
 	referenced, err := overlayPinned(p.cfg, p.name)
 	if err != nil {
-		return nil, err
+		// A corrupted folder record may not identify its base. Keep this
+		// overlay's snapshots without blocking sweep of unrelated kinds.
+		logger.Warn("overlay sweep: keeping snapshots because folder pins could not be read", "project", p.name, "error", err)
+		var roots []string
+		prefix := p.name + "."
+		for key, info := range records {
+			if info.Kind == snapshots.KindCommitted && strings.HasPrefix(strings.TrimPrefix(key, "flat-"), prefix) {
+				roots = append(roots, key)
+			}
+		}
+		return roots, nil
 	}
 	// A version the store no longer has is no root: planSweep refuses a missing
 	// root rather than letting the sweep proceed on an empty one, and after a
@@ -323,7 +552,10 @@ func nextOverlayVersion(v *overlayVersions, hash string) (n int, noop bool) {
 	if cur := v.current(); cur != nil && strings.EqualFold(cur.SHA256, hash) {
 		return cur.N, true
 	}
-	return len(v.Versions) + 1, false
+	if cur := v.current(); cur != nil {
+		return cur.N + 1, false
+	}
+	return 1, false
 }
 
 // overlaySeed commits the snapshot KEY from version N's tar through run -commit
@@ -393,6 +625,11 @@ func overlaySeededFrom(cfg *Config, name string, n int, sha256Hex string) bool {
 // is the current version's. Unlike a git up it names no repository and moves no
 // published line.
 func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int64, hash string) (err error) {
+	defer func() {
+		if tarFD >= 0 {
+			_ = unix.Close(tarFD)
+		}
+	}()
 	if _, err := projectsDir(cfg); err != nil {
 		return err
 	}
@@ -409,38 +646,35 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	if err != nil {
 		return err
 	}
-	if err := preparePath(spec.Path); err != nil {
+	if err := validateOverlayDeclaration(declared, hash); err != nil {
 		return err
 	}
-	p := &project{name: spec.Project, cfg: cfg, file: spec}
-	// The tar is received before the project is locked: the client's stream can
-	// be slow, and nothing of it is recorded until both checks pass.
-	if err := os.MkdirAll(overlayBaseDir(cfg, spec.Project), 0700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(overlayBaseDir(cfg, spec.Project), ".incoming-")
+	// A slow upload must not hold the base lock (0f06683). Stage and reserve
+	// capacity outside the base directory so down/purge can run meanwhile.
+	tmp, err := stageOverlayArchive(cfg, declared, overlayArchiveByteLimit, overlayArchiveEntryLimit)
 	if err != nil {
 		return err
 	}
+	defer tmp.Close()
 	defer os.Remove(tmp.Name())
 	err = receiveOverlayTar(cfg, tarFD, declared, hash, tmp)
-	// The request's tar descriptor is this process's once it is read to its end.
-	unix.Close(tarFD)
+	_ = unix.Close(tarFD)
+	tarFD = -1
 	if err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
 		return err
 	}
 	if err := validateOverlayTar(tmp.Name()); err != nil {
 		return err
 	}
-	lock, err := upLock(cfg, spec.Project, "bringing up")
+	lock, err := upLockWithin(cfg, spec.Project, "bringing up", cfg.lockTimeout())
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	if err := runPurge(cfg, spec.Project); err != nil {
+		return err
+	}
+	p := &project{name: spec.Project, cfg: cfg, file: spec}
 	state, err := stateLock(cfg, spec.Project, unix.LOCK_EX)
 	if err != nil {
 		return err
@@ -459,7 +693,8 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	if err != nil {
 		return err
 	}
-	if n, noop := nextOverlayVersion(v, hash); noop {
+	n, noop := nextOverlayVersion(v, hash)
+	if noop {
 		fmt.Fprintf(clientStdout, "project %s is up to date (version %d, sha256 %s)\n", p.name, n, hash)
 		return nil
 	}
@@ -471,17 +706,22 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 		owner = uid
 	}
 	p.state = projectState{File: string(data), Epoch: epoch, Down: false, Owner: owner, Kind: overlayKindName}
-	n := len(v.Versions) + 1
+	if n <= 0 {
+		return fmt.Errorf("project %s: overlay version number exhausted", p.name)
+	}
 	key := overlayVersionKey(p, n)
 	tar := overlayTarPath(cfg, p.name, n)
 	// The record (identity and kind) first, then the tar, then the seed, then
 	// the version: a version is recorded only when its source and its snapshot
 	// are both there.
+	if err := preparePath(spec.Path); err != nil {
+		return err
+	}
 	if err := p.saveState(); err != nil {
 		return err
 	}
 	killPoint("overlay-record")
-	if err := os.Rename(tmp.Name(), tar); err != nil {
+	if err := publishOverlayArchive(cfg, p.name, tmp.Name(), tar); err != nil {
 		return err
 	}
 	killPoint("overlay-tar")
@@ -513,22 +753,167 @@ func overlayUp(ctx context.Context, cfg *Config, fileFD, tarFD int, declared int
 	return nil
 }
 
+// reclaimOverlayArchives runs after sweep releases maintenance, so the up lock
+// cannot deadlock with a seed or folder create taking shared maintenance.
+func reclaimOverlayArchives(ctx context.Context, cfg *Config, sn snapshots.Snapshotter) error {
+	if cfg.Projects == "" {
+		return nil
+	}
+	projects, _, err := loadProjectsForPass(cfg, "overlay archive reclamation")
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, p := range projects {
+		if p.state.Kind != overlayKindName {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lock, err := upLock(cfg, p.name, "reclaiming overlay archives")
+		if err != nil {
+			var busy refusal
+			if errors.As(err, &busy) {
+				continue
+			}
+			failures = append(failures, err)
+			continue
+		}
+		err = reclaimOverlayBase(ctx, cfg, sn, p.name)
+		lock.Close()
+		if err != nil {
+			failures = append(failures, fmt.Errorf("project %s: reclaim overlay archives: %w", p.name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// Caller holds the base's up lock, shared with import, restore, purge and
+// overlay folder generation selection. Retire the registry entry before its
+// files; the orphan scan can finish an interrupted unlink on the next pass.
+func reclaimOverlayBase(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, name string) error {
+	p, err := loadProject(cfg, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || p.state.Kind != overlayKindName {
+		return err
+	}
+	pins, err := overlayPinned(cfg, name)
+	if err != nil {
+		return err
+	}
+	v, err := loadOverlayVersions(cfg, name)
+	if err != nil {
+		return err
+	}
+	cur := v.current()
+	retained := make(map[int]bool, len(v.Versions))
+	kept := make([]overlayVersion, 0, len(v.Versions))
+	last := 0
+	for _, ver := range v.Versions {
+		if ver.N <= last || ver.Key != overlayVersionKey(p, ver.N) {
+			return fmt.Errorf("project %s: invalid overlay version %d", name, ver.N)
+		}
+		last = ver.N
+		if ver.N != cur.N && !pins[ver.Key] {
+			_, err := sn.Stat(ctx, ver.Key)
+			if errdefs.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		kept = append(kept, ver)
+	}
+	if len(kept) != len(v.Versions) {
+		if err := saveOverlayVersions(cfg, name, &overlayVersions{Versions: kept}); err != nil {
+			return err
+		}
+	}
+	clear(retained)
+	for _, ver := range kept {
+		retained[ver.N] = true
+	}
+	dir := overlayBaseDir(cfg, name)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// Uploads now stage in Projects, never in this directory. A stage
+		// left by an older process is not a recovery input.
+		if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), ".incoming-") {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		stem, ok := strings.CutSuffix(entry.Name(), ".tar")
+		if !ok {
+			stem, ok = strings.CutSuffix(entry.Name(), ".seeded")
+		}
+		n, parseErr := strconv.Atoi(stem)
+		if !ok || parseErr != nil || n <= 0 || strconv.Itoa(n) != stem || retained[n] || !entry.Type().IsRegular() {
+			continue
+		}
+		key := overlayVersionKey(p, n)
+		if pins[key] {
+			continue
+		}
+		_, err := sn.Stat(ctx, key)
+		if err == nil {
+			continue
+		}
+		if !errdefs.IsNotFound(err) {
+			return err
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // overlayPinned is the versions a folder of the base references: a folder's
 // record names the version it was created on, opaque to its kind, and that
 // version - and its tar - stay while the folder lives.
 func overlayPinned(cfg *Config, name string) (map[string]bool, error) {
 	referenced := map[string]bool{}
-	for _, id := range projectFolders(cfg, name) {
-		// projectFolders names a create journal "ID (being created)"; the id
-		// is the first field, and its folder is a reference too.
-		r, err := loadFolder(cfg, strings.Fields(id)[0])
-		if err != nil || r == nil {
+	dir := cfg.folderStateDir()
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return referenced, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		switch filepath.Ext(entry.Name()) {
+		case ".json", ".create", ".remove":
+		default:
 			continue
 		}
-		if r.Project != name || r.Kind != overlayKindName || r.Generation == "" {
-			continue
+		path := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a release or recovery removed the record
 		}
-		referenced[r.Generation] = true
+		if err != nil {
+			return nil, fmt.Errorf("overlay: read folder pin %s: %w", path, err)
+		}
+		var r folderRecord
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, fmt.Errorf("overlay: parse folder pin %s: %w", path, err)
+		}
+		if r.Project == name && r.Kind == overlayKindName && r.Generation != "" {
+			referenced[r.Generation] = true
+		}
 	}
 	return referenced, nil
 }
@@ -543,23 +928,27 @@ func overlayPinned(cfg *Config, name string) (map[string]bool, error) {
 // snapshot that survived alone, so a partial loss only costs the versions that
 // went.
 func overlayReseed(ctx context.Context, cfg *Config, p *project) error {
+	return overlayReseedWith(ctx, cfg, p, overlaySeed)
+}
+
+func overlayReseedWith(ctx context.Context, cfg *Config, p *project, seed func(context.Context, *Config, *project, string, int, string) error) error {
 	v, err := loadOverlayVersions(cfg, p.name)
 	if err != nil {
 		return err
 	}
-	pinned, err := overlayPinned(cfg, p.name)
-	if err != nil {
-		return err
+	pinned, pinErr := overlayPinned(cfg, p.name)
+	if pinErr != nil {
+		logger.Warn("overlay recovery: restoring all registered versions because folder pins could not be read", "project", p.name, "error", pinErr)
 	}
 	cur := v.current()
 	for _, ver := range v.Versions {
-		if !pinned[ver.Key] && (cur == nil || ver.Key != cur.Key) {
+		if pinErr == nil && !pinned[ver.Key] && (cur == nil || ver.Key != cur.Key) {
 			continue
 		}
 		if _, err := os.Stat(overlayTarPath(cfg, p.name, ver.N)); err != nil {
 			return fmt.Errorf("project %s: re-seed version %d: its tar %s: %w", p.name, ver.N, overlayTarPath(cfg, p.name, ver.N), err)
 		}
-		if err := overlaySeed(ctx, cfg, p, ver.Key, ver.N, ver.SHA256); err != nil {
+		if err := seed(ctx, cfg, p, ver.Key, ver.N, ver.SHA256); err != nil {
 			return err
 		}
 	}

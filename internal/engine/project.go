@@ -1023,7 +1023,11 @@ func upActivity(cfg *Config, name string) string {
 }
 
 func upLock(cfg *Config, name, what string) (*heldUpLock, error) {
-	file, err := lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, 0, "project "+name)
+	return upLockWithin(cfg, name, what, 0)
+}
+
+func upLockWithin(cfg *Config, name, what string, wait time.Duration) (*heldUpLock, error) {
+	file, err := lockFile(cfg, "project-"+name+".up.lock", unix.LOCK_EX, wait, "project "+name)
 	if err != nil {
 		var held struct {
 			What  string `json:"what"`

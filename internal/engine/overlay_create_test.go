@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -78,6 +79,34 @@ func TestFolderCreateOnAnOverlayBaseTakesItsCurrentVersion(t *testing.T) {
 	if bk.Kind() != overlayKindName {
 		t.Fatalf("the base's kind is %q, want overlay", bk.Kind())
 	}
+	t.Run("concurrent pins", func(t *testing.T) {
+		// The fixture uses the same pin publication as folderCreate, without
+		// the service user manager needed by its later mount job.
+		cfg.LockTimeoutSeconds = 5
+		const workers = 8
+		start := make(chan struct{})
+		for i := range workers {
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				<-start
+				id := fmt.Sprintf("concurrent-%d", i)
+				r := &folderRecord{ID: id, Project: "ov", Kind: overlayKindName, View: "folder-" + id + "-1", PathInContainer: proj}
+				gen, err := pinOverlayFolder(ctx, cfg, sn, r, "")
+				if err != nil || gen != "ov.1.dir-1" {
+					t.Fatalf("pin overlay version: %q, %v", gen, err)
+				}
+				data, err := os.ReadFile(folderCreatePath(cfg, id))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var journal folderRecord
+				if err := json.Unmarshal(data, &journal); err != nil || journal.Generation != gen {
+					t.Fatalf("durable pin: %q, %v", journal.Generation, err)
+				}
+			})
+		}
+		close(start)
+	})
 	r := &folderRecord{ID: "f1", Project: "ov", Kind: (overlayFolder{}).Kind(), Store: filepath.Join(cfg.Root, "folders", "f1"),
 		Views: 1, View: "folder-f1-1", Parent: filepath.Join(cfg.foldersDir(), "f1")}
 	gen, err := overlayCreateBase(ctx, cfg, sn, p, r, "")

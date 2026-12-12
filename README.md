@@ -61,7 +61,14 @@ An *overlay* base is any directory rather than a Git checkout: `workspace overla
 overlay rm NAME` removes one, refusing while a container attaches it. A container attaches it with `overlays:`
 in place of or beside `gits:`, the same way and with the same private writes. A folder is pinned to the base's
 version at `up` (`NAME.<epoch>.dir-<N>`), and that upper is volatile until #116: a store loss takes the changes
-made in the folder, so commit or copy what matters outside it.
+made in the folder, so copy what matters outside it.
+
+Overlay archives share a service-wide budget of 32 GiB of logical tar bytes and 4096 slots for base
+archive directories and tar files. Each upload reserves its full declared length and two slots until
+publication or cleanup, even if the import later proves to be a no-op. These are archive-store limits,
+not limits on the unpacked snapshot backend. Admission reclaims abandoned staging files; `sweep -apply`
+reclaims obsolete archives and seed markers once their snapshots are gone, keeping the current version
+and every version a folder still references. A slow upload does not hold a base lock.
 
 Edits inside a container stay in its own layer; two containers on one base never see each other's writes.
 `git status`, `git add` and `git commit` work at the target of a `git` attachment, with the repository's own

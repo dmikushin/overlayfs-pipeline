@@ -1681,6 +1681,14 @@ def overlay(e):
     check("overlay_pinned_version_content_after_loss",
           version_manifest("ov.1.dir-1") == want1,
           "want=%r got=%r" % (want1[-600:], version_manifest("ov.1.dir-1")[-900:]))
+    restored2 = version_manifest("ov.1.dir-2")
+    check("overlay_current_version_content_after_loss", restored2 == want2,
+          "want=%r got=%r" % (want2[-600:], restored2[-900:]))
+    archive_dir = os.path.join(e.svc, "projects", "ov.overlay")
+    retained = e.as_svc("ls", "-1", archive_dir).stdout.splitlines()
+    check("overlay_sweep_retains_pinned_archive_before_release",
+          {"1.tar", "1.seeded", "2.tar", "2.seeded"} <= set(retained),
+          "archive files=%s" % sorted(retained))
     folders_now = e.bs("folder", "ls", "--json", check_rc=False)
     try:
         f1 = next((f for f in (json.loads(folders_now.stdout).get("folders") or []) if f.get("id") == fid), {})
@@ -1700,6 +1708,12 @@ def overlay(e):
           and want3 == version_manifest("ov.1.dir-3"),
           "rc=%d out=%r err=%r" % (r.returncode, r.stdout[-300:], r.stderr[-700:]))
 
+    sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
+    retained = set(e.as_svc("ls", "-1", archive_dir).stdout.splitlines())
+    check("overlay_sweep_keeps_superseded_pinned_archive", sw.returncode == 0 and
+          {"1.tar", "1.seeded", "3.tar", "3.seeded"} <= retained and
+          not ({"2.tar", "2.seeded"} & retained), "archive files=%s" % sorted(retained))
+
     # Released, the pin is gone: the versions it protected become collectable while the current one
     # stays. That is the reclaim the pin was holding back.
     released = e.bs("folder", "release", fid, check_rc=False)
@@ -1716,14 +1730,16 @@ def overlay(e):
     plan = e.as_svc(e.service_bs, "sweep", "-config", e.config, check_rc=False)
     check("overlay_sweep_offers_the_released_versions",
           released.returncode == 0 and fid not in gone and plan.returncode == 0
-          and "eligible=2" in plan.stdout and "kept=2" in plan.stdout,
+          and "eligible=1" in plan.stdout and "kept=2" in plan.stdout,
           "release rc=%d out=%r err=%r folders=%s plan=%r" % (released.returncode, released.stdout[-300:],
                                                             released.stderr[-600:], gone, plan.stdout[-300:]))
     sw = e.as_svc(e.service_bs, "sweep", "-config", e.config, "-apply", check_rc=False)
     left = snapshots()
+    remaining = set(e.as_svc("ls", "-1", archive_dir).stdout.splitlines())
     check("overlay_sweep_reclaims_the_released_pin",
-          sw.returncode == 0 and "ov.1.dir-1" not in left and "ov.1.dir-3" in left,
-          "rc=%d left=%s err=%r" % (sw.returncode, sorted(left), sw.stderr[-400:]))
+          sw.returncode == 0 and "ov.1.dir-1" not in left and "ov.1.dir-3" in left
+          and not ({"1.tar", "1.seeded"} & remaining) and {"3.tar", "3.seeded"} <= remaining,
+          "rc=%d left=%s archives=%s err=%r" % (sw.returncode, sorted(left), sorted(remaining), sw.stderr[-400:]))
 
     # A retry reuses a snapshot only when it is proven to be the same input: a seed killed after its
     # commit (overlay-seeded), then a different tar for the same version number, must leave the

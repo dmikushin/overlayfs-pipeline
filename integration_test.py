@@ -2205,6 +2205,7 @@ KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
                 'folder-create': 'folder_create_kill_points',
                 'verify-folder': 's4_verify_kill_points',
                 'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points',
+                'overlay-up': 'overlay_up_kill_points',
                 # The one point left of daemon-pins after b123e73 deleted collectPins: receiveModules'
                 # update-ref of a submodule's mirror (R4 store points, as the family was when it was written).
                 'daemon-pins': 'review_r4_store_kill_points'}
@@ -2869,6 +2870,19 @@ def folder_restore_kill_points(tmp):
     points = folder_kill_driver(tmp, 'folder-restore', kill_points('folder-restore'), 'folder_acceptance.py', 'restorekill', 'kill_restore_',
                                 '/dev/shm/slice-folder/acc-it-restore-%d' % os.getpid())
     print(f'PASS: folder restore killed at {len(points)} points, each finished by the next daemon start', flush=True)
+
+
+@scenario
+@via_identical
+def overlay_up_kill_points(tmp):
+    """R4 for an overlay base's up (O3): an up SIGKILLed at each exported point of family overlay-up fails, and its
+    rerun succeeds with the base exactly one version richer. Runs tests/folder_acceptance.py --only overlay, whose
+    checks overlay_kill_<point without overlay-> are the kills (it runs the rest of the overlay acceptance too)."""
+    points = kill_points('overlay-up')
+    assert all(p.startswith('overlay-') for p in points), points
+    folder_kill_driver(tmp, 'overlay-up', [p[len('overlay-'):] for p in points], 'folder_acceptance.py', 'overlay',
+                       'overlay_kill_', '/dev/shm/slice-folder/acc-it-overlay-%d' % os.getpid())
+    print(f'PASS: overlay up killed at {len(points)} points, each rerun records one version', flush=True)
 
 
 @scenario

@@ -10,12 +10,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,6 +35,303 @@ func overlayBaseTestConfig(t *testing.T) *Config {
 		}
 	}
 	return cfg
+}
+
+func TestOverlayArchiveAdmission(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	dir := overlayBaseDir(cfg, "old")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"1.tar": "abc", ".incoming-orphan": "de", "1.seeded": "marker"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkOverlayArchiveBudget(cfg.Projects, 2, 7, 5); err != nil {
+		t.Fatalf("exact byte and entry boundary: %v", err)
+	}
+	if err := checkOverlayArchiveBudget(cfg.Projects, 3, 7, 6); err == nil || !strings.Contains(err.Error(), "byte budget") {
+		t.Fatalf("excess bytes: %v", err)
+	}
+	if err := checkOverlayArchiveBudget(cfg.Projects, 2, 7, 4); err == nil || !strings.Contains(err.Error(), "entry budget") {
+		t.Fatalf("excess entries: %v", err)
+	}
+	lock, err := admitOverlayArchive(cfg, 2, 7, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if second, err := admitOverlayArchive(cfg, 2, 7, 6); err == nil {
+		second.Close()
+		t.Fatal("second admission acquired the archive lock")
+	}
+	lock.Close()
+	if bad, err := admitOverlayArchive(cfg, 3, 7, 6); err == nil {
+		bad.Close()
+		t.Fatal("admission over budget succeeded")
+	}
+	retry, err := admitOverlayArchive(cfg, 2, 7, 6)
+	if err != nil {
+		t.Fatalf("refusal leaked the archive lock: %v", err)
+	}
+	retry.Close()
+}
+
+func TestOverlayStageSurvivesAtomicTempSweep(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	stage, err := stageOverlayArchive(cfg, 3, 3, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+	old := time.Now().Add(-2 * atomicTempAge)
+	ordinary, err := os.CreateTemp(cfg.Projects, ".ordinary-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary.Close()
+	for _, path := range []string{stage.Name(), ordinary.Name()} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweepAtomicTemps(cfg)
+	if _, err := os.Stat(ordinary.Name()); !os.IsNotExist(err) {
+		t.Fatalf("ordinary temporary survived: %v", err)
+	}
+	if _, err := os.Stat(stage.Name()); err != nil {
+		t.Fatalf("atomic temp sweep removed the active upload: %v", err)
+	}
+}
+
+func TestOverlayConcurrentArchiveAdmission(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	cfg.LockTimeoutSeconds = 5
+	const workers = 32
+	start := make(chan struct{})
+	t.Run("uploads", func(t *testing.T) {
+		for range workers {
+			t.Run("stage", func(t *testing.T) {
+				t.Parallel()
+				<-start
+				stage, err := stageOverlayArchive(cfg, 1, workers, 2*workers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					os.Remove(stage.Name())
+					stage.Close()
+				})
+			})
+		}
+		close(start)
+	})
+}
+
+func TestOverlayStagesReclaimInterruptedReservations(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	first, err := stageOverlayArchive(cfg, 3, 6, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	// An upload in progress must not hold a base lock needed by down or restore.
+	baseLock, err := upLock(cfg, "ov", "testing independent base operations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseLock.Close()
+	// The first upload has not written anything. Its reservation must count,
+	// but its open lease must not block staging a second upload.
+	second, err := stageOverlayArchive(cfg, 3, 6, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if f, err := stageOverlayArchive(cfg, 1, 6, 6); err == nil {
+		f.Close()
+		t.Fatal("active reservations did not count against the byte limit")
+	}
+	if _, err := os.Stat(first.Name()); err != nil {
+		t.Fatalf("active upload was removed: %v", err)
+	}
+	if err := first.Close(); err != nil { // process death drops the lease, not the file
+		t.Fatal(err)
+	}
+	third, err := stageOverlayArchive(cfg, 3, 6, 4)
+	if err != nil {
+		t.Fatalf("abandoned reservation still charges admission: %v", err)
+	}
+	defer third.Close()
+	if _, err := os.Stat(first.Name()); !os.IsNotExist(err) {
+		t.Fatalf("abandoned stage remains: %v", err)
+	}
+}
+
+type overlayArchiveTestStore struct{ snapshots.Snapshotter }
+
+func (overlayArchiveTestStore) Stat(context.Context, string) (snapshots.Info, error) {
+	return snapshots.Info{}, errdefs.ErrNotFound
+}
+
+func TestOverlayReclaimsUnpinnedArchiveCapacity(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	base := &project{name: "ov", cfg: cfg, file: &projectFile{Project: "ov"}}
+	base.state = projectState{Epoch: 1, Kind: overlayKindName, File: "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"}
+	if err := base.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	v := &overlayVersions{}
+	for n := 1; n <= 3; n++ {
+		v.Versions = append(v.Versions, overlayVersion{N: n, Key: overlayVersionKey(base, n)})
+	}
+	if err := saveOverlayVersions(cfg, base.name, v); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 4; n++ {
+		if err := os.WriteFile(overlayTarPath(cfg, base.name, n), []byte("abc"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(overlaySeededPath(cfg, base.name, n), []byte("marker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := saveFolder(cfg, &folderRecord{ID: "f", Project: base.name, Kind: overlayKindName, Generation: v.Versions[0].Key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOverlayArchiveBudget(cfg.Projects, 3, 9, 20); err == nil {
+		t.Fatal("test fixture unexpectedly fits the byte budget before reclamation")
+	}
+	lock, err := upLock(cfg, base.name, "test archive reclamation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	for range 2 {
+		if err := reclaimOverlayBase(context.Background(), cfg, overlayArchiveTestStore{}, base.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []int{1, 3} {
+		if _, err := os.Stat(overlayTarPath(cfg, base.name, n)); err != nil {
+			t.Errorf("current or pinned version %d lost its tar: %v", n, err)
+		}
+	}
+	for _, n := range []int{2, 4} {
+		for _, path := range []string{overlayTarPath(cfg, base.name, n), overlaySeededPath(cfg, base.name, n)} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("obsolete or unpublished archive remains at %s: %v", path, err)
+			}
+		}
+	}
+	if err := checkOverlayArchiveBudget(cfg.Projects, 3, 9, 20); err != nil {
+		t.Fatalf("capacity was not reclaimed: %v", err)
+	}
+	v, err = loadOverlayVersions(cfg, base.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Versions) != 2 || v.Versions[0].N != 1 || v.Versions[1].N != 3 {
+		t.Fatalf("registry did not retain exactly the pinned and current versions: %+v", v.Versions)
+	}
+	if n, _ := nextOverlayVersion(v, "new input"); n != 4 {
+		t.Fatalf("next version = %d after pruning; want 4", n)
+	}
+}
+
+func TestOverlayReseedWithUnreadablePins(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	p := &project{name: "ov", cfg: cfg, file: &projectFile{Project: "ov"}, state: projectState{Epoch: 1, Kind: overlayKindName, File: "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"}}
+	if err := p.saveState(); err != nil {
+		t.Fatal(err)
+	}
+	v := &overlayVersions{Versions: []overlayVersion{{N: 1, Key: overlayVersionKey(p, 1)}, {N: 2, Key: overlayVersionKey(p, 2)}}}
+	if err := saveOverlayVersions(cfg, p.name, v); err != nil {
+		t.Fatal(err)
+	}
+	for _, ver := range v.Versions {
+		fixture := writeTar(t, []*tar.Header{{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 5}})
+		body, err := os.ReadFile(fixture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(overlayTarPath(cfg, p.name, ver.N), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(cfg.folderStateDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.folderStateDir(), "other.json"), []byte("{\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var restored []string
+	seed := func(_ context.Context, _ *Config, _ *project, key string, n int, _ string) error {
+		if err := validateOverlayTar(overlayTarPath(cfg, p.name, n)); err != nil {
+			return err
+		}
+		restored = append(restored, key)
+		return nil
+	}
+	ctx := context.Background()
+	if err := overlayReseedWith(ctx, cfg, p, seed); err != nil {
+		t.Fatalf("unreadable pins blocked base recovery: %v", err)
+	}
+	if len(restored) != 2 || restored[0] != v.Versions[0].Key || restored[1] != v.Versions[1].Key {
+		t.Fatalf("recovered %v, want both registered versions", restored)
+	}
+	lock, err := upLock(cfg, p.name, "test archive reclamation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := reclaimOverlayBase(ctx, cfg, overlayArchiveTestStore{}, p.name); err == nil {
+		t.Fatal("reclamation accepted unreadable pins")
+	}
+	for _, ver := range v.Versions {
+		if _, err := os.Stat(overlayTarPath(cfg, p.name, ver.N)); err != nil {
+			t.Fatalf("reclamation lost recovery source %d: %v", ver.N, err)
+		}
+	}
+	if err := os.Remove(overlayTarPath(cfg, p.name, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := overlayReseedWith(ctx, cfg, p, seed); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing recovery source must be an error: %v", err)
+	}
+	if err := os.WriteFile(overlayVersionsPath(cfg, p.name), []byte("{\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := overlayReseedWith(ctx, cfg, p, seed); err == nil || !strings.Contains(err.Error(), "versions.json") {
+		t.Fatalf("corrupt registry must be an error: %v", err)
+	}
+}
+
+func TestOverlayAdmissionRefusesBeforeCreatingPaths(t *testing.T) {
+	cfg := overlayBaseTestConfig(t)
+	path := filepath.Join(cfg.ProjectPaths[0], "ov")
+	var spec, body [2]int
+	if err := unix.Pipe(spec[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Pipe(body[:]); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(body[1])
+	if _, err := unix.Write(spec[1], []byte("version: 1\nproject: ov\npath: "+path+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	unix.Close(spec[1])
+	err := overlayUp(context.Background(), cfg, spec[0], body[0], maxSpoolBytes+1, strings.Repeat("0", 64))
+	if err == nil || !strings.Contains(err.Error(), "request may carry") {
+		t.Fatalf("oversized declaration: %v", err)
+	}
+	for _, dir := range []string{path, overlayBaseDir(cfg, "ov")} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("refused request created %s: %v", dir, err)
+		}
+	}
 }
 
 // TestOverlayTarReceive: the tar is accepted only when it is exactly the
@@ -282,19 +582,21 @@ func TestOverlayPurgePaths(t *testing.T) {
 func TestOverlayUpClosesTheTarDescriptor(t *testing.T) {
 	cfg := overlayBaseTestConfig(t)
 	spec := "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"
-	fileR, fileW, err := os.Pipe()
-	if err != nil {
+	// Transfer the read descriptors without leaving competing os.File owners.
+	var filePipe, tarPipe [2]int
+	if err := unix.Pipe(filePipe[:]); err != nil {
 		t.Fatal(err)
 	}
-	tarR, tarW, err := os.Pipe()
-	if err != nil {
+	if err := unix.Pipe(tarPipe[:]); err != nil {
+		unix.Close(filePipe[0])
+		unix.Close(filePipe[1])
 		t.Fatal(err)
 	}
 	body := []byte("not a tar\n")
-	go func() { _, _ = fileW.Write([]byte(spec)); fileW.Close() }()
-	go func() { _, _ = tarW.Write(body); tarW.Close() }()
-	tarFD := int(tarR.Fd())
-	err = overlayUp(context.Background(), cfg, int(fileR.Fd()), tarFD, int64(len(body)), strings.Repeat("0", 64))
+	go func() { _, _ = unix.Write(filePipe[1], []byte(spec)); unix.Close(filePipe[1]) }()
+	go func() { _, _ = unix.Write(tarPipe[1], body); unix.Close(tarPipe[1]) }()
+	tarFD := tarPipe[0]
+	err := overlayUp(context.Background(), cfg, filePipe[0], tarFD, int64(len(body)), strings.Repeat("0", 64))
 	if err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("a wrong hash: %v, want the sha256 refusal", err)
 	}
@@ -302,7 +604,15 @@ func TestOverlayUpClosesTheTarDescriptor(t *testing.T) {
 	if ferr := unix.Fstat(tarFD, &st); ferr == nil {
 		t.Fatalf("the tar descriptor %d is still open after the refusal", tarFD)
 	}
-	_ = tarR.Close()
+	matches, err := filepath.Glob(filepath.Join(cfg.Projects, overlayStagePrefix+"*"+overlayStageSuffix))
+	if err != nil || len(matches) != 0 {
+		t.Fatalf("failed transfer left staging files: %v (%v)", matches, err)
+	}
+	retry, err := admitOverlayArchive(cfg, int64(len(body)), int64(len(body)), 3)
+	if err != nil {
+		t.Fatalf("failed transfer did not release archive admission: %v", err)
+	}
+	retry.Close()
 }
 
 // TestIsolationExposesForAnOverlaySeed: an overlay seed names no repository and
@@ -438,9 +748,8 @@ func TestOverlayUpFailsClosedOnAnUnreadableRecord(t *testing.T) {
 	}
 	sum := sha256.Sum256(tarBody)
 	spec := "version: 1\nproject: ov\npath: " + filepath.Join(cfg.ProjectPaths[0], "ov") + "\n"
-	// Raw descriptors: overlayUp takes the tar's descriptor over (it closes it), so an os.File
-	// around the read end would close the same number twice and a later open could land on it
-	// (a TempDir cleanup saw unlinkat EBADF).
+	// overlayUp owns both read descriptors. Closing either again can close a
+	// different file that has already reused the descriptor number.
 	var filePipe, tarPipe [2]int
 	if err := unix.Pipe(filePipe[:]); err != nil {
 		t.Fatal(err)
@@ -451,7 +760,6 @@ func TestOverlayUpFailsClosedOnAnUnreadableRecord(t *testing.T) {
 	go func() { _, _ = unix.Write(filePipe[1], []byte(spec)); unix.Close(filePipe[1]) }()
 	go func() { _, _ = unix.Write(tarPipe[1], tarBody); unix.Close(tarPipe[1]) }()
 	err = overlayUp(context.Background(), cfg, filePipe[0], tarPipe[0], int64(len(tarBody)), hex.EncodeToString(sum[:]))
-	unix.Close(filePipe[0]) // the tar's descriptor is overlayUp's once it reads it
 	if err == nil || !strings.Contains(err.Error(), "read its record") {
 		t.Fatalf("up over an unreadable record: %v, want a refusal naming the record", err)
 	}

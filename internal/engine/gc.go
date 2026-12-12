@@ -346,6 +346,9 @@ func sweep(ctx context.Context, cfg *Config, sn snapshots.Snapshotter, extraRoot
 		lock.Close()
 		break
 	}
+	if apply {
+		failures = append(failures, reclaimOverlayArchives(ctx, cfg, sn))
+	}
 	logger.Info("sweep finished", "kept", result.Kept, "eligible", result.Eligible, "removed", result.Removed, "failed", result.Failed, "leases_removed", result.LeasesRemoved, "apply", apply)
 	return result, errors.Join(failures...)
 }

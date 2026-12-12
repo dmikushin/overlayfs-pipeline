@@ -109,7 +109,7 @@ state/maintenance.ran	maintenance.go:finishMaintenanceRound	pipeline lifetime	fi
 state/paused	main.go:dispatch pause	until resume	main.go:dispatch resume
 state/runtime	storeloss.go:showRuntime	pipeline lifetime	directory
 state/runtime/*.json	storeloss.go:showRuntime	project lifetime	overwrite; NOT removed by down -purge (bounded by project count)
-state/runtime/*.up.json	project.go:upLock	one holder of the project's up lock	removed by heldUpLock.Close; one left by a killed holder is overwritten at the next upLock of the project (one per project)
+state/runtime/*.up.json	project.go:upLockWithin (upLock, with wait 0)	one holder of the project's up lock	removed by heldUpLock.Close; one left by a killed holder is overwritten at the next upLock / upLockWithin of the project (one per project)
 state/purges	journal.go:writePurgeJournal	pipeline lifetime	directory
 state/purges/*.json	journal.go:writePurgeJournal	one down -purge	journal.go:runPurge removes it after the last journaled path; after a kill journal.go:finishPurges (recoveryPass) or the next up of the name
 state/releases	journal.go:beginRelease	pipeline lifetime	directory
@@ -125,7 +125,8 @@ state/locks/maintenance.lock	ops.go:lockMaintenance	pipeline lifetime	fixed name
 state/locks/maintenance.gate	ops.go:lockMaintenance	pipeline lifetime	fixed name (bounded)
 state/locks/projects.lock	git_source.go:claim	pipeline lifetime	fixed name (bounded)
 state/locks/admission.lock	publication.go:countAdmission	pipeline lifetime	fixed name (bounded)
-state/locks/project-*.lock	project.go:stateLock, upLock, modules.go:modulesLock	project lifetime	fixed names per project (bounded by project count); not removed by down -purge
+state/locks/overlay-archives.lock	overlay_base.go:admitOverlayArchive, publishOverlayArchive (ops.go:lockFile)	pipeline lifetime	fixed name (bounded)
+state/locks/project-*.lock	project.go:stateLock, upLockWithin (upLock), modules.go:modulesLock	project lifetime	fixed names per project (bounded by project count); not removed by down -purge
 state/locks/flat-*.lock	publication.go:checkpoint	one checkpoint (lockVerified)	gc.go:pruneFlatLocks in every sweep -apply when unheld
 state/space.json	spaceloop.go:publish	pipeline lifetime	overwrite (one file)
 state/format_version	identity.go:migrateStateTo	pipeline lifetime	overwrite (one file)
@@ -175,6 +176,13 @@ projects/*.new	git_source.go:createGitSourceRepository	one up	removed (RemoveAll
 projects/*.new/**	git (git_source.go:createGitSourceRepository)	one up	with projects/*.new
 projects/*.modules	modules.go:receiveModules	project lifetime	dir removed by down -purge; nothing prunes the mirrors now (the pin collection went: nothing read the pins)
 projects/*.modules/**	modules.go:receiveModules (mirrors, git)	project lifetime	down -purge; writeAtomic temporaries in projects/*.modules/*.git by journal.go:sweepAtomicTemps
+projects/*.overlay	overlay_base.go:publishOverlayArchive (MkdirAll), overlay_base.go:saveOverlayVersions (MkdirAll)	project lifetime	git_source.go:down -purge (overlayBase.PurgePaths names overlayBaseDir)
+projects/*.overlay/versions.json	overlay_base.go:saveOverlayVersions (ops.go:writeAtomic)	project lifetime	git_source.go:down -purge (with projects/*.overlay)
+projects/*.overlay/[0-9]*.tar	overlay_base.go:publishOverlayArchive (os.Rename of the stage, from overlayUp)	while its version is current, pinned by a folder (overlayPinned), or still in the store	overlay_base.go:reclaimOverlayBase (gc.go:sweep -apply -> reclaimOverlayArchives); removed by overlayUp when its seed fails; git_source.go:down -purge (with projects/*.overlay); an unrecorded <N>.tar left by a kill is replaced by the next up of N or removed by reclaimOverlayBase once no snapshot holds it
+projects/*.overlay/[0-9]*.seeded	overlay_base.go:overlaySeed (ops.go:writeAtomic)	with its <N>.tar	overlay_base.go:reclaimOverlayBase (same rule as the tar); removed by overlayUp when its seed fails; git_source.go:down -purge (with projects/*.overlay)
+projects/*.overlay/.incoming-*	a release before #126 (overlayUp received into the base directory); the current engine no longer creates it	until the next reclamation	overlay_base.go:reclaimOverlayBase (removes any regular .incoming-* in the base directory); git_source.go:down -purge (with projects/*.overlay)
+projects/*.overlay/.*-[0-9]*	ops.go:writeAtomic (saveOverlayVersions, overlaySeed)	one write	NOT swept: journal.go:sweepAtomicTemps does not list projects/*.overlay (measured, probe-overlay-dir-temps.log); read by nothing; git_source.go:down -purge (with projects/*.overlay)
+projects/.overlay-stage-*.upload	overlay_base.go:stageOverlayArchive (os.CreateTemp in projects, flock-leased, truncated to the declared size)	one up (reception to publication)	moved to projects/*.overlay/<N>.tar by publishOverlayArchive, or removed by overlayUp's deferred os.Remove; one left by a kill is removed by the next admission's overlay_base.go:reapOverlayStages once its flock is free; not taken by journal.go:sweepAtomicTemps (.upload suffix)
 uppers/.fuse-selftest-*	the legacy worktree client's fuse self-test marker (wt and worktree.py of an earlier release write it beside the uppers)	until its owner deletes it	not the engine's: no current code writes or reads it (one empty file per fuse binary)
 uppers/<registered>	the legacy worktree client (worktree.py Client.create of an earlier release, or wt create)	until its owner deletes it	not the engine's: the adopt code that renamed it to uppers/.adopted/<name> (folder_adopt_worktree.go, finishWorktreeAdopt) went with #117, and no current code writes, reads or reclaims it
 uppers/<registered>/upper	the legacy worktree client	with its upper dir	with its upper dir
