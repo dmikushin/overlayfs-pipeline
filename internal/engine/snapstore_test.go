@@ -105,6 +105,36 @@ func TestStorePrepareCommitViewRemove(t *testing.T) {
 	}
 }
 
+func TestKilledFirstPrepareMarkedOrphanIsCleanedAndIdNotReused(t *testing.T) {
+	root := t.TempDir()
+	s, err := openMeta(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if err := os.MkdirAll(filepath.Join(root, "snapshots", "1", "fs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "snapshots", "1.preparing"), []byte("preparing 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err = openMeta(root)
+	if err != nil {
+		t.Fatalf("open of a pre-publication orphan: %v", err)
+	}
+	defer s.Close()
+	mounts, err := s.Prepare(context.Background(), "again", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mounts[0].Source, "/snapshots/1/") {
+		t.Fatalf("id 1 was reused: %s", mounts[0].Source)
+	}
+	if _, err := os.Stat(filepath.Join(root, "snapshots", "1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marked orphan remains: %v", err)
+	}
+}
+
 func TestStoreOrphanIsCleanedAndNotReused(t *testing.T) {
 	root := t.TempDir()
 	s, err := openMeta(root)
@@ -113,6 +143,9 @@ func TestStoreOrphanIsCleanedAndNotReused(t *testing.T) {
 	}
 	defer s.Close()
 	if err := os.MkdirAll(filepath.Join(root, "snapshots", "1", "fs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "snapshots", "1.preparing"), []byte("preparing 1\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Prepare(context.Background(), "a", ""); err != nil {

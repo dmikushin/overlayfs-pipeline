@@ -208,15 +208,22 @@ func openMeta(root string) (*store, error) {
 	if err != nil && !missing {
 		return nil, fmt.Errorf("snapshot store: read %s: %w", path, err)
 	}
-	if missing || len(bytesTrimSpace(b)) == 0 {
-		// No snapshot directories (lostMetadata returned). Write the document
-		// before any snapshot directory is named, so a killed create leaves an
-		// orphan Cleanup can remove rather than a missing document.
-		if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
+	if missing || len(bytesTrimSpace(b)) == 0 || version1NamesNothing(b) {
+		// Directories here are pre-publication only: lostMetadata refused
+		// any unmarked one. Reclaim the marked ones, keeping Next monotonic,
+		// then initialize a missing or blank document.
+		if err := s.recoverPrePublication(); err != nil {
 			return nil, err
 		}
-		if err := s.saveMeta(&metaDoc{Version: metaVersion}); err != nil {
-			return nil, err
+		if missing || len(bytesTrimSpace(b)) == 0 {
+			if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
+				return nil, err
+			}
+			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+				if err := s.saveMeta(&metaDoc{Version: metaVersion}); err != nil {
+					return nil, err
+				}
+			}
 		}
 		return s, nil
 	}
@@ -242,22 +249,38 @@ func lostMetadata(root string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("serve: inspect %s: %w", path, err)
 	}
-	blank := err != nil || len(bytesTrimSpace(b)) == 0
-	if !blank && !version1NamesNothing(b) {
+	class, cerr := classifySnapshotDirs(root)
+	if cerr != nil {
+		return cerr
+	}
+	if len(class.unmarked) == 0 {
 		return nil
 	}
-	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
-	if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
-		return nil
+	// A foreign document is load's refusal. Do not rewrite it and do not
+	// delete the directories here.
+	if err == nil && len(bytesTrimSpace(b)) > 0 {
+		var doc metaDoc
+		if json.Unmarshal(b, &doc) != nil || doc.Version != metaVersion {
+			return nil
+		}
+		if !version1NamesNothing(b) {
+			named := map[string]bool{}
+			for _, rec := range doc.Snaps {
+				named[rec.ID] = true
+			}
+			for _, id := range class.unmarked {
+				if !named[id] {
+					return unmarkedSnapshot(root, path, id)
+				}
+			}
+			return nil
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
-	}
-	why := "is missing or empty"
-	if !blank {
-		why = "names no snapshots"
-	}
-	return fmt.Errorf("serve: %s %s but %s/snapshots holds %d directories; refusing to start, because an empty metadata store's Cleanup deletes them. Restore metadata.db, or move the snapshot directories away yourself", path, why, root, len(entries))
+	return unmarkedSnapshot(root, path, class.unmarked[0])
+}
+
+func unmarkedSnapshot(root, meta, id string) error {
+	return fmt.Errorf("serve: %s/snapshots/%s has no pre-publication marker and %s does not name it; refusing to start, because deleting an unmarked directory can destroy a snapshot whose record was lost. Restore metadata.db, or move the snapshot directories away yourself", root, id, meta)
 }
 
 // version1NamesNothing reports whether b is a version-1 document with no
@@ -268,6 +291,154 @@ func version1NamesNothing(b []byte) bool {
 		return false
 	}
 	return doc.Version == metaVersion && len(doc.Snaps) == 0
+}
+
+const preparingSuffix = ".preparing"
+
+// A preparing marker is written before placeSnapshotDir and removed only
+// after saveMeta has returned, so the rename and the directory fsync have
+// both finished. A kill in between leaves the marker. An unmarked numeric
+// directory is not that kill: it may already have been published.
+func preparingPath(root, id string) string {
+	return filepath.Join(root, "snapshots", id+preparingSuffix)
+}
+
+func markPreparing(root, id string) error {
+	if err := os.MkdirAll(filepath.Join(root, "snapshots"), 0700); err != nil {
+		return err
+	}
+	return writeAtomic(preparingPath(root, id), []byte("preparing "+id+"\n"))
+}
+
+func preparingMarkValid(root, id string) bool {
+	b, err := os.ReadFile(preparingPath(root, id))
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(b)) == "preparing "+id
+}
+
+func clearPreparing(root, id string) error {
+	if err := os.Remove(preparingPath(root, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsyncDir(filepath.Join(root, "snapshots"))
+}
+
+type dirClass struct {
+	marked   []string
+	unmarked []string
+	temps    []string
+	maxID    int
+}
+
+func classifySnapshotDirs(root string) (dirClass, error) {
+	var class dirClass
+	entries, err := os.ReadDir(filepath.Join(root, "snapshots"))
+	if errors.Is(err, os.ErrNotExist) {
+		return class, nil
+	}
+	if err != nil {
+		return class, fmt.Errorf("serve: inspect %s/snapshots: %w", root, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "new-") && entry.IsDir() {
+			class.temps = append(class.temps, name)
+			continue
+		}
+		if strings.HasSuffix(name, preparingSuffix) && !entry.IsDir() {
+			continue
+		}
+		if !entry.IsDir() {
+			class.unmarked = append(class.unmarked, name)
+			continue
+		}
+		id, err := strconv.Atoi(name)
+		if err != nil {
+			class.unmarked = append(class.unmarked, name)
+			continue
+		}
+		if id > class.maxID {
+			class.maxID = id
+		}
+		if preparingMarkValid(root, name) {
+			class.marked = append(class.marked, name)
+		} else {
+			class.unmarked = append(class.unmarked, name)
+		}
+	}
+	return class, nil
+}
+
+// recoverPrePublication deletes directories that were marked before
+// publication, and only those, after the document's Next is at least the
+// highest such id. An unmarked directory is not deleted.
+func (s *store) recoverPrePublication() error {
+	class, err := classifySnapshotDirs(s.root)
+	if err != nil {
+		return err
+	}
+	if len(class.unmarked) > 0 {
+		return lostMetadata(s.root)
+	}
+	if class.maxID > 0 {
+		if err := s.bumpNext(class.maxID); err != nil {
+			return err
+		}
+	}
+	for _, id := range class.marked {
+		if err := s.discardSnapshotDir(id); err != nil {
+			return err
+		}
+		if err := clearPreparing(s.root, id); err != nil {
+			return err
+		}
+	}
+	for _, name := range class.temps {
+		if err := s.discardSnapshotDir(name); err != nil {
+			return err
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(s.root, "snapshots"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), preparingSuffix) {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), preparingSuffix)
+		if _, err := os.Stat(filepath.Join(s.root, "snapshots", id)); errors.Is(err, os.ErrNotExist) {
+			if err := clearPreparing(s.root, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *store) bumpNext(maxID int) error {
+	path := filepath.Join(s.root, metaName)
+	b, err := os.ReadFile(path)
+	var doc metaDoc
+	if err == nil && len(bytesTrimSpace(b)) > 0 {
+		if err := json.Unmarshal(b, &doc); err != nil || doc.Version != metaVersion || len(doc.Snaps) != 0 {
+			return lostMetadata(s.root)
+		}
+	}
+	if doc.Next >= maxID && err == nil && len(bytesTrimSpace(b)) > 0 {
+		return nil
+	}
+	if doc.Next < maxID {
+		doc.Next = maxID
+	}
+	doc.Version = metaVersion
+	doc.Snaps = nil
+	return s.saveMeta(&doc)
 }
 
 // openStoreShared is what a command uses: the plugin has already answered a
@@ -531,9 +702,12 @@ func (s *store) create(ctx context.Context, kind Kind, key, parent string) ([]Mo
 		if err != nil {
 			return err
 		}
-		// The directory is placed before the document names it. A kill in
-		// between leaves an orphan, which Cleanup removes; allocID skips
-		// every directory, so the orphan's id is not reused.
+		// The marker is durable before the directory exists. A kill after
+		// the directory rename and before saveMeta leaves a marked orphan
+		// open/Cleanup may reclaim. An unmarked directory is not that kill.
+		if err := markPreparing(s.root, id); err != nil {
+			return err
+		}
 		if err := s.placeSnapshotDir(id, kind); err != nil {
 			return err
 		}
@@ -562,7 +736,12 @@ func (s *store) create(ctx context.Context, kind Kind, key, parent string) ([]Mo
 		named, nerr := s.idNamed(id)
 		if nerr == nil && !named {
 			_ = s.discardSnapshotDir(id)
+			_ = clearPreparing(s.root, id)
 		}
+		return mounts, err
+	}
+	if cerr := clearPreparing(s.root, id); cerr != nil {
+		logger.Warn("snapshot store: pre-publication marker left after a durable save", "id", id, "error", cerr)
 	}
 	return mounts, err
 }
@@ -645,7 +824,24 @@ func (s *store) Remove(ctx context.Context, key string) error {
 		return err
 	}
 	var id string
-	err := s.withMeta(true, func(doc *metaDoc) error {
+	err := s.withMeta(false, func(doc *metaDoc) error {
+		rec, ok := doc.byName()[key]
+		if !ok {
+			return errNotFound
+		}
+		id = rec.ID
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// The marker is durable before the document drops the name. A kill after
+	// that rename and before the directory removal leaves a marked directory
+	// Cleanup may reclaim, not an unmarked one it must keep.
+	if err := markPreparing(s.root, id); err != nil {
+		return err
+	}
+	err = s.withMeta(true, func(doc *metaDoc) error {
 		names := doc.byName()
 		rec, ok := names[key]
 		if !ok {
@@ -674,6 +870,10 @@ func (s *store) Remove(ctx context.Context, key string) error {
 	// Remove did when the directory removal failed after the record was gone.
 	if err := s.discardSnapshotDir(id); err != nil {
 		logger.Warn("snapshot store: directory left for cleanup", "id", id, "error", err)
+		return nil
+	}
+	if err := clearPreparing(s.root, id); err != nil {
+		logger.Warn("snapshot store: pre-publication marker left after remove", "id", id, "error", err)
 	}
 	return nil
 }
@@ -704,45 +904,69 @@ func (s *store) Walk(ctx context.Context, fn WalkFunc, filters ...string) error 
 	return nil
 }
 
-// Cleanup removes snapshot directories the document does not name, including
-// a directory placeSnapshotDir renamed into place before a killed saveMeta.
+// Cleanup removes snapshot directories the document does not name only when
+// they carry a pre-publication marker, plus placement temps. An unmarked
+// directory the document does not name is left in place and reported.
 func (s *store) Cleanup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var orphans []string
-	err := s.withMeta(false, func(doc *metaDoc) error {
-		known := map[string]bool{}
-		for _, rec := range doc.Snaps {
-			known[rec.ID] = true
-		}
-		entries, err := os.ReadDir(filepath.Join(s.root, "snapshots"))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if !known[e.Name()] {
-				orphans = append(orphans, e.Name())
-			}
-		}
-		return nil
-	})
+	class, err := classifySnapshotDirs(s.root)
 	if err != nil {
 		return err
 	}
+	doc, err := s.readDocForCleanup()
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	for _, rec := range doc.Snaps {
+		known[rec.ID] = true
+	}
+	for _, id := range class.unmarked {
+		if !known[id] {
+			return unmarkedSnapshot(s.root, filepath.Join(s.root, metaName), id)
+		}
+	}
 	var first error
-	for _, id := range orphans {
+	for _, id := range class.marked {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if known[id] {
+			if err := clearPreparing(s.root, id); err != nil && first == nil {
+				first = err
+			}
+			continue
 		}
 		if err := s.discardSnapshotDir(id); err != nil && first == nil {
 			first = err
 		}
+		if err := clearPreparing(s.root, id); err != nil && first == nil {
+			first = err
+		}
+	}
+	for _, name := range class.temps {
+		if err := s.discardSnapshotDir(name); err != nil && first == nil {
+			first = err
+		}
 	}
 	return first
+}
+
+func (s *store) readDocForCleanup() (*metaDoc, error) {
+	b, err := os.ReadFile(filepath.Join(s.root, metaName))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytesTrimSpace(b)) == 0) {
+		return &metaDoc{Version: metaVersion}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var doc metaDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, fmt.Errorf("snapshot store: %s is not this store's document (refusing to replace it, its directories would be reused): %w", filepath.Join(s.root, metaName), err)
+	}
+	return &doc, nil
 }
 
 func (s *store) upper(id string) string {
