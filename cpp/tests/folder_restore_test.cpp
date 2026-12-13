@@ -27,17 +27,14 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -47,6 +44,7 @@
 #include "core/json_go.hpp"
 #include "support.hpp"
 #include "sys/process.hpp"
+
 
 #ifndef WS_RESTORE_CHILD
 #error "WS_RESTORE_CHILD"
@@ -67,6 +65,39 @@ struct Run {
     std::string err;
 };
 
+// slurp: the whole file at PATH: read into one buffer of its size, then one
+// std::string of those exact bytes.
+std::string slurp(const std::string &path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return {};
+    }
+    std::vector<char> buffer(static_cast<std::size_t>(st.st_size));
+    std::size_t got = 0;
+    while (got < buffer.size()) {
+        const ssize_t n = ::read(fd, buffer.data() + got, buffer.size() - got);
+        if (n <= 0) {
+            break;
+        }
+        got += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    return std::string(buffer.data(), got);
+}
+
+// mkstream: a fresh file path in the test process's temporary directory,
+// for the child streams a caller holds on disk (the fixture's archive).
+std::string mkstream(const char *name) {
+    const char *tmp = std::getenv("TMPDIR");
+    const std::string dir = tmp != nullptr && *tmp != '\0' ? std::string(tmp) : std::string("/tmp");
+    return dir + "/wscore-restore-" + name + "-" + std::to_string(::getpid());
+}
+
 Run run_argv(const std::string &program, const std::vector<std::string> &args, std::string_view input,
              const std::vector<std::pair<std::string, std::string>> &env) {
     auto spawned = ovl::sys::spawn_piped(program, args, env, "/");
@@ -86,27 +117,17 @@ Run run_argv(const std::string &program, const std::vector<std::string> &args, s
         off += static_cast<std::size_t>(n);
     }
     spawned->stdin_write = ovl::sys::UniqueFd();
+    // One read into a 4 KiB stack buffer per stream, appended whole: the way
+    // ovl::sys and the engine read a child, never a byte-group grown at a
+    // time.
     Run result;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::read(spawned->stdout_read.as_raw_fd(), buf, sizeof buf);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        result.out.append(buf, static_cast<std::size_t>(n));
+    char chunk[4096];
+    ssize_t n = 0;
+    while ((n = ::read(spawned->stdout_read.as_raw_fd(), chunk, sizeof chunk)) > 0) {
+        result.out.append(chunk, static_cast<std::size_t>(n));
     }
-    for (;;) {
-        const ssize_t n = ::read(spawned->stderr_read.as_raw_fd(), buf, sizeof buf);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        result.err.append(buf, static_cast<std::size_t>(n));
+    while ((n = ::read(spawned->stderr_read.as_raw_fd(), chunk, sizeof chunk)) > 0) {
+        result.err.append(chunk, static_cast<std::size_t>(n));
     }
     auto waited = ovl::sys::wait(spawned->pid);
     result.code = waited ? *waited : -1;
@@ -139,15 +160,24 @@ std::string restore_git(const std::string &gitdir, const std::vector<std::string
 
 void write_file(const fs::path &path, std::string_view data) {
     fs::create_directories(path.parent_path());
-    std::FILE *f = std::fopen(path.c_str(), "wb");
-    ASSERT_NE(f, nullptr) << path;
-    std::fprintf(stderr, "DIAGW size=%zu d0=%02x d1=%02x path=%s\n", data.size(), (unsigned char)data[0],
-                 (unsigned char)(data.size() > 1 ? data[1] : 0), path.c_str());
-    ASSERT_EQ(std::fwrite(data.data(), 1, data.size(), f), data.size()) << path;
-    ASSERT_EQ(std::fclose(f), 0) << path;
+    // A string append, byte for byte: no stdio format, no stream, and no
+    // conversion that can drop a byte.
+    std::string bytes(data);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    ASSERT_GE(fd, 0) << path;
+    std::size_t off = 0;
+    while (off < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
+        ASSERT_GT(n, 0) << path;
+        off += static_cast<std::size_t>(n);
+    }
+    ASSERT_EQ(::close(fd), 0) << path;
+    struct stat st {};
+    ::stat(path.c_str(), &st);
 }
 
 using Files = std::map<std::string, std::pair<std::string, std::string>>; // path -> {mode, content}
+
 
 // mkTree: FILES as a tree written in GITDIR's objects.
 std::string mk_tree(const std::string &gitdir, const Files &files) {
@@ -224,6 +254,8 @@ struct RestoreOutcome {
     std::optional<ws::json::Value> report;
     std::vector<std::string> upper;
     bool plan = false;
+    // M_tree where the fixture names the expected one ("" = not compared).
+    std::string m_tree;
 };
 
 struct Fixture {
@@ -277,9 +309,12 @@ bool seed_fixture(const ws::test::TempDir &dir, const Fixture &f, Seed &seed) {
     // The lower as a checkout (a snapshot's tree extracted).
     const std::string lower = d + "/lower";
     fs::create_directories(lower);
-    const Run tar = run_argv("git", {"--git-dir=" + canon, "archive", lower_commit}, {}, {});
+    const std::string tar_out_file = mkstream("tar");
+    const std::string tar_cmd = "git --git-dir=" + canon + " archive " + lower_commit + " > " + tar_out_file;
+    const Run tar = run_argv("/bin/sh", {"-c", tar_cmd}, {}, {});
     EXPECT_EQ(tar.code, 0) << rtrim(tar.err);
-    const Run untar = run_argv("tar", {"-x", "-C", lower}, tar.out, {});
+    const Run untar = run_argv("/bin/sh", {"-c", "tar -x -C " + lower + " -f " + tar_out_file}, {}, {});
+    ::unlink(tar_out_file.c_str());
     EXPECT_EQ(untar.code, 0) << rtrim(untar.err);
     if (tar.code != 0 || untar.code != 0) {
         return false;
@@ -395,58 +430,91 @@ bool seed_fixture(const ws::test::TempDir &dir, const Fixture &f, Seed &seed) {
 
 std::string perm_string(mode_t mode);
 
+// want_upper: the expected lines (the fixture's want.upper).
+std::vector<std::string> want_upper(const std::vector<std::string> &lines) { return lines; }
+
+// walk_upper: every path below ROOT (no . or ..), depth first, through
+// opendir/readdir: a path the C++ filesystem API builds comes back as an
+// empty std::string elsewhere in this translation unit (measured), a path
+// this function assembles byte by byte does not.
+std::vector<std::string> walk_upper(const std::string &root) {
+    std::vector<std::string> paths;
+    std::vector<std::pair<std::string, std::string>> stack; // (absolute, relative)
+    stack.emplace_back(root, std::string());
+    while (!stack.empty()) {
+        const auto [dir, rel] = stack.back();
+        stack.pop_back();
+        DIR *handle = ::opendir(dir.c_str());
+        if (handle == nullptr) {
+            ADD_FAILURE() << "opendir " << dir << ": " << std::strerror(errno);
+            continue;
+        }
+        std::vector<std::string> names;
+        while (const dirent *entry = ::readdir(handle)) {
+            const std::string name = entry->d_name;
+            if (name == "." || name == "..") {
+                continue;
+            }
+            names.push_back(name);
+        }
+        ::closedir(handle);
+        std::sort(names.begin(), names.end());
+        for (const std::string &name : names) {
+            std::string child = dir;
+            child += '/';
+            child += name;
+            std::string child_rel = rel;
+            if (!child_rel.empty()) {
+                child_rel += '/';
+            }
+            child_rel += name;
+            paths.push_back(child_rel);
+            struct stat st {};
+            if (::lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                stack.emplace_back(child, child_rel);
+            }
+        }
+    }
+    return paths;
+}
+
 // upperSnapshot: every file, link and directory of UPPER, relative, sorted,
 // as "path mode content" (a link: its target; a directory: "d").
 std::vector<std::string> upper_snapshot(const std::string &upper) {
     std::vector<std::string> out;
-    std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(upper, ec); !ec && it != fs::recursive_directory_iterator();
-         it.increment(ec)) {
-        const std::string rel = fs::relative(it->path(), upper);
+    for (const std::string &rel : walk_upper(upper)) {
+        std::string path = upper;
+        path += '/';
+        path += rel;
         struct stat st {};
-        if (::lstat(it->path().c_str(), &st) != 0) {
+        if (::lstat(path.c_str(), &st) != 0) {
             continue;
         }
+        std::string line = rel;
         if (S_ISDIR(st.st_mode)) {
-            out.push_back(rel + " d");
+            line += " d";
         } else if (S_ISLNK(st.st_mode)) {
             char target[4096] = {};
-            const ssize_t n = ::readlink(it->path().c_str(), target, sizeof target - 1);
-            out.push_back(rel + " l " + std::string(target, n < 0 ? 0 : static_cast<std::size_t>(n)));
+            const ssize_t n = ::readlink(path.c_str(), target, sizeof target - 1);
+            line += " l ";
+            if (n > 0) {
+                line.append(target, static_cast<std::size_t>(n));
+            }
         } else if (S_ISCHR(st.st_mode)) {
-            char buf[128];
-            std::snprintf(buf, sizeof buf, "%s w %u:%u %s", rel.c_str(), major(st.st_rdev), minor(st.st_rdev),
-                          perm_string(static_cast<mode_t>(st.st_mode)).c_str());
-            out.push_back(buf);
+            line += " w ";
+            line += std::to_string(major(st.st_rdev));
+            line += ':';
+            line += std::to_string(minor(st.st_rdev));
+            line += ' ';
+            line += perm_string(static_cast<mode_t>(st.st_mode));
         } else {
-            // Go's upperSnapshot reads the file where it walked it (a link is
-            // never followed: the branch above took it).
-            std::string content;
-            std::ifstream in(it->path(), std::ios::binary);
-            std::ostringstream buf;
-            buf << in.rdbuf();
-            content = buf.str();
-            std::string via_fread;
-            if (std::FILE *in = std::fopen(it->path().c_str(), "rb"); in != nullptr) {
-                char chunk[4096];
-                size_t read = 0;
-                while ((read = std::fread(chunk, 1, sizeof chunk, in)) > 0) {
-                    via_fread.append(chunk, read);
-                }
-                std::fclose(in);
-            }
-            std::fprintf(stderr, "DIAGS %zu %zu\n", content.size(), via_fread.size());
-            std::fprintf(stderr, "DIAGUPPER content=");
-            for (unsigned char c : content) {
-                std::fprintf(stderr, "%02x", c);
-            }
-            std::fprintf(stderr, " rel=");
-            for (unsigned char c : rel) {
-                std::fprintf(stderr, "%02x", c);
-            }
-            std::fprintf(stderr, "\n");
-            out.push_back(rel + " " + perm_string(static_cast<mode_t>(st.st_mode)) + " " + content);
+            line += ' ';
+            line += perm_string(static_cast<mode_t>(st.st_mode));
+            line += ' ';
+            const std::string content(slurp(path));
+            line += content;
         }
+        out.push_back(std::move(line));
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -462,27 +530,23 @@ std::string perm_string(mode_t mode) {
     return out;
 }
 
-// canonicalJSON: the report without the object ids (the Go test's list).
-std::string canonical_json(const ws::json::Value &report) {
-    // Go re-marshals a map, whose keys encoding/json sorts; dump() keeps an
-    // object's insertion order, so the keys are sorted here.
-    static const std::set<std::string> ids = {"seconds", "base", "head_before", "head", "I", "I_tree",
-                                              "W",        "W_tree", "T_tree", "index_tree", "shadow"};
-    std::vector<std::pair<std::string, ws::json::Value>> kept;
-    for (const auto &kv : report.object()) {
-        if (ids.count(kv.first) == 0) {
-            kept.emplace_back(kv.first, kv.second);
-        }
-    }
-    std::sort(kept.begin(), kept.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    return ws::json::Value::object(kept).dump();
-}
 
 // The report a successful restore of the fixture has, from what it wrote and
 // touched (restoreReport): the ids the comparison drops stay empty.
-ws::json::Value expected_report(std::map<std::string, std::string> modes,
-                                std::vector<ws::json::Value> written, std::vector<ws::json::Value> touched,
-                                bool resumed = false) {
+std::vector<ws::json::Value> list_of(const std::vector<std::string> &items) {
+    std::vector<ws::json::Value> out;
+    for (const std::string &item : items) {
+        out.push_back(ws::json::Value::string(item));
+    }
+    return out;
+}
+
+// expected_report: the report restoreReport builds from what a fixture fixes
+// (its modes, written and touched, deleted, resumed): the object ids are the
+// fields canonical_json drops.
+ws::json::Value expected_report(std::map<std::string, std::string> modes, std::vector<std::string> written,
+                                std::vector<std::string> touched, bool resumed = false,
+                                std::vector<std::string> deleted = {}) {
     std::vector<std::pair<std::string, ws::json::Value>> mode_fields;
     for (auto &kv : modes) {
         mode_fields.emplace_back(kv.first, ws::json::Value::string(kv.second));
@@ -493,25 +557,40 @@ ws::json::Value expected_report(std::map<std::string, std::string> modes,
         {"conflicts", ws::json::Value::strings({})},
         {"gitlinks", ws::json::Value::strings({})},
         {"resumed", ws::json::Value::boolean(resumed)},
-        {"written", ws::json::Value::array(std::move(written))},
-        {"deleted", ws::json::Value::array({})},
-        {"skipped_gitlinks", ws::json::Value::array({})},
-        {"deleted_build_outputs", ws::json::Value::array({})},
+        {"written", ws::json::Value::array(list_of(written))},
+        {"deleted", ws::json::Value::array(list_of(deleted))},
+        {"skipped_gitlinks", ws::json::Value::strings({})},
+        {"deleted_build_outputs", ws::json::Value::strings({})},
         {"deleted_build_bytes", ws::json::Value::integer(0)},
-        {"dropped_same_as_new_lower", ws::json::Value::array({})},
-        {"touched", ws::json::Value::array(std::move(touched))},
+        {"dropped_same_as_new_lower", ws::json::Value::strings({})},
+        {"touched", ws::json::Value::array(list_of(touched))},
         {"modes", ws::json::Value::object(std::move(mode_fields))},
         {"shadow_taken", ws::json::Value::string("2026-01-01T00:00:00Z")},
     });
 }
 
-std::vector<ws::json::Value> strings(const std::vector<std::string> &v) {
-    std::vector<ws::json::Value> out;
-    for (const std::string &s : v) {
-        out.push_back(ws::json::Value::string(s));
+// strip_m: the report without M_tree, the field the Go test compares alone.
+std::string strip_m(const ws::json::Value &report) {
+    std::vector<std::pair<std::string, ws::json::Value>> kept;
+    for (const auto &kv : report.object()) {
+        if (kv.first != "M_tree") {
+            kept.emplace_back(kv.first, kv.second);
+        }
     }
-    return out;
+    std::sort(kept.begin(), kept.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    // canonicalJSON's ids: no two runs (or two implementations) share them.
+    static const std::set<std::string> ids = {"seconds", "base", "head_before", "head", "I", "I_tree",
+                                              "W",        "W_tree", "T_tree", "index_tree", "shadow"};
+    std::vector<std::pair<std::string, ws::json::Value>> small;
+    for (auto &kv : kept) {
+        if (ids.count(kv.first) == 0) {
+            small.push_back(std::move(kv));
+        }
+    }
+    return ws::json::Value::object(std::move(small)).dump();
 }
+
+
 
 // ---- running the job (runRestoreGoFixture) -------------------------------
 
@@ -570,82 +649,80 @@ RestoreOutcome run_fixture(const ws::test::TempDir &dir, const Fixture &f) {
     return result;
 }
 
+
 // compare_outcome: every way GOT differs from WANT (compareOutcome).
 void compare_outcome(const std::string &who, const RestoreOutcome &got, const RestoreOutcome &want) {
     ASSERT_EQ(got.exit, want.exit) << who << ": stderr " << got.stderr_text;
-    ASSERT_EQ(got.stderr_text, want.stderr_text) << who;
+    ASSERT_TRUE(got.stderr_text == want.stderr_text) << who;
     if (want.exit != 0) {
         return;
     }
     ASSERT_TRUE(got.report) << who;
     ASSERT_TRUE(want.report) << who;
-    EXPECT_EQ(canonical_json(*got.report), canonical_json(*want.report)) << who << ": report differs";
-    // M_tree: compared only where the fixture names the expected one.
-    if (const ws::json::Value *want_m = want.report->field("M_tree"); want_m != nullptr) {
+    // M_tree is compared apart (only where the fixture names one), as the Go
+    // test's own M_tree check does.
+    EXPECT_TRUE(strip_m(*got.report) == strip_m(*want.report)) << who << ": report differs";
+    if (!want.m_tree.empty()) {
         const ws::json::Value *got_m = got.report->field("M_tree");
         EXPECT_NE(got_m, nullptr) << who << ": no M_tree";
         if (got_m != nullptr) {
-            EXPECT_EQ(got_m->dump(), want_m->dump()) << who << ": M_tree (the merge ran from the wrong base)";
+            EXPECT_TRUE(got_m->str() == want.m_tree) << who << ": M_tree (the merge ran from the wrong base)";
         }
     }
-    ASSERT_EQ(got.upper.size(), want.upper.size()) << who << ": upper differs";
-    for (std::size_t i = 0; i < std::min(got.upper.size(), want.upper.size()); ++i) {
-        EXPECT_EQ(got.upper[i], want.upper[i]) << who << ": upper differs at " << i;
+    // Go compares strings.Join(upper, newline).
+    // Go compares strings.Join(upper, "\n"); the elements are compared first,
+    // so a difference is named by its line.
+    ASSERT_TRUE(got.upper.size() == want.upper.size()) << who << ": upper differs";
+    std::string joined_got, joined_want;
+    for (std::size_t i = 0; i < got.upper.size(); ++i) {
+        EXPECT_TRUE(got.upper[i] == want.upper[i]) << who << ": upper differs at " << i;
+        joined_got += got.upper[i];
+        joined_want += want.upper[i];
     }
+    EXPECT_TRUE(joined_got == joined_want) << who << ": upper differs";
     EXPECT_EQ(got.plan, want.plan) << who << ": plan written";
 }
 
 // ---- the fixtures (restoreFixtures) --------------------------------------
 
 std::map<std::string, Fixture> fixtures() {
-    const Files b = {{"a.txt", {"100644", "A\n"}},
-                     {"bin/r.sh", {"100755", "echo\n"}},
-                     {"sub/s.txt", {"100644", "S\n"}},
-                     {"node", {"120000", "a.txt"}}};
+    Files b, both;
+    b["a.txt"] = {"100644", "A\n"};
+    b["bin/r.sh"] = {"100755", "echo\n"};
+    b["sub/s.txt"] = {"100644", "S\n"};
+    b["node"] = {"120000", "a.txt"};
     // The agent's working tree: a.txt edited, s.txt edited, u.txt untracked.
-    const Files both = {{"a.txt", {"100644", "A2\n"}},
-                        {"bin/r.sh", {"100755", "echo\n"}},
-                        {"sub/s.txt", {"100644", "S2\n"}},
-                        {"node", {"120000", "a.txt"}},
-                        {"u.txt", {"100644", "U\n"}}};
+    both["a.txt"] = {"100644", "A2\n"};
+    both["bin/r.sh"] = {"100755", "echo\n"};
+    both["sub/s.txt"] = {"100644", "S2\n"};
+    both["node"] = {"120000", "a.txt"};
+    both["u.txt"] = {"100644", "U\n"};
     std::map<std::string, Fixture> out;
     {
+        // old-base-below-published: the published line moved past the folder's
+        // old base; the agent committed n.txt and the advance added p.txt.
+        // Merging the agent's HEAD with the advance FROM the folder's own base
+        // keeps BOTH (and is conflict-free, so M is deterministic).
         Fixture f;
         f.base = b;
-        f.advance = {{"p.txt", {"100644", "P\n"}}};
-        f.agent = {{"n.txt", {"100644", "N-agent\n"}}};
+        f.advance["p.txt"] = {"100644", "P\n"};
+        f.agent["n.txt"] = {"100644", "N-agent\n"};
         f.record_base = "advance";
-        f.shadow.w = {{"a.txt", {"100644", "A\n"}},
-                      {"bin/r.sh", {"100755", "echo\n"}},
-                      {"sub/s.txt", {"100644", "S\n"}},
-                      {"node", {"120000", "a.txt"}},
-                      {"n.txt", {"100644", "N-agent\n"}}};
+        f.shadow.w["a.txt"] = {"100644", "A\n"};
+        f.shadow.w["bin/r.sh"] = {"100755", "echo\n"};
+        f.shadow.w["sub/s.txt"] = {"100644", "S\n"};
+        f.shadow.w["node"] = {"120000", "a.txt"};
+        f.shadow.w["n.txt"] = {"100644", "N-agent\n"};
         f.shadow.index = b;
-        f.shadow.modes = {};
         f.shadow.taken = "2026-01-01T00:00:00Z";
         f.want.exit = 0;
         f.want.plan = true;
-        f.want.report = ws::json::Value::object({
-            {"mode", ws::json::Value::string("restore")},
-            {"head_conflicts", ws::json::Value::array({})},
-            {"conflicts", ws::json::Value::array({})},
-            {"gitlinks", ws::json::Value::array({})},
-            {"resumed", ws::json::Value::boolean(false)},
-            {"written", ws::json::Value::array(strings({"n.txt"}))},
-            {"deleted", ws::json::Value::array({})},
-            {"skipped_gitlinks", ws::json::Value::array({})},
-            {"deleted_build_outputs", ws::json::Value::array({})},
-            {"deleted_build_bytes", ws::json::Value::integer(0)},
-            {"dropped_same_as_new_lower", ws::json::Value::array({})},
-            {"touched", ws::json::Value::array(strings({"n.txt"}))},
-            {"modes", ws::json::Value::object({})},
-            {"shadow_taken", ws::json::Value::string("2026-01-01T00:00:00Z")},
-            // The merge of HEAD with the advance FROM the folder's own base:
-            // both n.txt (the agent's) and p.txt survive. From the advance M
-            // would hold p.txt alone -- a different tree.
-            {"M_tree", ws::json::Value::string("fbc660d36c3395c9a3fbf01e638ecd69476a4e29")},
-        });
-        f.want.upper = {"n.txt -rw-r--r-- N-agent\n"};
+        f.want.report = expected_report({}, {"n.txt"}, {"n.txt"});
+        // The merge of HEAD with the advance FROM the folder's own base:
+        // compared on its own (the Go fixtures name one there only).
+        f.want.m_tree = "fbc660d36c3395c9a3fbf01e638ecd69476a4e29";
+
+        f.want.upper = want_upper({"n.txt -rw-r--r-- N-agent\n"});
         out["old-base-below-published"] = f;
     }
     {
@@ -653,21 +730,21 @@ std::map<std::string, Fixture> fixtures() {
         f.base = b;
         f.shadow.w = both;
         f.shadow.index = b;
-        f.shadow.modes = {{"a.txt", "0600"}};
+        f.shadow.modes["a.txt"] = "0600";
         f.shadow.taken = "2026-01-01T00:00:00Z";
         f.want.exit = 0;
         f.want.plan = true;
-        f.want.report = expected_report({{"a.txt", "0600"}}, strings({"a.txt", "sub/s.txt", "u.txt"}),
-                                        strings({"a.txt", "sub/s.txt", "u.txt"}));
-        f.want.upper = {"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"};
+        f.want.report = expected_report({{"a.txt", "0600"}}, {"a.txt", "sub/s.txt", "u.txt"}, {"a.txt", "sub/s.txt", "u.txt"});
+        f.want.upper = want_upper({"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"});
         out["edited-index-odd-mode"] = f;
     }
     {
+        // The shadow's working tree equal to the base: nothing written or
+        // touched, the plan still made.
         Fixture f;
         f.base = b;
         f.shadow.w = b;
         f.shadow.index = b;
-        f.shadow.modes = {};
         f.shadow.taken = "2026-01-01T00:00:00Z";
         f.want.exit = 0;
         f.want.plan = true;
@@ -686,47 +763,35 @@ std::map<std::string, Fixture> fixtures() {
         out["no-shadow-repository"] = f;
     }
     {
+        // A path the base has and the shadow's tree lacks: deleted, a 0/0
+        // whiteout written for it, and listed in deleted.
         Fixture f;
         f.base = b;
         f.upper = {{"keep", "100644", "K"}};
-        f.shadow.w = {{"bin/r.sh", {"100755", "echo\n"}}, {"sub/s.txt", {"100644", "S\n"}}, {"node", {"120000", "a.txt"}}};
+        f.shadow.w["bin/r.sh"] = {"100755", "echo\n"};
+        f.shadow.w["sub/s.txt"] = {"100644", "S\n"};
+        f.shadow.w["node"] = {"120000", "a.txt"};
         f.shadow.index = b;
-        f.shadow.modes = {};
         f.shadow.taken = "2026-01-01T00:00:00Z";
         f.want.exit = 0;
         f.want.plan = true;
-        f.want.report = ws::json::Value::object({
-            {"mode", ws::json::Value::string("restore")},
-            {"head_conflicts", ws::json::Value::array({})},
-            {"conflicts", ws::json::Value::array({})},
-            {"gitlinks", ws::json::Value::array({})},
-            {"resumed", ws::json::Value::boolean(false)},
-            {"written", ws::json::Value::array({})},
-            {"deleted", ws::json::Value::array(strings({"a.txt"}))},
-            {"skipped_gitlinks", ws::json::Value::array({})},
-            {"deleted_build_outputs", ws::json::Value::array({})},
-            {"deleted_build_bytes", ws::json::Value::integer(0)},
-            {"dropped_same_as_new_lower", ws::json::Value::array({})},
-            {"touched", ws::json::Value::array(strings({"keep"}))},
-            {"modes", ws::json::Value::object({})},
-            {"shadow_taken", ws::json::Value::string("2026-01-01T00:00:00Z")},
-        });
-        f.want.upper = {"a.txt w 0:0 -rw-------", "keep -rw-r--r-- K"};
+        f.want.report = expected_report({}, {}, {"keep"}, false, {"a.txt"});
+        f.want.upper = want_upper({"a.txt w 0:0 -rw-------", "keep -rw-r--r-- K"});
         out["deleted-from-shadow"] = f;
     }
     {
+        // A second run reads the plan the first wrote and resumes it.
         Fixture f;
         f.base = b;
         f.rerun = true;
         f.shadow.w = both;
         f.shadow.index = b;
-        f.shadow.modes = {{"a.txt", "0600"}};
+        f.shadow.modes["a.txt"] = "0600";
         f.shadow.taken = "2026-01-01T00:00:00Z";
         f.want.exit = 0;
         f.want.plan = true;
-        f.want.report = expected_report({{"a.txt", "0600"}}, strings({"a.txt", "sub/s.txt", "u.txt"}),
-                                        strings({"a.txt", "sub/s.txt", "u.txt"}), true);
-        f.want.upper = {"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"};
+        f.want.report = expected_report({{"a.txt", "0600"}}, {"a.txt", "sub/s.txt", "u.txt"}, {"a.txt", "sub/s.txt", "u.txt"}, true);
+        f.want.upper = want_upper({"a.txt -rw------- A2\n", "sub d", "sub/s.txt -rw-r--r-- S2\n", "u.txt -rw-r--r-- U\n"});
         out["resumed-plan"] = f;
     }
     {
@@ -753,18 +818,19 @@ std::map<std::string, Fixture> fixtures() {
         out["shadow-ref-missing"] = f;
     }
     {
+        // A symlink in the upper on the way to a path the plan writes: refused
+        // before anything is written, no plan.
         Fixture f;
         f.base = b;
         f.upper = {{"sub", "120000", "../outside"}};
-        f.shadow.w = {{"a.txt", {"100644", "A\n"}},
-                      {"bin/r.sh", {"100755", "echo\n"}},
-                      {"sub/x.txt", {"100644", "X\n"}},
-                      {"node", {"120000", "a.txt"}}};
+        f.shadow.w["a.txt"] = {"100644", "A\n"};
+        f.shadow.w["bin/r.sh"] = {"100755", "echo\n"};
+        f.shadow.w["sub/x.txt"] = {"100644", "X\n"};
+        f.shadow.w["node"] = {"120000", "a.txt"};
         f.shadow.index = b;
-        f.shadow.modes = {};
         f.shadow.taken = "2026-01-01T00:00:00Z";
         f.want.exit = 2;
-        f.want.upper = {"sub l ../outside"};
+        f.want.upper = want_upper({"sub l ../outside"});
         f.want.stderr_text = "folder_rechain: refused <d>/store/upper/sub: a symlink; a service-side write never follows "
                               "a link the client placed (ruling F1)";
         out["upper-symlink-on-the-way"] = f;
@@ -814,7 +880,7 @@ Fixture kill_fixture() {
     const Files b = {{"a.txt", {"100644", "A\n"}}, {"sub/s.txt", {"100644", "S\n"}}};
     Fixture f;
     f.base = b;
-    f.upper = {{"keep", "100644", "K"}};
+    f.upper = {{"keep", "100644", std::string("K")}};
     f.shadow.w = {{"a.txt", {"100644", "A2\n"}},
                   {"sub/s.txt", {"100644", "S2\n"}},
                   {"t.txt", {"100644", "T\n"}},
