@@ -38,44 +38,35 @@ const char *kind_label(SnapKind kind) {
 
 } // namespace
 
-bool gc_managed_name(std::string_view name) {
+namespace {
+
+// ops.go managedName = ^(build|ckpt|arch|rest)-[0-9a-f]{32}: anchored at the
+// start of the name. The length of that match, or 0 when the name has none.
+std::size_t managed_match(std::string_view name) {
     for (const std::string_view prefix : kManagedPrefixes) {
-        for (std::size_t at = name.find(prefix); at != std::string_view::npos;
-             at = name.find(prefix, at + 1)) {
-            const std::size_t hex_at = at + prefix.size();
-            if (name.size() - hex_at < 32) {
-                continue;
-            }
-            bool all_hex = true;
-            for (std::size_t i = hex_at; i < hex_at + 32 && all_hex; ++i) {
-                all_hex = is_lower_hex(name[i]);
-            }
-            if (all_hex) {
-                return true;
-            }
+        if (!name.starts_with(prefix) || name.size() < prefix.size() + 32) {
+            continue;
+        }
+        bool all_hex = true;
+        for (std::size_t i = prefix.size(); i < prefix.size() + 32 && all_hex; ++i) {
+            all_hex = is_lower_hex(name[i]);
+        }
+        if (all_hex) {
+            return prefix.size() + 32;
         }
     }
-    return false;
+    return 0;
 }
 
+} // namespace
+
+bool gc_managed_name(std::string_view name) { return managed_match(name) != 0; }
+
+// ops.go leaseKey: managedName.FindString, i.e. only the matched prefix plus
+// 32 hex digits, so ckpt-<id>-view and ckpt-<id>-root share ckpt-<id>'s lease.
 std::string gc_lease_key(std::string_view name) {
-    for (const std::string_view prefix : kManagedPrefixes) {
-        for (std::size_t at = name.find(prefix); at != std::string_view::npos;
-             at = name.find(prefix, at + 1)) {
-            const std::size_t hex_at = at + prefix.size();
-            if (name.size() - hex_at < 32) {
-                continue;
-            }
-            bool all_hex = true;
-            for (std::size_t i = hex_at; i < hex_at + 32 && all_hex; ++i) {
-                all_hex = is_lower_hex(name[i]);
-            }
-            if (all_hex) {
-                return std::string(name.substr(at)); // Go's FindString: to the end
-            }
-        }
-    }
-    return std::string(name);
+    const std::size_t n = managed_match(name);
+    return std::string(n != 0 ? name.substr(0, n) : name);
 }
 
 std::string gc_resolve_root(const std::map<std::string, SnapInfo> &records, std::string_view name) {
@@ -169,7 +160,8 @@ std::expected<GcPlan, std::string> gc_plan_sweep(const GcWorld &world, std::vect
         if (name.starts_with("flat-") && state != GcLease::Held) {
             // A checkpoint is the same generation as the name it flattens:
             // a pin on that name protects it.
-            if (probe_key(name.substr(std::string_view("flat-").size())) == GcLease::Held) {
+            // gc.go:147 probes leasePath(base), i.e. leaseKey(base).
+            if (probe_key(gc_lease_key(name.substr(std::string_view("flat-").size()))) == GcLease::Held) {
                 state = GcLease::Held;
             }
         }

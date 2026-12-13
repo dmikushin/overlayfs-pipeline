@@ -267,8 +267,8 @@ TEST(GcPlan, APinOnTheNameKeepsItsFlatCheckpoint) {
             ""});
 }
 
-// A managed transient (^(build|ckpt|arch|rest)-[0-9a-f]{32}, anywhere,
-// lowercase hex only) is eligible even non-committed; anything else
+// A managed transient (^(build|ckpt|arch|rest)-[0-9a-f]{32}, anchored at the
+// start, lowercase hex only) is eligible even non-committed; anything else
 // non-committed is "unmanaged <Kind>". build-<32 A's> is not managed.
 TEST(GcPlan, ManagedTransientsAreEligibleAnUnmanagedActiveIsKept) {
     const std::string b = "build-" + std::string(32, '2');
@@ -292,6 +292,25 @@ TEST(GcPlan, ManagedTransientsAreEligibleAnUnmanagedActiveIsKept) {
             "remove \"build-22222222222222222222222222222222\"\n"
             "remove \"ckpt-33333333333333333333333333333333-view\"\n"
             "remove \"rest-55555555555555555555555555555555-root\"\n",
+            ""});
+}
+
+// ops.go:278-288: a managed transient carries its owner's lease, so a held
+// lease on ckpt-<id> keeps ckpt-<id>-view; the match is anchored, so
+// x-build-<id> is not managed and stays "unmanaged Active". Both facts were
+// measured against Go's leaseKey/planSweep by the W5B1 review (go1.27.1).
+TEST(GcPlan, ATransientCarriesItsOwnersLeaseAndTheMatchIsAnchored) {
+    const std::string owner = "ckpt-" + std::string(32, '7');
+    const std::string view = owner + "-view";
+    const std::string prefixed = "x-build-" + std::string(32, '2');
+    GcWorld world = world_of({{kA, rec(kA, SnapKind::Committed)},
+                              {view, rec(view, SnapKind::View)},
+                              {prefixed, rec(prefixed, SnapKind::Active)}},
+                             {}, {}, {{owner, GcLease::Held}});
+    expect(world, {kA}, false,
+           {std::string("keep \"") + view + "\" \"lease held\"\n"
+            "keep \"" + kA + "\" \"" + root_reason(kA) + "\"\n"
+            "keep \"" + prefixed + "\" \"unmanaged Active\"\n",
             ""});
 }
 
@@ -396,12 +415,9 @@ TEST(GcPlan, AnUnobservedLeaseIsNotHeld) {
 // The lease helpers
 // ---------------------------------------------------------------------------
 
-// For every interesting name: its lease key is managedName.FindString (the
-// managed prefix and everything after it) when the name has one, else the
-// name itself; and gc_managed_name tells managed names from the rest. The
-// keys are ops.go leaseKey's: "build-<id>-suffix" leases under its whole
-// name, and a name whose "build-" is followed by 32 hex digits is managed
-// wherever that run starts.
+// ops.go managedName is ^(build|ckpt|arch|rest)-[0-9a-f]{32}, anchored at the
+// start; leaseKey is its FindString: only the prefix and 32 hex digits, else
+// the name itself. Measured against Go by the W5B1 review (go1.27.1).
 TEST(GcLeaseKey, ManagedPrefixElseTheName) {
     const std::string id = std::string(32, '0');
     const std::string long_id = std::string(33, '0');
@@ -411,17 +427,16 @@ TEST(GcLeaseKey, ManagedPrefixElseTheName) {
         {"", "", false},
         {kA, kA, false},
         {"build-" + id, "build-" + id, true},
-        // leaseKey is managedName.FindString: the prefix plus the rest.
-        {"build-" + id + "-suffix", "build-" + id + "-suffix", true},
-        {"x-build-" + id, "build-" + id, true},
-        {"ckpt-" + id + "-view", "ckpt-" + id + "-view", true},
-        {"arch-" + id + "-view", "arch-" + id + "-view", true},
-        {"rest-" + id + "-root", "rest-" + id + "-root", true},
-        {"build-" + long_id, "build-" + long_id, true},
+        {"build-" + id + "-suffix", "build-" + id, true},
+        {"x-build-" + id, "x-build-" + id, false},
+        {"ckpt-" + id + "-view", "ckpt-" + id, true},
+        {"arch-" + id + "-view", "arch-" + id, true},
+        {"rest-" + id + "-root", "rest-" + id, true},
+        {"build-" + long_id, "build-" + id, true},
         {"build-" + std::string(32, 'A'), "build-" + std::string(32, 'A'), false},
         {"Build-" + id, "Build-" + id, false},
         {"build" + id, "build" + id, false},
-        {"flat-build-" + id, "build-" + id, true}, // FindString from "build-" on: the rest of the name
+        {"flat-build-" + id, "flat-build-" + id, false}, // anchored: no match after "flat-"
     };
     for (const auto &[name, key, managed] : cases) {
         EXPECT_EQ(ws::gc_lease_key(name), key) << name;
