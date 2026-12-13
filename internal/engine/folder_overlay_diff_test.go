@@ -633,6 +633,7 @@ func TestOverlayPrimitivesMatchRecorded(t *testing.T) {
 func TestShadowMatchesRecorded(t *testing.T) {
 	fuse := testFuseOverlayfs(t)
 	base := t.TempDir()
+	testOwnFuse(t, base)
 	tmpl := filepath.Join(base, "tmpl")
 	shadowFixture(t, tmpl)
 	root := filepath.Join(base, "go")
@@ -676,6 +677,7 @@ func TestShadowWaitsAsRecorded(t *testing.T) {
 	}
 	readGolden(t, filepath.Join("shadow", "waiting.json"), &want)
 	base := t.TempDir()
+	testOwnFuse(t, base)
 	tmpl := filepath.Join(base, "tmpl")
 	shadowFixture(t, tmpl)
 	// A commit of another repository, whose objects never enter the folder's.

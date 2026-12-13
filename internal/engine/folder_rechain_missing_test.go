@@ -28,6 +28,7 @@ import (
 func TestShadowExcludesThePublishedLineNotTheBase(t *testing.T) {
 	fuse := testFuseOverlayfs(t)
 	d := t.TempDir()
+	testOwnFuse(t, d)
 	git := func(gd string, args ...string) string { return restoreGit(t, gd, nil, args...) }
 	canon := filepath.Join(d, "canon.git")
 	git(canon, "init", "-q", "--bare")

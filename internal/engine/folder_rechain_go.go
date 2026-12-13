@@ -79,15 +79,33 @@ func (x *rechainRunner) git(work, obj string, args ...string) ([]byte, error) {
 	}
 	return out, nil
 }
+
+// startFolderFuse brings the mount up and returns once it is mounted.
+// The default daemonizes (the parent exits, the daemon is reparented), so the
+// caller does not have the daemon PID. Tests replace this with a foreground
+// start that records that PID and unmounts it before t.TempDir's cleanup:
+// a single fusermount3 -u while a child still has the mount as cwd returns
+// EBUSY, the error was discarded, and the daemon outlived the test (measured
+// 2026-12-13: 48 mounts still up ~50 minutes later).
+var startFolderFuse = startFolderFuseDaemon
+
+func startFolderFuseDaemon(bin, opts, target string) error {
+	cmd := sessionCommand(bin, "-o", opts, target)
+	cmd.Env = scrubEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (x *rechainRunner) mount(target, lower string, writable bool) error {
 	opts := "lowerdir=" + lower
 	if writable {
 		opts += ",upperdir=" + x.r.upper() + ",workdir=" + x.r.work()
 	}
-	cmd := sessionCommand(x.fov, "-o", opts, target)
-	cmd.Env = scrubEnv(os.Environ())
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("folder %s: mount %s: %w: %s", x.r.ID, target, err, strings.TrimSpace(string(out)))
+	if err := startFolderFuse(x.fov, opts, target); err != nil {
+		return fmt.Errorf("folder %s: mount %s: %w", x.r.ID, target, err)
 	}
 	return nil
 }

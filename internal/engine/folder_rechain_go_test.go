@@ -197,6 +197,7 @@ func TestRechainSafepathShapes(t *testing.T) {
 	}{
 		{"escape", func(t *testing.T) {
 			root := t.TempDir()
+			testOwnFuse(t, root)
 			r, _, n := rechainShapeFixture(t, root, "escape")
 			var out bytes.Buffer
 			err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Git.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out)
@@ -218,6 +219,7 @@ func TestRechainSafepathShapes(t *testing.T) {
 		}},
 		{"rmtree", func(t *testing.T) {
 			root := t.TempDir()
+			testOwnFuse(t, root)
 			r, _, n := rechainShapeFixture(t, root, "rmtree")
 			var out bytes.Buffer
 			err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Git.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out)
@@ -238,6 +240,7 @@ func TestRechainSafepathShapes(t *testing.T) {
 		}},
 		{"opaque", func(t *testing.T) {
 			root := t.TempDir()
+			testOwnFuse(t, root)
 			r, _, n := rechainShapeFixture(t, root, "opaque")
 			var out bytes.Buffer
 			if err := runRechainGo(r, fuse, "rechain", filepath.Join(r.Git.Canonical, "objects"), r.Lowers, r.Pending.NewLowers, n, &out); err != nil {
@@ -255,13 +258,8 @@ func TestRechainSafepathShapes(t *testing.T) {
 			// What the merged view shows over the new chain.
 			mnt := filepath.Join(root, "mnt")
 			mkdirAllT(t, mnt)
-			cmd := exec.Command(fuse, "-o", "lowerdir="+strings.Join([]string{r.upper(), filepath.Join(root, "l1"), filepath.Join(root, "l0")}, ":"), mnt)
-			cmd.Env = scrubEnv(os.Environ())
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("mount the merged view: %v %s", err, out)
-			}
+			testFuseMount(t, fuse, "lowerdir="+strings.Join([]string{r.upper(), filepath.Join(root, "l1"), filepath.Join(root, "l0")}, ":"), mnt)
 			entries, e := os.ReadDir(filepath.Join(mnt, "d"))
-			unmountQuietly(mnt)
 			if e != nil {
 				t.Fatalf("read d/: %v", e)
 			}

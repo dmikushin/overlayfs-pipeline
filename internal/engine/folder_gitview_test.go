@@ -256,6 +256,7 @@ func TestFolderShadowOnViewIgnoresModuleConfig(t *testing.T) {
 	build := func(t *testing.T) fixture {
 		t.Helper()
 		d := t.TempDir()
+		testOwnFuse(t, d)
 		cmd := exec.Command("bash", "-c", moduleConfigFixture)
 		cmd.Env = append(os.Environ(), "R="+d)
 		out, err := cmd.CombinedOutput()
