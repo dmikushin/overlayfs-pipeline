@@ -141,49 +141,127 @@ func (p *project) folderBuildPaths() []string {
 
 // maxProblems and problemsBudget bound the list of problems a refusal
 // carries: problems are listed until maxProblems are listed or the next one
-// would take the list past problemsBudget bytes as JSON (each '<' of a quoted
-// value is six bytes there), whichever comes first; the first is always
-// listed (cut to the budget if it alone exceeds it), then how many more
-// there are. The problems come from the client's file, so their number and
-// size must not set the size of what the client receives. A project-file or
-// up refusal reaches the client as the request process's log line on its
-// stderr (the reply carries only the exit code); that line quotes the
-// message no larger than JSON does, around an envelope of at most 260 bytes
-// (request id line, time, level, component, op, request, invocation, pid,
-// exit), so 260 + "project file: " + 730 + "; and NNNNN more" stays under
-// 1 KiB, and so does a JSON reply carrying the message.
+// would take the list past problemsBudget bytes, whichever comes first; the
+// first is always listed (cut to the budget if it alone exceeds it), then how
+// many more there are. The size counted is the one the client receives:
+// joinProblems counts each problem as its bytes inside a JSON string (each
+// '<' of a quoted value is six bytes there) plus the "; " before it;
+// decodeError counts the same for each line plus the two spaces it is
+// indented by, the header included. The problems come from the client's
+// file, so their number and size must not set the size of what the client
+// receives. A project-file or up refusal reaches the client as the request
+// process's log line on its stderr (the reply carries only the exit code);
+// that line quotes the message no larger than JSON does, around an envelope
+// of at most 260 bytes (request id line, time, level, component, op, request,
+// invocation, pid, exit), so 260 + "project file: " + 730 + "; and NNNNN
+// more" stays under 1 KiB, and so does a JSON reply carrying the message.
 const (
 	maxProblems    = 10
 	problemsBudget = 730
 )
 
+// joinProblems returns PROBLEMS joined by "; " under the bounds above.
 func joinProblems(problems []string) string {
 	var b strings.Builder
-	size, listed := 0, 0
-	for _, p := range problems {
-		cost := jsonSize(p)
-		if listed > 0 {
-			cost += len("; ")
-		}
-		if listed == maxProblems || listed > 0 && size+cost > problemsBudget {
-			break
-		}
-		if listed > 0 {
-			b.WriteString("; ")
-		} else if cost > problemsBudget {
-			// One problem may quote several clipped values (a path, a
-			// root, a pattern): the first is listed cut to the budget.
-			p = cutJSON(p, problemsBudget-len("...(cut)")) + "...(cut)"
-			cost = jsonSize(p)
-		}
-		b.WriteString(p)
-		size += cost
-		listed++
+	listed, cut := cappedProblems(&b, "", "; ", "", problems, 0)
+	if cut {
+		b.Reset()
+		b.WriteString(cutProblem(problems[0], problemsBudget-len("; and N more")))
+		listed = 1
 	}
 	if rest := len(problems) - listed; rest > 0 {
 		fmt.Fprintf(&b, "; and %d more", rest)
 	}
 	return b.String()
+}
+
+// cappedProblems applies the bounds above to PROBLEMS and writes the listed
+// ones into B: HEAD first when it is not empty (it counts as one of the
+// maxProblems entries), then each further entry after SEP, INDENT standing for
+// the indentation the caller adds to every entry. Nothing is written when the
+// first entry alone is over the budget: then cut is true and the caller lists
+// that entry cut. The entries are one per error the client must fix: lines
+// that name the same key are written once and count as that key's copies, so
+// the restatement after the listed entries stays the file's number of errors.
+func cappedProblems(b *strings.Builder, indent, sep, head string, problems []string, used int) (listed int, cut bool) {
+	entries, copies := collapseRepeats(problems)
+	listed = used
+	if head != "" {
+		b.WriteString(head)
+		listed++
+	}
+	written := head != ""
+	for _, p := range entries {
+		if listed >= maxProblems {
+			break
+		}
+		cost := jsonSize(p) + len(indent)
+		if written {
+			cost += jsonSize(sep)
+		}
+		if cost+sizeOf(b) > problemsBudget && written {
+			break
+		}
+		if cost > problemsBudget {
+			return 0, true
+		}
+		if written {
+			b.WriteString(sep)
+		}
+		b.WriteString(p)
+		listed += copies[repeatedKey(p)]
+		written = true
+	}
+	return listed, false
+}
+
+// sizeOf is the JSON size of what B holds, the amount a refusal carrying B
+// spends.
+func sizeOf(b *strings.Builder) int { return jsonSize(b.String()) }
+
+// collapseRepeats returns the distinct entries of PROBLEMS in the order of
+// their first appearance, and how many lines each one stands for.
+func collapseRepeats(problems []string) ([]string, map[string]int) {
+	var order []string
+	copies := make(map[string]int, len(problems))
+	for _, p := range problems {
+		key := repeatedKey(p)
+		if _, seen := copies[key]; !seen {
+			order = append(order, p)
+		}
+		copies[key]++
+	}
+	return order, copies
+}
+
+// cutProblem returns P as cutJSON to N, then "...(cut)": a problem that may
+// quote several clipped values (a path, a root, a pattern), listed whole
+// would fill the refusal by itself.
+func cutProblem(p string, n int) string {
+	return cutJSON(p, n-len("...(cut)")) + "...(cut)"
+}
+
+// fullSize: the bytes S takes in a refusal after JSON quoting, as joinProblems
+// and decodeError are measured (a separator counts as its bytes).
+func fullSize(s string) int { return jsonSize(s) }
+
+// repeatedKey is the part of a decoder line that is not the occurrence: a
+// "mapping key ... already defined at line ..." line is the one key it names,
+// whatever its two line numbers (yaml.v3 reports N copies of a key as N-1
+// errors, each against the copy before it), and any other line is itself. The
+// reader made one mistake, so the lines naming one key are written once and
+// counted as the copies of that key.
+func repeatedKey(line string) string {
+	rest := line
+	if after, ok := strings.CutPrefix(rest, "line "); ok {
+		if i := strings.IndexByte(after, ' '); i >= 0 {
+			rest = after[i+1:]
+		}
+	}
+	if i := strings.Index(rest, " at line "); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest
 }
 
 // cutJSON returns the longest prefix of s, cut on a rune boundary, whose
@@ -260,12 +338,14 @@ func unknownFieldNotType(line string) string {
 }
 
 // decodeError joins the decoder's errors the way joinProblems joins a
-// schema refusal: the first maxProblems, each line as the decoder reported it,
-// then "; and N more". How many lines the decoder reports is its business and
-// unbounded (one per unknown or repeated key); the refusal's size is not.
+// schema refusal: cappedProblems writes them under the same maxProblems and
+// problemsBudget, the header as its first line, one per line as the decoder
+// reported it, then "; and N more". How many lines the decoder reports is its
+// business and unbounded (one per repeated key, N-1 of them, and a key is as
+// long as the client's file makes it); the refusal's size is not.
 func decodeError(err error) string {
 	text := err.Error()
-	const header = "yaml: unmarshal errors:\n"
+	const header = "yaml: unmarshal errors:"
 	if !strings.HasPrefix(text, header) {
 		return unknownFieldNotType(text)
 	}
@@ -276,12 +356,25 @@ func decodeError(err error) string {
 		}
 	}
 	if len(lines) == 0 {
-		return "yaml: unmarshal errors"
+		return header
 	}
-	if len(lines) > maxProblems {
-		lines = append(lines[:maxProblems:maxProblems], fmt.Sprintf("and %d more", len(lines)-maxProblems))
+	// The bounds are on the lines the client reads: the header is one of them,
+	// written here, and the restatement "and N more" is budgeted for as one
+	// more line so that adding it cannot take the refusal past the budget.
+	const indent = "  "
+	sep := "\n" + indent
+	var b strings.Builder
+	listed, cut := cappedProblems(&b, indent, sep, header, lines, 0)
+	if cut {
+		b.Reset()
+		b.WriteString(header)
+		b.WriteString(sep)
+		b.WriteString(cutProblem(lines[0], problemsBudget-len(header)-len(sep)-len(indent)))
 	}
-	return "yaml: unmarshal errors:\n  " + strings.Join(lines, "\n  ")
+	if omitted := len(lines) - listed; omitted > 0 {
+		b.WriteString(fmt.Sprintf(sep+"and %d more", omitted))
+	}
+	return b.String()
 }
 
 func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
