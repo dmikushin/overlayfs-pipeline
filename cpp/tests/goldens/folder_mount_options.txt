@@ -1,0 +1,39 @@
+# Produced by Go folderMountOptionsWith(r, folderClassifierOptions(r))
+# (internal/engine/folder.go) on these inputs, at main 7c7b030.
+# The dump test that printed them was not kept: this slice does not change Go.
+id=f
+store=/var/lib/ws/store/f
+lower=/layers/a
+lower=/layers/b
+mount=/run/ws-folders/f/proj
+uid=1000
+gid=100
+trash_max=1048576
+max_upper=8388608
+build=build
+build=out
+git_repo=
+options=lowerdir=/layers/a:/layers/b,upperdir=/var/lib/ws/store/f/upper,workdir=/var/lib/ws/store/f/work,allow_other,squash_to_uid=1000,squash_to_gid=100,lockfile=/var/lib/ws/store/f/lock,trash=/var/lib/ws/store/f/trash,trash_max=1048576,max_upper_bytes=8388608,git_dir=/var/lib/ws/store/f/no-git,git_refs=HEAD,trash_exclude=build:out
+---
+id=g
+store=/var/lib/ws/store/g
+lower=/layers/only
+mount=/run/ws-folders/g/tree
+uid=42
+gid=43
+trash_max=0
+max_upper=0
+git_repo=/private/proj/folders/g.git
+options=lowerdir=/layers/only,upperdir=/var/lib/ws/store/g/upper,workdir=/var/lib/ws/store/g/work,allow_other,squash_to_uid=42,squash_to_gid=43,lockfile=/var/lib/ws/store/g/lock,trash=/var/lib/ws/store/g/trash,trash_max=0,max_upper_bytes=0,git_dir=/private/proj/shadows/g.git,git_refs=refs/overlayfs-pipeline/head/g
+---
+id=h
+store=/var/lib/ws/store/h
+lower=/layers/h
+mount=/run/ws-folders/h/tree
+uid=1
+gid=1
+trash_max=7
+max_upper=9
+git_repo=
+options=lowerdir=/layers/h,upperdir=/var/lib/ws/store/h/upper,workdir=/var/lib/ws/store/h/work,allow_other,squash_to_uid=1,squash_to_gid=1,lockfile=/var/lib/ws/store/h/lock,trash=/var/lib/ws/store/h/trash,trash_max=7,max_upper_bytes=9,git_dir=/var/lib/ws/store/h/no-git,git_refs=HEAD
+---

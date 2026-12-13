@@ -124,6 +124,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
 target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
@@ -189,5 +190,6 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
-    "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
+    "WS_CPP_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
+    "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
