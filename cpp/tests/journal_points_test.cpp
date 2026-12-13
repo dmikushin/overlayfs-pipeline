@@ -118,7 +118,9 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-project\tcanonical-staged\t" + env + "\tgit_source.cpp:ws::create_git_source_repository\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
+        "daemon-pins\tmodules-ref-created\t" + env + "\tmodules.cpp:ws::receive_modules\n"
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n";
     EXPECT_EQ(tsv, want);
 
