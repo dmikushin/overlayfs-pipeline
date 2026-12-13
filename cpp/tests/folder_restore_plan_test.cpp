@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // plan.json against Go's own output: restorePlan's Marshal, measured on this
-// host (go1.27.1, probe 2026-12-13 in
-// /home/marcusmae/scratch/overlayfs-pipeline/swarm/w4i2/probe, deleted after
-// the measurement): field order as declared in folder_restore_go.go, no
+// host (go1.27.1, probes 2026-12-13: internal/engine/z_probe_w4i2plan_test.go
+// in this worktree, deleted after the measurement, whose output is kept at
+// /home/marcusmae/scratch/overlayfs-pipeline/swarm/w4i2/probe/w4i2-plan-probe.log):
+// field order as declared in folder_restore_go.go, no
 // spaces, a map's keys sorted, a nil map or slice as null, no trailing
 // newline (os.WriteFile writes exactly the Marshal bytes).
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,11 +82,15 @@ TEST(FolderRestorePlan, MarshalNilIsNullAndEmptyIsEmpty) {
               "\"entries\":[],\"gitlinks\":null}");
 }
 
-// The reader: Go's marshaled bytes read back into the same value, and a
-// rerun's own properties (a field absent keeps the plan's value, null clears).
+// The reader: Go's marshaled bytes read back into the same value (a map's
+// keys come back sorted, as Go holds them), and a rerun's own properties (a
+// field the document omits is the zero value, as runRestoreGoWith's
+// json.Unmarshal into a zero plan, and null is nil).
 TEST(FolderRestorePlan, ReadsBackWhatItWrote) {
-    const ws::RestorePlan p = probe_plan();
-    auto back = ws::unmarshal_restore_plan(ws::marshal_restore_plan(p), ws::RestorePlan{});
+    ws::RestorePlan p = probe_plan();
+    std::sort(p.modes->begin(), p.modes->end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    auto back = ws::unmarshal_restore_plan(ws::marshal_restore_plan(p));
     ASSERT_TRUE(back) << back.error();
     EXPECT_EQ(*back->modes, *p.modes);
     EXPECT_EQ(*back->entries, *p.entries);
@@ -96,40 +102,43 @@ TEST(FolderRestorePlan, ReadsBackWhatItWrote) {
     EXPECT_TRUE(back->head_conflicts.has_value());
     EXPECT_TRUE(back->gitlinks.has_value());
 
-    ws::RestorePlan base;
-    base.head = "kept";
-    base.gitlinks = std::vector<std::string>{"sub"};
-    auto absent = ws::unmarshal_restore_plan("{\"mode\":\"restore\"}", base);
+    auto absent = ws::unmarshal_restore_plan("{\"mode\":\"restore\"}");
     ASSERT_TRUE(absent) << absent.error();
     EXPECT_EQ(absent->mode, "restore");
-    EXPECT_EQ(absent->head, "kept") << "a field the document omits keeps its value";
-    EXPECT_TRUE(absent->gitlinks.has_value()) << "likewise the slices";
-    auto nulled = ws::unmarshal_restore_plan("{\"head\":null,\"gitlinks\":null}", base);
+    EXPECT_EQ(absent->head, "") << "a field the document omits is the zero value";
+    EXPECT_FALSE(absent->gitlinks.has_value()) << "likewise the slices";
+    auto nulled = ws::unmarshal_restore_plan("{\"head\":null,\"head_conflicts\":null}");
     ASSERT_TRUE(nulled);
     EXPECT_EQ(nulled->head, "");
-    EXPECT_FALSE(nulled->gitlinks.has_value());
+    EXPECT_FALSE(nulled->head_conflicts.has_value());
+    // A document's key order is not kept: Go holds a map's keys sorted.
+    auto unsorted = ws::unmarshal_restore_plan("{\"modes\":{\"b\":\"1\",\"a\":\"2\"}}");
+    ASSERT_TRUE(unsorted);
+    ASSERT_EQ(unsorted->modes->size(), 2u);
+    EXPECT_EQ((*unsorted->modes)[0].first, "a");
+    EXPECT_EQ((*unsorted->modes)[1].first, "b");
 }
 
 // Go's UnmarshalTypeError where the type is wrong (measured with the record
 // probe of the same host's Go).
 TEST(FolderRestorePlan, RefusesWrongTypes) {
-    auto num = ws::unmarshal_restore_plan("{\"head\":1}", ws::RestorePlan{});
+    auto num = ws::unmarshal_restore_plan("{\"head\":1}");
     ASSERT_FALSE(num);
     EXPECT_EQ(num.error(), "json: cannot unmarshal number into Go struct field restorePlan.head of type string");
-    auto list = ws::unmarshal_restore_plan("{\"conflicts\":{}}", ws::RestorePlan{});
+    auto list = ws::unmarshal_restore_plan("{\"conflicts\":{}}");
     ASSERT_FALSE(list);
     EXPECT_EQ(list.error(), "json: cannot unmarshal object into Go struct field restorePlan.conflicts of type []string");
-    auto elem = ws::unmarshal_restore_plan("{\"gitlinks\":[1]}", ws::RestorePlan{});
+    auto elem = ws::unmarshal_restore_plan("{\"gitlinks\":[1]}");
     ASSERT_FALSE(elem);
     EXPECT_EQ(elem.error(), "json: cannot unmarshal number into restorePlan.gitlinks.0 of type string");
-    auto modes = ws::unmarshal_restore_plan("{\"modes\":[]}", ws::RestorePlan{});
+    auto modes = ws::unmarshal_restore_plan("{\"modes\":[]}");
     ASSERT_FALSE(modes);
     EXPECT_EQ(modes.error(),
               "json: cannot unmarshal array into Go struct field restorePlan.modes of type map[string]string");
-    auto entry = ws::unmarshal_restore_plan("{\"entries\":[{\"path\":true}]}", ws::RestorePlan{});
+    auto entry = ws::unmarshal_restore_plan("{\"entries\":[{\"path\":true}]}");
     ASSERT_FALSE(entry);
     EXPECT_EQ(entry.error(), "json: cannot unmarshal bool into Go struct field restorePlan.entries.0.path of type string");
-    auto zero = ws::unmarshal_restore_plan("{\"entries\":[{\"path\":\"p\",\"status\":3}]}", ws::RestorePlan{});
+    auto zero = ws::unmarshal_restore_plan("{\"entries\":[{\"path\":\"p\",\"status\":3}]}");
     ASSERT_FALSE(zero);
     EXPECT_EQ(zero.error(),
               "json: cannot unmarshal number into Go struct field restorePlan.entries.0.status of type string");

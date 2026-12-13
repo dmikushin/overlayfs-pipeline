@@ -141,7 +141,7 @@ std::string marshal_restore_plan(const RestorePlan &p) {
     return json::Value::object(std::move(fields)).dump();
 }
 
-std::expected<RestorePlan, std::string> unmarshal_restore_plan(std::string_view bytes, RestorePlan plan) {
+std::expected<RestorePlan, std::string> unmarshal_restore_plan(std::string_view bytes) {
     auto value = json::parse(bytes);
     if (!value) {
         return std::unexpected(value.error());
@@ -151,6 +151,7 @@ std::expected<RestorePlan, std::string> unmarshal_restore_plan(std::string_view 
                                " into Go value of type engine.restorePlan");
     }
     const json::Value &o = *value;
+    RestorePlan plan;
     std::string error;
     if (!read_string(o.field("mode"), plan.mode, "restorePlan.mode", error) ||
         !read_string(o.field("head_before"), plan.head_before, "restorePlan.head_before", error) ||
@@ -211,6 +212,8 @@ std::expected<RestorePlan, std::string> unmarshal_restore_plan(std::string_view 
             }
             out.emplace_back(kv.first, kv.second.str());
         }
+        // Go holds a map's iterations sorted; a document's key order is not kept.
+        std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         plan.modes = std::move(out);
     } else {
         plan.modes.reset();

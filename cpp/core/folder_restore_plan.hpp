@@ -69,11 +69,13 @@ struct RestorePlan {
 /// encoding/json's Marshal of PLAN: the plan.json bytes, no newline.
 std::string marshal_restore_plan(const RestorePlan &plan);
 
-/// encoding/json's Unmarshal of BYTES into restorePlan. A field absent keeps
-/// the value already in PLAN (Go's Unmarshal keeps the field it does not
-/// see); a null is nil; a wrong type is an error carrying Go's
-/// UnmarshalTypeError text where the checker knows the type, and the parser's
-/// text for a document that is not JSON.
-std::expected<RestorePlan, std::string> unmarshal_restore_plan(std::string_view bytes, RestorePlan plan);
+/// encoding/json's Unmarshal of BYTES into a zero restorePlan, as
+/// runRestoreGoWith reads the plan (json.Unmarshal(b, &p) with p zero). There
+/// is no field-merging argument: a field the document omits stays the zero
+/// value, and a map's keys come back sorted, as encoding/json holds a map.
+/// A null is nil; a wrong type is an error carrying Go's UnmarshalTypeError
+/// text where the checker knows the type, and the parser's text for a
+/// document that is not JSON.
+std::expected<RestorePlan, std::string> unmarshal_restore_plan(std::string_view bytes);
 
 } // namespace ws
