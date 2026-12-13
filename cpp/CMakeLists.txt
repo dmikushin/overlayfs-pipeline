@@ -33,6 +33,15 @@
 # The build directory selects the configuration: configure a fresh directory
 # with -DWS_TESTHOOKS=ON for the testhooks build and never reconfigure a
 # directory from one configuration into the other.
+#
+# Build and test with cpp/run-tests.sh, not by assembling the lines above by
+# hand: it resolves the checkout from its own path, checks that the fork binary
+# named below exists BEFORE building (three reviewers configured without
+# OVERLAYFS_PIPELINE_SCRATCH, so WS_FUSE_BIN named a missing binary and the FUSE
+# tests failed while the tree was sound), configures a directory per
+# configuration under scratch/overlayfs-pipeline/cpp-build, and never writes in
+# this tree.
+#   cpp/run-tests.sh [--build-root DIR] [--config release|testhooks|both] [-j N] [ctest args...]
 
 cmake_minimum_required(VERSION 3.25)
 
