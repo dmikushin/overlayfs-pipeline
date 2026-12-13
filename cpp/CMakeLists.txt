@@ -21,7 +21,7 @@
 #
 # WS_BUILD_FORK_SOURCES=ON (off by default) compiles the fork's WHOLE src/, its
 # overlay and its fuse stack, into wscore: the control that showed the link
-# group below is unnecessary (w1a REPORT.md section 7). The core needs only the
+# group below is unnecessary (rebuild with this option to reproduce). The core needs only the
 # modules in WS_FORK_SOURCES.
 #
 # R9: FORK_DIR defaults to ../third_party/fuse-overlayfs (relative to this
@@ -47,7 +47,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(WS_TESTHOOKS "Build with kill hooks (BUILD_SNAPSHOTTER_TEST_*); never ship this" OFF)
-option(WS_BUILD_FORK_SOURCES "Compile the fork's whole src/ into wscore, the link control (report, section 7)" OFF)
+option(WS_BUILD_FORK_SOURCES "Compile the fork's whole src/ into wscore, the link-order control" OFF)
 option(WS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 if(WS_TESTHOOKS AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -173,7 +173,7 @@ list(SORT WS_TEST_SOURCES)
 add_executable(wscore_tests ${WS_TEST_SOURCES})
 # LINK_GROUP RESCAN: see the samples target. The build pauses after finding
 # libc's weak section-symbol references, so a plain `wscore libwscore.a` link
-# order decides for or against archive members (report, section 7); the group
+# order decides for or against archive members (control: WS_BUILD_FORK_SOURCES); the group
 # makes the member set independent of search order.
 target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::gtest GTest::gtest_main)
 # The samples program built FROM THIS LIBRARY: the strings test reads exactly
