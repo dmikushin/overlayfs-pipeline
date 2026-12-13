@@ -4,7 +4,8 @@
 // Marshal/Unmarshal, the bytes tests/formats records). Field order is the
 // order the caller inserts object keys: a Go struct emits fields in
 // declaration order, a Go map emits keys sorted. No spaces. Strings use
-// Go's default HTML escaping (& < >) and \u00XX for bytes below 0x20.
+// Go's default HTML escaping (& < >), \u2028/\u2029 (escaped unconditionally,
+// as Go does) and \u00XX for bytes below 0x20.
 // Numbers are integers, never doubles: a folder stamp is 18 digits, past
 // the exact range of IEEE-754 binary64.
 

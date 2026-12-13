@@ -178,6 +178,72 @@ TEST(WorkspaceRecord, GoldenBodyIsTwoSpacesOfIndentAndNoHtmlEscape) {
     EXPECT_EQ((*back)->control_socket, rec.control_socket);
 }
 
+TEST(WorkspaceRecord, LineSeparatorsAreEscapedAsInGo) {
+    // encode.go appendString escapes U+2028 and U+2029 "unconditionally": the
+    // SetEscapeHTML(false) flag decides about <, > and & and nothing else, so
+    // Go writes \u2028 and \u2029 even here (measured on Go 1.27).
+    ws::test::TempDir dir;
+    StateHome state(dir("xdg"));
+    ws::WorkspaceRecord rec;
+    rec.name = "sep";
+    rec.unit = unit_of("sep");
+    rec.control_socket = "a\xe2\x80\xa8" "b\xe2\x80\xa9" "c";
+    ASSERT_TRUE(ws::save_workspace_record(rec));
+    auto path = ws::workspace_record_path("sep");
+    ASSERT_TRUE(path);
+    EXPECT_EQ(ws::test::read_file(*path),
+              "{\n \"name\": \"sep\",\n \"uid\": 0,\n \"unit\": \"overlayfs-workspace-sep.service\",\n"
+              " \"attachments\": [],\n \"caches\": [],\n"
+              " \"control_socket\": \"a\\u2028b\\u2029c\"\n}\n");
+    // Neither separator survives as raw bytes in the file.
+    EXPECT_EQ(ws::test::read_file(*path).find("\xe2\x80"), std::string::npos);
+    // And the escaped text reads back as the separator itself.
+    auto back = ws::load_workspace_record("sep");
+    ASSERT_TRUE(back) << back.error().to_string();
+    ASSERT_TRUE(back->has_value());
+    EXPECT_EQ((*back)->control_socket, rec.control_socket);
+}
+
+TEST(WorkspaceRecord, NullListElementsAreZeroValuesAsInGo) {
+    // decoder.go (d.array / d.value): a null element grows the slice and leaves
+    // the element's struct as it is, so Go reads {"attachments":[null]} as one
+    // zero workspaceAttachment, not as an error (measured on Go 1.27).
+    ws::test::TempDir dir;
+    StateHome state(dir("xdg"));
+    auto path = ws::workspace_record_path("nul");
+    ASSERT_TRUE(path) << path.error().to_string();
+    write_text(*path, "{\"name\":\"nul\",\"uid\":1,\"unit\":\"u\",\"attachments\":[null],\"caches\":[null]}");
+    auto rec = ws::load_workspace_record("nul");
+    ASSERT_TRUE(rec) << rec.error().to_string();
+    ASSERT_TRUE(rec->has_value());
+    ASSERT_EQ(rec->value_or(ws::WorkspaceRecord{}).attachments.size(), 1u);
+    EXPECT_EQ(rec->value_or(ws::WorkspaceRecord{}).attachments[0], ws::WorkspaceAttachment{});
+    ASSERT_EQ(rec->value_or(ws::WorkspaceRecord{}).caches.size(), 1u);
+    EXPECT_EQ(rec->value_or(ws::WorkspaceRecord{}).caches[0], ws::WorkspaceCache{});
+
+    // A null among real elements keeps its place and the others their fields.
+    write_text(*path,
+               "{\"name\":\"nul\",\"uid\":1,\"unit\":\"u\","
+               "\"attachments\":[{\"git\":\"g\",\"target\":\"/t\",\"folder\":\"f\"},null],"
+               "\"caches\":[null,{\"cache\":\"c\",\"target\":\"/c\",\"socket\":\"/s\"}]}");
+    auto mixed = ws::load_workspace_record("nul");
+    ASSERT_TRUE(mixed) << mixed.error().to_string();
+    ASSERT_TRUE(mixed->has_value());
+    const ws::WorkspaceRecord &m = mixed->value_or(ws::WorkspaceRecord{});
+    ASSERT_EQ(m.attachments.size(), 2u);
+    EXPECT_EQ(m.attachments[0], (ws::WorkspaceAttachment{"", "g", "/t", "f"}));
+    EXPECT_EQ(m.attachments[1], ws::WorkspaceAttachment{});
+    ASSERT_EQ(m.caches.size(), 2u);
+    EXPECT_EQ(m.caches[0], ws::WorkspaceCache{});
+    EXPECT_EQ(m.caches[1], (ws::WorkspaceCache{"c", "/c", "/s"}));
+
+    // A rewrite writes the zero elements back as the same zero elements.
+    ASSERT_TRUE(ws::save_workspace_record(m));
+    auto back = ws::load_workspace_record("nul");
+    ASSERT_TRUE(back) << back.error().to_string();
+    EXPECT_EQ(back->value_or(ws::WorkspaceRecord{}), m);
+}
+
 TEST(WorkspaceRecord, MalformedRecordIsRefusedWithGoText) {
     ws::test::TempDir dir;
     StateHome state(dir("xdg"));
