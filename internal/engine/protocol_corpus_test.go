@@ -49,7 +49,7 @@ type corpusCase struct {
 	argv    []string
 	extra   []string // descriptor names after stdin, stdout, stderr
 	quiet   bool
-	framing string // "", "closed", "malformed", "truncated", "busy"
+	framing string // "", "closed", "malformed", "truncated", "busy", "timeout"
 }
 
 // corpusCases is one request per clientCommands entry (daemon.go:50), plus the
@@ -92,6 +92,9 @@ func corpusCases() []corpusCase {
 		{name: "refuse-malformed", framing: "malformed"},
 		{name: "refuse-truncated", framing: "truncated"},
 		{name: "refuse-busy", framing: "busy"},
+		// Connects and sends nothing. The reply is Go's net.OpError for the
+		// unix read, after request_timeout_seconds (daemon.go:1018, net/unixsock.go).
+		{name: "refuse-timeout", framing: "timeout"},
 	}
 }
 
@@ -129,7 +132,9 @@ func startCorpusDaemon(t *testing.T, dir string) *corpusDaemon {
 		"-log-file", filepath.Join(dir, "audit.jsonl"),
 		"-user-quota", "off",
 		"-min-free-bytes", "0",
-		"-request-timeout", "5",
+		// 1s, not the service default: refuse-timeout waits this long. The other
+		// cases send at once; the deadline only bounds the request read.
+		"-request-timeout", "1",
 		"-cleanup-timeout", "1",
 		"-readonly-plugin-timeout", "5",
 		"-reap-interval", "3600",
@@ -244,6 +249,9 @@ func (d *corpusDaemon) roundTrip(t *testing.T, c corpusCase) (corpusResult, erro
 	if c.framing == "busy" {
 		return d.busy(t)
 	}
+	if c.framing == "timeout" {
+		return d.idleTimeout(t)
+	}
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: d.sock, Net: "unix"})
 	if err != nil {
 		return corpusResult{}, err
@@ -324,6 +332,36 @@ func (d *corpusDaemon) busy(t *testing.T) (corpusResult, error) {
 	raw := bytes.SplitN(reply.Bytes(), []byte{'\n'}, 2)[0]
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return corpusResult{}, fmt.Errorf("busy reply %q: %w", raw, err)
+	}
+	return corpusResult{exit: r.Exit, errText: r.Error, request: r.Request}, nil
+}
+
+// idleTimeout records the reply to a client that connects and sends nothing.
+// The client deadline is longer than the daemon's request timeout, so the
+// recorded error is the daemon's, not the client's.
+func (d *corpusDaemon) idleTimeout(t *testing.T) (corpusResult, error) {
+	t.Helper()
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: d.sock, Net: "unix"})
+	if err != nil {
+		return corpusResult{}, err
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	var reply bytes.Buffer
+	buf := make([]byte, 4096)
+	for !bytes.Contains(reply.Bytes(), []byte{'\n'}) {
+		n, rerr := conn.Read(buf)
+		if n > 0 {
+			reply.Write(buf[:n])
+		}
+		if rerr != nil {
+			return corpusResult{}, fmt.Errorf("timeout reply: %w after %q", rerr, reply.String())
+		}
+	}
+	var r controlReply
+	raw := bytes.SplitN(reply.Bytes(), []byte{'\n'}, 2)[0]
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return corpusResult{}, fmt.Errorf("timeout reply %q: %w", raw, err)
 	}
 	return corpusResult{exit: r.Exit, errText: r.Error, request: r.Request}, nil
 }
@@ -578,7 +616,7 @@ func corpusText(c corpusCase, r corpusResult, dir string) string {
 	if c.framing == "truncated" {
 		names = append(names, "extra", "extra", "extra", "extra")
 	}
-	if c.framing == "busy" {
+	if c.framing == "busy" || c.framing == "timeout" {
 		field("fds", "")
 	} else {
 		field("fds", strings.Join(names, " "))
