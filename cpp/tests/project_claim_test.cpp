@@ -217,6 +217,9 @@ TEST(ProjectClaim, RetiredWorktreeEntryIsRefusedThenThePlainClaimBounds) {
     for (const std::string &want : {std::string("other.claim"), entry, std::string("retired worktree mode")}) {
         EXPECT_NE(msg.find(want), std::string::npos) << msg << " does not name " << want;
     }
+    // Go's %q quotes the WHOLE entry (claim_legacy_test.go checks it appears
+    // verbatim), not the 64-byte clip.
+    EXPECT_NE(msg.find("holds \"worktree:w-{name}-src:/srv/agents\","), std::string::npos) << msg;
     // A refused up writes no claim of its own.
     EXPECT_TRUE(ws::test::read_file(ws::claim_path(layout, "p")).empty());
 
@@ -271,7 +274,10 @@ TEST(ProjectClaim, ClaimWaitsForTheProjectsLockAndRefusesAtTheDeadline) {
     ASSERT_TRUE(ws::claim(layout, {}, "p", "/srv/p", 100ms));
 }
 
-TEST(ProjectClaim, ListClaimsSkipsOtherFilesAndSorts) {
+// Measured on go1.27.1: filepath.Glob(dir+"/*.claim") MATCHES ".hidden.claim"
+// (filepath.Match's '*' has no dotfile rule), and returns the matches sorted.
+// Only a name that does not end in .claim is left out.
+TEST(ProjectClaim, ListClaimsMatchesGlobIncludingDotfiles) {
     ws::test::TempDir dir;
     const ws::Layout layout = layout_of(dir.path());
     make_layout(layout);
@@ -281,7 +287,144 @@ TEST(ProjectClaim, ListClaimsSkipsOtherFilesAndSorts) {
     write_text(layout.projects + "/.hidden.claim", "[\"/h\"]");
     auto claims = ws::list_claims(layout);
     ASSERT_TRUE(claims) << claims.error().to_string();
-    ASSERT_EQ(claims->size(), 2u);
-    EXPECT_EQ(claims->at(0).base, "a.claim");
-    EXPECT_EQ(claims->at(1).base, "b.claim");
+    ASSERT_EQ(claims->size(), 3u);
+    EXPECT_EQ(claims->at(0).base, ".hidden.claim");
+    EXPECT_EQ(claims->at(1).base, "a.claim");
+    EXPECT_EQ(claims->at(2).base, "b.claim");
+}
+
+// Review 1: claims() returns nil for a project with no path, and Go's
+// json.Marshal writes a nil slice as "null" (measured on go1.27.1, which also
+// writes an EMPTY literal slice as "[]", so the two are not the same byte).
+TEST(ProjectClaim, EmptyClaimIsNullNotAnEmptyArray) {
+    EXPECT_EQ(ws::claim_body({}), "null");
+    EXPECT_EQ(ws::claim_body({"/srv/tree"}), "[\"/srv/tree\"]");
+
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    make_layout(layout);
+    ASSERT_TRUE(ws::claim(layout, {}, "demo", "", 5s));
+    EXPECT_EQ(ws::test::read_file(ws::claim_path(layout, "demo")), "null");
+}
+
+// Review 2: a string whose valid form is SHORTER than kClientClip. The old
+// implementation indexed valid[64] after the collapse to 63 bytes: a read past
+// the end. Go's probe case, measured: "...(5 more bytes)".
+TEST(ProjectClaim, ClipClientSurvivesAValidFormShorterThanTheClip) {
+    // Go's probe case, measured: 68 bytes, valid form 63, "...(5 more bytes)".
+    const std::string probe = std::string(60, 'a') + std::string(8, '\xff');
+    EXPECT_EQ(ws::clip_client(probe), std::string(60, 'a') + "\xef\xbf\xbd" + "...(5 more bytes)");
+    // 66 bytes, two runs of invalid ones: valid form 61, so "66-61 = 5".
+    const std::string two_runs = std::string(30, 'a') + std::string(8, '\xff') + std::string(28, 'b');
+    EXPECT_EQ(ws::clip_client(two_runs), std::string(30, 'a') + "\xef\xbf\xbd" + std::string(28, 'b') +
+                                             "...(5 more bytes)");
+    // At the clip the ORIGINAL string comes back unrepaired: Go returns s
+    // itself when len(s) <= n, before any repair (measured).
+    const std::string under = std::string(60, 'a') + std::string(4, '\xff');
+    EXPECT_EQ(ws::clip_client(under), under);
+}
+
+// Review 4: the reader's refusals are Go's, verbatim. Each expected text below
+// is the err printed by json.Unmarshal on go1.27.1 for this input.
+TEST(ProjectClaim, ReadClaimRefusalsMatchGoEncodingJson) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        // Syntax: the scanner's messages.
+        {"", "unexpected end of JSON input"},
+        {" ", "unexpected end of JSON input"},
+        {"[", "unexpected end of JSON input"},
+        {"[\"a\"", "unexpected end of JSON input"},
+        {"[\"a\",", "unexpected end of JSON input"},
+        {"[1", "unexpected end of JSON input"},
+        {"{\"a\":1", "unexpected end of JSON input"},
+        {"junk", "invalid character 'j' looking for beginning of value"},
+        {"[\"a\"]x", "invalid character 'x' after top-level value"},
+        {"[\"a\"] junk", "invalid character 'j' after top-level value"},
+        {"[\"a\\q\"]", "invalid escape sequence `\\q` in string"},
+        {"[\"\\u12\"]", "invalid escape sequence `\\u12\"]` in string"},
+        {"[\"a\nb\"]", "invalid character '\\n' in string"},
+        // "\x01b" would parse as one hex escape (0x1b); written apart so the
+        // byte is 0x01 as measured.
+        {"[\"a" "\x01" "b\"]", "invalid character '\\x01' in string"},
+        {"[\"a\" 1]", "invalid character '1' after array element"},
+        {"[,]", "invalid character ',' looking for beginning of value"},
+        {"[01]", "invalid character '1' after array element"},
+        {"[-]", "invalid character ']' in numeric literal"},
+        {"[1.]", "invalid character ']' in numeric literal"},
+        {"[1ex]", "invalid character 'x' in numeric literal"},
+        {"[tru]", "invalid character ']' in literal true (expecting 'e')"},
+        {"[{\"a\"}]", "invalid character '}' after object key"},
+        // encoding/json quoteChar: the two quote bytes have their own forms,
+        // so a double quote reads as '"' and no apostrophe as '\''.
+        {"[{\"a\":1 \"b\":2}]", "invalid character '\"' after object key:value pair"},
+        {"[']", "invalid character '\\'' looking for beginning of value"},
+        // The value the slice cannot take, whole or as element N.
+        {"{}", "json: cannot unmarshal object into Go value of type []string"},
+        {"true", "json: cannot unmarshal bool into Go value of type []string"},
+        {"\"str\"", "json: cannot unmarshal string into Go value of type []string"},
+        {"42", "json: cannot unmarshal number into Go value of type []string"},
+        {"[1.5]", "json: cannot unmarshal number into .0 of type string"},
+        {"[\"a\",1.5]", "json: cannot unmarshal number into .1 of type string"},
+        {"[{\"a\":1},2.5]", "json: cannot unmarshal object into .0 of type string"},
+    };
+    ws::test::TempDir dir;
+    for (const auto &[text, want] : cases) {
+        const std::string path = dir("case.claim");
+        write_text(path, text);
+        auto parsed = ws::read_claim(path);
+        ASSERT_FALSE(parsed) << text;
+        EXPECT_EQ(parsed.error().to_string(), "up: read the claim " + path + ": " + want) << text;
+    }
+}
+
+// Go is sequential: the first syntax error wins, and a type error found at an
+// element is reported only once the document has parsed, so a type error
+// before a syntax error wins over it (measured).
+TEST(ProjectClaim, ReadClaimReportsTheFirstErrorInGoOrder) {
+    auto expect_error = [](std::string_view text, const std::string &want) {
+        auto parsed = ws::parse_claim(text);
+        ASSERT_FALSE(parsed) << text;
+        EXPECT_EQ(parsed.error(), want) << text;
+    };
+    expect_error("[\"a\",1}", "invalid character '}' after array element");
+    expect_error("[\"a\",1,2.5]", "json: cannot unmarshal number into .1 of type string");
+    expect_error("[1,2.5]", "json: cannot unmarshal number into .0 of type string");
+    expect_error("[\"a\",1x]", "invalid character 'x' after array element");
+}
+
+// Accepted shapes the golden does not pin: an empty array is a literal empty
+// slice, a null ELEMENT is the empty string, and an escaped surrogate is the
+// replacement character (measured on go1.27.1).
+TEST(ProjectClaim, ReadClaimAcceptsGoQuirks) {
+    auto dirs = ws::parse_claim("[]");
+    ASSERT_TRUE(dirs) << dirs.error();
+    EXPECT_TRUE(dirs->empty());
+    dirs = ws::parse_claim("[\"a\",null]");
+    ASSERT_TRUE(dirs) << dirs.error();
+    EXPECT_EQ(*dirs, (std::vector<std::string>{"a", ""}));
+    dirs = ws::parse_claim("[\"\\ud800\"]");
+    ASSERT_TRUE(dirs) << dirs.error();
+    EXPECT_EQ(*dirs, (std::vector<std::string>{"\xef\xbf\xbd"}));
+    dirs = ws::parse_claim("[\"a\"]  \n");
+    ASSERT_TRUE(dirs) << dirs.error();
+    EXPECT_EQ(*dirs, (std::vector<std::string>{"a"}));
+}
+
+// Review 4: a <projects> that is a regular file. Go's Glob reports no error and
+// matches nothing (measured), so the up fails at the WRITE, with
+// "open <projects>/.demo.claim-<digits>: not a directory".
+TEST(ProjectClaim, ProjectsThatIsARegularFileFailsAtTheWrite) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    ASSERT_EQ(::mkdir(layout.state.c_str(), 0700), 0);
+    write_text(layout.projects, "not a directory");
+    auto listed = ws::list_claims(layout);
+    ASSERT_TRUE(listed) << listed.error().to_string();
+    EXPECT_TRUE(listed->empty()) << "Glob over a regular file matches nothing, without an error";
+
+    auto refused = ws::claim(layout, {}, "demo", "/srv/p", 5s);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().errno_value, ENOTDIR);
+    const std::string msg = refused.error().to_string();
+    static const std::regex re("^open " + layout.projects + "/\\.demo\\.claim-[0-9]+: not a directory$");
+    EXPECT_TRUE(std::regex_match(msg, re)) << msg;
 }

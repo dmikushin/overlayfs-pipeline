@@ -47,13 +47,29 @@ std::string claim_path(const Layout &layout, std::string_view name);
 /// path cleaned (filepath.Clean), or nothing when it names none.
 std::vector<std::string> claim_claims(std::string_view path);
 
+/// claim_body: what claim writes for MINE. Go marshals a nil slice as `null`
+/// and an empty literal slice as `[]`; claims() returns nil for a project with
+/// no path, so an empty MINE is `null`. No trailing newline.
+std::string claim_body(const std::vector<std::string> &mine);
+
 /// clean_path: Go's filepath.Clean (lexical, `.` and `..` resolved, no doubled
 /// or trailing separator, "" becomes ".").
 std::string clean_path(std::string_view path);
 
-/// clip_client: Go's clipClient (argv.go:284). Invalid UTF-8 becomes U+FFFD
-/// first (strings.ToValidUTF8), and the cut lands on a rune boundary.
+/// clip_client: Go's clipClient (argv.go:284-289) around cutUTF8 (291-302).
+/// The length test and the "more bytes" count use the ORIGINAL byte count; a
+/// string whose valid form is shorter than kClientClip is returned whole.
 std::string clip_client(std::string_view text);
+
+/// parse_claim decodes claim file TEXT the way Go's `var dirs []string;
+/// json.Unmarshal(data, &dirs)` does, with Go's own refusal text. The scan is
+/// sequential over the ORIGINAL text, as encoding/json's is: the first syntax
+/// error stops it, and an element the value cannot take is reported only once
+/// the whole document has parsed (so a type error at element 1 beats a syntax
+/// error after it). The shared json_go parser refuses numbers with a fraction,
+/// which Go accepts here and then refuses as an element, so this reader scans
+/// instead of reusing it.
+std::expected<std::vector<std::string>, std::string> parse_claim(std::string_view text);
 
 /// overlaps_dir (Go's overlapsDir, project.go:1137): one path equals,
 /// contains or lies inside the other.
@@ -78,12 +94,15 @@ struct ClaimFile {
 /// a bare errno (Go returns os.ReadFile's error as it is; a directory is
 /// EISDIR, as Go's ReadFile returns). A JSON error is Go's sentence "up: read
 /// the claim <path>: <encoding/json error>", worded as Go words it. A
-/// worktree: entry is the retirement refusal, its entry clipped.
+/// worktree: entry is the retirement refusal, its entry quoted with %q.
 std::expected<ClaimFile, IoError> read_claim(std::string_view path);
 
 /// list_claims: filepath.Glob(<projects>/*.claim) order, which is sorted, each
-/// file parsed by read_claim. A projects directory that does not exist holds
-/// no claim, as Glob over it matches nothing. The first failure stops the scan.
+/// file parsed by read_claim. filepath.Match's '*' matches a leading dot
+/// (measured on go1.27.1: ".hidden.claim" is a match), so a dotfile is read.
+/// A <projects> that is not a directory matches nothing with no error, as
+/// Glob reports it (a regular file reads as empty here), and the up then
+/// fails at the write. The first failure stops the scan.
 std::expected<std::vector<ClaimFile>, IoError> list_claims(const Layout &layout);
 
 /// One record of the fallback pass, standing in for Go's loadProject: the
