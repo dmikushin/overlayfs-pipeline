@@ -311,68 +311,10 @@ bool under_projects(const Layout &layout, std::string_view path) {
     return path.starts_with(prefix);
 }
 
-// upLock (project.go:1024-1048) with wait 0, through lock_within. The marker
-// is encoding/json of map[string]any, so the keys sort: pid, since, what.
-struct HeldUpLock {
-    ovl::sys::UniqueFd fd;
-    std::string marker;
-
-    HeldUpLock() = default;
-    HeldUpLock(HeldUpLock &&other) noexcept : fd(std::move(other.fd)), marker(std::move(other.marker)) {}
-    HeldUpLock &operator=(HeldUpLock &&other) noexcept {
-        if (this != &other) {
-            release();
-            fd = std::move(other.fd);
-            marker = std::move(other.marker);
-        }
-        return *this;
-    }
-    HeldUpLock(const HeldUpLock &) = delete;
-    HeldUpLock &operator=(const HeldUpLock &) = delete;
-    ~HeldUpLock() { release(); }
-
-    void release() {
-        if (!marker.empty()) {
-            (void)ovl::sys::stdfs::remove_file(marker);
-            marker.clear();
-        }
-        fd.reset();
-    }
-};
-
-std::expected<HeldUpLock, IoError> up_lock(const Layout &layout, std::string_view name,
+// upLock (project.go:1024-1048) with wait 0, through lock_within.
+std::expected<UpLockHold, IoError> up_lock(const Layout &layout, std::string_view name,
                                            std::string_view what) {
-    const std::string locks = join_path(layout.state, "locks");
-    if (auto made = mkdir_all_0700(locks); !made) {
-        return std::unexpected(made.error());
-    }
-    const std::string path = join_path(locks, std::string("project-") + std::string(name) + ".up.lock");
-    auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
-    if (!opened) {
-        return fail(opened.error());
-    }
-    const std::string what_text = std::string("project ") + std::string(name);
-    if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0},
-                                  what_text, path);
-        !locked) {
-        return std::unexpected(locked.error());
-    }
-    const std::string marker = join_path(join_path(layout.state, "runtime"), std::string(name) + ".up.json");
-    if (auto made = mkdir_all_0700(directory_of(marker)); !made) {
-        return std::unexpected(made.error());
-    }
-    ws::json::Value body = ws::json::Value::object({
-        {"pid", ws::json::Value::integer(ws::sysx::get_pid())},
-        {"since", ws::json::Value::string(utc_rfc3339())},
-        {"what", ws::json::Value::string(std::string(what))},
-    });
-    if (auto wrote = atomic_write(marker, with_newline(body.dump())); !wrote) {
-        return std::unexpected(wrote.error());
-    }
-    HeldUpLock hold;
-    hold.fd = std::move(*opened);
-    hold.marker = marker;
-    return hold;
+    return write_up_marker(layout, name, what);
 }
 
 // probeLease (ops.go:347-363) through lock_within. A zero timeout's ETIMEDOUT
@@ -423,6 +365,78 @@ std::expected<void, IoError> finish_existing_up(const Layout &layout, std::strin
 }
 
 } // namespace
+
+UpLockHold::~UpLockHold() { release(); }
+
+UpLockHold::UpLockHold(UpLockHold &&other) noexcept : fd_(other.fd_), marker_(std::move(other.marker_)) {
+    other.fd_ = -1;
+    other.marker_.clear();
+}
+
+UpLockHold &UpLockHold::operator=(UpLockHold &&other) noexcept {
+    if (this != &other) {
+        release();
+        fd_ = other.fd_;
+        marker_ = std::move(other.marker_);
+        other.fd_ = -1;
+        other.marker_.clear();
+    }
+    return *this;
+}
+
+// Go's Close order (project.go:989-992): remove the marker while still holding
+// the lock, then close. Closing first lets a new holder write its marker and
+// this release unlink it.
+void UpLockHold::release() {
+    if (!marker_.empty()) {
+        (void)ovl::sys::stdfs::remove_file(marker_);
+        marker_.clear();
+    }
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+std::expected<UpLockHold, IoError> write_up_marker(const Layout &layout, std::string_view name,
+                                                   std::string_view what, std::chrono::milliseconds wait) {
+    const std::string locks = join_path(layout.state, "locks");
+    if (auto made = mkdir_all_0700(locks); !made) {
+        return std::unexpected(made.error());
+    }
+    const std::string path = join_path(locks, std::string("project-") + std::string(name) + ".up.lock");
+    // OPENED closes the lock file on every path below that does not hand it
+    // to the returned hold, as Go's deferred file.Close() does
+    // (project.go:1045-1046): a refused or failed up drops its lock at once.
+    auto opened = ovl::sys::stdfs::open(path, O_CREAT | O_RDWR, 0600);
+    if (!opened) {
+        return fail(opened.error());
+    }
+    const std::string what_text = std::string("project ") + std::string(name);
+    if (auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, wait, what_text, path); !locked) {
+        return std::unexpected(locked.error());
+    }
+    const std::string marker = join_path(join_path(layout.state, "runtime"), std::string(name) + ".up.json");
+    if (auto made = mkdir_all_0700(directory_of(marker)); !made) {
+        return std::unexpected(made.error());
+    }
+    // Go: json.Marshal(map[string]any{"what", "pid", "since"}) sorts the keys,
+    // so the bytes are pid, since, what, in that order.
+    ws::json::Value body = ws::json::Value::object({
+        {"pid", ws::json::Value::integer(ws::sysx::get_pid())},
+        {"since", ws::json::Value::string(utc_rfc3339())},
+        {"what", ws::json::Value::string(std::string(what))},
+    });
+    if (auto wrote = atomic_write(marker, with_newline(body.dump())); !wrote) {
+        // Go closes the lock file and returns the error; the lock is dropped,
+        // no marker was written.
+        return std::unexpected(wrote.error());
+    }
+    UpLockHold hold;
+    hold.fd_ = opened->into_raw();
+    hold.marker_ = marker;
+    return hold;
+}
 
 bool atomic_temp_name(std::string_view name) {
     const std::size_t i = name.rfind('-');

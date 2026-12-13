@@ -9,9 +9,8 @@
 // builds (serviceGit, shadowGit, noSymFollow). last_shadow_git_calls() is that
 // list for the last run_shadow / folder_shadow_job, program name first.
 //
-// The git view and the shadow repository are folder_repo's
-// (build_folder_git_view, ensure_shadow_repo, shadow_git_argv, service_git_argv).
-// The masked read-only view mount and upperFiles stay here: W4G has not landed.
+// The git view and the shadow repository are folder_repo's. The mask, the
+// view mount and the upper file list are folder_overlay / folder_rechain's.
 // folderGitState is GitStateFn; a null function is "no git state".
 
 #pragma once

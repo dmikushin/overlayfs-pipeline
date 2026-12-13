@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -58,6 +59,16 @@ private:
     std::string path_;
 };
 
+/// Death sig of children of this process, set on the main thread before any
+/// test forks (cpp/tests/main.cpp). The kernel drops a thread's parent-death
+/// signal when that thread exits, so a test child must take it from a thread
+/// that lives as long as the test binary: the main one, which only joins the
+/// gtest run. A test that forks from its own thread gets no signal here.
+constexpr int kChildDeathSignal = SIGKILL;
+
+/// prctl(PR_SET_PDEATHSIG, signal) on the calling thread.
+bool set_parent_death_signal(int signal);
+
 /// How Exec installs ADD. Inherit is the test process's environment plus ADD
 /// (setenv, then execv). Explicit is execve with ADD as the whole envp, so the
 /// helper cannot see a variable the test process happens to hold.
@@ -69,8 +80,16 @@ public:
     Exec(const char *program, const std::vector<std::string> &args,
          const std::vector<std::pair<std::string, std::string>> &add = {},
          ExecEnv env = ExecEnv::Inherit) {
+        const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ == 0) {
+            // Dies with this test process, however it goes (assertion abort,
+            // SIGKILL, timeout). Set here, not only in main: fork does not
+            // check it, and if the parent is already gone the signal would
+            // never come, so the getppid check after it closes that window.
+            if (!set_parent_death_signal(kChildDeathSignal) || ::getppid() != parent) {
+                ::_exit(127);
+            }
             std::vector<char *> argv;
             argv.push_back(const_cast<char *>(program));
             for (const std::string &a : args) {
@@ -121,6 +140,33 @@ public:
 private:
     pid_t pid_ = -1;
 };
+
+/// Alive reports whether pid is a process that has not exited: kill(pid, 0)
+/// succeeds, or fails with EPERM (a process we may not signal but one exists).
+/// A zombie counts as alive until its parent reaps it.
+inline bool alive(pid_t pid) {
+    if (pid <= 0) {
+        return false;
+    }
+    if (::kill(pid, 0) == 0) {
+        return true;
+    }
+    return errno == EPERM;
+}
+
+/// Waits up to timeout for alive(pid) to turn false.
+inline bool gone_within(pid_t pid, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        if (!alive(pid)) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        ::usleep(10000);
+    }
+}
 
 /// The raw bytes of a file ("" when absent).
 inline std::string read_file(const std::string &path) {

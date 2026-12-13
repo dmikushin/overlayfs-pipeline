@@ -33,6 +33,15 @@
 # The build directory selects the configuration: configure a fresh directory
 # with -DWS_TESTHOOKS=ON for the testhooks build and never reconfigure a
 # directory from one configuration into the other.
+#
+# Build and test with cpp/run-tests.sh, not by assembling the lines above by
+# hand: it resolves the checkout from its own path, checks that the fork binary
+# named below exists BEFORE building (three reviewers configured without
+# OVERLAYFS_PIPELINE_SCRATCH, so WS_FUSE_BIN named a missing binary and the FUSE
+# tests failed while the tree was sound), configures a directory per
+# configuration under scratch/overlayfs-pipeline/cpp-build, and never writes in
+# this tree.
+#   cpp/run-tests.sh [--build-root DIR] [--config release|testhooks|both] [-j N] [ctest args...]
 
 cmake_minimum_required(VERSION 3.25)
 
@@ -126,11 +135,19 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_base.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/git_source.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/modules.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/runtime_state.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_fuse.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_shadow.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
@@ -148,6 +165,8 @@ target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
 target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+add_executable(wscore_snap_helper "${CMAKE_CURRENT_SOURCE_DIR}/snapstore_helper.cpp")
+target_link_libraries(wscore_snap_helper PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
 # The same link group the fork's own daemon uses for its two static libraries
@@ -157,6 +176,11 @@ add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp
 # which nothing pulls atomic_write.cpp's section in. RESCAN searches wscore
 # again until an iteration adds nothing.
 target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# The rechain kill-point child. A fresh exec, so the kill hook reads this
+# process's environment and not a value the test process already cached.
+add_executable(wscore_rechain_child "${CMAKE_CURRENT_SOURCE_DIR}/rechain_child_main.cpp")
+target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -228,9 +252,11 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_FOLDER_FUSE_WORK=\"${CMAKE_BINARY_DIR}/folder-fuse-work\""
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
+    "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
+    "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
@@ -238,5 +264,20 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
     "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
     "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
+    "WS_OVERLAY_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/engine/testdata/overlay\""
     "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
+# The release stamp tests assert against (identity_test.cpp): the commit of
+# this source tree, as a release build names it. -DWS_RELEASE_COMMIT overrides.
+# A tree with no commit is refused, not stamped "unknown": the test would then
+# pass on a value neither the build nor the goldens can vouch for.
+if(NOT WS_RELEASE_COMMIT)
+    execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}/.." rev-parse --short=12 HEAD
+        OUTPUT_VARIABLE WS_RELEASE_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _ws_commit_rc
+        ERROR_QUIET)
+    if(NOT _ws_commit_rc EQUAL 0 OR WS_RELEASE_COMMIT STREQUAL "")
+        message(FATAL_ERROR "wscore: git rev-parse --short=12 HEAD of ${CMAKE_CURRENT_SOURCE_DIR}/.. "
+                "printed no commit; pass -DWS_RELEASE_COMMIT=<12 hex>")
+    endif()
+endif()
+target_compile_definitions(wscore_tests PRIVATE "WS_RELEASE_COMMIT=\"${WS_RELEASE_COMMIT}\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)

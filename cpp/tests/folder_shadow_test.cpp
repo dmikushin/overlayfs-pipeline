@@ -5,6 +5,7 @@
 // TestShadowExcludesThePublishedLineNotTheBase,
 // TestFolderShadowBoundaryIsThePublishedTip.
 
+#include "core/folder_rechain.hpp"
 #include "core/folder_shadow.hpp"
 #include "core/journal.hpp"
 #include "core/json_go.hpp"
@@ -333,10 +334,62 @@ TEST(FolderShadow, MatchesRecordedGolden) {
     EXPECT_EQ(state->tree, state_want->field("tree")->str());
     auto rec = ws::json::parse(state->record_json);
     ASSERT_TRUE(rec) << state->record_json;
-    EXPECT_EQ(rec->field("base")->str(), state_want->field("record")->field("base")->str());
-    EXPECT_EQ(rec->field("head")->str(), state_want->field("record")->field("head")->str());
-    EXPECT_EQ(rec->field("index_tree")->str(), state_want->field("record")->field("index_tree")->str());
-    EXPECT_EQ(rec->field("folder")->str(), "f");
+    // TestShadowMatchesRecorded: the whole record, taken deleted. Key order
+    // does not matter; Go remarshals both sides.
+    const auto same_value = [](const auto &self, const ws::json::Value &a, const ws::json::Value &b) -> bool {
+        if (a.kind() != b.kind()) {
+            return false;
+        }
+        switch (a.kind()) {
+        case ws::json::Value::Kind::Null:
+            return true;
+        case ws::json::Value::Kind::Bool:
+            return a.boolean() == b.boolean();
+        case ws::json::Value::Kind::Int:
+            return a.integer() == b.integer();
+        case ws::json::Value::Kind::String:
+            return a.str() == b.str();
+        case ws::json::Value::Kind::Array:
+            if (a.array().size() != b.array().size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < a.array().size(); ++i) {
+                if (!self(self, a.array()[i], b.array()[i])) {
+                    return false;
+                }
+            }
+            return true;
+        case ws::json::Value::Kind::Object: {
+            std::map<std::string, const ws::json::Value *> left;
+            std::map<std::string, const ws::json::Value *> right;
+            for (const auto &pair : a.object()) {
+                if (pair.first == "taken") {
+                    continue;
+                }
+                left.emplace(pair.first, &pair.second);
+            }
+            for (const auto &pair : b.object()) {
+                if (pair.first == "taken") {
+                    continue;
+                }
+                right.emplace(pair.first, &pair.second);
+            }
+            if (left.size() != right.size()) {
+                return false;
+            }
+            for (const auto &pair : left) {
+                const auto found = right.find(pair.first);
+                if (found == right.end() || !self(self, *pair.second, *found->second)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        }
+        return false;
+    };
+    EXPECT_TRUE(same_value(same_value, *rec, *state_want->field("record")))
+        << state->record_json << " vs " << state_want->field("record")->dump();
     // Parents' trees, sorted, against the golden.
     const std::string parents = git_id(f.root + "/p/shadows/f.git", {"rev-list", "--parents", "-n", "1", state->commit});
     std::istringstream ps(parents);
@@ -381,6 +434,34 @@ TEST(FolderShadow, MatchesRecordedGolden) {
     ASSERT_TRUE(again) << again.error().to_string();
     EXPECT_TRUE(again->unchanged);
     EXPECT_EQ(again->commit, rep->commit);
+}
+
+// Go's upperFiles keeps a fifo (folder_rechain_go.go:346-357). W4G's
+// upper_files must do the same; a private copy used to drop it.
+TEST(FolderShadow, UpperFilesKeepsAFifo) {
+    ws::test::TempDir dir;
+    const std::string upper = dir.path() + "/upper";
+    ASSERT_EQ(::mkdir(upper.c_str(), 0755), 0);
+    ASSERT_EQ(::mkfifo((upper + "/pipe").c_str(), 0644), 0);
+    write_file(upper + "/a.txt", "a\n", 0644);
+    auto files = ws::upper_files(upper);
+    ASSERT_TRUE(files) << files.error().to_string();
+    EXPECT_NE(std::find(files->begin(), files->end(), "pipe"), files->end()) << "fifo dropped";
+    EXPECT_NE(std::find(files->begin(), files->end(), "a.txt"), files->end());
+}
+
+TEST(FolderShadow, PlantedGitWithoutModuleHeadRefuses) {
+    require_fuse();
+    ws::test::TempDir dir;
+    Fixture f;
+    shadow_fixture(dir.path(), f);
+    write_file(f.folder.store + "/upper/rogue/.git", "gitdir: /nowhere\n", 0644);
+    auto rep = ws::run_shadow(make_run(f));
+    ASSERT_FALSE(rep);
+    const std::string text = rep.error().to_string();
+    EXPECT_NE(text.find("refused "), std::string::npos) << text;
+    EXPECT_NE(text.find("a .git the client placed where the folder has no submodule"), std::string::npos) << text;
+    EXPECT_NE(text.find("rogue/.git"), std::string::npos) << text;
 }
 
 TEST(FolderShadow, WaitsAsRecorded) {

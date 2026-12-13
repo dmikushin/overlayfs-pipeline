@@ -11,8 +11,13 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
+
+#include "sys/process.hpp"
 
 namespace ws::sysx {
 
@@ -42,5 +47,16 @@ struct LocalTime {
 
 /// localtime_r of a CLOCK_REALTIME second. ok is false when the conversion fails.
 LocalTime local_time(int64_t sec) noexcept;
+
+/// ovl::sys::spawn_piped plus setsid in the child before dup2/exec (R13).
+/// Go's sessionCommand sets Setsid so a kill(0) from git never reaches this
+/// process. The fork's spawn_piped does not, and R9 forbids editing the fork.
+/// The status pipe is the same protocol: a failed setsid/chdir/exec writes
+/// errno and _exit(127); a successful exec closes the pipe and the parent
+/// reads EOF. Returns the same Spawned the fork's spawn returns.
+std::expected<ovl::sys::Spawned, int>
+spawn_piped_session(std::string_view program, const std::vector<std::string> &args,
+                    const std::vector<std::pair<std::string, std::string>> &env_add,
+                    std::string_view cwd);
 
 } // namespace ws::sysx

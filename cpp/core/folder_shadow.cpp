@@ -8,6 +8,8 @@
 #include "core/folder_shadow.hpp"
 
 #include "core/child_env.hpp"
+#include "core/folder_overlay.hpp"
+#include "core/folder_rechain.hpp"
 #include "core/folder_repo.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
@@ -224,16 +226,8 @@ std::vector<std::string> service_argv(const FolderRecord &folder, const std::vec
     return argv;
 }
 
-// noSymFollow (folder_overlay.go): the program is unshare, then sh, then git.
 std::vector<std::string> nosym_argv(const std::string &mountpoint, const std::vector<std::string> &git_argv) {
-    std::vector<std::string> argv = {"/usr/bin/unshare",
-                                     "--map-root-user",
-                                     "--mount",
-                                     "--",
-                                     "/bin/sh",
-                                     "-c",
-                                     "mount --bind -o ro,nosymfollow \"$0\" \"$0\" && exec \"$@\"",
-                                     mountpoint};
+    std::vector<std::string> argv = no_sym_follow(mountpoint);
     argv.insert(argv.end(), git_argv.begin(), git_argv.end());
     return argv;
 }
@@ -252,16 +246,6 @@ std::expected<std::string, IoError> run_recorded(const std::vector<std::string> 
         return std::unexpected(err_text(std::string(fail_prefix) + ": " + status + ": " + trim_space(got.err)));
     }
     return trim_space(std::move(got.out));
-}
-
-bool process_alive(int pid) {
-    if (pid <= 0) {
-        return false;
-    }
-    if (::kill(pid, 0) == 0) {
-        return true;
-    }
-    return errno == EPERM;
 }
 
 std::expected<std::string, IoError> shadow_git(const std::string &repo, const std::vector<std::string> &args) {
@@ -308,169 +292,6 @@ std::optional<std::string> read_regular(const std::string &path) {
 }
 
 
-pid_t fuse_daemon_pid(const std::string &mountpoint) {
-    DIR *dir = ::opendir("/proc");
-    if (dir == nullptr) {
-        return -1;
-    }
-    pid_t found = -1;
-    while (dirent *ent = ::readdir(dir)) {
-        if (ent->d_name[0] < '1' || ent->d_name[0] > '9') {
-            continue;
-        }
-        const std::string cmd = std::string("/proc/") + ent->d_name + "/cmdline";
-        std::ifstream in(cmd, std::ios::binary);
-        if (!in) {
-            continue;
-        }
-        std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        if (raw.find(mountpoint) == std::string::npos) {
-            continue;
-        }
-        if (raw.find("fuse-overlayfs") == std::string::npos) {
-            continue;
-        }
-        found = std::stoi(ent->d_name);
-        break;
-    }
-    ::closedir(dir);
-    return found;
-}
-
-struct MountedView {
-    std::string path;
-    pid_t daemon = -1;
-    ~MountedView() { release(); }
-    void release() {
-        if (path.empty()) {
-            return;
-        }
-        const std::vector<std::string> argv = {"fusermount3", "-u", "-z", path};
-        exec_capture(argv, scrub_env(current_env()), {}, false);
-        if (daemon > 0 && process_alive(daemon)) {
-            ::kill(daemon, SIGKILL);
-            int status = 0;
-            ::waitpid(daemon, &status, WNOHANG);
-        }
-        path.clear();
-        daemon = -1;
-    }
-};
-
-std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &lowerdir,
-                                       const std::string &target, MountedView &mounted) {
-    exec_capture({"fusermount3", "-u", "-z", target}, scrub_env(current_env()), {}, false);
-    const std::vector<std::string> argv = {fuse, "-o", "lowerdir=" + lowerdir, target};
-    Captured got = exec_capture(argv, scrub_env(current_env()), {}, false);
-    if (got.code != 0) {
-        return std::unexpected(err_text("mount " + target + ": exit status " + std::to_string(got.code) + ": " +
-                                        trim_space(got.err + got.out)));
-    }
-    struct stat st {};
-    if (::stat(target.c_str(), &st) != 0) {
-        return std::unexpected(err_text("mount " + target + ": not mounted: " + std::strerror(errno)));
-    }
-    mounted.path = target;
-    mounted.daemon = fuse_daemon_pid(target);
-    return {};
-}
-
-std::string gitfile_mask(const std::string &upper, const std::string &git_dir, const std::string &scratch,
-                         const std::vector<std::string> &builds) {
-    std::vector<std::string> found;
-    std::error_code ec;
-    if (!std::filesystem::exists(upper, ec)) {
-        return {};
-    }
-    for (const auto &ent : std::filesystem::recursive_directory_iterator(upper, ec)) {
-        if (ent.path().filename() != ".git") {
-            continue;
-        }
-        std::string rel = ent.path().string().substr(upper.size());
-        if (!rel.empty() && rel.front() == '/') {
-            rel.erase(rel.begin());
-        }
-        if (rel == ".git") {
-            continue;
-        }
-        found.push_back(go_dir(rel));
-    }
-    if (found.empty()) {
-        return {};
-    }
-    const std::string mask = join_path(scratch, "gitmask");
-    std::filesystem::remove_all(mask, ec);
-    std::filesystem::create_directories(mask, ec);
-    for (const std::string &d : found) {
-        const std::string dst = join_path(mask, d);
-        std::filesystem::create_directories(dst, ec);
-        bool under = false;
-        for (const std::string &b : builds) {
-            std::string bb = b;
-            while (!bb.empty() && bb.back() == '/') {
-                bb.pop_back();
-            }
-            if (d == bb || d.rfind(bb + "/", 0) == 0) {
-                under = true;
-            }
-        }
-        if (under) {
-            std::ofstream(join_path(dst, ".wh..git"), std::ios::binary).close();
-            continue;
-        }
-        const std::string module = join_path(join_path(git_dir, "modules"), d);
-        if (!std::filesystem::exists(join_path(module, "HEAD"), ec)) {
-            return {};
-        }
-        std::ofstream(join_path(dst, ".git"), std::ios::binary) << "gitdir: " << module << "\n";
-    }
-    return mask;
-}
-
-bool under_build(const std::string &rel, const std::vector<std::string> &builds) {
-    for (std::string b : builds) {
-        while (!b.empty() && b.back() == '/') {
-            b.pop_back();
-        }
-        if (rel == b || rel.rfind(b + "/", 0) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool is_whiteout(const struct stat &st) { return S_ISCHR(st.st_mode) && st.st_rdev == 0; }
-
-std::vector<std::string> upper_files(const std::string &upper) {
-    std::vector<std::string> out;
-    std::error_code ec;
-    if (!std::filesystem::exists(upper, ec)) {
-        return out;
-    }
-    for (const auto &ent : std::filesystem::recursive_directory_iterator(upper, ec)) {
-        const std::string name = ent.path().filename().string();
-        if (name == ".git" && ent.is_directory()) {
-            continue;
-        }
-        if (ent.is_directory() || name == ".git" || name.rfind(".wh.", 0) == 0) {
-            continue;
-        }
-        struct stat st {};
-        if (::lstat(ent.path().c_str(), &st) != 0 || is_whiteout(st)) {
-            continue;
-        }
-        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-            continue;
-        }
-        std::string rel = ent.path().string().substr(upper.size());
-        if (!rel.empty() && rel.front() == '/') {
-            rel.erase(rel.begin());
-        }
-        out.push_back(rel);
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-}
 
 std::expected<struct stat, IoError> lstat_nofollow(const std::string &root, const std::string &rel) {
     std::string cur = root;
@@ -612,84 +433,6 @@ std::map<std::string, std::string> view_refs(const std::string &git_dir, const s
         }
     }
     return refs;
-}
-
-bool match_class(std::string_view cls, char c) {
-    bool hit = false;
-    for (std::size_t i = 0; i < cls.size(); ++i) {
-        if (i + 2 < cls.size() && cls[i + 1] == '-') {
-            if (cls[i] <= c && c <= cls[i + 2]) {
-                hit = true;
-            }
-            i += 2;
-            continue;
-        }
-        if (cls[i] == c) {
-            hit = true;
-        }
-    }
-    return hit;
-}
-
-// globCase (folder_rechain_go.go). '*' matches '/', unlike filepath.Match.
-bool glob_case(std::string_view pattern, std::string_view name) {
-    std::size_t pi = 0;
-    std::size_t ni = 0;
-    int star_p = -1;
-    int star_n = -1;
-    while (ni < name.size()) {
-        if (pi < pattern.size() && pattern[pi] == '*') {
-            star_p = static_cast<int>(pi);
-            star_n = static_cast<int>(ni);
-            ++pi;
-        } else if (pi < pattern.size() && pattern[pi] == '?') {
-            ++pi;
-            ++ni;
-        } else if (pi < pattern.size() && pattern[pi] == '[') {
-            std::string cls;
-            std::size_t next = pi + 1;
-            bool negate = false;
-            if (next < pattern.size() && pattern[next] == '!') {
-                negate = true;
-                ++next;
-            }
-            if (next < pattern.size() && pattern[next] == ']') {
-                cls = "]";
-                ++next;
-            }
-            while (next < pattern.size() && pattern[next] != ']') {
-                cls.push_back(pattern[next]);
-                ++next;
-            }
-            if (next >= pattern.size()) {
-                if (name[ni] != '[') {
-                    return false;
-                }
-                ++pi;
-                ++ni;
-                continue;
-            }
-            const bool hit = match_class(cls, name[ni]);
-            if (hit == negate) {
-                return false;
-            }
-            pi = next + 1;
-            ++ni;
-        } else if (pi < pattern.size() && pattern[pi] == name[ni]) {
-            ++pi;
-            ++ni;
-        } else if (star_p >= 0) {
-            ++star_n;
-            pi = static_cast<std::size_t>(star_p) + 1;
-            ni = static_cast<std::size_t>(star_n);
-        } else {
-            return false;
-        }
-    }
-    while (pi < pattern.size() && pattern[pi] == '*') {
-        ++pi;
-    }
-    return pi == pattern.size();
 }
 
 std::string now_rfc3339() {
@@ -929,33 +672,46 @@ std::expected<std::vector<std::string>, IoError> git_state_missing(Take &s, std:
     return missing;
 }
 
+struct HeldMount {
+    std::string path;
+    ~HeldMount() {
+        if (!path.empty()) {
+            (void)unmount_quiet(path);
+        }
+    }
+    void release() {
+        if (!path.empty()) {
+            (void)unmount_quiet(path);
+            path.clear();
+        }
+    }
+};
+
 std::expected<ShadowReport, IoError> take_shadow(Take &s) {
     ShadowReport rep;
-    auto mounted_lower = [&]() -> std::expected<std::string, IoError> {
-        const std::string mask = gitfile_mask(folder_upper(*s.folder), s.git_view, s.scratch, s.folder->build_dirs);
-        std::vector<std::string> all;
-        if (!mask.empty()) {
-            all.push_back(mask);
-        }
-        all.push_back(folder_upper(*s.folder));
-        all.insert(all.end(), s.folder->lowers.begin(), s.folder->lowers.end());
-        std::string joined;
-        for (std::size_t i = 0; i < all.size(); ++i) {
-            if (i != 0) {
-                joined.push_back(':');
-            }
-            joined += all[i];
-        }
-        return joined;
-    }();
-    if (!mounted_lower) {
-        return std::unexpected(mounted_lower.error());
+    auto mask = overlay_gitfile_mask(folder_upper(*s.folder), s.git_view, s.scratch, s.folder->build_dirs);
+    if (!mask) {
+        return std::unexpected(mask.error());
     }
-    MountedView mounted;
-    auto up = mount_view(s.fuse, *mounted_lower, s.view, mounted);
+    std::vector<std::string> layers;
+    if (!mask->empty()) {
+        layers.push_back(*mask);
+    }
+    layers.push_back(folder_upper(*s.folder));
+    layers.insert(layers.end(), s.folder->lowers.begin(), s.folder->lowers.end());
+    std::string joined;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (i != 0) {
+            joined.push_back(':');
+        }
+        joined += layers[i];
+    }
+    (void)unmount_quiet(s.view);
+    auto up = mount_view(s.fuse, s.view, "lowerdir=" + joined);
     if (!up) {
         return std::unexpected(err_text("folder " + s.folder->id + ": mount " + s.view + ": " + up.error().to_string()));
     }
+    HeldMount mounted{s.view};
     auto refs = view_refs(s.git_view, {"refs/heads", "refs/tags"});
     std::vector<std::string> tips = {view_ref(s.git_view, "HEAD")};
     for (const auto &r : refs) {
@@ -1032,7 +788,11 @@ std::expected<ShadowReport, IoError> take_shadow(Take &s) {
             }
         }
     }
-    std::vector<std::string> files = upper_files(folder_upper(*s.folder));
+    auto listed_upper = upper_files(folder_upper(*s.folder));
+    if (!listed_upper) {
+        return std::unexpected(listed_upper.error());
+    }
+    const std::vector<std::string> &files = *listed_upper;
     std::map<std::string, std::vector<std::string>> groups;
     for (const std::string &q : files) {
         std::string owner;
@@ -1096,7 +856,7 @@ std::expected<ShadowReport, IoError> take_shadow(Take &s) {
     ignored.erase(std::unique(ignored.begin(), ignored.end()), ignored.end());
     std::vector<std::string> work, unstored, stored;
     for (const std::string &q : ignored) {
-        bool worth = !under_build(q, s.folder->build_dirs);
+        bool worth = !under_build_dir(q, s.folder->build_dirs);
         for (const std::string &g : s.folder->ignored_work) {
             worth = worth || glob_case(g, q);
         }

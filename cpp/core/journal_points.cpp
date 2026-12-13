@@ -33,8 +33,21 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-purge", "storeid-pending", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "storeid-store", env, "store_loss.cpp:ws::write_store_id"},
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
+        {"daemon-project", "canonical-staged", env, "git_source.cpp:ws::create_git_source_repository"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
+        {"daemon-pins", "modules-ref-created", env, "modules.cpp:ws::receive_modules"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
+        // Subsequence of journalPoints() folder-rechain (journalpoints.go:75-80).
+        // Restore's second site of the same points is not this slice.
+        {"folder-rechain", "folder-journaled", env, "folder_rechain.cpp:ws::folder_rechain"},
+        {"folder-rechain", "folder-view", env, "folder_rechain.cpp:ws::folder_rechain"},
+        {"folder-rechain", "folder-stopped", env, "folder_rechain.cpp:ws::folder_rechain"},
+        {"folder-rechain", "folder-planned", env, "folder_rechain.cpp:ws::run_rechain"},
+        {"folder-rechain", "folder-applying", env, "folder_rechain.cpp:rechain_apply"},
+        {"folder-rechain", "folder-written", env, "folder_rechain.cpp:rechain_apply"},
+        {"folder-rechain", "folder-applied", env, "folder_rechain.cpp:rechain_apply"},
+        {"folder-rechain", "folder-recorded", env, "folder_rechain.cpp:finish_rechain"},
+        {"folder-rechain", "folder-old-view-removed", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
         // folder_shadow.go removeFolder / folderRestoreLost, in journalPoints()'s
         // order. folder-remove-job-store lives in folder.go and is not this slice.
@@ -44,6 +57,12 @@ std::vector<JournalPoint> journal_points() {
         {"folder-restore", "folder-restore-journaled", env, "folder_shadow.cpp:ws::restore_lost"},
         {"folder-restore", "folder-restore-view", env, "folder_shadow.cpp:ws::restore_lost"},
         {"folder-restore", "folder-restore-recorded", env, "folder_shadow.cpp:ws::restore_lost"},
+        // overlay-up is after folder-restore in journalPoints(). This table has
+        // no verify-folder row, so the four points stay a subsequence.
+        {"overlay-up", "overlay-record", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-tar", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-seeded", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-version", env, "overlay_base.cpp:ws::overlay_up"},
     };
 }
 
