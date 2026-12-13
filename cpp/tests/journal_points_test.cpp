@@ -120,6 +120,7 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
+        "folder-create\tfolder-create-repo\t" + env + "\tfolder_repo.cpp:ws::build_folder_repo\n"
         "folder-remove\tfolder-remove-journaled\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
         "folder-remove\tfolder-remove-store-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
         "folder-remove\tfolder-remove-record-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"

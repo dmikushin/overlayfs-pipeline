@@ -8,6 +8,7 @@
 #include "core/folder_shadow.hpp"
 
 #include "core/child_env.hpp"
+#include "core/folder_repo.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 
@@ -81,22 +82,6 @@ std::string go_dir(std::string path) {
     }
     return path.empty() ? std::string("/") : path;
 }
-
-std::string shadow_path(const FolderRecord &folder) {
-    if (!folder.git || folder.git->repo.empty()) {
-        return {};
-    }
-    return join_path(join_path(go_dir(go_dir(folder.git->repo)), "shadows"), folder.id + ".git");
-}
-
-std::string git_view_path(const FolderRecord &folder) {
-    if (!folder.git || folder.git->repo.empty()) {
-        return {};
-    }
-    return join_path(join_path(go_dir(go_dir(folder.git->repo)), "gitviews"), folder.id + ".git");
-}
-
-std::string upper_path(const FolderRecord &folder) { return join_path(folder.store, "upper"); }
 
 std::string scratch_path(const FolderRecord &folder) { return join_path(folder.store, "scratch"); }
 
@@ -231,43 +216,11 @@ std::string join_args(const std::vector<std::string> &args) {
     return s;
 }
 
-// folderGitEnv, then the extra keys the caller appends.
-std::vector<std::string> folder_git_env(std::string_view repo, const std::vector<std::string> &alternates) {
-    std::vector<std::string> env = scrub_env(current_env());
-    env_set(env, "GIT_DIR", repo);
-    env_set(env, "GIT_CONFIG_GLOBAL", "/dev/null");
-    env_set(env, "GIT_CONFIG_SYSTEM", "/dev/null");
-    env_set(env, "GIT_CONFIG_NOSYSTEM", "1");
-    env_set(env, "GIT_OPTIONAL_LOCKS", "0");
-    env_set(env, "GIT_AUTHOR_NAME", "overlayfs-pipeline");
-    env_set(env, "GIT_AUTHOR_EMAIL", "overlayfs-pipeline@localhost");
-    env_set(env, "GIT_COMMITTER_NAME", "overlayfs-pipeline");
-    env_set(env, "GIT_COMMITTER_EMAIL", "overlayfs-pipeline@localhost");
-    if (!alternates.empty()) {
-        std::string joined;
-        for (std::size_t i = 0; i < alternates.size(); ++i) {
-            if (i != 0) {
-                joined.push_back(':');
-            }
-            joined += alternates[i];
-        }
-        env_set(env, "GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
-    }
-    return env;
-}
-
-// serviceGit's argv, program name first. The environment is the caller's.
+// serviceGit's argv, program name first. The -c flags are service_git_argv.
 std::vector<std::string> service_argv(const FolderRecord &folder, const std::vector<std::string> &args) {
-    std::vector<std::string> argv = {"git",
-                                     "-c",
-                                     "core.hooksPath=" + (folder.git ? folder.git->empty_hooks : std::string()),
-                                     "-c",
-                                     "core.fsmonitor=false",
-                                     "-c",
-                                     "safe.directory=*",
-                                     "-c",
-                                     "protocol.allow=never"};
-    argv.insert(argv.end(), args.begin(), args.end());
+    std::vector<std::string> argv = {"git"};
+    const std::vector<std::string> rest = service_git_argv(folder, args);
+    argv.insert(argv.end(), rest.begin(), rest.end());
     return argv;
 }
 
@@ -313,7 +266,7 @@ bool process_alive(int pid) {
 
 std::expected<std::string, IoError> shadow_git(const std::string &repo, const std::vector<std::string> &args) {
     std::vector<std::string> argv = {"git"};
-    const std::vector<std::string> prefix = shadow_git_args(args);
+    const std::vector<std::string> prefix = shadow_git_argv(args);
     argv.insert(argv.end(), prefix.begin(), prefix.end());
     std::vector<std::string> env = scrub_env(current_env());
     env_set(env, "GIT_DIR", repo);
@@ -326,85 +279,7 @@ std::expected<std::string, IoError> shadow_git(const std::string &repo, const st
     return run_recorded(argv, env, {}, prefix_err);
 }
 
-std::expected<void, IoError> ensure_shadow_repo(const FolderRecord &folder) {
-    const std::string repo = shadow_path(folder);
-    std::error_code ec;
-    if (std::filesystem::exists(repo, ec)) {
-        return {};
-    }
-    const std::string tmp = repo + ".tmp-" + std::to_string(::getpid());
-    const std::string parent = go_dir(repo);
-    if (std::filesystem::is_directory(parent, ec)) {
-        for (const auto &ent : std::filesystem::directory_iterator(parent, ec)) {
-            const std::string name = ent.path().filename().string();
-            const std::string base = std::filesystem::path(repo).filename().string();
-            if (name.rfind(base + ".tmp-", 0) != 0) {
-                continue;
-            }
-            const std::string pid_s = name.substr((base + ".tmp-").size());
-            int pid = 0;
-            try {
-                pid = std::stoi(pid_s);
-            } catch (...) {
-                pid = 0;
-            }
-            if (pid != 0 && pid != ::getpid() && process_alive(pid)) {
-                continue;
-            }
-            std::filesystem::remove_all(ent.path(), ec);
-        }
-    }
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-        return std::unexpected(IoError(ec.value()));
-    }
-    auto made = shadow_git(tmp, {"init", "-q", "--bare", tmp});
-    if (!made) {
-        std::filesystem::remove_all(tmp, ec);
-        return std::unexpected(made.error());
-    }
-    const std::string alt = join_path(folder.git->canonical, "objects") + "\n";
-    std::filesystem::create_directories(join_path(tmp, "objects/info"), ec);
-    {
-        std::ofstream out(join_path(tmp, "objects/info/alternates"), std::ios::binary);
-        out << alt;
-        if (!out) {
-            std::filesystem::remove_all(tmp, ec);
-            return std::unexpected(err_text("shadow repository " + repo + ": write alternates"));
-        }
-    }
-    auto cfg = shadow_git(tmp, {"config", "gc.auto", "0"});
-    if (!cfg) {
-        std::filesystem::remove_all(tmp, ec);
-        return std::unexpected(cfg.error());
-    }
-    if (::chmod(tmp.c_str(), 0700) != 0) {
-        std::filesystem::remove_all(tmp, ec);
-        return std::unexpected(IoError(errno));
-    }
-    if (::rename(tmp.c_str(), repo.c_str()) != 0 && !std::filesystem::exists(repo, ec)) {
-        const int e = errno;
-        std::filesystem::remove_all(tmp, ec);
-        return std::unexpected(IoError(e));
-    }
-    std::filesystem::remove_all(tmp, ec);
-    return {};
-}
 
-const char *kRepoConfigTail =
-    "[core]\n"
-    "\trepositoryformatversion = 0\n"
-    "\tfilemode = true\n"
-    "\tbare = false\n"
-    "\tlogallrefupdates = true\n"
-    "\thooksPath = ";
-
-std::string repo_config(std::string_view hooks) {
-    std::string s = kRepoConfigTail;
-    s.append(hooks);
-    s += "\n\tfsmonitor = false\n[gc]\n\tauto = 0\n[submodule]\n\tactive = .\n";
-    return s;
-}
 
 bool is_oid(std::string_view v) {
     if (v.size() != 40) {
@@ -432,181 +307,6 @@ std::optional<std::string> read_regular(const std::string &path) {
     return ss.str();
 }
 
-// copyRepoState's file list. A symlink is a refusal: the engine does not follow
-// one the client placed (ruling F1). This walk is the stand-in for W4B's
-// openat2 copy; it does not follow a symlink it sees.
-std::expected<void, IoError> copy_state(const std::string &src_root, const std::string &rel,
-                                       const std::string &dst, const std::string &hooks,
-                                       const std::vector<std::string> &alternates) {
-    const std::vector<std::string> files = {
-        "HEAD", "ORIG_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
-        "BISECT_LOG", "BISECT_START", "BISECT_TERMS", "BISECT_EXPECTED_REV", "AUTO_MERGE", "index",
-        "packed-refs", "shallow", "logs/HEAD", "logs/refs/stash", "info/exclude", "info/sparse-checkout"};
-    const std::string src = rel.empty() ? src_root : join_path(src_root, rel);
-    const std::string dest = rel.empty() ? dst : join_path(dst, rel);
-    std::error_code ec;
-    std::filesystem::create_directories(join_path(dest, "objects/info"), ec);
-    std::filesystem::create_directories(join_path(dest, "refs/heads"), ec);
-    std::filesystem::create_directories(join_path(dest, "refs/tags"), ec);
-    if (ec) {
-        return std::unexpected(IoError(ec.value()));
-    }
-    for (const std::string &name : files) {
-        const std::string from = join_path(src, name);
-        struct stat st {};
-        if (::lstat(from.c_str(), &st) != 0) {
-            continue;
-        }
-        if (S_ISLNK(st.st_mode)) {
-            return std::unexpected(err_text("folder repository " + src_root + ": " + join_path(rel, name) +
-                                            " is or passes through a symbolic link; the engine does not follow it"));
-        }
-        if (!S_ISREG(st.st_mode)) {
-            continue;
-        }
-        auto data = read_regular(from);
-        if (!data) {
-            continue;
-        }
-        const std::string to = join_path(dest, name);
-        std::filesystem::create_directories(go_dir(to), ec);
-        std::ofstream out(to, std::ios::binary);
-        out << *data;
-        if (!out) {
-            return std::unexpected(err_text("folder repository " + src_root + ": write " + name));
-        }
-        ::chmod(to.c_str(), 0600);
-    }
-    if (std::filesystem::is_directory(src, ec)) {
-        for (const auto &ent : std::filesystem::directory_iterator(src, ec)) {
-            const std::string name = ent.path().filename().string();
-            if (name.rfind("sharedindex.", 0) != 0) {
-                continue;
-            }
-            auto data = read_regular(ent.path().string());
-            if (data) {
-                std::ofstream out(join_path(dest, name), std::ios::binary);
-                out << *data;
-            }
-        }
-    }
-    const std::vector<std::string> dirs = {"refs", "rebase-merge", "rebase-apply", "sequencer"};
-    for (const std::string &dir : dirs) {
-        const std::string from = join_path(src, dir);
-        if (!std::filesystem::exists(from, ec)) {
-            continue;
-        }
-        struct stat st {};
-        if (::lstat(from.c_str(), &st) != 0) {
-            continue;
-        }
-        if (S_ISLNK(st.st_mode)) {
-            return std::unexpected(err_text("folder repository " + src_root + ": " + join_path(rel, dir) +
-                                            " is or passes through a symbolic link; the engine does not follow it"));
-        }
-        if (!S_ISDIR(st.st_mode)) {
-            continue;
-        }
-        for (const auto &ent : std::filesystem::recursive_directory_iterator(from, ec)) {
-            const std::string full = ent.path().string();
-            const std::string sub = full.substr(src.size() + 1);
-            struct stat lst {};
-            if (::lstat(full.c_str(), &lst) != 0) {
-                continue;
-            }
-            if (S_ISLNK(lst.st_mode)) {
-                return std::unexpected(err_text("folder repository " + src_root + ": " + sub +
-                                                " is or passes through a symbolic link; the engine does not follow it"));
-            }
-            const std::string to = join_path(dest, sub);
-            if (S_ISDIR(lst.st_mode)) {
-                std::filesystem::create_directories(to, ec);
-                continue;
-            }
-            if (!S_ISREG(lst.st_mode)) {
-                continue;
-            }
-            auto data = read_regular(full);
-            if (!data) {
-                continue;
-            }
-            std::filesystem::create_directories(go_dir(join_path(dest, sub)), ec);
-            std::ofstream out(to, std::ios::binary);
-            out << *data;
-            ::chmod(to.c_str(), 0600);
-        }
-    }
-    {
-        std::ofstream out(join_path(dest, "config"), std::ios::binary);
-        out << repo_config(hooks);
-    }
-    if (!alternates.empty()) {
-        std::ofstream out(join_path(dest, "objects/info/alternates"), std::ios::binary);
-        for (const std::string &a : alternates) {
-            out << a << '\n';
-        }
-    }
-    return {};
-}
-
-std::vector<std::string> module_dirs(const std::string &root) {
-    std::vector<std::string> out;
-    const std::string mods = join_path(root, "modules");
-    std::error_code ec;
-    if (!std::filesystem::is_directory(mods, ec)) {
-        return out;
-    }
-    for (const auto &ent : std::filesystem::recursive_directory_iterator(mods, ec)) {
-        if (!ent.is_directory()) {
-            continue;
-        }
-        if (std::filesystem::is_regular_file(join_path(ent.path().string(), "HEAD"), ec)) {
-            std::string rel = ent.path().string().substr(root.size());
-            if (!rel.empty() && rel.front() == '/') {
-                rel.erase(rel.begin());
-            }
-            out.push_back(rel);
-        }
-    }
-    return out;
-}
-
-std::vector<std::string> lower_module_objects(const FolderRecord &folder, const std::string &rel) {
-    std::vector<std::string> out;
-    for (const std::string &lower : folder.lowers) {
-        const std::string dir = join_path(join_path(lower, ".git"), join_path(rel, "objects"));
-        struct stat st {};
-        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            out.push_back(dir);
-        }
-    }
-    return out;
-}
-
-std::expected<std::string, IoError> build_git_view(const FolderRecord &folder) {
-    auto ensured = ensure_shadow_repo(folder);
-    if (!ensured) {
-        return std::unexpected(ensured.error());
-    }
-    const std::string view = git_view_path(folder);
-    const std::string shadow_objs = join_path(shadow_path(folder), "objects");
-    std::error_code ec;
-    std::filesystem::create_directories(go_dir(view), ec);
-    std::filesystem::remove_all(view, ec);
-    auto root = copy_state(folder.git->repo, "", view, folder.git->empty_hooks, {shadow_objs});
-    if (!root) {
-        return std::unexpected(root.error());
-    }
-    for (const std::string &mod : module_dirs(folder.git->repo)) {
-        auto alts = lower_module_objects(folder, mod);
-        alts.push_back(shadow_objs);
-        auto copied = copy_state(folder.git->repo, mod, view, folder.git->empty_hooks, alts);
-        if (!copied) {
-            return std::unexpected(copied.error());
-        }
-    }
-    return view;
-}
 
 pid_t fuse_daemon_pid(const std::string &mountpoint) {
     DIR *dir = ::opendir("/proc");
@@ -1232,12 +932,12 @@ std::expected<std::vector<std::string>, IoError> git_state_missing(Take &s, std:
 std::expected<ShadowReport, IoError> take_shadow(Take &s) {
     ShadowReport rep;
     auto mounted_lower = [&]() -> std::expected<std::string, IoError> {
-        const std::string mask = gitfile_mask(upper_path(*s.folder), s.git_view, s.scratch, s.folder->build_dirs);
+        const std::string mask = gitfile_mask(folder_upper(*s.folder), s.git_view, s.scratch, s.folder->build_dirs);
         std::vector<std::string> all;
         if (!mask.empty()) {
             all.push_back(mask);
         }
-        all.push_back(upper_path(*s.folder));
+        all.push_back(folder_upper(*s.folder));
         all.insert(all.end(), s.folder->lowers.begin(), s.folder->lowers.end());
         std::string joined;
         for (std::size_t i = 0; i < all.size(); ++i) {
@@ -1332,7 +1032,7 @@ std::expected<ShadowReport, IoError> take_shadow(Take &s) {
             }
         }
     }
-    std::vector<std::string> files = upper_files(upper_path(*s.folder));
+    std::vector<std::string> files = upper_files(folder_upper(*s.folder));
     std::map<std::string, std::vector<std::string>> groups;
     for (const std::string &q : files) {
         std::string owner;
@@ -1793,11 +1493,6 @@ std::uint64_t shadow_cap_of(const FolderRecord &folder) {
 
 } // namespace
 
-std::vector<std::string> shadow_git_args(const std::vector<std::string> &args) {
-    std::vector<std::string> argv = {"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"};
-    argv.insert(argv.end(), args.begin(), args.end());
-    return argv;
-}
 
 const std::vector<ShadowGitCall> &last_shadow_git_calls() { return g_trace; }
 
@@ -1838,12 +1533,12 @@ std::expected<ShadowReport, IoError> run_shadow(const ShadowRun &run) {
             std::filesystem::remove_all(path, e);
         }
     } guard{s.scratch};
-    auto view = build_git_view(run.folder);
+    auto view = build_folder_git_view(run.folder);
     if (!view) {
         return std::unexpected(view.error());
     }
     s.git_view = *view;
-    s.shadow = shadow_path(run.folder);
+    s.shadow = shadow_repo(run.folder);
     auto rep = take_shadow(s);
     if (!rep) {
         return std::unexpected(rep.error());
@@ -1857,7 +1552,7 @@ std::expected<ShadowJobReport, IoError> folder_shadow_job(const ShadowRun &run, 
     if (!run.folder.git || run.folder.git->repo.empty()) {
         return std::unexpected(err_text("folder " + run.folder.id + " has no repository of its own; no shadow"));
     }
-    const std::string repo = shadow_path(run.folder);
+    const std::string repo = shadow_repo(run.folder);
     std::map<std::string, std::string> before;
     std::error_code ec;
     if (std::filesystem::exists(repo, ec)) {
@@ -1999,7 +1694,7 @@ std::expected<void, IoError> remove_folder(const Layout &layout, const FolderRec
     }
     WS_KILL_POINT("folder-remove-store-removed");
     if (folder.git && !folder.git->repo.empty()) {
-        auto removed = remove_shadow_repo_of(shadow_path(folder));
+        auto removed = remove_shadow_repo_of(shadow_repo(folder));
         if (!removed) {
             return removed;
         }
@@ -2085,7 +1780,7 @@ std::expected<std::string, IoError> restore_lost(const Layout &layout, FolderRec
 }
 
 std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder) {
-    const std::string repo = shadow_path(folder);
+    const std::string repo = shadow_repo(folder);
     std::error_code ec;
     if (!std::filesystem::is_directory(repo, ec)) {
         return std::unexpected(err_text("no shadow repository " + repo));

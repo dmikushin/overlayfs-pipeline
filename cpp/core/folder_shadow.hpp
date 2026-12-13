@@ -9,17 +9,10 @@
 // builds (serviceGit, shadowGit, noSymFollow). last_shadow_git_calls() is that
 // list for the last run_shadow / folder_shadow_job, program name first.
 //
-// Narrow interfaces this file does not own (parallel slices, not on this base):
-//   W4B swarm/W4B  build_folder_git_view, ensure_shadow_repo, shadow_git_argv,
-//                  service_git_argv, folder_git_env. The private stand-ins
-//                  below are the calls those names satisfy. A merge deletes the
-//                  stand-ins and calls the public functions; it does not keep
-//                  both.
-//   W4G rechain    the masked read-only view mount and upperFiles. Same rule.
-//   folderGitState folder_gitstate_go.go. folder_shadow_job calls GitStateFn.
-//                  A null function is "no git state" (the goldens drive
-//                  run_shadow, which does not call it). This slice does not
-//                  invent a second git-state implementation.
+// The git view and the shadow repository are folder_repo's
+// (build_folder_git_view, ensure_shadow_repo, shadow_git_argv, service_git_argv).
+// The masked read-only view mount and upperFiles stay here: W4G has not landed.
+// folderGitState is GitStateFn; a null function is "no git state".
 
 #pragma once
 
@@ -132,10 +125,6 @@ struct ShadowCommit {
 };
 
 std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder);
-
-/// argv after the program name, as shadowGit builds it
-/// (folder_shadow.go shadowGit). W4B's shadow_git_argv is this slice.
-std::vector<std::string> shadow_git_args(const std::vector<std::string> &args);
 
 /// folderJob(op=remove) and the snapshotter's view removal. Both live outside
 /// this slice (folder.go folderRemove, the snapshot store). An empty function
