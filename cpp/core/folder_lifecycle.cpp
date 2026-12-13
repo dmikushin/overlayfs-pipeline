@@ -970,4 +970,11 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
     return "released " + std::string(id) + "\n";
 }
 
+std::string live_lease_holder(const LifecycleWorld &world, const FolderRecord &record) {
+    if (!record.lease || !lease_is_live(*record.lease, world.lease_idle_seconds)) {
+        return {};
+    }
+    return lease_holder(*record.lease);
+}
+
 } // namespace ws

@@ -2,6 +2,7 @@
 
 #include "core/reaper.hpp"
 
+#include "core/folder_repo.hpp"
 #include "core/lock.hpp"
 #include "core/path_util.hpp"
 
@@ -156,6 +157,12 @@ std::int64_t folder_stamp(const FolderRecord &record) {
     }
     for (const char *name : {"HEAD", "index", "packed-refs"}) {
         note_stamp(join_path(record.git->repo, name), newest);
+    }
+    // keepClientPack touches this file so a waiting shadow job is retried
+    // (folder_shadow.go folderStamp, ruling F8).
+    const std::string shadow = shadow_repo(record);
+    if (!shadow.empty()) {
+        note_stamp(join_path(shadow, "overlayfs-pipeline-delivered"), newest);
     }
     walk_stamp(join_path(record.git->repo, "refs"), newest);
     return newest;

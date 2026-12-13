@@ -160,4 +160,8 @@ std::string folder_lost_reason(const FolderRecord &record);
 /// store/lock.alive. No holder: fusermount3 -u -z only, no signal.
 std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record);
 
+/// liveLease.holder when the record's lease is live, else "". Expiry uses the
+/// wall clock and world.lease_idle_seconds, as folder_lease.go does.
+std::string live_lease_holder(const LifecycleWorld &world, const FolderRecord &record);
+
 } // namespace ws

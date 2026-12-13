@@ -266,6 +266,14 @@ std::expected<void, IoError> empty_dir(const std::string &dir) {
 
 } // namespace
 
+std::string folder_classifier_options(std::string_view store, std::string_view git_repo, std::string_view id) {
+    if (git_repo.empty()) {
+        return ",git_dir=" + go_join(std::string(store), "no-git") + ",git_refs=HEAD";
+    }
+    return ",git_dir=" + shadow_repo(std::string(git_repo), std::string(id)) + ",git_refs=refs/overlayfs-pipeline/head/" +
+           std::string(id);
+}
+
 std::string folder_mount_options(const FolderMountRequest &request) {
     std::string opts = "lowerdir=" + join_colon(request.lowers);
     opts += ",upperdir=" + go_join(request.store, "upper");
@@ -277,13 +285,7 @@ std::string folder_mount_options(const FolderMountRequest &request) {
     opts += ",trash=" + go_join(request.store, "trash");
     opts += ",trash_max=" + std::to_string(request.trash_max_bytes);
     opts += ",max_upper_bytes=" + std::to_string(request.max_upper_bytes);
-    if (request.git_repo.empty()) {
-        opts += ",git_dir=" + go_join(request.store, "no-git");
-        opts += ",git_refs=HEAD";
-    } else {
-        opts += ",git_dir=" + shadow_repo(request.git_repo, request.id);
-        opts += ",git_refs=refs/overlayfs-pipeline/head/" + request.id;
-    }
+    opts += folder_classifier_options(request.store, request.git_repo, request.id);
     if (!request.build_dirs.empty()) {
         opts += ",trash_exclude=" + join_colon(request.build_dirs);
     }
