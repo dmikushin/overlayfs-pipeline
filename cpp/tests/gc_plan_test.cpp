@@ -194,10 +194,9 @@ TEST(GcPlan, OverlayUpPinsSnapshotThroughPublication) {
 // RootChainKeptWithReasonsTheRestLeafFirst: the root kC resolves to its flat
 // checkpoint through the generation, over a three-deep chain. Go's planSweep
 // on these facts keeps kC ("root kC"), kB and kA ("ancestor of ...") as well
-// as flat-kC (through projectGenerations' broken-project root); the plan in
-// this binary keeps flat-kC only. The difference is the divergence
-// core/gc_plan.hpp records, pinned here as measured so a fix has to change
-// this expectation.
+// as flat-kC (through projectGenerations' broken-project root). This
+// expectation is the measured deviation (keep flat-kC alone) that
+// core/gc_plan.hpp records in gc_resolve_root; a fix must change it.
 TEST(GcPlan, RootChainKeptWithReasonsTheRestLeafFirst) {
     const std::string flat = "flat-" + kC;
 

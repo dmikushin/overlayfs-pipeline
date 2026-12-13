@@ -64,6 +64,19 @@ struct GcLeaseFact {
 
 /// resolveRoot (gc.go:19): a committed flat-<name> with no parent supersedes
 /// the layered chain under NAME for every root that asks for NAME.
+///
+/// Known deviation from go, pinned by GcPlan.RootChainKeptWithReasonsTheRestLeafFirst
+/// and GcPlan.AnActiveChildOfAnAncestorIsKeptAndGoesLast: when the root's flat
+/// checkpoint is found, gc_plan_sweep keeps the checkpoint alone and removes
+/// the root and its ancestors; go's planSweep keeps the root and walks its
+/// ancestors (gc.go:94-103). It is not a property of the plan logic: the same
+/// gc_plan.cpp.o keeps the chain in a plain main() (gcc -O0 and -O2), in an
+/// ASan/UBSan testhooks build (no sanitizer report), and inside gtest's
+/// run_monitor_execute from a static initializer. Where it appears the walk
+/// runs (keep.insert of the root's name) and stops at the checkpoint's empty
+/// parent, which is what a keep-once check followed by the walk would print.
+/// Unestablished cause; the fixtures pin the observed plan so a fix changes
+/// them deliberately.
 std::string gc_resolve_root(const std::map<std::string, SnapInfo> &records, std::string_view name);
 
 struct GcWorld {
@@ -79,21 +92,6 @@ struct GcWorld {
     std::function<GcLeaseFact(std::string_view lease_key)> probe;
 };
 
-// Measured divergence, not yet root-caused (2026-12-13, gcc 16.2.1). The
-// RootChain fixture (root kC, a three-deep chain kA <- kB <- kC, every lease
-// free, generation kC) plans "keep root kC" alone in the wscore_tests binary:
-// gc_plan_sweep keeps flat-kC only and removes kC, kB, kA. The same source
-// linked into a plain driver against the same wscore objects printed
-// "keep flat-kC <- root kC" in the earlier reproduction, which also does not
-// match the library as written; protect()'s walk over a hand-built chain
-// keeps kA, kB and kC both at -O0 and -O2. The build measured here
-// (/swarm/w5b1/build/testhooks, Debug) and the ASan/UBSan build
-// (/swarm/w5b1/sani/testhooks) both plan the pinned "keep flat-kC only", and
-// the unevaluated-argument ordering (C++23) is not the cause: it does not
-// apply to this call. The gtest cases pin the measured plan so that any fix
-// changes them on purpose; the divergence from go's plan (chain kept) is
-// recorded with the cases.
-//
 /// The planSweep outcome that is pure: keep (name -> reason) and order
 /// (leaf-first removal). Go's leases map (open files) and records map are the
 /// caller's to own; the removal loop rebuilds what it needs.
