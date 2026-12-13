@@ -33,12 +33,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-
 )
 
 func TestStoreLossReSeedsOnlyTheTipAndTheGitFolderNeedsNoMore(t *testing.T) {
 	fov := testFuseOverlayfs(t)
 	d := t.TempDir()
+	testOwnFuse(t, d)
 	cfg := Config{Root: filepath.Join(d, "root"), State: filepath.Join(d, "state"), View: filepath.Join(d, "view"),
 		Projects: filepath.Join(d, "projects"), ProjectPaths: []string{d}}
 	for _, dir := range []string{cfg.Root, cfg.State, cfg.View, cfg.Projects, filepath.Join(d, "hooks")} {

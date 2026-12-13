@@ -20,6 +20,7 @@ import (
 func TestFolderShadowBoundaryIsThePublishedTip(t *testing.T) {
 	fov := testFuseOverlayfs(t)
 	d := t.TempDir()
+	testOwnFuse(t, d)
 	git := func(gd string, args ...string) string { return restoreGit(t, gd, nil, args...) }
 	mk := func(repo string, files map[string][2]string, msg string, parents ...string) string {
 		args := []string{"commit-tree", mkTree(t, repo, files), "-m", msg}

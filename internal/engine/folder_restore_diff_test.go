@@ -12,10 +12,9 @@ package engine
 // plan; the port refuses the record before planning (exit 3), which is what
 // C3-restore.md asked for.
 //
-// The job mounts with the fork's fuse-overlayfs: testFuseOverlayfs finds it
-// (FOLDER_TEST_FUSE names it; set empty, it is the marker that the host has
-// none and the test skips; unset, a host without one fails the test, so the
-// harness cannot pass by skipping).
+// The job mounts with the fork's fuse-overlayfs: testFuseOverlayfs names the
+// binary built from the submodule commit, or the path in FOLDER_TEST_FUSE.
+// Nothing else is accepted.
 
 import (
 	"encoding/json"
@@ -87,48 +86,45 @@ type shadowSeed struct {
 	taken string
 }
 
-// testFuseOverlayfs: the fork's fuse-overlayfs a differential test mounts with.
-// FOLDER_TEST_FUSE names it; FOLDER_TEST_FUSE="" (set, empty) is the explicit
-// marker that the host has none, and the test skips. Unset, the binary is
-// looked for in the places this estate builds it, and a host with none fails
-// the test: a differential harness that skips whenever it cannot find its
-// oracle's mount passes without proving anything (measured: it skipped on
-// every run of `go test ./cmd/workspace` before this).
+// testFuseOverlayfs is the fork binary a differential test mounts with.
+// FOLDER_TEST_FUSE, when set to a path, names it. Otherwise the only
+// accepted file is fuse-build/fuse-overlayfs-<12 hex of third_party/fuse-overlayfs>.
+// The unversioned fuse-build/fuse-overlayfs link, /usr/bin/fuse-overlayfs and
+// LookPath are not candidates: that link followed the last host build
+// (c0b20fd020a1, not the submodule), TestTrashClassifierClasses failed on it,
+// and the daemons it left behind were that binary (measured 2026-12-13, 48
+// mounts). A missing pin fails the test; it does not skip and it does not
+// substitute another binary.
 func testFuseOverlayfs(t *testing.T) string {
 	t.Helper()
 	if fov, explicit := os.LookupEnv("FOLDER_TEST_FUSE"); explicit {
 		if fov == "" {
-			t.Skip("FOLDER_TEST_FUSE is set empty: this host has no fuse-overlayfs")
+			t.Fatalf("FOLDER_TEST_FUSE is set empty: an empty value is not a fuse binary and is not a skip; unset it to use the pinned fork, or set it to that binary")
 		}
-		if _, err := os.Stat(fov); err != nil {
-			t.Fatalf("FOLDER_TEST_FUSE=%s: %v", fov, err)
+		if st, err := os.Lstat(fov); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			t.Fatalf("FOLDER_TEST_FUSE=%s: want a regular file, not a link to another build (%v)", fov, err)
 		}
 		return fov
 	}
-	home, _ := os.UserHomeDir()
-	// The pinned fork first: the unversioned fuse-build/fuse-overlayfs link
-	// follows whatever build last ran on the host, and its classifier
-	// differed from the pinned one (TestTrashClassifierClasses failed on it).
-	var candidates []string
-	if out, err := exec.Command("git", "-C", "../..", "ls-tree", "HEAD", "third_party/fuse-overlayfs").Output(); err == nil {
-		if f := strings.Fields(string(out)); len(f) >= 3 && len(f[2]) >= 12 {
-			candidates = append(candidates, filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs-"+f[2][:12]))
-		}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("testFuseOverlayfs: home directory: %v; the pinned fuse binary cannot be named", err)
 	}
-	candidates = append(candidates,
-		filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs"),
-		"/usr/local/bin/fuse-overlayfs", "/usr/bin/fuse-overlayfs")
-	for _, p := range candidates {
-		if resolved, err := filepath.EvalSymlinks(p); err == nil {
-			return resolved
-		}
+	out, err := exec.Command("git", "-C", "../..", "ls-tree", "HEAD", "third_party/fuse-overlayfs").CombinedOutput()
+	if err != nil {
+		t.Fatalf("testFuseOverlayfs: git ls-tree HEAD third_party/fuse-overlayfs: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	if p, err := exec.LookPath("fuse-overlayfs"); err == nil {
-		return p
+	f := strings.Fields(string(out))
+	if len(f) < 3 || len(f[2]) < 12 {
+		t.Fatalf("testFuseOverlayfs: git ls-tree HEAD third_party/fuse-overlayfs printed %q, which does not name a commit", strings.TrimSpace(string(out)))
 	}
-	t.Fatalf("no fuse-overlayfs found for the differential test (it mounts with the fork): tried %v; "+
-		"set FOLDER_TEST_FUSE to the binary, or FOLDER_TEST_FUSE= to declare that this host has none", candidates)
-	return ""
+	commit := f[2]
+	pin := filepath.Join(home, "scratch", "overlayfs-pipeline", "fuse-build", "fuse-overlayfs-"+commit[:12])
+	st, err := os.Lstat(pin)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		t.Fatalf("testFuseOverlayfs: pinned fuse binary %s is absent or not a regular file (%v); build commit %s (third_party/fuse-overlayfs) and install that binary at that path. No other fuse-overlayfs is accepted", pin, err, commit)
+	}
+	return pin
 }
 
 // goDiverges: the fixtures whose Go outcome is expected to differ from the

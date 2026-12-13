@@ -5,7 +5,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -35,12 +34,15 @@ func classifyOnce(t *testing.T, fov, opts, child string) string {
 	}
 	o := "lowerdir=" + filepath.Join(base, "lower") + ",upperdir=" + filepath.Join(base, "upper") +
 		",workdir=" + filepath.Join(base, "work") + ",trash=" + filepath.Join(base, "trash") + ",trash_max=1048576" + opts
-	cmd := exec.Command(fov, "-o", o, mnt)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%s: %v %s", o, err, out)
-	}
-	defer exec.Command("fusermount3", "-u", mnt).Run()
+	// After TempDir, so the unmount cleanup runs before RemoveAll. The
+	// defer releases this iteration's mount before the next one starts;
+	// Cleanup is the backstop if the iteration does not return.
+	testFuseMount(t, fov, o, mnt)
+	defer func() {
+		if err := releaseFuseUnder(base); err != nil {
+			t.Errorf("testOwnFuse %s: %s", base, err)
+		}
+	}()
 	if err := os.WriteFile(filepath.Join(mnt, ".git"), []byte("gitdir: "+child+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}

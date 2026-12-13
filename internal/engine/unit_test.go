@@ -59,7 +59,17 @@ func TestMain(m *testing.M) {
 			debug.SetMemoryLimit(int64(n))
 		}
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if left := testFuseLeftovers(); len(left) > 0 {
+		fmt.Fprintf(os.Stderr, "engine TestMain: fuse mounts still present after tests; testOwnFuse did not release them:\n")
+		for _, mnt := range left {
+			fmt.Fprintf(os.Stderr, "  %s\n", mnt)
+		}
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
 }
 
 // parseBytes reads a systemd-style size: digits with an optional K/M/G/T (1024-based).
