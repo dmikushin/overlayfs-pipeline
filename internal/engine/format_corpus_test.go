@@ -192,6 +192,12 @@ func formatCorpusCases() []formatCorpusCase {
 		{name: "argv-log",
 			drives: "internal/engine/argv.go:104 argvSink.write (via setupLogging's redactingHandler)",
 			run:    corpusArgvLog},
+		{name: "git-repo",
+			drives: "internal/engine/folder_repo.go:189 buildFolderRepo (HEAD, sanitizeFolderRepo's config and alternates, the upper .git file)",
+			run:    corpusGitRepoFiles},
+		{name: "folder-head",
+			drives: "internal/engine/folder_agent.go:1062 deliverClientPack (writeAtomic of overlayfs-pipeline-folder-head)",
+			run:    corpusFolderHead},
 	}
 }
 

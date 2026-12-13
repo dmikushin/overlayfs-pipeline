@@ -35,6 +35,7 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
+        {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
     };
 }
 
