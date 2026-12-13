@@ -70,7 +70,7 @@ TEST(Publication, CounterAfterEveryAdmissionMatchesGoGolden) {
         const std::string bytes = ws::test::read_file(ws::admissions_path(state));
         EXPECT_EQ(bytes, golden_body(admission_golden(i))) << "after admission " << i;
     }
-    EXPECT_EQ(counter_of(state), 0) << "the tenth admission resets the counter, which schedules the sweep";
+    EXPECT_EQ(counter_of(state), 0) << "the tenth admission follows count 9, is not due, and resets the file";
 
     // The lock directory is the writer's, created 0700 by MkdirAll.
     struct stat st {};
@@ -108,6 +108,28 @@ TEST(Publication, CounterDefaultsToZeroWhenTheFileIsMissingOrInvalid) {
     ASSERT_TRUE(eighth);
     EXPECT_FALSE(*eighth);
     EXPECT_EQ(counter_of(state), 8);
+}
+
+// Go's counter is an int64 and (count + 1) wraps at MaxInt64; the C++ port
+// must wrap the same way instead of overflowing a signed int, which is
+// undefined behavior. A hand-written file holds the largest count.
+TEST(Publication, CounterWrapsAtInt64MaxLikeGo) {
+    ws::test::TempDir dir;
+    const std::string state = dir.path();
+    {
+        std::ofstream out(ws::admissions_path(state), std::ios::binary | std::ios::trunc);
+        out << "9223372036854775807\n";
+    }
+    // MaxInt64 mod 10 == 7: not due. MaxInt64 + 1 wraps to MinInt64, whose
+    // remainder mod 10 is the int64 -8, and countAdmission hands writeAtomic
+    // fmt.Sprintln of it: a go run probe of fmt.Sprintln((count+1)%int64(10))
+    // reports count=9223372036854775807 due=false sprintln="-8\n"
+    // (swarm/w4d1b/goprobe.txt).
+    auto not_due = ws::count_admission(state, 10, kLockWait);
+    ASSERT_TRUE(not_due) << not_due.error().to_string();
+    EXPECT_FALSE(*not_due);
+    EXPECT_EQ(ws::test::read_file(ws::admissions_path(state)), "-8\n")
+        << "Go: fmt.Sprintln((MaxInt64 + 1) % 10) == fmt.Sprintln(MinInt64 % 10) == \"-8\\n\"";
 }
 
 // Same bytes when MkdirAll of the lock directory has nothing to create: the
@@ -161,7 +183,7 @@ TEST(Publication, HeadCasRefusesAStaleGenerationWithGoWording) {
     ASSERT_TRUE(ws::publish_head(state, "", "published-1"));
     ASSERT_TRUE(ws::publish_head(state, "published-1", "published-2"));
 
-    // publication.go:517, fmt.Errorf("%w: built on %q, head is %q; %q was not published").
+    // publication.go:192, fmt.Errorf("%w: built on %q, head is %q; %q was not published").
     // The values are the shapes a generation name has: a semver tag, a dated
     // name with a leading dash. None of them needs %q's escaping, so the
     // sentence is plain quoting around each.
@@ -199,17 +221,27 @@ TEST(Publication, HeadRefusesAnEmptyHeadFile) {
 // writers that all expect the same generation, exactly one advances the head
 // and nine are refused stale. Without the lock two read the same head and both
 // write, and the head then names a generation no writer was admitted on.
+//
+// The window between the read and the write is otherwise a few microseconds
+// wide, and a build without the lock passed this test 32 of 40 runs. The
+// testhooks build widens it inside publishHead with
+// BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS (core/killpoint.hpp); measured with
+// the flock removed in a scratch copy, this test failed 10 of 10 runs with the
+// delay and caught the lost update in 8 of 40 without it.
 TEST(Publication, ConcurrentPublishKeepsOneWinner) {
     ws::test::TempDir dir;
     const std::string state = dir.path();
     ASSERT_TRUE(ws::publish_head(state, "", "base"));
 
+    // The children inherit it, as with the admission count below; the release
+    // reads no environment and runs the test unwidened.
+    setenv("BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS", "50", 1);
     std::vector<std::unique_ptr<ws::test::Exec>> writers;
     for (int i = 0; i < 10; ++i) {
-        // Inherited env, like the admission children: both configurations run.
         writers.push_back(std::make_unique<ws::test::Exec>(
             WS_SELF, std::vector<std::string>{"--publish-cas", state, "base", "w" + std::to_string(i)}));
     }
+    unsetenv("BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS");
     int won = 0;
     int stale = 0;
     for (auto &writer : writers) {

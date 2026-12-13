@@ -121,6 +121,19 @@ void die(std::string_view point) noexcept {
     ::_exit(137);
 }
 
+void publish_delay() {
+    const char *const value = std::getenv("BUILD_SNAPSHOTTER_TEST_PUBLISH_DELAY_MS");
+    if (value == nullptr || *value == '\0') {
+        return;
+    }
+    char *end = nullptr;
+    const long ms = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || ms <= 0) {
+        return;
+    }
+    ::usleep(static_cast<useconds_t>(ms) * 1000);
+}
+
 void die_store(std::string_view point) noexcept {
     // storeKillPoint does not consult KILL_ONCE (storeloss.go:126-129).
     const char *const value = std::getenv("BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT");
