@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Folder create, release, remove, and recovery of a killed create or remove
+// (internal/engine/folder.go folderCreate / undoCreate / recoverCreate /
+// folderRelease / folderRemove, and folder_shadow.go removeFolder /
+// recoverRemove).
+//
+// Measured reasons kept, not re-decided:
+// - 7ea5363 / 3108877: a folder with no git part (overlay) is not dereferenced
+//   as a repository. Release skips the shadow, remove skips the repo paths.
+// - d5ebf4a: an overlay create pins the base's current version through the
+//   snapshot store. It does not ask git for refs/heads/published.
+// - folder.go folderJobLockPath: the job lock is state/locks/job-<id>, never
+//   folder-job-<id>, because that name is the folder lock of id "job-<id>".
+// - 54fa3af: a failed step leaves the journal. Recovery, not a second
+//   destructive pass in the same process, finishes a killed create or remove.
+//
+// Not this slice: systemd units, the shadow job (the caller supplies
+// take_shadow; without one a git release refuses and the upper stays), the
+// objects-fd receive, and the project YAML loader. The caller passes the
+// resolved project fields folderCreate reads after loadProject.
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/folder_fuse.hpp"
+#include "core/journal_folder.hpp"
+#include "core/snapstore.hpp"
+
+namespace ws {
+
+inline constexpr std::string_view kFolderIdPattern = "^[a-z0-9][a-z0-9-]{0,47}$";
+
+/// folder.go folderID. Empty is false.
+bool folder_id_ok(std::string_view id);
+
+std::string folder_record_file(const Layout &layout, std::string_view id);
+std::string folder_lock_path(const Layout &layout, std::string_view id);
+std::string folder_job_lock_path(const Layout &layout, std::string_view id);
+
+/// state/folders/<id>.json, MarshalIndent("", " "), trailing newline.
+/// A null git part is JSON null, not an omitted key (journal_folder).
+std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecord &record);
+
+/// loadFolder. A git or empty kind with no git object is refused, naming the
+/// file (ruling R6, 93f37aa). An overlay record with git null is accepted.
+std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::string_view id);
+
+/// newID's read (ops.go). A short or failed read is an error naming
+/// crypto/rand, never a token of zero bytes.
+std::expected<std::string, IoError> random_hex(std::size_t bytes, std::string_view source = "/dev/urandom");
+
+struct FolderLock {
+    ovl::sys::UniqueFd fd;
+};
+
+/// lockFolderWithin. Timeout 0 is one try. The refusal names the holders.
+std::expected<FolderLock, IoError> lock_folder(const Layout &layout, std::string_view id,
+                                               std::chrono::milliseconds timeout);
+
+/// lockFolderJobWithin. The path is job-<id>, not folder-<id>.
+std::expected<FolderLock, IoError> lock_folder_job(const Layout &layout, std::string_view id,
+                                                   std::chrono::milliseconds timeout);
+
+/// What folderCreate reads after it has loaded the project. generation is the
+/// overlay base's current version key (already committed in the store). For a
+/// git folder, base and gen_commit are the resolved commits; an empty base
+/// with a canonical repository is `git rev-parse refs/heads/published`.
+struct FolderCreateSpec {
+    std::string project;
+    std::string id;
+    std::string kind; ///< "overlay" or "git"
+    std::string path_in_container;
+    int owner_uid = 0;
+    int owner_gid = -1; ///< -1: same as owner_uid (Go's lookup failure path)
+    std::int64_t max_upper_bytes = 0;
+    std::int64_t trash_max_bytes = 0;
+    std::vector<std::string> build_dirs;
+    std::vector<std::string> ignored_work;
+    std::string created; ///< empty: UTC now, RFC3339
+    std::string generation;
+    std::string base;
+    std::string gen_commit;
+    std::string canonical;
+    std::string repo;
+    std::string empty_hooks;
+    bool as_json = false;
+};
+
+/// Mutates the record the way takeFolderShadow does (sets git.shadow or
+/// git.waiting) and saves it if the job saved it. A failure refuses release
+/// and reap; the upper stays.
+using ShadowTake = std::function<std::expected<void, IoError>(FolderRecord &)>;
+
+struct LifecycleWorld {
+    Layout layout;
+    std::string folders_dir;
+    std::string fuse_bin;
+    SnapshotStore *snaps = nullptr;
+    std::chrono::milliseconds lock_timeout{0};
+    /// lease_idle_seconds. Default 300 (folder_lease.go). 0: never expires by time.
+    double lease_idle_seconds = 300;
+    bool check_linger = true;
+    ShadowTake take_shadow;
+};
+
+struct FolderCreateResult {
+    FolderRecord record;
+    /// "released" is not set. json is the one-line view when as_json, else "".
+    std::string printed;
+};
+
+/// folderCreate. On a returned error the create is undone. A kill leaves the
+/// create journal; recover_create finishes the undo.
+std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec);
+
+/// undoCreate. Idempotent. Does not write a remove journal.
+std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderRecord &record);
+
+/// recoverCreate. A missing journal is success.
+std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id);
+
+/// folderRelease. Prints nothing; the returned line is "released <id>\n".
+/// A live lease is refused. A git folder whose shadow cannot be taken is
+/// refused and remounted. An overlay folder (git null) is removed without a
+/// shadow (7ea5363).
+std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id);
+
+/// folder.go folderRemove. The kill point folder-remove-job-store fires after
+/// the store is gone. folder_shadow's remove_folder calls this as its job host.
+std::expected<void, IoError> folder_remove_job(const FolderRecord &record);
+
+/// removeFolder: folder_shadow.cpp's remove_folder, with this slice's job host
+/// and snapshot view. There is no second remove_folder. forgetFolder's locks
+/// are dropped after that call returns.
+std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRecord &record);
+
+/// recoverRemove. A missing journal is an error (Go reads the file and returns
+/// the read error). The caller lists journals and skips a missing one.
+std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_view id);
+
+/// folderRecover's create and remove loops. id empty: every journal. A busy
+/// lock defers that id (returns success for it). Rechain journals are not
+/// this function. *.restore is not either: restore recovery belongs to
+/// folder_shadow, and this pass must not finish or delete that journal.
+std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view id);
+
+/// folderLostReason. Empty when the upper and every lower exist.
+std::string folder_lost_reason(const FolderRecord &record);
+
+/// The mount folder_fuse started for this record, found by who holds
+/// store/lock.alive. No holder: fusermount3 -u -z only, no signal.
+std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record);
+
+} // namespace ws

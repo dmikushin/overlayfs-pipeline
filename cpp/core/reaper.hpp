@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The idle folder reaper (folder_shadow.go folderReap / gitClean, project.go
+// defaultIdleReapHours) and the daemon's transient-snapshot reaper
+// (reaper.go). d49bcce: idle reap defaults to 24 hours and runs in the
+// daemon, not in a client. 0 disables it. An overlay folder is not reaped:
+// folderTickOne returns before the reaper when Git is nil (7ea5363), and
+// overlayFolder.Clean refuses (O4, no shadow to rebuild from).
+
+#pragma once
+
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "core/folder_lifecycle.hpp"
+#include "core/snapstore.hpp"
+
+namespace ws {
+
+inline constexpr double kDefaultIdleReapHours = 24.0;
+
+/// Absent (nullopt) is 24. A stored 0 is 0 (never).
+double idle_reap_hours(std::optional<double> configured);
+
+/// Newest mtime or ctime, nanoseconds since the epoch, of the upper and, when
+/// the folder has a repository, of HEAD, index, packed-refs and refs/.
+/// Overlay: the upper only (folderStamp's nil-git guard).
+std::int64_t folder_stamp(const FolderRecord &record);
+
+/// time.Since(time.Unix(0, stamp)).Hours().
+double idle_hours(std::int64_t stamp_ns, std::int64_t now_ns);
+
+struct CleanProof {
+    bool clean = false;
+    std::string reason;
+};
+
+/// gitClean. The first failing clause is the reason, at most five items.
+CleanProof git_clean(const FolderRecord &record);
+
+/// overlayFolder.Clean: never clean. The reason names O4.
+CleanProof overlay_clean();
+
+struct ReapResult {
+    std::string text; ///< "removed" or "kept: ..."
+};
+
+/// folderReap. Stops the mount, asks take_shadow when the folder has a
+/// repository, then removes only a clean git folder. Anything else is
+/// remounted and kept. Whether idle has reached the project's threshold is
+/// not decided here: the caller compares idle with hours and calls this only
+/// after that choice (folderTickAfter). hours is for the caller's audit line.
+std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle,
+                                               double hours);
+
+struct SnapReapResult {
+    int walked = 0;
+    int removed = 0;
+};
+
+/// reaper.reap: remove managed transient snapshots (build-, ckpt-, arch-,
+/// rest- plus 32 hex) whose lease file is free. A held or unreadable lease
+/// is left. The lease file is state/leases/<key>.lease.
+std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout);
+
+} // namespace ws
