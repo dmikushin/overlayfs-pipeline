@@ -2,7 +2,9 @@
 //
 // Port of internal/engine/workspace.go saveWorkspaceRecord (163) through
 // loadWorkspaceRecord (141), and of the path helpers they call. The bytes are
-// json.dump(indent=1)'s: one space per level, a final newline, no HTML escaping.
+// json.dump(indent=1)'s: one space per level, a final newline, no HTML escaping
+// (SetEscapeHTML(false), so <, > and & stand; U+2028 and U+2029 are escaped
+// anyway, as encoding/json does).
 
 #include "core/workspace_record.hpp"
 
@@ -134,14 +136,25 @@ bool has_suffix(std::string_view text, std::string_view suffix) {
     return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
 }
 
-// plain_json: encoding/json's default for strings (SetEscapeHTML(false), which
-// saveWorkspaceRecord sets): the escapes of marshal.go, but "<", ">", "&" and
-// U+2028/U+2029 stand as themselves.
+// plain_json: encoding/json's string encoding with SetEscapeHTML(false), which
+// saveWorkspaceRecord sets: the escapes of encode.go's appendString, but "<",
+// ">", "&" stand as themselves. U+2028 and U+2029 do not: appendString escapes
+// them "unconditionally", the HTML flag only decides about <, > and &, so Go
+// writes \u2028 and \u2029 for them even here (measured on Go 1.27).
 void plain_string(std::string &out, std::string_view s) {
     static constexpr char kHex[] = "0123456789abcdef";
     out.push_back('"');
-    for (const char c : s) {
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
         const auto u = static_cast<unsigned char>(c);
+        // U+2028 is E2 80 A8, U+2029 is E2 80 A9. Go escapes the decoded rune,
+        // so these bytes only form one when the whole sequence is there.
+        if (u == 0xe2 && i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(s[i + 2]) == 0xa8 || static_cast<unsigned char>(s[i + 2]) == 0xa9)) {
+            out.append(s[i + 2] == '\xa8' ? "\\u2028" : "\\u2029");
+            i += 2;
+            continue;
+        }
         switch (c) {
         case '"':
             out.append("\\\"");
@@ -371,13 +384,18 @@ void decode_attachments(const json::Value &obj, WorkspaceRecord &rec, std::strin
     }
     std::vector<WorkspaceAttachment> out;
     out.reserve(list->array().size());
-    // d.literalElem: an element of another JSON type still contributes the
-    // element's struct, holding only the fields the source gave, so the error
-    // is recorded there and the walk continues.
+    // d.array grows the slice and d.value fills element i: a null element is
+    // the element's zero value (no error -- null into a struct leaves it as it
+    // is, and the slice grew to hold it), measured on Go 1.27. An element of
+    // any other JSON type still contributes the element's struct, holding only
+    // the fields the source gave, so the error is recorded there and the walk
+    // continues (d.literalStore into a struct).
     for (std::size_t i = 0; i < list->array().size(); ++i) {
         const json::Value &item = list->array()[i];
         WorkspaceAttachment a;
-        if (!item.is_object()) {
+        // A null element is Go's zero workspaceAttachment (d.array grows the
+        // slice, d.value leaves the struct as it is): no error.
+        if (!item.is_object() && !item.is_null()) {
             if (type_error.empty()) {
                 type_error = unmarshal_error({"", element_field("attachments", i, ""),
                                               "engine.workspaceAttachment", ""},
@@ -412,7 +430,9 @@ void decode_caches(const json::Value &obj, WorkspaceRecord &rec, std::string &ty
     for (std::size_t i = 0; i < list->array().size(); ++i) {
         const json::Value &item = list->array()[i];
         WorkspaceCache c;
-        if (!item.is_object()) {
+        // decoder.go: a null element is Go's zero workspaceCache (d.array
+        // grows the slice, d.value leaves the struct as it is): no error.
+        if (!item.is_object() && !item.is_null()) {
             if (type_error.empty()) {
                 type_error = unmarshal_error({"", element_field("caches", i, ""), "engine.workspaceCache", ""},
                                              item.dump());
