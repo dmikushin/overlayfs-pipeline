@@ -143,14 +143,14 @@ std::expected<bool, IoError> count_admission(std::string_view state, int mainten
         count = 0;
     }
     const bool due = count % maintenance_every == 0;
-    // Go's (count + 1) % int64(every): int64 addition wraps, so at MaxInt64
-    // the count becomes MinInt64 and the remainder is negative. A signed +1
-    // here would be undefined behavior, so the increment is unsigned (modulo
-    // 2^64) and the result is cast back the way Go's two's complement reads
-    // it. count is non-negative and EVERY >= 1, so the unsigned remainder is
-    // below EVERY and the cast cannot overflow.
-    const std::int64_t next = static_cast<std::int64_t>(
-        (static_cast<std::uint64_t>(count) + 1) % static_cast<std::uint64_t>(maintenance_every));
+    // Go's (count + 1) % every. Go's int addition wraps, so at MaxInt64 the
+    // sum is MinInt64, and Go's % is truncated toward zero and keeps the
+    // dividend's sign: MinInt64 % 10 == -8. C++ int + 1 is undefined at
+    // MaxInt64, so only the addition is unsigned (modulo 2^64) and cast back to
+    // the value Go's two's complement holds; the % after the cast is C++'s,
+    // which truncates the same way.
+    const std::int64_t sum = static_cast<std::int64_t>(static_cast<std::uint64_t>(count) + 1);
+    const std::int64_t next = sum % maintenance_every;
     // fmt.Sprintln((count+1)%EVERY), which writeAtomic is given: with one
     // operand that is "N\n" (Sprintln's space is only BETWEEN operands), the
     // same bytes as fmt.Sprint plus a newline.
