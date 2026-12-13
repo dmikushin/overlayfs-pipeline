@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -593,7 +594,7 @@ TEST(UpJournal, LiveHolderIsLeftAndDeadHolderIsRolledBack) {
     EXPECT_EQ(ready, 'r');
     expect_ups(ups, {"demo.json"});
 
-    ws::finish_ups(layout);
+    ws::finish_ups(layout, nullptr);
     EXPECT_TRUE(std::filesystem::exists(journal));
     for (const std::string &path : ws::up_rollback_paths(layout, "demo")) {
         EXPECT_TRUE(std::filesystem::exists(path)) << path;
@@ -628,7 +629,7 @@ TEST(UpJournal, LiveHolderIsLeftAndDeadHolderIsRolledBack) {
         EXPECT_FALSE(std::filesystem::exists(path)) << path;
     }
     expect_ups(ups, {});
-    ws::finish_ups(layout);
+    ws::finish_ups(layout, nullptr);
     expect_ups(ups, {});
 }
 
@@ -644,11 +645,157 @@ TEST(UpJournal, RecordPresentIsNotRolledBack) {
     }
     touch(layout.projects + "/demo.json");
     touch(repo + "/HEAD");
-    ws::finish_ups(layout);
+    ws::finish_ups(layout, nullptr);
     EXPECT_TRUE(std::filesystem::exists(journal))
         << "finishExistingUp is not in this slice; a record must keep the journal";
     EXPECT_TRUE(std::filesystem::exists(repo + "/HEAD"))
         << "finish_ups rolled back a project that has a record";
+    expect_ups(ws::up_dir(layout), {"demo.json"});
+}
+
+// A sink that keeps the call and forwards it to a real session, so a test
+// checks both the arguments (message, keys, values) and the bytes.
+struct ForwardingSink final : ws::AuditRecordSink {
+    ws::AuditSession *session = nullptr;
+    std::vector<std::pair<std::string, std::vector<ws::Attr>>> calls;
+    void record(ws::Level level, std::string_view message, std::vector<ws::Attr> attrs) override {
+        // The copy reaches the session: both sides see the same attributes.
+        if (session != nullptr) {
+            session->record(level, message, attrs);
+        }
+        calls.emplace_back(std::string(message), std::move(attrs));
+    }
+};
+
+std::string attr_text(const ws::Attr &a) {
+    switch (a.kind) {
+        case ws::Attr::Kind::String:
+            return a.text;
+        case ws::Attr::Kind::Int:
+            return std::to_string(a.i);
+        case ws::Attr::Kind::Uint:
+            return std::to_string(a.u);
+        default:
+            return "<not a text attribute>";
+    }
+}
+
+TEST(UpJournal, RolledBackKilledUpIsAudited) {
+    ws::test::TempDir dir;
+    const ws::Layout layout = layout_of(dir.path());
+    const std::string journal = ws::up_journal_path(layout, "demo");
+    make_rollback_tree(layout, "demo");
+    {
+        // A killed up: the flock is free, the journal file stays, no record.
+        auto hold = ws::write_up_journal(layout, "demo", 5);
+        ASSERT_TRUE(hold.has_value()) << hold.error().to_string();
+    }
+
+    ws::LogConfig cfg;
+    cfg.log_file = dir("log") + "/audit.jsonl";
+    cfg.state_dir = dir("state");
+    auto session = ws::AuditSession::open(cfg, "corpus");
+    ASSERT_TRUE(session) << session.error().to_string();
+    {
+        ForwardingSink sink;
+        sink.session = session->get();
+        ws::finish_ups(layout, &sink);
+
+        ASSERT_EQ(sink.calls.size(), 1u);
+        EXPECT_EQ(sink.calls[0].first, "killed up of a new project rolled back");
+        const std::vector<ws::Attr> &attrs = sink.calls[0].second;
+        ASSERT_EQ(attrs.size(), 1u) << "Go's auditLogger line has one attribute, project";
+        EXPECT_EQ(attrs[0].key, "project");
+        EXPECT_EQ(attr_text(attrs[0]), "demo");
+        (*session)->flush();
+    }
+
+    // The rolled back up published nothing, so the record is the proof of the
+    // rollback: the journal is gone and the paths are gone.
+    EXPECT_FALSE(std::filesystem::exists(journal));
+    for (const std::string &path : ws::up_rollback_paths(layout, "demo")) {
+        EXPECT_FALSE(std::filesystem::exists(path)) << path;
+    }
+
+    // The audit session ends (destructor joins the thread) before the file is
+    // read, so its close is the happens-before for the append.
+    session->reset();
+    const std::string logged = ws::test::read_file(cfg.log_file);
+    EXPECT_NE(logged.find("killed up of a new project rolled back"), std::string::npos) << logged;
+    EXPECT_NE(logged.find("\"project\":\"demo\""), std::string::npos) << logged;
+}
+
+// A cwd for the duration of one case, restored when it goes out of scope, so
+// a failing assertion cannot leave the test binary in a TempDir that is then
+// removed under it.
+struct Cwd {
+    std::string saved;
+    Cwd() {
+        char *const path = ::getcwd(nullptr, 0);
+        if (path != nullptr) {
+            saved = path;
+            ::free(path);
+        }
+    }
+    ~Cwd() {
+        if (!saved.empty()) {
+            (void)::chdir(saved.c_str());
+        }
+    }
+    Cwd(const Cwd &) = delete;
+    Cwd &operator=(const Cwd &) = delete;
+};
+
+// An empty Layout.projects makes the rollback refuse. Go's
+// filepath.Join("", "demo.git") is "demo.git", a path relative to the cwd,
+// and removeAll("demo.git") would delete a directory there that up never
+// created. This tree's join_path("", "demo") yields "/demo", so
+// up_rollback_paths returns "/demo.git", an absolute path at the host root.
+// under_projects refuses the rollback in both readings and finish_ups stops
+// the pass (journal.cpp:691-695), same as a RemoveAll error
+// (journal.go:223-227). Nothing is deleted: not the five cwd-relative
+// candidates, not a file
+// outside the layout, not the journal.
+TEST(UpJournal, EmptyProjectsRefusesRollbackAndDeletesNothing) {
+    ws::test::TempDir dir;
+    ws::Layout layout; // projects empty, as a Go Config field left empty
+    layout.root = dir("root");
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.root);
+    const std::string cwd = dir("cwd");
+    std::filesystem::create_directories(cwd);
+    const std::string outside = dir("outside");
+    std::filesystem::create_directories(outside);
+    touch(outside + "/sentinel");
+
+    // A killed up: the journal has a free flock and no record, so the pass
+    // takes the rollback branch, not finishExistingUp.
+    const std::string journal = ws::up_journal_path(layout, "demo");
+    {
+        auto hold = ws::write_up_journal(layout, "demo", 6);
+        ASSERT_TRUE(hold.has_value()) << hold.error().to_string();
+    }
+    ASSERT_TRUE(std::filesystem::exists(journal));
+    const std::vector<std::string> candidates = {"demo.git", "demo.git.new", "demo.modules",
+                                                 "demo.live", "demo.claim"};
+    Cwd restore;
+    ASSERT_EQ(::chdir(cwd.c_str()), 0);
+    for (const std::string &relative : candidates) {
+        touch("./" + relative); // touch creates the parent; a bare name has an empty one
+    }
+
+    ws::finish_ups(layout, nullptr);
+
+    for (const std::string &relative : candidates) {
+        EXPECT_TRUE(std::filesystem::exists(relative)) << "refused path was deleted: " << relative;
+    }
+    EXPECT_TRUE(std::filesystem::exists(outside + "/sentinel"));
+    for (const std::string &relative : candidates) {
+        EXPECT_TRUE(std::filesystem::exists(cwd + "/" + relative)) << "cwd file gone: " << relative;
+    }
+    // The journal stays, so the next round (with a real projects) still owns
+    // this up; nothing else in state was removed.
+    EXPECT_TRUE(std::filesystem::exists(journal));
     expect_ups(ws::up_dir(layout), {"demo.json"});
 }
 

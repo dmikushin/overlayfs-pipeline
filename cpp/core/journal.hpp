@@ -19,8 +19,19 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/audit.hpp"
 
 namespace ws {
+
+/// The audit log finishUps writes to, as Go's auditLogger does (journal.go:230,
+/// 266). AuditSession is the production sink. A narrow interface, not the
+/// session: a test hands a recorder that keeps the line and the keys, and
+/// finish_ups / RecoveryPass do not need a log file, a state dir or a thread.
+class AuditRecordSink {
+public:
+    virtual ~AuditRecordSink() = default;
+    virtual void record(Level level, std::string_view message, std::vector<Attr> attrs) = 0;
+};
 
 /// The directories a journal path is built from. Empty projects or control
 /// means unset, the same as a Go Config field left empty (sweepAtomicTemps
@@ -149,7 +160,16 @@ std::expected<void, IoError> remove_up_journal(const Layout &layout, std::string
 /// record is handed to finishExistingUp; that function's project load and
 /// restore are not in this slice, so the journal is left for the next round
 /// (Go's path when finishExistingUp returns an error, journal.go:208-211).
-void finish_ups(const Layout &layout);
+///
+/// AUDIT receives Go's auditLogger line "killed up of a new project rolled
+/// back" with its one attribute, project (journal.go:230). Null is allowed
+/// and then only the stderr warning is written; the daemon passes its
+/// AuditSession, a test that does not check the audit passes null.
+///
+/// The roll-forward record (journal.go:266) has no writer yet: roll-forward
+/// is finish_existing_up, which this slice leaves at the ENOSYS stub, so no
+/// call reaches an audit line for it.
+void finish_ups(const Layout &layout, AuditRecordSink *audit);
 
 // --- release: state/releases/<name> ---------------------------------------
 //
@@ -204,7 +224,9 @@ inline constexpr std::size_t kRecoverySteps = sizeof kRecoveryOrder / sizeof kRe
 
 class RecoveryPass {
 public:
-    explicit RecoveryPass(Layout layout);
+    /// AUDIT is the sink the finishUps step writes its audit lines to; null
+    /// means no audit record (the stderr warning is still written).
+    explicit RecoveryPass(Layout layout, AuditRecordSink *audit = nullptr);
 
     /// Replace the callable of STEP. Returns false when STEP is not one of
     /// kRecoveryOrder: a typo must not silently add a step.
@@ -218,6 +240,7 @@ public:
 
 private:
     Layout layout_;
+    AuditRecordSink *audit_ = nullptr;
     std::function<void(const Layout &)> hooks_[kRecoverySteps];
 };
 
