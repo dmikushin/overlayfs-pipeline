@@ -1,0 +1,184 @@
+# Build for the C++ port of the Workspace service (R9).
+#
+# Two configurations, one source tree:
+#   release    WS_TESTHOOKS=OFF (the default): hooks_release.cpp, whose kill
+#              hook has no branch and no variable name; a test reads a binary
+#              linked against this library and fails if the
+#              BUILD_SNAPSHOTTER_TEST_* names exist in it.
+#   testhooks  WS_TESTHOOKS=ON: cpp/core/hooks_testhooks.cpp, a sample program
+#              printing the hook variable, and the tests that fork children and
+#              let the real hook kill them.
+#
+# In either configuration the build produces:
+#   wscore            static library: the crash-safety core (cpp/core/*.cpp) plus
+#                     the fuse-overlayfs fork sources it reuses (ovl::sys,
+#                     ovl::log, ovl::FsError), compiled from FORK_DIR into THIS
+#                     target (R9: the fork is neither edited nor built through its
+#                     own CMakeLists). 12 modules: see WS_FORK_SOURCES.
+#   wscore_samples    a program linked against wscore that prints the hook
+#                     variable; the strings test reads it
+#   wscore_tests      GoogleTest binary linked against wscore
+#
+# WS_BUILD_FORK_SOURCES=ON (off by default) compiles the fork's WHOLE src/, its
+# overlay and its fuse stack, into wscore: the control that showed the link
+# group below is unnecessary (rebuild with this option to reproduce). The core needs only the
+# modules in WS_FORK_SOURCES.
+#
+# R9: FORK_DIR defaults to ../third_party/fuse-overlayfs (relative to this
+# directory) and must point at an initialised checkout of the fork. A linked
+# worktree of the main repository does not fill its submodule, so a build inside
+# one passes the main checkout's path:
+#   -DFORK_DIR=<main checkout>/third_party/fuse-overlayfs
+#
+# The build directory selects the configuration: configure a fresh directory
+# with -DWS_TESTHOOKS=ON for the testhooks build and never reconfigure a
+# directory from one configuration into the other.
+
+cmake_minimum_required(VERSION 3.25)
+
+project(wscore VERSION 0.1.0 DESCRIPTION "Workspace service in C++, crash-safety core" LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23 CACHE STRING "C++ standard")
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+option(WS_TESTHOOKS "Build with kill hooks (BUILD_SNAPSHOTTER_TEST_*); never ship this" OFF)
+option(WS_BUILD_FORK_SOURCES "Compile the fork's whole src/ into wscore, the link-order control" OFF)
+option(WS_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+if(WS_TESTHOOKS AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    message(FATAL_ERROR "wscore: WS_TESTHOOKS=ON with CMAKE_BUILD_TYPE=Release; "
+            "the testhooks build is Debug and a release build carries no hook")
+endif()
+
+set(FORK_DIR "../third_party/fuse-overlayfs" CACHE PATH
+    "Path to an initialised checkout of the fuse-overlayfs fork")
+get_filename_component(FORK_DIR "${FORK_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set_property(CACHE FORK_DIR PROPERTY VALUE "${FORK_DIR}")
+if(NOT EXISTS "${FORK_DIR}/src/sys/stdfs.cpp")
+    message(FATAL_ERROR "wscore: FORK_DIR=${FORK_DIR} has no src/sys/stdfs.cpp. In a linked "
+            "worktree the fork submodule is empty: pass -DFORK_DIR=<main checkout>/third_party/fuse-overlayfs")
+endif()
+message(STATUS "wscore: fork sources from ${FORK_DIR}")
+
+find_program(WS_CCACHE ccache)
+if(WS_CCACHE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${WS_CCACHE}")
+endif()
+
+find_package(Threads REQUIRED)
+
+add_compile_options(-Wall -Wextra -Werror)
+if(WS_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
+# ---------------------------------------------------------------------------
+# wscore
+# ---------------------------------------------------------------------------
+
+# The fork modules compiled here so that libc is reached only through ovl::sys
+# (the fork's own boundary rule, stdfs.hpp):
+#   error.cpp  the ovl::FsError definitions (sys/io.cpp and stdfs.cpp return
+#              FsError, which is ovl::FsError{errno})
+#   util.cpp   io_error_display, which FsError::to_string uses
+#   log.cpp    ovl::log, which sys/process.cpp uses
+#   dir.cpp    the DIR* owner, which sys/stdfs.cpp uses
+# The fuse-device, mount and openat2 modules are not part of the core.
+set(WS_FORK_SOURCES
+    "${FORK_DIR}/src/sys/mod.cpp"
+    "${FORK_DIR}/src/sys/io.cpp"
+    "${FORK_DIR}/src/sys/stdfs.cpp"
+    "${FORK_DIR}/src/sys/dir.cpp"
+    "${FORK_DIR}/src/sys/fs.cpp"
+    "${FORK_DIR}/src/sys/xattr.cpp"
+    "${FORK_DIR}/src/sys/statx.cpp"
+    "${FORK_DIR}/src/sys/process.cpp"
+    "${FORK_DIR}/src/log.cpp"
+    "${FORK_DIR}/src/error.cpp"
+    "${FORK_DIR}/src/util.cpp")
+
+if(WS_TESTHOOKS)
+    set(WS_HOOKS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/hooks_testhooks.cpp")
+    set(WS_CHILD_ENV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env_testhooks.cpp")
+else()
+    set(WS_HOOKS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/hooks_release.cpp")
+    set(WS_CHILD_ENV_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env_release.cpp")
+endif()
+
+add_library(wscore STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/atomic_write.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/lock.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/child_env.cpp"
+    "${WS_CHILD_ENV_SOURCE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/io_error.cpp"
+    "${WS_HOOKS_SOURCE}"
+    ${WS_FORK_SOURCES})
+target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
+target_compile_features(wscore PUBLIC cxx_std_23)
+target_link_libraries(wscore PUBLIC Threads::Threads)
+if(WS_TESTHOOKS)
+    target_compile_definitions(wscore PUBLIC WS_TESTHOOKS=1)
+endif()
+
+add_executable(wscore_samples "${CMAKE_CURRENT_SOURCE_DIR}/core/samples_main.cpp")
+# The same link group the fork's own daemon uses for its two static libraries
+# (CMakeLists.txt of the fork, fuse-overlayfs target): libc holds weak
+# references to wscore's libc++-only section symbols (fchmod, mkstemp, flock,
+# mkdtemp) and the linker resolves them BEFORE the archive is searched, after
+# which nothing pulls atomic_write.cpp's section in. RESCAN searches wscore
+# again until an iteration adds nothing.
+target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+# Tests build unless the caller passes -DBUILD_TESTING=OFF. include(CTest)
+# defines that option default ON. A bare enable_testing() left BUILD_TESTING
+# unset, the guard below treated unset as off, and ctest then exited 0 with
+# "No tests were found".
+include(CTest)
+if(NOT BUILD_TESTING)
+    message(STATUS "wscore: BUILD_TESTING=OFF, test targets skipped")
+    return()
+endif()
+
+# GoogleTest: the fork's own submodule when initialised (the fork's
+# CMakeLists.txt uses the same path and target names), otherwise the system
+# package (pacman gtest).
+if(EXISTS "${FORK_DIR}/third_party/googletest/CMakeLists.txt")
+    add_subdirectory("${FORK_DIR}/third_party/googletest" "${CMAKE_BINARY_DIR}/googletest" EXCLUDE_FROM_ALL)
+    message(STATUS "wscore: GoogleTest from ${FORK_DIR}/third_party/googletest")
+else()
+    find_package(GTest REQUIRED)
+    message(STATUS "wscore: GoogleTest from the system (no submodule at ${FORK_DIR}/third_party/googletest)")
+endif()
+include(GoogleTest)
+
+# tests/<name>.cpp, every case run against wscore. In the testhooks
+# configuration this is the binary that may fork children and let the real hook
+# kill them; the release configuration runs the same cases, which pass because
+# the hook is a no-op there (the cases that assert a kill are guarded by
+# WS_TESTHOOKS).
+# support.cpp holds the fixtures (TempDir, Child, strings_of) and has no TEST().
+file(GLOB WS_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
+list(SORT WS_TEST_SOURCES)
+
+add_executable(wscore_tests ${WS_TEST_SOURCES})
+# LINK_GROUP RESCAN: see the samples target. The build pauses after finding
+# libc's weak section-symbol references, so a plain `wscore libwscore.a` link
+# order decides for or against archive members (control: WS_BUILD_FORK_SOURCES); the group
+# makes the member set independent of search order.
+target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::gtest GTest::gtest_main)
+# The samples program built FROM THIS LIBRARY: the strings test reads exactly
+# the binary the release configuration (or the testhooks one) produces.
+target_compile_definitions(wscore_tests PRIVATE
+    "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
+    "WS_SELF=\"$<TARGET_FILE:wscore_tests>\"")
+gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
