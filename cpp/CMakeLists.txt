@@ -135,6 +135,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_folder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/journal_points.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_base.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/store_loss.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/snapstore.cpp"
     "${WS_JOURNAL_ENV_SOURCE}"

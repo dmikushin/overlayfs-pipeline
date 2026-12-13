@@ -47,6 +47,13 @@ std::vector<JournalPoint> journal_points() {
         {"folder-rechain", "folder-recorded", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-rechain", "folder-old-view-removed", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
+        // overlay-up is after folder-create in journalPoints(). This table has
+        // no verify-folder row, so the four points stay a subsequence by
+        // landing after folder-create-repo.
+        {"overlay-up", "overlay-record", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-tar", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-seeded", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-version", env, "overlay_base.cpp:ws::overlay_up"},
     };
 }
 
