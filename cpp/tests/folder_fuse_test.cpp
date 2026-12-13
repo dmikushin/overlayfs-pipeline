@@ -411,4 +411,121 @@ TEST(FolderFuse, LifecycleMount) {
     EXPECT_FALSE(gone->mount.in_mountinfo);
 }
 
+// folderMount empties the workdir after folderDirs and before the exec
+// (folder.go:1987-1992): an older fork left work/N after removing a non-empty
+// directory and a later mount could then fail (design D4). The workdir "holds
+// nothing between mounts" (folder.go:1888-1890). Two halves, cheapest first.
+//
+// Ordering: the spawn target is a path that does not exist, so the exec fails
+// with 127 after everything start_folder_mount did before it. The planted
+// entries are gone and work/ itself survives: the emptying ran, and no daemon
+// was ever started, so it ran before the spawn.
+TEST(FolderFuse, StartEmptiesTheWorkdirBeforeTheSpawn) {
+    const std::string dir = std::string(kScratch) + "/empty-" + std::to_string(::getpid());
+    std::filesystem::remove_all(dir);
+    const std::string store = dir + "/store";
+    const std::string work = store + "/work";
+    std::filesystem::create_directories(work + "/3/nested");
+    std::ofstream(work + "/573") << "file above N\n";
+    std::ofstream(work + "/3/nested/leaf") << "old workdir entry\n";
+
+    ws::FolderMountRequest request;
+    request.id = "w2c-empty";
+    request.store = store;
+    request.mountpoint = dir + "/no-such-mount";
+    request.owner_uid = static_cast<int>(::getuid());
+    request.owner_gid = static_cast<int>(::getgid());
+
+    const std::string missing = dir + "/no-such-binary";
+    auto started = ws::start_folder_mount(missing, request);
+    ASSERT_FALSE(started) << "a missing binary must not produce a supervised mount";
+    const std::string why = started.error().to_string();
+    EXPECT_NE(why.find("execve " + missing + " failed"), std::string::npos) << why;
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::is_directory(work, ec)) << "the workdir itself must survive emptying";
+    const auto left = std::filesystem::directory_iterator(work, ec);
+    EXPECT_FALSE(ec) << ec.message();
+    EXPECT_TRUE(left == std::filesystem::directory_iterator()) << "work/ still holds an entry after start";
+    std::filesystem::remove_all(dir);
+
+    // The mount half: a store with the same plant and a real fork. The daemon
+    // has to come up, and the entry could not have survived into a workdir the
+    // daemon accepted (the fork builds its own work/N below it).
+    std::filesystem::create_directories(kScratch);
+    if (!std::filesystem::is_regular_file(kFuseBin)) {
+        GTEST_SKIP() << "fork binary missing at " << kFuseBin;
+    }
+    MountGuard guard;
+    guard.root = std::string(kScratch) + "/empty-mnt-" + std::to_string(::getpid());
+    std::filesystem::remove_all(guard.root);
+    const std::string lower = guard.root + "/lower";
+    const std::string mnt = guard.root + "/mnt";
+    const std::string store2 = guard.root + "/store";
+    for (const std::string &d : {lower, mnt, store2 + "/upper", store2 + "/work", store2 + "/trash"}) {
+        std::filesystem::create_directories(d);
+    }
+    std::filesystem::create_directories(store2 + "/work/2/nested");
+    std::ofstream(store2 + "/work/573") << "file above N\n";
+    std::ofstream(lower + "/hello") << "from-lower\n";
+
+    ws::FolderMountRequest mount_request = request;
+    mount_request.store = store2;
+    mount_request.lowers = {lower};
+    mount_request.mountpoint = mnt;
+    mount_request.trash_max_bytes = 1048576;
+    mount_request.max_upper_bytes = 8388608;
+    auto mounted = ws::start_folder_mount(kFuseBin, mount_request);
+    if (!mounted) {
+        const std::string text = mounted.error().to_string();
+        if (text.find("Operation not permitted") != std::string::npos ||
+            text.find("Permission denied") != std::string::npos) {
+            GTEST_SKIP() << "FUSE mount not permitted for this user: " << text;
+        }
+        FAIL() << text;
+    }
+    guard.mounted = *mounted;
+    // The plant is gone while the daemon serves the mount: the daemon read the
+    // workdir as empty, and the entry could not have survived into it.
+    EXPECT_FALSE(std::filesystem::exists(store2 + "/work/573"));
+    EXPECT_FALSE(std::filesystem::exists(store2 + "/work/2"));
+    std::filesystem::create_directory(mnt + "/dir-after-mount");
+    EXPECT_TRUE(std::filesystem::is_directory(store2 + "/upper/dir-after-mount"));
+    auto stopped = ws::stop_folder_mount(*mounted);
+    ASSERT_TRUE(stopped) << stopped.error().to_string();
+    guard.mounted.reset();
+}
+
+// filepath.Join(filepath.Dir(filepath.Dir(repo)), "shadows", ID+".git")
+// (folder_shadow.go:100). filepath.Dir splits at the LAST separator and cleans
+// only the part before it (internal/filepathlite/path.go), so a trailing slash
+// is the separator that ends the last element and removes just that element:
+// with "/private/proj/folders/x.git/" the first Dir is the repo itself and two
+// Dirs leave "/private/proj/folders", so the shadow is
+// "/private/proj/folders/shadows/x.git"; without the slash two Dirs leave
+// "/private/proj". Measured against go1.27; the no-slash case is the control.
+TEST(FolderFuse, TrailingSlashRepoDerivesGoShadowPath) {
+    ws::FolderMountRequest request;
+    request.id = "x";
+    request.store = "/var/lib/ws/store/x";
+    request.lowers = {"/layers/x"};
+    request.mountpoint = "/run/ws-folders/x/tree";
+    request.git_repo = "/private/proj/folders/x.git/";
+    const std::string opts = ws::folder_mount_options(request);
+    EXPECT_NE(opts.find(",git_dir=/private/proj/folders/shadows/x.git,"), std::string::npos) << opts;
+    EXPECT_NE(opts.find(",git_refs=refs/overlayfs-pipeline/head/x"), std::string::npos) << opts;
+    const std::vector<std::string> argv = ws::folder_mount_argv("/opt/bin/fuse-overlayfs", request);
+    ASSERT_EQ(argv.size(), 4u);
+    EXPECT_EQ(argv[2], opts);
+
+    request.git_repo = "/private/proj/folders/x.git";
+    EXPECT_NE(ws::folder_mount_options(request).find(",git_dir=/private/proj/shadows/x.git,"), std::string::npos)
+        << ws::folder_mount_options(request);
+
+    // Last separator at index 0: Go's Dir("/x.git") is "/", so the shadow is
+    // "/shadows/x.git", absolute (measured against go1.27 filepath.Dir).
+    request.git_repo = "/x.git";
+    EXPECT_NE(ws::folder_mount_options(request).find(",git_dir=/shadows/x.git,"), std::string::npos)
+        << ws::folder_mount_options(request);
+}
+
 } // namespace
