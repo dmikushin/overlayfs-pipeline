@@ -46,7 +46,15 @@ std::vector<JournalPoint> journal_points() {
         {"folder-rechain", "folder-applied", env, "folder_rechain.cpp:rechain_apply"},
         {"folder-rechain", "folder-recorded", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-rechain", "folder-old-view-removed", env, "folder_rechain.cpp:finish_rechain"},
+        {"folder-create", "folder-create-journaled", env, "folder_lifecycle.cpp:ws::folder_create"},
+        {"folder-create", "folder-create-view", env, "folder_lifecycle.cpp:ws::folder_create"},
         {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
+        {"folder-create", "folder-create-prepared", env, "folder_lifecycle.cpp:ws::folder_create"},
+        {"folder-create", "folder-create-mounted", env, "folder_lifecycle.cpp:ws::folder_create"},
+        {"folder-remove", "folder-remove-journaled", env, "folder_lifecycle.cpp:ws::remove_folder"},
+        {"folder-remove", "folder-remove-store-removed", env, "folder_lifecycle.cpp:ws::remove_folder"},
+        {"folder-remove", "folder-remove-job-store", env, "folder_lifecycle.cpp:folder_remove_job"},
+        {"folder-remove", "folder-remove-record-removed", env, "folder_lifecycle.cpp:ws::remove_folder"},
     };
 }
 

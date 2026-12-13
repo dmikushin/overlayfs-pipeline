@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Folder create/release/remove and the idle reaper. Goldens are the format
+// corpus. Kill points are a fresh exec of wscore_lifecycle_child; recovery
+// runs in this process with no KILL_AT, and every mount is stopped here.
+
+#include "core/folder_lifecycle.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/journal_points.hpp"
+#include "core/reaper.hpp"
+
+#include "support.hpp"
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <fstream>
+#include <set>
+#include <sstream>
+
+#ifndef WS_FUSE_BIN
+#error "WS_FUSE_BIN"
+#endif
+#ifndef WS_LIFECYCLE_CHILD
+#error "WS_LIFECYCLE_CHILD"
+#endif
+#ifndef WS_FORMATS_DIR
+#error "WS_FORMATS_DIR"
+#endif
+
+namespace {
+
+std::string slurp(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+std::string golden_body(const std::string &name) {
+    const std::string raw = ws::test::read_file(std::string(WS_FORMATS_DIR) + "/" + name + ".golden");
+    EXPECT_FALSE(raw.empty()) << name;
+    std::string_view rest = raw;
+    while (rest.starts_with('#')) {
+        const auto nl = rest.find('\n');
+        if (nl == std::string_view::npos) {
+            return {};
+        }
+        rest.remove_prefix(nl + 1);
+    }
+    return std::string(rest);
+}
+
+int run_argv(const std::vector<std::string> &args) {
+    const pid_t pid = ::fork();
+    EXPECT_GE(pid, 0);
+    if (pid == 0) {
+        std::vector<char *> argv;
+        for (const std::string &arg : args) {
+            argv.push_back(const_cast<char *>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+        ::execv(args[0].c_str(), argv.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return -1;
+}
+
+std::string git_commit(const std::string &repo) {
+    EXPECT_EQ(run_argv({"/usr/bin/git", "init", "-q", repo}), 0);
+    EXPECT_EQ(run_argv({"/usr/bin/git", "-C", repo, "config", "user.email", "t@example"}), 0);
+    EXPECT_EQ(run_argv({"/usr/bin/git", "-C", repo, "config", "user.name", "t"}), 0);
+    {
+        std::ofstream out(repo + "/f");
+        out << "x\n";
+    }
+    EXPECT_EQ(run_argv({"/usr/bin/git", "-C", repo, "add", "f"}), 0);
+    EXPECT_EQ(run_argv({"/usr/bin/git", "-C", repo, "commit", "-q", "-m", "m"}), 0);
+    int pipes[2];
+    EXPECT_EQ(::pipe(pipes), 0);
+    const pid_t pid = ::fork();
+    EXPECT_GE(pid, 0);
+    if (pid == 0) {
+        ::dup2(pipes[1], 1);
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        ::execl("/usr/bin/git", "git", "-C", repo.c_str(), "rev-parse", "HEAD", nullptr);
+        ::_exit(127);
+    }
+    ::close(pipes[1]);
+    std::string out;
+    char buf[64];
+    while (true) {
+        const ssize_t n = ::read(pipes[0], buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(pipes[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+struct Fixture {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    ws::SnapshotStore store;
+    std::string folders;
+    std::string generation = "ov.1.dir-1";
+
+    explicit Fixture(const std::string &name) : dir() {
+        layout.root = dir(name + "/root");
+        layout.state = dir(name + "/state");
+        folders = dir(name + "/folders");
+        std::filesystem::create_directories(layout.root);
+        std::filesystem::create_directories(layout.state);
+        std::filesystem::create_directories(folders);
+        auto opened = ws::SnapshotStore::open_meta(dir(name + "/snaps"));
+        EXPECT_TRUE(opened) << (opened ? "" : opened.error().text);
+        if (opened) {
+            store = std::move(*opened);
+        }
+        auto prepared = store.prepare("v1", "");
+        EXPECT_TRUE(prepared) << (prepared ? "" : prepared.error().text);
+        auto committed = store.commit(generation, "v1");
+        EXPECT_TRUE(committed) << (committed ? "" : committed.error().text);
+    }
+
+    ~Fixture() {
+        store.close();
+        (void)ws::unmount_quiet(folders + "/f1/tree");
+        (void)ws::unmount_quiet(folders + "/f1.repo/f1.git");
+    }
+
+    ws::LifecycleWorld world() {
+        ws::LifecycleWorld out;
+        out.layout = layout;
+        out.folders_dir = folders;
+        out.fuse_bin = WS_FUSE_BIN;
+        out.snaps = &store;
+        out.check_linger = true;
+        return out;
+    }
+
+    void write_world(const std::string &extra = {}) {
+        std::ofstream out(dir.path() + "/world.txt");
+        out << "root=" << layout.root << "\n";
+        out << "state=" << layout.state << "\n";
+        out << "folders=" << folders << "\n";
+        out << "fuse=" << WS_FUSE_BIN << "\n";
+        out << "id=f1\n";
+        out << "project=ov\n";
+        out << "path=/src/tree\n";
+        out << "uid=" << ::getuid() << "\n";
+        out << "gid=" << ::getgid() << "\n";
+        out << "generation=" << generation << "\n";
+        out << "snaps=" << dir.path() << "/" << std::filesystem::path(layout.root).parent_path().filename().string()
+            << "/snaps\n";
+        out << extra;
+    }
+};
+
+ws::FolderCreateSpec overlay_spec() {
+    ws::FolderCreateSpec spec;
+    spec.project = "ov";
+    spec.id = "f1";
+    spec.kind = "overlay";
+    spec.path_in_container = "/src/tree";
+    spec.owner_uid = static_cast<int>(::getuid());
+    spec.owner_gid = static_cast<int>(::getgid());
+    spec.max_upper_bytes = 1 << 20;
+    spec.trash_max_bytes = 1 << 20;
+    spec.created = "2026-12-08T10:00:00Z";
+    spec.generation = "ov.1.dir-1";
+    return spec;
+}
+
+int exec_child(const std::string &mode, const std::string &root, const std::string &point) {
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        if (!ws::test::set_parent_death_signal(ws::test::kChildDeathSignal) || ::getppid() != parent) {
+            ::_exit(127);
+        }
+        if (!point.empty()) {
+            ::setenv("BUILD_SNAPSHOTTER_TEST_KILL_AT", point.c_str(), 1);
+        }
+        const char *argv[] = {WS_LIFECYCLE_CHILD, mode.c_str(), root.c_str(), nullptr};
+        ::execv(WS_LIFECYCLE_CHILD, const_cast<char **>(argv));
+        ::_exit(127);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        return -WTERMSIG(status);
+    }
+    return WEXITSTATUS(status);
+}
+
+std::vector<std::string> family_points(std::string_view family) {
+    std::vector<std::string> out;
+    std::istringstream lines(ws::format_journal_points());
+    std::string line;
+    const std::string prefix = std::string(family) + "\t";
+    while (std::getline(lines, line)) {
+        if (line.rfind(prefix, 0) == 0) {
+            const auto tab = line.find('\t', prefix.size());
+            out.push_back(line.substr(prefix.size(), tab - prefix.size()));
+        }
+    }
+    return out;
+}
+
+bool mount_gone(const std::string &mountpoint) {
+    const std::string table = slurp("/proc/self/mountinfo");
+    return table.find(mountpoint) == std::string::npos;
+}
+
+} // namespace
+
+TEST(FolderLifecycle, RecordGoldensRoundTrip) {
+    for (const char *name : {"folder-record", "folder-record-minimal"}) {
+        SCOPED_TRACE(name);
+        const std::string body = golden_body(name);
+        auto parsed = ws::parse_folder_record_json(body, name);
+        ASSERT_TRUE(parsed) << parsed.error().to_string();
+        ws::test::TempDir dir;
+        ws::Layout layout;
+        layout.state = dir("state");
+        std::filesystem::create_directories(layout.state);
+        ASSERT_TRUE(ws::save_folder(layout, *parsed));
+        EXPECT_EQ(slurp(ws::folder_record_file(layout, parsed->id)), body);
+    }
+    const std::string created = golden_body("folder-create-journal");
+    auto record = ws::parse_folder_record_json(created, "folder-create-journal");
+    ASSERT_TRUE(record) << record.error().to_string();
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state);
+    ASSERT_TRUE(ws::write_folder_create_journal(layout, *record));
+    EXPECT_EQ(slurp(ws::folder_create_path(layout, record->id)), created);
+    ASSERT_TRUE(ws::write_folder_remove_journal(layout, *record));
+    const std::string removed = golden_body("folder-remove-journal");
+    auto removed_record = ws::parse_folder_record_json(removed, "folder-remove-journal");
+    ASSERT_TRUE(removed_record);
+    ws::Layout layout2 = layout;
+    ASSERT_TRUE(ws::write_folder_remove_journal(layout2, *removed_record));
+    EXPECT_EQ(slurp(ws::folder_remove_path(layout2, removed_record->id)), removed);
+}
+
+TEST(FolderLifecycle, JobLockIsOutsideTheFolderNamespace) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    const std::vector<std::string> ids = {"x", "job-x", "job-job-x", "a" + std::string(46, 'z'), "a-x", "x-a"};
+    std::vector<ws::FolderLock> held;
+    for (const std::string &id : ids) {
+        const std::string job = ws::folder_job_lock_path(layout, id);
+        EXPECT_FALSE(std::filesystem::path(job).filename().string().starts_with("folder-")) << job;
+        for (const std::string &other : ids) {
+            EXPECT_NE(job, ws::folder_lock_path(layout, other)) << id << " vs " << other;
+        }
+        auto job_lock = ws::lock_folder_job(layout, id, std::chrono::milliseconds{0});
+        ASSERT_TRUE(job_lock) << job_lock.error().to_string();
+        auto folder_lock = ws::lock_folder(layout, id, std::chrono::milliseconds{0});
+        ASSERT_TRUE(folder_lock) << folder_lock.error().to_string();
+        held.push_back(std::move(*job_lock));
+        held.push_back(std::move(*folder_lock));
+    }
+    auto again = ws::lock_folder_job(layout, "job-x", std::chrono::milliseconds{0});
+    EXPECT_FALSE(again);
+}
+
+TEST(FolderLifecycle, RecordWithoutGitIsRefusedForAGitKind) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    ws::FolderRecord record;
+    record.id = "f1";
+    record.project = "p";
+    record.kind = "git";
+    record.generation = "g";
+    record.view = "folder-f1-1";
+    record.views = 1;
+    record.mount = "/m";
+    record.parent = "/p";
+    record.path_in_container = "/src";
+    record.store = "/s";
+    record.created = "2026-12-08T10:00:00Z";
+    ASSERT_TRUE(ws::save_folder(layout, record));
+    auto loaded = ws::load_folder(layout, "f1");
+    ASSERT_FALSE(loaded);
+    EXPECT_NE(loaded.error().to_string().find("no \"git\" object"), std::string::npos);
+    record.kind = "overlay";
+    ASSERT_TRUE(ws::save_folder(layout, record));
+    auto overlay = ws::load_folder(layout, "f1");
+    ASSERT_TRUE(overlay) << overlay.error().to_string();
+    EXPECT_FALSE(overlay->git);
+}
+
+TEST(FolderLifecycle, OverlayCreateRefusesABaseCommit) {
+    Fixture fixture("base");
+    auto world = fixture.world();
+    auto spec = overlay_spec();
+    spec.base = std::string(40, 'a');
+    auto ran = ws::folder_create(world, spec);
+    ASSERT_FALSE(ran);
+    EXPECT_NE(ran.error().to_string().find("overlay base"), std::string::npos);
+}
+
+TEST(FolderLifecycle, OverlayCreateAndReleaseLeaveNothing) {
+    Fixture fixture("life");
+    auto world = fixture.world();
+    auto ran = ws::folder_create(world, overlay_spec());
+    ASSERT_TRUE(ran) << ran.error().to_string();
+    EXPECT_EQ(ran->record.kind, "overlay");
+    EXPECT_FALSE(ran->record.git);
+    EXPECT_EQ(ran->record.generation, "ov.1.dir-1");
+    EXPECT_FALSE(ran->record.lowers.empty());
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_create_path(fixture.layout, "f1")));
+    EXPECT_TRUE(std::filesystem::exists(ran->record.mount));
+    auto released = ws::folder_release(world, static_cast<int>(::getuid()), "f1");
+    ASSERT_TRUE(released) << released.error().to_string();
+    EXPECT_EQ(*released, "released f1\n");
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+    EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
+}
+
+TEST(Reaper, IdleDefaultAndGitClean) {
+    EXPECT_EQ(ws::idle_reap_hours(std::nullopt), 24.0);
+    EXPECT_EQ(ws::idle_reap_hours(0), 0.0);
+    EXPECT_EQ(ws::idle_reap_hours(1.5), 1.5);
+    ws::FolderRecord record;
+    record.git = ws::FolderGit{};
+    auto none = ws::git_clean(record);
+    EXPECT_FALSE(none.clean);
+    EXPECT_NE(none.reason.find("no shadow"), std::string::npos);
+    ws::FolderShadow shadow;
+    shadow.clean = false;
+    record.git->shadow = shadow;
+    EXPECT_FALSE(ws::git_clean(record).clean);
+    shadow.clean = true;
+    shadow.git_work = {"stash", "notes", "a", "b", "c", "d"};
+    record.git->shadow = shadow;
+    const auto work = ws::git_clean(record);
+    EXPECT_FALSE(work.clean);
+    EXPECT_EQ(work.reason, "git state that is work: stash; notes; a; b; c");
+    shadow.git_work.clear();
+    shadow.ignored_work = {"k"};
+    record.git->shadow = shadow;
+    EXPECT_FALSE(ws::git_clean(record).clean);
+    shadow.ignored_work.clear();
+    record.git->shadow = shadow;
+    EXPECT_TRUE(ws::git_clean(record).clean);
+    EXPECT_FALSE(ws::overlay_clean().clean);
+}
+
+TEST(Reaper, AbandonedTransientSnapshotGoesAndAHeldLeaseStays) {
+    ws::test::TempDir dir;
+    ws::Layout layout;
+    layout.state = dir("state");
+    std::filesystem::create_directories(layout.state + "/leases");
+    auto store = ws::SnapshotStore::open_meta(dir("snaps"));
+    ASSERT_TRUE(store);
+    const std::string free_name = "build-" + std::string(32, 'a');
+    const std::string held_name = "ckpt-" + std::string(32, 'b') + "-view";
+    ASSERT_TRUE(store->prepare(free_name, ""));
+    ASSERT_TRUE(store->prepare(held_name, ""));
+    const std::string lease = layout.state + "/leases/" + held_name.substr(0, std::string("ckpt-").size() + 32) + ".lease";
+    const int fd = ::open(lease.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    const int locked = ::flock(fd, LOCK_EX);
+    ASSERT_EQ(locked, 0);
+    auto reaped = ws::reap_abandoned_snapshots(*store, layout);
+    ASSERT_TRUE(reaped) << reaped.error().text;
+    EXPECT_GE(reaped->removed, 1);
+    auto gone = store->stat(free_name);
+    EXPECT_FALSE(gone);
+    auto stayed = store->stat(held_name);
+    EXPECT_TRUE(stayed) << (stayed ? "" : stayed.error().text);
+    ::flock(fd, LOCK_UN);
+    ::close(fd);
+    store->close();
+}
+
+TEST(FolderLifecycle, KillPointsConverge) {
+    const auto create_points = family_points("folder-create");
+    const auto remove_points = family_points("folder-remove");
+    ASSERT_EQ(create_points.size(), 5u);
+    ASSERT_EQ(remove_points.size(), 4u);
+#if !defined(WS_TESTHOOKS)
+    GTEST_SKIP() << "the release hook does not die; the testhooks build kills the child";
+#endif
+    const std::string canon_root_holder;
+    (void)canon_root_holder;
+    for (const std::string &point : create_points) {
+        SCOPED_TRACE(point);
+        Fixture fixture("kcreate-" + point);
+        const std::string canon = fixture.dir("canon");
+        const std::string oid = git_commit(canon);
+        ASSERT_EQ(oid.size(), 40u);
+        const std::string repo = fixture.dir("private/folders/f1.git");
+        const std::string hooks = fixture.dir("private/empty-hooks");
+        std::filesystem::create_directories(fixture.dir("private"));
+        fixture.write_world("kind=git\nbase=" + oid + "\ngen_commit=" + oid + "\ncanonical=" + canon + "/.git\nrepo=" +
+                            repo + "\nhooks=" + hooks + "\n");
+        const int status = exec_child("create", fixture.dir.path(), point);
+        EXPECT_EQ(status, -SIGKILL) << point;
+        auto world = fixture.world();
+        auto recovered = ws::recover_folder_journals(world, "f1");
+        EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        EXPECT_FALSE(std::filesystem::exists(ws::folder_create_path(fixture.layout, "f1")));
+        EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+        EXPECT_FALSE(std::filesystem::exists(fixture.layout.root + "/folders/f1"));
+        EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
+        auto view = fixture.store.stat("folder-f1-1");
+        EXPECT_FALSE(view);
+    }
+    for (const std::string &point : remove_points) {
+        SCOPED_TRACE(point);
+        Fixture fixture("kremove-" + point);
+        auto world = fixture.world();
+        auto created = ws::folder_create(world, overlay_spec());
+        ASSERT_TRUE(created) << created.error().to_string();
+        (void)ws::stop_folder_daemon(created->record);
+        fixture.write_world("kind=overlay\n");
+        const int status = exec_child("remove", fixture.dir.path(), point);
+        EXPECT_EQ(status, -SIGKILL) << point;
+        auto recovered = ws::recover_folder_journals(world, "f1");
+        EXPECT_TRUE(recovered) << (recovered ? "" : recovered.error().to_string());
+        EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(fixture.layout, "f1")));
+        EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+        EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
+    }
+}
+
+TEST(FolderLifecycle, ReapRemovesACleanGitFolderAndKeepsADirtyOne) {
+    Fixture fixture("reap");
+    auto world = fixture.world();
+    auto created = ws::folder_create(world, overlay_spec());
+    ASSERT_TRUE(created) << created.error().to_string();
+    (void)ws::stop_folder_daemon(created->record);
+    ws::FolderRecord dirty = created->record;
+    dirty.kind = "git";
+    dirty.git = ws::FolderGit{};
+    dirty.git->repo = fixture.dir("norepo.git");
+    dirty.git->shadow = ws::FolderShadow{};
+    dirty.git->shadow->clean = false;
+    std::filesystem::create_directories(dirty.git->repo);
+    std::filesystem::create_directories(dirty.store + "/upper");
+    ASSERT_TRUE(ws::save_folder(fixture.layout, dirty));
+    world.take_shadow = [](ws::FolderRecord &) -> std::expected<void, ws::IoError> { return {}; };
+    auto kept = ws::folder_reap(world, dirty, 25, 24);
+    if (!kept) {
+        (void)ws::stop_folder_daemon(dirty);
+    }
+    ASSERT_TRUE(kept) << kept.error().to_string();
+    EXPECT_EQ(kept->text.find("kept:"), 0u) << kept->text;
+    (void)ws::stop_folder_daemon(dirty);
+    dirty.git->shadow->clean = true;
+    auto removed = ws::folder_reap(world, dirty, 25, 24);
+    ASSERT_TRUE(removed) << removed.error().to_string();
+    EXPECT_EQ(removed->text, "removed");
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_record_file(fixture.layout, "f1")));
+    EXPECT_TRUE(mount_gone(fixture.folders + "/f1/tree"));
+}

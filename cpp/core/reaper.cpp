@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "core/reaper.hpp"
+
+#include "core/lock.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#include <chrono>
+#include <filesystem>
+
+#include "sys/stdfs.hpp"
+
+namespace ws {
+namespace {
+
+IoError fail(int err, std::string text) { return IoError(err, std::move(text)); }
+
+std::string join_path(std::string_view left, std::string_view right) {
+    if (left.empty()) {
+        return std::string(right);
+    }
+    if (right.empty()) {
+        return std::string(left);
+    }
+    if (left.back() == '/') {
+        return std::string(left) + "/" + std::string(right);
+    }
+    return std::string(left) + "/" + std::string(right);
+}
+
+void note_stamp(const std::string &path, std::int64_t &newest) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return;
+    }
+    const std::int64_t mtime = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+    const std::int64_t ctime = static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
+    if (mtime > newest) {
+        newest = mtime;
+    }
+    if (ctime > newest) {
+        newest = ctime;
+    }
+}
+
+void walk_stamp(const std::string &root, std::int64_t &newest) {
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        return;
+    }
+    note_stamp(root, newest);
+    if (!std::filesystem::is_directory(root, ec)) {
+        return;
+    }
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+        note_stamp(entry.path().string(), newest);
+    }
+}
+
+std::vector<std::string> first_n(const std::vector<std::string> &items, std::size_t n) {
+    if (items.size() <= n) {
+        return items;
+    }
+    return std::vector<std::string>(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(n));
+}
+
+std::string join_semi(const std::vector<std::string> &items) {
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) {
+            out += "; ";
+        }
+        out += items[i];
+    }
+    return out;
+}
+
+std::string join_comma(const std::vector<std::string> &items) {
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i != 0) {
+            out += ", ";
+        }
+        out += items[i];
+    }
+    return out;
+}
+
+bool managed_name(std::string_view name) {
+    auto prefix_ok = [&](std::string_view prefix) {
+        if (!name.starts_with(prefix) || name.size() < prefix.size() + 32) {
+            return false;
+        }
+        for (std::size_t i = 0; i < 32; ++i) {
+            const char c = name[prefix.size() + i];
+            const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return prefix_ok("build-") || prefix_ok("ckpt-") || prefix_ok("arch-") || prefix_ok("rest-");
+}
+
+std::string lease_key(std::string_view name) {
+    if (!managed_name(name)) {
+        return std::string(name);
+    }
+    std::size_t hex = 0;
+    for (std::string_view prefix : {"build-", "ckpt-", "arch-", "rest-"}) {
+        if (name.starts_with(prefix)) {
+            hex = prefix.size() + 32;
+            break;
+        }
+    }
+    return std::string(name.substr(0, hex));
+}
+
+bool lease_held(const std::string &path) {
+    auto opened = ovl::sys::stdfs::open(path, O_RDWR, 0);
+    if (!opened) {
+        // A missing lease is free. Any other open failure is not a free lease:
+        // the reaper leaves the snapshot for the next sweep (reaper.go).
+        return opened.error() != ENOENT;
+    }
+    auto locked = lock_within(opened->as_raw_fd(), LockMode::Exclusive, std::chrono::milliseconds{0}, "lease", path);
+    if (!locked && locked.error().errno_value == ETIMEDOUT) {
+        return true;
+    }
+    return false;
+}
+
+FolderMountRequest mount_of(const FolderRecord &record) {
+    FolderMountRequest request;
+    request.id = record.id;
+    request.store = record.store;
+    request.lowers = record.lowers;
+    request.mountpoint = record.mount;
+    request.owner_uid = static_cast<int>(record.owner_uid);
+    request.owner_gid = static_cast<int>(record.owner_gid);
+    request.trash_max_bytes = static_cast<std::uint64_t>(record.trash_max_bytes);
+    request.max_upper_bytes = static_cast<std::uint64_t>(record.max_upper_bytes);
+    request.build_dirs = record.build_dirs;
+    if (record.git) {
+        request.git_repo = record.git->repo;
+    }
+    return request;
+}
+
+} // namespace
+
+double idle_reap_hours(std::optional<double> configured) {
+    if (!configured) {
+        return kDefaultIdleReapHours;
+    }
+    return *configured;
+}
+
+std::int64_t folder_stamp(const FolderRecord &record) {
+    std::int64_t newest = 0;
+    walk_stamp(join_path(record.store, "upper"), newest);
+    if (!record.git || record.git->repo.empty()) {
+        return newest;
+    }
+    for (const char *name : {"HEAD", "index", "packed-refs"}) {
+        note_stamp(join_path(record.git->repo, name), newest);
+    }
+    walk_stamp(join_path(record.git->repo, "refs"), newest);
+    return newest;
+}
+
+double idle_hours(std::int64_t stamp_ns, std::int64_t now_ns) {
+    const double delta = static_cast<double>(now_ns - stamp_ns);
+    return delta / (3600.0 * 1000000000.0);
+}
+
+CleanProof git_clean(const FolderRecord &record) {
+    if (!record.git || !record.git->shadow) {
+        return {false, "no shadow is recorded, so nothing shows the folder's state"};
+    }
+    const FolderShadow &shadow = *record.git->shadow;
+    if (!shadow.clean) {
+        return {false, "uncommitted changes (index or working tree differ from HEAD, untracked files included)"};
+    }
+    if (!shadow.git_work.empty()) {
+        return {false, "git state that is work: " + join_semi(first_n(shadow.git_work, 5))};
+    }
+    if (!shadow.ignored_work.empty()) {
+        return {false, "ignored files outside the build directories count as work: " +
+                           join_comma(first_n(shadow.ignored_work, 5))};
+    }
+    return {true, {}};
+}
+
+CleanProof overlay_clean() {
+    return {false, "an overlay folder has no shadow to rebuild its runtime from yet (O4)"};
+}
+
+std::expected<ReapResult, IoError> folder_reap(LifecycleWorld &world, FolderRecord record, double idle, double hours) {
+    auto kept = [&](std::string reason) -> ReapResult {
+        return ReapResult{"kept: " + reason};
+    };
+    if (record.git && record.git->waiting && folder_stamp(record) <= record.git->waiting->stamp) {
+        return kept("it waits for its next request (ruling F8): " + record.git->waiting->reason);
+    }
+    if (auto stopped = stop_folder_daemon(record); !stopped) {
+        return std::unexpected(stopped.error());
+    }
+    const bool has_repo = record.git && !record.git->repo.empty();
+    if (has_repo) {
+        if (!world.take_shadow) {
+            auto remounted = start_folder_mount(world.fuse_bin, mount_of(record));
+            std::string text = "folder reaper: shadow could not be taken";
+            if (!remounted) {
+                text += "; and the folder could not be mounted again: " + remounted.error().to_string();
+            }
+            return std::unexpected(fail(EAGAIN, text));
+        }
+        auto took = world.take_shadow(record);
+        if (!took) {
+            auto remounted = start_folder_mount(world.fuse_bin, mount_of(record));
+            std::string text = took.error().to_string();
+            if (!remounted) {
+                text += "; and the folder could not be mounted again: " + remounted.error().to_string();
+            }
+            return std::unexpected(fail(took.error().errno_value, text));
+        }
+        if (record.git->waiting) {
+            if (auto remounted = start_folder_mount(world.fuse_bin, mount_of(record)); !remounted) {
+                return std::unexpected(remounted.error());
+            }
+            return kept("it waits for its next request (ruling F8): " + record.git->waiting->reason);
+        }
+    }
+    const CleanProof proof = has_repo ? git_clean(record) : overlay_clean();
+    if (!proof.clean) {
+        if (auto remounted = start_folder_mount(world.fuse_bin, mount_of(record)); !remounted) {
+            return std::unexpected(remounted.error());
+        }
+        return kept(proof.reason);
+    }
+    if (auto removed = remove_folder(world, record); !removed) {
+        return std::unexpected(removed.error());
+    }
+    (void)idle;
+    (void)hours;
+    return ReapResult{"removed"};
+}
+
+std::expected<SnapReapResult, SnapError> reap_abandoned_snapshots(SnapshotStore &store, const Layout &layout) {
+    SnapReapResult result;
+    std::vector<std::string> names;
+    auto walked = store.walk([&](const SnapInfo &info) -> std::expected<void, SnapError> {
+        ++result.walked;
+        if (managed_name(info.name)) {
+            names.push_back(info.name);
+        }
+        return {};
+    });
+    if (!walked) {
+        return std::unexpected(walked.error());
+    }
+    const std::string leases = join_path(layout.state, "leases");
+    for (const std::string &name : names) {
+        const std::string path = join_path(leases, lease_key(name) + ".lease");
+        if (lease_held(path)) {
+            continue;
+        }
+        auto removed = store.remove(name);
+        if (!removed) {
+            continue;
+        }
+        ++result.removed;
+        ::unlink(path.c_str());
+    }
+    return result;
+}
+
+} // namespace ws

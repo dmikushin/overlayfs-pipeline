@@ -133,6 +133,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_repo.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_overlay.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_rechain.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
@@ -166,6 +168,11 @@ target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 # process's environment and not a value the test process already cached.
 add_executable(wscore_rechain_child "${CMAKE_CURRENT_SOURCE_DIR}/rechain_child_main.cpp")
 target_link_libraries(wscore_rechain_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+# Fresh exec for the create/remove kill points. The hook reads this process's
+# environment, not a value the test process already cached.
+add_executable(wscore_lifecycle_child "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_child_main.cpp")
+target_link_libraries(wscore_lifecycle_child PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -242,6 +249,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
+    "WS_LIFECYCLE_CHILD=\"$<TARGET_FILE:wscore_lifecycle_child>\""
     "WS_PROTOCOL=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/protocol\""
     "WS_CORPUS_GO=\"${CMAKE_CURRENT_SOURCE_DIR}/../internal/engine/protocol_corpus_test.go\""
     "WS_FORMATS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""

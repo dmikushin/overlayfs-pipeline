@@ -129,7 +129,15 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "folder-rechain\tfolder-applied\t" + env + "\tfolder_rechain.cpp:rechain_apply\n"
         "folder-rechain\tfolder-recorded\t" + env + "\tfolder_rechain.cpp:finish_rechain\n"
         "folder-rechain\tfolder-old-view-removed\t" + env + "\tfolder_rechain.cpp:finish_rechain\n"
-        "folder-create\tfolder-create-repo\t" + env + "\tfolder_repo.cpp:ws::build_folder_repo\n";
+        "folder-create\tfolder-create-journaled\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-create\tfolder-create-view\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-create\tfolder-create-repo\t" + env + "\tfolder_repo.cpp:ws::build_folder_repo\n"
+        "folder-create\tfolder-create-prepared\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-create\tfolder-create-mounted\t" + env + "\tfolder_lifecycle.cpp:ws::folder_create\n"
+        "folder-remove\tfolder-remove-journaled\t" + env + "\tfolder_lifecycle.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-store-removed\t" + env + "\tfolder_lifecycle.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-job-store\t" + env + "\tfolder_lifecycle.cpp:folder_remove_job\n"
+        "folder-remove\tfolder-remove-record-removed\t" + env + "\tfolder_lifecycle.cpp:ws::remove_folder\n";
     EXPECT_EQ(tsv, want);
 
     struct Exported {

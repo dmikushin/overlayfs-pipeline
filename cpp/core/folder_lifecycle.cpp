@@ -1,0 +1,978 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "core/folder_lifecycle.hpp"
+
+#include "core/atomic_write.hpp"
+#include "core/folder_repo.hpp"
+#include "core/folder_rechain.hpp"
+#include "core/json_go.hpp"
+#include "core/killpoint.hpp"
+#include "core/lock.hpp"
+
+#include <pwd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "sys/stdfs.hpp"
+
+namespace ws {
+namespace {
+
+IoError fail(int err, std::string text) { return IoError(err, std::move(text)); }
+
+std::string join_path(std::string_view left, std::string_view right) {
+    if (left.empty()) {
+        return std::string(right);
+    }
+    if (right.empty()) {
+        return std::string(left);
+    }
+    if (left.back() == '/') {
+        return std::string(left) + std::string(right);
+    }
+    return std::string(left) + "/" + std::string(right);
+}
+
+std::expected<void, IoError> mkdir_mode(const std::string &path, mode_t mode, bool exist_ok) {
+    if (::mkdir(path.c_str(), mode) == 0) {
+        return {};
+    }
+    if (exist_ok && errno == EEXIST) {
+        return {};
+    }
+    return std::unexpected(fail(errno, "folder_lifecycle: mkdir " + path + " failed (" + std::strerror(errno) + ")"));
+}
+
+std::expected<void, IoError> ensure_dir(const std::string &path, mode_t mode) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        return {};
+    }
+    if (auto made = ovl::sys::stdfs::create_dir_all(path); !made && made.error() != EEXIST) {
+        return std::unexpected(fail(made.error(), "folder_lifecycle: mkdir " + path + " failed (" +
+                                                       ovl::sys::stdfs::io_error_text(made.error()) + ")"));
+    }
+    if (::chmod(path.c_str(), mode) != 0) {
+        return std::unexpected(fail(errno, "folder_lifecycle: chmod " + path + " failed (" + std::strerror(errno) + ")"));
+    }
+    return {};
+}
+
+std::expected<void, IoError> remove_tree(const std::string &path) {
+    auto removed = ovl::sys::stdfs::remove_dir_all(path);
+    if (!removed && removed.error() != ENOENT) {
+        return std::unexpected(fail(removed.error(), "folder_lifecycle: remove " + path + " failed (" +
+                                                         ovl::sys::stdfs::io_error_text(removed.error()) + ")"));
+    }
+    return {};
+}
+
+std::expected<void, IoError> remove_file(const std::string &path) {
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+        return std::unexpected(fail(errno, "folder_lifecycle: remove " + path + " failed (" + std::strerror(errno) + ")"));
+    }
+    return {};
+}
+
+bool exists_stat(const std::string &path) {
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0;
+}
+
+std::string utc_now() {
+    const std::time_t now = std::time(nullptr);
+    struct tm tm {};
+    gmtime_r(&now, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+std::string hex_token(std::size_t bytes) {
+    std::ifstream in("/dev/urandom", std::ios::binary);
+    std::string raw(bytes, '\0');
+    in.read(raw.data(), static_cast<std::streamsize>(bytes));
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(bytes * 2);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        const auto c = static_cast<unsigned char>(raw[i]);
+        out[i * 2] = kHex[c >> 4];
+        out[i * 2 + 1] = kHex[c & 0xf];
+    }
+    return out;
+}
+
+std::expected<std::uint64_t, IoError> proc_start(pid_t pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    std::ifstream in(path);
+    if (!in) {
+        return std::unexpected(fail(errno, "folder_lifecycle: read " + path + " failed (" + std::strerror(errno) + ")"));
+    }
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto paren = data.rfind(')');
+    if (paren == std::string::npos) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: " + path + " has no command field"));
+    }
+    std::istringstream rest(data.substr(paren + 1));
+    std::string field;
+    for (int i = 0; i < 20; ++i) {
+        if (!(rest >> field)) {
+            return std::unexpected(fail(EINVAL, "folder_lifecycle: " + path + " has no starttime field"));
+        }
+    }
+    try {
+        return std::stoull(field);
+    } catch (const std::exception &) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: starttime of " + path + " is not a number"));
+    }
+}
+
+std::expected<std::string, IoError> capture_git(const std::vector<std::string> &args) {
+    int pipes[2];
+    if (::pipe(pipes) != 0) {
+        return std::unexpected(fail(errno, "folder_lifecycle: pipe for git failed"));
+    }
+    const pid_t child = ::fork();
+    if (child < 0) {
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        return std::unexpected(fail(errno, "folder_lifecycle: fork for git failed"));
+    }
+    if (child == 0) {
+        ::dup2(pipes[1], 1);
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        std::vector<char *> argv;
+        argv.push_back(const_cast<char *>("/usr/bin/git"));
+        for (const std::string &arg : args) {
+            argv.push_back(const_cast<char *>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+        ::execv("/usr/bin/git", argv.data());
+        ::_exit(127);
+    }
+    ::close(pipes[1]);
+    std::string out;
+    char buf[256];
+    while (true) {
+        const ssize_t n = ::read(pipes[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(pipes[0]);
+            return std::unexpected(fail(errno, "folder_lifecycle: read git stdout failed"));
+        }
+        if (n == 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(pipes[0]);
+    int status = 0;
+    ::waitpid(child, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return std::unexpected(fail(EIO, "folder_lifecycle: git failed"));
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::expected<void, IoError> setfacl_owner(const std::string &path, int uid) {
+    const std::string spec = "u:" + std::to_string(uid) + ":x";
+    auto ran = spawn_scrubbed({"/usr/bin/setfacl", "-m", spec, path});
+    if (!ran) {
+        return std::unexpected(fail(ran.error().errno_value, "folder: setfacl on " + path + ": " + ran.error().to_string()));
+    }
+    if (ran->exit_code != 0) {
+        return std::unexpected(fail(EPERM, "folder: setfacl on " + path + ": exit " + std::to_string(ran->exit_code) + ": " +
+                                              ran->err));
+    }
+    return {};
+}
+
+std::expected<std::vector<std::string>, IoError> mount_lowers(const std::vector<SnapMount> &mounts) {
+    if (mounts.size() != 1) {
+        return std::unexpected(fail(EINVAL, "folder: a view has " + std::to_string(mounts.size()) + " mounts, expected 1"));
+    }
+    const SnapMount &mount = mounts[0];
+    if (mount.type == "bind") {
+        return std::vector<std::string>{mount.source};
+    }
+    for (const std::string &opt : mount.options) {
+        constexpr std::string_view kPrefix = "lowerdir=";
+        if (opt.starts_with(kPrefix)) {
+            std::vector<std::string> out;
+            const std::string value = opt.substr(kPrefix.size());
+            std::size_t start = 0;
+            while (start <= value.size()) {
+                const auto colon = value.find(':', start);
+                out.push_back(value.substr(start, colon == std::string::npos ? std::string::npos : colon - start));
+                if (colon == std::string::npos) {
+                    break;
+                }
+                start = colon + 1;
+            }
+            return out;
+        }
+    }
+    return std::unexpected(fail(EINVAL, "folder: a view mount of type " + mount.type + " names no lowerdir"));
+}
+
+std::string lock_dir(const Layout &layout) { return join_path(layout.state, "locks"); }
+
+std::expected<FolderLock, IoError> lock_named(const Layout &layout, const std::string &path, std::string_view what,
+                                             std::chrono::milliseconds timeout) {
+    if (auto made = ensure_dir(lock_dir(layout), 0700); !made) {
+        return std::unexpected(made.error());
+    }
+    auto fd = lock_verified(path, LockMode::Exclusive, timeout, what);
+    if (!fd) {
+        return std::unexpected(fd.error());
+    }
+    return FolderLock{std::move(*fd)};
+}
+
+std::vector<std::string> list_suffix(const std::string &dir, std::string_view suffix) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return out;
+    }
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() > suffix.size() && name.ends_with(suffix)) {
+            out.push_back(name.substr(0, name.size() - suffix.size()));
+        }
+    }
+    return out;
+}
+
+std::expected<void, IoError> chain_lowers(LifecycleWorld &world, std::string_view generation, std::string_view view,
+                                         std::vector<std::string> &lowers) {
+    if (world.snaps == nullptr) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: chain_lowers has no snapshot store"));
+    }
+    auto gate = lock_named(world.layout, join_path(lock_dir(world.layout), "maintenance.gate"), "maintenance gate",
+                           world.lock_timeout);
+    if (!gate) {
+        return std::unexpected(gate.error());
+    }
+    auto maint = lock_named(world.layout, join_path(lock_dir(world.layout), "maintenance.lock"), "maintenance",
+                            world.lock_timeout);
+    if (!maint) {
+        return std::unexpected(maint.error());
+    }
+    auto mounts = world.snaps->view(view, generation);
+    if (!mounts) {
+        return std::unexpected(fail(EINVAL, "folder: view of " + std::string(generation) + ": " + mounts.error().text));
+    }
+    auto got = mount_lowers(*mounts);
+    if (!got) {
+        (void)world.snaps->remove(view);
+        return std::unexpected(got.error());
+    }
+    lowers = std::move(*got);
+    return {};
+}
+
+std::expected<void, IoError> prepare_dirs(const FolderRecord &record) {
+    for (const std::string &dir : {join_path(record.store, "upper"), join_path(record.store, "work"),
+                                   join_path(record.store, "trash")}) {
+        if (auto made = mkdir_mode(dir, 0700, true); !made) {
+            return made;
+        }
+        if (::chmod(dir.c_str(), 0700) != 0) {
+            return std::unexpected(fail(errno, "folder_lifecycle: chmod " + dir + " failed (" + std::strerror(errno) + ")"));
+        }
+    }
+    const std::string root = std::filesystem::path(record.parent).parent_path().string();
+    if (!exists_stat(root)) {
+        return std::unexpected(fail(ENOENT, "folder: the folders directory " + root +
+                                               " is missing (the service's unit creates it at start)"));
+    }
+    if (auto made = mkdir_mode(record.parent, 0700, true); !made) {
+        return made;
+    }
+    if (auto acl = setfacl_owner(record.parent, static_cast<int>(record.owner_uid)); !acl) {
+        return acl;
+    }
+    if (auto made = mkdir_mode(record.mount, 0755, true); !made) {
+        return made;
+    }
+    if (!record.git || record.git->repo_parent.empty()) {
+        return {};
+    }
+    if (auto made = mkdir_mode(record.git->repo_parent, 0700, true); !made) {
+        return made;
+    }
+    if (auto acl = setfacl_owner(record.git->repo_parent, static_cast<int>(record.owner_uid)); !acl) {
+        return acl;
+    }
+    if (!record.git->repo_mount.empty()) {
+        if (auto made = mkdir_mode(record.git->repo_mount, 0755, true); !made) {
+            return made;
+        }
+    }
+    return {};
+}
+
+std::expected<void, IoError> sweep_request_views(const FolderRecord &record) {
+    const std::string view = git_view_path(record);
+    if (view.empty()) {
+        return {};
+    }
+    const std::string dir = std::filesystem::path(view).parent_path().string();
+    const std::string prefix = record.id + ".request-";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return {};
+    }
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.starts_with(prefix) && name.ends_with(".git")) {
+            if (auto removed = remove_tree(entry.path().string()); !removed) {
+                return removed;
+            }
+        }
+    }
+    return {};
+}
+
+std::expected<void, IoError> remove_shadow_repo(const std::string &repo) {
+    if (repo.empty()) {
+        return {};
+    }
+    const std::string parent = std::filesystem::path(repo).parent_path().string();
+    if (!exists_stat(parent)) {
+        return {};
+    }
+    const std::string lock_path = repo + ".objects-lock";
+    auto locked = lock_verified(lock_path, LockMode::Exclusive, std::chrono::milliseconds{0}, "shadow objects");
+    if (!locked) {
+        return std::unexpected(fail(locked.error().errno_value, "folder_lifecycle: lock " + lock_path + ": " +
+                                                                   locked.error().to_string()));
+    }
+    if (auto removed = remove_tree(repo); !removed) {
+        return std::unexpected(fail(removed.error().errno_value, "folder_lifecycle: remove " + repo + ": " +
+                                                                   removed.error().to_string()));
+    }
+    return remove_file(lock_path);
+}
+
+} // namespace
+
+bool folder_id_ok(std::string_view id) {
+    if (id.empty() || id.size() > 48) {
+        return false;
+    }
+    const auto ok = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; };
+    const char first = id[0];
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))) {
+        return false;
+    }
+    for (char c : id) {
+        if (!ok(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string folder_record_file(const Layout &layout, std::string_view id) {
+    return join_path(folder_state_dir(layout), std::string(id) + ".json");
+}
+
+std::string folder_lock_path(const Layout &layout, std::string_view id) {
+    return join_path(join_path(layout.state, "locks"), "folder-" + std::string(id));
+}
+
+std::string folder_job_lock_path(const Layout &layout, std::string_view id) {
+    return join_path(join_path(layout.state, "locks"), "job-" + std::string(id));
+}
+
+std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecord &record) {
+    if (auto made = ensure_dir(folder_state_dir(layout), 0700); !made) {
+        return made;
+    }
+    const std::string compact = folder_record_compact_json(record);
+    auto parsed = json::parse(compact);
+    if (!parsed) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: marshal " + record.id + ": " + parsed.error()));
+    }
+    return atomic_write(folder_record_file(layout, record.id), parsed->dump_indent("", " ") + "\n");
+}
+
+std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::string_view id) {
+    const std::string path = folder_record_file(layout, id);
+    auto bytes = read_exact(path);
+    if (!bytes) {
+        if (bytes.error().errno_value == ENOENT) {
+            return std::unexpected(fail(ENOENT, "folder " + std::string(id) + " does not exist"));
+        }
+        return std::unexpected(bytes.error());
+    }
+    auto record = parse_folder_record_json(*bytes, path);
+    if (!record) {
+        return std::unexpected(fail(EINVAL, "folder " + std::string(id) + ": parse its record: " + record.error().to_string()));
+    }
+    if (!record->git && (record->kind.empty() || record->kind == "git")) {
+        return std::unexpected(fail(
+            EINVAL, "folder " + std::string(id) + ": its record " + path +
+                        " predates this release's format (no \"git\" object) and is not migrated; release the folder and create it again"));
+    }
+    return record;
+}
+
+std::expected<FolderLock, IoError> lock_folder(const Layout &layout, std::string_view id,
+                                               std::chrono::milliseconds timeout) {
+    return lock_named(layout, folder_lock_path(layout, id), "folder " + std::string(id) + " lock", timeout);
+}
+
+std::expected<FolderLock, IoError> lock_folder_job(const Layout &layout, std::string_view id,
+                                                   std::chrono::milliseconds timeout) {
+    return lock_named(layout, folder_job_lock_path(layout, id), "folder " + std::string(id) + " job lock", timeout);
+}
+
+std::string folder_lost_reason(const FolderRecord &record) {
+    if (!exists_stat(join_path(record.store, "upper"))) {
+        return "its upper " + join_path(record.store, "upper") + " is gone";
+    }
+    for (const std::string &lower : record.lowers) {
+        if (!exists_stat(lower)) {
+            return "its lower " + lower + " is gone";
+        }
+    }
+    return {};
+}
+
+std::expected<void, IoError> stop_folder_daemon(const FolderRecord &record) {
+    auto stop_one = [](const std::string &lockfile, const std::string &mountpoint) -> std::expected<void, IoError> {
+        if (mountpoint.empty()) {
+            return {};
+        }
+        SupervisedMount mount;
+        mount.mountpoint = mountpoint;
+        mount.lockfile = lockfile;
+        mount.pid = -1;
+        if (!lockfile.empty()) {
+            const std::vector<pid_t> holders = processes_holding(lockfile + ".alive");
+            if (holders.size() == 1) {
+                mount.pid = holders[0];
+                auto start = proc_start(mount.pid);
+                if (!start) {
+                    mount.pid = -1;
+                } else {
+                    mount.start_ticks = *start;
+                }
+            } else if (holders.size() > 1) {
+                return std::unexpected(fail(EBUSY, "folder_lifecycle: " + std::to_string(holders.size()) +
+                                                       " processes hold " + lockfile +
+                                                       ".alive; none was signalled"));
+            }
+        }
+        return stop_folder_mount(mount);
+    };
+    if (auto stopped = stop_one(join_path(record.store, "lock"), record.mount); !stopped) {
+        return stopped;
+    }
+    if (record.git && !record.git->repo_mount.empty()) {
+        if (auto stopped = stop_one(join_path(record.store, "git-lock"), record.git->repo_mount); !stopped) {
+            return stopped;
+        }
+    }
+    return {};
+}
+
+namespace {
+
+std::expected<void, IoError> folder_remove_job(const FolderRecord &record) {
+    const std::string scratch = join_path(record.store, "scratch");
+    (void)unmount_quiet(record.mount);
+    (void)unmount_quiet(join_path(scratch, "view"));
+    (void)unmount_quiet(join_path(scratch, "mnt"));
+    (void)unmount_quiet(join_path(record.store, "scratch-shadow") + "/view");
+    (void)unmount_quiet(join_path(record.store, "scratch-gitstate") + "/view");
+    if (record.git && !record.git->repo_mount.empty()) {
+        (void)unmount_quiet(record.git->repo_mount);
+    }
+    if (!record.store.empty()) {
+        if (auto removed = remove_tree(record.store); !removed) {
+            return std::unexpected(fail(removed.error().errno_value, "folder-job: remove " + record.store + ": " +
+                                                                       removed.error().to_string()));
+        }
+    }
+    WS_KILL_POINT("folder-remove-job-store");
+    if (record.git && !record.git->repo.empty()) {
+        for (const std::string &dir : {record.git->repo + ".tmp", record.git->repo, record.git->repo + "-work"}) {
+            if (auto removed = remove_tree(dir); !removed) {
+                return std::unexpected(fail(removed.error().errno_value, "folder-job: remove " + dir + ": " +
+                                                                           removed.error().to_string()));
+            }
+        }
+    }
+    if (!record.parent.empty()) {
+        if (auto removed = remove_file(join_path(record.parent, "agent.sock")); !removed) {
+            return std::unexpected(fail(removed.error().errno_value,
+                                        "folder-job: remove " + join_path(record.parent, "agent.sock") + ": " +
+                                            removed.error().to_string()));
+        }
+    }
+    std::vector<std::string> mounts = {record.mount, record.parent};
+    if (record.git) {
+        mounts.push_back(record.git->repo_mount);
+        mounts.push_back(record.git->repo_parent);
+    }
+    for (const std::string &dir : mounts) {
+        if (dir.empty()) {
+            continue;
+        }
+        if (::rmdir(dir.c_str()) != 0 && errno != ENOENT) {
+            return std::unexpected(fail(errno, "folder-job: remove " + dir + " failed (" + std::strerror(errno) + ")"));
+        }
+    }
+    return {};
+}
+
+std::expected<void, IoError> drop_view(LifecycleWorld &world, std::string_view view) {
+    if (view.empty() || world.snaps == nullptr) {
+        return {};
+    }
+    auto removed = world.snaps->remove(view);
+    if (!removed && !removed.error().is_not_found()) {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: remove view " + std::string(view) + ": " +
+                                               removed.error().text));
+    }
+    return {};
+}
+
+std::expected<void, IoError> forget_folder(const Layout &layout, std::string_view id) {
+    for (const std::string &path : {join_path(folder_state_dir(layout), std::string(id) + ".requests"),
+                                    folder_job_lock_path(layout, id), folder_lock_path(layout, id)}) {
+        if (auto removed = remove_file(path); !removed) {
+            return std::unexpected(fail(removed.error().errno_value, "folder " + std::string(id) + ": remove " + path +
+                                                                       ": " + removed.error().to_string()));
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<void, IoError> remove_folder(LifecycleWorld &world, FolderRecord record) {
+    if (auto wrote = write_folder_remove_journal(world.layout, record); !wrote) {
+        return wrote;
+    }
+    WS_KILL_POINT("folder-remove-journaled");
+    if (auto job = folder_remove_job(record); !job) {
+        return job;
+    }
+    WS_KILL_POINT("folder-remove-store-removed");
+    if (record.git && !record.git->repo.empty()) {
+        const std::string shadow = shadow_repo(record);
+        if (auto removed = remove_shadow_repo(shadow); !removed) {
+            return std::unexpected(fail(removed.error().errno_value, "folder " + record.id + ": " + removed.error().to_string()));
+        }
+        const std::string view = git_view_path(record);
+        if (!view.empty()) {
+            if (auto removed = remove_tree(view); !removed) {
+                return std::unexpected(fail(removed.error().errno_value, "folder " + record.id + ": remove " + view + ": " +
+                                                                           removed.error().to_string()));
+            }
+        }
+        if (auto swept = sweep_request_views(record); !swept) {
+            return swept;
+        }
+    }
+    if (auto dropped = drop_view(world, record.view); !dropped) {
+        return dropped;
+    }
+    if (auto removed = remove_file(folder_record_file(world.layout, record.id)); !removed) {
+        return removed;
+    }
+    WS_KILL_POINT("folder-remove-record-removed");
+    if (auto forgot = forget_folder(world.layout, record.id); !forgot) {
+        return forgot;
+    }
+    auto cleared = remove_folder_remove_journal(world.layout, record.id);
+    if (!cleared && cleared.error().errno_value == ENOENT) {
+        return {};
+    }
+    return cleared;
+}
+
+std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderRecord &record) {
+    if (auto stopped = stop_folder_daemon(record); !stopped) {
+        return stopped;
+    }
+    if (auto job = folder_remove_job(record); !job) {
+        return job;
+    }
+    if (auto dropped = drop_view(world, record.view); !dropped) {
+        return dropped;
+    }
+    if (auto removed = remove_file(folder_record_file(world.layout, record.id)); !removed) {
+        return removed;
+    }
+    if (auto forgot = forget_folder(world.layout, record.id); !forgot) {
+        return forgot;
+    }
+    auto cleared = remove_folder_create_journal(world.layout, record.id);
+    if (!cleared && cleared.error().errno_value == ENOENT) {
+        return {};
+    }
+    return cleared;
+}
+
+std::expected<void, IoError> recover_create(LifecycleWorld &world, std::string_view id) {
+    auto record = read_folder_create_journal(world.layout, id);
+    if (!record) {
+        if (record.error().errno_value == ENOENT) {
+            return {};
+        }
+        return std::unexpected(record.error());
+    }
+    return undo_create(world, *record);
+}
+
+std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_view id) {
+    auto record = read_folder_remove_journal(world.layout, id);
+    if (!record) {
+        return std::unexpected(record.error());
+    }
+    if (auto stopped = stop_folder_daemon(*record); !stopped) {
+        return stopped;
+    }
+    return remove_folder(world, *record);
+}
+
+std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view only) {
+    const std::string dir = folder_state_dir(world.layout);
+    std::string errors;
+    auto take = [&](std::string_view suffix, auto &&recover) {
+        for (const std::string &id : list_suffix(dir, suffix)) {
+            if (!only.empty() && id != only) {
+                continue;
+            }
+            auto held = lock_folder(world.layout, id, std::chrono::milliseconds{0});
+            if (!held) {
+                continue;
+            }
+            if (auto ran = recover(id); !ran) {
+                errors += "folder " + id + ": " + ran.error().to_string() + "\n";
+            }
+        }
+    };
+    take(".create", [&](const std::string &id) { return recover_create(world, id); });
+    take(".remove", [&](const std::string &id) { return recover_remove(world, id); });
+    if (!errors.empty()) {
+        return std::unexpected(fail(EIO, errors));
+    }
+    return {};
+}
+
+namespace {
+
+std::expected<void, IoError> check_linger() {
+    const uid_t uid = ::geteuid();
+    const passwd *pw = ::getpwuid(uid);
+    if (pw == nullptr || pw->pw_name == nullptr) {
+        return std::unexpected(fail(errno == 0 ? ENOENT : errno, "folder: look up the service user (uid " +
+                                                                      std::to_string(uid) + ") failed"));
+    }
+    const std::string path = std::string("/var/lib/systemd/linger/") + pw->pw_name;
+    if (!exists_stat(path)) {
+        return std::unexpected(fail(
+            ENOENT, "folder: the service user " + std::string(pw->pw_name) +
+                        " does not linger: its systemd user manager, which runs the folder units, stops with its last session; the operator runs `loginctl enable-linger " +
+                        pw->pw_name + "` (deploy/provision.sh does)"));
+    }
+    return {};
+}
+
+FolderMountRequest mount_request_of(const FolderRecord &record) {
+    FolderMountRequest request;
+    request.id = record.id;
+    request.store = record.store;
+    request.lowers = record.lowers;
+    request.mountpoint = record.mount;
+    request.owner_uid = static_cast<int>(record.owner_uid);
+    request.owner_gid = static_cast<int>(record.owner_gid);
+    request.trash_max_bytes = static_cast<std::uint64_t>(record.trash_max_bytes);
+    request.max_upper_bytes = static_cast<std::uint64_t>(record.max_upper_bytes);
+    request.build_dirs = record.build_dirs;
+    if (record.git) {
+        request.git_repo = record.git->repo;
+    }
+    return request;
+}
+
+std::expected<std::string, IoError> published_commit(const std::string &canonical) {
+    if (canonical.empty()) {
+        return std::unexpected(fail(EINVAL, "folder: project has no published line: no canonical repository"));
+    }
+    auto out = capture_git({"-C", canonical, "rev-parse", "--verify", "refs/heads/published^{commit}"});
+    if (!out) {
+        return std::unexpected(fail(out.error().errno_value, "folder: project has no published line: " + out.error().to_string()));
+    }
+    return out;
+}
+
+} // namespace
+
+std::expected<FolderCreateResult, IoError> folder_create(LifecycleWorld &world, const FolderCreateSpec &spec) {
+    if (world.check_linger) {
+        if (auto lingered = check_linger(); !lingered) {
+            return std::unexpected(lingered.error());
+        }
+    }
+    std::string id = spec.id;
+    if (id.empty()) {
+        id = spec.project + "-" + hex_token(4);
+    }
+    if (!folder_id_ok(id)) {
+        return std::unexpected(fail(EINVAL, "folder id \"" + id + "\" must match " + std::string(kFolderIdPattern)));
+    }
+    if (spec.kind != "overlay" && spec.kind != "git") {
+        return std::unexpected(fail(EINVAL, "folder_lifecycle: kind " + spec.kind + " is neither overlay nor git"));
+    }
+    if (spec.kind == "overlay" && !spec.base.empty()) {
+        return std::unexpected(fail(
+            EINVAL, "folder: project " + spec.project +
+                        " is an overlay base: its folders pin the base's current version, and --base names a commit, which it has none of"));
+    }
+    auto held = lock_folder(world.layout, id, world.lock_timeout);
+    if (!held) {
+        return std::unexpected(held.error());
+    }
+    if (exists_stat(folder_record_file(world.layout, id))) {
+        return std::unexpected(fail(EEXIST, "folder " + id + " exists"));
+    }
+    FolderRecord record;
+    record.id = id;
+    record.project = spec.project;
+    record.owner_uid = spec.owner_uid;
+    record.owner_gid = spec.owner_gid < 0 ? spec.owner_uid : spec.owner_gid;
+    record.kind = spec.kind;
+    record.store = join_path(join_path(world.layout.root, "folders"), id);
+    record.parent = join_path(world.folders_dir, id);
+    record.path_in_container = spec.path_in_container;
+    record.mount = join_path(record.parent, std::filesystem::path(spec.path_in_container).filename().string());
+    record.max_upper_bytes = spec.max_upper_bytes;
+    record.trash_max_bytes = spec.trash_max_bytes;
+    record.created = spec.created.empty() ? utc_now() : spec.created;
+    record.build_dirs = spec.build_dirs;
+    record.ignored_work = spec.ignored_work;
+    record.views = 1;
+    record.view = "folder-" + id + "-1";
+    if (spec.kind == "git") {
+        FolderGit git;
+        git.repo = spec.repo;
+        git.empty_hooks = spec.empty_hooks;
+        git.canonical = spec.canonical;
+        git.repo_parent = join_path(world.folders_dir, id + ".repo");
+        git.repo_mount = join_path(git.repo_parent, id + ".git");
+        git.base = spec.base;
+        git.gen_commit = spec.gen_commit;
+        record.git = std::move(git);
+    }
+    if (auto wrote = write_folder_create_journal(world.layout, record); !wrote) {
+        return std::unexpected(wrote.error());
+    }
+    WS_KILL_POINT("folder-create-journaled");
+    const std::string store_parent = std::filesystem::path(record.store).parent_path().string();
+    if (auto made = ensure_dir(store_parent, 0700); !made) {
+        (void)remove_folder_create_journal(world.layout, id);
+        return std::unexpected(made.error());
+    }
+    if (auto made = mkdir_mode(record.store, 0700, false); !made) {
+        (void)remove_folder_create_journal(world.layout, id);
+        return std::unexpected(fail(made.error().errno_value, "folder " + id + ": create its store " + record.store + ": " +
+                                                               made.error().to_string()));
+    }
+    bool created = false;
+    auto undo_on_error = [&](IoError error) -> std::unexpected<IoError> {
+        if (!created) {
+            if (auto undone = undo_create(world, record); !undone) {
+                error = fail(error.errno_value, error.to_string() + "; undoing the create: " + undone.error().to_string() +
+                                                   " (the next recovery pass retries)");
+            }
+        }
+        return std::unexpected(error);
+    };
+    std::string base = spec.base;
+    if (spec.kind == "overlay") {
+        if (spec.generation.empty()) {
+            return undo_on_error(fail(EINVAL, "folder: project " + spec.project + " has no version yet; up it with a tar first"));
+        }
+        record.generation = spec.generation;
+        if (auto chained = chain_lowers(world, spec.generation, record.view, record.lowers); !chained) {
+            return undo_on_error(chained.error());
+        }
+        record.pending = FolderPending{"prepare", {}, spec.generation, {}, {}};
+        if (auto wrote = write_folder_create_journal(world.layout, record); !wrote) {
+            return undo_on_error(wrote.error());
+        }
+        if (auto saved = save_folder(world.layout, record); !saved) {
+            return undo_on_error(saved.error());
+        }
+    } else {
+        if (base.empty()) {
+            auto published = published_commit(spec.canonical);
+            if (!published) {
+                return undo_on_error(fail(published.error().errno_value, "folder: project " + spec.project +
+                                                                             " has no published line: " +
+                                                                             published.error().to_string()));
+            }
+            base = *published;
+        }
+        if (spec.gen_commit.empty() || spec.generation.empty()) {
+            return undo_on_error(fail(EINVAL, "folder_lifecycle: git create needs gen_commit and generation"));
+        }
+        if (record.git->repo.empty() || record.git->empty_hooks.empty()) {
+            return undo_on_error(fail(EINVAL, "folder_lifecycle: git create needs repo and empty_hooks"));
+        }
+        record.git->base = base;
+        record.generation = spec.generation;
+        if (auto chained = chain_lowers(world, spec.generation, record.view, record.lowers); !chained) {
+            return undo_on_error(chained.error());
+        }
+        WS_KILL_POINT("folder-create-view");
+        record.git->head = spec.gen_commit;
+        record.pending = FolderPending{"prepare", {}, base, {}, {}};
+        if (auto saved = save_folder(world.layout, record); !saved) {
+            return undo_on_error(saved.error());
+        }
+    }
+    if (spec.kind == "overlay") {
+        WS_KILL_POINT("folder-create-view");
+    }
+    if (auto prepared = prepare_dirs(record); !prepared) {
+        return undo_on_error(prepared.error());
+    }
+    if (spec.kind == "git") {
+        if (auto built = build_folder_repo(record, spec.gen_commit); !built) {
+            return undo_on_error(built.error());
+        }
+        if (spec.gen_commit != base) {
+            auto ran = run_rechain(record, world.fuse_bin, "materialize", join_path(spec.canonical, "objects"),
+                                   record.lowers, record.lowers, base);
+            if (!ran) {
+                return undo_on_error(ran.error());
+            }
+            (void)remove_tree(join_path(record.store, "rechain-plan"));
+        }
+    }
+    record.pending.reset();
+    if (auto saved = save_folder(world.layout, record); !saved) {
+        return undo_on_error(saved.error());
+    }
+    WS_KILL_POINT("folder-create-prepared");
+    if (world.fuse_bin.empty()) {
+        return undo_on_error(fail(EINVAL, "folder_lifecycle: fuse binary is empty"));
+    }
+    auto mounted = start_folder_mount(world.fuse_bin, mount_request_of(record));
+    if (!mounted) {
+        return undo_on_error(mounted.error());
+    }
+    WS_KILL_POINT("folder-create-mounted");
+    if (auto cleared = remove_folder_create_journal(world.layout, id); !cleared) {
+        (void)stop_folder_mount(*mounted);
+        return undo_on_error(cleared.error());
+    }
+    created = true;
+    FolderCreateResult result;
+    result.record = std::move(record);
+    if (spec.as_json) {
+        result.printed = folder_record_compact_json(result.record) + "\n";
+    }
+    (void)held;
+    return result;
+}
+
+namespace {
+
+std::string lease_holder(const FolderLease &lease) {
+    return "pid " + std::to_string(lease.pid) + " (uid " + std::to_string(lease.uid) + ", label \"" + lease.label +
+           "\", leased " + lease.at + ")";
+}
+
+bool lease_is_live(const FolderLease &lease, double idle_seconds) {
+    auto start = proc_start(static_cast<pid_t>(lease.pid));
+    if (!start || *start != static_cast<std::uint64_t>(lease.start)) {
+        return false;
+    }
+    if (idle_seconds > 0 && lease.renewed > 0) {
+        const auto renewed = std::chrono::system_clock::time_point(std::chrono::nanoseconds(lease.renewed));
+        const auto since = std::chrono::system_clock::now() - renewed;
+        if (since > std::chrono::duration<double>(idle_seconds)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int uid, std::string_view id) {
+    auto held = lock_folder(world.layout, id, world.lock_timeout);
+    if (!held) {
+        return std::unexpected(held.error());
+    }
+    auto record = load_folder(world.layout, id);
+    if (!record) {
+        return std::unexpected(record.error());
+    }
+    if (uid != static_cast<int>(::geteuid()) && uid != static_cast<int>(record->owner_uid)) {
+        return std::unexpected(fail(EPERM, "folder " + std::string(id) + " belongs to uid " +
+                                              std::to_string(record->owner_uid) + ", not to the caller (uid " +
+                                              std::to_string(uid) + ")"));
+    }
+    if (record->lease && lease_is_live(*record->lease, world.lease_idle_seconds)) {
+        return std::unexpected(fail(
+            EBUSY, "folder release " + std::string(id) + " refused: it is leased by " + lease_holder(*record->lease) +
+                       "; the holder releases it, or the lease frees when the holder exits or stops renewing"));
+    }
+    if (auto stopped = stop_folder_daemon(*record); !stopped) {
+        return std::unexpected(stopped.error());
+    }
+    const bool has_repo = record->git && !record->git->repo.empty();
+    if (!record->lost && has_repo && folder_lost_reason(*record).empty()) {
+        if (!world.take_shadow) {
+            auto remounted = start_folder_mount(world.fuse_bin, mount_request_of(*record));
+            std::string text = "folder release " + std::string(id) +
+                               " refused: its shadow could not be taken, so its upper stays: no shadow taker";
+            if (!remounted) {
+                text += "; and the folder could not be mounted again: " + remounted.error().to_string();
+            }
+            return std::unexpected(fail(EAGAIN, text));
+        }
+        auto took = world.take_shadow(*record);
+        if (!took) {
+            auto remounted = start_folder_mount(world.fuse_bin, mount_request_of(*record));
+            std::string text = "folder release " + std::string(id) +
+                               " refused: its shadow could not be taken, so its upper stays: " + took.error().to_string();
+            if (!remounted) {
+                text += "; and the folder could not be mounted again: " + remounted.error().to_string();
+            }
+            return std::unexpected(fail(took.error().errno_value, text));
+        }
+    }
+    if (auto removed = remove_folder(world, *record); !removed) {
+        return std::unexpected(removed.error());
+    }
+    return "released " + std::string(id) + "\n";
+}
+
+} // namespace ws

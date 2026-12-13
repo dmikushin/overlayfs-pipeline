@@ -191,4 +191,13 @@ std::expected<FolderRestoreJournal, IoError> read_folder_restore_journal(const L
                                                                          std::string_view id);
 std::expected<void, IoError> remove_folder_restore_journal(const Layout &layout, std::string_view id);
 
+/// Compact encoding/json of a folder record, the bytes saveCreateJournal and
+/// removeFolder's journal write emit, without the trailing newline those
+/// writers append. Field order is the Go struct order.
+std::string folder_record_compact_json(const FolderRecord &record);
+
+/// Parse those bytes, compact or indented. A missing "git" key is a null git
+/// part. The pre-format refusal (loadFolder) is the caller's.
+std::expected<FolderRecord, IoError> parse_folder_record_json(std::string_view bytes, std::string_view path);
+
 } // namespace ws

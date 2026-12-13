@@ -49,6 +49,11 @@ public:
     /// Compact encoding/json text of this value. Object keys in insertion order.
     std::string dump() const;
 
+    /// encoding/json MarshalIndent: prefix before each indent step, indent
+    /// repeated by depth. Empty objects and arrays stay {} and []. A colon is
+    /// followed by one space. Same escaping as dump().
+    std::string dump_indent(std::string_view prefix, std::string_view indent) const;
+
 private:
     Kind kind_ = Kind::Null;
     bool bool_ = false;
