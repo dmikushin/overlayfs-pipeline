@@ -10,6 +10,7 @@
 
 #include <signal.h>
 
+#include <cstring>
 #include <chrono>
 #include <cstdio>
 #include <condition_variable>
@@ -29,12 +30,18 @@
 #ifndef WS_FORMATS
 #error "WS_FORMATS: tests/formats, the Go goldens"
 #endif
+#ifndef WS_CPP_GOLDENS
+#error "WS_CPP_GOLDENS: cpp/tests/goldens, the Go probe output"
+#endif
+#ifndef WS_TEST_DIR
+#error "WS_TEST_DIR: this build's directory for test files"
+#endif
 
 namespace {
 
 using namespace std::chrono_literals;
 
-const char *kScratch = "/home/marcusmae/scratch/overlayfs-pipeline/swarm/w2a/work";
+const char *kScratch = WS_TEST_DIR;
 
 class ScratchDir {
 public:
@@ -421,6 +428,95 @@ TEST(Audit, ClientWriterDropsWhenTheQueueIsFull) {
     }
     cv.notify_all();
     writer.flush();
+}
+
+std::string unhex(std::string_view hex) {
+    std::string out;
+    out.reserve(hex.size() / 2);
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        return -1;
+    };
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) {
+            return {};
+        }
+        out.push_back(static_cast<char>((hi << 4) | lo));
+    }
+    return out;
+}
+
+std::string hex_of(std::string_view bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(bytes.size() * 2, '0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const auto b = static_cast<unsigned char>(bytes[i]);
+        out[i * 2] = kHex[b >> 4];
+        out[i * 2 + 1] = kHex[b & 0xf];
+    }
+    return out;
+}
+
+// Each line is one input the Go probe (cpp/tests/goldens/json_parity_probe.go)
+// encoded, and the exact bytes go1.27.1 produced.
+TEST(Audit, JsonParityMatchesGoProbe) {
+    const std::string golden = ws::test::read_file(std::string(WS_CPP_GOLDENS) + "/json-parity.golden");
+    ASSERT_FALSE(golden.empty());
+    int checked = 0;
+    std::size_t line_start = 0;
+    while (line_start < golden.size()) {
+        std::size_t line_end = golden.find('\n', line_start);
+        if (line_end == std::string::npos) {
+            line_end = golden.size();
+        }
+        const std::string_view line(golden.data() + line_start, line_end - line_start);
+        line_start = line_end + 1;
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        const auto sp1 = line.find(' ');
+        const auto sp2 = line.find(' ', sp1 + 1);
+        ASSERT_NE(sp2, std::string_view::npos) << std::string(line);
+        const std::string_view kind = line.substr(0, sp1);
+        std::string_view input;
+        std::string_view want;
+        if (kind == "float") {
+            input = line.substr(sp1 + 1, sp2 - sp1 - 1);
+            want = line.substr(sp2 + 1);
+        } else {
+            const auto sp3 = line.find(' ', sp2 + 1);
+            ASSERT_NE(sp3, std::string_view::npos) << std::string(line);
+            input = line.substr(sp2 + 1, sp3 - sp2 - 1);
+            want = line.substr(sp3 + 1);
+        }
+        std::string got;
+        if (kind == "slog" || kind == "json") {
+            const std::string raw = unhex(input);
+            got = hex_of(kind == "slog" ? ws::slog_json_string(raw) : ws::argv_json_string(raw));
+        } else if (kind == "float") {
+            // The golden's hex is the numeric Float64bits value, not memory order.
+            uint64_t bits = 0;
+            for (char c : input) {
+                bits <<= 4;
+                bits |= c <= '9' ? static_cast<uint64_t>(c - '0') : static_cast<uint64_t>(c - 'a' + 10);
+            }
+            double value = 0;
+            std::memcpy(&value, &bits, sizeof value);
+            got = ws::json_float_text(value);
+        } else {
+            FAIL() << std::string(line);
+        }
+        EXPECT_EQ(got, std::string(want)) << std::string(line);
+        ++checked;
+    }
+    EXPECT_EQ(checked, 31);
 }
 
 void write_file(const std::string &path, const std::string &bytes) {

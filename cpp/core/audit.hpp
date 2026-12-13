@@ -62,6 +62,20 @@ inline constexpr int kDefaultLineMaxBytes = 1 << 20;
 std::string format_rfc3339_nano(int year, int month, int day, int hour, int minute, int second,
                                 int nsec, int offset_seconds);
 
+/// A quoted JSON string as slog's JSON handler writes it (HTML escaping off).
+/// go1.27.1 has jsonv2 on by default: an invalid UTF-8 byte, a surrogate
+/// included, is the raw bytes of U+FFFD (EF BF BD), not the \ufffd escape.
+std::string slog_json_string(std::string_view s);
+
+/// A quoted JSON string as encoding/json.Marshal writes it (HTML escaping on:
+/// & < > become \u0026 \u003c \u003e). Same invalid-UTF-8 rule as slog_json_string.
+std::string argv_json_string(std::string_view s);
+
+/// encoding/json of a float64 (jsonwire.AppendFloat): shortest round-trip,
+/// fixed form when 1e-6 <= abs < 1e21, scientific otherwise, one leading zero
+/// stripped from a negative exponent. -0 stays -0.
+std::string json_float_text(double value);
+
 /// <log_file> with ".jsonl" stripped and "-argv.jsonl" added (argv.go argvFile).
 std::string argv_file_path(std::string_view log_file);
 

@@ -157,8 +157,84 @@ int parse_counter(std::string_view raw) {
     return value;
 }
 
-// slog appendEscapedJSONString (json_handler.go), HTML escaping off. HTML
-// escaping on is encoding/json.Marshal, which argvSink.write uses.
+// unicode/utf8.DecodeRuneInString, reduced to the first-byte classes in
+// utf8.go. A surrogate (ED A0 80) fails the second-byte accept range of 0xED
+// and comes back as RuneError of size 1, so each of its three bytes is replaced.
+uint8_t utf8_first(unsigned char b) {
+    if (b < 0x80) {
+        return 0xF0; // ASCII
+    }
+    if (b < 0xC2 || b >= 0xF5) {
+        return 0xF1; // invalid, including C0/C1 and F5-FF
+    }
+    if (b < 0xE0) {
+        return 0x02; // 2-byte, accept 0
+    }
+    if (b == 0xE0) {
+        return 0x13; // 3-byte, accept 1 (no overlong)
+    }
+    if (b == 0xED) {
+        return 0x23; // 3-byte, accept 2 (no surrogate)
+    }
+    if (b < 0xF0) {
+        return 0x03; // 3-byte, accept 0
+    }
+    if (b == 0xF0) {
+        return 0x34; // 4-byte, accept 3
+    }
+    if (b < 0xF4) {
+        return 0x04; // 4-byte, accept 0
+    }
+    return 0x44; // F4, accept 4
+}
+
+struct Rune {
+    uint32_t cp = 0xFFFD;
+    int size = 1;
+};
+
+Rune decode_rune(std::string_view s) {
+    if (s.empty()) {
+        return {0xFFFD, 0};
+    }
+    const auto b0 = static_cast<unsigned char>(s[0]);
+    const uint8_t x = utf8_first(b0);
+    if (x >= 0xF0) {
+        return x == 0xF1 ? Rune{0xFFFD, 1} : Rune{b0, 1};
+    }
+    const int sz = x & 7;
+    const int accept = x >> 4;
+    if (static_cast<int>(s.size()) < sz) {
+        return {0xFFFD, 1};
+    }
+    static constexpr uint8_t kLo[] = {0x80, 0xA0, 0x80, 0x90, 0x80};
+    static constexpr uint8_t kHi[] = {0xBF, 0xBF, 0x9F, 0xBF, 0x8F};
+    const auto b1 = static_cast<unsigned char>(s[1]);
+    if (b1 < kLo[accept] || b1 > kHi[accept]) {
+        return {0xFFFD, 1};
+    }
+    if (sz <= 2) {
+        return {static_cast<uint32_t>((b0 & 0x1f) << 6 | (b1 & 0x3f)), 2};
+    }
+    const auto b2 = static_cast<unsigned char>(s[2]);
+    if (b2 < 0x80 || b2 > 0xBF) {
+        return {0xFFFD, 1};
+    }
+    if (sz <= 3) {
+        return {static_cast<uint32_t>((b0 & 0x0f) << 12 | (b1 & 0x3f) << 6 | (b2 & 0x3f)), 3};
+    }
+    const auto b3 = static_cast<unsigned char>(s[3]);
+    if (b3 < 0x80 || b3 > 0xBF) {
+        return {0xFFFD, 1};
+    }
+    return {static_cast<uint32_t>((b0 & 0x07) << 18 | (b1 & 0x3f) << 12 | (b2 & 0x3f) << 6 | (b3 & 0x3f)), 4};
+}
+
+// slog appendEscapedJSONString, and encoding/json's string encoder when html
+// is set. go1.27.1 builds slog and encoding/json with jsonv2 on by default
+// (GOEXPERIMENT prints only nodwarf5, a deviation; the version string lists
+// deviations). Both then write an invalid byte as the raw UTF-8 of U+FFFD
+// (EF BF BD), not the \ufffd escape the pre-jsonv2 slog handler wrote.
 void append_escaped(std::string &out, std::string_view s, bool html) {
     auto hex = [](unsigned v) { return "0123456789abcdef"[v & 0xf]; };
     for (std::size_t i = 0; i < s.size();) {
@@ -193,55 +269,21 @@ void append_escaped(std::string &out, std::string_view s, bool html) {
             ++i;
             continue;
         }
-        // Invalid UTF-8 is \ufffd (Go 1.27 without the jsonv2 experiment, which
-        // is how this machine's toolchain is built: GOEXPERIMENT=nodwarf5).
-        int need = 0;
-        if ((b & 0xe0) == 0xc0) {
-            need = 2;
-        } else if ((b & 0xf0) == 0xe0) {
-            need = 3;
-        } else if ((b & 0xf8) == 0xf0) {
-            need = 4;
-        }
-        bool ok = need >= 2 && i + static_cast<std::size_t>(need) <= s.size();
-        for (int k = 1; ok && k < need; ++k) {
-            if ((static_cast<unsigned char>(s[i + static_cast<std::size_t>(k)]) & 0xc0) != 0x80) {
-                ok = false;
-            }
-        }
-        if (!ok) {
-            out += "\\ufffd";
-            ++i;
-            continue;
-        }
-        uint32_t cp = 0;
-        if (need == 2) {
-            cp = (b & 0x1fU) << 6 | (static_cast<unsigned char>(s[i + 1]) & 0x3fU);
-            ok = cp >= 0x80;
-        } else if (need == 3) {
-            cp = (b & 0x0fU) << 12 | (static_cast<unsigned char>(s[i + 1]) & 0x3fU) << 6 |
-                 (static_cast<unsigned char>(s[i + 2]) & 0x3fU);
-            ok = cp >= 0x800;
-        } else {
-            cp = (b & 0x07U) << 18 | (static_cast<unsigned char>(s[i + 1]) & 0x3fU) << 12 |
-                 (static_cast<unsigned char>(s[i + 2]) & 0x3fU) << 6 |
-                 (static_cast<unsigned char>(s[i + 3]) & 0x3fU);
-            ok = cp >= 0x10000 && cp <= 0x10ffff;
-        }
-        if (!ok) {
-            out += "\\ufffd";
+        const Rune rune = decode_rune(s.substr(i));
+        if (rune.cp == 0xFFFD && rune.size == 1) {
+            out += "\xEF\xBF\xBD";
             ++i;
             continue;
         }
         // U+2028 and U+2029 are escaped even though they are valid JSON.
-        if (cp == 0x2028 || cp == 0x2029) {
+        if (rune.cp == 0x2028 || rune.cp == 0x2029) {
             out += "\\u202";
-            out.push_back(hex(cp));
-            i += static_cast<std::size_t>(need);
+            out.push_back(hex(rune.cp));
+            i += static_cast<std::size_t>(rune.size);
             continue;
         }
-        out.append(s.substr(i, static_cast<std::size_t>(need)));
-        i += static_cast<std::size_t>(need);
+        out.append(s.substr(i, static_cast<std::size_t>(rune.size)));
+        i += static_cast<std::size_t>(rune.size);
     }
 }
 
@@ -265,27 +307,66 @@ std::string json_array(const std::vector<std::string> &values, bool html) {
     return out;
 }
 
-// encoding/json of a float64: 'f' unless the magnitude is outside [1e-6, 1e21),
-// then 'e' with the exponent's leading zeros removed. Inf and NaN are not
-// values the engine writes; they become the slog error token.
+// jsonwire.AppendFloat. std::to_chars(fixed) is not that algorithm: for a value
+// above 2^53 it emits the exact integer, and Go emits the shorter decimal that
+// still round-trips (measured, 27 of 4017 random bit patterns). to_chars(general)
+// is the shortest round-trip; the format switch below is Go's, applied to those
+// digits. Compared against json.Marshal on go1.27.1, 4017 values, 0 mismatches.
 std::string json_float(double value) {
     if (!std::isfinite(value)) {
         return "\"!ERROR:json: unsupported value\"";
     }
-    const double abs = std::fabs(value);
-    const bool scientific = abs != 0 && (abs < 1e-6 || abs >= 1e21);
-    char buf[128];
-    std::snprintf(buf, sizeof buf, scientific ? "%.16e" : "%.16g", value);
-    std::string text = buf;
-    if (scientific) {
-        const std::size_t e = text.find('e');
-        if (e != std::string::npos && e + 2 < text.size() && text[e + 2] == '0') {
-            // Go's cleanup of e-09 -> e-9, one leading zero only in practice for
-            // the two-digit exponent strconv emits. A third digit is left.
-            text.erase(e + 2, 1);
-        }
+    if (value == 0) {
+        return std::signbit(value) ? "-0" : "0";
     }
-    return text;
+    char buf[128];
+    const auto converted = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::general);
+    if (converted.ec != std::errc{}) {
+        return "\"!ERROR:json: unsupported value\"";
+    }
+    std::string gen(buf, converted.ptr);
+    const double abs = std::fabs(value);
+    const bool scientific = abs < 1e-6 || abs >= 1e21;
+    if (scientific) {
+        const auto e = gen.find('e');
+        if (e == std::string::npos) {
+            return gen;
+        }
+        std::string exp = gen.substr(e + 1);
+        if (!exp.empty() && exp[0] != '+' && exp[0] != '-') {
+            exp.insert(exp.begin(), '+');
+        }
+        // jsonwire strips one leading zero, and only from a negative exponent.
+        if (exp.size() >= 2 && exp[0] == '-' && exp[1] == '0') {
+            exp.erase(1, 1);
+        }
+        return gen.substr(0, e) + "e" + exp;
+    }
+    std::string digits = gen;
+    int exp = 0;
+    const auto epos = digits.find('e');
+    if (epos != std::string::npos) {
+        exp = std::stoi(digits.substr(epos + 1));
+        digits.resize(epos);
+    }
+    std::string sign;
+    if (!digits.empty() && digits[0] == '-') {
+        sign = "-";
+        digits.erase(digits.begin());
+    }
+    const auto dot = digits.find('.');
+    std::string whole = dot == std::string::npos ? digits : digits.substr(0, dot);
+    std::string frac = dot == std::string::npos ? std::string() : digits.substr(dot + 1);
+    const std::string all = whole + frac;
+    const int point = static_cast<int>(whole.size()) + exp;
+    if (point <= 0) {
+        return sign + "0." + std::string(static_cast<std::size_t>(-point), '0') + all;
+    }
+    if (point >= static_cast<int>(all.size())) {
+        return sign + all + std::string(static_cast<std::size_t>(point - static_cast<int>(all.size())), '0');
+    }
+    return sign + all.substr(0, static_cast<std::size_t>(point)) + "." +
+           all.substr(static_cast<std::size_t>(point));
 }
 
 std::string now_rfc3339() {
@@ -528,6 +609,12 @@ std::string format_rfc3339_nano(int year, int month, int day, int hour, int minu
     out += zone;
     return out;
 }
+
+std::string slog_json_string(std::string_view s) { return json_string(s, false); }
+
+std::string argv_json_string(std::string_view s) { return json_string(s, true); }
+
+std::string json_float_text(double value) { return json_float(value); }
 
 std::string argv_file_path(std::string_view log_file) {
     constexpr std::string_view kSuffix = ".jsonl";

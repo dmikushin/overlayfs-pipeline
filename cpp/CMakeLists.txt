@@ -182,5 +182,7 @@ target_link_libraries(wscore_tests PRIVATE "$<LINK_GROUP:RESCAN,wscore>" GTest::
 target_compile_definitions(wscore_tests PRIVATE
     "WS_SAMPLES=\"$<TARGET_FILE:wscore_samples>\""
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
-    "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\"")
+    "WS_FORMATS=\"${CMAKE_CURRENT_SOURCE_DIR}/../tests/formats\""
+    "WS_CPP_GOLDENS=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens\""
+    "WS_TEST_DIR=\"${CMAKE_BINARY_DIR}/audit-work\"")
 gtest_discover_tests(wscore_tests DISCOVERY_TIMEOUT 60)
