@@ -139,8 +139,11 @@ target_link_libraries(wscore_samples PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 # Tests
 # ---------------------------------------------------------------------------
 
-enable_testing()
-
+# Tests build unless the caller passes -DBUILD_TESTING=OFF. include(CTest)
+# defines that option default ON. A bare enable_testing() left BUILD_TESTING
+# unset, the guard below treated unset as off, and ctest then exited 0 with
+# "No tests were found".
+include(CTest)
 if(NOT BUILD_TESTING)
     message(STATUS "wscore: BUILD_TESTING=OFF, test targets skipped")
     return()
