@@ -27,6 +27,8 @@
 #include "core/atomic_write.hpp"
 #include "core/audit.hpp"
 #include "core/folder_restore_state.hpp"
+#include "core/gc_sweep.hpp"
+#include "core/killpoint.hpp"
 #include "core/journal.hpp"
 #include "core/killpoint.hpp"
 #include "core/publication.hpp"
@@ -128,6 +130,27 @@ int helper_main(int argc, char **argv) {
         }
         std::fprintf(stderr, "%s\n", r.error().text.c_str());
         return !r.error().text.empty() && r.error().text.starts_with(ws::kStaleHead) ? 2 : 1;
+    }
+    // --sweep STATE ROOT PROJECTS LOCK_TIMEOUT_MS TIMEOUT_S EVERYTHING ROOT...
+    // one gc_sweep -apply in this process (the operator's `sweep -apply`); the
+    // kill variable is this process's environment. A timeout stop is exit 75
+    // with its refusal on stderr, a refusal 1, a removal failure 1.
+    if (mode == "--sweep" && argc >= 8) {
+        ws::GcSweepConfig cfg;
+        cfg.state = argv[2];
+        cfg.root = argv[3];
+        cfg.projects = argv[4];
+        const auto lock_timeout = std::chrono::milliseconds(std::stoll(argv[5]));
+        const int timeout_s = std::stoi(argv[6]);
+        const bool everything = std::string(argv[7]) == "everything";
+        std::vector<std::string> roots(argv + 8, argv + argc);
+        const auto stop_at = std::chrono::system_clock::now() + std::chrono::seconds(timeout_s);
+        auto swept = ws::gc_sweep(cfg, roots, true, everything, stop_at, timeout_s, lock_timeout);
+        if (!swept) {
+            std::fprintf(stderr, "%s\n", swept.error().to_string().c_str());
+            return ws::gc_sweep_timeout_seconds(swept.error().text) ? 75 : 1;
+        }
+        return 0;
     }
     if (mode.rfind("--gtest", 0) == 0 || mode.rfind("-", 0) != 0) {
         return -1; // not a helper mode: gtest's own arguments
