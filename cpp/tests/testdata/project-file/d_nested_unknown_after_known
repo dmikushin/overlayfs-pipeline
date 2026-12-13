@@ -1,0 +1,5 @@
+version: 1
+project: demo
+folder:
+  max_upper_bytes: 1G
+  idle_reap_hours: 1

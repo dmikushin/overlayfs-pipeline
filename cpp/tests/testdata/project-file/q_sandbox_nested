@@ -1,0 +1,5 @@
+version: 1
+project: demo
+sandbox:
+  network: false
+  x: 1

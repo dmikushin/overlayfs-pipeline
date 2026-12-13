@@ -18,12 +18,15 @@
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
+#include "core/overlay_base.hpp"
 #include "core/project_claim.hpp"
 #include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 #include "sys/stdfs.hpp"
 
 namespace ws {
+
+std::expected<ProjectFile, IoError> decode_project_yaml(std::string_view data);
 
 std::expected<void, IoError> import_modules_in(const GitSourceProject &project, const std::string *modules,
                                                std::string_view commit, const std::string &repo);
@@ -150,37 +153,30 @@ std::pair<int, bool> peer_uid() {
     return {static_cast<int>(uid), true};
 }
 
-std::string strip_comment(std::string_view line) {
-    bool quote = false;
-    char q = 0;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        const char c = line[i];
-        if (!quote && (c == '"' || c == '\'')) {
-            quote = true;
-            q = c;
-            continue;
-        }
-        if (quote && c == q) {
-            quote = false;
-            continue;
-        }
-        if (!quote && c == '#') {
-            line = line.substr(0, i);
-            break;
-        }
-    }
-    while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
-        line.remove_suffix(1);
-    }
-    return std::string(line);
-}
 
-std::string unquote(std::string value) {
-    if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') ||
-                              (value.front() == '\'' && value.back() == '\''))) {
-        return value.substr(1, value.size() - 2);
+std::string go_quote(std::string_view s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20) {
+            constexpr char hex[] = "0123456789abcdef";
+            out += "\\x";
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0xf]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
     }
-    return value;
+    out.push_back('"');
+    return out;
 }
 
 bool project_name_ok(std::string_view name) {
@@ -254,16 +250,6 @@ std::expected<uint64_t, std::string> parse_size(std::string text) {
     return static_cast<uint64_t>(value) * multiplier;
 }
 
-bool parse_double(std::string_view text, double &out) {
-    if (text.empty()) {
-        return false;
-    }
-    std::string buf(text);
-    char *end = nullptr;
-    out = std::strtod(buf.c_str(), &end);
-    return end != buf.c_str() && *end == '\0' && std::isfinite(out);
-}
-
 std::string double_text(double value) {
     if (value == std::trunc(value) && std::abs(value) < 1e15) {
         return std::to_string(static_cast<long long>(value));
@@ -324,179 +310,27 @@ bool build_dir_ok(std::string_view d) {
     return true;
 }
 
-struct Line {
-    int indent = 0;
-    std::string text;
-};
-
-std::vector<Line> yaml_lines(std::string_view data) {
-    std::vector<Line> out;
-    std::size_t i = 0;
-    while (i < data.size()) {
-        std::size_t nl = data.find('\n', i);
-        if (nl == std::string_view::npos) {
-            nl = data.size();
-        }
-        std::string_view raw = data.substr(i, nl - i);
-        i = nl < data.size() ? nl + 1 : data.size();
-        int indent = 0;
-        while (indent < static_cast<int>(raw.size()) && raw[static_cast<std::size_t>(indent)] == ' ') {
-            ++indent;
-        }
-        std::string text = strip_comment(raw.substr(static_cast<std::size_t>(indent)));
-        if (text.empty()) {
-            continue;
-        }
-        out.push_back(Line{indent, std::move(text)});
-    }
-    return out;
-}
-
 std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig &cfg, std::string_view data) {
-    const std::vector<Line> lines = yaml_lines(data);
-    ProjectFile file;
-    bool saw_version = false;
-    bool saw_project = false;
-    bool saw_restart = false;
+    auto decoded = decode_project_yaml(data);
+    if (!decoded) {
+        return std::unexpected(decoded.error());
+    }
+    ProjectFile file = std::move(*decoded);
     std::vector<std::string> problems;
-    std::vector<std::string> unknown;
-    auto take_scalar = [](std::string text) {
-        const auto colon = text.find(':');
-        std::string value = colon == std::string::npos ? std::string{} : text.substr(colon + 1);
-        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-            value.erase(value.begin());
-        }
-        return unquote(value);
-    };
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (lines[i].indent != 0) {
-            return fail(EINVAL, "project file: field " + lines[i].text + " not found");
-        }
-        const auto colon = lines[i].text.find(':');
-        if (colon == std::string::npos) {
-            return fail(EINVAL, "project file: a line is not key: value");
-        }
-        const std::string key = lines[i].text.substr(0, colon);
-        const std::string value = take_scalar(lines[i].text);
-        if (key == "version") {
-            int64_t version = 0;
-            if (!parse_i64(value, version)) {
-                return fail(EINVAL, "project file: version is not an integer");
-            }
-            file.version = static_cast<int>(version);
-            saw_version = true;
-        } else if (key == "project") {
-            file.project = value;
-            saw_project = true;
-        } else if (key == "path") {
-            file.path = value;
-        } else if (key == "restart") {
-            file.restart = value;
-            saw_restart = true;
-        } else if (key == "folder") {
-            if (!value.empty()) {
-                return fail(EINVAL, "project file: field folder not found");
-            }
-            file.has_folder = true;
-            std::string list_key;
-            for (++i; i < lines.size() && lines[i].indent > 0; ++i) {
-                const Line &line = lines[i];
-                if (line.text.starts_with("- ")) {
-                    if (list_key.empty()) {
-                        return fail(EINVAL, "project file: field " + line.text + " not found");
-                    }
-                    const std::string item = unquote(line.text.substr(2));
-                    if (list_key == "build_dirs") {
-                        file.folder.build_dirs.push_back(item);
-                    } else if (list_key == "ignored_work") {
-                        file.folder.ignored_work.push_back(item);
-                    } else {
-                        return fail(EINVAL, "project file: field " + list_key + " not found");
-                    }
-                    continue;
-                }
-                const auto inner = line.text.find(':');
-                if (inner == std::string::npos) {
-                    return fail(EINVAL, "project file: a line is not key: value");
-                }
-                const std::string ikey = line.text.substr(0, inner);
-                const std::string ivalue = take_scalar(line.text);
-                list_key.clear();
-                if (ikey == "max_upper_bytes") {
-                    file.folder.max_upper_bytes = ivalue;
-                } else if (ikey == "trash_max_bytes") {
-                    file.folder.trash_max_bytes = ivalue;
-                } else if (ikey == "build_dirs") {
-                    list_key = ikey;
-                    if (!ivalue.empty() && ivalue.front() == '[' && ivalue.back() == ']') {
-                        std::string cur;
-                        for (char c : ivalue.substr(1, ivalue.size() - 2)) {
-                            if (c == ',') {
-                                if (!cur.empty()) {
-                                    file.folder.build_dirs.push_back(unquote(cur));
-                                }
-                                cur.clear();
-                            } else if (c != ' ') {
-                                cur.push_back(c);
-                            }
-                        }
-                        if (!cur.empty()) {
-                            file.folder.build_dirs.push_back(unquote(cur));
-                        }
-                        list_key.clear();
-                    }
-                } else if (ikey == "ignored_work") {
-                    list_key = ikey;
-                } else if (ikey == "idle_reap_hours") {
-                    double number = 0;
-                    if (!parse_double(ivalue, number)) {
-                        return fail(EINVAL, "project file: folder.idle_reap_hours is not a number");
-                    }
-                    file.folder.idle_reap_hours = number;
-                } else if (ikey == "lease_idle_seconds") {
-                    double number = 0;
-                    if (!parse_double(ivalue, number)) {
-                        return fail(EINVAL, "project file: folder.lease_idle_seconds is not a number");
-                    }
-                    file.folder.lease_idle_seconds = number;
-                } else {
-                    unknown.push_back(ikey);
-                }
-            }
-            --i;
-        } else {
-            unknown.push_back(key);
-            // A retired section (worktree:, sandbox:) is a nested map. Skip its
-            // body so the refusal names the section, not a line inside it.
-            // yaml.v3 reports the unknown field and does not decode the rest.
-            if (value.empty()) {
-                while (i + 1 < lines.size() && lines[i + 1].indent > 0) {
-                    ++i;
-                }
-            }
-        }
-    }
-    if (!unknown.empty()) {
-        std::string text = "project file: yaml: unmarshal errors:";
-        for (const std::string &key : unknown) {
-            text += "\n  line 1: field " + key + " not found";
-        }
-        return fail(EINVAL, text);
-    }
-    if (!saw_version || file.version != 1) {
+    if (file.version != 1) {
         problems.push_back("version must be 1, got " + std::to_string(file.version));
     }
-    if (!saw_restart) {
+    if (file.restart.empty()) {
         file.restart = "unless-stopped";
     } else if (file.restart != "no" && file.restart != "unless-stopped") {
-        problems.push_back("restart must be no or unless-stopped, got \"" + clip_client(file.restart) + "\"");
+        problems.push_back("restart must be no or unless-stopped, got " + go_quote(clip_client(file.restart)));
     }
-    if (!saw_project || !project_name_ok(file.project)) {
-        problems.push_back("project \"" + clip_client(file.project) + "\" must match " + name_rule());
+    if (!project_name_ok(file.project)) {
+        problems.push_back("project " + go_quote(clip_client(file.project)) + " must match " + name_rule());
     }
     for (const std::string_view prefix : {"flat-", "build-", "ckpt-", "arch-", "rest-"}) {
         if (file.project.starts_with(prefix)) {
-            problems.push_back("project \"" + clip_client(file.project) + "\" starts with " + std::string(prefix) +
+            problems.push_back("project " + go_quote(clip_client(file.project)) + " starts with " + std::string(prefix) +
                                ", a reserved snapshot prefix");
         }
     }
@@ -515,14 +349,14 @@ std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig 
         }
         for (const std::string &dir : file.folder.build_dirs) {
             if (!build_dir_ok(dir)) {
-                problems.push_back("folder.build_dirs entry \"" + clip_client(dir) +
-                                   "\" must be a clean relative path inside the tree (not the root, no \"..\", \":\" or \",\")");
+                problems.push_back("folder.build_dirs entry " + go_quote(clip_client(dir)) +
+                                   " must be a clean relative path inside the tree (not the root, no \"..\", \":\" or \",\")");
             }
         }
     }
     if (!file.path.empty()) {
         if (!absolute_path(file.path)) {
-            problems.push_back("path \"" + clip_client(file.path) + "\" must be an absolute canonical path");
+            problems.push_back("path " + go_quote(clip_client(file.path)) + " must be an absolute canonical path");
         } else {
             bool under = false;
             for (const std::string &prefix : cfg.project_paths) {
@@ -539,12 +373,12 @@ std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig 
                     }
                     listed += prefix;
                 }
-                problems.push_back("path \"" + clip_client(file.path) +
-                                   "\" is not under an allowed prefix (config project_paths: " + listed + ")");
+                problems.push_back("path " + go_quote(clip_client(file.path)) +
+                                   " is not under an allowed prefix (config project_paths: " + listed + ")");
             }
             for (const std::string &own : pipeline_dirs(cfg)) {
                 if (overlaps_dir(file.path, own)) {
-                    problems.push_back("path \"" + clip_client(file.path) + "\" overlaps the pipeline's directory " + own);
+                    problems.push_back("path " + go_quote(clip_client(file.path)) + " overlaps the pipeline's directory " + own);
                 }
             }
         }
@@ -554,6 +388,7 @@ std::expected<ProjectFile, IoError> parse_project_file_impl(const ProjectConfig 
     }
     return file;
 }
+
 
 std::string shadow_root_of(const ProjectConfig &cfg) {
     if (!cfg.layout.root.empty()) {
@@ -943,19 +778,33 @@ std::expected<void, IoError> run_purge(const Layout &layout, std::string_view na
     return remove_purge_journal(layout, name);
 }
 
-std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name) {
+std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name,
+                                                      std::chrono::milliseconds lock_timeout) {
     auto store = SnapshotStore::open_meta(layout.root);
     if (!store) {
         return fail(EIO, "down: open the snapshot store " + layout.root + ": " + store.error().text);
     }
-    const std::string maint = join_path(join_path(layout.state, "locks"), "maintenance.lock");
-    if (auto made = mkdir_all_0700(directory_of(maint)); !made) {
+    const std::string locks = join_path(layout.state, "locks");
+    if (auto made = mkdir_all_0700(locks); !made) {
         return std::unexpected(made.error());
     }
-    auto locked = lock_verified(maint, LockMode::Exclusive, std::chrono::milliseconds{0}, "maintenance");
-    if (!locked) {
-        return std::unexpected(locked.error());
+    // lockMaintenance: the gate is held only while the maintenance lock is
+    // taken, then released. Both waits are lockTimeout, not zero.
+    ovl::sys::UniqueFd maint;
+    {
+        auto gate = lock_verified(join_path(locks, "maintenance.gate"), LockMode::Exclusive, lock_timeout,
+                                  "maintenance gate");
+        if (!gate) {
+            return std::unexpected(gate.error());
+        }
+        auto locked = lock_verified(join_path(locks, "maintenance.lock"), LockMode::Exclusive, lock_timeout,
+                                    "maintenance");
+        if (!locked) {
+            return std::unexpected(locked.error());
+        }
+        maint = std::move(*locked);
     }
+    (void)maint;
     int removed = 0;
     const std::string prefix = std::string(name) + ".";
     const std::string flat = "flat-" + std::string(name) + ".";
@@ -1088,7 +937,7 @@ void finish_releases(const Layout &layout) {
             continue;
         }
         if (loaded && loaded->down) {
-            auto released = release_project_snapshots(layout, name);
+            auto released = release_project_snapshots(layout, name, cfg.lock_timeout);
             if (!released) {
                 warn_line("finishing an interrupted down failed; retried next round", name,
                           "error=" + released.error().to_string());
@@ -1357,7 +1206,7 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
     if (auto began = write_release_journal(cfg.layout, name); !began) {
         return unfinished("journaling the release failed, so nothing was purged", began.error());
     }
-    auto released = release_project_snapshots(cfg.layout, name);
+    auto released = release_project_snapshots(cfg.layout, name, cfg.lock_timeout);
     if (!released) {
         return unfinished("releasing its snapshots failed, so nothing was purged", released.error());
     }
@@ -1367,7 +1216,21 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
     if (!mods) {
         return unfinished("its mirrors could not be locked, so nothing was purged", mods.error());
     }
-    const std::vector<std::string> paths = git_purge_paths(cfg, name);
+    std::vector<std::string> paths;
+    if (loaded->kind.empty() || loaded->kind == "git") {
+        paths = git_purge_paths(cfg, name);
+    } else if (loaded->kind == "overlay") {
+        OverlayConfig overlay;
+        overlay.layout = cfg.layout;
+        OverlayProject project;
+        project.name = std::string(name);
+        paths = overlay_purge_paths(overlay, project);
+    } else {
+        return unfinished("its record's kind is unknown, so nothing was purged",
+                          IoError{EINVAL, "project " + std::string(name) + ": its record names kind \"" +
+                                              clip_client(loaded->kind) +
+                                              "\", and this release knows \"git\" and \"overlay\""});
+    }
     if (auto wrote = write_purge_journal(cfg.layout, name, paths); !wrote) {
         return unfinished("journaling the purge failed, so nothing was purged", wrote.error());
     }

@@ -461,9 +461,7 @@ std::expected<void, IoError> claim(const Layout &layout, const std::vector<Claim
     if (!problems->empty()) {
         return fail(EINVAL, "up: " + join_problems(*problems));
     }
-    // claims() returns a nil slice when the file names no path. encoding/json
-    // marshals a nil slice as null, not []. An empty vector here is that nil.
-    const std::string body = mine.empty() ? "null" : json::Value::strings(mine).dump();
+    const std::string body = json::Value::strings(mine).dump();
     if (auto wrote = atomic_write(claim_path(layout, project), body); !wrote) {
         return std::unexpected(wrote.error());
     }

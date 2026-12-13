@@ -3,6 +3,8 @@
 // Port of internal/engine/storeloss.go writeStoreID through recoverStore, and
 // appendLoss / readLosses. The kill points keep Go's variables: storeKillPoint
 // reads STORE_KILL_AT (die_store), killPoint reads KILL_AT (WS_KILL_POINT).
+// join_path, mkdir_all_0700, trim_space, read_trim and note moved to
+// path_util.hpp unchanged when countAdmission (publication.cpp) needed them.
 
 #include "core/store_loss.hpp"
 
@@ -17,6 +19,7 @@
 
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "sys/fs.hpp"
 #include "sys/io.hpp"
@@ -40,80 +43,6 @@ Fail wrap(const IoError &err, std::string prefix) {
     std::string text = std::move(prefix);
     text.append(err.to_string());
     return fail(err.errno_value, std::move(text));
-}
-
-std::string join_path(std::string_view dir, std::string_view name) {
-    if (dir.empty()) {
-        return std::string(name);
-    }
-    std::string out(dir);
-    if (out.back() != '/') {
-        out.push_back('/');
-    }
-    out.append(name);
-    return out;
-}
-
-// Go's os.MkdirAll(dir, 0700). create_dir_all uses 0777, which is not this mode.
-std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
-    if (path.empty() || path == ".") {
-        return {};
-    }
-    for (std::size_t i = 1; i <= path.size(); ++i) {
-        if (i != path.size() && path[i] != '/') {
-            continue;
-        }
-        if (i == 1 && path[0] == '/') {
-            continue;
-        }
-        const std::string prefix = path.substr(0, i);
-        if (prefix.empty()) {
-            continue;
-        }
-        if (::mkdir(prefix.c_str(), 0700) == 0) {
-            continue;
-        }
-        if (errno != EEXIST) {
-            return fail(errno);
-        }
-        auto st = ovl::sys::stdfs::metadata(prefix);
-        if (!st) {
-            return fail(st.error());
-        }
-        if (!S_ISDIR(st->st_mode)) {
-            return fail(ENOTDIR);
-        }
-    }
-    return {};
-}
-
-std::string trim_space(std::string_view text) {
-    std::size_t begin = 0;
-    while (begin < text.size() &&
-           (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\n' || text[begin] == '\r' ||
-            text[begin] == '\v' || text[begin] == '\f')) {
-        ++begin;
-    }
-    std::size_t end = text.size();
-    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n' ||
-                           text[end - 1] == '\r' || text[end - 1] == '\v' || text[end - 1] == '\f')) {
-        --end;
-    }
-    return std::string(text.substr(begin, end - begin));
-}
-
-// readTrim: a missing file, or a file that is not UTF-8, is "".
-std::string read_trim(std::string_view path) {
-    auto data = ovl::sys::stdfs::read_to_string(path);
-    if (!data) {
-        return {};
-    }
-    return trim_space(*data);
-}
-
-void note(const char *level, std::string_view msg) {
-    std::fprintf(stderr, "component=wscore level=%s msg=%.*s\n", level, static_cast<int>(msg.size()),
-                 msg.data());
 }
 
 std::string new_id() {

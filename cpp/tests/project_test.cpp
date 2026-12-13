@@ -9,6 +9,7 @@
 // recovery those points converge through.
 
 #include "core/project.hpp"
+#include "core/project_claim.hpp"
 
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
@@ -144,6 +145,114 @@ TEST(ProjectFile, SkillFolderAndRetiredKeys) {
     EXPECT_NE(worktree.error().to_string().find("field worktree not found"), std::string::npos) << worktree.error().to_string();
     auto negative = ws::parse_project_file(cfg, "version: 1\nproject: p\nfolder:\n  lease_idle_seconds: -1\n");
     EXPECT_FALSE(negative);
+}
+
+std::string go_quote_yaml(std::string_view s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        if (c == '\\' || c == '"') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c < 0x20) {
+            constexpr char hex[] = "0123456789abcdef";
+            out += "\\x";
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0xf]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+TEST(ProjectFile, RefusalBounded) {
+    ws::ProjectConfig cfg;
+    cfg.layout.root = "/srv/p/root";
+    cfg.layout.state = "/srv/p/state";
+    cfg.view = "/srv/p/view";
+    cfg.layout.projects = "/srv/p/projects";
+    cfg.project_paths = {"/srv"};
+    const auto long_value = [](std::string start) {
+        start.append(60000, '<');
+        return start;
+    };
+    const std::string ctl = "marker-" + std::string(60000, '\x01');
+    struct Case {
+        const char *name;
+        std::string yml;
+        std::string want;
+    };
+    const std::vector<Case> cases = {
+        {"project", "project: " + go_quote_yaml(long_value("marker-")) + "\npath: /srv/x\n", "must match"},
+        {"project_ctl", "project: " + go_quote_yaml(ctl) + "\npath: /srv/x\n", "must match"},
+        {"project_reserved", "project: " + go_quote_yaml("build-marker-" + std::string(60000, 'a')) + "\npath: /srv/x\n", "starts with build-"},
+        {"restart", "project: p\npath: /srv/x\nrestart: " + go_quote_yaml(long_value("marker-")) + "\n", "restart must be no or unless-stopped"},
+        {"build_dirs", "project: p\npath: /srv/x\nfolder:\n  build_dirs: [" + go_quote_yaml(long_value("marker:")) + "]\n", "folder.build_dirs entry"},
+        {"max_upper_bytes", "project: p\npath: /srv/x\nfolder:\n  max_upper_bytes: " + go_quote_yaml(long_value("marker-")) + "\n", "size"},
+        {"path_relative", "project: p\npath: " + go_quote_yaml(long_value("marker-")) + "\n", "must be an absolute canonical path"},
+        {"path_prefix", "project: p\npath: " + go_quote_yaml(long_value("/elsewhere/marker-")) + "\n", "is not under an allowed prefix"},
+        {"path_overlap", "project: p\npath: " + go_quote_yaml(long_value("/srv/p/state/marker-")) + "\n", "overlaps the pipeline's directory /srv/p/state"},
+    };
+    for (const Case &c : cases) {
+        auto err = ws::parse_project_file(cfg, "version: 1\n" + c.yml);
+        ASSERT_FALSE(err) << c.name;
+        const std::string msg = err.error().to_string();
+        EXPECT_NE(msg.find(c.want), std::string::npos) << c.name << " " << msg.substr(0, 220);
+        EXPECT_NE(msg.find("marker"), std::string::npos) << c.name;
+        EXPECT_NE(msg.find("more bytes)"), std::string::npos) << c.name << " " << msg.substr(0, 240);
+        EXPECT_LT(msg.size(), 900u) << c.name << " refusal is " << msg.size() << " bytes";
+    }
+    const std::string huge_key(60000, 'k');
+    auto key = ws::parse_project_file(cfg, "version: 1\n" + huge_key + ": 1\nproject: p\n");
+    ASSERT_FALSE(key);
+    EXPECT_EQ(key.error().to_string(), "project file: yaml: line 2: could not find expected ':'");
+}
+
+TEST(ProjectFile, ProblemsCapped) {
+    ws::ProjectConfig cfg;
+    cfg.layout.root = "/srv/p/root";
+    cfg.layout.state = "/srv/p/state";
+    cfg.layout.projects = "/srv/p/projects";
+    cfg.project_paths = {"/srv"};
+    struct Case {
+        const char *name;
+        std::string entry;
+        int n;
+    };
+    const std::vector<Case> cases = {
+        {"short", ":", 20},
+        {"marker", "marker:", 20},
+        {"escape_heavy", std::string("marker:") + std::string(60, '\x01'), 20},
+        {"lt_heavy", std::string("marker:") + std::string(60, '<'), 20},
+    };
+    for (const Case &c : cases) {
+        std::string yml = "version: 1\nproject: p\npath: /srv/x\nfolder:\n  build_dirs:\n";
+        for (int i = 0; i < c.n; ++i) {
+            yml += "  - " + go_quote_yaml(c.entry) + "\n";
+        }
+        auto err = ws::parse_project_file(cfg, yml);
+        ASSERT_FALSE(err) << c.name;
+        const std::string msg = err.error().to_string();
+        EXPECT_NE(msg.find("; and "), std::string::npos) << c.name << " " << msg.substr(msg.size() > 180 ? msg.size() - 180 : 0);
+        EXPECT_LT(msg.size(), 900u) << c.name;
+    }
+}
+
+TEST(ProjectUp, CollisionRefusalBounded) {
+    ws::test::TempDir dir;
+    auto cfg = config_of(dir.path());
+    const std::string long_path = "/srv/" + std::string(30000, '<');
+    const std::string path = long_path + "/marker-" + std::string(30000, '<');
+    ASSERT_TRUE(ws::atomic_write(cfg.layout.projects + "/other.claim", "[\"" + long_path + "\"]"));
+    auto err = ws::claim(cfg.layout, {}, "p", path, std::chrono::seconds{5});
+    ASSERT_FALSE(err);
+    const std::string msg = err.error().to_string();
+    EXPECT_NE(msg.find("overlaps the claim of project other: /srv/<"), std::string::npos) << msg.substr(0, 300);
+    EXPECT_NE(msg.find("more bytes)"), std::string::npos) << msg.substr(0, 300);
+    EXPECT_LT(msg.size(), 900u) << msg.size();
 }
 
 TEST(ProjectFile, ReservedPrefixAndVersion) {

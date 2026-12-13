@@ -131,7 +131,10 @@ std::expected<void, IoError> run_purge(const Layout &layout, std::string_view na
 
 /// releaseProjectSnapshots. Opens the snapshot store at layout.root. The kill
 /// point down-released-one fires after each snapshot this call removes.
-std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name);
+/// LOCK_TIMEOUT is Go's lockTimeout, applied to the maintenance gate and the
+/// maintenance lock (ops.go lockMaintenance), not a zero wait.
+std::expected<int, IoError> release_project_snapshots(const Layout &layout, std::string_view name,
+                                                      std::chrono::milliseconds lock_timeout);
 
 /// finishExistingUp. A record that does not load is an error (the journal
 /// stays). A record with Down set is saved with Down cleared, under the state

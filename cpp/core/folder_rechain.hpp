@@ -47,6 +47,9 @@ std::vector<std::string> build_outputs(const std::vector<std::string> &ignored,
 /// Files of the upper, not directories, not .git, not whiteouts. Sorted.
 std::expected<std::vector<std::string>, IoError> upper_files(const std::string &upper);
 
+/// fuse-overlayfs -o OPTS TARGET. The parent exits when the mount is up.
+std::expected<void, IoError> mount_view(const std::string &fuse, const std::string &target, const std::string &opts);
+
 struct RechainRun {
     /// One JSON object plus a newline, as the Go job writes it.
     std::string json;
