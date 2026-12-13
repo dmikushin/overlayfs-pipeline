@@ -209,6 +209,19 @@ build's git id or the host at that moment, not the socket: `release`,
 `daemon_release`, `fs_avail_bytes`, `memory_current_bytes`,
 `memory_limit_bytes`, `space`, `space_breakdown`, `quota`, and the time/pid/duration keys.
 
+Both `config` and `logs` record the request child's failure path as well as
+its output. `config` lists the stored project files of the corpus's empty
+`projects` directory, so it prints nothing and exits 0. `logs` is asked for an
+id no record carries, so the child finds neither a record nor a transcript and
+exits 1: its stderr is the request banner and then the one ERROR record the
+engine's deferred `logger.Error(err, "exit", code)` writes (`main.go:405-420`),
+in slog's text format, where `time`, `invocation` and `pid` are volatile. The
+same record goes to the audit log in slog's JSON format. A transcript
+(`<dir of log_file>/requests/<id>.log`) is opened by a child's first stderr
+line (`ops.go:99-110`). The C++ request child writes the record but keeps no
+transcript: the only stderr a command of the ported set writes is that record,
+which the audit log already holds, so a transcript would repeat it.
+
 ## Gaps
 
 - Agent channel (`tips`, `folder_head`, a folder's private socket). `call` does

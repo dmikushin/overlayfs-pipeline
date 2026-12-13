@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +39,10 @@ namespace {
 
 constexpr int kReserveSpares = 4;
 constexpr int64_t kReserveSpareBytes = 64 << 10;
+// The error the Go dispatch would return for the running command; its text
+// is the message of the deferred func's record (request_main, below).
+std::string g_last_error;
+
 constexpr std::string_view kConfigEnv = "BUILD_SNAPSHOTTER_CONFIG";
 // init's defaults (config.go:431-433): log_keep 4, log_max_bytes 16 MiB.
 constexpr int kDefaultLogKeep = 4;
@@ -854,6 +857,14 @@ int cmd_config(const EngineConfig &cfg, const std::vector<std::string> &args) {
     return names.empty() ? 0 : control::kExitFailure;
 }
 
+// A command's failure that the deferred func logs: G_LAST_ERROR is the Go
+// error's text, which is the record's message (Error() drops no newline, and
+// none of these texts has one).
+int fail_with(const std::string &message) {
+    g_last_error = message;
+    return control::kExitFailure;
+}
+
 // One audit record with its command line redacted, as redactRecord writes it
 // (explain.go:397-418): an object is re-marshaled with sorted keys and no HTML
 // escaping; a record's "argv" that is still a list becomes the one-line command
@@ -907,8 +918,7 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return usage_error(usage);
     }
     if (cfg.log_file.empty()) {
-        write_fd(STDERR_FILENO, "the config has no log_file\n");
-        return control::kExitFailure;
+        return fail_with("the config has no log_file");
     }
     // readAudit (explain.go:223-270): the rotations oldest first, then the
     // live file. A rotation that is absent is skipped; the live file that
@@ -931,8 +941,7 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
         if (data.empty() && live) {
             auto meta = ovl::sys::stdfs::symlink_metadata(path);
             if (!meta) {
-                write_fd(STDERR_FILENO, "read " + path + ": " + ovl::sys::stdfs::io_error_text(meta.error()) + "\n");
-                return control::kExitFailure;
+                return fail_with("read " + path + ": " + ovl::sys::stdfs::io_error_text(meta.error()));
             }
         }
         std::size_t begin = 0;
@@ -967,9 +976,8 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return 0;
     }
     if (records.empty()) {
-        write_fd(STDERR_FILENO, "logs: no audit record of request " + id + " in " + cfg.log_file +
-                                    " and no transcript (" + errno_path_error("open", transcript, ENOENT) + ")\n");
-        return control::kExitFailure;
+        return fail_with("logs: no audit record of request " + id + " in " + cfg.log_file + " and no transcript (" +
+                         errno_path_error("open", transcript, ENOENT) + ")");
     }
     return 0;
 }
@@ -977,23 +985,36 @@ int cmd_logs(const EngineConfig &cfg, const std::vector<std::string> &args) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// The request's logging session: main.go:436 dispatch, the deferred
-// logger.Error of main.go:405-420, and setupLogging (ops.go:82-148) with the
-// transcript of explain.go:51-165.
+// The request's log (main.go:405-420, 436; setupLogging in ops.go:82-148).
 //
 // The C++ stub child is the engine's first process of a daemon request. It
-// prints the request banner, keeps the request's transcript (every byte its
-// command writes to the client's stderr, also under <dir of log_file>/requests/
-// <id>.log), and for a command that failed writes the one ERROR record the Go
-// engine's deferred func writes, on the client's stderr as slog's TextHandler
-// and in the audit log as slog's JSON handler. The audit file is opened (with
-// the rotation the read-only helper would create anyway) only by that failure,
-// so a command that succeeds leaves no file behind.
+// prints the request banner, and for a command that failed it writes the one
+// ERROR record the Go engine's deferred func writes: on the client's stderr in
+// slog's text format, then in the audit log in slog's JSON format, with time,
+// level, msg, the With attributes (component, op, request, invocation, pid) and
+// the record's own ("exit", the command's status).
+//
+// The request's transcript (<dir of log_file>/requests/<id>.log) is not kept
+// here. The only stderr a command of this slice writes is that one record,
+// which the audit log already holds, so a transcript would repeat it.
 
 namespace {
 
+// The process's request while a command runs (request_main sets these): the id
+// the daemon chose, this process's invocation id and the command's op, the
+// three fields every record of it carries.
+std::string g_request_id;
+std::string g_invocation = control::new_request_id();
+std::string g_op;
+
+std::string now_rfc3339() {
+    const auto clock = sysx::realtime_clock();
+    return rfc3339_nano(clock.sec, static_cast<int32_t>(clock.nsec));
+}
+
 // slog's TextHandler value: bare when every byte is 0x21..0x7E and none is '=',
-// otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go).
+// otherwise the JSON-quoted form (NEEDS_QUOTE in log/slog/handler.go). An empty
+// value is quoted.
 std::string text_value(std::string_view text) {
     bool quote = text.empty();
     for (unsigned char c : text) {
@@ -1005,270 +1026,38 @@ std::string text_value(std::string_view text) {
     return quote ? slog_json_string(text) : std::string(text);
 }
 
-std::string attr_text(const Attr &attr) {
-    switch (attr.kind) {
-    case Attr::Kind::String:
-        return attr.text;
-    case Attr::Kind::Int:
-    case Attr::Kind::Duration: // int64 nanoseconds, as the JSON handler writes it
-        return std::to_string(attr.i);
-    case Attr::Kind::Uint:
-        return std::to_string(attr.u);
-    case Attr::Kind::Float:
-        return json_float_text(attr.f);
-    case Attr::Kind::Bool:
-        return attr.b ? "true" : "false";
-    case Attr::Kind::List:
-        // slog.Any of a command line: []string quoted one by one, in brackets.
-        break;
+// logger.Error(err, "exit", code) of the deferred func: the record on the
+// client's stderr, then in CFG's audit log.
+void log_error(const EngineConfig &cfg, std::string_view message, int exit_code) {
+    const std::string when = now_rfc3339();
+    const int pid = sysx::get_pid();
+    const std::vector<std::pair<std::string, std::string>> base = {
+        {"component", std::string(kProgramName)},
+        {"op", g_op},
+        {"request", g_request_id},
+        {"invocation", g_invocation},
+        {"pid", std::to_string(pid)},
+    };
+    std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(message);
+    for (const auto &item : base) {
+        text += " " + item.first + "=" + text_value(item.second);
     }
-    std::string out = "[";
-    for (std::size_t i = 0; i < attr.list.size(); ++i) {
-        if (i != 0) {
-            out += ' ';
-        }
-        out += text_value(attr.list[i]);
+    text += " exit=" + std::to_string(exit_code) + "\n";
+    write_fd(STDERR_FILENO, text);
+    if (cfg.log_file.empty()) {
+        return;
     }
-    return out + "]";
-}
-
-// time.RFC3339Nano of the wall clock, as slog's handlers stamp a record.
-std::string now_rfc3339() {
-    const auto clock = sysx::realtime_clock();
-    return rfc3339_nano(clock.sec, static_cast<int32_t>(clock.nsec));
-}
-
-class RequestLog {
-public:
-    // CFG is absent only for a command this slice does not run; a request
-    // without a config finds no log_file and keeps no transcript.
-    RequestLog(const EngineConfig *cfg, std::string request_id, int pid)
-        : cfg_(cfg), request_(std::move(request_id)), pid_(pid), invocation_(control::new_request_id()) {}
-
-    ~RequestLog() { close(); }
-    RequestLog(const RequestLog &) = delete;
-    RequestLog &operator=(const RequestLog &) = delete;
-
-    const std::string &invocation() const { return invocation_; }
-    int pid() const { return pid_; }
-    void set_op(std::string op) { op_ = std::move(op); }
-
-    // setupLogging's topOfRequest branch: the id line comes before the
-    // transcript exists, so a request that prints nothing else leaves no file.
-    void banner() {
-        if (sysx::get_env(control::kRequestQuietEnv) == "1") {
-            return;
-        }
-        write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + request_ + " (explain: " +
-                                    std::string(kProgramName) + " explain " + request_ + ")\n");
+    std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" + slog_json_string(message);
+    for (const auto &item : base) {
+        line += ",\"" + item.first + "\":" + slog_json_string(item.second);
     }
-
-    // transcript.write: opened by the first line (explain.go:71-98).
-    void stderr_bytes(std::string_view bytes) {
-        if (bytes.empty() || cfg_ == nullptr || cfg_->log_file.empty()) {
-            return;
-        }
-        if (transcript_ < 0 && !transcript_failed_) {
-            prune_transcripts();
-            const std::string path = transcript_path();
-            auto fd = open_rotating_path(path, cfg_->log_max_bytes, std::max(cfg_->log_keep, 0), kAuditLogMode,
-                                         std::chrono::milliseconds{5000});
-            if (!fd) {
-                transcript_failed_ = true;
-                error("request transcript unavailable",
-                      {Attr::str("path", path), Attr::str("error", fd.error().text)});
-                return;
-            }
-            transcript_ = fd->into_raw();
-            written_ = 0;
-        }
-        if (transcript_ < 0) {
-            return;
-        }
-        if (written_ + static_cast<int64_t>(bytes.size()) > cfg_->log_max_bytes) {
-            dropped_ += static_cast<int64_t>(bytes.size());
-            return;
-        }
-        std::fprintf(stderr, "DBG stderr_bytes n=%zu fd=%d written=%lld\n", bytes.size(), transcript_, (long long)written_);
-        write_fd(transcript_, bytes);
-        written_ += static_cast<int64_t>(bytes.size());
+    line += ",\"exit\":" + std::to_string(exit_code) + "}\n";
+    auto fd = open_rotating_path(cfg.log_file, cfg.log_max_bytes, std::max(cfg.log_keep, 0), kAuditLogMode,
+                                 std::chrono::milliseconds{5000});
+    if (!fd) {
+        return;
     }
-
-    // logger.Error(message, attrs...) (main.go:415, ops.go:84, 117, 140): the
-    // client's stderr in slog's text format, then the same record in the audit
-    // log in slog's JSON format, with time, level, msg, the With attributes
-    // (component, op, request, invocation, pid) and then the record's.
-    void error(std::string_view message, const std::vector<Attr> &attrs) {
-        const std::string when = now_rfc3339();
-        const std::vector<Attr> base = {
-            Attr::str("component", std::string(kProgramName)),
-            Attr::str("op", op_),
-            Attr::str("request", request_),
-            Attr::str("invocation", invocation_),
-            Attr::integer("pid", pid_),
-        };
-        std::string text = "time=" + text_value(when) + " level=ERROR msg=" + text_value(message);
-        for (const Attr &attr : base) {
-            text += " " + attr.key + "=" + text_value(attr_text(attr));
-        }
-        for (const Attr &attr : attrs) {
-            text += " " + attr.key + "=" + text_value(attr_text(attr));
-        }
-        write_fd(STDERR_FILENO, text + "\n");
-        if (cfg_ == nullptr || cfg_->log_file.empty()) {
-            return;
-        }
-        std::string line = "{\"time\":" + slog_json_string(when) + ",\"level\":\"ERROR\",\"msg\":" +
-                           slog_json_string(message);
-        // A command line is argv.group in the audit log, not its words: the
-        // JSON handler of a redactingHandler writes {"key","ref","command"} and
-        // the full words to the service-only file beside it (argv.go:72-100).
-        const std::string full_path = argv_file_path(cfg_->log_file);
-        for (const Attr &attr : base) {
-            line += ",\"" + attr.key + "\":" + slog_json_string(attr_text(attr));
-        }
-        for (const Attr &attr : attrs) {
-            if (attr.kind == Attr::Kind::List && (attr.key == "argv" || attr.key == "args")) {
-                const std::string ref = control::new_request_id();
-                if (auto file = open_rotating_path(full_path, cfg_->log_max_bytes, std::max(cfg_->log_keep, 0),
-                                                   kArgvFileMode, std::chrono::milliseconds{5000})) {
-                    std::string full = "{\"argv\":[";
-                    for (std::size_t i = 0; i < attr.list.size(); ++i) {
-                        if (i != 0) {
-                            full += ',';
-                        }
-                        full += argv_json_string(attr.list[i]);
-                    }
-                    full += "],\"key\":" + argv_json_string(attr.key) + ",\"ref\":" + argv_json_string(ref) +
-                            ",\"request\":" + argv_json_string(request_) + ",\"time\":" + argv_json_string(when) +
-                            "}\n";
-                    write_fd(file->as_raw_fd(), full);
-                }
-                line += ",\"" + attr.key + "\":{\"command\":" + slog_json_string(attr_text(attr)) + ",\"ref\":" +
-                        slog_json_string(ref) + "}";
-                continue;
-            }
-            line += ",\"" + attr.key + "\":" + slog_json_string(attr_text(attr));
-        }
-        line += "}\n";
-        auto fd = open_rotating_path(cfg_->log_file, cfg_->log_max_bytes, std::max(cfg_->log_keep, 0), kAuditLogMode,
-                                     std::chrono::milliseconds{5000});
-        if (!fd) {
-            return;
-        }
-        write_fd(fd->as_raw_fd(), line);
-    }
-
-    // transcript.close: the unkept tail is counted on the file it belonged to.
-    void close() {
-        if (transcript_ < 0) {
-            return;
-        }
-        if (dropped_ > 0) {
-            write_fd(transcript_, std::string(kProgramName) + ": transcript ends here: " + std::to_string(dropped_) +
-                                      " later bytes not kept (log_max_bytes=" + std::to_string(cfg_->log_max_bytes) +
-                                      ")\n");
-        }
-        ::close(transcript_);
-        transcript_ = -1;
-        transcript_failed_ = true;
-    }
-
-private:
-    std::string transcript_path() const {
-        return join_path(join_path(dir_of(cfg_->log_file), "requests"), request_ + ".log");
-    }
-
-    // pruneTranscripts (explain.go:136-165): the oldest transcripts go while
-    // they all exceed log_max_bytes * max(log_keep, 1) or maxTranscripts-1
-    // files. A directory that cannot be read removes nothing.
-    void prune_transcripts() {
-        constexpr std::size_t kMaxTranscripts = 4096;
-        const std::string dir = join_path(dir_of(cfg_->log_file), "requests");
-        auto entries = ovl::sys::stdfs::read_dir(dir);
-        if (!entries) {
-            return;
-        }
-        struct File {
-            std::string path;
-            int64_t size = 0;
-            int64_t sec = 0;
-            int64_t nsec = 0;
-            std::size_t order = 0;
-        };
-        std::vector<File> files;
-        int64_t total = 0;
-        constexpr std::string_view kSuffix = ".log";
-        for (const ovl::sys::stdfs::DirEntry &entry : *entries) {
-            if (!entry.ok() || entry.name.size() <= kSuffix.size() ||
-                entry.name.compare(entry.name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
-                continue;
-            }
-            File file;
-            file.path = join_path(dir, entry.name);
-            file.size = static_cast<int64_t>(entry.metadata->st_size);
-            file.sec = static_cast<int64_t>(entry.metadata->st_mtim.tv_sec);
-            file.nsec = static_cast<int64_t>(entry.metadata->st_mtim.tv_nsec);
-            file.order = files.size();
-            total += file.size;
-            files.push_back(std::move(file));
-        }
-        std::sort(files.begin(), files.end(), [](const File &a, const File &b) {
-            if (a.sec != b.sec) {
-                return a.sec < b.sec;
-            }
-            if (a.nsec != b.nsec) {
-                return a.nsec < b.nsec;
-            }
-            return a.order < b.order;
-        });
-        const int64_t limit = cfg_->log_max_bytes * static_cast<int64_t>(std::max(cfg_->log_keep, 1));
-        std::size_t count = files.size();
-        for (const File &file : files) {
-            if (!(total > limit || count >= kMaxTranscripts)) {
-                break;
-            }
-            if (::unlink(file.path.c_str()) == 0) {
-                total -= file.size;
-                --count;
-            }
-        }
-    }
-
-    const EngineConfig *cfg_ = nullptr;
-    std::string request_;
-    int pid_ = 0;
-    std::string invocation_;
-    std::string op_;
-    int transcript_ = -1;
-    bool transcript_failed_ = false;
-    int64_t written_ = 0;
-    int64_t dropped_ = 0;
-};
-
-
-// The process's session while its command runs; null outside request_main.
-RequestLog *g_request_log = nullptr;
-
-// SAVED is the client's stderr; STDERR_FILENO is a pipe a thread copies into
-// it and into the transcript. -1 when the copy cannot be made: stderr then
-// reaches the client unwatched.
-int tee_stderr(int *read_end) {
-    *read_end = -1;
-    int pipe_fds[2] = {-1, -1};
-    if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
-        return -1;
-    }
-    const int saved = ::fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
-    if (saved < 0) {
-        ::close(pipe_fds[0]);
-        ::close(pipe_fds[1]);
-        return -1;
-    }
-    ::dup2(pipe_fds[1], STDERR_FILENO);
-    ::close(pipe_fds[1]);
-    *read_end = pipe_fds[0];
-    return saved;
+    write_fd(fd->as_raw_fd(), line);
 }
 
 } // namespace
@@ -1289,37 +1078,15 @@ int request_main(int argc, char **argv) {
     }
     auto cfg = load_config(sysx::get_env(kConfigEnv));
     if (!cfg) {
-        // Outside a request session, so no record and no transcript: this is
-        // the stub child's own message, as it was before the banner.
         write_fd(STDERR_FILENO, cfg.error() + "\n");
         return 1;
     }
-    RequestLog log(&*cfg, sysx::get_env(control::kRequestEnv), sysx::get_pid());
-    log.set_op(command);
-    g_request_log = &log;
-    log.banner();
-    int tee_read = -1;
-    const int client_stderr = tee_stderr(&tee_read);
-    std::thread copy;
-    if (tee_read >= 0) {
-        copy = std::thread([&log, tee_read, client_stderr] {
-            char buf[4096];
-            for (;;) {
-                const ssize_t n = ::read(tee_read, buf, sizeof buf);
-                if (n < 0 && errno == EINTR) {
-                    continue;
-                }
-                if (n <= 0) {
-                    break;
-                }
-                const std::string_view bytes(buf, static_cast<std::size_t>(n));
-                log.stderr_bytes(bytes);
-                write_fd(client_stderr, bytes);
-            }
-            // Not closed here: RequestLog owns the number until its close(),
-            // and a close in this thread would free it for some other open to
-            // take before the session writes its last line.
-        });
+    g_request_id = sysx::get_env(control::kRequestEnv);
+    g_op = command;
+    // setupLogging's topOfRequest branch (ops.go:99-107).
+    if (sysx::get_env(control::kRequestQuietEnv) != "1") {
+        write_fd(STDERR_FILENO, std::string(kProgramName) + ": request " + g_request_id + " (explain: " +
+                                    std::string(kProgramName) + " explain " + g_request_id + ")\n");
     }
     int code = control::kExitFailure;
     if (command == "status") {
@@ -1335,16 +1102,10 @@ int request_main(int argc, char **argv) {
     } else if (command == "logs") {
         code = cmd_logs(*cfg, args);
     }
-    // The client's stderr is the command's again, so the copy ends on exactly
-    // the bytes the command wrote.
-    if (copy.joinable()) {
-        ::fflush(stderr);
-        ::dup2(client_stderr, STDERR_FILENO);
-        ::close(client_stderr);
-        copy.join();
+    if (code != 0) {
+        // The command's own error text is the record's message (main.go:415).
+        log_error(*cfg, g_last_error.empty() ? "exit status " + std::to_string(code) : g_last_error, code);
     }
-    log.close();
-    g_request_log = nullptr;
     return code;
 }
 
