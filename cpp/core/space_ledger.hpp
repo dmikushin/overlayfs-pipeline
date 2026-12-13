@@ -80,9 +80,9 @@ struct FsView {
 /// view's map keys.
 struct SpaceSample {
     /// The sample's clock, already formatted for the view (`at` of the
-    /// document). A sampler port formats time.Now() the way audit.cpp's
-    /// now_rfc3339 does; the ledger takes the text the way the Go view reads
-    /// l.sample.At at publish time.
+    /// document). Go's view formats it with time.RFC3339 (spaceloop.go ~608):
+    /// seconds, no fraction; a sampler port must do the same (store_loss's
+    /// utc_rfc3339, NOT audit.cpp's now_rfc3339, which adds nanoseconds).
     std::string at;
     std::vector<FsView> filesystems;
     uint64_t mem_headroom = 0;

@@ -114,7 +114,7 @@ SpaceJob job(uint64_t id, uint64_t reserve, uint64_t dev = 1) {
 // (format_corpus_more_test.go corpusSpaceView).
 TEST(SpaceLedger, PublishedViewMatchesGolden) {
     SpaceLedgerState st;
-    st.sample.at = "2026-12-14T09:15:00.123456789Z";
+    st.sample.at = "2026-12-14T09:15:00Z"; // Go RFC3339: no fraction
     st.sample.mem_headroom = 4096;
     st.sample.mem_source = "MemAvailable";
     st.sample.mem_size = 8192;
