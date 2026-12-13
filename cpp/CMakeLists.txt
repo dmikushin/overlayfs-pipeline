@@ -153,6 +153,7 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_protocol.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_server.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/control_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/handover.cpp"
     "${WS_HOOKS_SOURCE}"
     ${WS_FORK_SOURCES})
 target_include_directories(wscore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" PUBLIC "${FORK_DIR}/src")
@@ -164,6 +165,9 @@ endif()
 
 add_executable(wscore_control "${CMAKE_CURRENT_SOURCE_DIR}/control_main.cpp")
 target_link_libraries(wscore_control PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
+
+add_executable(wscore_handover "${CMAKE_CURRENT_SOURCE_DIR}/handover_main.cpp")
+target_link_libraries(wscore_handover PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
 
 add_executable(wscore_client "${CMAKE_CURRENT_SOURCE_DIR}/client_main.cpp")
 target_link_libraries(wscore_client PRIVATE "$<LINK_GROUP:RESCAN,wscore>")
@@ -256,6 +260,7 @@ target_compile_definitions(wscore_tests PRIVATE
     "WS_SELF=\"$<TARGET_FILE:wscore_tests>\""
     "WS_SNAP_HELPER=\"$<TARGET_FILE:wscore_snap_helper>\""
     "WS_CONTROL=\"$<TARGET_FILE:wscore_control>\""
+    "WS_HANDOVER=\"$<TARGET_FILE:wscore_handover>\""
     "WS_CLIENT=\"$<TARGET_FILE:wscore_client>\""
     "WS_REPO=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "WS_RECHAIN_CHILD=\"$<TARGET_FILE:wscore_rechain_child>\""
