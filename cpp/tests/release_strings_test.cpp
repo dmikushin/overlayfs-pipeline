@@ -29,6 +29,10 @@ const char *const kHookNames[] = {"BUILD_SNAPSHOTTER_TEST_KILL_AT",
                                   "BUILD_SNAPSHOTTER_TEST_KILL_ONCE",
                                   "BUILD_SNAPSHOTTER_TEST_STORE_KILL_AT"};
 
+// Go TestReleaseBinaryHasNoTestHooks also forbids this prefix. It is not a
+// name this library compiles in either configuration.
+const char *const kForbiddenPrefixes[] = {"OVERLAYFS_PIPELINE_TEST_"};
+
 std::string samples_output() {
     int pipe_fds[2];
     if (::pipe(pipe_fds) != 0) {
@@ -67,6 +71,13 @@ TEST(ReleaseStrings, ConfigurationIsVisibleInTheSampleBinary) {
 #else
         EXPECT_FALSE(present) << name << " is in the release binary " << WS_SAMPLES;
 #endif
+    }
+    for (const char *prefix : kForbiddenPrefixes) {
+        const bool present =
+            std::any_of(strings.begin(), strings.end(), [prefix](const std::string &s) {
+                return s.find(prefix) != std::string::npos;
+            });
+        EXPECT_FALSE(present) << prefix << " is in " << WS_SAMPLES;
     }
     EXPECT_EQ(samples_output(), (ws::testhooks_built() ? "testhooks=on\n" : "testhooks=off\n"));
 }
