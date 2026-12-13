@@ -119,7 +119,11 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
-        "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n";
+        "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
+        "overlay-up\toverlay-record\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-tar\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-seeded\t" + env + "\toverlay_base.cpp:ws::overlay_up\n"
+        "overlay-up\toverlay-version\t" + env + "\toverlay_base.cpp:ws::overlay_up\n";
     EXPECT_EQ(tsv, want);
 
     struct Exported {
