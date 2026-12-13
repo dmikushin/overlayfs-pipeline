@@ -543,8 +543,13 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     if (auto made = mkdir_p(target, kOverlaySeedDirMode, "overlay seed: create the target directory"); !made) {
         return std::unexpected(made.error());
     }
-    fprintf(stderr, "DBG parent=[%s]\n", parent->c_str());
-    auto prepared = store.prepare(key, *parent);
+    // Prepare names the active snapshot, Commit names the committed one, and
+    // they differ as Go's do (publication.go: active "build-"+id is prepared,
+    // o.name is committed over it). Committing under the prepared name itself
+    // asks the store to create a name that already exists, so the active
+    // snapshot is prepared under its own name here.
+    const std::string active = "seed-" + std::string(key);
+    auto prepared = store.prepare(active, *parent);
     if (!prepared) {
         return std::unexpected(err_text(prepared.error().errno_value, what + ": prepare the snapshot: " +
                                                                            prepared.error().text));
@@ -558,14 +563,14 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
         }
     }
     if (upper.empty()) {
-        (void)store.remove(key);
+        (void)store.remove(active);
         return std::unexpected(err_text(EINVAL, what + ": the prepared snapshot has no bind mount naming its tree"));
     }
     // Nothing committed is left on a failure: the active snapshot is removed
     // before the commit and the committed one after it.
     bool committed = false;
     auto fail = [&](IoError error) -> std::expected<void, IoError> {
-        auto removed = store.remove(key);
+        auto removed = store.remove(committed ? key : active);
         if (!removed && !removed.error().is_not_found()) {
             return std::unexpected(err_text(error.errno_value, error.to_string() + "; and the " +
                                                                   (committed ? "committed" : "active") +
@@ -694,10 +699,9 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
             return fail(err_text(errno, what + ": set the mode of " + path + ": " + IoError{errno}.to_string()));
         }
     }
-    if (auto committed = store.commit(key, key); !committed) {
+    if (auto committed = store.commit(key, active); !committed) {
         return fail(err_text(committed.error().errno_value, what + ": commit the snapshot: " + committed.error().text));
     }
-    fprintf(stderr, "DBG modes=%zu\n", modes.size());
     // Marked before the measurement below: from here a failure removes the
     // snapshot this call committed, so nothing it validated is left committed.
     committed = true;

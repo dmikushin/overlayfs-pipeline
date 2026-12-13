@@ -150,6 +150,34 @@ TEST(Snapstore, PrepareCommitViewRemove) {
     EXPECT_EQ(left, 0);
 }
 
+// A store that committed what its own Prepare created: Prepare names the
+// snapshot KEY (the version name the seed prepares with), Commit names it NAME
+// (publication.go:  active "build-"+id is prepared, o.name is committed over
+// it). Named apart so the commit's already-exists check cannot refuse it.
+TEST(Snapstore, PrepareThenCommitUnderAnotherNameIsCommitted) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    ASSERT_EQ(mounts->size(), 1u);
+    ASSERT_TRUE(ovl::sys::stdfs::write((*mounts)[0].source + "/member", "content"));
+    auto committed = store.commit("v1", "active");
+    ASSERT_TRUE(committed) << committed.error().text;
+    auto gone = store.stat("active");
+    EXPECT_FALSE(gone);
+    EXPECT_TRUE(gone.error().is_not_found());
+    auto info = store.stat("v1");
+    ASSERT_TRUE(info) << info.error().text;
+    EXPECT_EQ(info->kind, ws::SnapKind::Committed);
+    std::vector<std::string> listed;
+    ASSERT_TRUE(store.walk([&](const ws::SnapInfo &snap) -> std::expected<void, ws::SnapError> {
+        listed.push_back(snap.name + ":" + std::string(ws::snap_kind_label(snap.kind)));
+        return {};
+    }));
+    ASSERT_EQ(listed.size(), 1u);
+    EXPECT_EQ(listed[0], "v1:Committed");
+}
+
 TEST(Snapstore, KilledFirstPrepareMarkedOrphanIsCleanedAndIdNotReused) {
     ws::test::TempDir dir;
     {
