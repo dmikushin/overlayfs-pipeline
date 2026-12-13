@@ -35,7 +35,25 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
+        // Subsequence of journalPoints() folder-rechain (journalpoints.go:75-80).
+        // Restore's second site of the same points is not this slice.
+        {"folder-rechain", "folder-journaled", env, "folder_rechain.cpp:ws::folder_rechain"},
+        {"folder-rechain", "folder-view", env, "folder_rechain.cpp:ws::folder_rechain"},
+        {"folder-rechain", "folder-stopped", env, "folder_rechain.cpp:ws::folder_rechain"},
+        {"folder-rechain", "folder-planned", env, "folder_rechain.cpp:ws::run_rechain"},
+        {"folder-rechain", "folder-applying", env, "folder_rechain.cpp:rechain_apply"},
+        {"folder-rechain", "folder-written", env, "folder_rechain.cpp:rechain_apply"},
+        {"folder-rechain", "folder-applied", env, "folder_rechain.cpp:rechain_apply"},
+        {"folder-rechain", "folder-recorded", env, "folder_rechain.cpp:finish_rechain"},
+        {"folder-rechain", "folder-old-view-removed", env, "folder_rechain.cpp:finish_rechain"},
         {"folder-create", "folder-create-repo", env, "folder_repo.cpp:ws::build_folder_repo"},
+        // overlay-up is after folder-create in journalPoints(). This table has
+        // no verify-folder row, so the four points stay a subsequence by
+        // landing after folder-create-repo.
+        {"overlay-up", "overlay-record", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-tar", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-seeded", env, "overlay_base.cpp:ws::overlay_up"},
+        {"overlay-up", "overlay-version", env, "overlay_base.cpp:ws::overlay_up"},
     };
 }
 
