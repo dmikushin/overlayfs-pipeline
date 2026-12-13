@@ -164,8 +164,9 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         const std::string text = ws::test::read_file(file);
         for (const std::string &lit : call_literals(text, "WS_KILL_POINT")) {
             ++literals;
-            EXPECT_NE(std::find(points.begin(), points.end(), lit), points.end())
-                << file << " has a KILL_AT point " << lit << " and the export does not";
+            EXPECT_TRUE(on_channel(lit, env))
+                << file << " has a KILL_AT point " << lit
+                << " that is not exported with the KILL_AT env column";
         }
         for (const std::string &lit : call_literals(text, "die_store")) {
             ++store_literals;
