@@ -2,8 +2,11 @@
 //
 // Read-only domain commands the request child runs (one child per request,
 // ruling R8): status, ps, list, head. The Go sources are status.go,
-// git_source.go ps, gc.go list, publication.go readHead, and the request
-// banner in ops.go setupLogging. Other commands stay the stub child.
+// git_source.go ps, gc.go list, publication.go readHead, the reserve pool of
+// reserve.go, the space breakdown of breakdown.go, the project-kind
+// generation of git_base.go, the quota sentence of durable.go, and the
+// request banner and the failure record of ops.go setupLogging / main.go.
+// Other commands stay the stub child.
 
 #pragma once
 
@@ -11,6 +14,7 @@
 #include <expected>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ws::commands {
 
@@ -28,6 +32,13 @@ struct EngineConfig {
     std::string user_quota;
     uint64_t min_free_bytes = 0;
     uint64_t max_backend_bytes = 0;
+    /// log_max_bytes truncates the audit log's positioning header (Go's LogMaxBytes); log_keep is how many rotated
+    /// logs the engine.logs sentence names (Go's LogKeep).
+    uint64_t log_max_bytes = 0;
+    uint64_t log_keep = 0;
+    /// project_paths (Go's Config ProjectPaths): the directories a project
+    /// file's path must lie under.
+    std::vector<std::string> project_paths;
 };
 
 /// status, ps, list, head. The request child runs these; every other command
