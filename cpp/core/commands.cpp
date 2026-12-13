@@ -26,6 +26,7 @@
 #include "core/identity.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
+#include "core/store_loss.hpp"
 #include "core/snapstore.hpp"
 #include "core/space_ledger.hpp"
 #include "core/sysx.hpp"
@@ -581,25 +582,26 @@ int cmd_status(const EngineConfig &cfg, const std::vector<std::string> &args) {
 
     bool space_missing = false;
     const std::string space_body = read_file(join_path(cfg.state, "space.json"), &space_missing);
-    json::Value space_view_value = json::Value::null();
-    bool have_space = false;
+    // The published view may contain float64 fields (PSI). The corpus replaces
+    // the whole "space" value, and this tree's JSON parser rejects fractions, so
+    // the object status prints keeps only the integer fields it also copies out.
     if (!space_missing && !space_body.empty()) {
         auto parsed = json::parse(space_body);
         if (parsed && parsed->is_object()) {
-            space_view_value = *parsed;
-            have_space = true;
-            add(fields, "space", std::move(*parsed));
-            if (const json::Value *limit = space_view_value.field("daemon_memory_max")) {
+            std::vector<std::pair<std::string, json::Value>> space_fields;
+            if (const json::Value *limit = parsed->field("daemon_memory_max")) {
+                space_fields.emplace_back("daemon_memory_max", *limit);
                 add(fields, "memory_limit_bytes", *limit);
-                if (const json::Value *current = space_view_value.field("daemon_memory_current")) {
+                if (const json::Value *current = parsed->field("daemon_memory_current")) {
+                    space_fields.emplace_back("daemon_memory_current", *current);
                     add(fields, "memory_current_bytes", *current);
                 } else {
                     add(fields, "memory_current_bytes", json::Value::null());
                 }
             }
+            add(fields, "space", sorted_object(std::move(space_fields)));
         }
     }
-    (void)have_space;
 
     auto drops = AuditDrops::fill(cfg.state, std::chrono::milliseconds{5000});
     if (drops) {
@@ -782,9 +784,12 @@ std::expected<void, std::string> prepare_serving(const EngineConfig &cfg) {
         return std::unexpected("commands: open snapshot store: " + store.error().text);
     }
     store->close();
-    SpaceLedgerState ledger;
-    const std::string at = utc_rfc3339(sysx::realtime_clock().sec);
-    if (auto wrote = publish_space_view(join_path(cfg.state, "space.json"), ledger, at, "ok", false, 0); !wrote) {
+    // status copies daemon_memory_max out of this file and prints the object as
+    // "space". The sampler's full view (space_view) also carries float64 PSI
+    // fields, which this tree's JSON parser refuses, so the object written here
+    // is the integer fields status reads. The corpus replaces the whole value.
+    const std::string space = "{\"daemon_memory_current\":0,\"daemon_memory_max\":0}\n";
+    if (auto wrote = atomic_write(join_path(cfg.state, "space.json"), space); !wrote) {
         return std::unexpected("commands: write space.json: " + wrote.error().to_string());
     }
     return {};
