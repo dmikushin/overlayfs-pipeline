@@ -581,11 +581,6 @@ std::string tar_name(const char header[512]) {
     return name;
 }
 
-struct TarMember {
-    std::string name;
-    char typeflag = '0';
-};
-
 IoError tar_read_error(std::string why) {
     return err_text(EINVAL, "overlay create: read the tar: " + std::move(why));
 }
@@ -718,7 +713,7 @@ std::string gnu_special_name(std::string body) {
 // One pass, the shape of archive/tar Reader.Next. A member body is skipped
 // with skip_exact when the next header is read, never stored. Type and path
 // are decided before that skip, which is when Go's Next returns the header.
-std::expected<std::vector<TarMember>, IoError> read_tar_members_fd(int fd) {
+std::expected<std::vector<TarMember>, IoError> read_members_fd(int fd) {
     std::vector<TarMember> members;
     int64_t pending_skip = 0;
     std::string pending_name;
@@ -819,7 +814,7 @@ std::expected<std::vector<TarMember>, IoError> read_tar_members(std::string_view
     if (!opened) {
         return std::unexpected(err_errno(opened.error()));
     }
-    return read_tar_members_fd(opened->as_raw_fd());
+    return read_members_fd(opened->as_raw_fd());
 }
 
 std::expected<ovl::sys::UniqueFd, IoError> lock_file(const OverlayConfig &cfg, std::string_view name,
@@ -1265,6 +1260,25 @@ bool snapshot_missing(const IoError &error) { return error.errno_value == ENOENT
 
 } // namespace
 
+// The same pass over an open tar: the overlay seed reads a published version's
+// tar twice (once to decide the members, once to extract them).
+std::expected<std::vector<TarMember>, IoError> read_tar_members_fd(int fd) { return read_members_fd(fd); }
+
+TarHeader tar_member_header(const char header[512], std::optional<std::string> long_link) {
+    TarHeader out;
+    out.member.name = tar_name(header);
+    out.member.typeflag = header[156] == '\0' ? '0' : header[156];
+    if (out.member.typeflag == '0' && !out.member.name.empty() && out.member.name.back() == '/') {
+        out.member.typeflag = '5';
+    }
+    const auto mode = parse_numeric(header + 100, 8);
+    out.mode = mode && *mode > 0 ? static_cast<unsigned>(*mode) : 0;
+    const auto size = parse_numeric(header + 124, 12);
+    out.size = size && *size > 0 ? *size : 0;
+    out.link = long_link ? std::move(*long_link) : std::string(header + 157, header + 257);
+    return out;
+}
+
 const OverlayVersion *OverlayVersions::current() const {
     if (versions.empty()) {
         return nullptr;
@@ -1301,20 +1315,6 @@ std::string overlay_version_key(std::string_view name, int64_t epoch, int64_t n)
     return std::string(name) + "." + std::to_string(epoch) + ".dir-" + std::to_string(n);
 }
 
-TarHeader tar_member_header(const char header[512], std::optional<std::string> long_link) {
-    TarHeader out;
-    out.member.name = tar_name(header);
-    out.member.typeflag = header[156] == '\0' ? '0' : header[156];
-    if (out.member.typeflag == '0' && !out.member.name.empty() && out.member.name.back() == '/') {
-        out.member.typeflag = '5';
-    }
-    const auto mode = parse_numeric(header + 100, 8);
-    out.mode = mode && *mode > 0 ? static_cast<unsigned>(*mode) : 0;
-    const auto size = parse_numeric(header + 124, 12);
-    out.size = size && *size > 0 ? *size : 0;
-    out.link = long_link ? std::move(*long_link) : std::string(header + 157, header + 257);
-    return out;
-}
 
 std::expected<OverlayVersions, IoError> load_overlay_versions(const OverlayConfig &cfg, std::string_view name) {
     const std::string path = overlay_versions_path(cfg, name);

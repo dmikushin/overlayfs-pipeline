@@ -151,12 +151,12 @@ struct TarMember {
 /// metadata and are never yielded; 'g' is a member.
 std::expected<std::vector<TarMember>, IoError> read_tar_members_fd(int fd);
 
-/// The member a header describes once its type is known: name as
-/// read_tar_members reports it, type flag ('0' for NUL), mode (parse_numeric
-/// of the mode field), the size field as archive/tar parses it, and the link
-/// (the long link a preceding 'K' named, else the header's). The caller has
-/// already read the header after a read_tar_members_fd pass stopped in front
-/// of it.
+/// The member a header describes: name as read_tar_members reports it, type
+/// flag ('0' for NUL), mode (parse_numeric of the mode field, 0 when the
+/// field will not parse), the size field as archive/tar parses it, and the
+/// link (the long link a preceding 'K' named, else the header's). The header
+/// is one read_tar_members_fd read, which has already refused a checksum and a
+/// size it cannot parse.
 struct TarHeader {
     TarMember member;
     unsigned mode = 0;

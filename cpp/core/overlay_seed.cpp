@@ -247,9 +247,32 @@ std::expected<void, IoError> clear_tree(const std::string &dir) {
     std::sort(names.begin(), names.end());
     for (const std::string &name : names) {
         const std::string path = join_path(dir, name);
-        if (auto removed = ovl::sys::stdfs::remove_all(path); !removed && removed.error() != ENOENT) {
-            return std::unexpected(err_text(removed.error(), "overlay seed: clear the target directory " + path + ": " +
-                                                                 ovl::sys::stdfs::io_error_text(removed.error())));
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) != 0) {
+            if (errno == ENOENT) {
+                continue;
+            }
+            return std::unexpected(err_text(errno, "overlay seed: clear the target directory " + path + ": " +
+                                                      IoError{errno}.to_string()));
+        }
+        if (S_ISDIR(st.st_mode)) {
+            // A directory the tree holds is a path the snapshot's own seed
+            // wrote: moving it aside and removing it keeps read_dir's refusal
+            // of anything but a directory out of the path.
+            const std::string aside = path + ".cleared-" + std::to_string(::getpid());
+            if (::rename(path.c_str(), aside.c_str()) != 0) {
+                return std::unexpected(err_text(errno, "overlay seed: clear the target directory " + path + ": " +
+                                                          IoError{errno}.to_string()));
+            }
+            if (auto removed = ovl::sys::stdfs::remove_dir_all(aside); !removed) {
+                return std::unexpected(err_text(removed.error(), "overlay seed: clear the target directory " + aside + ": " +
+                                                                     ovl::sys::stdfs::io_error_text(removed.error())));
+            }
+            continue;
+        }
+        if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+            return std::unexpected(err_text(errno, "overlay seed: clear the target directory " + path + ": " +
+                                                      IoError{errno}.to_string()));
         }
     }
     return {};
@@ -270,31 +293,6 @@ std::expected<void, IoError> write_all(int fd, const char *data, std::size_t n) 
     return {};
 }
 
-// The archive as one buffer: a base is at most kMaxSpoolBytes and the engine
-// has already read it once to validate it.
-std::expected<std::string, IoError> read_archive(const std::string &path) {
-    auto opened = ovl::sys::stdfs::open(path, O_RDONLY | O_CLOEXEC, 0);
-    if (!opened) {
-        return std::unexpected(err_text(opened.error(), "overlay seed: open the version's tar " + path + ": " +
-                                                            IoError{opened.error()}.to_string()));
-    }
-    std::string out;
-    char buf[1 << 16];
-    for (;;) {
-        const ssize_t got = ::read(opened->as_raw_fd(), buf, sizeof buf);
-        if (got < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return std::unexpected(err_text(errno, "overlay seed: read the version's tar " + path + ": " +
-                                                      IoError{errno}.to_string()));
-        }
-        if (got == 0) {
-            return out;
-        }
-        out.append(buf, static_cast<std::size_t>(got));
-    }
-}
 
 struct Member {
     std::string name;
@@ -369,25 +367,18 @@ std::expected<void, IoError> extract_member(const std::string &root, const Membe
     return {};
 }
 
-std::expected<void, IoError> read_exact(int fd, char *dst, std::size_t n, const std::string &why) {
-    std::size_t got = 0;
-    while (got < n) {
-        const ssize_t read = ::read(fd, dst + got, n - got);
-        if (read < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return std::unexpected(err_text(errno, why + ": " + IoError{errno}.to_string()));
+bool zero_header(const char header[512]) {
+    for (int i = 0; i < 512; ++i) {
+        if (header[i] != 0) {
+            return false;
         }
-        if (read == 0) {
-            return std::unexpected(err_text(EINVAL, why + ": unexpected EOF"));
-        }
-        got += static_cast<std::size_t>(read);
     }
-    return {};
+    return true;
 }
 
-std::expected<void, IoError> skip_exact(int fd, int64_t n, const std::string &why) {
+// Skip N bytes: skipping a member's padding. A short read is the archive's
+// unexpected EOF, as the first pass's skip_exact reports it (overlay_base.cpp).
+std::expected<void, IoError> skip_exact(int fd, int64_t n) {
     char buf[1 << 16];
     while (n > 0) {
         const std::size_t chunk = static_cast<std::size_t>(std::min<int64_t>(n, static_cast<int64_t>(sizeof buf)));
@@ -396,23 +387,33 @@ std::expected<void, IoError> skip_exact(int fd, int64_t n, const std::string &wh
             if (errno == EINTR) {
                 continue;
             }
-            return std::unexpected(err_text(errno, why + ": " + IoError{errno}.to_string()));
+            return std::unexpected(IoError{errno});
         }
         if (got == 0) {
-            return std::unexpected(err_text(EINVAL, why + ": unexpected EOF"));
+            return std::unexpected(err_text(EINVAL, "unexpected EOF"));
         }
         n -= got;
     }
     return {};
 }
 
-bool zero_header(const char header[512]) {
-    for (int i = 0; i < 512; ++i) {
-        if (header[i] != 0) {
-            return false;
+// Read exactly N bytes; a short read is "unexpected EOF".
+std::expected<void, IoError> read_exact(int fd, char *dst, std::size_t n) {
+    std::size_t got = 0;
+    while (got < n) {
+        const ssize_t read = ::read(fd, dst + got, n - got);
+        if (read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(IoError{errno});
         }
+        if (read == 0) {
+            return std::unexpected(err_text(EINVAL, "unexpected EOF"));
+        }
+        got += static_cast<std::size_t>(read);
     }
-    return true;
+    return {};
 }
 
 // GNU long link and long name bodies: the text before the first NUL.
@@ -481,7 +482,10 @@ std::expected<std::string, SnapError> build_parent(SnapshotStore &store, std::st
 std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg, const OverlayProject &project,
                                   std::string_view key, int64_t n, unsigned owner) {
     const std::string what = "seed version " + std::string(key) + " of project " + project.name;
-    std::string parent = "";
+    auto parent = build_parent(store, std::string_view{});
+    if (!parent) {
+        return std::unexpected(err_text(EINVAL, what + ": " + parent.error().text));
+    }
     // A committed snapshot under KEY is one this call did not commit: a seed
     // killed after its commit or a retry with a different tar. It is removed
     // and seeded again; its lower layers, never extracted, cannot carry a
@@ -539,10 +543,7 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     if (auto made = mkdir_p(target, kOverlaySeedDirMode, "overlay seed: create the target directory"); !made) {
         return std::unexpected(made.error());
     }
-    if (auto resolved = build_parent(store, {}); !resolved) {
-        return std::unexpected(err_text(EINVAL, what + ": " + resolved.error().text));
-    }
-    auto prepared = store.prepare(key, parent);
+    auto prepared = store.prepare(key, *parent);
     if (!prepared) {
         return std::unexpected(err_text(prepared.error().errno_value, what + ": prepare the snapshot: " +
                                                                            prepared.error().text));
@@ -559,15 +560,15 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
         (void)store.remove(key);
         return std::unexpected(err_text(EINVAL, what + ": the prepared snapshot has no bind mount naming its tree"));
     }
-    bool remove_active = true;
+    // Nothing committed is left on a failure: the active snapshot is removed
+    // before the commit and the committed one after it.
+    bool committed = false;
     auto fail = [&](IoError error) -> std::expected<void, IoError> {
-        if (remove_active) {
-            if (auto removed = store.remove(key); !removed) {
-                return std::unexpected(err_text(error.errno_value, error.to_string() +
-                                                                      "; and the active snapshot was not removed: " +
-                                                                      removed.error().text));
-            }
-            remove_active = false;
+        auto removed = store.remove(key);
+        if (!removed && !removed.error().is_not_found()) {
+            return std::unexpected(err_text(error.errno_value, error.to_string() + "; and the " +
+                                                                  (committed ? "committed" : "active") +
+                                                                  " snapshot was not removed: " + removed.error().text));
         }
         return std::unexpected(error);
     };
@@ -601,16 +602,20 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
             break;
         }
         const char typeflag = header[156] == '\0' ? '0' : header[156];
-        const auto size_field = parse_numeric(header + 124, 12);
-        if (!size_field || *size_field < 0) {
-            return fail(err_text(EINVAL, what + ": read the tar " + tar_path + ": invalid size"));
-        }
+        // The header's size field; read_tar_members_fd parsed the same field
+        // and refused an invalid one before this pass.
+        const int64_t size_field = tar_member_header(header, std::nullopt).size;
         if (typeflag == 'x' || typeflag == 'X' || typeflag == 'L' || typeflag == 'K') {
-            std::string body(static_cast<std::size_t>(*size_field), '\0');
-            if (auto read = read_exact(tar_fd, body.data(), body.size(), "read the tar " + tar_path); !read) {
+            // A pax or long-name body is a member-adjacent record: read as
+            // a file would be (Go's readSpecialFile caps it at 1 MiB).
+            if (size_field > (1 << 20)) {
+                return fail(err_text(EINVAL, what + ": the tar " + tar_path + ": extended header too large"));
+            }
+            std::string body(static_cast<std::size_t>(size_field), '\0');
+            if (auto read = read_exact(tar_fd, body.data(), body.size()); !read) {
                 return fail(read.error());
             }
-            if (auto skipped = skip_exact(tar_fd, (512 - (*size_field % 512)) % 512, "read the tar " + tar_path); !skipped) {
+            if (auto skipped = skip_exact(tar_fd, (512 - (size_field % 512)) % 512); !skipped) {
                 return fail(skipped.error());
             }
             if (typeflag == 'L') {
@@ -629,11 +634,11 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
         std::string data;
         if (member.member.typeflag == '0') {
             data.resize(static_cast<std::size_t>(member.size));
-            if (auto read = read_exact(tar_fd, data.data(), data.size(), "read the tar " + tar_path); !read) {
+            if (auto read = read_exact(tar_fd, data.data(), data.size()); !read) {
                 return fail(read.error());
             }
         }
-        if (auto skipped = skip_exact(tar_fd, (512 - (member.size % 512)) % 512, "read the tar " + tar_path); !skipped) {
+        if (auto skipped = skip_exact(tar_fd, (512 - (member.size % 512)) % 512); !skipped) {
             return fail(skipped.error());
         }
         Member to_extract;
@@ -691,7 +696,9 @@ std::expected<void, IoError> seed(SnapshotStore &store, const OverlayConfig &cfg
     if (auto committed = store.commit(key, key); !committed) {
         return fail(err_text(committed.error().errno_value, what + ": commit the snapshot: " + committed.error().text));
     }
-    remove_active = false;
+    // Marked before the measurement below: from here a failure removes the
+    // snapshot this call committed, so nothing it validated is left committed.
+    committed = true;
     // The commit stores the tree's usage; a committed snapshot without it
     // fails usage, and the version is then a committed tree the next attempt
     // finds under KEY. Measured against the extraction, not assumed.
