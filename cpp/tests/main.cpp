@@ -26,6 +26,7 @@
 
 #include "core/atomic_write.hpp"
 #include "core/audit.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/journal.hpp"
 #include "core/killpoint.hpp"
 #include "core/publication.hpp"
@@ -71,6 +72,13 @@ int helper_main(int argc, char **argv) {
         }
         auto wrote = ovl::sys::stdfs::write_all(fd->as_raw_fd(), argv[6]);
         return wrote ? 0 : 1;
+    }
+    // --restore-refuse STORE LINE: a restore job that refuses before its plan.
+    // It prints its refusal line on stderr and exits 3; STORE is the folder's
+    // store it did not create.
+    if (mode == "--restore-refuse" && argc == 4) {
+        std::fprintf(stderr, "%s\n", argv[3]);
+        return ws::kRestoreRefusalExit;
     }
     // --store-loss OP ROOT STATE: recover / reset-boot / write-id. The kill
     // variable is the child's environment, not an argument: STORE_KILL_AT for
