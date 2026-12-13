@@ -269,6 +269,17 @@ void warn_line(std::string_view msg, std::string_view project, std::string_view 
     std::fprintf(stderr, "\n");
 }
 
+// Go's auditLogger.Info(msg, project) and the same line on the stderr logger
+// (journal.go:230-231). One function so the two cannot drift: the audit
+// record carries what the warning shows. The attributes are the record's own,
+// after the With() identity the sink already holds.
+void audit_and_warn(AuditRecordSink *audit, std::string_view msg, std::string_view project) {
+    if (audit != nullptr) {
+        audit->record(Level::Info, msg, {Attr::str("project", std::string(project))});
+    }
+    warn_line(msg, project);
+}
+
 // os.RemoveAll: a missing path is success, a symlink is unlinked and not
 // followed, a directory is the tree. stdfs::remove_dir_all is not that: a
 // missing path is ENOENT and a regular file is ENOTDIR.
@@ -636,7 +647,7 @@ std::expected<void, IoError> remove_up_journal(const Layout &layout, std::string
     return remove_exact(up_journal_path(layout, name));
 }
 
-void finish_ups(const Layout &layout) {
+void finish_ups(const Layout &layout, AuditRecordSink *audit) {
     // journal.go:195-236. ReadDir's error is ignored. A name that is not
     // "<project>.json" is not an up journal.
     auto entries = ovl::sys::stdfs::read_dir(up_dir(layout));
@@ -688,7 +699,7 @@ void finish_ups(const Layout &layout) {
                 return;
             }
         }
-        warn_line("killed up of a new project rolled back", name);
+        audit_and_warn(audit, "killed up of a new project rolled back", name);
         (void)ovl::sys::stdfs::remove_file(probe.path);
         lock->release();
     }
@@ -769,11 +780,12 @@ void sweep_incoming(const Layout &layout, std::chrono::system_clock::time_point 
     sweep_dir(join_path(layout.projects, ".incoming"), now, false);
 }
 
-RecoveryPass::RecoveryPass(Layout layout) : layout_(std::move(layout)) {
+RecoveryPass::RecoveryPass(Layout layout, AuditRecordSink *audit)
+    : layout_(std::move(layout)), audit_(audit) {
     for (std::size_t i = 0; i < kRecoverySteps; ++i) {
         hooks_[i] = noop_hook;
     }
-    set_hook("finishUps", [](const Layout &layout) { finish_ups(layout); });
+    set_hook("finishUps", [audit = audit_](const Layout &layout) { finish_ups(layout, audit); });
     set_hook("sweepAtomicTemps", [](const Layout &layout) {
         sweep_atomic_temps(layout, std::chrono::system_clock::now());
     });
