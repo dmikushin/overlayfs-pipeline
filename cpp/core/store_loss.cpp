@@ -575,11 +575,13 @@ std::expected<void, IoError> recover_store(const Layout &layout) {
     if (auto removed = ovl::sys::stdfs::remove_file(head); !removed && removed.error() != ENOENT) {
         return fail(removed.error(), "store recovery: " + ovl::sys::stdfs::io_error_text(removed.error()));
     }
+    testhook::die_store("reset");
     read_recovery_quota(layout);
     testhook::die_store("quota");
     if (auto wrote = write_store_id(layout); !wrote) {
         return std::unexpected(wrote.error());
     }
+    testhook::die_store("id");
     return {};
 }
 

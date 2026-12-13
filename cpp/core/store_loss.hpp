@@ -75,7 +75,8 @@ std::expected<void, IoError> finish_store_id(const Layout &layout);
 /// (STORE_KILL_AT).
 std::expected<void, IoError> reset_boot(const Layout &layout);
 
-/// recoverStore through the id write. Does not run checkAdoption.
+/// recoverStore through the id write. Kill points record, reset, quota, id
+/// (STORE_KILL_AT), in that order, at Go's positions. Does not run checkAdoption.
 std::expected<void, IoError> recover_store(const Layout &layout);
 
 /// appendLoss: durable append (file fsync and directory fsync) after the

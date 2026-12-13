@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Option A scanner (CPPD-CRASH 1.2): every WS_KILL_POINT("literal") in
-// cpp/**/*.cpp is a point of the exported table. The site column is not
-// parsed out of the signature; the row states it, and a reviewer greps the
-// function. A linker section (option B) would not fail this test when a
-// new literal is added and forgotten in the table.
+// Option A scanner (CPPD-CRASH 1.2): every WS_KILL_POINT("literal") and every
+// die_store("literal") in cpp/**/*.cpp is a point of the exported table. A
+// store-channel literal must be the point of a row whose env column is the
+// STORE variable, so a typo or a stale die_store call fails this test. The
+// site column is not parsed out of the signature; the row states it, and a
+// reviewer greps the function. A linker section (option B) would not fail
+// this test when a new literal is added and forgotten in the table.
 
 #include <algorithm>
 #include <cctype>
@@ -22,13 +24,12 @@
 
 namespace {
 
-// A hook is WS_KILL_POINT("literal") outside a comment. Comments are skipped
-// so a sentence that names the call form is not a hook; string arguments of
-// the call itself are not skipped, or the literal would be gone before the
-// match.
-std::vector<std::string> kill_literals(const std::string &text) {
+// A hook is CALL("literal") outside a comment. Comments are skipped so a
+// sentence that names the call form is not a hook; string arguments of the
+// call itself are not skipped, or the literal would be gone before the match.
+// CALL is WS_KILL_POINT (KILL_AT) or die_store (STORE_KILL_AT).
+std::vector<std::string> call_literals(const std::string &text, const std::string &key) {
     std::vector<std::string> out;
-    const std::string key = "WS_KILL_POINT";
     for (std::size_t i = 0; i < text.size();) {
         if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '/') {
             i += 2;
@@ -111,7 +112,9 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "store-adoption\tadopt-marked\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-adoption\tadopted-id\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\trecord\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\treset\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "store-recovery\tquota\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
+        "store-recovery\tid\t" + store + "\tstore_loss.cpp:ws::recover_store\n"
         "daemon-purge\tstoreid-pending\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
@@ -119,7 +122,12 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n";
     EXPECT_EQ(tsv, want);
 
+    struct Exported {
+        std::string point;
+        std::string env;
+    };
     std::vector<std::string> points;
+    std::vector<Exported> exported;
     std::stringstream lines(tsv);
     std::string line;
     while (std::getline(lines, line)) {
@@ -141,17 +149,33 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         const bool store_family = fields[0].rfind("store-", 0) == 0;
         EXPECT_EQ(fields[2], store_family ? store : env);
         points.push_back(fields[1]);
+        exported.push_back(Exported{fields[1], fields[2]});
     }
 
+    const auto on_channel = [&](const std::string &lit, const std::string &channel) {
+        return std::find_if(exported.begin(), exported.end(), [&](const Exported &row) {
+                   return row.point == lit && row.env == channel;
+               }) != exported.end();
+    };
+
     int literals = 0;
+    int store_literals = 0;
     for (const std::string &file : cpp_files()) {
-        for (const std::string &lit : kill_literals(ws::test::read_file(file))) {
+        const std::string text = ws::test::read_file(file);
+        for (const std::string &lit : call_literals(text, "WS_KILL_POINT")) {
             ++literals;
             EXPECT_NE(std::find(points.begin(), points.end(), lit), points.end())
-                << file << " has WS_KILL_POINT(\"" << lit << "\") and the export does not";
+                << file << " has a KILL_AT point " << lit << " and the export does not";
+        }
+        for (const std::string &lit : call_literals(text, "die_store")) {
+            ++store_literals;
+            EXPECT_TRUE(on_channel(lit, store))
+                << file << " has a store-channel point " << lit
+                << " that is not exported with the STORE env column";
         }
     }
     EXPECT_GT(literals, 0) << "the scanner found no WS_KILL_POINT literal; it is not looking at cpp/";
+    EXPECT_GT(store_literals, 0) << "the scanner found no die_store literal; a stale store point would pass";
 }
 
 } // namespace
