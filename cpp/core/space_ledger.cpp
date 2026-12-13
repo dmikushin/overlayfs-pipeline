@@ -316,6 +316,9 @@ json::Value double_value(double d) {
 
 ws::json::Value space_view(const SpaceLedgerState &state, std::string_view at, std::string_view delegation,
                            bool reclaim_running, uint64_t reclaim_episodes) {
+    // view() starts jobs and fss as nil slices. encoding/json writes null for a
+    // nil slice and an array only after append. An empty ledger therefore
+    // publishes null, not [].
     std::vector<json::Value> jobs;
     for (const SpaceJob &j : state.live) {
         jobs.push_back(job_value(j, true));
@@ -327,6 +330,10 @@ ws::json::Value space_view(const SpaceLedgerState &state, std::string_view at, s
     for (const FsView &v : state.sample.filesystems) {
         fss.push_back(fs_value(v, state.sums(v.dev, 0).first));
     }
+    const json::Value jobs_value =
+        jobs.empty() ? json::Value::null() : json::Value::array(std::move(jobs));
+    const json::Value fss_value =
+        fss.empty() ? json::Value::null() : json::Value::array(std::move(fss));
     // Go marshals l.view()'s map with sorted keys; this list is that order.
     return json::Value::object({
         {"at", json::Value::string(std::string(at))},
@@ -334,10 +341,10 @@ ws::json::Value space_view(const SpaceLedgerState &state, std::string_view at, s
         {"daemon_memory_current", u64_value(state.sample.daemon_mem_current)},
         {"daemon_memory_max", u64_value(state.sample.daemon_mem_max)},
         {"fds", int_value(state.sample.fds)},
-        {"filesystems", json::Value::array(std::move(fss))},
+        {"filesystems", fss_value},
         {"fuse_mount_max", int_value(state.sample.fuse_mount_max)},
         {"fuse_mounts", int_value(state.sample.fuse_mounts)},
-        {"jobs", json::Value::array(std::move(jobs))},
+        {"jobs", jobs_value},
         {"mem_headroom", u64_value(state.sample.mem_headroom)},
         {"mem_source", json::Value::string(state.sample.mem_source)},
         {"mem_total", u64_value(state.sample.mem_size)},

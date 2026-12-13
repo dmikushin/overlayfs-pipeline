@@ -174,6 +174,11 @@ TEST(SpaceLedger, PublishWritesStateFile) {
     EXPECT_EQ(ws::test::read_file(path), ws::space_view_bytes(st, "2026-12-14T09:15:00Z", "ok", false, 0));
     const std::string on_disk = ws::test::read_file(path);
     EXPECT_TRUE(on_disk.ends_with("}\n"));
+    // view() starts both slices nil; encoding/json writes null, measured against
+    // Go's publish on an empty ledger (w4d2 probe, 2026-12-13).
+    const std::string empty_view = ws::space_view_bytes({}, "2026-12-14T09:15:00Z", "ok", false, 0);
+    EXPECT_NE(empty_view.find("\"filesystems\":null"), std::string::npos) << empty_view;
+    EXPECT_NE(empty_view.find("\"jobs\":null"), std::string::npos) << empty_view;
     const auto parsed = ws::json::parse(on_disk);
     ASSERT_TRUE(parsed) << parsed.error();
     EXPECT_FALSE(parsed->field("memory_short")->boolean());
@@ -415,18 +420,18 @@ TEST(SpaceLedger, Healthy) {
     SpaceLedgerState st;
     st.sample = fake_sample(400 * ws::kMib, 90000);
     EXPECT_TRUE(st.healthy(st.sample));
-    st.sample.filesystems[0].free = 200 * ws::kMib; // E + HIGH: still short (<)
+    st.sample.filesystems[0].free = 200 * ws::kMib; // E + HIGH is 250 MiB: 200 < 250
     EXPECT_FALSE(st.healthy(st.sample));
+    st.sample.filesystems[0].free = 400 * ws::kMib;
     st.sample.mem_source = "MemAvailable"; // the default sample has no memory source
-    st.sample.mem_headroom = 300 * ws::kMib; // E + HIGH of 1000 MiB, holds exactly
+    st.sample.mem_headroom = 250 * ws::kMib; // E + HIGH of 1000 MiB holds exactly
     st.sample.mem_size = 1000 * ws::kMib;
     EXPECT_TRUE(st.healthy(st.sample));
-    st.sample.filesystems[0].free = 200 * ws::kMib;
     st.sample.filesystems[0].free_inodes = 0; // bytes do not cover for inodes
     EXPECT_FALSE(st.healthy(st.sample));
     st.sample.filesystems[0].free_inodes = 90000;
     EXPECT_TRUE(st.healthy(st.sample));
-    st.sample.mem_headroom = 300 * ws::kMib - 1; // one byte less is short (<)
+    st.sample.mem_headroom = 250 * ws::kMib - 1; // one byte under E + HIGH is short (<)
     EXPECT_FALSE(st.healthy(st.sample));
     st.sample.mem_source.clear();
     st.sample.mem_headroom = 0; // no source: memory is not judged
