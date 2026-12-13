@@ -1,0 +1,9 @@
+argv: 
+fds: stdin stdout stderr
+quiet: false
+framing: closed
+reply.request: <request-id>
+reply.exit: 2
+reply.error: request line closed after 19 bytes without a newline (limit 65536): EOF
+stdout: 
+stderr: 

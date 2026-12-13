@@ -1,0 +1,9 @@
+argv: down -project a -project b
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: down: -project given twice (not allowed)
+stdout: 
+stderr: 

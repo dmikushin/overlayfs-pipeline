@@ -1,0 +1,9 @@
+argv: 
+fds: stdin stdout stderr
+quiet: false
+framing: malformed
+reply.request: <request-id>
+reply.exit: 2
+reply.error: parse request: invalid character 'n' looking for beginning of object key string
+stdout: 
+stderr: 

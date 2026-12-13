@@ -1,0 +1,9 @@
+argv: sweep -apply
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: sweep: flag "-apply" is not allowed through the control socket
+stdout: 
+stderr: 

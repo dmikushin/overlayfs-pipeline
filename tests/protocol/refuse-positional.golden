@@ -1,0 +1,9 @@
+argv: ps extra
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: ps takes no arguments through the control socket (not allowed)
+stdout: 
+stderr: 

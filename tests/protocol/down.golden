@@ -1,0 +1,11 @@
+argv: down -project alpha
+fds: stdin stdout stderr
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 1
+reply.error: 
+stdout: 
+stderr: |
+  workspaced: request <request-id> (explain: workspaced explain <request-id>)
+  time=<time> level=ERROR msg="project alpha does not exist on this service" component=workspaced op=down request=<request-id> invocation=<invocation> pid=<pid> exit=1

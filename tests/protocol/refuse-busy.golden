@@ -1,0 +1,9 @@
+argv: 
+fds: 
+quiet: false
+framing: busy
+reply.request: 
+reply.exit: 75
+reply.error: busy: uid <uid> has 1 connections whose request is not read yet (max_clients_per_uid=1 per uid); retry
+stdout: 
+stderr: 

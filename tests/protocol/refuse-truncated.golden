@@ -1,0 +1,9 @@
+argv: 
+fds: stdin stdout stderr extra extra extra extra
+quiet: false
+framing: truncated
+reply.request: <request-id>
+reply.exit: 2
+reply.error: request carries more than 6 descriptors in one message (not allowed)
+stdout: 
+stderr: 

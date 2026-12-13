@@ -1,0 +1,9 @@
+argv: status
+fds: stdin stdout stderr extra
+quiet: false
+framing: 
+reply.request: <request-id>
+reply.exit: 2
+reply.error: status through the control socket takes [] descriptors after stdio, got 1 (not allowed)
+stdout: 
+stderr: 
