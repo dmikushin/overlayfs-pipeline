@@ -101,17 +101,11 @@ bool claim_once(std::string_view point) {
     return true;
 }
 
-extern char *ovl_getenv_symbol(const char *) __asm__("getenv");
-
 void die(std::string_view point) noexcept {
-    // The probe environment variable is read through the function whose symbol IS
-    // "getenv" (the asm label); the getters above call std::getenv. They agreed
-    // to disagree here (REPORT.md section 9), so until that is explained the
-    // probe decides: a point named in the environment dies whether or not the
-    // cached getter saw it.
-    const char *const probe = ovl_getenv_symbol("BUILD_SNAPSHOTTER_TEST_KILL_AT");
-    const std::string_view env_point = probe != nullptr ? std::string_view(probe) : std::string_view();
-    if (!(env_point == point || configured_kill_at() == point)) {
+    // One getenv, the C library's. The point is the process environment execve
+    // installed, not a second symbol and not the cached getter.
+    const char *const value = std::getenv("BUILD_SNAPSHOTTER_TEST_KILL_AT");
+    if (value == nullptr || std::string_view(value) != point) {
         return;
     }
     if (!claim_once(point)) {

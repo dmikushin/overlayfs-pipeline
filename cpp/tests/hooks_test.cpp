@@ -13,8 +13,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
-#include <cstdio>
-#include <cstdio>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -49,17 +48,10 @@ TEST(Hooks, ConfiguredPointIsReadFromTheEnvironment) {
 }
 
 TEST(Hooks, OnceClaimLetsExactlyOneOfManyProcessesDie) {
-    // The r4_once contract, as the Go engine implements it (journal.go:32-38):
-    // under BUILD_SNAPSHOTTER_TEST_KILL_ONCE the first process that reaches the
-    // point creates DIR/POINT.killed with O_CREAT|O_EXCL and dies; a later
-    // process finds the marker and lives on. That is the sequence the harness
-    // runs (r4_once): the killed request, then the request that checks the
-    // recovery.
-    //
-    // The concurrency part of gate G1.4 (N processes released together) is NOT
-    // asserted here: in this binary environment, concurrent helpers were not
-    // delivered their point and produced no death at all (w1a REPORT.md,
-    // section 9), so a concurrent count measures the harness, not the claim.
+    // Ordered case of the r4_once contract (journal.go:32-38): under
+    // BUILD_SNAPSHOTTER_TEST_KILL_ONCE the first process creates
+    // DIR/POINT.killed with O_CREAT|O_EXCL and dies; a later process finds the
+    // marker and lives on.
     ws::test::TempDir dir;
     const std::string once = dir("once");
     ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
@@ -73,6 +65,43 @@ TEST(Hooks, OnceClaimLetsExactlyOneOfManyProcessesDie) {
     EXPECT_EQ(first, -SIGKILL);
     EXPECT_EQ(second, 3) << "--die returns 3 when the point does not kill the process";
     EXPECT_EQ(third, 3);
+    EXPECT_EQ(ws::test::list_dir(once), std::vector<std::string>{"race_0.killed"});
+}
+
+TEST(Hooks, OnceClaimUnderConcurrencyKillsExactlyOne) {
+    // N helpers, started together, each exec'd with an explicit envp that names
+    // the same point and the same BUILD_SNAPSHOTTER_TEST_KILL_ONCE directory.
+    // O_EXCL admits one creator: that process is SIGKILL (or 137 if the signal
+    // was ignored), the others return from die() and exit 3, and one marker
+    // file remains.
+    ws::test::TempDir dir;
+    const std::string once = dir("once");
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "race/0"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    constexpr int n = 20;
+    std::vector<std::unique_ptr<ws::test::Exec>> kids;
+    kids.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        kids.push_back(std::make_unique<ws::test::Exec>(
+            WS_SELF, std::vector<std::string>{"--die", "race/0"}, env, ws::test::ExecEnv::Explicit));
+    }
+    int killed = 0;
+    int lived = 0;
+    for (const auto &kid : kids) {
+        const int status = kid->wait();
+        if (status == -SIGKILL || status == 137) {
+            ++killed;
+        } else if (status == 3) {
+            ++lived;
+        } else {
+            ADD_FAILURE() << "helper status " << status << " is neither a kill nor --die's normal exit 3";
+        }
+    }
+    EXPECT_EQ(killed, 1);
+    EXPECT_EQ(lived, n - 1);
     EXPECT_EQ(ws::test::list_dir(once), std::vector<std::string>{"race_0.killed"});
 }
 
