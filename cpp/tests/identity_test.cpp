@@ -12,6 +12,7 @@
 #include <string>
 
 #include "core/identity.hpp"
+#include "core/store_loss.hpp"
 #include "core/json_go.hpp"
 #include "core/sysx.hpp"
 #include "support.hpp"
@@ -131,7 +132,8 @@ TEST(Identity, DaemonRecordGolden) {
     ws::Layout layout = layout_of(dir.path());
     make_layout(layout);
     const ws::sysx::Realtime now = ws::sysx::realtime_clock();
-    const ws::DaemonRecord rec{ws::sysx::get_pid(), ws::rfc3339_nano(now.sec, now.nsec), configured_release()};
+    // Go writes started with time.RFC3339 (identity.go:202): seconds, no fraction.
+    const ws::DaemonRecord rec{ws::sysx::get_pid(), ws::utc_rfc3339(now.sec), configured_release()};
     ASSERT_TRUE(ws::write_daemon_record(layout, rec));
     const std::string bytes = ws::test::read_file(ws::daemon_record_path(layout));
     EXPECT_EQ(normalize_daemon_record(bytes), golden_body("daemon-record")) << bytes;
