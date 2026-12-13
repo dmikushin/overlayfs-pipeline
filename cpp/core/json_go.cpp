@@ -100,12 +100,6 @@ void append_string(std::string &out, std::string_view s) {
     out.push_back('"');
 }
 
-void append_int(std::string &out, int64_t v) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
-    out.append(buf);
-}
-
 struct Parser {
     std::string_view in;
     std::size_t i = 0;
@@ -364,7 +358,7 @@ void dump_into(std::string &out, const Value &v) {
         out.append(v.boolean() ? "true" : "false");
         return;
     case Value::Kind::Int:
-        append_int(out, v.integer());
+        out.append(v.number_text());
         return;
     case Value::Kind::String:
         append_string(out, v.str());
@@ -415,6 +409,16 @@ Value Value::integer(int64_t v) {
     Value out;
     out.kind_ = Kind::Int;
     out.int_ = v;
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
+    out.number_ = buf;
+    return out;
+}
+
+Value Value::number(std::string text) {
+    Value out;
+    out.kind_ = Kind::Int;
+    out.number_ = std::move(text);
     return out;
 }
 
