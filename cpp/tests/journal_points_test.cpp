@@ -120,6 +120,15 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
+        "folder-rechain\tfolder-journaled\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
+        "folder-rechain\tfolder-view\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
+        "folder-rechain\tfolder-stopped\t" + env + "\tfolder_rechain.cpp:ws::folder_rechain\n"
+        "folder-rechain\tfolder-planned\t" + env + "\tfolder_rechain.cpp:ws::run_rechain\n"
+        "folder-rechain\tfolder-applying\t" + env + "\tfolder_rechain.cpp:rechain_apply\n"
+        "folder-rechain\tfolder-written\t" + env + "\tfolder_rechain.cpp:rechain_apply\n"
+        "folder-rechain\tfolder-applied\t" + env + "\tfolder_rechain.cpp:rechain_apply\n"
+        "folder-rechain\tfolder-recorded\t" + env + "\tfolder_rechain.cpp:finish_rechain\n"
+        "folder-rechain\tfolder-old-view-removed\t" + env + "\tfolder_rechain.cpp:finish_rechain\n"
         "folder-create\tfolder-create-repo\t" + env + "\tfolder_repo.cpp:ws::build_folder_repo\n";
     EXPECT_EQ(tsv, want);
 

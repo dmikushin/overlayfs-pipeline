@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Rechain and materialize (internal/engine/folder_rechain_go.go runRechainGo,
+// and the journal/kill lifecycle in folder.go folderRechain / finishRechain /
+// rollBackRechain / recoverOne). The snapshot store is not this slice: the
+// caller names the new lowers and the view directory. The journal is written
+// before any of those steps, and a kill at each exported folder-rechain point
+// is finished or undone by recover_rechain.
+
+#pragma once
+
+#include <expected>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/folder_fuse.hpp"
+#include "core/journal_folder.hpp"
+
+namespace ws {
+
+struct RechainReport {
+    std::vector<std::string> written;
+    std::vector<std::string> deleted;
+    std::vector<std::string> skipped_gitlinks;
+    std::vector<std::string> deleted_build_outputs;
+    int64_t deleted_build_bytes = 0;
+    std::vector<std::string> dropped_same_as_new_lower;
+    std::vector<std::string> touched;
+
+    /// encoding/json of a Go map: keys sorted, empty lists are [], never null.
+    std::string json() const;
+};
+
+RechainReport rechain_report(std::vector<std::string> written, std::vector<std::string> deleted,
+                             std::vector<std::string> skipped, std::vector<std::string> deleted_build,
+                             std::vector<std::string> dropped_same, std::vector<std::string> touched,
+                             uint64_t bytes);
+
+/// fnmatchcase: '*' crosses '/'. Not filepath.Match.
+bool glob_case(std::string_view pattern, std::string_view name);
+
+std::vector<std::string> build_outputs(const std::vector<std::string> &ignored,
+                                       const std::vector<std::string> &dirs,
+                                       const std::vector<std::string> &work);
+
+/// Files of the upper, not directories, not .git, not whiteouts. Sorted.
+std::expected<std::vector<std::string>, IoError> upper_files(const std::string &upper);
+
+struct RechainRun {
+    /// One JSON object plus a newline, as the Go job writes it.
+    std::string json;
+    bool waiting = false;
+};
+
+/// runRechainGo. MODE is "rechain" or "materialize". STORE is the object
+/// directory git borrows from (the canonical objects). FUSE is the pinned
+/// fork binary. The job mounts its private views through spawn_scrubbed and
+/// unmounts them before it returns; a caller that is killed holds none of
+/// them only if the kill point is one of the exported points, which sit
+/// outside those mount windows.
+std::expected<RechainRun, IoError> run_rechain(const FolderRecord &record, const std::string &fuse,
+                                               std::string_view mode, const std::string &store,
+                                               const std::vector<std::string> &old_lowers,
+                                               const std::vector<std::string> &next_lowers,
+                                               const std::string &base);
+
+/// The live folder record, state/folders/<id>.json. Field names are the Go
+/// record's. Optional parts this slice does not set are omitted.
+std::expected<void, IoError> save_folder_record(const Layout &layout, const FolderRecord &record);
+std::expected<FolderRecord, IoError> load_folder_record(const Layout &layout, std::string_view id);
+std::string folder_record_path(const Layout &layout, std::string_view id);
+
+/// What folderRechain needs besides the record. The view directories live
+/// under views_root/<view>. A mount, when present, is the folder's tree
+/// daemon started by start_folder_mount; stop and start go through that
+/// supervisor.
+struct RechainWorld {
+    Layout layout;
+    std::string fuse_bin;
+    std::string views_root;
+    std::string object_store;
+    bool have_mount = false;
+    SupervisedMount mount{};
+    FolderMountRequest mount_request;
+};
+
+/// folderRechain's destructive sequence for a base the caller already
+/// checked. Returns the job's JSON line. A waiting rechain is rolled back
+/// and the record's waiting_rechain is set; the return is still the waiting
+/// JSON, not an error (ruling F8).
+std::expected<std::string, IoError> folder_rechain(RechainWorld &world, FolderRecord record, const std::string &base,
+                                                   const std::string &generation,
+                                                   const std::vector<std::string> &new_lowers);
+
+/// recoverOne's rechain arm. Rolled back before the plan exists, rolled
+/// forward from it, or finished when the record already names the new view.
+std::expected<void, IoError> recover_rechain(RechainWorld &world, std::string_view id);
+
+/// fusermount3 -u -z, ignored when the path is not a mount. The job and the
+/// tests use this for the private views; a folder tree mount is stopped with
+/// stop_folder_mount.
+std::expected<void, IoError> unmount_quiet(const std::string &path);
+
+} // namespace ws
