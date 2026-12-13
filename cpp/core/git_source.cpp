@@ -14,6 +14,7 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/modules.hpp"
+#include "core/sysx.hpp"
 #include "sys/io.hpp"
 #include "sys/process.hpp"
 #include "sys/stdfs.hpp"
@@ -126,7 +127,9 @@ GitResult git_run(const std::vector<std::string> &args, std::string_view stream,
     static std::once_flag sigpipe_once;
     std::call_once(sigpipe_once, [] { ovl::sys::ignore_sigpipe(); });
 
-    auto spawned = ovl::sys::spawn_piped("git", args, env, "");
+    // R13: a git child is its own session, as Go's sessionCommand Setsid does.
+    // spawn_piped does not call setsid; the fork is not edited (R9).
+    auto spawned = sysx::spawn_piped_session("git", args, env, "");
     if (!spawned) {
         GitResult failed;
         failed.code = 127;

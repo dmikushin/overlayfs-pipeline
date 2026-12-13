@@ -7,9 +7,9 @@
 // fsyncRef and journal.go sweepQuarantines.
 //
 // git is an external program. The argv is the Go sessionCommand argv
-// ("git" plus the same arguments, in that order). Setsid, which Go sets on
-// every git (ops.go sessionCommand), is not reproduced: ovl::sys::spawn_piped
-// does not call setsid, and R9 forbids editing the fork to add it.
+// ("git" plus the same arguments, in that order). The child is its own
+// session (R13, Go's Setsid): ws::sysx::spawn_piped_session, not the fork's
+// spawn_piped, which does not call setsid and which R9 forbids editing.
 
 #pragma once
 

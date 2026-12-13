@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -75,8 +76,14 @@ std::string slash_clean(std::string_view in) {
         }
     }
     flush();
+    // path.Clean("") is ".", not "". A tar entry ".pack" has an empty module
+    // path; Clean makes it "." so the bad-entry check rejects it instead of
+    // creating projects/<p>.modules/.git.
     if (parts.empty()) {
-        return in.empty() ? std::string() : ".";
+        if (!in.empty() && in.front() == '/') {
+            return "/";
+        }
+        return ".";
     }
     std::string out;
     if (!in.empty() && in.front() == '/') {
@@ -209,8 +216,20 @@ private:
             if (j == i || j >= body.size() || body[j] != ' ') {
                 return std::unexpected(IoError{EINVAL, "receive submodules: bad pax record"});
             }
-            const int len = std::stoi(body.substr(i, j - i));
-            if (len <= 0 || i + static_cast<std::size_t>(len) > body.size()) {
+            // strconv.Atoi, not stoi: a length that does not fit in int is an
+            // error ("bad pax length"), not an uncaught exception that aborts
+            // the process. Forty nines is the probe that showed the throw.
+            std::int64_t len = 0;
+            bool overflow = false;
+            for (std::size_t k = i; k < j; ++k) {
+                const int digit = body[k] - '0';
+                if (len > (std::numeric_limits<std::int64_t>::max() - digit) / 10) {
+                    overflow = true;
+                    break;
+                }
+                len = len * 10 + digit;
+            }
+            if (overflow || len <= 0 || static_cast<std::uint64_t>(len) > body.size() - i) {
                 return std::unexpected(IoError{EINVAL, "receive submodules: bad pax length"});
             }
             const std::string rec = body.substr(i, static_cast<std::size_t>(len));

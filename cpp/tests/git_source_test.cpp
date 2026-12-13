@@ -8,6 +8,7 @@
 #include "core/git_source.hpp"
 #include "core/killpoint.hpp"
 #include "core/modules.hpp"
+#include "core/sysx.hpp"
 #include "support.hpp"
 
 #include <sys/stat.h>
@@ -448,4 +449,102 @@ TEST(GitSource, SpoolUnlinksTheName) {
     ASSERT_TRUE(got.has_value()) << got.error().to_string();
     EXPECT_EQ(*got, "pack-bytes");
     EXPECT_TRUE(std::filesystem::is_empty(projects + "/.incoming"));
+}
+
+// probe_empty_path.cpp: Go path.Clean("") is ".", so a tar entry ".pack" is a
+// bad entry and must not create projects/<p>.modules/.git.
+TEST(GitSource, EmptyModulePathIsRejected) {
+    ws::test::TempDir dir;
+    std::filesystem::create_directories(dir("projects"));
+    std::filesystem::create_directories(dir("state"));
+    ws::GitSourceProject project;
+    project.name = "probe";
+    project.projects = dir("projects");
+    project.state = dir("state");
+    project.repo = dir("projects") + "/probe.git";
+    project.path = dir("checkout");
+    const std::string commit = "0123456789012345678901234567890123456789";
+    const std::string key = "OVERLAY.commit";
+    int len = 0;
+    for (;;) {
+        const int next = static_cast<int>(std::to_string(len).size() + 1 + key.size() + 1 + commit.size() + 1);
+        if (next == len) {
+            break;
+        }
+        len = next;
+    }
+    const std::string rec = std::to_string(len) + " " + key + "=" + commit + "\n";
+    auto hdr = [](const std::string &name, unsigned long size, char typeflag) {
+        std::string h(512, '\0');
+        std::memcpy(h.data(), name.data(), name.size());
+        put_octal(h, 100, 8, typeflag == '0' ? 0600 : 0);
+        put_octal(h, 108, 8, 0);
+        put_octal(h, 116, 8, 0);
+        put_octal(h, 124, 12, size);
+        put_octal(h, 136, 12, 0);
+        h[156] = typeflag;
+        std::memcpy(h.data() + 257, "ustar\0", 6);
+        std::memcpy(h.data() + 263, "00", 2);
+        put_octal(h, 329, 8, 0);
+        put_octal(h, 337, 8, 0);
+        return tar_checksum(h);
+    };
+    std::string tar = hdr("PaxHeaders.0/.pack", rec.size(), 'x');
+    tar += rec;
+    tar.append((512 - (rec.size() % 512)) % 512, '\0');
+    tar += hdr(".pack", 7, '0');
+    tar += "GARBAGE";
+    tar.append((512 - (7 % 512)) % 512, '\0');
+    tar.append(1024, '\0');
+    auto got = ws::receive_modules(project, tar);
+    ASSERT_FALSE(got.has_value());
+    EXPECT_NE(got.error().to_string().find("bad entry"), std::string::npos) << got.error().to_string();
+    EXPECT_FALSE(std::filesystem::exists(project.projects + "/probe.modules/.git"));
+}
+
+// probe_pax.cpp: a 40-digit pax length is Go's "bad pax length", not abort 134.
+TEST(GitSource, HugePaxLengthIsRefusedNotThrown) {
+    ws::test::TempDir dir;
+    std::filesystem::create_directories(dir("projects"));
+    std::filesystem::create_directories(dir("state"));
+    ws::GitSourceProject project;
+    project.name = "probe";
+    project.projects = dir("projects");
+    project.state = dir("state");
+    project.repo = dir("projects") + "/probe.git";
+    project.path = dir("checkout");
+    std::string rec(40, '9');
+    rec += " OVERLAY.commit=0123456789012345678901234567890123456789\n";
+    std::string h(512, '\0');
+    std::memcpy(h.data(), "PaxHeaders.0/module.pack", 23);
+    put_octal(h, 100, 8, 0);
+    put_octal(h, 108, 8, 0);
+    put_octal(h, 116, 8, 0);
+    put_octal(h, 124, 12, rec.size());
+    put_octal(h, 136, 12, 0);
+    h[156] = 'x';
+    std::memcpy(h.data() + 257, "ustar\0", 6);
+    std::memcpy(h.data() + 263, "00", 2);
+    put_octal(h, 329, 8, 0);
+    put_octal(h, 337, 8, 0);
+    std::string tar = tar_checksum(h) + rec;
+    tar.append((512 - (rec.size() % 512)) % 512, '\0');
+    tar.append(1024, '\0');
+    auto got = ws::receive_modules(project, tar);
+    ASSERT_FALSE(got.has_value());
+    EXPECT_NE(got.error().to_string().find("bad pax length"), std::string::npos) << got.error().to_string();
+}
+
+// R13: a spawned git's session is not the test process's session.
+TEST(GitSource, GitChildLeadsItsOwnSession) {
+    auto child = ws::sysx::spawn_piped_session("git", {"hash-object", "--stdin"}, {}, "");
+    ASSERT_TRUE(child.has_value()) << child.error();
+    const pid_t child_sid = ::getsid(child->pid);
+    const pid_t self_sid = ::getsid(0);
+    EXPECT_NE(child_sid, static_cast<pid_t>(-1));
+    EXPECT_NE(child_sid, self_sid);
+    child->stdin_write.reset();
+    (void)ovl::sys::stdfs::read_to_end(child->stdout_read);
+    (void)ovl::sys::stdfs::read_to_end(child->stderr_read);
+    (void)ovl::sys::wait(child->pid);
 }
