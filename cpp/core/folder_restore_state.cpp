@@ -66,6 +66,33 @@ std::string string_field(const json::Value &obj, std::string_view key) {
     return {};
 }
 
+// strings.Fields's whitespace: Go's unicode.IsSpace for the ASCII subset a
+// commit header carries.
+bool go_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
+
+std::string first_line(const std::string &text) {
+    const std::size_t nl = text.find('\n');
+    return nl == std::string::npos ? text : text.substr(0, nl);
+}
+
+std::string second_word(const std::string &line) {
+    std::size_t at = 0;
+    int word = 0;
+    while (at < line.size()) {
+        while (at < line.size() && go_space(line[at])) {
+            ++at;
+        }
+        const std::size_t start = at;
+        while (at < line.size() && !go_space(line[at])) {
+            ++at;
+        }
+        if (at > start && ++word == 2) {
+            return line.substr(start, at - start);
+        }
+    }
+    return {};
+}
+
 std::string directory_of(std::string_view path) {
     const std::size_t slash = path.rfind('/');
     if (slash == std::string_view::npos) {
@@ -324,29 +351,9 @@ std::expected<ShadowSnapshot, RestoreRefusal> read_shadow_snapshot(std::string_v
                                               (record ? std::string("not a JSON object") : record.error()) + ")"});
     }
     // Git's shadowSnapshot.WTree: strings.Fields(parts[0])[1], the second word
-    // of the commit's header line. An absent second word is "" (the one caller
-    // never plans without it).
-    std::string tree;
-    {
-        const std::string_view first{parts[0].data(), parts[0].find('\n')};
-        std::size_t at = 0;
-        int word = 0;
-        while (at < first.size()) {
-            while (at < first.size() && (first[at] == ' ' || first[at] == '\t')) {
-                ++at;
-            }
-            const std::size_t start = at;
-            while (at < first.size() && first[at] != ' ' && first[at] != '\t') {
-                ++at;
-            }
-            if (at > start && ++word == 2) {
-                // Bounds, not a (pointer, size) assign: the second argument
-                // binds to initializer_list<char> and reads one byte past.
-                tree.assign(first.substr(start, at - start));
-                break;
-            }
-        }
-    }
+    // of the commit header's first line. An absent second word is "" (the one
+    // caller never plans without it).
+    const std::string tree = second_word(first_line(parts[0]));
     // Go's Unmarshal into map[string]string: absent and null leave nil
     // (refused), {} is an empty map (accepted), and any other type fails the
     // Unmarshal with "json: cannot unmarshal ... modes of type map[string]string".

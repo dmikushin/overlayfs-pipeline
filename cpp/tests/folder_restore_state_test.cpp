@@ -96,6 +96,11 @@ std::string shadow_body(const std::string &commit, const std::string &record) {
 
 const char *kCommit = "0123456789abcdef0123456789abcdef01234567";
 
+// Two blank lines: the only body shape whose record part is read.
+std::string two_blank_lines(const std::string &commit, const std::string &record) {
+    return std::string("tree ") + commit + "\n\n" + "parent 1111111111111111111111111111111111111111\n\n" + record;
+}
+
 } // namespace
 
 TEST(FolderRestoreState, TimeIsGoRfc3339) {
@@ -224,9 +229,9 @@ TEST(FolderRestoreState, RealCommitBodyIsRefusedAsInGo) {
 // refusal sentence; {} is accepted and a list fails the Unmarshal.
 TEST(FolderRestoreState, TwoBlankLinesReachTheModesCheck) {
     const std::string commit(kCommit);
-    auto two = [&](const std::string &record) {
-        return "tree " + commit + "\n\nparent 1111111111111111111111111111111111111111\n\n" + record;
-    };
+    // std::string, not a literal chain: a const char[] of the same content may
+    // share the needle's storage, which reads past the buffer.
+    auto two = [&](const std::string &record) { return two_blank_lines(commit, record); };
     auto no_modes = ws::read_shadow_snapshot(commit, two("{\"head\":\"h\",\"base\":\"b\"}"));
     ASSERT_FALSE(no_modes);
     EXPECT_EQ(no_modes.error().reason, "shadow " + commit + ": its record names no modes");
@@ -246,8 +251,8 @@ TEST(FolderRestoreState, TwoBlankLinesReachTheModesCheck) {
 
 TEST(FolderRestoreState, TwoBlankLinesReaderTakesTheRecordFields) {
     const std::string commit(kCommit);
-    const std::string body = "tree " + commit + "\n\nparent 1111111111111111111111111111111111111111\n\n"
-                             "{\"head\":\"h\",\"base\":\"b\",\"index_tree\":\"i\",\"modes\":{\"a\":\"100755\"},\"taken\":\"t\"}";
+    const std::string body = two_blank_lines(
+        commit, "{\"head\":\"h\",\"base\":\"b\",\"index_tree\":\"i\",\"modes\":{\"a\":\"100755\"},\"taken\":\"t\"}");
     auto snap = ws::read_shadow_snapshot(commit, body);
     ASSERT_TRUE(snap) << snap.error().reason;
     EXPECT_EQ(snap->commit, commit);
@@ -259,9 +264,8 @@ TEST(FolderRestoreState, TwoBlankLinesReaderTakesTheRecordFields) {
     EXPECT_TRUE(snap->modes_present);
     // {} is a map: accepted, as Go's Unmarshal accepts it (measured PROBE
     // rec[emptyobj]); a list is not: Go fails the Unmarshal (PROBE rec[modeslist]).
-    EXPECT_TRUE(ws::read_shadow_snapshot(
-        commit, "tree " + commit + "\n\nparent x\n\n{\"modes\":{}}"));
-    auto list = ws::read_shadow_snapshot(commit, "tree " + commit + "\n\nparent x\n\n{\"modes\":[1]}");
+    EXPECT_TRUE(ws::read_shadow_snapshot(commit, two_blank_lines(commit, "{\"modes\":{}}")));
+    auto list = ws::read_shadow_snapshot(commit, two_blank_lines(commit, "{\"modes\":[1]}"));
     ASSERT_FALSE(list);
     EXPECT_TRUE(list.error().reason.find("of type map[string]string") != std::string::npos)
         << list.error().reason;
