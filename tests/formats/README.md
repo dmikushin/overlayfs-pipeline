@@ -61,6 +61,11 @@ Each `<name>.golden` is compared whole, header included. The header names the pa
 | archive-journal.golden | `<state>/archives/<id>.json` | `beginArchive` | real-writer | `json.Marshal`, `\n` | none; path rewritten to `/corpus` |
 | audit-dropped.golden | `<state>/.reserve/audit-dropped` | `auditDrops.update` | real-writer | 4096-byte preallocated file; first 32 bytes are `%-31d\n` | none |
 | argv-log.golden | `<log_file>` with `-argv.jsonl` | `argvSink.write` | real-writer | one JSON line, `\n` | `time`, `request`, `ref`; the argv list is pinned, including the secret the audit log redacts |
+| git-head.golden | `<private>/<project>/folders/<id>.git/HEAD` | `buildFolderRepo` | real-writer | oid, `\n` | none; the oid is the case's commit |
+| git-config.golden | `<private>/<project>/folders/<id>.git/config` | `sanitizeFolderRepo` via `buildFolderRepo` | real-writer | git config text | none; `hooksPath` rewritten to `/corpus` |
+| git-alternates.golden | `<private>/<project>/folders/<id>.git/objects/info/alternates` | `sanitizeFolderRepo` via `buildFolderRepo` | real-writer | one absolute objects path, `\n` | none (`/git-store/objects`) |
+| folder-gitdir.golden | `<store>/upper/.git` | `buildFolderRepo` | real-writer | `gitdir: ` path `\n` | none; the path rewritten to `/corpus` |
+| folder-head.golden | `<private>/<project>/shadows/<id>.git/overlayfs-pipeline-folder-head` | `deliverClientPack` | real-writer | one oid, `\n` | none; the oid is the case's commit |
 
 Folder record fields (optional ones `omitempty` drops; the minimal golden shows the drop): `id`, `project`, `owner_uid`, `owner_gid`, `kind`, `generation`, `lowers`, `view`, `views`, `mount`, `parent`, `path_in_container`, `store`, `max_upper_bytes`, `trash_max_bytes`, `created`, `build_dirs`, `ignored_work`, `pending`, `lost`, `restored`, `lease`, `git` and the nested parts `git` carries (`base`, `gen_commit`, `head`, `materialized`, `conflicts`, `sent_objects`, `repo`, `repo_parent`, `repo_mount`, `empty_hooks`, `canonical`, `rechains`, `cleaned`, `shadow`, `shadow_refused`, `waiting`, `waiting_rechain`).
 
@@ -84,8 +89,8 @@ No golden. Each line is a writer the review named that this corpus does not driv
 - pid file (`<control>.pid`, `daemon.go` serve): written only after the control listener is bound. Starting the daemon is not this corpus.
 - handover record (`<control>.handover`, `daemon.go` handover goroutine): written only by that goroutine, as `json.Marshal` of `handoverRecord`. Not reachable without a handover.
 - paused file (`<state>/paused`, `main.go` pause case): the write is inline in command dispatch (`writeAtomic` of `reason+"\n"`), which also opens the audit log and reads process-global flags. Not a function the corpus calls.
-- git HEAD: git writes it (`symbolic-ref` / `update-ref`). Not an engine field schema.
-- git config: `folderRepoConfig` (`folder_repo.go`) is the template `sanitizeFolderRepo` writes into a repository. Driving that requires a repository tree this corpus does not build.
-- git alternates: one absolute objects path plus a newline (`folder_repo.go`, `folder_gitview.go`, `project.go`). Same reason: the writer runs against a repository.
+- git HEAD: recorded as `git-head.golden` by `buildFolderRepo` (the engine writes the base, git's `symbolic-ref` is still not a corpus writer).
+- git config: recorded as `git-config.golden` by `sanitizeFolderRepo` (`folderRepoConfig`).
+- git alternates: recorded as `git-alternates.golden` (`/git-store/objects` plus a newline).
 - rechain marker: no writer of that name in `internal/engine`. The rechain journal is `folder-rechain-journal.golden`. `plan.json` is written by the rechain job (`folder_rechain_go.go`), which needs a repository and is not driven here.
 - request transcripts (`<log_dir>/requests/<id>.log`): `transcript.write` copies the client's stdout. The body is not an engine field schema. The only engine-authored line is the truncation note in `transcript.close`.

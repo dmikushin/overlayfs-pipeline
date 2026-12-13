@@ -24,6 +24,7 @@
 #include "core/journal.hpp"
 #include "core/killpoint.hpp"
 #include "core/store_loss.hpp"
+#include "support.hpp"
 #include "sys/stdfs.hpp"
 
 namespace {
@@ -104,6 +105,13 @@ int main(int argc, char **argv) {
     if (helper >= 0) {
         return helper;
     }
+    // Every child a test forks dies with this process (PR_SET_PDEATHSIG is
+    // inherited across fork and exec), so a test server cannot outlive a test
+    // binary killed by an aborted assertion or a timeout. The signal belongs
+    // to the thread that sets it, so it is set here, on the main thread, which
+    // outlives RUN_ALL_TESTS; a test that forks from a thread of its own loses
+    // it.
+    ws::test::set_parent_death_signal(ws::test::kChildDeathSignal);
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

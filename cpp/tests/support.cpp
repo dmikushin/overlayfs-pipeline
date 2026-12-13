@@ -2,9 +2,15 @@
 
 #include "support.hpp"
 
+#include <sys/prctl.h>
+
 #include <string>
 
 namespace ws::test {
+
+bool set_parent_death_signal(int signal) {
+    return ::prctl(PR_SET_PDEATHSIG, signal) == 0;
+}
 
 std::vector<std::string> strings_of(const std::string &path) {
     const std::string bytes = read_file(path);
