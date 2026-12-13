@@ -247,17 +247,41 @@ var reservedPrefixes = []string{"flat-", "build-", "ckpt-", "arch-", "rest-"}
 // unknownFieldNotType rewrites the decoder's "field NAME not found in type
 // PACKAGE.STRUCT" lines to "field NAME not found": the struct is the engine's
 // own (its package name is not the reader's business and has moved once), the
-// field is what the reader wrote and what they must fix.
-func unknownFieldNotType(err error) string {
-	const inType = " not found in type "
-	var out []string
-	for _, line := range strings.Split(err.Error(), "\n") {
-		if i := strings.Index(line, inType); i >= 0 {
-			line = line[:i] + " not found"
+// field is what the reader wrote and what they must fix. It also names the
+// repeated field of "line N: field NAME already set in type PACKAGE.STRUCT"
+// as "field NAME not found" — the two share the "field NAME ..." shape.
+func unknownFieldNotType(line string) string {
+	for _, suffix := range []string{" not found in type ", " already set in type "} {
+		if i := strings.Index(line, suffix); i >= 0 {
+			return line[:i] + " not found"
 		}
-		out = append(out, line)
 	}
-	return strings.Join(out, "\n")
+	return line
+}
+
+// decodeError joins the decoder's errors the way joinProblems joins a
+// schema refusal: the first maxProblems, each line as the decoder reported it,
+// then "; and N more". How many lines the decoder reports is its business and
+// unbounded (one per unknown or repeated key); the refusal's size is not.
+func decodeError(err error) string {
+	text := err.Error()
+	const header = "yaml: unmarshal errors:\n"
+	if !strings.HasPrefix(text, header) {
+		return unknownFieldNotType(text)
+	}
+	var lines []string
+	for _, line := range strings.Split(text[len(header):], "\n") {
+		if line = strings.TrimPrefix(line, "  "); line != "" {
+			lines = append(lines, unknownFieldNotType(line))
+		}
+	}
+	if len(lines) == 0 {
+		return "yaml: unmarshal errors"
+	}
+	if len(lines) > maxProblems {
+		lines = append(lines[:maxProblems:maxProblems], fmt.Sprintf("and %d more", len(lines)-maxProblems))
+	}
+	return "yaml: unmarshal errors:\n  " + strings.Join(lines, "\n  ")
 }
 
 func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
@@ -269,7 +293,7 @@ func parseProjectFile(cfg *Config, data []byte) (*projectFile, error) {
 		// found in type main.projectFile"): that type is engine-internal, its
 		// package moved once already, and a reader wants the field's name, not
 		// the struct's. The fragment goes, the field stays.
-		return nil, usageError{fmt.Errorf("project file: %w", errors.New(unknownFieldNotType(err)))}
+		return nil, usageError{fmt.Errorf("project file: %w", errors.New(decodeError(err)))}
 	}
 	var problems []string
 	if file.Version != 1 {

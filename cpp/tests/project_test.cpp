@@ -241,6 +241,34 @@ TEST(ProjectFile, ProblemsCapped) {
     }
 }
 
+// A decode that fails lists the same bounded number of problems a schema
+// refusal does: the file is the client's, so its number of errors must not
+// set the size of the refusal.
+TEST(ProjectFile, DecodeErrorsBounded) {
+    ws::ProjectConfig cfg;
+    cfg.project_paths = {"/srv"};
+    constexpr int kKeys = 7000;
+    struct Case {
+        const char *name;
+        std::string yml;
+        const char *want;
+    };
+    std::vector<Case> cases = {{"unknown", "version: 1\nproject: p\n", "field unknown_9 not found"},
+                               {"duplicate", "version: 1\n", "mapping key \"project\" already defined at line 2"}};
+    for (int i = 0; i < kKeys; ++i) {
+        cases[0].yml += "unknown_" + std::to_string(i) + ": x\n";
+        cases[1].yml += "project: p\n";
+    }
+    for (const Case &c : cases) {
+        auto err = ws::parse_project_file(cfg, c.yml);
+        ASSERT_FALSE(err) << c.name;
+        const std::string msg = err.error().to_string();
+        EXPECT_NE(msg.find(c.want), std::string::npos) << c.name << " " << msg.substr(0, 220);
+        EXPECT_NE(msg.find("\n  and "), std::string::npos) << c.name << " " << msg.substr(msg.size() > 180 ? msg.size() - 180 : 0);
+        EXPECT_LT(msg.size(), 1024u) << c.name << " refusal is " << msg.size() << " bytes";
+    }
+}
+
 TEST(ProjectUp, CollisionRefusalBounded) {
     ws::test::TempDir dir;
     auto cfg = config_of(dir.path());
