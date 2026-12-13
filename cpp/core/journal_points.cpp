@@ -35,6 +35,14 @@ std::vector<JournalPoint> journal_points() {
         {"daemon-purge", "atomic-temp", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-store", "atomic-temp:<base>", env, "atomic_write.cpp:ws::atomic_write"},
         {"daemon-rejection", "log-rotating", env, "audit.cpp:ws::open_rotating_path"},
+        // folder_shadow.go removeFolder / folderRestoreLost, in journalPoints()'s
+        // order. folder-remove-job-store lives in folder.go and is not this slice.
+        {"folder-remove", "folder-remove-journaled", env, "folder_shadow.cpp:ws::remove_folder"},
+        {"folder-remove", "folder-remove-store-removed", env, "folder_shadow.cpp:ws::remove_folder"},
+        {"folder-remove", "folder-remove-record-removed", env, "folder_shadow.cpp:ws::remove_folder"},
+        {"folder-restore", "folder-restore-journaled", env, "folder_shadow.cpp:ws::restore_lost"},
+        {"folder-restore", "folder-restore-view", env, "folder_shadow.cpp:ws::restore_lost"},
+        {"folder-restore", "folder-restore-recorded", env, "folder_shadow.cpp:ws::restore_lost"},
     };
 }
 

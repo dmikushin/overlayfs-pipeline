@@ -119,7 +119,13 @@ TEST(JournalPoints, ExportMatchesGoColumnsAndOwnsEveryLiteral) {
         "daemon-purge\tstoreid-store\t" + env + "\tstore_loss.cpp:ws::write_store_id\n"
         "daemon-purge\tatomic-temp\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
         "daemon-store\tatomic-temp:<base>\t" + env + "\tatomic_write.cpp:ws::atomic_write\n"
-        "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n";
+        "daemon-rejection\tlog-rotating\t" + env + "\taudit.cpp:ws::open_rotating_path\n"
+        "folder-remove\tfolder-remove-journaled\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-store-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-remove\tfolder-remove-record-removed\t" + env + "\tfolder_shadow.cpp:ws::remove_folder\n"
+        "folder-restore\tfolder-restore-journaled\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "folder-restore\tfolder-restore-view\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n"
+        "folder-restore\tfolder-restore-recorded\t" + env + "\tfolder_shadow.cpp:ws::restore_lost\n";
     EXPECT_EQ(tsv, want);
 
     struct Exported {

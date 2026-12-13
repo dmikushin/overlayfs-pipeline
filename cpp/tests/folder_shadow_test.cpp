@@ -6,6 +6,7 @@
 // TestFolderShadowBoundaryIsThePublishedTip.
 
 #include "core/folder_shadow.hpp"
+#include "core/journal.hpp"
 #include "core/json_go.hpp"
 #include "support.hpp"
 
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <fstream>
 #include <sstream>
 #include <tuple>
@@ -663,6 +665,223 @@ TEST(FolderShadow, BoundaryIsThePublishedTip) {
     std::filesystem::remove(repo + "/objects/info/alternates");
     auto after = ws::read_shadow_commit(run.folder);
     EXPECT_TRUE(after) << (after ? std::string() : after.error().to_string());
+}
+
+int child_status(const std::function<int()> &body, const std::vector<std::pair<std::string, std::string>> &env) {
+    const pid_t pid = ::fork();
+    EXPECT_GE(pid, 0);
+    if (pid == 0) {
+        for (const auto &kv : env) {
+            ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        }
+        const int rc = body();
+        _exit(rc);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    if (WIFSIGNALED(status)) {
+        return -WTERMSIG(status);
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return -1;
+}
+
+ws::FolderRecord bare_folder(const std::string &root) {
+    ws::FolderRecord folder;
+    folder.id = "f";
+    folder.project = "p";
+    folder.store = root + "/store";
+    ws::FolderGit git;
+    git.repo = root + "/p/folders/f.git";
+    git.canonical = root + "/p/canon.git";
+    git.empty_hooks = root + "/hooks";
+    folder.git = git;
+    std::filesystem::create_directories(root + "/p/shadows/f.git");
+    std::filesystem::create_directories(root + "/state/folders");
+    return folder;
+}
+
+TEST(FolderShadow, RemoveKillConverges) {
+    ws::test::TempDir dir;
+    const std::string once = dir.path() + "/once";
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    ws::Layout layout;
+    layout.state = dir.path() + "/state";
+    ws::FolderRecord folder = bare_folder(dir.path());
+    write_file(dir.path() + "/p/shadows/f.git/HEAD", "ref: refs/heads/main\n", 0644);
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-remove-journaled"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    const auto run = [&] {
+        auto r = ws::remove_folder(layout, folder, {});
+        return r ? 0 : 1;
+    };
+    const int first = child_status(run, env);
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(first, -SIGKILL);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_remove_path(layout, "f")));
+    const int second = child_status(run, env);
+    EXPECT_EQ(second, 0);
+#else
+    EXPECT_EQ(first, 0);
+#endif
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(layout, "f")));
+    EXPECT_FALSE(std::filesystem::exists(dir.path() + "/p/shadows/f.git"));
+}
+
+TEST(FolderShadow, RestoreKillConverges) {
+    ws::test::TempDir dir;
+    const std::string once = dir.path() + "/once";
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    ws::Layout layout;
+    layout.state = dir.path() + "/state";
+    ws::FolderRecord folder = bare_folder(dir.path());
+    std::filesystem::remove_all(dir.path() + "/p/shadows");
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-restore-journaled"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    const auto run = [&] {
+        auto r = ws::restore_lost(layout, folder, "upper gone", {});
+        return r && *r == "lost" ? 0 : 1;
+    };
+    const int first = child_status(run, env);
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(first, -SIGKILL);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
+    const int second = child_status(run, env);
+    EXPECT_EQ(second, 0);
+#else
+    EXPECT_EQ(first, 0);
+#endif
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
+}
+
+TEST(FolderShadow, RestoreViewKillConverges) {
+    ws::test::TempDir dir;
+    const std::string once = dir.path() + "/once";
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    ws::Layout layout;
+    layout.state = dir.path() + "/state";
+    ws::FolderRecord folder = bare_folder(dir.path());
+    const std::string shadow = dir.path() + "/p/shadows/f.git";
+    git_id(shadow, {"init", "-q", "--bare"});
+    const std::string tree = git_stdin(shadow, "", {"mktree"});
+    const std::string commit =
+        git_stdin(shadow, "overlayfs-pipeline folder shadow f\n\n{}\n", {"commit-tree", tree});
+    git_id(shadow, {"update-ref", "refs/overlayfs-pipeline/shadow/f", commit});
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-restore-view"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    ws::RestoreHost host;
+    host.prepare_view = [](ws::FolderRecord &) -> std::expected<void, ws::IoError> { return {}; };
+    host.start_mount = [](const ws::FolderRecord &) -> std::expected<void, ws::IoError> { return {}; };
+    const auto run = [&] {
+        auto r = ws::restore_lost(layout, folder, "upper gone", host);
+        return r && *r == "restored" ? 0 : 1;
+    };
+    const int first = child_status(run, env);
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(first, -SIGKILL);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
+    const int second = child_status(run, env);
+    EXPECT_EQ(second, 0);
+#else
+    EXPECT_EQ(first, 0);
+#endif
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
+}
+
+TEST(FolderShadow, RemoveStoreKillConverges) {
+    ws::test::TempDir dir;
+    const std::string once = dir.path() + "/once";
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    ws::Layout layout;
+    layout.state = dir.path() + "/state";
+    ws::FolderRecord folder = bare_folder(dir.path());
+    write_file(dir.path() + "/p/shadows/f.git/HEAD", "ref: refs/heads/main\n", 0644);
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-remove-store-removed"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    const auto run = [&] {
+        auto r = ws::remove_folder(layout, folder, {});
+        return r ? 0 : 1;
+    };
+    const int first = child_status(run, env);
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(first, -SIGKILL);
+    EXPECT_TRUE(std::filesystem::exists(dir.path() + "/p/shadows/f.git"));
+    EXPECT_EQ(child_status(run, env), 0);
+#else
+    EXPECT_EQ(first, 0);
+#endif
+    EXPECT_FALSE(std::filesystem::exists(dir.path() + "/p/shadows/f.git"));
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(layout, "f")));
+}
+
+TEST(FolderShadow, RemoveRecordKillConverges) {
+    ws::test::TempDir dir;
+    const std::string once = dir.path() + "/once";
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    ws::Layout layout;
+    layout.state = dir.path() + "/state";
+    ws::FolderRecord folder = bare_folder(dir.path());
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-remove-record-removed"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    const auto run = [&] {
+        auto r = ws::remove_folder(layout, folder, {});
+        return r ? 0 : 1;
+    };
+    const int first = child_status(run, env);
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(first, -SIGKILL);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_remove_path(layout, "f")));
+    EXPECT_EQ(child_status(run, env), 0);
+#else
+    EXPECT_EQ(first, 0);
+#endif
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_remove_path(layout, "f")));
+}
+
+TEST(FolderShadow, RestoreRecordedKillConverges) {
+    ws::test::TempDir dir;
+    const std::string once = dir.path() + "/once";
+    ASSERT_EQ(::mkdir(once.c_str(), 0700), 0);
+    ws::Layout layout;
+    layout.state = dir.path() + "/state";
+    ws::FolderRecord folder = bare_folder(dir.path());
+    const std::string shadow = dir.path() + "/p/shadows/f.git";
+    git_id(shadow, {"init", "-q", "--bare"});
+    const std::string tree = git_stdin(shadow, "", {"mktree"});
+    const std::string commit =
+        git_stdin(shadow, "overlayfs-pipeline folder shadow f\n\n{}\n", {"commit-tree", tree});
+    git_id(shadow, {"update-ref", "refs/overlayfs-pipeline/shadow/f", commit});
+    ws::RestoreHost host;
+    host.prepare_view = [](ws::FolderRecord &) -> std::expected<void, ws::IoError> { return {}; };
+    const std::vector<std::pair<std::string, std::string>> env = {
+        {"BUILD_SNAPSHOTTER_TEST_KILL_AT", "folder-restore-recorded"},
+        {"BUILD_SNAPSHOTTER_TEST_KILL_ONCE", once},
+    };
+    const auto run = [&] {
+        auto r = ws::restore_lost(layout, folder, "upper gone", host);
+        return r && *r == "restored" ? 0 : 1;
+    };
+    const int first = child_status(run, env);
+#if defined(WS_TESTHOOKS)
+    EXPECT_EQ(first, -SIGKILL);
+    EXPECT_TRUE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
+    EXPECT_EQ(child_status(run, env), 0);
+#else
+    EXPECT_EQ(first, 0);
+#endif
+    EXPECT_FALSE(std::filesystem::exists(ws::folder_restore_path(layout, "f")));
 }
 
 } // namespace

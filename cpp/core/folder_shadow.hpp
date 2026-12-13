@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/journal.hpp"
 #include "core/journal_folder.hpp"
 
 namespace ws {
@@ -135,5 +136,30 @@ std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &fold
 /// argv after the program name, as shadowGit builds it
 /// (folder_shadow.go shadowGit). W4B's shadow_git_argv is this slice.
 std::vector<std::string> shadow_git_args(const std::vector<std::string> &args);
+
+/// folderJob(op=remove) and the snapshotter's view removal. Both live outside
+/// this slice (folder.go folderRemove, the snapshot store). An empty function
+/// is "already done": the kill points still fire in Go's order.
+struct RemoveHost {
+    std::function<std::expected<void, IoError>(const FolderRecord &)> folder_job;
+    std::function<std::expected<void, IoError>(const FolderRecord &)> remove_view;
+};
+
+/// removeFolder (folder_shadow.go). Idempotent. Kill points: folder-remove-journaled,
+/// folder-remove-store-removed, folder-remove-record-removed.
+std::expected<void, IoError> remove_folder(const Layout &layout, const FolderRecord &folder,
+                                          const RemoveHost &host = {});
+
+/// The snapshotter steps of folderRestoreLost. Empty prepare_view means this
+/// call can only finish the lost path (no usable shadow).
+struct RestoreHost {
+    std::function<std::expected<void, IoError>(FolderRecord &)> prepare_view;
+    std::function<std::expected<void, IoError>(const FolderRecord &)> start_mount;
+};
+
+/// folderRestoreLost's journal and kill points. Returns "lost" or "restored".
+/// Kill points: folder-restore-journaled, folder-restore-view, folder-restore-recorded.
+std::expected<std::string, IoError> restore_lost(const Layout &layout, FolderRecord &folder, std::string_view why,
+                                                const RestoreHost &host = {});
 
 } // namespace ws

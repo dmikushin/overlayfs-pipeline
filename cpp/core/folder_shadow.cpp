@@ -9,6 +9,7 @@
 
 #include "core/child_env.hpp"
 #include "core/json_go.hpp"
+#include "core/killpoint.hpp"
 
 #include <cstdio>
 #include <dirent.h>
@@ -1957,6 +1958,130 @@ std::expected<ShadowJobReport, IoError> folder_shadow_job(const ShadowRun &run, 
     }
     job.shadow_bytes = dir_bytes(repo);
     return job;
+}
+
+std::expected<void, IoError> remove_shadow_repo_of(const std::string &repo) {
+    std::error_code ec;
+    if (!std::filesystem::exists(go_dir(repo), ec)) {
+        return {};
+    }
+    auto lock = lock_objects(repo);
+    if (!lock) {
+        return std::unexpected(lock.error());
+    }
+    std::filesystem::remove_all(repo, ec);
+    if (ec) {
+        return std::unexpected(IoError(ec.value(), "remove " + repo));
+    }
+    if (::unlink((repo + ".objects-lock").c_str()) != 0 && errno != ENOENT) {
+        return std::unexpected(IoError(errno));
+    }
+    return {};
+}
+
+std::string record_path(const Layout &layout, std::string_view id) {
+    const std::string remove = folder_remove_path(layout, id);
+    const std::string suffix = ".remove";
+    return remove.substr(0, remove.size() - suffix.size()) + ".json";
+}
+
+std::expected<void, IoError> remove_folder(const Layout &layout, const FolderRecord &folder, const RemoveHost &host) {
+    auto wrote = write_folder_remove_journal(layout, folder);
+    if (!wrote) {
+        return wrote;
+    }
+    WS_KILL_POINT("folder-remove-journaled");
+    if (host.folder_job) {
+        auto job = host.folder_job(folder);
+        if (!job) {
+            return std::unexpected(job.error());
+        }
+    }
+    WS_KILL_POINT("folder-remove-store-removed");
+    if (folder.git && !folder.git->repo.empty()) {
+        auto removed = remove_shadow_repo_of(shadow_path(folder));
+        if (!removed) {
+            return removed;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(git_view_path(folder), ec);
+        if (ec) {
+            return std::unexpected(IoError(ec.value(), "remove " + git_view_path(folder)));
+        }
+    }
+    if (host.remove_view) {
+        auto view = host.remove_view(folder);
+        if (!view) {
+            return std::unexpected(view.error());
+        }
+    }
+    const std::string rec = record_path(layout, folder.id);
+    std::error_code ec;
+    if (std::filesystem::exists(rec, ec)) {
+        std::filesystem::remove(rec, ec);
+        if (ec) {
+            return std::unexpected(IoError(ec.value()));
+        }
+    }
+    WS_KILL_POINT("folder-remove-record-removed");
+    return remove_folder_remove_journal(layout, folder.id);
+}
+
+std::expected<std::string, IoError> restore_lost(const Layout &layout, FolderRecord &folder, std::string_view why,
+                                                const RestoreHost &host) {
+    FolderRestoreJournal journal;
+    journal.why = std::string(why);
+    auto wrote = write_folder_restore_journal(layout, folder.id, journal);
+    if (!wrote) {
+        return std::unexpected(wrote.error());
+    }
+    WS_KILL_POINT("folder-restore-journaled");
+    auto shadow = read_shadow_commit(folder);
+    if (!shadow) {
+        folder.lost = FolderLost{now_rfc3339(), shadow.error().to_string(), std::string(why)};
+        auto gone = remove_folder_restore_journal(layout, folder.id);
+        if (!gone) {
+            return std::unexpected(gone.error());
+        }
+        return std::string("lost");
+    }
+    if (!host.prepare_view) {
+        return std::unexpected(err_text("folder " + folder.id +
+                                        ": restore view is the snapshotter, which is not this slice"));
+    }
+    auto prepared = host.prepare_view(folder);
+    if (!prepared) {
+        return std::unexpected(prepared.error());
+    }
+    WS_KILL_POINT("folder-restore-view");
+    FolderRestored restored;
+    restored.at = now_rfc3339();
+    restored.shadow = shadow->commit;
+    restored.shadow_taken = restored.at;
+    restored.old_base = folder.git ? folder.git->base : std::string();
+    restored.base = folder.pending ? folder.pending->base : restored.old_base;
+    restored.head = folder.git ? folder.git->head : std::string();
+    restored.kept = {"tracked and untracked files, index, HEAD, branches and tags as of the shadow of " + restored.shadow_taken};
+    restored.lost = {"build outputs (ignored files of the upper and the warm outputs of the old base's layers)",
+                     "uncommitted edits made after the shadow of " + restored.shadow_taken};
+    journal.restored = restored;
+    auto saved = write_folder_restore_journal(layout, folder.id, journal);
+    if (!saved) {
+        return std::unexpected(saved.error());
+    }
+    WS_KILL_POINT("folder-restore-recorded");
+    if (host.start_mount) {
+        auto mounted = host.start_mount(folder);
+        if (!mounted) {
+            return std::unexpected(mounted.error());
+        }
+    }
+    folder.restored = restored;
+    auto gone = remove_folder_restore_journal(layout, folder.id);
+    if (!gone) {
+        return std::unexpected(gone.error());
+    }
+    return std::string("restored");
 }
 
 std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder) {
