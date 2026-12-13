@@ -4,6 +4,7 @@
 // execs for an allowed request. It never binds the live socket; serve() refuses
 // that path before socket().
 
+#include "core/commands.hpp"
 #include "core/control_server.hpp"
 
 #include <cstdio>
@@ -28,6 +29,9 @@ int main(int argc, char **argv) {
         if (mode == "--request-stub" || mode == "--request-stub-hold") {
             return ws::control::stub_main(argc, argv);
         }
+        if (mode == "--request") {
+            return ws::commands::request_main(argc, argv);
+        }
     }
     ws::control::ServerOptions options;
     options.stub_path = argc > 0 ? argv[0] : "";
@@ -51,6 +55,8 @@ int main(int argc, char **argv) {
             options.stub_path = need(i, argc, argv, "--stub");
         } else if (arg == "--stub-hold") {
             options.stub_hold = true;
+        } else if (arg == "--config") {
+            options.config_path = need(i, argc, argv, "--config");
         } else {
             std::fprintf(stderr, "control: unknown argument %s\n", arg.c_str());
             return 2;

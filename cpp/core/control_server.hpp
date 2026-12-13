@@ -27,8 +27,11 @@ struct ServerOptions {
     /// Program exec'd for an allowed request. Empty: the request is exit 1.
     std::string stub_path;
     /// When set, the child is `--request-stub-hold` (ignores SIGTERM, pauses)
-    /// instead of `--request-stub` (writes a report, exits 0).
+    /// instead of a command child.
     bool stub_hold = false;
+    /// Engine config. When set, status/ps/list/head run in the request child.
+    /// Empty: every allowed request stays the stub (tests that only frame).
+    std::string config_path;
 };
 
 /// Listen, answer, and return when the process is asked to stop (SIGTERM or

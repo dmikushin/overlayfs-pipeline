@@ -4,6 +4,7 @@
 // SO_PEERCRED, fork, execve) is called in this file, the same boundary lock.cpp
 // uses for flock. The fork is not edited (R9).
 
+#include "core/commands.hpp"
 #include "core/control_server.hpp"
 
 #include "core/child_env.hpp"
@@ -466,8 +467,10 @@ struct Spawned {
 Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std::string &request_id,
                       const Request &request, const std::vector<int> &fds) {
     std::vector<std::string> argv;
+    const bool domain = !options.config_path.empty() && !request.argv.empty() &&
+                        commands::domain_command(request.argv[0]);
     argv.push_back(options.stub_path);
-    argv.push_back(options.stub_hold ? "--request-stub-hold" : "--request-stub");
+    argv.push_back(options.stub_hold ? "--request-stub-hold" : (domain ? "--request" : "--request-stub"));
     argv.insert(argv.end(), request.argv.begin(), request.argv.end());
     std::vector<std::string> env = scrub_env(current_env());
     env.push_back(std::string(kPeerUidEnv) + "=" + std::to_string(peer.uid));
@@ -477,6 +480,9 @@ Spawned spawn_request(const ServerOptions &options, const Peer &peer, const std:
     env.push_back(std::string(kRequestEnv) + "=" + request_id);
     if (request.quiet) {
         env.push_back(std::string(kRequestQuietEnv) + "=1");
+    }
+    if (!options.config_path.empty()) {
+        env.push_back("BUILD_SNAPSHOTTER_CONFIG=" + options.config_path);
     }
     std::vector<char *> argv_p;
     argv_p.reserve(argv.size() + 1);
@@ -810,6 +816,19 @@ int serve(const ServerOptions &options) {
     if (listen_fd < 0) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
+    }
+    if (!options.config_path.empty()) {
+        auto cfg = commands::load_config(options.config_path);
+        if (!cfg) {
+            std::fprintf(stderr, "%s\n", cfg.error().c_str());
+            ::close(listen_fd);
+            return 1;
+        }
+        if (auto prepared = commands::prepare_serving(*cfg); !prepared) {
+            std::fprintf(stderr, "%s\n", prepared.error().c_str());
+            ::close(listen_fd);
+            return 1;
+        }
     }
     if (!options.ready_path.empty()) {
         const int ready = ::open(options.ready_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
