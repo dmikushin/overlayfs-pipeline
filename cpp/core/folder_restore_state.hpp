@@ -102,6 +102,13 @@ struct ShadowSnapshot {
     std::string base;
     std::string index_tree;
     std::string taken;
+    /// The record's "modes": path -> permission bits as text, sorted by path
+    /// (encoding/json emits a map's keys sorted). Absent and null are refused
+    /// (nil in Go); {} is an empty map; a non-string value is refused with
+    /// Go's UnmarshalTypeError text (measured 2026-12-13, go1.27.1: a number
+    /// under a path yields "json: cannot unmarshal number into Go struct
+    /// field shadowSnapshot.modes.<path> of type string").
+    std::vector<std::pair<std::string, std::string>> modes;
     /// nil in the record (absent or "modes": null) is refused
     bool modes_present = false;
     /// Git's shadowSnapshot.Commit: the ref's commit, json:"-"
@@ -122,8 +129,13 @@ std::string restore_no_modes_reason(std::string_view commit);
 /// header in part 0, the subject in part 1 and the record in part 2.
 /// The body must split into three parts; the record must be a JSON object
 /// and carry a non-null "modes". A body or record that does not parse is
-/// refused with Go's wording. The record's other fields are read for the plan
-/// (string_view: Go's json.Unmarshal of a wrong type keeps the zero value).
+/// refused with Go's wording: a body with fewer parts is "its record does
+/// not parse" (the reader's own sentence; Go's Unmarshal of the truncated
+/// record carries its own text there), a record that is not JSON is that
+/// sentence with the parser's text, and a "modes" that is not a map of strings
+/// is that sentence with Go's UnmarshalTypeError text. The record's other
+/// fields are read for the plan (string_view: Go's json.Unmarshal of a wrong
+/// type keeps the zero value).
 /// BODY is std::string, not a view: std::string_view body.substr(0, npos) is the
 /// whole view, so a "'\n\n" find that fails inside a pointer-range loop yields
 /// the rest of the buffer instead of npos (measured: the split kept two parts

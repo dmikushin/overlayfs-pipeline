@@ -321,6 +321,32 @@ std::string restore_no_modes_reason(std::string_view commit) {
     return "shadow " + std::string(commit) + ": its record names no modes";
 }
 
+namespace {
+
+// Go's UnmarshalTypeError text for one element of the field shadowSnapshot.modes:
+// "json: cannot unmarshal <type> into Go struct field shadowSnapshot.modes.<path>
+// of type string". <type> is encoding/json's word for the value's first byte
+// (decode.go: 'n' null, 't'/'f' bool, '"' string, number otherwise, '[' array,
+// '{' object) — json_kind_name's words (measured 2026-12-13, go1.27.1).
+std::expected<std::vector<std::pair<std::string, std::string>>, std::string> go_string_map(
+    const json::Value &v, std::string_view field_path) {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto &kv : v.object()) {
+        if (kv.second.kind() == json::Value::Kind::String) {
+            out.emplace_back(kv.first, kv.second.str());
+            continue;
+        }
+        return std::unexpected("json: cannot unmarshal " + json_kind_name(kv.second) + " into Go struct field " +
+                               std::string(field_path) + "." + kv.first + " of type string");
+    }
+    // encoding/json sorts a map's keys (mapEncoder.encode: slices.SortFunc).
+    std::sort(out.begin(), out.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    return out;
+}
+
+} // namespace
+
 std::expected<ShadowSnapshot, RestoreRefusal> read_shadow_snapshot(std::string_view commit_name,
                                                                    const std::string &body) {
     // No std::string_view body.substr(0, npos) here (it returns the whole
@@ -365,12 +391,18 @@ std::expected<ShadowSnapshot, RestoreRefusal> read_shadow_snapshot(std::string_v
     if (modes == nullptr || modes->is_null()) {
         return std::unexpected(RestoreRefusal{restore_no_modes_reason(commit_name)});
     }
+    auto modes_map = go_string_map(*modes, "shadowSnapshot.modes");
+    if (!modes_map) {
+        return std::unexpected(RestoreRefusal{"shadow " + std::string(commit_name) +
+                                              ": its record does not parse (" + modes_map.error() + ")"});
+    }
     ShadowSnapshot snap;
     snap.commit = std::string(commit_name);
     snap.head = string_field(*record, "head");
     snap.base = string_field(*record, "base");
     snap.index_tree = string_field(*record, "index_tree");
     snap.taken = string_field(*record, "taken");
+    snap.modes = std::move(*modes_map);
     snap.modes_present = true;
     snap.w_tree = tree;
     return snap;

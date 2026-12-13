@@ -1589,7 +1589,21 @@ std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &fold
     if (!out.record_json.empty() && out.record_json.back() == '\n') {
         out.record_json.pop_back();
     }
+    out.body = std::move(*body);
     return out;
+}
+
+std::expected<ShadowSnapshot, RestoreRefusal> read_restore_shadow(const FolderRecord &folder) {
+    // Every refusal below Go's own, read off read_shadow_commit: readRestoreShadow
+    // stats the repository, resolves the ref and reads the commit, and each
+    // failure is one of its three sentences.
+    auto shadow = read_shadow_commit(folder);
+    if (!shadow) {
+        return std::unexpected(RestoreRefusal{shadow.error().to_string()});
+    }
+    // The record's check is read_shadow_snapshot's, over the whole body: the
+    // split, the JSON, the modes and the commit's tree (Go's WTree).
+    return read_shadow_snapshot(shadow->commit, shadow->body);
 }
 
 } // namespace ws

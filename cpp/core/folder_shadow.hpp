@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "core/atomic_write.hpp"
+#include "core/folder_restore_state.hpp"
 #include "core/journal.hpp"
 #include "core/journal_folder.hpp"
 
@@ -117,13 +118,39 @@ std::expected<ShadowJobReport, IoError> folder_shadow_job(const ShadowRun &run, 
 /// The commit, the record (message JSON, "taken" kept) and the commit's own
 /// tree of refs/overlayfs-pipeline/shadow/<id>, or an error naming why it
 /// cannot be used (shadowRecordOf / readShadowRecord).
+/// body is the whole `git cat-file commit` output, header and subject line
+/// included: read_restore_shadow splits it as Go's readRestoreShadow does
+/// (strings.SplitN(body, "\n\n", 3) puts the record after the second blank
+/// line), where record_json is only that record and tree only the header's
+/// second word.
 struct ShadowCommit {
     std::string commit;
     std::string tree;
     std::string record_json;
+    std::string body;
 };
 
 std::expected<ShadowCommit, IoError> read_shadow_commit(const FolderRecord &folder);
+
+/// readRestoreShadow (folder_restore_go.go:85-125): the shadow ref's commit
+/// and the record of the folder's state restore reads, or the refusal naming
+/// why the restore cannot use it. Over read_shadow_commit's body and
+/// read_shadow_snapshot — no second git reader: the ref, cat-file and the
+/// missing-object check are read_shadow_commit's. The refusal's wording is
+/// Go's (measured 2026-12-13, go1.27.1, /home/marcusmae/scratch/overlayfs-
+/// pipeline/swarm/w4i2/probe):
+///   no repo     "no shadow repository <repo>" (read_shadow_commit's)
+///   no ref      "no shadow ref refs/overlayfs-pipeline/shadow/<id> in <repo>"
+///   unreadable  "shadow <commit> unreadable: <git's error>"
+///   body/record "shadow <commit>: its record does not parse (...)"
+/// The "names no modes" refusal is read_shadow_snapshot's. A missing object
+/// reached through the ref resolves to the no-ref sentence: `rev-parse
+/// --verify <commit>` fails on it first (measured: probe, a shadow commit's
+/// object removed -> the no-ref sentence). read_shadow_commit's own rev-list
+/// check runs before read_shadow_snapshot, as Go's runs after the record's
+/// modes check — a missing object behind a record that parses is refused
+/// "unreadable" by both.
+std::expected<ShadowSnapshot, RestoreRefusal> read_restore_shadow(const FolderRecord &folder);
 
 /// folderJob(op=remove) and the snapshotter's view removal. Both live outside
 /// this slice (folder.go folderRemove, the snapshot store). An empty function
